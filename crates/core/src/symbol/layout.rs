@@ -3,24 +3,26 @@
 
 mod bucket;
 mod glyphs;
+mod patch;
 mod quads;
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::rc::Rc;
 #[cfg(feature = "scene-capture")]
 use std::sync::Arc;
 
 use super::anchors::{self, Anchor, P};
-use super::glyphs::Glyphs;
-use super::shaping::{self, ONE_EM, PositionedIcon, Shaping, WritingMode};
+use super::glyphs::{FontStack, Glyph, Glyphs};
+use super::shaping::{self, DIRECT_LINE_LIMIT, ONE_EM, PositionedIcon, Shaping, WritingMode};
 use super::unicode;
 use crate::expression::Value;
 use crate::expression::js::round as js_round;
 use crate::hash::HashMap;
 use crate::mvt::GeomType;
-use crate::render::{BucketFeature, Ctx, EXTENT, TileFeatures, num, num2};
+use crate::render::{BucketFeature, Ctx, EXTENT, Edits, TileFeatures, num, num2};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
 
@@ -33,6 +35,7 @@ use bucket::{MAX_PACKED_SIZE, SIZE_PACK_FACTOR};
 #[cfg(test)]
 pub(super) use bucket::{Quad, to_i16};
 pub(crate) use glyphs::GlyphScan;
+pub(super) use glyphs::TextContent;
 #[cfg(feature = "label-reports")]
 use glyphs::feature_text;
 use glyphs::{FeatureIcon, IconInput, LabelStyle, prepare_labels};
@@ -69,34 +72,37 @@ impl<'a> ShapingCache<'a> {
         build: impl FnOnce() -> Option<Rc<HorizontalLabel>>,
         keep_cached: bool,
     ) -> (Option<Rc<HorizontalLabel>>, Option<&'c mut Rc<HorizontalLabel>>) {
+        if self.direct_unique {
+            self.map = None;
+            return (build(), None);
+        }
+        let Some(map) = self.map.as_mut() else {
+            return (build(), None);
+        };
         if !self.allow_direct {
-            let Some(map) = self.map.as_mut() else {
-                return (build(), None);
-            };
             let entry = map.entry(text).or_insert_with(build);
             let shaped = entry.clone();
             return (shaped, if keep_cached { entry.as_mut() } else { None });
         }
-        let hit = match &self.map {
-            Some(map) => map.contains_key(text),
-            None => return (build(), None),
-        };
-        if hit {
-            self.hits += 1;
-            let entry = self.map.as_mut().unwrap().get_mut(text).unwrap();
-            let shaped = entry.clone();
-            return (shaped, if keep_cached { entry.as_mut() } else { None });
+        match map.entry(text) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                self.hits += 1;
+                let slot = entry.into_mut();
+                let shaped = slot.clone();
+                (shaped, if keep_cached { slot.as_mut() } else { None })
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                self.misses += 1;
+                let built = build();
+                if self.misses >= 128 && self.hits * 8 < self.misses {
+                    self.direct_unique = true;
+                    return (built, None);
+                }
+                let slot = entry.insert(built);
+                let shaped = slot.clone();
+                (shaped, if keep_cached { slot.as_mut() } else { None })
+            }
         }
-        self.misses += 1;
-        let built = build();
-        if self.misses >= 128 && self.hits * 8 < self.misses {
-            self.map = None;
-            self.direct_unique = true;
-            return (built, None);
-        }
-        let entry = self.map.as_mut().unwrap().entry(text).or_insert(built);
-        let shaped = entry.clone();
-        (shaped, if keep_cached { entry.as_mut() } else { None })
     }
 }
 
@@ -267,14 +273,38 @@ impl Builder<'_> {
         let selected = self.ctx.prepare_bucket_feature(self.layer, tf, index).is_some();
         let mut text = String::new();
         let mut missing_glyphs = !self.glyphs.has_faces();
-        for s in label.iter().flat_map(|l| l.formatted.sections.iter().map(move |s| (s, l))) {
-            let (section, label) = s;
-            text += &section.text;
-            let stack = self.glyphs.stack(section.font_stack.as_deref().unwrap_or(&label.font_stack));
-            missing_glyphs &= section.image.is_none()
-                && section.text.chars().all(|c| c.is_whitespace() || stack.is_none_or(|s| s.get(c).is_none()));
+        if let Some(label) = &label {
+            match &label.content {
+                TextContent::Plain(s) => {
+                    text += s;
+                    let stack = self.glyphs.stack(&label.font_stack);
+                    missing_glyphs &= s.chars().all(|c| c.is_whitespace() || stack.is_none_or(|s| s.get(c).is_none()));
+                }
+                TextContent::Formatted(fmt) => {
+                    for section in &fmt.sections {
+                        text += &section.text;
+                        let stack = self.glyphs.stack(section.font_stack.as_deref().unwrap_or(&label.font_stack));
+                        missing_glyphs &= section.image.is_none()
+                            && section
+                                .text
+                                .chars()
+                                .all(|c| c.is_whitespace() || stack.is_none_or(|s| s.get(c).is_none()));
+                    }
+                }
+            }
         }
         Some(LabelText { feature, selected, text, missing_glyphs })
+    }
+
+    /// Whether buckets keep the text of their labels.
+    fn keeps_text(&self) -> bool {
+        #[cfg(feature = "scene-capture")]
+        let keep = self.tiled || self.retain_text;
+        #[cfg(not(feature = "scene-capture"))]
+        let keep = self.tiled;
+        #[cfg(feature = "label-reports")]
+        let keep = keep || self.ctx.keep_label_text;
+        keep
     }
 
     pub(crate) fn buckets(&self) -> BucketBuilder<'_> {
@@ -294,6 +324,8 @@ struct ZoomLayout<'a> {
     resolved: Resolved,
     can_overlap: bool,
     writing_modes: &'static [WritingMode],
+    /// Whether point labels can be placed vertically.
+    vertical: bool,
     text_size: SizeData,
     icon_size: SizeData,
     icons: IconInput<'a>,
@@ -331,16 +363,57 @@ impl<'a> ZoomLayout<'a> {
         } else {
             &[]
         };
+        let vertical = modes.contains(&WritingMode::Vertical);
+        #[cfg(feature = "scene-capture")]
+        let vertical = vertical && ctx.cells.is_none();
         Self {
             zoom: tile.overscaled_z,
             resolved,
             can_overlap,
             writing_modes: modes,
+            vertical,
             text_size: SizeData::new(layer.layout(Layout::TextSize), zoom, ctx),
             icon_size: SizeData::new(layer.layout(Layout::IconSize), zoom, ctx),
             icons: IconInput::new(layer, ctx, tile),
             labels: None,
             inputs: None,
+        }
+    }
+}
+
+impl ZoomLayout<'_> {
+    /// A bucket without features.
+    fn bucket(&self, tile: RenderTile) -> SymbolBucket {
+        let res = &self.resolved;
+        let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
+        SymbolBucket {
+            id: SymbolBucket::next_id(),
+            glyph_layer: None,
+            tile,
+            features: Vec::new(),
+            instances: Vec::new(),
+            text: Vec::new(),
+            icon: Vec::new(),
+            quads: QuadArena::default(),
+            line_vertices: Vec::new(),
+            text_size: self.text_size.clone(),
+            icon_size: self.icon_size.clone(),
+            sdf_icons: false,
+            icons_need_linear: false,
+            has_cursive_text: false,
+            icons_in_text: false,
+            demands: Vec::new(),
+            edits: Edits::default(),
+            sort_key_ranges: Vec::new(),
+            tile_pixel_ratio: EXTENT / (512.0 * overscaling(&tile)),
+            can_overlap: self.can_overlap,
+            viewport_order: Default::default(),
+            spots: Default::default(),
+            sort_features_by_y: by_y && self.can_overlap,
+            allow_vertical_placement: self.vertical,
+            writing_modes: self.writing_modes,
+            #[cfg(feature = "scene-capture")]
+            fallback_labels: Vec::new(),
         }
     }
 }
@@ -360,7 +433,7 @@ impl<'a> BucketBuilder<'a> {
         let builder = self.builder;
         let layout = self.at_zoom(&tf.tile);
         let style = layout.labels.get_or_insert_with(|| LabelStyle::new(builder.layer, builder.ctx, &tf.tile));
-        prepare_labels(builder.layer, builder.ctx, tf, style)
+        prepare_labels(builder.layer, builder.ctx, tf, style, builder.ctx.bucket_features(builder.layer, tf, None))
     }
 
     pub(crate) fn build(&mut self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
@@ -368,36 +441,8 @@ impl<'a> BucketBuilder<'a> {
         let tile = tf.tile;
         let labels = prepared.unwrap_or_else(|| self.prepare_labels(tf));
         let layout = self.at_zoom(&tile);
+        let mut bucket = layout.bucket(tile);
         let res = &layout.resolved;
-        let by_y = res.z_order == "viewport-y" || (res.z_order == "auto" && !res.sort_by_key);
-        let vertical = layout.writing_modes.contains(&WritingMode::Vertical);
-        #[cfg(feature = "scene-capture")]
-        let vertical = vertical && builder.ctx.cells.is_none();
-        let mut bucket = SymbolBucket {
-            glyph_layer: None,
-            tile,
-            features: Vec::new(),
-            instances: Vec::new(),
-            text: Vec::new(),
-            icon: Vec::new(),
-            quads: QuadArena::default(),
-            line_vertices: Vec::new(),
-            text_size: layout.text_size.clone(),
-            icon_size: layout.icon_size.clone(),
-            sdf_icons: false,
-            icons_need_linear: false,
-            has_cursive_text: false,
-            icons_in_text: false,
-            sort_key_ranges: Vec::new(),
-            tile_pixel_ratio: EXTENT / (512.0 * overscaling(&tile)),
-            can_overlap: layout.can_overlap,
-            viewport_order: Default::default(),
-            sort_features_by_y: by_y && layout.can_overlap,
-            allow_vertical_placement: vertical,
-            writing_modes: layout.writing_modes,
-            #[cfg(feature = "scene-capture")]
-            fallback_labels: Vec::new(),
-        };
         if labels.is_empty() {
             return bucket;
         }
@@ -414,6 +459,9 @@ impl<'a> BucketBuilder<'a> {
             && features.len() >= 512
             && !builder.layer.layout_properties().is_set(crate::expression::style::Layout::IconImage);
         let mut shaping_cache = ShapingCache::new(can_cache_shaping, allow_direct);
+        let mut direct_cfg: Option<Option<DirectPointConfig<'_>>> = None;
+        let mut direct_buf: [MaybeUninit<&Rc<Glyph>>; DIRECT_LINE_LIMIT] =
+            [const { MaybeUninit::uninit() }; DIRECT_LINE_LIMIT];
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
         let mut sdf_icons: Option<bool> = None;
         // Most features place one instance with one text symbol. Reserve that much up front; the
@@ -422,25 +470,35 @@ impl<'a> BucketBuilder<'a> {
         if features.iter().any(|f| f.text.is_some()) {
             bucket.text.reserve(features.len());
         }
-        for (fi, feature) in features.iter().enumerate() {
-            builder.layout_feature(
-                &mut bucket,
-                tf,
-                feature,
-                fi,
-                res,
-                inputs,
-                &mut shaping_cache,
-                &mut compare_text,
-                &mut sdf_icons,
-            );
+        // Lines share anchors with others of the same text.
+        let patchable = res.placement == "point";
+        bucket.edits = Edits::new(patchable);
+        if patchable {
+            bucket.demands.reserve_exact(features.len());
         }
-        #[cfg(feature = "scene-capture")]
-        let keep_text = builder.tiled || builder.retain_text;
-        #[cfg(not(feature = "scene-capture"))]
-        let keep_text = builder.tiled;
-        #[cfg(feature = "label-reports")]
-        let keep_text = keep_text || builder.ctx.keep_label_text;
+        for (fi, feature) in features.iter().enumerate() {
+            if shaping_cache.direct_unique && direct_cfg.is_none() {
+                shaping_cache.map = None;
+                direct_cfg = Some(DirectPointConfig::new(builder.glyphs, &bucket, inputs, &features));
+            }
+            let mut lay_out = |bucket: &mut SymbolBucket| {
+                builder.layout_feature(
+                    bucket,
+                    tf,
+                    feature,
+                    fi,
+                    res,
+                    inputs,
+                    direct_cfg.as_ref().and_then(Option::as_ref),
+                    &mut direct_buf,
+                    &mut shaping_cache,
+                    &mut compare_text,
+                    &mut sdf_icons,
+                )
+            };
+            if patchable { bucket.note_demands(feature, lay_out) } else { lay_out(&mut bucket) }
+        }
+        let keep_text = builder.keeps_text();
         bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, keep_text)).collect();
         bucket.instances.shrink_to_fit();
         bucket.text.shrink_to_fit();
@@ -494,6 +552,7 @@ impl Builder<'_> {
                     }
                 }
                 let text = &label.text;
+                let has_text = text.as_ref().is_some_and(|t| !t.is_empty());
                 let (icon, sort_key) = if let Some(scan) = &mut icon_scan {
                     let row = f.properties(scan, None);
                     #[cfg(test)]
@@ -506,35 +565,24 @@ impl Builder<'_> {
                     let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
                     (icon, sort_key)
                 };
-                if text.is_none() && icon.is_none() {
+                if !has_text && icon.is_none() {
                     return false;
                 }
                 if !bucket.has_cursive_text
-                    && let Some(FeatureText { formatted: t, .. }) = text
+                    && let Some(t) = text
                 {
-                    bucket.has_cursive_text =
-                        t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
+                    bucket.has_cursive_text = !t.content.allows_letter_spacing();
                 }
                 self.layer.promote_bucket_id(&mut f.feature);
                 if self.layer.promote_id.is_some() {
                     f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
                 }
-                label.icon = icon;
-                label.sort_key = sort_key;
+                label.set_icon(icon);
+                label.set_sort_key(sort_key);
                 return true;
             }
-            label.geometry = tf.scaled_geometry(f.index);
-            if point
-                && !self.tiled
-                && f.ty == GeomType::Point
-                && label.geometry.iter().flatten().all(|p| is_outside(*p))
-            {
-                return false;
-            }
             let text = &label.text;
-            if let Some(FeatureText { formatted: t, .. }) = text {
-                bucket.has_cursive_text |= t.sections.iter().any(|s| !super::unicode::allows_letter_spacing(&s.text));
-            }
+            let has_text = text.as_ref().is_some_and(|t| !t.is_empty());
             let (icon, sort_key) = if let Some(scan) = &mut icon_scan {
                 let row = f.properties(scan, None);
                 #[cfg(test)]
@@ -547,29 +595,39 @@ impl Builder<'_> {
                 let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
                 (icon, sort_key)
             };
-            if text.is_none() && icon.is_none() {
+            if !has_text && icon.is_none() {
                 return false;
+            }
+            label.geometry = tf.scaled_geometry(f.index);
+            if point
+                && !self.tiled
+                && f.ty == GeomType::Point
+                && label.geometry.iter().flatten().all(|p| is_outside(*p))
+            {
+                return false;
+            }
+            if !bucket.has_cursive_text
+                && let Some(t) = text
+            {
+                bucket.has_cursive_text = !t.content.allows_letter_spacing();
             }
             self.layer.promote_bucket_id(&mut f.feature);
             if self.layer.promote_id.is_some() {
                 f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
             }
-            label.icon = icon;
-            label.sort_key = sort_key;
+            label.set_icon(icon);
+            label.set_sort_key(sort_key);
             true
         });
         if res.placement == "line" {
             anchors::merge_lines(features.iter_mut().map(|s| {
-                let text = s.text.as_ref().map(|t| match t.formatted.sections.as_slice() {
-                    [only] => Cow::Borrowed(only.text.as_str()),
-                    many => Cow::Owned(many.iter().map(|s| s.text.as_str()).collect::<String>()),
-                });
+                let text = s.text.as_ref().map(|t| t.content.merged_text());
                 (text, &mut s.geometry)
             }));
             features.retain(|s| !s.geometry.is_empty());
         }
         if res.sort_by_key {
-            features.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
+            features.sort_by(|a, b| a.sort_key().partial_cmp(&b.sort_key()).unwrap_or(std::cmp::Ordering::Equal));
         }
         features
     }
@@ -588,14 +646,16 @@ impl Builder<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layout_feature<'a>(
-        &self,
+    fn layout_feature<'a, 'g>(
+        &'g self,
         bucket: &mut SymbolBucket,
         tf: &TileFeatures,
         feature: &'a SymbolFeature,
         fi: usize,
         res: &Resolved,
         inputs: &'a LayoutInputs,
+        direct_cfg: Option<&DirectPointConfig<'g>>,
+        direct_buf: &mut [MaybeUninit<&'g Rc<Glyph>>; DIRECT_LINE_LIMIT],
         shaping_cache: &mut ShapingCache<'a>,
         compare_text: &mut HashMap<String, Vec<P>>,
         sdf_icons: &mut Option<bool>,
@@ -612,17 +672,12 @@ impl Builder<'_> {
         let cells_off = self.ctx.cells.is_none();
         if cells_off
             && shaping_cache.direct_unique
-            && !bucket.allow_vertical_placement
-            && feature.icon.is_none()
-            && !self.layer.layout_properties().is_set(crate::expression::style::Layout::TextVariableAnchor)
-            && !self.layer.layout_properties().is_set(crate::expression::style::Layout::TextVariableAnchorOffset)
+            && let Some(cfg) = direct_cfg
+            && !feature.has_icon()
             && let Some(pt) = inline_pt
-            && let Some(FeatureText { formatted: text, font_stack }) = &feature.text
-            && let [s] = text.sections.as_slice()
-            && s.image.is_none()
-            && s.scale.is_none()
-            && s.font_stack.is_none()
-            && self.try_layout_direct_point(bucket, feature, fi, pt, &s.text, font_stack, inputs)
+            && let Some(FeatureText { content, font_stack }) = &feature.text
+            && let Some(raw) = content.as_plain_unformatted()
+            && self.try_layout_direct_point(bucket, feature, fi, pt, raw, font_stack, inputs, cfg, direct_buf)
         {
             return;
         }
@@ -630,8 +685,8 @@ impl Builder<'_> {
         // anchors and has no bucket-wide side effects, so skip shaping entirely.
         let mut preclipped: Option<Vec<Vec<P>>> = None;
         if res.placement == "line"
-            && feature.icon.is_none()
-            && feature.text.as_ref().is_none_or(|t| t.formatted.sections.iter().all(|s| s.image.is_none()))
+            && !feature.has_icon()
+            && feature.text.as_ref().is_none_or(|t| !t.content.has_inline_image())
         {
             let clipped = anchors::clip_line(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT);
             if clipped.is_empty() {
@@ -670,7 +725,7 @@ impl Builder<'_> {
         );
 
         let mut shaped_icon = None;
-        if let Some(img) = feature.icon.as_ref().and_then(|icon| icon.image.as_ref()) {
+        if let Some(img) = feature.icon_image() {
             let offset = num2(&get(&inputs.icon_offset));
             shaped_icon =
                 Some(shaping::shape_icon(img.clone(), offset, get(&inputs.icon_anchor).as_str().unwrap_or("center")));
@@ -752,7 +807,7 @@ impl Builder<'_> {
 
         let ctx = AddSymbol {
             fi,
-            horizontal: &horizontal,
+            horizontal: horizontal.as_slice(),
             vertical: vertical.as_deref(),
             shaped_icon: shaped_icon.as_ref(),
             vertical_icon: vertical_icon.as_ref(),
@@ -804,8 +859,8 @@ impl Builder<'_> {
     /// Emit a single-line horizontal point label directly from a stack glyph run into
     /// `bucket.quads`, returning `false` when general shaping is needed.
     #[allow(clippy::too_many_arguments)]
-    fn try_layout_direct_point(
-        &self,
+    fn try_layout_direct_point<'g>(
+        &'g self,
         bucket: &mut SymbolBucket,
         feature: &SymbolFeature,
         fi: usize,
@@ -813,68 +868,76 @@ impl Builder<'_> {
         raw: &str,
         font_stack: &str,
         inputs: &LayoutInputs,
+        cfg: &DirectPointConfig<'g>,
+        direct_buf: &mut [MaybeUninit<&'g Rc<Glyph>>; DIRECT_LINE_LIMIT],
     ) -> bool {
         let tile = bucket.tile;
         let f = &feature.f;
         let anchor = Anchor { x: pt[0], y: pt[1], segment: None };
-        let get = |input| LayoutInput::get(input, self.ctx, &tile, f);
-        let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
-        let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
-        let spacing = if base_spacing == 0.0 || unicode::allows_letter_spacing(raw) { base_spacing } else { 0.0 };
-        let anchor_val = get(&inputs.text_anchor);
-        let text_anchor = anchor_val.as_str().unwrap_or("center");
-        let radial = num(&get(&inputs.text_radial_offset));
-        let text_offset = if radial != 0.0 {
-            evaluate_variable_offset(text_anchor, [radial * ONE_EM, f64::INFINITY])
-        } else {
-            let o = num2(&get(&inputs.text_offset));
-            [o[0] * ONE_EM, o[1] * ONE_EM]
-        };
-        let justification = get(&inputs.text_justify);
-        let mut justify = justification.as_str().unwrap_or("center");
-        if justify == "auto" {
-            justify = shaping::anchor_justification(text_anchor);
-        }
-        let max_width = num(&get(&inputs.text_max_width)) * ONE_EM;
+        let spacing =
+            if cfg.base_spacing == 0.0 || unicode::allows_letter_spacing(raw) { cfg.base_spacing } else { 0.0 };
         let Some(direct) = shaping::single_line_direct(
             raw,
             self.glyphs,
+            cfg.font,
             font_stack,
-            max_width,
-            line_height,
-            text_anchor,
-            justify,
+            cfg.max_width,
+            cfg.justify,
+            cfg.h_align,
+            cfg.top,
+            cfg.bottom,
             spacing,
-            text_offset,
+            cfg.text_offset[0],
+            direct_buf,
         ) else {
             return false;
         };
         if !self.keeps_anchor(&anchor) {
             return true;
         }
-        let layout_text_size = num(&get(&inputs.next_text));
-        let tpr = bucket.tile_pixel_ratio;
-        let text_box_scale = tpr * (layout_text_size / 24.0);
-        let text_padding = num(&get(&inputs.text_padding)) * tpr;
-        let text_rotate = num(&get(&inputs.text_rotate));
-        let text_size = self.packed_size(&bucket.text_size, inputs.text, f, &tile, tile.overscaled_z as f64);
+        let text_padding = cfg
+            .text_padding
+            .unwrap_or_else(|| num(&inputs.text_padding.get(self.ctx, &tile, f)) * bucket.tile_pixel_ratio);
+        let (text_rotate, rotated, sin, cos) = cfg.text_rotate.unwrap_or_else(|| {
+            let deg = num(&inputs.text_rotate.get(self.ctx, &tile, f));
+            let rad = deg * std::f64::consts::PI / 180.0;
+            if rad != 0.0 {
+                let (s, c) = rad.sin_cos();
+                (deg, true, s, c)
+            } else {
+                (deg, false, 0.0, 1.0)
+            }
+        });
+        let text_size = cfg
+            .text_size
+            .unwrap_or_else(|| self.packed_size(&bucket.text_size, inputs.text, f, &tile, tile.overscaled_z as f64));
         let mut dummy_circle = None;
         let text_box = collision_box(
             &anchor,
             CollisionShape::TextBounds(direct.bounds),
-            text_box_scale,
+            cfg.text_box_scale,
             [text_padding; 4],
             false,
             text_rotate,
             &mut dummy_circle,
         );
-        let quads = direct_point_glyph_quads(&mut bucket.quads, &direct, spacing, text_offset, text_rotate);
+        let quads = direct_point_glyph_quads(
+            &mut bucket.quads,
+            direct_buf,
+            &direct,
+            cfg.shift_y,
+            spacing,
+            cfg.text_offset,
+            rotated,
+            sin,
+            cos,
+        );
         let num_glyph_vertices = quads.len() * 4;
         bucket.text.push(PlacedSymbol {
             anchor: [anchor.x, anchor.y],
             quads,
             size: text_size,
-            line_offset: text_offset,
+            line_offset: cfg.text_offset,
             line_start: 0,
             line_length: 0,
             segment: None,
@@ -882,14 +945,9 @@ impl Builder<'_> {
             feature: fi,
         });
         let idx = bucket.text.len() - 1;
-        let slot = match justify {
-            "right" => 0,
-            "left" => 2,
-            _ => 1,
-        };
         let mut text_idx = [None; 3];
-        text_idx[slot] = Some(idx);
-        if let Some(key) = feature.sort_key {
+        text_idx[cfg.slot] = Some(idx);
+        if let Some(key) = feature.sort_key() {
             let i = bucket.instances.len();
             match bucket.sort_key_ranges.last_mut() {
                 Some(r) if r.0 == key => r.2 = i + 1,
@@ -911,7 +969,7 @@ impl Builder<'_> {
             num_vertical_glyph_vertices: 0,
             num_icon_vertices: 0,
             collision_circle_diameter: None,
-            text_box_scale: text_box_scale as f32 as f64,
+            text_box_scale: cfg.text_box_scale_f32,
             reserved: direct.reserved,
             anchor_offsets: Vec::new(),
             #[cfg(feature = "scene-capture")]
@@ -934,18 +992,14 @@ impl Builder<'_> {
         [size, size_this_zoom]: [f64; 2],
     ) -> ShapedLabel<'c> {
         let mut label = ShapedLabel::default();
-        let Some(FeatureText { formatted: text, font_stack }) = &feature.text else { return label };
+        let Some(FeatureText { content: text, font_stack }) = &feature.text else { return label };
         let get = |input| LayoutInput::get(input, self.ctx, tile, &feature.f);
         let line_height = num(&get(&inputs.text_line_height)) * ONE_EM;
         let along_line = res.text_along_line();
         #[cfg(feature = "scene-capture")]
         let cells = self.ctx.cells;
         let base_spacing = num(&get(&inputs.text_letter_spacing)) * ONE_EM;
-        let spacing = if base_spacing == 0.0 || text.sections.iter().all(|s| unicode::allows_letter_spacing(&s.text)) {
-            base_spacing
-        } else {
-            0.0
-        };
+        let spacing = if base_spacing == 0.0 || text.allows_letter_spacing() { base_spacing } else { 0.0 };
         let anchor = get(&inputs.text_anchor);
         let text_anchor = anchor.as_str().unwrap_or("center");
         if variable.is_none() {
@@ -981,11 +1035,18 @@ impl Builder<'_> {
                 self.ctx.line_breaking,
             )
         };
-        let plain = match text.sections.as_slice() {
-            [s] if self.reuse_shaping && !shaping_cache.probing_unique() && s.image.is_none() && s.scale.is_none() => {
-                Some(s)
+        let plain: Option<(&str, &str)> = if self.reuse_shaping && !shaping_cache.probing_unique() {
+            match text {
+                TextContent::Plain(s) => Some((s.as_ref(), font_stack.as_ref())),
+                TextContent::Formatted(f) => match f.sections.as_slice() {
+                    [s] if s.image.is_none() && s.scale.is_none() => {
+                        Some((s.text.as_str(), s.font_stack.as_deref().unwrap_or(font_stack)))
+                    }
+                    _ => None,
+                },
             }
-            _ => None,
+        } else {
+            None
         };
         #[cfg(feature = "scene-capture")]
         if let Some(c) = cells
@@ -1006,8 +1067,7 @@ impl Builder<'_> {
                     .map(|(s, _)| Rc::new(s));
             }
             let shape = || shape_new(anchor, justify, mode, allow_vertical);
-            let Some(section) = plain else { return shape().map(Rc::new) };
-            let font = section.font_stack.as_deref().unwrap_or(font_stack);
+            let Some((raw, font)) = plain else { return shape().map(Rc::new) };
             let key = shaping::ShapeKey {
                 font,
                 anchor,
@@ -1017,11 +1077,11 @@ impl Builder<'_> {
                 allow_vertical,
                 line_breaking: self.ctx.line_breaking,
             };
-            self.glyphs.shaped.get(key, &section.text, shape)
+            self.glyphs.shaped.get(key, raw, shape)
         };
         let shape = |anchor: &str, justify: &str| shape_mode(anchor, justify, WritingMode::Horizontal, false);
-        let can_vertical = (allow_vertical || (along_line && inputs.keep_upright))
-            && text.sections.iter().any(|s| unicode::allows_vertical_writing_mode(&s.text));
+        let can_vertical =
+            (allow_vertical || (along_line && inputs.keep_upright)) && text.allows_vertical_writing_mode();
         // Vertical point labels (`text-writing-mode`) use left justification.
         let point_vertical = || {
             (allow_vertical && can_vertical)
@@ -1050,7 +1110,7 @@ impl Builder<'_> {
             let mut single_line = false;
             for j in justifications {
                 if single_line {
-                    let first = Rc::clone(&label.horizontal[0].1);
+                    let first = Rc::clone(&label.horizontal.as_slice()[0].1);
                     label.horizontal.push((j, first));
                 } else if let Some(s) = shape("center", j) {
                     single_line = s.lines.len() == 1;
@@ -1065,13 +1125,10 @@ impl Builder<'_> {
             let build = || shape(text_anchor, justify).map(HorizontalLabel::new);
             let shaped = if !can_vertical
                 && spacing == base_spacing
-                && let [s] = text.sections.as_slice()
-                && s.image.is_none()
-                && s.scale.is_none()
-                && s.font_stack.is_none()
+                && let Some(raw) = text.as_plain_unformatted()
             {
                 let (shaped, cached_entry) =
-                    shaping_cache.lookup(&s.text, build, matches!(inputs.text_rotate, LayoutInput::Shared(_)));
+                    shaping_cache.lookup(raw, build, matches!(inputs.text_rotate, LayoutInput::Shared(_)));
                 label.cached = cached_entry;
                 shaped
             } else {
@@ -1375,7 +1432,7 @@ impl Builder<'_> {
             circle_diameter = Some(circle_diameter.map_or(d, |c| c.max(d)));
         }
         let circle_diameter = circle_diameter.map(|d| d * c.layout_text_size / ONE_EM);
-        if let Some(key) = feature.sort_key {
+        if let Some(key) = feature.sort_key() {
             let i = bucket.instances.len();
             match bucket.sort_key_ranges.last_mut() {
                 Some(r) if r.0 == key => r.2 = i + 1,
@@ -1445,11 +1502,157 @@ impl HorizontalLabel {
     }
 }
 
+/// Bucket-constant layout inputs hoisted once for the direct unique point-label path.
+struct DirectPointConfig<'a> {
+    font: &'a FontStack,
+    base_spacing: f64,
+    text_offset: P,
+    justify: f64,
+    h_align: f64,
+    shift_y: f64,
+    top: f64,
+    bottom: f64,
+    max_width: f64,
+    text_box_scale: f64,
+    text_box_scale_f32: f64,
+    slot: usize,
+    text_padding: Option<f64>,
+    text_rotate: Option<(f64, bool, f64, f64)>,
+    text_size: Option<[f64; 2]>,
+}
+
+impl<'a> DirectPointConfig<'a> {
+    fn new(
+        glyphs: &'a Glyphs,
+        bucket: &SymbolBucket,
+        inputs: &LayoutInputs,
+        features: &[SymbolFeature],
+    ) -> Option<Self> {
+        let font_stack = features.iter().find_map(|f| f.text.as_ref().map(|t| t.font_stack.as_ref()))?;
+        let font = glyphs.stack(font_stack)?;
+        fn shared<'b>(input: &'b LayoutInput<'_>) -> Option<&'b Value> {
+            match input {
+                LayoutInput::Shared(v) => Some(v),
+                LayoutInput::Dynamic(..) => None,
+            }
+        }
+        let line_height = num(shared(&inputs.text_line_height)?) * ONE_EM;
+        let base_spacing = num(shared(&inputs.text_letter_spacing)?) * ONE_EM;
+        let text_anchor = shared(&inputs.text_anchor)?.as_str().unwrap_or("center");
+        let radial = num(shared(&inputs.text_radial_offset)?);
+        let text_offset = if radial != 0.0 {
+            evaluate_variable_offset(text_anchor, [radial * ONE_EM, f64::INFINITY])
+        } else {
+            let o = num2(shared(&inputs.text_offset)?);
+            [o[0] * ONE_EM, o[1] * ONE_EM]
+        };
+        let mut justify_name = shared(&inputs.text_justify)?.as_str().unwrap_or("center");
+        if justify_name == "auto" {
+            justify_name = shaping::anchor_justification(text_anchor);
+        }
+        let max_width = num(shared(&inputs.text_max_width)?) * ONE_EM;
+        let layout_text_size = num(shared(&inputs.next_text)?);
+        let tpr = bucket.tile_pixel_ratio;
+        let text_box_scale = tpr * (layout_text_size / 24.0);
+        let justify = shaping::justification(justify_name);
+        let (h_align, v_align) = shaping::anchor_alignment(text_anchor);
+        let shift_y = if line_height.max(0.0) != line_height {
+            -line_height * v_align - shaping::SHAPING_DEFAULT_OFFSET
+        } else {
+            -v_align * line_height + 0.5 * line_height
+        };
+        let top = text_offset[1] + -v_align * line_height;
+        let bottom = top + line_height;
+        let slot = match justify_name {
+            "right" => 0,
+            "left" => 2,
+            _ => 1,
+        };
+        let text_padding = shared(&inputs.text_padding).map(|v| num(v) * tpr);
+        let text_rotate = shared(&inputs.text_rotate).map(|v| {
+            let deg = num(v);
+            let rad = deg * std::f64::consts::PI / 180.0;
+            if rad != 0.0 {
+                let (s, c) = rad.sin_cos();
+                (deg, true, s, c)
+            } else {
+                (deg, false, 0.0, 1.0)
+            }
+        });
+        let text_size =
+            (!matches!(bucket.text_size, SizeData::Source | SizeData::Composite { .. })).then_some([0.0, 0.0]);
+        Some(Self {
+            font,
+            base_spacing,
+            text_offset,
+            justify,
+            h_align,
+            shift_y,
+            top,
+            bottom,
+            max_width,
+            text_box_scale,
+            text_box_scale_f32: text_box_scale as f32 as f64,
+            slot,
+            text_padding,
+            text_rotate,
+            text_size,
+        })
+    }
+}
+
+/// Inline stack storage for up to 3 horizontal justifications (`left`, `center`, `right`),
+/// avoiding a per-feature `Vec` heap allocation on every symbol.
+struct HorizontalList {
+    items: [MaybeUninit<(&'static str, Rc<HorizontalLabel>)>; 3],
+    len: usize,
+}
+
+impl Default for HorizontalList {
+    fn default() -> Self {
+        Self { items: [const { MaybeUninit::uninit() }; 3], len: 0 }
+    }
+}
+
+impl HorizontalList {
+    #[inline]
+    fn push(&mut self, item: (&'static str, Rc<HorizontalLabel>)) {
+        debug_assert!(self.len < 3);
+        self.items[self.len].write(item);
+        self.len += 1;
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(&'static str, Rc<HorizontalLabel>)] {
+        // SAFETY: `items[..self.len]` are initialized and `MaybeUninit<T>` has identical layout to `T`.
+        unsafe { std::slice::from_raw_parts(self.items.as_ptr().cast(), self.len) }
+    }
+
+    #[inline]
+    fn first(&self) -> Option<&(&'static str, Rc<HorizontalLabel>)> {
+        self.as_slice().first()
+    }
+}
+
+impl Drop for HorizontalList {
+    fn drop(&mut self) {
+        for slot in &mut self.items[..self.len] {
+            // SAFETY: `items[..self.len]` were initialized by `push`.
+            unsafe { slot.assume_init_drop() };
+        }
+    }
+}
+
 /// The shaped text of one feature.
 #[derive(Default)]
 struct ShapedLabel<'c> {
     /// (justification, shaping) in insertion order.
-    horizontal: Vec<(&'static str, Rc<HorizontalLabel>)>,
+    horizontal: HorizontalList,
     vertical: Option<Rc<Shaping>>,
     /// `text-offset`, unless variable anchors have their own.
     offset: P,
@@ -1566,8 +1769,8 @@ mod tests {
             let style = LabelStyle::new(layer, &ctx, &tile);
             assert_eq!(style.has_text, expected, "{field:?}");
             if !expected {
-                assert!(GlyphScan::new(layer, &ctx).collect(&tf, &mut Default::default()).is_none());
-                let labels = prepare_labels(layer, &ctx, &tf, &style);
+                assert!(GlyphScan::new(layer, &ctx).collect(&tf, None, &mut Default::default()).is_none());
+                let labels = prepare_labels(layer, &ctx, &tf, &style, ctx.bucket_features(layer, &tf, None));
                 let label = &labels[0];
                 assert!(label.text.is_none());
                 let icon = IconInput::new(layer, &ctx, &tile).get(&ctx, &tile, &label.f).unwrap();
@@ -1711,13 +1914,13 @@ mod tests {
         for (label, (stack, text)) in labels.iter().zip([("Two", "east"), ("One", "WEST")]) {
             let label = label.text.as_ref().unwrap();
             assert_eq!(label.font_stack.as_ref(), stack);
-            assert_eq!(label.formatted.sections[0].text, text);
+            assert_eq!(label.first_text(), text);
         }
         let bucket = layout.build(&tf, Some(labels));
         assert_eq!(bucket.features.len(), 2);
         for (feature, (rank, name)) in bucket.features.iter().zip([(1., "pin-West"), (2., "pin-East")]) {
-            assert_eq!(feature.sort_key, Some(rank));
-            assert_eq!(feature.icon_hash, Some(FeatureIcon::resolve(&ctx, name).unwrap().hash));
+            assert_eq!(feature.sort_key(), Some(rank));
+            assert_eq!(feature.icon_hash(), Some(FeatureIcon::resolve(&ctx, name).unwrap().hash));
         }
     }
 
@@ -1912,9 +2115,9 @@ mod tests {
             assert_eq!(bucket.features.len(), 1);
             let stored = &bucket.features[0];
             assert!(stored.f.spatial.is_none());
-            assert_eq!(stored.sort_key, Some(7.0));
-            assert!(stored.text_hash.is_some());
-            assert!(stored.icon_hash.is_some());
+            assert_eq!(stored.sort_key(), Some(7.0));
+            assert!(stored.text_hash().is_some());
+            assert!(stored.icon_hash().is_some());
             assert_eq!(stored.text_colors.len(), 1);
             assert!(stored.text_colors[0].is_some());
             assert_eq!(stored.text.as_ref(), if tiled { "Tokyo" } else { "" });
@@ -1979,7 +2182,7 @@ mod tests {
                 }],
             };
             let tf = TileFeatures { tile, layer: &points, mask: &mask, buckets: None };
-            let labels = scan.collect(&tf, &mut deps).unwrap();
+            let labels = scan.collect(&tf, None, &mut deps).unwrap();
             fonts.push(labels[0].text.as_ref().unwrap().font_stack.clone());
             let preview = layout.prepare_labels(&tf);
             preview_fonts.push(preview[0].text.as_ref().unwrap().font_stack.clone());
@@ -1987,7 +2190,7 @@ mod tests {
             let high = overscaled_z == 10;
             let icon = FeatureIcon::resolve(&ctx, if high { "large" } else { "small" }).unwrap();
             assert_eq!(bucket.features[0].text.as_ref(), name);
-            assert_eq!(bucket.features[0].icon_hash, Some(icon.hash));
+            assert_eq!(bucket.features[0].icon_hash(), Some(icon.hash));
             assert_eq!(bucket.allow_vertical_placement, high);
             assert_eq!(bucket.tile_pixel_ratio, if z == overscaled_z { 16. } else { 8. });
             assert_eq!(bucket.text_size.for_zoom(12.).1, if high { 20. } else { 12. });
@@ -2046,7 +2249,7 @@ mod tests {
         let mask = crate::render::raster::Mask::empty();
         let tf = TileFeatures { tile, mask: &mask, layer: &layer_mvt, buckets: None };
         let mut deps = Default::default();
-        let labels = GlyphScan::new(&style.layers[0], &ctx).collect(&tf, &mut deps).unwrap();
+        let labels = GlyphScan::new(&style.layers[0], &ctx).collect(&tf, None, &mut deps).unwrap();
         assert_eq!(labels.len(), 2);
         let first = labels[0].text.as_ref().unwrap();
         let second = labels[1].text.as_ref().unwrap();
@@ -2153,6 +2356,72 @@ mod tests {
             for (i, q) in qs.iter().enumerate() {
                 assert_eq!(q.section, start + i as u32);
             }
+        }
+    }
+
+    #[test]
+    fn pack_i16_x32_matches_js_round_on_edges_and_halfways() {
+        for v in [
+            0.0,
+            -0.0,
+            0.5 / 32.0,
+            -0.5 / 32.0,
+            1.5 / 32.0,
+            -1.5 / 32.0,
+            12.345,
+            -12.345,
+            1023.984375,
+            -1024.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(bucket::pack_i16_x32(v), to_i16(js_round(v * 32.0)), "v={v}");
+        }
+    }
+
+    #[test]
+    fn single_token_plain_text_matches_token_resolution_and_transforms() {
+        use serde_json::json;
+        let tile = RenderTile { overscaled_z: 14, wrap: 0, canonical: TileId { z: 14, x: 0, y: 0 } };
+        let transform = Transform::new([0., 0.], 14., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let ctx = Ctx::new(&transform, &images);
+        let feat = |props: Vec<(&str, Value)>| crate::mvt::Feature {
+            id: None,
+            ty: GeomType::Point,
+            properties: Properties::Object(Arc::new(props.into_iter().map(|(k, v)| (k.into(), v)).collect())),
+            geometry: crate::mvt::Geometry::Point([2048, 2048]),
+        };
+        let layer_mvt = crate::mvt::Layer {
+            name: "p".into(),
+            extent: 4096,
+            features: vec![
+                feat(vec![("name", Value::String("Berlin".into()))]),
+                feat(vec![]),
+                feat(vec![("name", Value::Null)]),
+                feat(vec![("name", Value::Number(42.0))]),
+            ],
+        };
+        let mask = crate::render::raster::Mask::empty();
+        let tf = TileFeatures { tile, layer: &layer_mvt, mask: &mask, buckets: None };
+        for (field, xform, expected) in [
+            ("{name}", "none", ["Berlin", "", "null", "42"]),
+            ("{name}", "uppercase", ["BERLIN", "", "NULL", "42"]),
+            ("{{name}}", "none", ["{Berlin}", "{}", "{null}", "{42}"]),
+            ("{name}-{name}", "lowercase", ["berlin-berlin", "-", "null-null", "42-42"]),
+        ] {
+            let doc = crate::style::Style::parse(json!({
+                "version": 8, "sources": {"s": {"type": "vector"}},
+                "layers": [{"id": "l", "type": "symbol", "source": "s", "source-layer": "p", "layout": {
+                    "text-field": field, "text-font": ["Test"], "text-transform": xform
+                }}]
+            }));
+            let style = LabelStyle::new(&doc.layers[0], &ctx, &tile);
+            let labels =
+                prepare_labels(&doc.layers[0], &ctx, &tf, &style, ctx.bucket_features(&doc.layers[0], &tf, None));
+            let actual: Vec<&str> = labels.iter().map(|l| l.text.as_ref().unwrap().first_text()).collect();
+            assert_eq!(actual, expected, "field={field} xform={xform}");
         }
     }
 

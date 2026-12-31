@@ -111,7 +111,8 @@ export interface WorkerSessionOptions {
   /** Treat submitted snapshot branches (`style`, `overlays`, `images`, `slots`, `globalState`,
    * `featureState`, `sourceVersions`) as immutable so unchanged top-level references are omitted
    * from `postMessage` payloads and reused by reference inside the worker. So are unchanged sources
-   * and the unchanged features of a GeoJSON source, both matched by reference. Overlay
+   * and the unchanged features of a GeoJSON source, both matched by reference. Large
+   * feature arrays may be read across multiple tasks after submit returns. Overlay
    * `featureState` arrays are also matched by scope when the overlays list changes. */
   immutable?: boolean;
   /** Receive progressive download errors forwarded from the worker. Defaults to `console.error`. */
@@ -250,6 +251,8 @@ function sameDeclaration(a: Submission, b: Submission): boolean {
 }
 
 type HostMessage =
+  | { readonly type: 'rows'; readonly index: number; readonly rows: unknown[] }
+  | { readonly type: 'discardRows' }
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
   | ({ readonly type: 'submit'; readonly id: number; readonly sources?: readonly SentSource[] } & Submission)
   | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints; readonly interrupt?: Int32Array }
@@ -500,7 +503,9 @@ export function createWorkerSession(
   let confirmed: SentVersions = new Map();
   let confirmedRefs: SnapshotRefs | undefined;
   const sentSources: KnownSources = new Map();
-  let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
+  type Deferred = Array<Extract<HostMessage, { id: number }>>;
+  let duringCommit: Deferred | undefined;
+  let duringTransfer: Deferred | undefined;
   // Protect the first frame of each revision so a fast drag cannot starve the
   // display. A refresh of an already shown revision can yield to new input.
   const drawing = new Set<number>();
@@ -512,28 +517,72 @@ export function createWorkerSession(
   let latestRevision = 0;
   let displayed: WorkerPresentedMap | undefined;
 
-  function send(payload: HostMessage) {
-    // A submit inside commit must reach the worker after the presentation.
-    // Capture even these reentrant calls synchronously, before user code can mutate them.
-    if (duringCommit && 'id' in payload) {
-      duringCommit.push(payload.type === 'submit' ? cloneSubmission(payload) : withPlain(payload, value => structuredClone(value)));
-    } else {
-      let message = payload;
-      let sent: (() => void) | undefined;
-      if (payload.type === 'submit' && payload.detached) {
-        const { detached, ...rest } = payload;
-        const encoded = encodeSources(sentSources, rest.snapshot, detached, rest.reuse);
-        message = { ...rest, sources: encoded.sources };
-        sent = encoded.sent;
-      }
-      withPlain(message, value => endpoint.postMessage(wrap(value)));
-      sent?.();
-      // Signal only after a successful post. A failed clone must leave the
-      // active draw alone. The worker still validates every submission.
-      if (payload.type === 'submit' || payload.type === 'dispose') {
-        for (const flag of interrupts.values()) Atomics.store(flag, 0, 1);
+  function post(message: HostMessage, sent?: () => void) {
+    withPlain(message, value => endpoint.postMessage(wrap(value)));
+    sent?.();
+    // A failed clone must leave the active draw alone.
+    if (message.type === 'submit' || message.type === 'dispose') {
+      for (const flag of interrupts.values()) Atomics.store(flag, 0, 1);
+    }
+  }
+
+  // Only the final submit changes the source history on either end. Yield between
+  // posts so cloning one large collection doesn't block input for a whole frame.
+  function postRows(
+    message: Extract<HostMessage, { type: 'submit' }>, batches: Map<number, unknown[]>, sent: () => void,
+  ) {
+    // Schedule ordinary tasks so input and timers can run between chunks.
+    const { port1, port2 } = new MessageChannel();
+    const nextTask = () => new Promise<void>(resolve => {
+      port1.onmessage = () => resolve();
+      port2.postMessage(null);
+    });
+    const deferred: Deferred = [];
+    duringTransfer = deferred;
+    void transfer();
+
+    async function transfer() {
+      try {
+        const size = 1024;
+        for (const [index, rows] of batches) {
+          for (let i = 0; i < rows.length; i += size) {
+            if (disposed) return;
+            post({ type: 'rows', index, rows: rows.slice(i, i + size) });
+            await nextTask();
+          }
+        }
+        if (!disposed) post(message, sent);
+      } catch (error) {
+        pending.get(message.id)?.reject(error);
+        pending.delete(message.id);
+        if (!disposed) {
+          try { post({ type: 'discardRows' }); } catch { /* endpoint already closed */ }
+        }
+      } finally {
+        port1.close();
+        port2.close();
+        duringTransfer = undefined;
+        flushDeferred(deferred);
       }
     }
+  }
+
+  function send(payload: HostMessage) {
+    // Preserve submit/render order. Resource replies and displayed-frame queries
+    // can still make progress while a new declaration is being sent.
+    const deferred = duringCommit ?? (payload.type === 'submit' || payload.type === 'render'
+      || payload.type === 'retryFailed' ? duringTransfer : undefined);
+    if (deferred && 'id' in payload) {
+      deferred.push(payload.type === 'submit' ? cloneSubmission(payload) : withPlain(payload, value => structuredClone(value)));
+    } else if (payload.type === 'submit' && payload.detached) {
+      const { detached, ...rest } = payload;
+      const { sources, batches, sent } = encodeSources(sentSources, rest.snapshot, detached, rest.reuse);
+      if (batches) {
+        // The view, unlike the detached immutable sources, can change after submit returns.
+        const view = withPlain(rest.snapshot.view, value => structuredClone(value));
+        postRows({ ...rest, snapshot: { ...rest.snapshot, view }, sources }, batches, sent);
+      } else post({ ...rest, sources }, sent);
+    } else post(payload);
   }
 
   function holdSubmission(message: Submission) {
@@ -838,9 +887,7 @@ export function createWorkerSession(
     }
   }
 
-  function flushDeferred() {
-    const deferred = duringCommit!;
-    duringCommit = undefined;
+  function flushDeferred(deferred: Deferred) {
     if (disposed) return;
     for (const message of deferred) {
       try {
@@ -873,7 +920,9 @@ export function createWorkerSession(
         displayed = makePresented(frame, meta.camera);
         canYield = true;
       } finally {
-        flushDeferred();
+        const deferred = duringCommit;
+        duringCommit = undefined;
+        flushDeferred(deferred);
         endDraw();
       }
       notifyAll(observers, displayed);
@@ -978,6 +1027,7 @@ export function serveWorkerSession(
   let unsubscribe: (() => void) | undefined;
   let lastAccepted: MapSnapshot | undefined;
   const receivedSources: KnownSources = new Map();
+  const batches = new Map<number, unknown[]>();
 
   function send(payload: WorkerMessage, transfers?: Transferable[]) {
     if (disposed) return;
@@ -1032,6 +1082,7 @@ export function serveWorkerSession(
     session = undefined;
     lastAccepted = undefined;
     receivedSources.clear();
+    batches.clear();
   }
 
   function onMessage(event: MessageEvent) {
@@ -1039,6 +1090,15 @@ export function serveWorkerSession(
     const msg = unwrap<HostMessage>(event.data);
     if (!msg) return;
     switch (msg.type) {
+      case 'rows': {
+        let rows = batches.get(msg.index);
+        if (!rows) batches.set(msg.index, rows = []);
+        for (const row of msg.rows) rows.push(row);
+        return;
+      }
+      case 'discardRows':
+        batches.clear();
+        return;
       case 'init':
         ensureSession(msg.hasHostLoader);
         return;
@@ -1068,7 +1128,8 @@ export function serveWorkerSession(
           return;
         }
         let snapshot = msg.snapshot as MapSnapshot;
-        if (msg.sources) attachSources(receivedSources, snapshot, msg.sources, msg.reuse);
+        if (msg.sources) attachSources(receivedSources, snapshot, msg.sources, msg.reuse, batches);
+        batches.clear();
         if (msg.reuse?.length && lastAccepted) {
           const merged: Record<string, unknown> = { ...snapshot };
           for (const field of msg.reuse) {

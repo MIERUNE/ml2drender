@@ -37,12 +37,14 @@ fn collision_grid_follows_bucket_retention() {
     r.set_keep_buckets(false);
     for _ in 0..3 {
         assert!(r.render().unwrap() == reference);
-        assert!(r.collision.borrow().is_none());
+        assert!(r.collision.borrow().is_none() && r.last_placement.borrow().is_none());
         r.trim_tiles(false);
     }
     r.set_keep_buckets(true);
     assert!(r.render().unwrap() == reference);
-    assert!(r.collision.borrow().is_some());
+    assert!(r.collision.borrow().is_some() && r.last_placement.borrow().is_some());
+    r.trim_tiles(false);
+    assert!(r.last_placement.borrow().is_none());
 }
 
 #[test]
@@ -338,5 +340,38 @@ fn switching_line_breaking_matches_a_fresh_renderer() {
     ] {
         r.set_line_breaking(mode);
         assert!(r.render().unwrap() == *expected, "{mode:?}");
+    }
+}
+
+#[test]
+fn wide_inline_images_on_lines_collide_up_to_their_edges() {
+    use serde_json::json;
+    // A 200 px wide image on a line, on top of 4 px icons. Icons under the image have no room.
+    let icons_drawn = |anchor: &str, east_to_west: bool| {
+        let line = if east_to_west { [[170, 0], [-170, 0]] } else { [[-170, 0], [170, 0]] };
+        let at = [-230, -190, -90, -20, 20, 90, 190, 230];
+        let icons: Vec<J> = at
+            .iter()
+            .map(|&x| json!({"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[x as f64 * 360. / 512., 0]}}))
+            .collect();
+        let style = json!({"version":8,
+            "sources":{
+                "icons":{"type":"geojson","data":{"type":"FeatureCollection","features":icons}},
+                "line":{"type":"geojson","data":{"type":"LineString","coordinates":line}}},
+            "layers":[
+                {"id":"icons","type":"symbol","source":"icons","layout":{"icon-image":"dot"}},
+                {"id":"wide","type":"symbol","source":"line","paint":{"text-opacity":0.01},
+                    "layout":{"symbol-placement":"line-center","text-field":["format",["image","wide"],{}],"text-anchor":anchor}}]});
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+        r.add_image("dot", &encode_png(&[255, 0, 0, 255].repeat(16), 4, 4).unwrap(), 1., false).unwrap();
+        r.add_image("wide", &encode_png(&[0, 0, 255, 255].repeat(200 * 16), 200, 16).unwrap(), 1., false).unwrap();
+        let pixels = r.render().unwrap();
+        at.into_iter().filter(|x| pixels[((256 * 512 + 256 + x) * 4) as usize] > 128).collect::<Vec<i32>>()
+    };
+    for east_to_west in [false, true] {
+        assert_eq!(icons_drawn("center", east_to_west), [-230, -190, 190, 230]);
+        // Kept upright, the image starts at its anchor and covers 200 px to the right.
+        assert_eq!(icons_drawn("left", east_to_west), [-230, -190, -90, -20, 230]);
+        assert_eq!(icons_drawn("right", east_to_west), [-230, 20, 90, 190, 230]);
     }
 }

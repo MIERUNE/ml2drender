@@ -1,0 +1,1262 @@
+import { Core, Hits, loadCore, type Frame, type View } from '../src/core.ts';
+import { Executor } from '../src/executor.ts';
+import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Shape } from '../src/scene.ts';
+
+import { label, labelStyle, points } from '../src/labels.ts';
+import { answer } from './tiles.ts';
+
+const wasm = await loadCore('/ml2drender_wasm.wasm');
+const gpu = async () => Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement);
+
+/** `line` alone draws open lines. */
+const features = (count: number, layers: Layers = 'fill'): Shape[] => layers === 'line' || layers === 'dash' ? parcels(count).map(open) : parcels(count);
+const middle = (x?: number, y?: number, layers: Layers = 'fill'): Shape => layers === 'line' || layers === 'dash' ? open(polygon(x, y)) : polygon(x, y);
+
+/** Where the parcels and their overlaps are, and where the dragged corner was and goes. */
+const PROBES = [[170, 170], [230, 230], [255, 255], [270, 280], [310, 260], [325, 295], [380, 340], [290, 330], [350, 230], [20, 20],
+  [330, 300], [340, 310], [355, 235], [270, 310]] as const;
+
+/** Around the label that moves, and others in the view. */
+const LABEL_PROBES = [[250, 260], [262, 251], [250, 275], [262, 270], [100, 100], [130, 300], [300, 300], [400, 200], [20, 480], [350, 256]] as const;
+type LabelKind = 'still' | 'pan' | 'drag' | 'zoom' | 'move' | 'rename' | 'color' | 'opacity';
+type Kind = 'move' | 'vertex' | 'pan' | 'recolor' | 'palette' | 'ramp' | 'plain' | 'hover' | 'width' | 'widths' | 'apart' | 'look' | 'grab';
+/** Pixels that differ by more than one step of a channel, and by more than eight. */
+interface Difference { pixels: number; far: number; max: number; hits: boolean }
+
+/** Compare what is on screen with a fresh CPU render of the same scene. */
+async function compare(executor: Executor, parcels: Shape[], camera: View, layers?: Layers): Promise<Difference> {
+  executor.redraw();
+  const actual = await executor.pixels();
+  const core = new Core(wasm, style(parcels, false, layers), camera);
+  const result = difference(actual, executor, core.render());
+  core.free();
+  return result;
+}
+
+/** Compare pixels and hits with a render that this frees. */
+function difference(actual: Uint8Array, executor: Executor, fresh: Frame, probes: readonly (readonly [number, number])[] = PROBES): Difference {
+  let pixels = 0, far = 0, max = 0;
+  for (let i = 0; i < actual.length; i += 4) {
+    // The CPU gives colors without their alpha.
+    const alpha = fresh.bytes[i + 3]!;
+    const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(actual[i + k]! - fresh.bytes[i + k]! * (k < 3 ? alpha / 255 : 1))));
+    if (d > (alpha < 255 ? 2 : 1)) pixels++;
+    if (d > 8) far++;
+    max = Math.max(max, d);
+  }
+  const hits = probes.every(([x, y]) => executor.hits(x, y).join() === fresh.hits.at(x, y).join());
+  fresh.hits.free();
+  return { pixels, far, max, hits };
+}
+
+const all = (list: Shape[], ...changed: Shape[]) => list.map(f => changed.find(c => c.id === f.id) ?? f);
+/** One parcel in the background, recognizably changed. */
+const other = (list: Shape[]): Shape => {
+  const f = list[0]!;
+  const points = [[10, 10], [60, 10], [60, 60], [10, 60], [10, 10]].map(([x, y]) => toLngLat(x!, y!));
+  return { ...f, geometry: { type: 'Polygon', coordinates: [points] } };
+};
+
+type Step = { name?: string; view?: Partial<View>; paint?: [string, unknown]; layout?: [string, unknown]; missing?: (z: number, x: number, y: number) => boolean };
+const TILES = { tiles: ['https://local/KIND/{z}/{x}/{y}'], minzoom: 0, maxzoom: 14 };
+const source = (kind: string, type: string, more = {}) => ({ ...TILES, tiles: [TILES.tiles[0]!.replace('KIND', kind)], type, ...more });
+const corners = (...at: [number, number][]) => ({ type: 'image', url: 'https://local/picture', coordinates: at.map(p => toLngLat(...p)) });
+/** The tiles in one quarter of the view at zoom 12, whatever their size. */
+const NONE = () => false;
+const ONE = (z: number, x: number, y: number) => z >= 12 && [x, y].every(v => (v >> z - 12) % 2 === 0);
+const turns: Step[] = [{ view: { bearing: 25 } }, { view: { bearing: -100, zoom: 12.3 } }, { view: { bearing: 0, zoom: 12 } }];
+const mixed: Step[] = [{ name: 'a parent', missing: ONE }, { name: 'a turned parent', view: { bearing: 25 } }, { name: 'far', view: { bearing: 0, zoom: 11.6 } }];
+const by = (from: unknown, to: unknown, input: unknown = ['get', 'kind']) => ['interpolate', ['linear'], input, 0, from, 2, to];
+
+const byId = (a: unknown, b: unknown, c: unknown) => ['match', ['%', ['id'], 3], 0, a, 1, b, c];
+const ramp = (how: unknown[], ...stops: unknown[]) => [...how, ...stops];
+/** Lines through several tiles, with sharp turns. */
+const wires = () => Array.from({ length: 6 }, (_, i) => ({ type: 'Feature', id: i, properties: { kind: i % 3 }, geometry: { type: 'LineString',
+  coordinates: [[-300, 40 + i * 70], [180 + i * 11, 20 + i * 83], [260 - i * 7, 330 - i * 21], [900, 60 + i * 65]].map(([x, y]) => toLngLat(x!, y!)) } }));
+
+/** The layer that each case is about, its source, and what changes. */
+const blends = (type: string): Step[] => ['multiply', 'plus-lighter', 'screen', 'overlay', 'hard-light', 'difference', 'exclusion', 'darken', 'lighten', 'soft-light',
+  'color-dodge', 'color-burn', 'hue', 'saturation', 'color', 'luminosity'].map(blend => ({ paint: [`${type}-layer-blend`, blend] }));
+
+const CASES = {
+  raster: [{ type: 'raster' }, source('photo', 'raster', { tileSize: 256 }), [
+    { view: { zoom: 12.4 } }, { view: { zoom: 11.6, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, { paint: ['raster-opacity', 0.6] }, { paint: ['raster-hue-rotate', 70] },
+    { paint: ['raster-saturation', -0.5] }, { paint: ['raster-saturation', 0.5] }, { paint: ['raster-contrast', 0.3] },
+    { paint: ['raster-brightness-min', 0.2] }, { paint: ['raster-resampling', 'nearest'] }, { view: { zoom: 12.3 } }, ...turns, ...mixed]],
+  image: [{ type: 'raster' }, corners([80, 90], [400, 60], [430, 350], [110, 380]), [
+    { view: { zoom: 11 } }, { view: { zoom: 9 } }, { view: { zoom: 12.5 } }, { paint: ['raster-opacity', 0.5] }, ...turns]],
+  'image in perspective': [{ type: 'raster' }, corners([150, 90], [340, 100], [450, 400], [60, 350]), [{ view: { zoom: 11 } }, ...turns]],
+  hillshade: [{ type: 'hillshade' }, source('hills', 'raster-dem', { tileSize: 256 }), [
+    { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['hillshade-exaggeration', 0.8] },
+    ...['basic', 'combined', 'igor', 'multidirectional'].map(m => ({ paint: ['hillshade-method', m] }) as Step),
+    { paint: ['hillshade-illumination-direction', [270, 315, 0, 45]] }, { paint: ['hillshade-highlight-color', ['#fff', '#fc8', '#8cf', '#f8f']] },
+    { paint: ['hillshade-method', 'standard'] }, { paint: ['hillshade-accent-color', '#804'] }, ...turns, ...mixed]],
+  'color relief': [{ type: 'color-relief', paint: { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], 100, '#036', 300, '#6a4', 500, '#fc8', 700, '#fff'] } },
+    source('hills', 'raster-dem', { tileSize: 256 }), [
+      { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['color-relief-opacity', 0.5] }, ...turns, ...mixed]],
+  heatmap: [{ type: 'heatmap', paint: { 'heatmap-radius': 25 } }, { type: 'geojson', data: { type: 'FeatureCollection', features: points(900) } }, [
+    { paint: ['heatmap-intensity', 0.5] }, { paint: ['heatmap-weight', by(0, 1.5)] }, { paint: ['heatmap-radius', by(8, 40)] },
+    { paint: ['heatmap-opacity', 0.7] }, { paint: ['heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, '#ffd', 0.4, '#f80', 1, '#400']] },
+    { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns]],
+  fill: [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]), 'fill-opacity': 0.5 } }, source('squares', 'vector'), [
+    ...turns, { paint: ['fill-opacity', 1] }, { paint: ['fill-outline-color', '#000'] }, ...turns, ...mixed,
+    { paint: ['fill-rounded-corner-distance', 40] }, { view: { bearing: 30, zoom: 12.4 } }]],
+  line: [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-color': by('#f00', '#00f', ['%', ['id'], 3]), 'line-width': 6, 'line-opacity': 0.5 } }, source('squares', 'vector'), [
+    ...turns, { paint: ['line-offset', 5] }, { paint: ['line-translate', [6, 3]] }, ...turns, ...mixed, { view: { zoom: 12 } },
+    { paint: ['line-dasharray', ['literal', [2, 1]]] }, ...turns]],
+  'fill pattern': [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-pattern': 'dot', 'fill-opacity': 0.8 } }, source('squares', 'vector'), [
+    { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns, { paint: ['fill-pattern', 'mark'] }, { paint: ['fill-color', '#00f'] }, ...turns,
+    { paint: ['fill-outline-color', '#a00'] }, { paint: ['fill-pattern', byId('dot', 'mark', 'none')] }, { paint: ['fill-color', by('#f00', '#00f', ['%', ['id'], 3])] },
+    { paint: ['fill-opacity', by(0.4, 1, ['%', ['id'], 3])] }, ...turns, { paint: ['fill-outline-color', undefined] }, { paint: ['fill-antialias', false] }, ...mixed]],
+  'line pattern': [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-pattern': 'dot', 'line-width': 12 } }, source('squares', 'vector'), [
+    { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns, { paint: ['line-opacity', 0.5] }, { paint: ['line-pattern', byId('dot', 'mark', 'none')] },
+    { paint: ['line-width', by(5, 16, ['%', ['id'], 3])] }, { paint: ['line-offset', 5] }, { paint: ['line-gap-width', 6] }, ...turns, ...mixed]],
+  'dashes by feature': [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-dasharray': byId(['literal', [2, 1]], ['literal', [4, 1, 1, 1]], ['literal', [1, 0]]), 'line-width': 6 } },
+    source('squares', 'vector'), [{ view: { zoom: 12.4 } }, { paint: ['line-width', by(3, 9, ['%', ['id'], 3])] }, { layout: ['line-cap', 'round'] }, ...turns, { paint: ['line-dasharray', byId(['literal', [0, 0]], ['literal', [4, 1, 1, 1]], ['literal', [1, 0]])] }, { paint: ['line-dasharray', ['literal', [1, 2]]] },
+      { paint: ['line-dasharray', ['step', ['zoom'], ['literal', [3, 1]], 12, ['literal', [1, 1]]]] }, { view: { zoom: 11.6 } }]],
+  gradient: [{ type: 'line', layout: { 'line-miter-limit': 100 }, paint: { 'line-gradient': ramp(['interpolate', ['linear'], ['line-progress']], 0, '#f00', 0.5, '#0f0', 1, '#00f'), 'line-width': 8 } },
+    { type: 'geojson', lineMetrics: true, data: { type: 'FeatureCollection', features: wires() } }, [
+      { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['line-opacity', by(0.3, 1)] }, ...turns, { paint: ['line-gradient', ['step', ['line-progress'], '#f00', 0.3, '#0a0', 0.7, 'rgba(0,0,255,0.5)']] },
+      { view: { zoom: 13 } }, { view: { zoom: 12 } }, { paint: ['line-width', by(4, 12)] }, { paint: ['line-dasharray', ['literal', [2, 1]]] }, { paint: ['line-dasharray', byId(['literal', [2, 1]], ['literal', [1, 1]], ['literal', [4, 2]])] }, ...turns]],
+  'background pattern': [{ type: 'background', paint: { 'background-pattern': 'dot' } }, null, [
+    { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, { paint: ['background-opacity', 0.5] }, ...turns, { paint: ['background-pattern', 'mark'] }, { view: { zoom: 1, center: [139, 75] } }, { view: { bearing: 30 } }]],
+  'end of the world': [{ type: 'background', paint: { 'background-color': '#48c' } }, null, [
+    { view: { zoom: 1, center: [139, 75] } }, { view: { bearing: 30 } }, { paint: ['background-opacity', 0.5] }, { view: { zoom: 0.5, bearing: -100, center: [139, 0] } }]],
+  'fill as a whole': [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#0c4', ['%', ['id'], 3]), 'fill-opacity': 0.8, 'fill-outline-color': '#024', 'fill-layer-opacity': 0.5 } }, source('squares', 'vector'), [
+    ...turns, ...blends('fill'), { paint: ['fill-layer-opacity', 1] }, { paint: ['fill-layer-blend', undefined] }, { paint: ['fill-layer-opacity', ['interpolate', ['linear'], ['zoom'], 12, 0.2, 13, 0.7]] }, { view: { zoom: 12.4, pixelRatio: 2 } }]],
+  'line as a whole': [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-color': by('#f00', '#0c4', ['%', ['id'], 3]), 'line-width': 9, 'line-layer-opacity': 0.5 } }, source('squares', 'vector'), [
+    ...turns, ...blends('line')]],
+  'raster as a whole': [{ type: 'raster' }, source('photo', 'raster', { tileSize: 256 }), [...blends('raster'), ...turns]],
+  // Without a background.
+  'see through': [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#0c4', ['%', ['id'], 3]), 'fill-opacity': 0.8, 'fill-layer-opacity': 0.7 } }, source('squares', 'vector'), blends('fill')],
+} satisfies Record<string, [object, object | null, Step[]]>;
+
+/** Frames after a change at a time in milliseconds. */
+const after = (start: number, change: Step & { late?: boolean }) => [{ at: start, ...change }, ...[70, 150, 230, 400].map(ms => ({ at: start + ms, ...(change.late && { late: ms < 200 }) }))];
+const squares = { data: source('squares', 'vector') };
+const dots = { data: { type: 'geojson', data: { type: 'FeatureCollection', features: points(400) } } };
+const ANIMATIONS = {
+  labels: [[{ id: 'labels', type: 'symbol', source: 'data', layout: { 'text-field': ['get', 'name'], 'text-font': ['Test Font'], 'text-size': 14, 'icon-image': 'dot', 'text-anchor': 'top', 'text-offset': [0, 0.6] },
+    paint: { 'text-color': '#024', 'text-halo-color': '#fff', 'text-halo-width': 1.5 } }], dots, [
+    ...after(1000, { view: { zoom: 12.6 } }), ...after(2000, { view: { zoom: 11.7 } }), ...after(3000, { view: { center: [139.02, 35.01] } }), ...after(4000, { paint: ['text-color', '#f00'] })]],
+  raster: [[{ id: 'layer', type: 'raster', source: 'data' }], { data: source('photo', 'raster', { tileSize: 256 }) }, [
+    ...after(1000, { view: { zoom: 13 } }), ...after(2000, { view: { zoom: 12 } }), ...after(3000, { view: { zoom: 13.2 }, late: true })]],
+  fill: [[{ id: 'layer', type: 'fill', source: 'data', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]) } }], squares, [
+    ...after(1000, { paint: ['fill-color', '#0a0'] }), ...after(2000, { paint: ['fill-opacity', by(0.2, 1, ['%', ['id'], 3])] }), ...after(3000, { paint: ['fill-outline-color', '#000'] }),
+    ...after(4000, { paint: ['fill-translate', [20, 10]] }), ...after(5000, { paint: ['fill-layer-opacity', 0.3] }), ...after(6000, { paint: ['fill-outline-color', undefined] }), ...after(7000, { view: { zoom: 13 }, late: true })]],
+  line: [[{ id: 'layer', type: 'line', source: 'data', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-width': 4 } }], squares, [
+    ...after(1000, { paint: ['line-width', 12] }), ...after(2000, { paint: ['line-color', by('#f00', '#00f', ['%', ['id'], 3])] }), ...after(3000, { paint: ['line-dasharray', ['literal', [2, 1]]] }),
+    ...after(4000, { paint: ['line-width', by(4, 9, ['%', ['id'], 3])] })]],
+  circle: [[{ id: 'layer', type: 'circle', source: 'data', paint: { 'circle-radius': 8 } }], dots, [
+    ...after(1000, { paint: ['circle-radius', by(4, 12)] }), ...after(2000, { paint: ['circle-stroke-width', 4] }), ...after(3000, { paint: ['circle-color', '#f00'] }), ...after(4000, { paint: ['circle-stroke-width', undefined] })]],
+  heatmap: [[{ id: 'layer', type: 'heatmap', source: 'data', paint: { 'heatmap-radius': 30 } }], dots, [
+    ...after(1000, { paint: ['heatmap-radius', by(10, 40)] }), ...after(2000, { paint: ['heatmap-intensity', 0.5] })]],
+  background: [[{ id: 'layer', type: 'background', paint: { 'background-color': '#f00' } }], {}, after(1000, { paint: ['background-color', '#00f'] })],
+} satisfies Record<string, [object[], object, (Step & { at: number; late?: boolean })[]]>;
+
+const tests = {
+  /** Change a layer between two others, and compare each state with the CPU. */
+  async layer(name: keyof typeof CASES, count?: number) {
+    const [layer, data, steps] = CASES[name] as unknown as [{ paint?: Record<string, unknown>; layout?: Record<string, unknown> }, object | null, Step[]];
+    const doc = {
+      version: 8,
+      sources: { ...(data && { data }), areas: { type: 'geojson', data: { type: 'FeatureCollection', features: features(20) } } },
+      layers: [
+        { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } },
+        { id: 'below', type: 'fill', source: 'areas', paint: { 'fill-antialias': false, 'fill-color': '#fc8', 'fill-opacity': 0.5 } },
+        { paint: {}, layout: {}, ...structuredClone(layer), id: 'layer', ...(data && { source: 'data' }) },
+        // The CPU draws thin lines with approximate edges, but not with such miters.
+        { id: 'above', type: 'line', source: 'areas', layout: { 'line-miter-limit': 100 }, paint: { 'line-color': '#8cf', 'line-width': 5 } },
+      ],
+    };
+    if (name === 'see through') doc.layers.shift();
+    const own = doc.layers.find(l => l.id === 'layer') as unknown as Record<'paint' | 'layout', Record<string, unknown>>;
+    let camera = view(), missing: Parameters<typeof answer>[0] = NONE;
+    const start = (layers = doc.layers) => new Core(wasm, { ...doc, layers }, camera).supply().provide(answer(missing));
+    let core = start();
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; shown: number; skipped: string })[] = [];
+    for (const step of [{ name: 'first' }, ...steps, { name: 'again' }].slice(0, count) as Step[]) {
+      const kind = step.paint ? 'paint' : 'layout';
+      const change = step[kind];
+      if (step.missing) {
+        missing = step.missing;
+        core.free();
+        core = start();
+        executor.reset();
+      }
+      executor.change(core, () => {
+        if (change) core.edit([{ type: kind, id: 'layer', property: change[0], value: change[1] ?? null }]);
+        if (step.view) core.setView(camera = { ...camera, ...step.view });
+        core.supply().provide(answer(missing));
+      });
+      if (change?.[1] === undefined) delete own[kind][change?.[0] ?? ''];
+      else own[kind][change[0]] = change[1];
+      const { uploaded, skipped } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = start(), without = start(doc.layers.filter(l => l.id !== 'layer'));
+      const result = difference(actual, executor, fresh.render());
+      const { pixels: shown } = difference(actual, executor, without.render());
+      fresh.free();
+      without.free();
+      out.push({ name: step.name ?? JSON.stringify(step), uploaded, ...result, shown, skipped: JSON.stringify(skipped) });
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
+  /** Two renderers follow the same steps in time, one on each side. */
+  async animation(name: keyof typeof ANIMATIONS) {
+    const [layers, sources, steps] = ANIMATIONS[name] as unknown as [{ id: string }[], object, (Step & { at: number; late?: boolean })[]];
+    const doc = { ...labelStyle(points(1), {}, {}), sources, layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } }, ...layers] };
+    let camera = view();
+    const cores = [0, 1].map(() => new Core(wasm, doc, camera).supply().provide(answer(NONE))) as [Core, Core];
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; moved: number; pending: boolean; skipped: string })[] = [];
+    let last: Frame | undefined;
+    for (const step of [{ at: 0 }, ...steps] as (Step & { at: number; late?: boolean })[]) {
+      if (step.view) camera = { ...camera, ...step.view };
+      for (const core of cores) {
+        if (step.paint) core.edit([{ type: 'paint', id: layers.at(-1)!.id, property: step.paint[0], value: step.paint[1] ?? null }]);
+        if (step.view) core.setView(camera);
+        if (!step.late) core.supply().provide(answer(NONE));
+      }
+      executor.prepare(cores[0].gpuFrameAt(step.at));
+      executor.present();
+      const { uploaded, skipped, pending } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const frame = cores[1].renderAt(step.at);
+      const moved = last ? difference(frame.bytes, executor, { bytes: last.bytes, hits: new Hits(wasm, 0) }, []).pixels : 0;
+      last = { bytes: frame.bytes, hits: new Hits(wasm, 0) };
+      out.push({ name: JSON.stringify(step), uploaded, ...difference(actual, executor, frame), moved, pending, skipped: JSON.stringify(skipped) });
+    }
+    cores.forEach(core => core.free());
+    executor.destroy();
+    return out;
+  },
+
+  async adapter() {
+    const { vendor, architecture } = (await gpu()).info;
+    return `${vendor} ${architecture}`;
+  },
+
+  async drag(count: number, sorted: boolean, layers: Layers) {
+    const scene = features(count, layers);
+    const core = new Core(wasm, style(scene, sorted, layers), view());
+    const executor = await gpu();
+    const steps: (Difference & { uploaded: number; stale: Difference; top: number[]; corner: number[] })[] = [];
+    let last = scene.slice(0, -3);
+    const show = async (parcels: Shape[], x = 330, y = 300) => {
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const { uploaded } = executor;
+      const now = await compare(executor, parcels, view(), layers);
+      // A control: the previous scene must be told apart.
+      steps.push({ ...now, uploaded, stale: await compare(executor, last, view(), layers), top: executor.hits(325, 295),
+        corner: executor.hits(x, y) });
+      last = parcels;
+    };
+    await show(scene);
+    for (const [x, y] of [[340, 310], [355, 235], [270, 310], [330, 300]] as const) {
+      const moved = middle(x, y, layers);
+      core.edit([replace(moved)]);
+      await show(all(scene, moved), x, y);
+    }
+    return steps;
+  },
+
+  /** A frame that was prepared but not shown must change neither pixels nor hits. */
+  async delayed() {
+    const scene = features(2000);
+    const core = new Core(wasm, style(scene), view());
+    const executor = await gpu();
+    executor.prepare(core.gpuFrame());
+    executor.present();
+    // Nobody has asked for the hits of the shown frame when the edit comes.
+    core.setView(view(37));
+    executor.prepare(core.gpuFrame());
+    executor.present();
+    const before = middle(355, 235), after = middle(270, 310);
+    core.edit([replace(before)]);
+    executor.prepare(core.gpuFrame());
+    const held = await compare(executor, scene, view(37));
+    core.edit([replace(after)]);
+    executor.prepare(core.gpuFrame());
+    executor.present();
+    return { held, shown: await compare(executor, all(scene, after), view(37)) };
+  },
+
+  async cancelAndReject() {
+    const scene = features(2000);
+    const core = new Core(wasm, style(scene), view());
+    const executor = await gpu();
+    const show = () => { executor.prepare(core.gpuFrame()); executor.present(); return executor.uploaded; };
+    show();
+    core.edit([replace(middle(355, 235))]);
+    show();
+    const kept = other(scene);
+    core.edit([replace(kept)]);
+    show();
+    core.edit([replace(middle())]);
+    show();
+    const cancelled = await compare(executor, all(scene, kept), view());
+    let message = '';
+    try {
+      core.edit([replace(middle(270, 310)), { type: 'paint', id: 'missing', property: 'fill-opacity', value: 1 }]);
+    } catch (error) { message = String(error); }
+    const uploaded = show();
+    return { cancelled, rejected: await compare(executor, all(scene, kept), view()), message, uploaded };
+  },
+
+  /** Change the paint of fills with an outline, and drag a corner. */
+  async outline(count: number) {
+    const scene = features(count);
+    // A hole, and a part apart from it.
+    const ring = (x: number, y: number, r: number, turn = false) => {
+      const points = [[x - r, y - r], [x + r, y - r * 0.8], [x + r, y + r], [x - r * 0.9, y + r], [x - r, y - r]].map(([x, y]) => toLngLat(x!, y!));
+      return turn ? points.reverse() : points;
+    };
+    scene.push({ type: 'Feature', id: 4, properties: { key: 4 }, geometry: { type: 'MultiPolygon',
+      coordinates: [[ring(110, 400, 60), ring(110, 400, 30, true)], [ring(430, 110, 40)]] } } as unknown as Shape);
+    const doc = style(scene);
+    const paint = doc.layers[1]!.paint as Record<string, unknown>;
+    delete paint['fill-antialias'];
+    let camera = view();
+    const core = new Core(wasm, doc, camera);
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; outline: number })[] = [];
+    const check = async (name: string) => {
+      const { uploaded } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera);
+      const result = difference(actual, executor, fresh.render());
+      fresh.free();
+      // A control: how many pixels the outline changes.
+      const plain = new Core(wasm, { ...doc, layers: doc.layers.map(l => l.type === 'fill' ? { ...l, paint: { ...l.paint, 'fill-antialias': false } } : l) }, camera);
+      const without = difference(actual, executor, plain.render());
+      plain.free();
+      out.push({ name, uploaded, ...result, outline: without.pixels });
+    };
+    executor.change(core, () => {});
+    await check('first');
+    for (const [property, value] of [
+      ['fill-antialias', false], ['fill-antialias', true], ['fill-opacity', 1], ['fill-outline-color', '#000'],
+      ['fill-outline-color', ['match', ['id'], 1, '#fff', '#00f']], ['fill-opacity', 0.4], ['fill-outline-color', null],
+      ['fill-color', '#377eb8'], ['fill-opacity', 1], ['fill-translate', [3.3, 1.7]], ['fill-opacity', 0.5],
+    ] as const) {
+      executor.change(core, () => core.edit([{ type: 'paint', id: 'parcels', property, value }]));
+      if (value === null) delete paint[property];
+      else paint[property] = value;
+      await check(`${property} ${JSON.stringify(value)}`);
+    }
+    for (const [x, y] of [[340, 310], [355.4, 235.2], [330, 300]] as const) {
+      executor.change(core, () => core.edit([replace(middle(x, y))]));
+      (doc.sources.parcels.data as { features: Shape[] }).features = all(scene, middle(x, y));
+      await check(`corner ${x} ${y}`);
+    }
+    for (const change of [{ center: [camera.center[0] + 0.001234, 0.0007] }, { zoom: 12.37 }, { zoom: 11.6, width: 400 }] as const) {
+      camera = { ...camera, ...change } as View;
+      executor.change(core, () => core.setView(camera));
+      await check(JSON.stringify(change));
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
+  /** Change dashed lines and the camera. */
+  async dashes(count: number, cap: 'butt' | 'round' | 'square') {
+    const scene = features(count, 'dash');
+    const doc = style(scene, false, 'dash');
+    const line = doc.layers.at(-1)! as unknown as { paint: Record<string, unknown>; layout: Record<string, unknown> };
+    line.layout['line-cap'] = cap;
+    let camera = view();
+    const core = new Core(wasm, doc, camera);
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; dashes: number })[] = [];
+    const check = async (name: string) => {
+      const { uploaded } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera);
+      const result = difference(actual, executor, fresh.render());
+      fresh.free();
+      // A control: how many pixels the dashes change.
+      const solid = new Core(wasm, { ...doc, layers: doc.layers.map(l => l.type === 'line' ? { ...l, paint: { ...l.paint, 'line-dasharray': null } } : l) }, camera);
+      const without = difference(actual, executor, solid.render());
+      solid.free();
+      out.push({ name, uploaded, ...result, dashes: without.pixels });
+    };
+    executor.change(core, () => {});
+    await check('first');
+    for (const [property, value] of [
+      ['line-dasharray', [1, 0.5, 3]], ['line-width', 9], ['line-offset', 4], ['line-gap-width', 5], ['line-gap-width', 0], ['line-offset', 0],
+      ['line-blur', 2], ['line-blur', 0], ['line-width', ['match', ['id'], 1, 2, 2, 14, 6]], ['line-dasharray', [2, 0]],
+      ['line-dasharray', null], ['line-dasharray', ['step', ['zoom'], ['literal', [4, 2]], 13, ['literal', [1, 1]]]],
+      ['line-width', ['interpolate', ['linear'], ['zoom'], 12, 5, 13, 12]],
+    ] as const) {
+      executor.change(core, () => core.edit([{ type: 'paint', id: 'lines', property, value }]));
+      line.paint[property] = value;
+      await check(`${property} ${JSON.stringify(value)}`);
+    }
+    for (const zoom of [12.37, 13.1, 11.6]) {
+      camera = { ...camera, zoom };
+      executor.change(core, () => core.setView(camera));
+      await check(`zoom ${zoom}`);
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
+  async terrainBlocks() {
+    const core = new Core(wasm, { version: 8, sources: {}, layers: [] }, view());
+    const executor = await gpu();
+    executor.setGroundLighting(1);
+    const columns = 76, rows = 67;
+    const [w, n] = toLngLat(-768, -768), [e, s] = toLngLat(1280, 1280);
+    const elevations = Float32Array.from({ length: columns * rows }, (_, k) =>
+      750 * Math.sin(k % columns) + (Math.floor(k / columns) === 40 ? 9500 : 0));
+    core.setTerrain({ bounds: [w, s, e, n], columns, rows, elevations });
+    const total = (columns - 1) * (rows - 1) * 6;
+    const cases = [];
+    for (const samples of [1, 4] as const) {
+      executor.setSceneSamples(samples);
+      for (const [pitch, bearing, pan] of [[0, 0, 0], [42, 27, 0], [60, 95, 280], [60, -135, 0], [0, 0, 2000]] as const) {
+        core.setView({ ...view(pan), pitch, bearing });
+        executor.prepare(core.gpuFrame());
+        executor.present();
+        const culled = await executor.pixels();
+        // Replay the identical index buffer without culling. A repeat
+        // frame contains only the header, so no payload needs to move.
+        const frame = core.gpuFrame();
+        const header = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4)));
+        const grid = header.draws[0];
+        const drawn = grid.pieces.reduce((sum: number, pair: number[]) => sum + pair[1]!, 0);
+        grid.pieces = [[0, total]];
+        const json = new TextEncoder().encode(JSON.stringify(header));
+        const bytes = new Uint8Array(4 + json.length);
+        new DataView(bytes.buffer).setUint32(0, json.length, true);
+        bytes.set(json, 4);
+        executor.prepare({ bytes, hits: frame.hits });
+        executor.present();
+        const all = await executor.pixels();
+        let max = 0, alpha = 0;
+        for (let i = 0; i < all.length; i++) {
+          const delta = Math.abs(all[i]! - culled[i]!);
+          if (i % 4 === 3) alpha = Math.max(alpha, delta);
+          else max = Math.max(max, delta);
+        }
+        cases.push({ pitch, bearing, pan, samples, drawn, total, max, alpha });
+      }
+    }
+    executor.destroy();
+    core.free();
+    return cases;
+  },
+
+  async residentGrid() {
+    const [west, north] = toLngLat(0, 0), [east, south] = toLngLat(512, 512);
+    const core = new Core(wasm, { version: 8, sources: {}, layers: [] }, view());
+    const executor = await gpu();
+    executor.setGroundLighting(1);
+    const grid = (columns: number, rows: number, peak: number) => {
+      const elevations = new Float32Array(columns * rows);
+      elevations[Math.floor(elevations.length / 2)] = peak;
+      core.setTerrain({ bounds: [west, south, east, north], columns, rows, elevations });
+    };
+    const states = [];
+    for (const stage of ['first', 'pitch', 'turn', 'pan', 'zoom', 'edit', 'resize', 'clear', 'restore']) {
+      if (stage === 'first' || stage === 'restore') grid(5, 3, 500);
+      if (stage === 'pitch') core.setView({ ...view(), pitch: 40 });
+      if (stage === 'turn') core.setView({ ...view(), pitch: 40, bearing: 33 });
+      if (stage === 'pan') core.setView({ ...view(25), pitch: 40, bearing: 33 });
+      if (stage === 'zoom') core.setView({ ...view(25), pitch: 40, bearing: 33, zoom: 12.25 });
+      if (stage === 'edit') grid(5, 3, 1500);
+      if (stage === 'resize') grid(3, 5, 1500);
+      if (stage === 'clear') {
+        core.setView(view());
+        core.setTerrain();
+      }
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const pixels = await executor.pixels();
+      states.push({ stage, uploaded: executor.uploaded, hash: pixels.reduce((a, b) => Math.imul(a, 31) + b | 0, 0) });
+    }
+    executor.destroy();
+    core.free();
+    return states;
+  },
+
+  async groundLighting(draped: boolean) {
+    // One ridge. The west slope faces the light, the east slope faces away.
+    const [west, north] = toLngLat(0, 0), [east, south] = toLngLat(512, 512);
+    const core = new Core(wasm, { version: 8, sources: {
+      road: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
+        geometry: { type: 'LineString', coordinates: [toLngLat(30, 256), toLngLat(482, 256)] } } },
+    }, layers: [
+      { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+      ...(draped ? [{ id: 'road', type: 'line', source: 'road',
+        paint: { 'line-color': '#808080', 'line-width': 40 } }] : []),
+    ] }, { ...view(), pitch: 25 });
+    const executor = await gpu();
+    core.setTerrain({ columns: 3, rows: 2, bounds: [west, south, east, north],
+      elevations: new Float32Array([0, 2500, 0, 0, 2500, 0]) });
+    executor.prepare(core.gpuFrame());
+    executor.present();
+    const sample = async () => {
+      const pixels = await executor.pixels();
+      const red = (x: number, y: number) => pixels[(y * 512 + x) * 4]!;
+      return { ground: [128, 192, 256, 320, 384].map(x => red(x, 196)),
+        east: red(320, 270), center: red(256, 256), passes: executor.groundPasses, hits: executor.hits(256, 256) };
+    };
+    const states = [await sample()];
+    for (const mix of [1, 0.5, 0]) {
+      executor.setGroundLighting(mix);
+      executor.redraw();
+      states.push(await sample());
+    }
+    const invalid = [-0.1, 1.01, NaN].every(value => {
+      try { executor.setGroundLighting(value); } catch (e) { return e instanceof RangeError; }
+      return false;
+    });
+    executor.destroy();
+    core.free();
+    return { states, invalid };
+  },
+
+  async tiltedMarks() {
+    // Looking east, points east of the center are up the screen. The tower
+    // covers one pin, even though its layer comes first in the style.
+    const doc = labelStyle([label(11, 336, 160, 'Park'), label(12, 336, 336, 'Hidden')], {
+      'text-allow-overlap': true, 'icon-allow-overlap': true,
+    });
+    const core = new Core(wasm, { ...doc, sources: { ...doc.sources,
+      tower: { type: 'geojson', data: { type: 'Feature', id: 13, properties: {}, geometry: {
+        type: 'Polygon', coordinates: [[[304,304],[368,304],[368,368],[304,368],[304,304]].map(([x,y]) => toLngLat(x!,y!))],
+      } } },
+    }, layers: [doc.layers[0],
+      { id: 'tower', type: 'fill-extrusion', source: 'tower',
+        paint: { 'fill-extrusion-color': '#0000ff', 'fill-extrusion-height': 600 } },
+      { id: 'marks', type: 'circle', source: 'points',
+        paint: { 'circle-color': '#ff0000', 'circle-radius': 14 } },
+      doc.layers[2],
+    ] }, view()).supply();
+    const executor = await gpu();
+    const [w,n] = toLngLat(0,0), [e,s] = toLngLat(512,512);
+    const out = [];
+    for (const stage of ['turn', 'retina', 'paint', 'ridge', 'reset']) {
+      const ratio = stage === 'turn' ? 1 : 2;
+      if (stage === 'turn' || stage === 'retina') core.setView({ ...view(), pitch: 45, bearing: 90, pixelRatio: ratio });
+      if (stage === 'paint') core.edit([{ type: 'paint', id: 'marks', property: 'circle-color', value: '#00ff00' }]);
+      if (stage === 'ridge' || stage === 'reset') core.setTerrain({
+        columns: 5, rows: 2, bounds: [w,s,e,n],
+        elevations: new Float32Array([0,1,0,0,0,0,1,0,0,0]).map(v => stage === 'ridge' ? v * 5000 : 0),
+      });
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const i = (512 * y * ratio + x) * ratio * 4;
+        return { color: [...rgba.slice(i, i + 4)], hits: executor.hits(x + 0.5 / ratio, y + 0.5 / ratio) };
+      };
+      out.push({ stage, skipped: executor.skipped, pin: at(167,203), ring: at(177,203), tower: at(331,203), text: at(167,212) });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
+  async drape(composite = false) {
+    const area = (id: number, x: number, y: number, w: number, h: number) => ({
+      type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(x,y), toLngLat(x+w,y), toLngLat(x+w,y+h), toLngLat(x,y+h), toLngLat(x,y)]] },
+    });
+    const source = (feature: object) => ({ type: 'geojson', data: feature });
+    const core = new Core(wasm, { version: 8, sources: {
+      park: source(area(1, 88, 118, 320, 116)),
+      road: source({ type: 'Feature', id: 2, properties: {}, geometry: {
+        type: 'LineString', coordinates: [toLngLat(90,176), toLngLat(405,176)] } }),
+      tower: source(area(3, 292, 168, 64, 68)),
+    }, layers: [
+      { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+      { id: 'park', type: 'fill', source: 'park', paint: { 'fill-color': '#00ff00' } },
+      { id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#ff0000', 'line-width': 14, 'line-layer-opacity': composite ? 0.5 : 1 } },
+      { id: 'tower', type: 'fill-extrusion', source: 'tower',
+        paint: { 'fill-extrusion-color': '#0000ff', 'fill-extrusion-height': 1000 } },
+    ] }, view());
+    const executor = await gpu();
+    if (composite) executor.setSceneSamples(4);
+    const [w,n] = toLngLat(0,0), [e,s] = toLngLat(512,512);
+    const out = [];
+    for (const stage of ['flat', 'tilt', 'slope', 'still', 'ridge', 'clear', 'paint', 'retina', 'reset']) {
+      const ratio = stage === 'retina' ? 2 : 1;
+      if (stage === 'paint') {
+        // Skip the frame carrying the color change. Its successor has no writes.
+        core.edit([{ type: 'paint', id: 'road', property: 'line-color', value: '#ff00ff' }]);
+        executor.prepare(core.gpuFrame());
+      }
+      if (stage === 'tilt' || stage === 'retina') core.setView({ ...view(), pitch: 45, pixelRatio: ratio });
+      if (stage === 'slope' || stage === 'ridge') {
+        const h = stage === 'ridge' ? 5000 : 0;
+        core.setTerrain({ columns: 2, rows: 5, bounds: [w,s,e,n],
+          elevations: new Float32Array([0,0,1200,1200,0,0,h,h,0,0]) });
+      }
+      if (stage === 'clear') core.setTerrain();
+      if (stage === 'reset') core.setView(view());
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const pos = (512 * y * ratio + x) * ratio * 4;
+        return { color: [...rgba.slice(pos, pos + 4)], hits: executor.hits(x + 0.5 / ratio, y + 0.5 / ratio) };
+      };
+      out.push({ stage, passes: executor.groundPasses, road: at(150, 203), north: at(150, 176), park: at(150, 221),
+        seam: at(256, 203), tower: at(320, 203), uploaded: executor.uploaded });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
+  async ridge() {
+    const features = [1, 2].map(id => ({ type: 'Feature', id, properties: {},
+      geometry: { type: 'Polygon', coordinates: [[toLngLat(160,178), toLngLat(280,178),
+        toLngLat(280,260), toLngLat(160,260), toLngLat(160,178)]] } }));
+    const layer = (id: number, color: string, height: number) => ({
+      id: String(id), type: 'fill-extrusion', source: 'city', filter: ['==', ['id'], id],
+      paint: { 'fill-extrusion-height': height, 'fill-extrusion-opacity': 0.5, 'fill-extrusion-color': color },
+    });
+    const core = new Core(wasm, { version: 8, sources: { city: { type: 'geojson',
+      data: { type: 'FeatureCollection', features } } }, layers: [
+        { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        layer(1, '#f00', 1000), layer(2, '#00f', 400)] }, view());
+    const executor = await gpu();
+    const [west, north] = toLngLat(0,0), [east, south] = toLngLat(512,512);
+    const out = [];
+    for (const stage of ['flat', 'pitch', 'ridge', 'repeat', 'lower', 'clear', 'swap']) {
+      executor.change(core, () => {
+        if (stage === 'pitch') core.setView({ ...view(), pitch: 45 });
+        if (stage === 'ridge' || stage === 'lower') {
+          const h = stage === 'ridge' ? 4100 : 0;
+          core.setTerrain({ columns: 2, rows: 5, bounds: [west, south, east, north],
+            elevations: new Float32Array([0,0, 0,0, 0,0, h,h, 0,0]) });
+        }
+        if (stage === 'clear') core.setTerrain();
+        if (stage === 'swap') core.edit([{ type: 'paint', id: '1', property: 'fill-extrusion-height', value: 100 }]);
+      });
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const pos = (512 * y + x) * 4;
+        return { color: [...rgba.slice(pos, pos + 4)], hits: executor.hits(x+0.5, y+0.5) };
+      };
+      out.push({ stage, overlap: at(230,200), south: at(230,254), uploaded: executor.uploaded });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
+  async sharedGroundMask() {
+    const points = [[90,110],[190,110],[190,210],[90,210],[90,110]].map(([x,y]) => toLngLat(x!,y!));
+    const layer = (id: string, ao: number, radius: number) => ({
+      id, type: 'fill-extrusion', source: 's', paint: {
+        'fill-extrusion-height': 800, 'fill-extrusion-ambient-occlusion-ground-intensity': ao,
+        'fill-extrusion-ambient-occlusion-ground-radius': radius,
+      },
+    });
+    const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson',
+      data: { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [points] } } } },
+      layers: [{ id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        layer('short', 0.9, 300), layer('long', 0.35, 650)] }, view());
+    const e = await gpu();
+    const frames = [];
+    for (const [short, long] of [[0.9,0.35], [0.9,0], [0,0.35]]) {
+      e.change(core, () => core.edit(['short','long'].map(id => ({ type: 'paint', id,
+        property: 'fill-extrusion-ambient-occlusion-ground-intensity', value: id === 'short' ? short : long }))));
+      const pixels = await e.pixels();
+      frames.push([194, 213].map(x => pixels[(160 * 512 + x) * 4]!));
+    }
+    e.destroy();
+    core.free();
+    return frames;
+  },
+
+  async roofStyles() {
+    // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
+    const polygon = { type: 'Polygon', coordinates: [[toLngLat(90, 110), toLngLat(190, 110),
+      toLngLat(190, 210), toLngLat(90, 210), toLngLat(90, 110)]] };
+    const core = new Core(wasm, { version: 8,
+      state: { darkness: { default: 0 }, sunPosition: { default: [1, 270, 45] },
+        skyTint: { default: '#ffffff' }, ambient: { default: 0.5 }, direct: { default: 0.5 } },
+      light: { position: ['global-state', 'sunPosition'], 'shadow-intensity': ['global-state', 'darkness'],
+        intensity: ['global-state', 'direct'], 'ambient-color': ['global-state', 'skyTint'],
+        'ambient-intensity': ['global-state', 'ambient'] },
+      sources: { s: { type: 'geojson', data: { type: 'Feature', id: 42, properties: {}, geometry: polygon } } },
+      layers: [
+        { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        { id: 'b', type: 'fill-extrusion', source: 's', paint: {
+          'fill-extrusion-color': '#10a080', 'fill-extrusion-height': 800,
+          'fill-extrusion-roof-color': '#d77f40', 'fill-extrusion-roof-height': 430,
+          'fill-extrusion-ambient-occlusion-wall-radius': 300,
+          'fill-extrusion-ambient-occlusion-ground-radius': 300,
+        } },
+      ] }, view());
+    const executor = await gpu();
+    const edit = (property: string, value: unknown, type = 'paint') =>
+      core.edit([{ type, id: 'b', property: 'fill-extrusion-' + property, value }]);
+    const probes: { stage: string; hash: number; near: number; far: number; west: number; corner: number[]; center: number[]; east: number[]; rise: number[]; shades: number; bytes: number }[] = [];
+    const capture = async (stage: string, change: () => void) => {
+      executor.change(core, change);
+      const pixels = await executor.pixels();
+      const at = (x: number, y: number) => pixels[(y * 512 + x) * 4]!;
+      let hash = 0;
+      for (const v of pixels) hash = Math.imul(hash ^ v, 16777619);
+      // Sample well inside the footprint across both possible ridge directions.
+      const shades = (dx: number, dy: number) => new Set(Array.from({ length: 73 }, (_, i) =>
+        at(135 + dx * (i - 36), 156 + dy * (i - 36)))).size;
+      probes.push({ stage, hash, shades: Math.max(shades(1, 0), shades(0, 1)), near: at(194, 160), far: at(213, 160), west: at(70, 160),
+        corner: executor.hits(84, 104), center: executor.hits(140, 160), east: executor.hits(213, 160),
+        rise: [at(112, 150), at(166, 150)], bytes: executor.uploaded });
+    };
+    await capture('flat', () => {});
+    await capture('shadow', () => core.setGlobalState({ darkness: 0.6 }));
+    await capture('repeat', () => {});
+    await capture('contact', () => {
+      core.setGlobalState({ darkness: 0 });
+      edit('ambient-occlusion-ground-intensity', 0.8);
+    });
+    await capture('weaker', () => edit('ambient-occlusion-ground-intensity', 0.4));
+    await capture('wider', () => edit('ambient-occlusion-ground-radius', 650));
+    await capture('clear', () => edit('ambient-occlusion-ground-intensity', 0));
+    await capture('corners', () => edit('rounded-corner-distance', 650, 'layout'));
+    for (const shape of ['skillion', 'gabled', 'hipped', 'half_hipped', 'pyramidal', 'mansard', 'gambrel', 'saltbox', 'round', 'dome']) {
+      await capture(shape, () => {
+        // Align curved roofs across the west light so the sampled ramp
+        // spans the lit and shaded sides even for a square footprint.
+        if (shape === 'round' || shape === 'dome') edit('roof-direction', 90, 'layout');
+        edit('roof-shape', shape, 'layout');
+      });
+    }
+    await capture('gableAgain', () => {
+      edit('rounded-corner-distance', 0, 'layout');
+      edit('roof-direction', null, 'layout');
+      edit('roof-shape', 'gabled', 'layout');
+    });
+    await capture('rotated', () => edit('roof-direction', 37, 'layout'));
+    await capture('noRise', () => edit('roof-height', 0));
+    await capture('pitch', () => core.setView({ ...view(), pitch: 45 }));
+    await capture('wall', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('draped', () => core.setGlobalState({ darkness: 0.6 }));
+    await capture('noShadow', () => core.setGlobalState({ darkness: 0 }));
+    await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));
+    await capture('shown', () => edit('opacity', ['case', ['==', ['id'], 42], 1, 0]));
+    await capture('eastLight', () => {
+      core.setView(view());
+      core.setGlobalState({ darkness: 0.6, sunPosition: [1, 90, 45] });
+    });
+    await capture('ambient', () => core.setGlobalState({ direct: 0, ambient: 1, darkness: 0.6 }));
+    await capture('tinted', () => core.setGlobalState({ direct: 0, ambient: 1, skyTint: '#00ffff' }));
+    executor.destroy();
+    core.free();
+    return probes;
+  },
+
+  async sceneSamples() {
+    const polygon = (id: number, xy: number[][]) => ({ type: 'Feature', id, properties: {}, geometry: {
+      type: 'Polygon', coordinates: [[...xy, xy[0]!].map(([x, y]) => toLngLat(x!, y!))],
+    } });
+    const data = { type: 'FeatureCollection', features: [
+      polygon(1, [[78, 108], [412, 177], [153, 412]]),
+      polygon(2, [[15, 15], [497, 15], [497, 497], [15, 497]]),
+    ] };
+    const layer = (id: string, height: number, color: string) => ({
+      type: 'fill-extrusion', id, source: 's', filter: ['==', ['id'], 1],
+      paint: { 'fill-extrusion-height': height, 'fill-extrusion-color': color, 'fill-extrusion-opacity': 0.5 },
+    });
+    const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
+      { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },
+      { id: 'land', type: 'fill', source: 's', filter: ['==', ['id'], 2], paint: { 'fill-color': '#fff' } },
+      layer('high', 100, '#f00'), layer('low', 40, '#00f'),
+    ] }, view());
+    const e = await gpu();
+    const out = [];
+    for (const [pitch, ratio] of [[0, 1], [36, 1], [36, 2], [0, 1]] as const) {
+      e.change(core, () => core.setView({ ...view(), pitch, pixelRatio: ratio }));
+      const states = [];
+      for (const samples of [1, 4, 1] as const) {
+        e.setSceneSamples(samples);
+        e.redraw();
+        const pixels = await e.pixels();
+        const w = 512 * ratio;
+        const center = 4 * (w * 216 + 203) * ratio;
+        let partial = 0, hash = 0;
+        for (let y = 100 * ratio; y < 360 * ratio; y++) {
+          for (let x = 80 * ratio; x < 395 * ratio; x++) {
+            const i = 4 * (w * y + x);
+            const g = pixels[i + 1]!;
+            if (g > 135 && g < 250 && pixels[i]! > 245) partial++;
+            hash = Math.imul(hash ^ g, 16777619);
+          }
+        }
+        states.push({ partial, hash, ground: e.groundPasses, hits: e.hits(203, 216), color: [...pixels.slice(center, center + 4)] });
+      }
+      out.push({ pitch, ratio, states });
+    }
+    e.destroy();
+    core.free();
+    return out;
+  },
+
+  async buildings() {
+    const rect = (l: number, t: number, r: number, b: number) =>
+      [toLngLat(l,t), toLngLat(r,t), toLngLat(r,b), toLngLat(l,b), toLngLat(l,t)];
+    const building = (id: number, height: number, base: number, color: string, ...coordinates: ReturnType<typeof rect>[]) =>
+      ({ type: 'Feature', id, properties: { height, base, color }, geometry: { type: 'Polygon', coordinates } });
+    // The tall, red roof must win against the blue one despite coming first.
+    const red = building(1, 3000, 0, '#f00', rect(100, 200, 200, 300));
+    const blue = building(2, 500, 0, '#00f', rect(100, 200, 200, 300));
+    const block = (base: number) => building(3, 3000, base, '#0f0', rect(348, 190, 440, 310), rect(370, 215, 420, 290).reverse());
+    const doc = { version: 8, sources: { parcels: { type: 'geojson', data: { type: 'FeatureCollection', features: [red, blue, block(0)] } } },
+      layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#fff' } },
+        { id: 'buildings', type: 'fill-extrusion', source: 'parcels', paint: {
+          'fill-extrusion-color': ['get', 'color'], 'fill-extrusion-opacity': 0.5,
+          'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-base': ['get', 'base'],
+        } }] };
+    const core = new Core(wasm, doc, view());
+    const executor = await gpu();
+    const out = [];
+    for (const stage of ['start', 'still', 'raised', 'shorter', 'hid', 'restore']) {
+      executor.change(core, () => {
+        if (stage === 'raised' || stage === 'shorter') {
+          const feature = stage === 'raised' ? block(2400) : building(1, 120, 0, '#f00', rect(100, 200, 200, 300));
+          core.edit([{ type: 'update-geojson', id: 'parcels', upsert: [feature], remove: [] }]);
+        }
+        if (stage === 'hid' || stage === 'restore') core.edit([{ type: 'paint', id: 'buildings', property: 'fill-extrusion-opacity', value: stage === 'hid' ? 0 : 0.5 }]);
+      });
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const offset = (512 * y + x) * 4;
+        return { color: [...rgba.slice(offset, offset + 4)], hits: executor.hits(x + 0.5, y + 0.5) };
+      };
+      // The same Wasm instance can switch back to orthographic rendering
+      // between GPU frames. Lighting differs, but roof order must survive edits.
+      const cpu = core.render();
+      const offset = (512 * 250 + 140) * 4;
+      const cpuRoof = [...cpu.bytes.slice(offset, offset + 3)];
+      cpu.hits.free();
+      out.push({ stage, cpuRoof, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
+        hole: at(410, 250), seam: at(385, 256), outer: at(470, 250) });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
+  async circles(sorted: boolean) {
+    const list = points(1200);
+    list[1] = label(2, 252, 260);
+    const doc = labelStyle(list);
+    Object.assign(doc.layers[2]!, {
+      id: 'dots', type: 'circle', layout: sorted ? { 'circle-sort-key': ['get', 'kind'] } : {},
+      paint: {
+        'circle-color': ['match', ['get', 'kind'], 0, '#f30', 1, '#43f', '#294'],
+        'circle-opacity': 0.7, 'circle-blur': 0.18,
+        'circle-radius': ['match', ['get', 'kind'], 1, 10, 6],
+        'circle-stroke-width': 2, 'circle-stroke-color': '#654', 'circle-stroke-opacity': 0.85,
+        'circle-translate': [1.5, -2],
+      },
+    });
+    doc.layers.splice(3, 0, { id: 'tint', type: 'background', paint: { 'background-color': 'rgba(80,140,70,0.25)' } });
+    const executor = await gpu();
+    const core = new Core(wasm, doc, view());
+    const out = [];
+    const paint = doc.layers[2]!.paint as Record<string, unknown>;
+    const paints: Record<string, [string, unknown]> = {
+      color: ['circle-color', ['match', ['get', 'kind'], 0, '#0af', 1, '#43f', '#294']],
+      size: ['circle-radius', ['match', ['get', 'kind'], 1, 4, 11]],
+      faint: ['circle-opacity', ['match', ['get', 'kind'], 1, 0.006, 0.9]],
+      plain: ['circle-stroke-width', 0],
+      hard: ['circle-blur', 0],
+    };
+    for (const action of ['initial', 'still', 'move', 'cross', 'pan', 'zoom', 'dense', ...Object.keys(paints)]) {
+      const camera = action === 'zoom' ? { ...view(21), zoom: 12.37 } : action === 'pan' ? view(7)
+        : action === 'dense' ? { ...view(), pixelRatio: 1.5 } : view();
+      executor.change(core, () => {
+        if (action === 'move' || action === 'cross') {
+          list[0] = action === 'move' ? label(1, 248, 263) : label(1, 262, 251);
+          core.edit([{ type: 'update-geojson', id: 'points', upsert: [list[0]], remove: [] }]);
+        }
+        const edit = paints[action];
+        if (edit) {
+          const [property, value] = edit;
+          paint[property] = value;
+          core.edit([{ type: 'paint', id: 'dots', property, value }]);
+        }
+        core.setView(camera);
+      });
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera);
+      out.push({ ...difference(actual, executor, fresh.render(), LABEL_PROBES), action, uploaded: executor.uploaded });
+      fresh.free();
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
+  async roadLabels() {
+    const roads = Array.from({length: 7}, (_, i) => {
+      const y = 50 + 65 * i;
+      return { ...label(i + 1, 0, 0, 'Road ' + i), geometry: {
+        type: 'LineString', coordinates: [toLngLat(-25, y), toLngLat(200, y - 37), toLngLat(520, y + 60)],
+      }};
+    });
+    const doc = labelStyle([], { 'symbol-placement': 'line', 'symbol-spacing': 120, 'text-size': 18 });
+    Object.assign(doc.sources.points.data, { features: roads });
+    const executor = await gpu();
+    const core = new Core(wasm, doc, view()).supply();
+    const out = [];
+    for (const camera of [view(), view(17), { ...view(), zoom:12.37 }]) {
+      executor.change(core, () => { core.setView(camera); core.supply(); });
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera).supply();
+      out.push({ ...difference(actual, executor, fresh.render(), LABEL_PROBES), quads: executor.quads });
+      fresh.free();
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
+  async labels(count: number, layout: object, paint: object) {
+    const list = points(count);
+    const doc = labelStyle(list, layout, paint);
+    let camera = view();
+    const core = new Core(wasm, doc, camera).supply();
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; labels: number })[] = [];
+    const check = async (name: string) => {
+      const { uploaded } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera).supply();
+      const result = difference(actual, executor, fresh.render(), LABEL_PROBES);
+      fresh.free();
+      // A control: how many pixels the labels change.
+      const bare = new Core(wasm, { ...doc, layers: doc.layers.filter(l => l.id !== 'labels') }, camera);
+      const without = difference(actual, executor, bare.render(), []);
+      bare.free();
+      out.push({ name, uploaded, ...result, labels: without.pixels });
+    };
+    const symbols = doc.layers[2] as unknown as { paint: Record<string, unknown>; layout: Record<string, unknown> };
+    const edit = async (type: 'paint' | 'layout', property: string, value: unknown) => {
+      executor.change(core, () => core.edit([{ type, id: 'labels', property, value }]));
+      symbols[type][property] = value;
+      await check(`${property} ${JSON.stringify(value)}`);
+    };
+    executor.change(core, () => {});
+    await check('first');
+    await edit('paint', 'text-color', ['match', ['get', 'kind'], 0, '#a0a', 1, '#070', '#00a']);
+    await edit('paint', 'text-halo-width', 2.5);
+    await edit('paint', 'text-halo-blur', 1);
+    await edit('paint', 'text-opacity', 0.6);
+    await edit('paint', 'icon-opacity', 0.5);
+    await edit('layout', 'text-size', 19);
+    for (const [x, y, name] of [[262, 251, 'No 1'], [262.4, 251.7, 'Renamed 1']] as const) {
+      const moved = label(1, x, y, name);
+      executor.change(core, () => { core.edit([{ type: 'update-geojson', id: 'points', upsert: [moved], remove: [] }]); core.supply(); });
+      list[0] = moved;
+      await check(`moved ${x} ${y} ${name}`);
+    }
+    const [lng, lat] = camera.center;
+    for (const change of [{ center: [lng + 0.01, lat] }, { center: [lng + 0.0123456, lat + 0.0034567] }, { zoom: 12.37 }, { zoom: 11.6 }, { width: 400, zoom: 12.8 }, { pixelRatio: 2 }, { pixelRatio: 1.5, width: 401 }] as const) {
+      camera = { ...camera, ...change } as View;
+      // Images and glyphs are laid out again for another pixel ratio.
+      executor.change(core, () => { core.setView(camera); core.supply(); });
+      await check(JSON.stringify(change));
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
+  /** Milliseconds of each stage of a change of labels, and what it uploads. Means of all changes. */
+  async labelStages(count: number, kind: LabelKind, repeats: number, wide = false) {
+    const at = (dx = 0) => ({ ...view(dx), ...(wide ? { width: 1440, height: 900 } : {}) });
+    // The label that changes comes first, so that it always finds room.
+    const layout = kind === 'move' || kind === 'rename' ? { 'symbol-sort-key': ['min', ['id'], 2] } : {};
+    const core = new Core(wasm, labelStyle(points(count), layout), at()).supply();
+    const executor = await gpu();
+    const start = performance.now();
+    executor.change(core, () => {});
+    const whole = +(performance.now() - start).toFixed(1);
+    const first = executor.uploaded;
+    const paint = (property: string, value: unknown) => core.edit([{ type: 'paint', id: 'labels', property, value }]);
+    const point = (i: number, name?: string) =>
+      core.edit([{ type: 'update-geojson', id: 'points', upsert: [label(1, 250 + i % 2 * 3, 260, name)], remove: [] }]);
+    const change = {
+      still: () => {},
+      pan: (i: number) => core.setView(at(i)),
+      drag: (i: number) => core.setView(at(i * 7)),
+      zoom: (i: number) => core.setView({ ...at(), zoom: 12 + i * 0.01 }),
+      move: (i: number) => point(i),
+      rename: (i: number) => point(0, `No ${i % 9 + 1}`),
+      color: (i: number) => paint('text-color', ['match', ['get', 'kind'], 0, i % 2 ? '#a00' : '#b00', 1, '#070', '#00a']),
+      opacity: (i: number) => paint('text-opacity', 0.5 + i % 2 * 0.1),
+    }[kind] as (i: number) => void;
+    const sums = [0, 0, 0, 0];
+    let uploaded = 0, most = 0;
+    for (let i = 1; i <= repeats + 3; i++) {
+      const t = [performance.now()];
+      const mark = () => t.push(performance.now());
+      executor.change({ gpuFrame() { const frame = core.gpuFrame(); mark(); return frame; } }, () => { change(i); mark(); });
+      mark();
+      await executor.idle();
+      mark();
+      if (i <= 3) continue;
+      t.slice(1).forEach((v, k) => { sums[k]! += v - t[k]!; });
+      uploaded += executor.uploaded;
+      most = Math.max(most, executor.uploaded);
+    }
+    const drawn = executor.quads;
+    // The same changes, drawn by the CPU renderer.
+    let cpu = 0;
+    for (let i = 1; i <= repeats + 3; i++) {
+      const start = performance.now();
+      change(i);
+      core.render().hits.free();
+      if (i > 3) cpu += (performance.now() - start) / repeats;
+    }
+    core.free();
+    executor.destroy();
+    const [edit, prepare, submit, idle] = sums.map(v => +(v / repeats).toFixed(2));
+    return { edit, prepare, submit, gpu: idle, cpu: +cpu.toFixed(2), uploaded: Math.round(uploaded / repeats), most, whole, first, quads: drawn };
+  },
+
+  async circleStages(count: number, kind: 'still' | 'pan' | 'drag' | 'zoom' | 'move' | 'color' | 'size' | 'hover', repeats: number) {
+    const doc = labelStyle(points(count));
+    const paint: Record<string, unknown> = {
+      'circle-color': ['match', ['get', 'kind'], 0, '#a00', 1, '#070', '#00a'], 'circle-radius': 5, 'circle-stroke-width': 1, 'circle-stroke-color': '#fff',
+    };
+    if (kind === 'hover') paint['circle-radius'] = ['case', ['boolean', ['feature-state', 'on'], false], 9, 5];
+    Object.assign(doc.layers[2]!, { type: 'circle', layout: {}, paint });
+    const core = new Core(wasm, doc, view());
+    const executor = await gpu();
+    executor.change(core, () => {});
+    const first = executor.uploaded;
+    const edit = (property: string, value: unknown) => core.edit([{ type: 'paint', id: 'labels', property, value }]);
+    const change = {
+      still: () => {},
+      pan: (i: number) => core.setView(view(i)),
+      drag: (i: number) => core.setView(view(i * 7)),
+      zoom: (i: number) => core.setView({ ...view(), zoom: 12 + i * 0.01 }),
+      move: (i: number) => core.edit([{ type: 'update-geojson', id: 'points', upsert: [label(1, 250 + i % 2 * 3, 260)], remove: [] }]),
+      color: (i: number) => edit('circle-color', ['match', ['get', 'kind'], 0, i % 2 ? '#a00' : '#b00', 1, '#070', '#00a']),
+      size: (i: number) => edit('circle-radius', 5 + i % 2),
+      hover: (i: number) => core.setStates(i % 2 ? [{ source: 'points', id: 1, state: { on: true } }] : []),
+    }[kind] as (i: number) => void;
+    const sums = [0, 0];
+    let uploaded = 0, most = 0, edited = 0;
+    for (let i = 1; i <= repeats + 3; i++) {
+      const start = performance.now();
+      let prepared = 0;
+      executor.change({ gpuFrame() { const frame = core.gpuFrame(); prepared = performance.now(); return frame; } }, () => { change(i); if (i > 3) edited += performance.now() - start; });
+      const shown = performance.now();
+      await executor.idle();
+      if (i <= 3) continue;
+      sums[0]! += prepared - start;
+      sums[1]! += performance.now() - shown;
+      uploaded += executor.uploaded;
+      most = Math.max(most, executor.uploaded);
+    }
+    core.free();
+    executor.destroy();
+    const [prepare, idle] = sums.map(v => +(v / repeats).toFixed(2));
+    return { edit: +(edited / repeats).toFixed(2), prepare, gpu: idle, uploaded: Math.round(uploaded / repeats), most, first };
+  },
+
+  /** Give up the hits on screen before each change. */
+  async atOnce(layers: Layers) {
+    const scene = features(2000, layers);
+    const doc = style(scene, false, layers);
+    const core = new Core(wasm, doc, view());
+    const executor = await gpu();
+    executor.change(core, () => {});
+    const paint = doc.layers.at(-1)!.paint as Record<string, unknown>;
+    const width = (value: unknown) => core.edit([{ type: 'paint', id: 'lines', property: 'line-width', value }]);
+    const steps: Record<string, Difference> = {};
+    let camera = view();
+    const check = async (name: string) => {
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, camera);
+      steps[name] = difference(actual, executor, fresh.render());
+      fresh.free();
+    };
+    const fails = (edit: () => void) => {
+      try { executor.change(core, edit); } catch (error) { return String(error); }
+      return '';
+    };
+    // Only the last hits are asked for.
+    for (const value of [2, 20, 6, 14]) executor.change(core, () => width(value));
+    paint['line-width'] = 14;
+    await check('widths');
+    executor.change(core, () => width(9));
+    paint['line-width'] = 9;
+    const rejected = fails(() => core.edit([{ type: 'paint', id: 'missing', property: 'line-width', value: 1 }]));
+    const uploaded = executor.uploaded;
+    await check('rejected');
+    // The rejected edit comes after one that has no frame yet, and one whose frame waits.
+    width(3);
+    executor.prepare(core.gpuFrame());
+    width(5);
+    paint['line-width'] = 5;
+    fails(() => core.edit([{ type: 'paint', id: 'missing', property: 'line-width', value: 1 }]));
+    await check('rejected late');
+    const invalidPitch = fails(() => core.setView({ ...view(), pitch: 61 }));
+    let asked = '';
+    try { executor.hits(330, 300); } catch (error) { asked = String(error); }
+    camera = view(37);
+    executor.change(core, () => core.setView(camera));
+    const moved = middle(355, 235, layers);
+    executor.change(core, () => core.edit([replace(moved)]));
+    const source = doc.sources.parcels.data as { features: Shape[] };
+    source.features = all(scene, moved);
+    await check('moved');
+    core.free();
+    executor.destroy();
+    return { steps, rejected, uploaded, invalidPitch, asked };
+  },
+
+  async panAndTurn() {
+    const scene = features(2000);
+    const core = new Core(wasm, style(scene), view());
+    const executor = await gpu();
+    const show = () => { executor.prepare(core.gpuFrame()); executor.present(); return executor.uploaded; };
+    show();
+    core.setView(view(37));
+    const panned = { uploaded: show(), ...await compare(executor, scene, view(37)) };
+    const turned = { ...view(37), bearing: 20 };
+    core.setView(turned);
+    const rotated = { uploaded: show(), ...await compare(executor, scene, turned) };
+    core.setView(view(37));
+    return { panned, turned: rotated, returned: { uploaded: show(), ...await compare(executor, scene, view(37)) } };
+  },
+
+  /** Change the paint of lines and compare every state with the CPU. */
+  async restyle(count: number, layers: Layers) {
+    const scene = features(count, layers);
+    const doc = style(scene, false, layers);
+    const core = new Core(wasm, doc, view());
+    const executor = await gpu();
+    executor.prepare(core.gpuFrame());
+    executor.present();
+    const out: (Difference & { name: string; uploaded: number })[] = [];
+    const paint = doc.layers.at(-1)!.paint as Record<string, unknown>;
+    for (const [property, value] of [
+      ['line-width', 1], ['line-width', 12], ['line-gap-width', 6], ['line-width', 4], ['line-offset', 5],
+      ['line-blur', 3], ['line-opacity', 1], ['line-gap-width', 0], ['line-blur', 0],
+      ['line-width', ['match', ['id'], 1, 2, 2, 20, 6]], ['line-width', 0],
+    ] as const) {
+      core.edit([{ type: 'paint', id: 'lines', property, value }]);
+      paint[property] = value;
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const { uploaded } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = new Core(wasm, doc, view());
+      out.push({ name: `${property} ${JSON.stringify(value)}`, uploaded, ...difference(actual, executor, fresh.render()) });
+      fresh.free();
+    }
+    return out;
+  },
+
+  /** Median milliseconds of each stage of a change, and the mean of the first two, in one tile cover with everything loaded. */
+  async stages(count: number, kind: Kind, repeats: number, queries: boolean, layers: Layers, atOnce = false) {
+    const core = new Core(wasm, style(features(count, layers), false, layers), view(), queries);
+    const executor = await gpu();
+    const edit = (property: string, value: unknown) =>
+      core.edit([{ type: 'paint', id: property.startsWith('line') ? 'lines' : 'parcels', property, value }]);
+    const type = layers === 'line' || layers === 'dash' ? 'line' : 'fill';
+    // One color for all features, or a second one for the hovered feature.
+    if (kind === 'plain') edit(`${type}-color`, '#377eb8');
+    if (kind === 'hover') edit(`${type}-color`, ['case', ['boolean', ['feature-state', 'hover'], false], '#e41a1c', '#999']);
+    const start = performance.now();
+    executor.prepare(core.gpuFrame());
+    const whole = +(performance.now() - start).toFixed(1);
+    executor.present();
+    const first = executor.uploaded;
+    const ramp = (from: unknown, to: unknown) => ['interpolate', ['linear'], ['id'], 0, from, 100_000, to];
+    const show = () => { executor.prepare(core.gpuFrame()); executor.present(); };
+    const pan = (i: number) => core.setView(view(1 + i % 2));
+    const move = (i: number) => core.edit([replace(middle(330 + (i % 2) * 5, 300, layers))]);
+    const change: (i: number) => void = {
+      move,
+      // The first edit after a pan.
+      grab: move,
+      // A corner more on every other edit.
+      vertex(i: number) {
+        const parcel = middle(330 + i % 5, 300, layers);
+        const { type, coordinates } = parcel.geometry;
+        if (i % 2) (type === 'Polygon' ? coordinates[0]! : coordinates).splice(1, 0, toLngLat(260, 190));
+        core.edit([replace(parcel)]);
+      },
+      pan,
+      // A pan, and then a question at one point.
+      look: pan,
+      recolor: (i: number) => edit(`${type}-opacity`, 0.5 + (i % 2) * 0.1),
+      palette: (i: number) => edit(`${type}-color`, ['match', ['id'], 1, '#e41a1c', 2, '#377eb8', 3, '#4daf4a', i % 2 ? '#aaa' : '#999']),
+      ramp: (i: number) => edit(`${type}-color`, ramp(i % 2 ? '#e41a1c' : '#ff7f00', '#377eb8')),
+      plain: (i: number) => edit(`${type}-opacity`, 0.5 + (i % 2) * 0.1),
+      hover: (i: number) => core.setStates([{ source: 'parcels', id: 1 + i % 3, state: { hover: true } }]),
+      width: (i: number) => edit('line-width', 4 + i % 2),
+      widths: (i: number) => edit('line-width', ['match', ['id'], 1, 2, 2, 8, 4 + i % 2]),
+      // The widths differ by feature, but only the color changes.
+      apart: (i: number) => {
+        if (i === 0) edit('line-width', ramp(2, 6));
+        edit('line-color', ['match', ['id'], 1, '#a00', i % 2 ? '#555' : '#666']);
+      },
+    }[kind];
+    const rows: number[][] = [];
+    const asked: number[] = [];
+    for (let i = 0; i < repeats + 3; i++) {
+      if (kind === 'grab') { pan(i); show(); }
+      const t = [performance.now()];
+      const mark = () => t.push(performance.now());
+      const edit = () => { change(i); mark(); };
+      const gpuFrame = () => { const frame = core.gpuFrame(); mark(); return frame; };
+      if (atOnce) executor.change({ gpuFrame }, edit);
+      else {
+        edit();
+        executor.prepare(gpuFrame());
+        executor.present();
+      }
+      mark();
+      await executor.idle();
+      mark();
+      if (kind === 'look') {
+        executor.hits(330, 300);
+        if (i >= 3) asked.push(performance.now() - t.at(-1)!);
+      }
+      if (i >= 3) rows.push(t.slice(1).map((v, k) => v - t[k]!));
+    }
+    core.free();
+    executor.destroy();
+    const median = (k: number) => +rows.map(r => r[k]!).sort((a, b) => a - b)[rows.length >> 1]!.toFixed(2);
+    // The clock ticks in steps of 0.1 ms, which a mean sees through.
+    const mean = +(rows.reduce((sum, r) => sum + r[0]! + r[1]!, 0) / rows.length).toFixed(3);
+    const ask = asked.length ? { ask: +(asked.reduce((a, b) => a + b) / asked.length).toFixed(3) } : {};
+    return { mean, ...ask, whole, first, edit: median(0), prepare: median(1), submit: median(2), gpu: median(3), uploaded: executor.uploaded,
+      memory: wasm.memory.buffer.byteLength >> 20 };
+  },
+};
+
+export type Tests = typeof tests;
+declare global { interface Window { tests: Tests } }
+window.tests = tests;

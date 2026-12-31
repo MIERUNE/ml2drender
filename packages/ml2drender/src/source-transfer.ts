@@ -128,10 +128,17 @@ function remember(known: KnownSources, scope: string | null, id: string, source:
 /** Describe the sources against those sent before. Call `sent` once the message has been posted. */
 export function encodeSources(
   known: KnownSources, snapshot: Snapshot, detached: readonly DetachedSource[], reuse?: readonly string[],
-): { sources: SentSource[]; sent: () => void } {
+): { sources: SentSource[]; batches?: Map<number, unknown[]>; sent: () => void } {
+  // Use the position in this submission, since even duplicate IDs must reach validation.
+  let batches: Map<number, unknown[]> | undefined;
+  function separate(index: number, rows: unknown[]) {
+    if (rows.length < 16384 || typeof MessageChannel === 'undefined') return rows;
+    (batches ??= new Map()).set(index, rows);
+    return [];
+  }
   // A scope can appear twice in a declaration that the worker will reject.
   const latest = new Map<string, Fields>();
-  const sources = detached.map(({ overlay, scope, id, source }): SentSource => {
+  const sources = detached.map(({ overlay, scope, id, source }, index): SentSource => {
     const key = JSON.stringify([scope, id]);
     const previous = latest.get(key) ?? known.get(scope)?.get(id);
     latest.set(key, source);
@@ -145,11 +152,16 @@ export function encodeSources(
     if (prior) return { overlay, scope, id, source };
     const before = previous && features(previous);
     const after = features(source);
-    if (!before || !after) return { overlay, scope, id, source };
-    return { overlay, scope, id, source: withFeatures(source, []), rows: diffRows(before, after) };
+    if (!after) return { overlay, scope, id, source };
+    if (!before) {
+      const rows = separate(index, after);
+      return { overlay, scope, id, source: rows === after ? source : withFeatures(source, rows) };
+    }
+    const { runs, added } = diffRows(before, after);
+    return { overlay, scope, id, source: withFeatures(source, []), rows: { runs, added: separate(index, added) } };
   });
   return {
-    sources,
+    sources, batches,
     sent() {
       for (const { scope, id, source } of detached) remember(known, scope, id, source);
       forget(known, snapshot, reuse);
@@ -160,13 +172,16 @@ export function encodeSources(
 /** Put the sources back into a received snapshot, which this changes. */
 export function attachSources(
   known: KnownSources, snapshot: Snapshot, sources: readonly SentSource[], reuse?: readonly string[],
+  batches?: ReadonlyMap<number, unknown[]>,
 ): void {
-  const restored = sources.map(({ overlay, scope, id, source, rows, indexed }) => {
+  const restored = sources.map(({ overlay, scope, id, source, rows, indexed }, index) => {
+    const batch = batches?.get(index);
     const previous = known.get(scope)?.get(id);
     let next = source ?? previous!;
     if (indexed) {
       next = { ...next, data: receiveFeatures(indexed, indexedSource(previous)) };
-    } else if (rows) next = withFeatures(next, joinRows(features(previous!)!, rows));
+    } else if (rows) next = withFeatures(next, joinRows(features(previous!)!, batch ? { ...rows, added: batch } : rows));
+    else if (batch) next = withFeatures(next, batch);
     remember(known, scope, id, next);
     return { overlay, id, next };
   });

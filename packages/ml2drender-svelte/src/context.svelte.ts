@@ -124,17 +124,19 @@ export function createInvalidLog(): (outcome: SubmitOutcome) => void {
 }
 
 /** Deeply read reactive properties so Svelte 5 `$effect` tracks nested `$state` mutations. */
-export function trackReactive(value: unknown): void {
+export function trackReactive(value: unknown, seen = new WeakSet<object>()): void {
   if (!value || typeof value !== 'object') return;
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return;
   // The data of a FeatureSet is replaced, never edited, and reading it builds every feature.
   if (isIndexedCollection(value)) return;
+  if (seen.has(value)) return;
+  seen.add(value);
   if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) trackReactive(value[i]);
+    for (let i = 0; i < value.length; i++) trackReactive(value[i], seen);
     return;
   }
   for (const key of Object.keys(value)) {
-    trackReactive((value as Record<string, unknown>)[key]);
+    trackReactive((value as Record<string, unknown>)[key], seen);
   }
 }
 
@@ -143,19 +145,22 @@ export function trackStyle(
   style: StyleSpecification,
   sourceVersions?: Readonly<Record<string, RevisionToken>>,
 ): void {
+  const seen = new WeakSet<object>();
+  seen.add(style);
   for (const key of Object.keys(style)) {
     const val = (style as Record<string, unknown>)[key];
     if (key === 'sources' && val && typeof val === 'object') {
       const sources = val as Record<string, unknown>;
+      seen.add(sources);
       for (const id of Object.keys(sources)) {
         if (sourceVersions && Object.prototype.hasOwnProperty.call(sourceVersions, id)) {
           void sourceVersions[id];
         } else {
-          trackReactive(sources[id]);
+          trackReactive(sources[id], seen);
         }
       }
     } else {
-      trackReactive(val);
+      trackReactive(val, seen);
     }
   }
 }

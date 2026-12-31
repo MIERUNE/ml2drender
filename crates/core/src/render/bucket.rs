@@ -4,10 +4,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::densify::{Granularity, OrthoChords, PathSink, SMOOTH_BUFFER, Split, UNPROJECTED, densify_into};
-#[cfg(test)]
 use super::fill::FillBucket;
 #[cfg(test)]
 use super::line;
+use super::line::LineBucket;
 use super::raster::Mask;
 use super::rounded;
 use super::{Ctx, EXTENT};
@@ -28,7 +28,8 @@ pub(super) enum GeometrySelection<'a> {
 impl Ctx<'_> {
     pub(super) fn geometry_selection(&self, layer: &Layer, tf: &TileFeatures, sort_key: &str) -> GeometrySelection<'_> {
         let per_feature = self.keeps_bucket_features(layer);
-        if !per_feature && layer.source_filter.is_none() && layer.layout(sort_key).is_constant() {
+        let sort = (layer.layer_type() != &crate::LayerType::FillExtrusion).then_some(sort_key);
+        if !per_feature && layer.source_filter.is_none() && sort.is_none_or(|key| layer.layout(key).is_constant()) {
             if layer.filter().is_none() || tf.layer.features.is_empty() {
                 return GeometrySelection::All(tf.layer.features.len());
             }
@@ -36,7 +37,7 @@ impl Ctx<'_> {
                 return GeometrySelection::Matched(indices);
             }
         }
-        GeometrySelection::Prepared { features: self.bucket_features(layer, tf, Some(sort_key)), per_feature }
+        GeometrySelection::Prepared { features: self.bucket_features(layer, tf, sort), per_feature }
     }
 }
 
@@ -357,6 +358,8 @@ impl BucketInputs {
 
     fn reads_features(layer: &ex::style::Layer) -> bool {
         match layer.layer_type() {
+            #[cfg(feature = "gpu-prototype")]
+            ex::style::LayerType::FillExtrusion => true,
             ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
             ex::style::LayerType::Line => {
                 LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
@@ -629,6 +632,23 @@ impl TileFeatures<'_> {
         Some(bucket)
     }
 
+    /// Take a bucket out of the cache to change it. `None` if it is still used elsewhere.
+    pub(crate) fn take_bucket<T: 'static>(&self, key: BucketKey) -> Option<T> {
+        let bucket = self.buckets?.borrow_mut().remove(&key)?;
+        Rc::try_unwrap(bucket.downcast::<T>().ok()?).ok()
+    }
+
+    /// Put back what `take_bucket` returned.
+    pub(crate) fn return_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+        let b = Rc::new(value);
+        if let Some(cache) = self.buckets {
+            #[cfg(test)]
+            crate::cache_profile::record(|c| c.patches += 1);
+            cache.borrow_mut().insert(key, b.clone());
+        }
+        b
+    }
+
     fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
         let b = Rc::new(value);
         let Some(cache) = self.buckets else {
@@ -643,9 +663,28 @@ impl TileFeatures<'_> {
     }
 }
 
+/// Keep a bucket whose tile had only `features` replaced, if its next use can read them again.
+pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> bool {
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(bucket) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
+        return bucket.edits.mark_stale(features);
+    }
+    if let Some(bucket) = bucket.downcast_ref::<FillBucket>() {
+        bucket.edits.mark_stale(features)
+    } else if let Some(bucket) = bucket.downcast_ref::<LineBucket>() {
+        bucket.edits.mark_stale(features)
+    } else {
+        bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>().is_some_and(|b| b.edits.mark_stale(features))
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
     use crate::cache_profile::bytes;
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(b) = bucket.downcast_ref::<super::circle::gpu::CircleBucket>() {
+        return b.cache_bytes();
+    }
     if let Some(b) = bucket.downcast_ref::<FillBucket>() {
         b.cache_bytes()
     } else if let Some(b) = bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>() {
@@ -654,6 +693,8 @@ pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             + bytes(&b.text)
             + bytes(&b.icon)
             + bytes(&b.line_vertices)
+            + bytes(&b.demands)
+            + b.spots.get().map_or(0, |s| s.cache_bytes())
             + b.quads.cache_bytes()
     } else {
         line::cache_bytes(bucket)
@@ -681,38 +722,77 @@ pub fn classify_rings(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<Vec<
 
 /// `classify_rings` as indices into `rings`.
 pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<usize>> {
-    classify_paths(rings.iter().map(Vec::as_slice), max_rings)
+    let mut polygons = Vec::new();
+    classify_paths(rings.iter().map(Vec::as_slice), max_rings, |polygon| {
+        polygons.push(polygon.iter().map(|&(_, i)| i).collect());
+    });
+    polygons
 }
 
+/// Emit one outer ring and its holes at a time. Multipolygons in a single
+/// feature can contain thousands of disjoint buildings. Reuse the same
+/// (absolute area, ring index) buffer as each building goes into the mesh.
 pub(super) fn classify_paths<'a>(
     rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>,
     max_rings: usize,
-) -> Vec<Vec<usize>> {
+    mut emit: impl FnMut(&[(f64, usize)]),
+) {
     if rings.len() <= 1 {
-        return vec![(0..rings.len()).collect()];
+        emit(&[(0., 0)][..rings.len()]);
+        return;
     }
-    let mut polygons: Vec<Vec<(f64, usize)>> = Vec::new();
-    let mut ccw: Option<bool> = None;
+    let mut polygon = Vec::new();
+    let mut finish = |p: &mut Vec<(f64, usize)>| {
+        if max_rings > 1 && p.len() > max_rings {
+            crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            p.truncate(max_rings);
+        }
+        emit(p);
+        p.clear();
+    };
+    let mut ccw = None;
     for (i, ring) in rings.enumerate() {
         let area = signed_area(ring);
         if area == 0.0 {
             continue;
         }
-        let ccw = *ccw.get_or_insert(area < 0.0);
-        if ccw == (area < 0.0) || polygons.is_empty() {
-            polygons.push(vec![(area.abs(), i)]);
-        } else {
-            polygons.last_mut().unwrap().push((area.abs(), i));
+        if *ccw.get_or_insert(area < 0.0) == (area < 0.0) && !polygon.is_empty() {
+            finish(&mut polygon);
+        }
+        polygon.push((area.abs(), i));
+    }
+    if !polygon.is_empty() {
+        finish(&mut polygon);
+    }
+}
+
+#[test]
+fn classified_polygons_keep_holes_and_apply_limits_independently() {
+    let square = |x: f64, size: f64| vec![[x, x], [x + size, x], [x + size, x + size], [x, x + size]];
+    let hole = |x, size| square(x, size).into_iter().rev().collect::<Vec<_>>();
+    let mut rings = [
+        square(0., 0.),
+        square(0., 20.),
+        hole(1., 2.),
+        hole(4., 3.),
+        hole(8., 2.),
+        square(0., 0.),
+        square(30., 20.),
+        hole(31., 2.),
+        hole(34., 3.),
+        square(60., 20.),
+    ];
+    for _ in 0..2 {
+        // The first polygon exceeds the cap. Keep the first of two equally
+        // large holes. The second fits exactly and retains input order.
+        assert_eq!(classify_ring_indices(&rings, 3), [vec![1, 3, 2], vec![6, 7, 8], vec![9]]);
+        assert_eq!(classify_ring_indices(&rings, 0), [vec![1, 2, 3, 4], vec![6, 7, 8], vec![9]]);
+        for ring in &mut rings {
+            ring.reverse();
         }
     }
-    polygons
-        .into_iter()
-        .map(|mut p| {
-            if max_rings > 1 && p.len() > max_rings {
-                crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                p.truncate(max_rings);
-            }
-            p.into_iter().map(|(_, r)| r).collect()
-        })
-        .collect()
+    // Empty input and one degenerate ring retain the single-path behavior.
+    assert_eq!(classify_ring_indices(&[], 500), [Vec::<usize>::new()]);
+    assert_eq!(classify_ring_indices(&rings[..1], 500), [vec![0]]);
+    assert!(classify_ring_indices(&[vec![], vec![]], 500).is_empty());
 }

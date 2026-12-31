@@ -102,12 +102,8 @@ fn compare(scene: Scene, moves: &[[f64; 2]]) -> Result<(), TestCaseError> {
             let layers = edited.kept.retained().unwrap().query_layers.as_ref().unwrap();
             prop_assert!(layers[0].as_ref().unwrap().delta_base_ptr().is_some());
         }
-        let mut a = edited.take_feature_index().unwrap();
-        let mut b = fresh.take_feature_index().unwrap();
-        if scene.projected {
-            a.set_test_viewport([SIZE as f64; 2]);
-            b.set_test_viewport([SIZE as f64; 2]);
-        }
+        let a = edited.take_feature_index().unwrap();
+        let b = fresh.take_feature_index().unwrap();
         for (pos, hit) in [(prev, false), ([x, y], true), ([0., 24.], true)] {
             let [u, v] = scene.point(&fresh, pos);
             let [col, row] = [u, v].map(|p| (p * scene.ratio) as usize);

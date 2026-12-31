@@ -341,7 +341,7 @@ fn labels_follow_the_view_until_their_bucket_is_built() {
         assert_eq!(plan.labels.len(), 1);
         let labels = plan.labels.values().next().unwrap();
         assert_eq!(labels.len(), 1);
-        assert_eq!(labels[0].text.as_ref().unwrap().formatted.sections[0].text, "A");
+        assert_eq!(labels[0].text.as_ref().unwrap().first_text(), "A");
         assert!(labels[0].geometry.is_empty());
     }
     // The response belongs to the old view. Only the glyphs can survive the switch.

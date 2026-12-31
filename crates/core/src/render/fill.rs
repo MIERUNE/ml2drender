@@ -8,8 +8,17 @@ use super::{
 };
 
 mod build;
+#[cfg(feature = "gpu-prototype")]
+mod extrusion;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use extrusion::{ExtrusionLight, ExtrusionMesh, gpu_extrusions};
+#[cfg(feature = "gpu-prototype")]
+mod gpu;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use gpu::gpu_fills;
 mod interior;
 mod paint;
+mod patch;
 mod tile;
 
 use interior::{BucketCaches, FillPainter, draw_polygon};
@@ -36,6 +45,9 @@ pub(super) struct FillBucket {
     outline: RefCell<Vec<[u32; 2]>>,
     /// Screen-space `edge_triangles` meshes for the current camera.
     edge_cache: RefCell<EdgeCache>,
+    pub(super) edits: super::patch::Edits,
+    /// Elements of the lazy meshes that no polygon refers to any more.
+    unused_mesh: usize,
 }
 
 /// A single simple ring is already the boundary left by cancelling the interior
@@ -257,6 +269,21 @@ pub(super) fn projected_ring_outline(
 }
 
 impl FillPolygon {
+    /// Without a mesh: drawing on Mercator triangulates what is on the screen.
+    fn lazy(storage: &[[f64; 2]], points: std::ops::Range<usize>, ring_lens: std::ops::Range<usize>) -> Self {
+        Self {
+            crs: 0,
+            bounds: Self::bounds_of(&storage[points.clone()]),
+            outline: Default::default(),
+            points,
+            ring_lens,
+            triangles: Default::default(),
+            edge: false,
+            ring_outline: false,
+            rings: false,
+        }
+    }
+
     pub(super) fn bounds_of(points: &[[f64; 2]]) -> [f32; 4] {
         let bounds = super::point_bounds(points.iter());
         // Round outwards even when a tile coordinate is beyond exact f32 integers.
@@ -531,9 +558,24 @@ fn fill_bucket_for_tile(
         } else {
             (0.0, false)
         };
-        tf.cached_geometry(layer, ctx, step, smooth)
-            .unwrap_or_else(|| tf.store_geometry(layer, ctx, step, smooth, FillBucket::new(layer, ctx, tf, 0.0)))
+        fill_geometry(layer, ctx, tf, step, smooth)
     }
+}
+
+/// The bucket without rounded corners, with the edits since it was last used.
+fn fill_geometry(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, step: f64, smooth: bool) -> Rc<FillBucket> {
+    if let Some(bucket) = tf.cached_geometry::<FillBucket>(layer, ctx, step, smooth) {
+        if !bucket.edits.is_stale() {
+            return bucket;
+        }
+        drop(bucket);
+        // Only buckets under this key are kept for edits.
+        let key = BucketKey::geometry(layer, ctx);
+        if let Some(bucket) = tf.take_bucket::<FillBucket>(key).and_then(|b| b.patched(layer, ctx, tf)) {
+            return tf.return_bucket(key, bucket);
+        }
+    }
+    tf.store_geometry(layer, ctx, step, smooth, FillBucket::new(layer, ctx, tf, 0.0))
 }
 
 /// Half-open antimeridian clip for a single outline edge (matching GL JS `clipAntimeridian()`).
@@ -924,9 +966,7 @@ pub(super) fn query_fill(
         if subset.is_some_and(<[_]>::is_empty) {
             continue;
         }
-        let bucket = tf
-            .cached_geometry(layer, ctx, 0.0, false)
-            .unwrap_or_else(|| tf.store_geometry(layer, ctx, 0.0, false, FillBucket::new(layer, ctx, tf, 0.0)));
+        let bucket = fill_geometry(layer, ctx, tf, 0.0, false);
         if bucket.groups.is_empty() {
             continue;
         }

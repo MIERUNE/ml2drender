@@ -37,6 +37,8 @@ mod frame_cache;
 mod layer_draw;
 use layer_draw::LayerPass;
 pub(crate) mod geojson;
+#[cfg(feature = "gpu-prototype")]
+mod gpu;
 mod hash;
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,7 +85,7 @@ mod vector_tests;
 mod view;
 pub use projection::Projection;
 pub use query::FeatureIndex;
-pub use render::{LineBreaking, TextQuality};
+pub use render::{LineBreaking, TextQuality, WordBreaker};
 #[cfg(feature = "scene-capture")]
 pub use scene::{CellText, Scene, SceneItem, TextCells};
 pub use screen::{ScreenCamera, ScreenProjection};
@@ -586,6 +588,8 @@ pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
     defer_hits: bool,
+    #[cfg(feature = "gpu-prototype")]
+    gpu: gpu::Meshes,
     hit_inputs: Vec<query::deferred::Inputs>,
     /// Whether the camera changed since the last frame.
     camera_moved: bool,
@@ -624,6 +628,7 @@ pub struct Renderer {
     bucket_inputs: HashMap<usize, render::BucketInputs>,
     /// The collision grid of the last placement, cleared and reused by the next.
     collision: std::cell::RefCell<Option<symbol::placement::CollisionIndex>>,
+    last_placement: std::cell::RefCell<Option<render_passes::LastPlacement>>,
     /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
     /// `provide` matches against these, so a view change in between does not lose them.
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
@@ -787,6 +792,8 @@ impl Renderer {
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
+            #[cfg(feature = "gpu-prototype")]
+            gpu: Default::default(),
             defer_hits: false,
             hit_inputs: Vec::new(),
             camera_moved: false,
@@ -807,6 +814,7 @@ impl Renderer {
             preview: false,
             glyph_preview: false,
             collision: Default::default(),
+            last_placement: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
             requested: Default::default(),
@@ -1328,6 +1336,7 @@ impl Renderer {
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
+        *self.last_placement.get_mut() = None;
         self.glyphs.store.set_keep_files(keep);
         if keep {
             self.output_space.disarm();
@@ -1395,6 +1404,7 @@ impl Renderer {
     pub fn trim_tiles(&mut self, keep_parent: bool) {
         self.invalidate_frame();
         self.output_space.reset(!self.keep_buckets);
+        *self.last_placement.get_mut() = None;
         self.raster_fades = None;
         self.requested.get_mut().clear();
         self.glyphs.clear_requests();
@@ -1455,6 +1465,16 @@ impl Renderer {
         }
     }
 
+    /// Find the words of scripts without spaces, so that their labels can wrap. By default they stay
+    /// on one line, except with declared font faces, which bring a dictionary (`font-faces` feature).
+    pub fn set_word_breaker(&mut self, breaker: Option<WordBreaker>) {
+        self.invalidate_frame();
+        self.glyphs.store.set_word_breaker(breaker);
+        for source in self.sources.values_mut() {
+            source.clear_symbol_buckets();
+        }
+    }
+
     /// Source IDs and raw attribution HTML in order of first visible layer.
     /// Visibility depends on zoom and layout, not pixel coverage or tile availability.
     /// Read this with the same view and state as the rendered image.
@@ -1476,10 +1496,9 @@ impl Renderer {
         for layer in &self.style.layers {
             let Some(id) = layer.source() else { continue };
             let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
-            if matches!(
-                layer.layer_type(),
-                LayerType::Background | LayerType::FillExtrusion | LayerType::Unsupported(_)
-            ) || seen.contains(id)
+            if matches!(layer.layer_type(), LayerType::Background | LayerType::Unsupported(_))
+                || (layer.layer_type() == &LayerType::FillExtrusion && self.active_warp().is_some())
+                || seen.contains(id)
                 || html.trim().is_empty()
                 || layer.is_hidden(&ctx)
             {
@@ -1566,6 +1585,7 @@ impl Renderer {
         ctx.text_quality = self.text_quality;
         ctx.line_breaking = self.line_breaking;
         ctx.keep_buckets = self.keep_buckets;
+        ctx.light = self.style.light.as_deref();
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {
@@ -1963,7 +1983,8 @@ impl Renderer {
         } else {
             animation.as_ref().and_then(|(f, _)| f.placed.clone()).unwrap_or_else(|| {
                 let placement = view.placement.as_deref().map(|t| self.ctx_for(t));
-                self.place_symbols(placement.as_ref().unwrap_or(out_ctx), frame)
+                // Fades change what they are given, so a second copy would cost more than it saves.
+                self.place_symbols(placement.as_ref().unwrap_or(out_ctx), frame, animation.is_none())
             })
         };
         if let Some((fades, time)) = animation {
@@ -2048,7 +2069,7 @@ impl Renderer {
             return None;
         }
         let space = self.output_space.take();
-        let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
+        let mut index = self.new_feature_index();
         #[cfg(feature = "scene-capture")]
         let mut scene: Option<Scene> = None;
         if let Some(w) = self.active_warp().filter(|w| w.is_empty()).cloned() {

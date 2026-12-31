@@ -28,6 +28,10 @@ fn covers_view(t: &Transform, w: usize, h: usize) -> bool {
 
 /// Clear a target directly to a solid bottom background.
 pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[u8; 4]> {
+    raster::opaque_pixel(background_color(layer, ctx, w, h)?)
+}
+
+pub(crate) fn background_color(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[f32; 4]> {
     let covered = match ctx.transform.warp() {
         Some(world) => world.all_valid,
         None => covers_view(ctx.transform, w, h),
@@ -37,10 +41,56 @@ pub fn background_clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<
     }
     let tile = dummy_tile();
     let opacity = num(&ctx.paint(layer, crate::expression::style::Paint::BackgroundOpacity, None, &tile));
-    raster::opaque_pixel(color(
-        &ctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile),
-        opacity,
-    ))
+    Some(color(&ctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile), opacity))
+}
+
+/// A part of a background, as a square of tile units: its place and what fills it.
+#[cfg(feature = "gpu-prototype")]
+pub(crate) struct Sheeted {
+    pub(crate) turn: [f64; 2],
+    pub(crate) to_screen: [f64; 4],
+    /// `Channel::Image` with the numbers of `TilePattern`, or a color.
+    pub(crate) fill: Result<(super::gpu::Shade, [f32; 4], f64), [f32; 4]>,
+}
+
+/// A background that is not one color everywhere.
+#[cfg(feature = "gpu-prototype")]
+pub(crate) fn gpu_background(layer: &Layer, ctx: &Ctx, shared: &super::gpu::Shared) -> Vec<Sheeted> {
+    use crate::expression::style::Paint;
+    let t = ctx.transform;
+    let opacity = num(&ctx.paint(layer, Paint::BackgroundOpacity, None, &dummy_tile()));
+    if layer.paint_properties().is_set(Paint::BackgroundPattern) {
+        let name = ctx.eval(layer.paint(Paint::BackgroundPattern), None, &dummy_tile(), t.zoom.floor());
+        let image = shared.image(ctx, &name, opacity, f64::MIN_POSITIVE);
+        if image[1] == 0. {
+            return Vec::new();
+        }
+        let z = t.zoom.floor().max(0.) as u8;
+        let part = |(x, y, wrap): (i32, i32, i32)| {
+            let canonical = crate::tile::TileId { z, x: x as u32, y: y as u32 };
+            let tile = RenderTile { overscaled_z: z, wrap, canonical };
+            let pattern = pattern::TilePattern::new(ctx, &tile);
+            let (turn, to_screen) = super::gpu::placement(ctx, &tile, [0.; 2]);
+            Sheeted { turn, to_screen, fill: Ok((image, pattern.corner(), pattern.tile_ratio)) }
+        };
+        return t.covering_tiles(z as i32).into_iter().map(part).collect();
+    }
+    // The world has an end in the north and in the south only.
+    let color = color(&ctx.paint(layer, Paint::BackgroundColor, None, &dummy_tile()), opacity);
+    let (a, b) = (t.world_to_screen([0., 0.]), t.world_to_screen([t.world_size, 0.]));
+    let side = [b[0] - a[0], b[1] - a[1]];
+    let length = side[0].hypot(side[1]);
+    let turn = side.map(|v| v / length);
+    let [w, h] = t.pixel_size().map(|v| v as f64);
+    // As many worlds side by side as the view may show.
+    let middle = (w / 2. - a[0]) * turn[0] + (h / 2. - a[1]) * turn[1];
+    let [first, last] = [-1., 1.].map(|k| ((middle + k * (w + h) / 2.) / length).floor() as i64);
+    let world = |i: i64| {
+        let at = i as f64 * length;
+        let to_screen = [length / EXTENT, length / EXTENT, a[0] + at * turn[0], a[1] + at * turn[1]];
+        Sheeted { turn, to_screen, fill: Err(color) }
+    };
+    (first..=last).map(world).collect()
 }
 
 /// Returns whether anything was drawn in `Pass::Opaque`.

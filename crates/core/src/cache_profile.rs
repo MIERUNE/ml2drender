@@ -7,8 +7,10 @@ use std::cell::Cell;
 pub(crate) struct Work {
     pub hits: usize,
     pub builds: usize,
+    pub patches: usize,
     pub uncached: usize,
     pub placement_attempts: usize,
+    pub reused_placements: usize,
     pub projected_points: usize,
     pub decoded_glyphs: usize,
     pub tile_evictions: usize,
@@ -16,7 +18,7 @@ pub(crate) struct Work {
 }
 
 thread_local! {
-    static WORK: Cell<Work> = Cell::default();
+    pub(crate) static WORK: Cell<Work> = Cell::default();
 }
 
 pub(crate) fn record(f: impl FnOnce(&mut Work)) {

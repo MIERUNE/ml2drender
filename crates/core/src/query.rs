@@ -1,5 +1,7 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
 pub(crate) mod deferred;
+#[cfg(feature = "gpu-prototype")]
+mod extrusion;
 mod fill;
 mod line;
 mod source;
@@ -9,7 +11,7 @@ mod tile;
 pub(crate) use source::SourceSnapshot;
 
 use crate::{
-    Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
+    ActiveProjection, Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
     expression::{self as ex, analysis::Dependencies as D},
     hash::HashSet,
     mvt::FeatureId,
@@ -29,6 +31,12 @@ pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
     matches!(ty, LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
 }
 
+// CPU redraw paths do not build extrusion hits. Tile decoding must still
+// retain the properties when the same renderer can prepare a WebGPU frame.
+pub(super) fn needs_properties(ty: &crate::LayerType) -> bool {
+    supports_layer(ty) || (cfg!(feature = "gpu-prototype") && *ty == crate::LayerType::FillExtrusion)
+}
+
 // Opt in before decoding. A query can read attributes unused by any style expression.
 pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>>) -> bool {
     if !reqs.values().any(|r| r.keys != PropertyKeys::All) {
@@ -41,7 +49,7 @@ pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>
 }
 
 impl Renderer {
-    /// Collect circle, fill, line and symbol hits on subsequent style-camera draws. Call before `needs`.
+    /// Collect circle, fill, line and symbol hits on subsequent draws. Call before `needs`.
     pub fn enable_feature_queries(&mut self) {
         if self.queries_enabled {
             return;
@@ -59,6 +67,19 @@ impl Renderer {
                 self.glyphs.invalidate_plan();
             }
         }
+    }
+
+    pub(super) fn new_feature_index(&self) -> Option<Box<FeatureIndex>> {
+        self.queries_enabled.then(|| {
+            Box::new(match self.projection.active() {
+                // An explicit CRS has no style camera. Use the requested CSS
+                // viewport, independent of the Mercator camera for tile coverage.
+                Some(ActiveProjection::Projected(view, _)) => {
+                    FeatureIndex { css: [view.width as f64, view.height as f64], ..FeatureIndex::default() }
+                }
+                _ => FeatureIndex::new(self.screen_camera()),
+            })
+        })
     }
 
     /// Take the index immediately after a successful draw. It outlives this renderer.
@@ -181,6 +202,8 @@ struct Circle {
 }
 
 enum Shape {
+    #[cfg(feature = "gpu-prototype")]
+    Building(Box<extrusion::Building>),
     Circle(Circle),
     Fill(fill::Polygon),
     Line(line::Line),
@@ -191,6 +214,8 @@ impl Shape {
     fn bounds(&self) -> Bounds {
         match self {
             Self::Circle(Circle { center: [x, y], radius: r, .. }) => [x - r, y - r, x + r, y + r],
+            #[cfg(feature = "gpu-prototype")]
+            Self::Building(b) => b.bounds,
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
             Self::Symbol(hit) => hit.bounds,
@@ -200,6 +225,8 @@ impl Shape {
     fn intersects(&self, layer: &LayerIndex, clip: Bounds, bounds: Bounds) -> bool {
         match self {
             Self::Circle(circle) => circle.intersects(bounds),
+            #[cfg(feature = "gpu-prototype")]
+            Self::Building(b) => b.intersects(bounds),
             Self::Fill(polygon) => polygon.intersects(layer, clip, bounds),
             Self::Line(line) => line.intersects(layer, clip, bounds),
             Self::Symbol(hit) => hit.intersects(bounds),
@@ -293,6 +320,8 @@ impl LayerIndex {
             info: LayerInfo {
                 id: layer.id().to_owned(),
                 kind: match layer.layer_type() {
+                    #[cfg(feature = "gpu-prototype")]
+                    crate::LayerType::FillExtrusion => "fill-extrusion",
                     crate::LayerType::Fill => "fill",
                     crate::LayerType::Line => "line",
                     crate::LayerType::Circle => "circle",
@@ -362,6 +391,10 @@ impl LayerIndex {
 /// Only matching attributes cross the host boundary.
 #[derive(Default)]
 pub struct FeatureIndex {
+    #[cfg(feature = "gpu-prototype")]
+    terrain: Option<extrusion::Terrain>,
+    #[cfg(feature = "gpu-prototype")]
+    drape: Option<crate::gpu::camera::Drape>,
     css: [f64; 2],
     identity: bool,
     clip: Bounds,
@@ -386,13 +419,6 @@ impl FeatureIndex {
         let css = camera.map_or([0.; 2], |c| [c.view.width as f64, c.view.height as f64]);
         let identity = camera.is_some_and(|c| c.projection == crate::ScreenProjection::Identity);
         Self { css, identity, ..Self::default() }
-    }
-
-    /// Explicit projected views have no style camera. Supply its missing CSS extent
-    /// only in tests that exercise the captured geometry in such a view.
-    #[cfg(test)]
-    pub(crate) fn set_test_viewport(&mut self, css: [f64; 2]) {
-        self.css = css;
     }
 
     #[cfg(test)]
@@ -576,10 +602,29 @@ impl FeatureIndex {
         let mut output = Vec::new();
         let mut serializer = serde_json::Serializer::new(&mut output);
         let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
-        for layer in self.layers.iter().rev() {
+        #[cfg(feature = "gpu-prototype")]
+        let (nearest, ground_point) = if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+            let ground = self.terrain_depth(bounds);
+            let nearest = self.visible_building(bounds, ground);
+            let map = self.drape.and_then(|d| d.map_point([r * 0.5, b * 0.5], [bounds[0], bounds[1]], ground?));
+            (nearest, map)
+        } else if self.drape.is_some() {
+            return Err(Error::Unsupported("draped features require a point query".into()));
+        } else {
+            (None, None)
+        };
+        for (_i, layer) in self.layers.iter().enumerate().rev() {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
+            // Reuse the flat vector index only at the nearest visible surface.
+            #[cfg(feature = "gpu-prototype")]
+            let bounds = if self.drape.is_some() && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol") {
+                let Some([u, v]) = ground_point.filter(|_| nearest.is_none()) else { continue };
+                [u, v, u, v]
+            } else {
+                bounds
+            };
             let origin = self.vector_origin;
             let (clip, bounds) = if origin == [0, 0] || layer.info.kind == "symbol" {
                 (self.clip, bounds)
@@ -657,6 +702,13 @@ impl FeatureIndex {
                     }
                 }
             } else {
+                #[cfg(feature = "gpu-prototype")]
+                if layer.info.kind == "fill-extrusion" && bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+                    if let Some((_, id)) = nearest.filter(|&(i, _)| i == _i) {
+                        emit(layer, id)?;
+                    }
+                    continue;
+                }
                 for id in layer.candidates(bounds).rev() {
                     emit(layer, id)?;
                 }
@@ -711,6 +763,38 @@ mod proptests;
 mod spatial_tests {
     use crate::{Renderer, View};
     use serde_json::{Value, json};
+
+    #[test]
+    fn projected_hits_use_the_output_css_viewport() {
+        use crate::{projection::test_crs, reproject::ProjectedView};
+
+        let style = json!({
+            "version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"bottom","type":"circle","source":"s"},{"id":"top","type":"circle","source":"s"}]
+        });
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+        r.enable_feature_queries();
+        r.set_projected_view(&ProjectedView {
+            projjson: test_crs::projected("Equal Earth", test_crs::WGS84, &[]),
+            bbox: [-300000., -225000., 100000., 75000.],
+            width: 200,
+            height: 150,
+            pixel_ratio: 1.5,
+            margin: 4,
+            bearing: 0.,
+            tiled: false,
+        })
+        .unwrap();
+        let rgba = r.render().unwrap();
+        // The origin is three quarters across and one quarter down the output.
+        assert_ne!(rgba[(56 * 300 + 225) * 4 + 3], 0);
+        let index = r.take_feature_index().unwrap();
+        let hits = index.query_json(r#"{"bounds":[150,37.5,150,37.5]}"#).unwrap();
+        let hits: Vec<Value> = serde_json::from_str(&hits).unwrap();
+        assert_eq!(hits.iter().map(|h| &h["layer"]).collect::<Vec<_>>(), ["top", "bottom"]);
+        assert_eq!(index.query_json(r#"{"bounds":[225,56,225,56]}"#).unwrap(), "[]");
+    }
 
     #[test]
     fn detached_query_uses_geometry_after_a_filter_only_bucket_is_gone() {

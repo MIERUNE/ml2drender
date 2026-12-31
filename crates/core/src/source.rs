@@ -79,16 +79,16 @@ impl TileJson {
 fn geojson_filter<'a>(
     filter: Option<&'a expression::Expression>,
     check: &'a (dyn Fn(&str) -> bool + Sync),
-) -> impl FnMut(&J) -> bool + 'a {
+) -> impl FnMut(&J, &J) -> bool + 'a {
     let mut scan = filter.map(|e| e.scan());
-    move |f| {
+    move |id, props| {
         let Some(scan) = &mut scan else { return true };
-        let properties = match expression::Value::from_json(&f["properties"]) {
+        let properties = match expression::Value::from_json(props) {
             expression::Value::Object(o) => expression::Properties::Object(o),
             _ => Default::default(),
         };
         let mut feature = expression::Feature::new(properties);
-        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        feature.id = (!id.is_null()).then(|| expression::Value::from_json(id));
         let ctx = expression::EvalContext::new(&feature).with_supported_script(check);
         matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
     }
@@ -101,6 +101,14 @@ pub(crate) struct GeoJsonConfig {
 }
 
 impl GeoJsonConfig {
+    pub(crate) fn builder(&self, count: usize) -> geojson::Builder {
+        geojson::Builder::new(self.options.clone(), count, self.filter.is_none())
+    }
+
+    pub(crate) fn filter<'a>(&'a self, check: &'a (dyn Fn(&str) -> bool + Sync)) -> impl FnMut(&J, &J) -> bool + 'a {
+        geojson_filter(self.filter.as_deref(), check)
+    }
+
     pub(crate) fn from_options(o: GeoJsonOptions, identity: bool) -> Self {
         let scale = geojson::EXTENT / 512.0;
         let cluster = o.cluster.map(|c| supercluster::Options {
@@ -135,8 +143,10 @@ impl GeoJsonConfig {
         bytes: &[u8],
         check: &(dyn Fn(&str) -> bool + Sync),
     ) -> Option<(geojson::GeoJsonIndex, bool)> {
-        let mut keep = geojson_filter(self.filter.as_deref(), check);
-        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut keep)
+        let mut keep = self.filter(check);
+        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut |f| {
+            self.filter.is_none() || keep(&f["id"], &f["properties"])
+        })
     }
 
     pub(crate) fn build(
@@ -150,7 +160,8 @@ impl GeoJsonConfig {
             && data["type"] == "FeatureCollection"
             && let Some(features) = data.get_mut("features").and_then(J::as_array_mut)
         {
-            features.retain(geojson_filter(self.filter.as_deref(), check));
+            let mut keep = self.filter(check);
+            features.retain(|f| keep(&f["id"], &f["properties"]));
         }
         let mut index = geojson::GeoJsonIndex::new(&data, self.options.clone());
         if inline && self.filter.is_none() {
@@ -238,7 +249,7 @@ pub(crate) enum Data {
 pub(crate) enum TileData {
     Vector(Arc<Vec<mvt::Layer>>),
     Raster(Rc<image::Texture>),
-    Dem(Rc<render::dem::Dem>),
+    Dem(Rc<render::dem::SharedDem>),
 }
 
 /// All style layers that consume this source layer share the decoded tile,
@@ -644,8 +655,12 @@ impl Source {
         let index = Rc::make_mut(index);
         let dirty = index.commit_update(update);
         let mut patched: Vec<(TileId, usize)> = Vec::new();
-        let mut all_dirty =
-            dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > max_dirty_changes;
+        // The edited features of each patched tile, as a range of `patched`.
+        let mut patched_tiles = HashMap::default();
+        let patchable = !dirty.had_removals()
+            && !dirty.changed_rows().is_empty()
+            && dirty.changed_rows().len() <= max_dirty_changes;
+        let mut all_dirty = !patchable;
         if let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &mut self.storage {
             let vector_layers = vector.vector_layers.get_mut();
             let tile_rows = geojson_tile_rows.get_mut();
@@ -653,19 +668,34 @@ impl Source {
                 if !dirty.touches(t) {
                     return true;
                 }
-                if !all_dirty
+                let start = patched.len();
+                // A tile that is made again, such as one with few features, does not affect the others.
+                if patchable
                     && let Some(ordinals) = tile_rows.get(&t)
                     && let VectorLayers::Ready(arc) = layers
                     && let Some(layer) = Arc::make_mut(arc).first_mut()
                     && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
                 {
+                    patched_tiles.insert(t, start..patched.len());
                     return true;
                 }
                 tile_rows.remove(&t);
                 all_dirty = true;
                 false
             });
-            vector.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+            vector.buckets.get_mut().retain(|&(_, t, _), buckets| {
+                if !dirty.touches(t) {
+                    return true;
+                }
+                // Drawing completes the kept buckets: only it knows the layers and their filters.
+                let (Some(range), Some(buckets)) = (patched_tiles.get(&t), Rc::get_mut(buckets)) else {
+                    return false;
+                };
+                let features: Vec<usize> = patched[range.clone()].iter().map(|&(_, i)| i).collect();
+                let buckets = buckets.get_mut();
+                buckets.retain(|_, bucket| crate::render::keep_edited(bucket.as_ref(), &features));
+                !buckets.is_empty()
+            });
         }
         (dirty, patched, all_dirty)
     }

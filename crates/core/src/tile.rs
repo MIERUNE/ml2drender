@@ -64,6 +64,43 @@ impl PixelPan {
     }
 }
 
+impl PartialEq for Transform {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            zoom,
+            world_size,
+            center,
+            pan,
+            bearing_deg,
+            bearing_rad,
+            width,
+            height,
+            pixel_ratio,
+            viewport_size,
+            rot,
+            warp,
+            identity,
+        } = self;
+        *zoom == other.zoom
+            && *world_size == other.world_size
+            && *center == other.center
+            && *pan == other.pan
+            && *bearing_deg == other.bearing_deg
+            && *bearing_rad == other.bearing_rad
+            && *width == other.width
+            && *height == other.height
+            && *pixel_ratio == other.pixel_ratio
+            && *viewport_size == other.viewport_size
+            && *rot == other.rot
+            && *identity == other.identity
+            // Another warp can differ in anything.
+            && match (warp, &other.warp) {
+                (Some(a), Some(b)) => std::rc::Rc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
+}
+
 /// Camera for a 2D Web Mercator map: world coordinates are in CSS pixels at `zoom`
 /// (world is `512 * 2^zoom` wide), screen coordinates in device pixels.
 #[derive(Debug, Clone)]

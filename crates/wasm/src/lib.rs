@@ -15,6 +15,8 @@ use ml2drender::{
 use std::cell::{Cell, RefCell};
 
 mod memory;
+#[cfg(target_arch = "wasm32")]
+mod words;
 use memory::{Failure, encode_input, fail, with_inputs};
 pub use memory::{alloc, dealloc};
 
@@ -411,7 +413,10 @@ pub extern "C" fn renderer_new_checked(
 
 fn renderer_result(result: Result<Renderer, ml2drender::Error>) -> u32 {
     match result {
-        Ok(r) => RENDERERS.with(|cell| {
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        Ok(mut r) => RENDERERS.with(|cell| {
+            #[cfg(target_arch = "wasm32")]
+            r.set_word_breaker(Some(words::breaker));
             let Ok(mut renderers) = cell.try_borrow_mut() else { return fail(b"Renderer is in use") };
             renderers.insert(r)
         }),
@@ -972,6 +977,63 @@ pub extern "C" fn renderer_apply_layer_edits(r: u32, ptr: *const u8, len: usize)
             let json = String::from_utf8_lossy(input);
             clear_out();
             checked(renderer.apply_layer_edits_json(&json))
+        })
+    })
+}
+
+/// Prepare a frame for the WebGPU prototype (see `Renderer::gpu_frame`). On success, take its hits with
+/// `renderer_take_feature_index`.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_frame(r: u32) -> u32 {
+    with_renderer(r, |renderer| {
+        clear_out();
+        encoded(renderer.gpu_frame())
+    })
+}
+
+/// Prepare an interactive north-up frame at a pitch in degrees.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {
+    with_renderer(r, |renderer| {
+        clear_out();
+        encoded(renderer.gpu_frame_at_pitch(pitch))
+    })
+}
+
+/// Prepare a frame of an animated view (see `Renderer::gpu_frame_ms`). A `now` that is not finite ends all fades.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_frame_ms(r: u32, pitch: f64, oldest: f64, now: f64, symbol_fade: f64) -> u32 {
+    with_renderer(r, |renderer| {
+        clear_out();
+        encoded(renderer.gpu_frame_ms(pitch, oldest as u64, Some(now), symbol_fade))
+    })
+}
+
+/// Set the WebGPU terrain grid from little-endian f32 meters, north row first.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_terrain(
+    r: u32,
+    w: f64,
+    s: f64,
+    e: f64,
+    n: f64,
+    cols: u32,
+    rows: u32,
+    ptr: *const u8,
+    len: usize,
+) -> u32 {
+    with_inputs([(ptr, len)], |[bytes]| {
+        with_renderer(r, |renderer| {
+            clear_out();
+            if cols > 257 || rows > 257 || len != cols as usize * rows as usize * 4 {
+                return fail(b"Invalid elevation grid dimensions");
+            }
+            let samples = bytes.as_chunks::<4>().0.iter().copied().map(f32::from_le_bytes).collect();
+            encoded(renderer.set_gpu_terrain([w, s, e, n], [cols as usize, rows as usize], samples).map(|_| Vec::new()))
         })
     })
 }

@@ -487,10 +487,7 @@ fn draw_sdf_glyph_aa<const MODE: u8>(
                         read(u32x4_extract_lane::<3>(xi)),
                     );
                     if !cutoff_positive || v128_any_true(u8x16_sub_sat(pixels, cutoff_u8)) {
-                        let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
-                        let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
-                        let b2 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[2]));
-                        let b3 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[3]));
+                        let [b0, b1, b2, b3] = k.channels_raw::<4>(pixels);
                         let top_v = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
                         let bot_v = f32x4_add(b2, f32x4_mul(f32x4_sub(b3, b2), fx));
                         let dist255 = f32x4_add(top_v, f32x4_mul(f32x4_sub(bot_v, top_v), fy));
@@ -727,10 +724,7 @@ fn draw_sdf_glyph_rot<const MODE: u8>(
                         read(u32x4_extract_lane::<3>(indices)),
                     );
                     if !cutoff_positive || v128_any_true(u8x16_sub_sat(pixels, cutoff_u8)) {
-                        let b0 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[0]));
-                        let b1 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[1]));
-                        let b2 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[2]));
-                        let b3 = f32x4_convert_u32x4(u8x16_swizzle(pixels, k.channel[3]));
+                        let [b0, b1, b2, b3] = k.channels_raw::<4>(pixels);
                         let top_v = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
                         let bot_v = f32x4_add(b2, f32x4_mul(f32x4_sub(b3, b2), fx));
                         let dist255 = f32x4_add(top_v, f32x4_mul(f32x4_sub(bot_v, top_v), fy));
@@ -956,7 +950,7 @@ pub(super) fn draw_textured_quad<const N: usize>(
     {
         use crate::render::v128::*;
         use crate::render::x4;
-        let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+        let f = |x: f32| f32x4_splat(hoist(x));
         let to = total_opacity;
         // Fast path for non-SDF color icons: skip all SDF smoothstep/halo setup, hoist the icon
         // mip level and dimensions once per quad, and skip blending transparent 4-pixel footprints.

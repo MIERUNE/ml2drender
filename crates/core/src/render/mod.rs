@@ -3,20 +3,30 @@
 pub(crate) mod atmosphere;
 mod background;
 mod bucket;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod changes;
 mod circle;
 mod coordinates;
 pub mod dem;
 mod densify;
 mod direct;
+pub mod extrusion;
 mod fill;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, gpu_extrusions, gpu_fills};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
 pub mod heatmap;
 #[cfg(all(simd, not(target_arch = "wasm32")))]
 mod kernel;
 #[cfg(simd)]
 mod libm4;
 mod line;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use line::{dash_rows, gpu_lines};
 mod line_segment;
 mod paint_extent;
+mod patch;
 mod pattern;
 pub mod raster;
 pub mod raster_layer;
@@ -38,7 +48,7 @@ pub use background::{Pass, background_clear, draw_background};
 #[cfg(test)]
 pub(crate) use bucket::cache_bytes;
 pub use bucket::{BucketFeature, TileBuckets, TileFeatures, classify_ring_indices, classify_rings};
-pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs};
+pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs, keep_edited};
 use bucket::{BucketPaths, Rounding, classify_paths, geometry_type, point_bounds, signed_area};
 pub use circle::draw_circle;
 use circle::query_circle;
@@ -51,6 +61,7 @@ pub(crate) use densify::{BEND_PX, Cubic, EDGE_STEPS, SmoothGrids, densify_grid_b
 use densify::{CUBIC_HALF, CUBIC_PX, CheckedEdges, OrthoBend, OrthoChords, SMOOTH_GRID, densify_into, mid, subdivide};
 pub use densify::{Granularity, Split, densify};
 use densify::{PROJECTED_SEGMENT, SMOOTH_BUFFER, UNPROJECTED};
+pub use extrusion::draw_fill_extrusion;
 pub use fill::draw_fill;
 use fill::query_fill;
 #[cfg(test)]
@@ -64,12 +75,19 @@ pub(crate) use paint_extent::{
     layer_paint_translate, layer_queries_depend_on_feature_state, layer_size_depends_on_feature_state,
     line_paint_pad_px,
 };
+pub(crate) use patch::Edits;
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
 pub(crate) use tile_warp::TileScreenQuad;
 pub use tile_warp::{BENT_MIN, RotationGrid};
 use tile_warp::{TileClipInv, TileSmooth, bent, bounds_overlap, outside_clip, outside_clip_padded};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use {
+    background::{Sheeted, background_color, gpu_background},
+    circle::gpu::{gpu_points, needs_pixels},
+    circle::gpu_circles,
+};
 
 pub const EXTENT: f64 = 8192.0;
 
@@ -175,6 +193,11 @@ pub enum LineBreaking {
     GlJs,
 }
 
+/// Returns the byte offsets in a label, in ascending order, where a word starts. It is asked only
+/// about labels too long for one line with text in Thai, Lao, Burmese or Khmer, which put no
+/// spaces between words, and must always answer the same for the same text.
+pub type WordBreaker = fn(&str) -> Vec<usize>;
+
 // Group by target dimensions (and clip) so cache hits can borrow the ordered tile slice.
 type TileCache<K, T> = RefCell<HashMap<K, HashMap<Vec<RenderTile>, Rc<Vec<T>>>>>;
 
@@ -188,6 +211,7 @@ pub struct Ctx<'a> {
     #[cfg(feature = "font-faces")]
     pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
     pub images: &'a crate::sprite::ImageMap,
+    pub(crate) light: Option<&'a ex::style::RootProperties<ex::style::Light>>,
     global_state: Option<&'a ex::GlobalState>,
     pub(crate) source_state: Option<ex::GlobalState>,
     feature_states: Option<&'a FeatureStates>,
@@ -231,6 +255,7 @@ impl<'a> Ctx<'a> {
             #[cfg(feature = "label-reports")]
             keep_label_text: false,
             images,
+            light: None,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
             global_state: None,
@@ -273,6 +298,14 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn has_paint_transition_key(&self, layer_index: usize, key: ex::style::Paint) -> bool {
         self.paint_transitions.is_some_and(|pt| pt.get(layer_index, key).is_some())
+    }
+
+    /// Whether a transition of `key` comes from a value that depends on the feature.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn transitions_from_features(&self, layer_index: usize, key: ex::style::Paint) -> bool {
+        self.paint_transitions
+            .and_then(|pt| pt.get(layer_index, key))
+            .is_some_and(|active| active.starts_from_features())
     }
 
     pub(crate) fn is_paint_transition_unset(&self, layer_index: usize, key: ex::style::Paint) -> bool {

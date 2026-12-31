@@ -14,6 +14,21 @@ use crate::{
     render, reproject, source, style, symbol, tile,
 };
 
+/// The last placement of labels, for frames that change none of its inputs, such as a new color.
+pub(crate) struct LastPlacement {
+    inputs: symbol::placement::Inputs,
+    placements: Rc<Vec<Vec<Vec<symbol::placement::InstancePlacement>>>>,
+    queries: Option<Rc<Vec<Vec<symbol::placement::QueryBoxes>>>>,
+    shown: Rc<Vec<symbol::placement::Shown>>,
+}
+
+#[cfg(all(test, feature = "gpu-prototype"))]
+impl LastPlacement {
+    pub(crate) fn instances(&self) -> usize {
+        self.placements.iter().flatten().map(Vec::len).sum()
+    }
+}
+
 impl Renderer {
     /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
     /// source is one of these, even if nothing was visible.
@@ -123,8 +138,14 @@ impl Renderer {
     }
 
     /// Lays out (or reuses) the symbol buckets of all symbol layers and places them, from the top
-    /// layer down. Layers with identical layout share their leader's buckets.
-    pub(crate) fn place_symbols<'a>(&'a self, ctx: &render::Ctx, frame: &mut FrameTiles<'a>) -> symbol::fade::Placed {
+    /// layer down. Layers with identical layout share their leader's buckets. `remember` keeps the
+    /// placement for the next frame, whose labels may be the same.
+    pub(crate) fn place_symbols<'a>(
+        &'a self,
+        ctx: &render::Ctx,
+        frame: &mut FrameTiles<'a>,
+        remember: bool,
+    ) -> symbol::fade::Placed {
         let t = ctx.transform;
         let empty = mvt::Layer { name: String::new(), extent: 4096, features: vec![] };
         // Symbols are laid out and placed for all layers before drawing (placement runs from
@@ -144,7 +165,7 @@ impl Renderer {
             }
             std::mem::take(&mut plan.labels)
         });
-        let glyphs_resolved = labels.is_some() && !self.preview && self.export.is_none();
+        let glyphs_resolved = self.glyphs_resolved();
         let eval_ctx = self.eval_context(t.zoom);
         for &(index, group) in &self.style.symbols {
             let layer = &self.style.layers[index];
@@ -178,7 +199,11 @@ impl Renderer {
                 let key = self.symbol_key(layer, rt, tl.as_ref());
                 // Use completed symbols but never insert incomplete layouts
                 // into the cache shared by glyph-only previews.
-                let readable = !dynamic && (!self.glyph_preview || tile_buckets.borrow().contains_key(&key));
+                let readable = !dynamic
+                    && (!self.glyph_preview
+                        || (tile_buckets.borrow().get(&key))
+                            .and_then(|b| b.downcast_ref::<symbol::layout::SymbolBucket>())
+                            .is_some_and(|b| !b.edits.is_stale()));
                 let tf = render::TileFeatures {
                     tile: rt,
                     mask: &no_mask,
@@ -187,20 +212,23 @@ impl Renderer {
                 };
                 // The layout is camera-independent except for the world copy (in its tile) and the
                 // pixel ratio (icon scaling and the sprite); placement is redone each render.
-                buckets.push(tf.bucket_keyed(key, || {
-                    let prepared = labels.as_mut().and_then(|map| {
-                        // Prepared features have no scaled geometry. Avoid cloning
-                        // retained spatial inputs or mutable export data.
-                        if retain_labels && !dynamic && !src.all_layers() && !layer.needs_geometry() {
-                            let cached = map.entry((index, rt)).or_insert_with(|| layout.prepare_labels(&tf));
-                            Some(cached.clone())
-                        } else {
-                            map.remove(&(index, rt))
-                        }
-                    });
-                    let mut bucket = layout.build(&tf, prepared);
-                    bucket.glyph_layer = glyphs_resolved.then_some(index);
-                    bucket
+                let replaced = readable.then(|| self.replace_edited_labels(&mut layout, &tf, key, index)).flatten();
+                buckets.push(replaced.unwrap_or_else(|| {
+                    tf.bucket_keyed(key, || {
+                        let prepared = labels.as_mut().and_then(|map| {
+                            // Prepared features have no scaled geometry. Avoid cloning
+                            // retained spatial inputs or mutable export data.
+                            if retain_labels && !dynamic && !src.all_layers() && !layer.needs_geometry() {
+                                let cached = map.entry((index, rt)).or_insert_with(|| layout.prepare_labels(&tf));
+                                Some(cached.clone())
+                            } else {
+                                map.remove(&(index, rt))
+                            }
+                        });
+                        let mut bucket = layout.build(&tf, prepared);
+                        bucket.glyph_layer = glyphs_resolved.then_some(index);
+                        bucket
+                    })
                 }));
             }
 
@@ -213,18 +241,60 @@ impl Renderer {
             plan.labels = labels;
         }
         let placement_input = self.placement_input(&symbol_layers);
+        let inputs = symbol::placement::Inputs::new(ctx, &placement_input, self.tiled());
+        let last = self.last_placement.take();
+        // Reports, the overlay and character cells need more than the result.
+        #[cfg(feature = "label-reports")]
+        let plain = !self.label_reports;
+        #[cfg(not(feature = "label-reports"))]
+        let plain = true;
+        #[cfg(feature = "scene-capture")]
+        let plain = plain && ctx.cells.is_none();
+        let plain = plain && !self.collision_debug;
+        if let Some(last) = last
+            && plain
+            && last.queries.is_some() == self.queries_enabled
+            && last.inputs == inputs
+        {
+            #[cfg(test)]
+            crate::cache_profile::record(|c| c.reused_placements += 1);
+            let (placements, queries, shown) =
+                (Rc::clone(&last.placements), last.queries.clone(), Rc::clone(&last.shown));
+            if remember {
+                self.last_placement.replace(Some(last));
+            }
+            return symbol::fade::Placed {
+                layers: symbol_layers,
+                leaders,
+                placements,
+                debug: Vec::new(),
+                queries,
+                shown,
+            };
+        }
         let mut queries: Vec<_> = if self.queries_enabled {
             symbol_layers.iter().map(|(_, b)| vec![Vec::new(); b.len()]).collect()
         } else {
             Vec::new()
         };
-        let (placements, debug) = symbol::placement::place(
+        let symbol::placement::Outcome { placements, debug, shown } = symbol::placement::place(
             ctx,
             &placement_input,
-            self.tiled(),
+            &inputs,
             &mut self.collision.borrow_mut(),
             &mut queries,
+            plain && self.keep_buckets,
         );
+        #[cfg(test)]
+        if plain && self.keep_buckets {
+            // Leaving labels out must not change anything.
+            let work = crate::cache_profile::WORK.get();
+            let mut all: Vec<_> = queries.iter().map(|b| vec![Vec::new(); b.len()]).collect();
+            let complete = symbol::placement::place(ctx, &placement_input, &inputs, &mut None, &mut all, false);
+            crate::cache_profile::WORK.set(work);
+            assert!(complete.placements == placements && complete.shown == shown && all == queries);
+        }
+        let shown = Rc::new(shown);
         #[cfg(feature = "label-reports")]
         self.report_labels(ctx, frame, &symbol_layers, &leaders, &placements);
         // The draw pass only reads the placements. In low-memory mode let
@@ -232,8 +302,47 @@ impl Renderer {
         if !self.keep_buckets {
             *self.collision.borrow_mut() = None;
         }
-        let queries = (!queries.is_empty()).then(|| Rc::new(queries));
-        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries }
+        let queries = self.queries_enabled.then(|| Rc::new(queries));
+        let placements = Rc::new(placements);
+        if remember && plain && self.keep_buckets {
+            let (placements, queries, shown) = (Rc::clone(&placements), queries.clone(), Rc::clone(&shown));
+            self.last_placement.replace(Some(LastPlacement { inputs, placements, queries, shown }));
+        }
+        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries, shown }
+    }
+
+    /// Whether the glyphs of all labels were looked up since the last change of their text.
+    pub(crate) fn glyphs_resolved(&self) -> bool {
+        self.glyphs.plan().is_some() && !self.preview && self.export.is_none()
+    }
+
+    /// The cached labels of a tile with those of its edited features replaced. Otherwise a stale
+    /// bucket leaves the cache, to be built again.
+    pub(crate) fn replace_edited_labels(
+        &self,
+        layout: &mut symbol::layout::BucketBuilder,
+        tf: &render::TileFeatures,
+        key: render::BucketKey,
+        layer: usize,
+    ) -> Option<Rc<symbol::layout::SymbolBucket>> {
+        let glyph_layer = {
+            let cache = tf.buckets?.borrow();
+            let bucket = cache.get(&key)?.downcast_ref::<symbol::layout::SymbolBucket>()?;
+            if !bucket.edits.is_stale() {
+                return None;
+            }
+            bucket.glyph_layer
+        };
+        let bucket = tf.take_bucket::<symbol::layout::SymbolBucket>(key)?;
+        // The plan has looked up the glyphs of the edited features.
+        let resolved = match glyph_layer {
+            Some(looked_up) => looked_up == layer && self.glyphs_resolved(),
+            None => !self.uses_glyphs(),
+        };
+        if !resolved {
+            return None;
+        }
+        Some(tf.return_bucket(key, layout.patch(bucket, tf)?))
     }
 
     pub(crate) fn placement_input<'a>(
@@ -374,6 +483,29 @@ impl Renderer {
         (resolved, fades)
     }
 
+    /// The copies of an image in each world that may be visible.
+    pub(crate) fn image_quads(
+        coordinates: &[[f64; 2]; 4],
+        ctx: &render::Ctx,
+        (w, h): (usize, usize),
+    ) -> Option<impl Iterator<Item = render::raster_layer::Quad> + use<>> {
+        let (id, corners) = image_tile(coordinates, ctx.transform.identity)?;
+        let warp = image_warp(&corners);
+        let parallelogram = warp == [0.0, 0.0, 1.0] && {
+            let [tl, tr, br, bl] = corners;
+            tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
+        };
+        let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
+            .map(|p| ctx.transform.screen_to_world(p));
+        let ws = ctx.transform.world_size;
+        let (x0, x1) =
+            corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+        Some(((x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1).map(move |wrap| {
+            let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
+            render::raster_layer::Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram }
+        }))
+    }
+
     /// Whether a quad was submitted, so an empty picture needs no warp.
     pub(crate) fn draw_raster(
         &self,
@@ -387,21 +519,8 @@ impl Renderer {
         use render::raster_layer::{Quad, draw_quad};
         let (w, h) = (target.w, target.h);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-            let Some((id, corners)) = image_tile(coordinates, ctx.transform.identity) else { return false };
-            let warp = image_warp(&corners);
-            let parallelogram = warp == [0.0, 0.0, 1.0] && {
-                let [tl, tr, br, bl] = corners;
-                tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
-            };
-            // World copies of the image tile that may be visible.
-            let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
-                .map(|p| ctx.transform.screen_to_world(p));
-            let ws = ctx.transform.world_size;
-            let (x0, x1) =
-                corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
-            for wrap in (x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1 {
-                let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
-                let q = Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram };
+            let Some(quads) = Self::image_quads(coordinates, ctx, (w, h)) else { return false };
+            for q in quads {
                 draw_quad(target, ctx, &q, tex, params, None, None);
             }
             return true;
@@ -419,7 +538,7 @@ impl Renderer {
         drawn
     }
 
-    /// Fill each resolved DEM tile's 2px border from its neighbors (MapLibre's `backfillDEM`),
+    /// Pair each resolved DEM tile with the neighbors that fill its 2px border (`backfillDEM`),
     /// reusing cached `DemTile`s (and their lazily prepared hillshade slopes) across pans and
     /// zooms when the tile and its 8 neighbors are unchanged.
     pub(crate) fn backfilled_dems(
@@ -428,7 +547,7 @@ impl Renderer {
         resolved: &[(RenderTile, TileId)],
         direct: bool,
     ) -> Vec<Option<Rc<render::dem::DemTile>>> {
-        let raw: Vec<Option<&Rc<render::dem::Dem>>> = resolved
+        let raw: Vec<Option<&Rc<render::dem::SharedDem>>> = resolved
             .iter()
             .map(|(_, id)| match src.tile(id) {
                 Some(Some(TileData::Dem(d))) => Some(d),
@@ -467,13 +586,9 @@ impl Renderer {
                 {
                     return Some(Rc::clone(cached));
                 }
-                let mut dem = (**center).clone();
-                for (j, _, dx, dy) in neighbors.into_iter().flatten() {
-                    if let Some(b) = raw[j] {
-                        dem.backfill(b, dx, dy);
-                    }
-                }
-                let tile = Rc::new(render::dem::DemTile::new(dem));
+                let neighbors = neighbors.into_iter().flatten();
+                let neighbors = neighbors.filter_map(|(j, _, dx, dy)| Some((Rc::clone(raw[j]?), dx, dy))).collect();
+                let tile = Rc::new(render::dem::DemTile::new(Rc::clone(center), neighbors));
                 if self.keep_buckets
                     && let Some(dem_tiles) = src.dem_tiles()
                 {
@@ -513,7 +628,7 @@ impl Renderer {
         if let Some(params) = &hillshade {
             render::dem::draw_direct_hillshade(target, warp, &tiles, params)
         } else if layer.layer_type() == &LayerType::ColorRelief {
-            let ramp = render::dem::ColorRamp::new(layer, ctx, &tiles[0].1.dem);
+            let ramp = render::dem::ColorRamp::new(layer, ctx, tiles[0].1.elevations());
             render::dem::draw_direct_color_relief(target, warp, &tiles, &ramp)
         } else {
             false
@@ -549,10 +664,68 @@ impl Renderer {
             if let Some(params) = &hillshade {
                 render::dem::draw_hillshade_tile(target, ctx, t, dem, params, mask);
             } else if layer.layer_type() == &LayerType::ColorRelief {
-                let ramp = ramp.get_or_insert_with(|| render::dem::ColorRamp::new(layer, ctx, &dem.dem));
-                render::dem::draw_color_relief_tile(target, ctx, t, &dem.dem, ramp, mask);
+                let ramp = ramp.get_or_insert_with(|| render::dem::ColorRamp::new(layer, ctx, dem.elevations()));
+                render::dem::draw_color_relief_tile(target, ctx, t, dem.elevations(), ramp, mask);
             }
         }
         drawn
+    }
+
+    /// The tiles or the image of a raster or elevation layer for a GPU, the numbers of its paint, and the
+    /// tiles that decide who owns a pixel. Shows new tiles at once, without a fade.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn gpu_pictures(
+        &self,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        src: &Source,
+        size: (usize, usize),
+        layer_index: usize,
+        animation: Option<(&mut RasterFades, f64)>,
+    ) -> Option<(Vec<render::raster_layer::gpu::Picture>, Vec<f32>, Vec<RenderTile>)> {
+        use render::{
+            dem::{ColorRamp, HillshadeParams},
+            raster_layer::{Quad, RasterParams},
+        };
+        let raster = *layer.layer_type() == LayerType::Raster;
+        let params = if raster { Some(RasterParams::new(layer, ctx)?) } else { None };
+        if let (Some(params), Data::Image { coordinates, texture: Some(Some(tex)), .. }) = (&params, &src.data) {
+            let quads = Self::image_quads(coordinates, ctx, size)?;
+            let mut pictures: Vec<_> = quads.flat_map(|quad| params.pictures(ctx, &quad, tex, None, None)).collect();
+            pictures.retain(|p| p.shows(size));
+            return Some((pictures, params.numbers(), Vec::new()));
+        }
+        let (resolved, fades) = match &params {
+            Some(params) => self.resolve_raster(src, layer_index, params.fade_duration, animation),
+            None => (self.resolve(src).0, HashMap::default()),
+        };
+        let mixed = resolved.iter().any(|(tile, _)| tile.canonical.z != resolved[0].0.canonical.z);
+        let owner = |tile: &RenderTile| mixed.then_some(*tile);
+        let mut pictures = Vec::new();
+        let numbers = if let Some(params) = params {
+            for (tile, id) in &resolved {
+                if let Some(Some(TileData::Raster(tex))) = src.tile(id) {
+                    pictures.extend(params.pictures(ctx, &Quad::tile(*tile), tex, fades.get(id), owner(tile)));
+                }
+            }
+            params.numbers()
+        } else {
+            let dems =
+                ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, false));
+            let tiles: Vec<_> =
+                resolved.iter().zip(dems.iter()).filter_map(|((t, _), d)| Some((t, d.as_ref()?))).collect();
+            let (_, first) = tiles.first()?;
+            if *layer.layer_type() == LayerType::Hillshade {
+                let params = HillshadeParams::new(layer, ctx)?;
+                pictures.extend(tiles.iter().map(|(t, dem)| params.picture(ctx, t, dem, owner(t))));
+                params.numbers()
+            } else {
+                let ramp = ColorRamp::new(layer, ctx, first.elevations());
+                pictures.extend(tiles.iter().map(|(t, dem)| ramp.picture(ctx, t, dem, owner(t))));
+                ramp.numbers(first.elevations())
+            }
+        };
+        pictures.retain(|p| p.shows(size));
+        Some((pictures, numbers, resolved.iter().map(|(tile, _)| *tile).collect()))
     }
 }

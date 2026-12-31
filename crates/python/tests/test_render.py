@@ -668,7 +668,7 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(TypeError):  # to_style needs the name GL JS knows the CRS by
             crs.to_style(lambda source: "")
 
-    async def test_unsupported_layers_skipped(self):
+    async def test_extrusion_drawn_and_unknown_layer_skipped(self):
         box = [[[130, 30], [150, 30], [150, 45], [130, 45], [130, 30]]]
         style = {
             "version": 8,
@@ -691,8 +691,8 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         }
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)
         rgba = await render(style, view)
-        # fill-extrusion and unknown types are left out: only the background shows.
-        self.assertEqual(tuple(rgba[(16 * 64 + 32) * 4 :][:4]), (255, 255, 255, 255))
+        # The blue roof remains visible when an unknown layer follows it.
+        self.assertEqual(tuple(rgba[(16 * 64 + 32) * 4 :][:4]), (11, 11, 255, 255))
 
     async def test_custom_missing(self):
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)

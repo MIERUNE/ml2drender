@@ -56,7 +56,7 @@ fn sort_by_rank(hits: &mut [Hit<'_>]) {
 }
 
 fn sort_by_key(hits: &mut [Hit<'_>]) {
-    let key = |h: &Hit| h.feature.sort_key.unwrap_or_default();
+    let key = |h: &Hit| h.feature.sort_key().unwrap_or_default();
     crate::sort_cold_by(hits, |a, b| key(a).total_cmp(&key(b)));
 }
 
@@ -94,7 +94,7 @@ impl FeatureIndex {
                 let [l, t, r, b] = hit.bounds;
                 if l < r && t < b && overlaps(hit.bounds, self.clip) {
                     let feature = &bucket.features[bucket.instances[i].feature];
-                    by_key |= bucket.can_overlap && feature.sort_key.is_some();
+                    by_key |= bucket.can_overlap && feature.sort_key().is_some();
                     hits.push(Hit {
                         tile: bucket.tile,
                         layer,

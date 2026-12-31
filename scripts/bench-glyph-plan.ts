@@ -11,7 +11,7 @@ import {shift} from './bench-labels.ts';
 const assets = new URL('../fixtures/render/assets/', import.meta.url);
 const builds = process.argv.slice(2).map(path => {
   const module = new WebAssembly.Module(readFileSync(path));
-  return new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) } }).exports as unknown as WasmExports;
+  return new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) }, ml2drender: { word_starts: () => 0 } }).exports as unknown as WasmExports;
 });
 assert.equal(builds.length, 2, 'expected base.wasm and candidate.wasm');
 const cpu = () => {

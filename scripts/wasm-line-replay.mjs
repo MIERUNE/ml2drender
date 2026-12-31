@@ -59,7 +59,7 @@ const view = (x, y) => [
 
 function make(file) {
   const module = new WebAssembly.Module(readFileSync(file));
-  const w = new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) } }).exports;
+  const w = new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) }, ml2drender: { word_starts: () => 0 } }).exports;
   const output = () => Buffer.from(w.memory.buffer, w.out_ptr(), w.out_len());
   function input(bytes, fn) {
     const ptr = w.alloc(bytes.length);

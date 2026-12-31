@@ -3,7 +3,7 @@
 
 use super::anchors::P;
 use super::layout::{PlacedSymbol, SymbolBucket};
-use super::shaping::{ONE_EM, WritingMode};
+use super::shaping::{ONE_EM, Tex, WritingMode};
 use crate::hash::HashMap;
 use crate::render::{Ctx, EXTENT};
 
@@ -330,34 +330,49 @@ impl<'a> LineProjector<'a> {
     /// `placeFirstAndLastGlyph`, but an off-center label is where `place_symbol` draws it: flipped to
     /// the other side of its anchor, or as its `vertical` shaping. GL JS ignores both. A centered
     /// label covers the same stretch either way, up to the widths of its end glyphs.
+    ///
+    /// Circles of `radius` (in the glyphs' units) at the ends cover any glyph, but not a wide inline
+    /// image. There the ends are that far inside the image's edges, where the line is long enough.
     fn label_ends(
         &self,
         sym: &PlacedSymbol,
         vertical: Option<&PlacedSymbol>,
         font_size: f64,
+        radius: f64,
         keep_upright: bool,
     ) -> Option<[PlacedGlyph; 2]> {
         let font_scale = font_size / 24.0;
         let (lox, loy) = (sym.line_offset[0] * font_scale, sym.line_offset[1] * font_scale);
         let quads = self.bucket.quads(sym);
-        let offsets = [quads.first()?, quads.last()?].map(|q| q.glyph_offset_x as f64);
+        let end_quads = [quads.first()?, quads.last()?];
+        let offsets = end_quads.map(|q| q.glyph_offset_x as f64);
         let keep_upright = keep_upright && (offsets[0] + offsets[1]).abs() > ONE_EM;
-        let offsets = offsets.map(|x| font_scale * x);
-        let mut cache = Cache::default();
-        let mut ends = |flip| {
-            let first = self.place_glyph(sym, offsets[0], lox, loy, flip, false, &mut cache)?;
-            let last = self.place_glyph(sym, offsets[1], lox, loy, flip, false, &mut cache)?;
-            Some([first, last])
+        // How far an image reaches past the circle at its center.
+        let beyond = |i: usize, side: f64| {
+            let q = end_quads[i];
+            let reach = q.corners.iter().map(|c| side * c[0] as f64 / 32.0).fold(0.0, f64::max);
+            if matches!(q.tex, Tex::Image { .. }) { side * (reach - radius).max(0.0) } else { 0.0 }
         };
-        let unflipped = if quads.len() > 1 { Some(ends(false)?) } else { None };
+        let beyond = [beyond(0, -1.0), beyond(1, 1.0)];
+        let mut cache = Cache::default();
+        let mut place = |x: f64, flip| self.place_glyph(sym, font_scale * x, lox, loy, flip, false, &mut cache);
+        let unflipped =
+            if quads.len() > 1 { Some([place(offsets[0], false)?, place(offsets[1], false)?]) } else { None };
         let change = keep_upright
             .then(|| self.orientation_change(sym, unflipped.as_ref().map(|[a, b]| [a.point, b.point])))
             .flatten();
-        match (change, vertical) {
-            (Some(Change::Flip), _) => ends(true),
-            (Some(Change::Vertical), Some(v)) => self.label_ends(v, None, font_size, keep_upright),
-            _ => unflipped.or_else(|| ends(false)),
+        if let (Some(Change::Vertical), Some(v)) = (&change, vertical) {
+            return self.label_ends(v, None, font_size, radius, keep_upright);
         }
+        let flip = matches!(change, Some(Change::Flip));
+        if !flip && beyond == [0.0; 2] && unflipped.is_some() {
+            return unflipped;
+        }
+        let mut end = |i: usize| {
+            let wide = if beyond[i] != 0.0 { place(offsets[i] + beyond[i], flip) } else { None };
+            wide.or_else(|| place(offsets[i], flip))
+        };
+        Some([end(0)?, end(1)?])
     }
 
     fn place_glyphs(
@@ -446,7 +461,8 @@ fn sym_anchor(sym: &PlacedSymbol) -> P {
     [super::layout::int16(sym.anchor[0]), super::layout::int16(sym.anchor[1])]
 }
 
-/// The path from the first glyph to the last for collision circles (screen CSS pixels).
+/// The path from the first glyph to the last for collision circles (screen CSS pixels) of `radius`
+/// (in the glyphs' units, 24 per em).
 #[allow(clippy::too_many_arguments)]
 pub fn label_path(
     ctx: &Ctx,
@@ -454,12 +470,13 @@ pub fn label_path(
     sym: &PlacedSymbol,
     vertical: Option<&PlacedSymbol>,
     font_size: f64,
+    radius: f64,
     translation: P,
     pitch_with_map: bool,
     keep_upright: bool,
 ) -> Option<Vec<P>> {
     let proj = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map);
-    let [first, last] = proj.label_ends(sym, vertical, font_size, keep_upright)?;
+    let [first, last] = proj.label_ends(sym, vertical, font_size, radius, keep_upright)?;
     // Both paths start at the anchor, which GL JS skips. Where the whole label is on one side of
     // it, also skip the stretch before the label. A line offset can move the two starts apart.
     let shared = first.path.iter().zip(&last.path).take_while(|(a, b)| a == b).count();
@@ -537,7 +554,7 @@ mod tests {
                 feature: 0,
             };
             for keep_upright in [true, false] {
-                let path = label_path(&ctx, &bucket, &sym, None, 24., [0., 0.], false, keep_upright).unwrap();
+                let path = label_path(&ctx, &bucket, &sym, None, 24., 12., [0., 0.], false, keep_upright).unwrap();
                 let proj = LineProjector::new_with_pitch(&ctx, &bucket, [0., 0.], false);
                 let LinePlacement::Placed(glyphs) = proj.place_symbol(&sym, 24., keep_upright, false) else {
                     panic!("hidden");
@@ -577,6 +594,7 @@ mod tests {
 
     fn line_bucket(tile: RenderTile, line: &[[f64; 2]]) -> SymbolBucket {
         SymbolBucket {
+            id: 0,
             glyph_layer: None,
             tile,
             features: vec![],
@@ -591,10 +609,13 @@ mod tests {
             icons_need_linear: false,
             has_cursive_text: false,
             icons_in_text: false,
+            demands: Vec::new(),
+            edits: Default::default(),
             sort_key_ranges: vec![],
             tile_pixel_ratio: 1.,
             can_overlap: false,
             viewport_order: Default::default(),
+            spots: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: &[],
@@ -629,10 +650,10 @@ mod tests {
             feature: 0,
         };
 
-        let viewport_path = label_path(&ctx, &bucket, &sym, None, 24., [0., 0.], false, true).unwrap();
+        let viewport_path = label_path(&ctx, &bucket, &sym, None, 24., 12., [0., 0.], false, true).unwrap();
         assert_eq!(viewport_path.len(), 2);
 
-        let pitched_path = label_path(&ctx, &bucket, &sym, None, 24., [0., 0.], true, true).unwrap();
+        let pitched_path = label_path(&ctx, &bucket, &sym, None, 24., 12., [0., 0.], true, true).unwrap();
         assert!(pitched_path.len() > 2, "expected grid crossings along high-latitude globe line");
         assert!(pitched_path.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
 
@@ -671,7 +692,7 @@ mod tests {
             feature: 0,
         };
 
-        let path = label_path(&ctx, &bucket, &sym, None, 24., [0., 0.], true, true).unwrap();
+        let path = label_path(&ctx, &bucket, &sym, None, 24., 12., [0., 0.], true, true).unwrap();
         assert!(path.len() >= 2);
         assert!(path.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
         let right_end = LineProjector::new_with_pitch(&ctx, &bucket, [0., 0.], true)
@@ -681,6 +702,7 @@ mod tests {
 
     fn test_bucket(vertices: Vec<P>) -> SymbolBucket {
         SymbolBucket {
+            id: 0,
             glyph_layer: None,
             tile: RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } },
             features: Vec::new(),
@@ -695,10 +717,13 @@ mod tests {
             icons_need_linear: false,
             has_cursive_text: false,
             icons_in_text: false,
+            demands: Vec::new(),
+            edits: Default::default(),
             sort_key_ranges: Vec::new(),
             tile_pixel_ratio: EXTENT / 512.0,
             can_overlap: false,
             viewport_order: Default::default(),
+            spots: Default::default(),
             sort_features_by_y: false,
             allow_vertical_placement: false,
             writing_modes: &[],
