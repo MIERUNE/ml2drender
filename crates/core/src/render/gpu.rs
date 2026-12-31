@@ -625,8 +625,7 @@ struct Painter<'a, 's> {
     colors: Vec<[[f64; 4]; 1]>,
 }
 
-/// Opacities below this show nothing.
-const MIN_OPACITY: f64 = 0.01;
+use super::MIN_OPACITY;
 
 impl<'a, 's> Painter<'a, 's> {
     fn new(

@@ -180,11 +180,9 @@ pub(crate) fn dash_rows(lengths: &[f64], round: bool) -> (Vec<u8>, bool) {
 
 /// The dashes of a layer at the integer zoom, by the rules of `LineStyle::dash`.
 fn shared_dash(layer: &Layer, ctx: &Ctx, shared: &Shared) -> [f32; 3] {
-    let zoom = ctx.transform.zoom.floor();
-    let lengths = ctx.eval_paint(layer, layer.paint(Paint::LineDasharray), None, &dummy_tile(), zoom);
-    let cap = Layout::LineCap;
-    let round = layer.layout(cap).is_feature_constant()
-        && ctx.layout(layer, cap, None, &dummy_tile()).as_str() == Some("round");
+    let tile = dummy_tile();
+    let lengths = super::style::eval_dasharray(layer, ctx, None, &tile, ctx.transform.zoom.floor());
+    let round = super::style::dash_is_round(layer, ctx, true, None, &tile);
     shared.dash(&lengths, round)
 }
 
@@ -239,7 +237,7 @@ pub(crate) fn gpu_lines<'a>(
         });
         // The same scales as `StripPainter`.
         shapes.repeat = Some(Repeat::Line {
-            along: 512. * 2f64.powf(zoom - shapes.tile.canonical.z as f64) / EXTENT,
+            along: super::style::dash_along_scale(zoom, shapes.tile.canonical.z),
             pattern,
             offset: EXTENT / ctx.tile_px(&shapes.tile),
             soft: if gradient.is_some() { 1. } else { 1. / ctx.transform.pixel_ratio },

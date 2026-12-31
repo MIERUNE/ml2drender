@@ -6,9 +6,8 @@
 //! along the sun vector (including detached shadows for elevated `fill-extrusion-base > 0` spans),
 //! and composites once with `fill-extrusion-opacity`.
 
-use super::fill::{RoofShape, opaque_rgb, visit_buildings};
+use super::fill::{RoofShape, SceneLight, visit_buildings};
 use super::{Ctx, Layer, Target, TileFeatures, num, raster};
-use crate::expression::Value;
 use crate::expression::style::{Light, Paint, RootProperties};
 use crate::tile::mercator_lat;
 
@@ -40,40 +39,24 @@ struct LightParams {
 
 impl LightParams {
     fn eval(light: Option<&RootProperties<Light>>, ctx: &Ctx) -> Self {
-        let env = ctx.eval_environment(ctx.transform.zoom);
-        let eval_prop = |k: Light| light.and_then(|l| l.evaluate(k, &env));
-        let anchor_map = eval_prop(Light::Anchor).as_ref().and_then(Value::as_str) == Some("map");
-        let [radius, azimuth_deg, polar_deg] = match eval_prop(Light::Position) {
-            Some(Value::NumberArray(p)) if p.len() == 3 => [p[0], p[1], p[2]],
-            Some(Value::Array(p)) if p.len() == 3 => {
-                [p[0].as_f64().unwrap_or(1.15), p[1].as_f64().unwrap_or(210.0), p[2].as_f64().unwrap_or(30.0)]
-            }
-            _ => [1.15, 210.0, 30.0],
-        };
-        let color = eval_prop(Light::Color).and_then(|v| opaque_rgb(&v)).unwrap_or([1.0, 1.0, 1.0]);
-        let intensity = eval_prop(Light::Intensity).map_or(0.5, |v| num(&v).clamp(0.0, 1.0) as f32);
-        let shadow_intensity = eval_prop(Light::ShadowIntensity).map_or(0.0, |v| num(&v).clamp(0.0, 1.0) as f32);
-        let explicit_ambient_color = light
-            .is_some_and(|l| l.get(Light::AmbientColor).is_some())
-            .then(|| eval_prop(Light::AmbientColor).and_then(|v| opaque_rgb(&v)))
-            .flatten();
-        let explicit_ambient_intensity = light
-            .is_some_and(|l| l.get(Light::AmbientIntensity).is_some())
-            .then(|| eval_prop(Light::AmbientIntensity).map(|v| num(&v).clamp(0.0, 1.0) as f32))
-            .flatten();
+        let parsed = SceneLight::eval(light, ctx);
+        let radius = parsed.radius;
+        let color = parsed.color;
+        let intensity = parsed.intensity;
+        let shadow_intensity = parsed.shadow_intensity;
 
         // In MapLibre Style Spec, azimuth 0° is top of viewport (or due north when anchor == "map"),
         // proceeding clockwise. Screen Y points down, so azimuth 0° corresponds to (0, -1).
-        let alpha_deg = if anchor_map { azimuth_deg - ctx.transform.bearing_deg } else { azimuth_deg };
-        let alpha = alpha_deg.to_radians();
-        let polar = polar_deg.clamp(0.0, 88.0).to_radians();
+        let alpha = parsed.screen_azimuth_rad(ctx);
+        let polar = parsed.polar_deg.clamp(0.0, 88.0).to_radians();
         let (sa, ca) = alpha.sin_cos();
         let (sp, cp) = polar.sin_cos();
 
         // Either ambient property enables separate ambient and direct lighting.
-        let explicit_ambient = if explicit_ambient_color.is_some() || explicit_ambient_intensity.is_some() {
-            let ac = explicit_ambient_color.unwrap_or([1.0, 1.0, 1.0]);
-            let ai = explicit_ambient_intensity.unwrap_or(1.0 - intensity);
+        let explicit_ambient = if parsed.explicit_ambient_color.is_some() || parsed.explicit_ambient_intensity.is_some()
+        {
+            let ac = parsed.explicit_ambient_color.unwrap_or([1.0, 1.0, 1.0]);
+            let ai = parsed.explicit_ambient_intensity.unwrap_or(1.0 - intensity);
             Some([ac[0] * ai, ac[1] * ai, ac[2] * ai])
         } else {
             None

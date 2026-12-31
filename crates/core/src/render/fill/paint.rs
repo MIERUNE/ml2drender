@@ -1,7 +1,8 @@
 //! The paint of a fill layer and of its features.
 
 use crate::render::{
-    BucketFeature, Ctx, Layer, PaintScan, Pass, Rgba, TileFeatures, Value, color, dummy_tile, num, pattern, raster,
+    BucketFeature, Ctx, Layer, MIN_OPACITY, PaintScan, Pass, Rgba, TileFeatures, Value, color, dummy_tile, num,
+    pattern, raster,
 };
 
 /// How a fill feature is painted: plain color, or an image pattern (optionally SDF, tinted
@@ -185,7 +186,7 @@ impl<'a> FillLayerPaint<'a> {
         } else {
             FillPaint::Color(fill_color)
         };
-        let draws_interior = if opacity < 0.01 { false } else { pass != Pass::Translucent };
-        Some(FeatureFill { paint, outline_color, visible: opacity >= 0.01, draws_interior })
+        let draws_interior = if opacity < MIN_OPACITY { false } else { pass != Pass::Translucent };
+        Some(FeatureFill { paint, outline_color, visible: opacity >= MIN_OPACITY, draws_interior })
     }
 }

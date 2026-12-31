@@ -90,6 +90,9 @@ pub(crate) use {
 
 pub const EXTENT: f64 = 8192.0;
 
+/// Opacities below this cutoff render nothing in fill, line, and GPU paint channels.
+pub(crate) const MIN_OPACITY: f64 = 0.01;
+
 /// Per-source `feature-state` overrides, indexed by optional source layer and stringified feature ID.
 #[derive(Default, Clone)]
 pub(crate) struct SourceFeatureStates {
