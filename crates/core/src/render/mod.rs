@@ -236,6 +236,8 @@ pub struct Ctx<'a> {
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// `tile_cubic` of each tile (it does not depend on the overscaled zoom).
     cubics: RefCell<HashMap<crate::tile::TileId, Option<Rc<Cubic>>>>,
+    /// Partial Mercator meshes reused by the opaque and outline passes of one frame.
+    clipped_fills: RefCell<HashMap<usize, HashMap<RenderTile, ([f32; 4], Rc<fill::FillBucket>)>>>,
     /// Inputs required by all layers sharing each layout group's buckets.
     bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
@@ -272,6 +274,7 @@ impl<'a> Ctx<'a> {
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
             cubics: RefCell::default(),
+            clipped_fills: RefCell::default(),
             bucket_inputs: None,
             queryable: false,
             keep_buckets: true,

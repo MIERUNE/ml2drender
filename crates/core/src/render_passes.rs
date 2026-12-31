@@ -103,6 +103,7 @@ impl Renderer {
     /// Frees the buckets of a layout group once its last layer is drawn.
     pub(crate) fn release_buckets(src: &Source, layer: &style::Layer, ctx: &render::Ctx, rounded: bool) {
         use render::BucketKey;
+        ctx.release_clipped_fills(layer.bucket_id);
         let Some(buckets_map) = src.buckets() else { return };
         let key = BucketKey::geometry(layer, ctx);
         for buckets in buckets_map.borrow().values() {
