@@ -124,6 +124,21 @@ Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with p
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
 
+#### Batching shadow writes on terrain updates
+
+A terrain change often leaves four unchanged vertices between shadow updates. When a 16-byte vertex buffer has more than 32 changed runs, the encoder resends up to four intervening vertices (64 bytes) per gap. This saves one JSON write record and one GPU queue call per merged gap. Small edits keep the three-vertex limit. The buffer allocation and shader stay the same.
+
+Build this version and `bce279e7` in separate target directories with `pnpm --filter demo-webgpu-prototype build:wasm`. Run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --edits` from this directory. Omit `--dense` for 25 buildings. In Chrome on Apple Metal, each run alternated the two renderers for 10 warm-ups and 40 measured pairs per operation at 1024 × 1024. These are ranges of medians across three dense runs and two small runs. Timing includes generating elevations and ends at GPU queue completion, before presentation.
+
+| Buildings | Terrain update (ms) | Buffer writes | GPU payload (bytes) | Wasm frame including header (bytes) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 41.05–42.60 → 23.30–23.45 | 16,384 → 1,521 | 6,237,450 → 7,194,080 | 7,486,156 → 7,317,490 |
+| 25 | 6.80–7.10 → 6.40–6.50 | 352.5 → 76.5 | 464,554 → 482,294 | 497,882 → 495,334 |
+
+The smaller header more than offset the extra payload at the Wasm boundary. GPU payload excludes uniforms. Pitch and wall intensity edits still sent zero mesh bytes and their median queue times changed by at most 0.10 ms. Prototype Wasm grew by 23 bytes with `gzip -cn9`.
+
+For the same two scenes, replace `--edits` with `--hill`, `--wall` or no edit flag to compare elevation, intensity and camera changes at one and four samples. All 81,920 ordered point queries matched across 80 frame pairs. The first dense terrain run at four samples showed a one-level channel difference at two pixels in each of two frames. Neither of two repeats reproduced it. The cause remains open. A separate byte comparison replayed each frame’s vertex writes on both sides for the six dense elevation steps, heights 42 through 61, then 60. The terrain grid and both layers’ building, wall color and effect buffers matched after each step (189 comparisons).
+
 #### Changing wall AO intensity
 
 For viewport layers with a positive wall AO radius and intensity, the vertex shader interpolates between colors at zero and full intensity. The layer intensity fits in the existing view uniform. Only the color pass reads the extra buffer. Tile output and lights that could saturate a wall color before interpolation keep CPU shading. Setting intensity to zero removes the extra buffer.
@@ -132,7 +147,7 @@ The tradeoff is four additional bytes per building vertex in both the cached mes
 
 The frame writer collects four-byte words, moves the write list into the JSON header and reserves the final byte count before copying. For single-word buffers with more than 32 changed runs it merges writes across gaps of up to 128 bytes. This can resend unchanged colors. Byte offsets and lengths in the frame format stay the same.
 
-Build this version and `4c5530e2` in separate target directories using `pnpm --filter demo-webgpu-prototype build:wasm`. From this directory run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --edits`. Omit `--dense` for 25 mixed roofs. Chrome alternates the two builds in one tab at 1024 × 1024. Each cell gives the range of run medians before and after the change (two runs, 10 warm-ups and 40 measured pairs per operation). Timings start at the edit and exclude presentation. Payload counts exclude per-frame uniforms. The wall edit changes both layers between 0.30 and 0.49. Terrain timing includes generating the elevation grid.
+For the original AO comparison, build `bce279e7` and `4c5530e2` in separate target directories using `pnpm --filter demo-webgpu-prototype build:wasm`. From this directory run `node compare-terrain.mjs /path/to/baseline/examples/webgpu-prototype --dense --edits`. Omit `--dense` for 25 mixed roofs. Chrome alternates the two builds in one tab at 1024 × 1024. Each cell gives the range of run medians before and after the change (two runs, 10 warm-ups and 40 measured pairs per operation). Timings start at the edit and exclude presentation. Payload counts exclude per-frame uniforms. The wall edit changes both layers between 0.30 and 0.49. Terrain timing includes generating the elevation grid.
 
 | Buildings | Edit | Through submission (ms) | Through GPU queue completion (ms) | Payload (bytes) |
 | ---: | --- | ---: | ---: | ---: |

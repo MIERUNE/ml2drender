@@ -63,7 +63,7 @@ try {
         return +((v[mid - 1] + v[mid]) / 2).toFixed(2);
       };
       for (const [operation, change] of Object.entries(actions)) {
-        const times = [[], []], done = [[], []], bytes = [[], []], writes = [[], []];
+        const times = [[], []], done = [[], []], bytes = [[], []], writes = [[], []], frames = [[], []];
         for (let i = 0; i < 50; i++) {
           for (const j of i % 2 ? [1, 0] : [0, 1]) {
             await new Promise(requestAnimationFrame);
@@ -80,6 +80,7 @@ try {
               bytes[j].push(gpu.uploaded);
               // Decode the write list outside both timed intervals.
               const data = frame.bytes;
+              frames[j].push(data.byteLength); // Header and payload crossing the Wasm boundary.
               const n = new DataView(data.buffer, data.byteOffset).getUint32(0, true);
               writes[j].push(JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + n))).writes.length);
             }
@@ -88,7 +89,8 @@ try {
         rows.push({ operation, beforeMs: median(times[0]), afterMs: median(times[1]),
           beforeQueueMs: median(done[0]), afterQueueMs: median(done[1]),
           beforePayload: median(bytes[0]), afterPayload: median(bytes[1]),
-          beforeWrites: median(writes[0]), afterWrites: median(writes[1]) });
+          beforeWrites: median(writes[0]), afterWrites: median(writes[1]),
+          beforeFrame: median(frames[0]), afterFrame: median(frames[1]) });
       }
     }
     const sample = async ({ core, gpu }, camera, intensity) => {

@@ -45,6 +45,33 @@ fn fragmented_color_updates_bridge_short_gaps_and_keep_byte_offsets() {
     assert_eq!(out.payload.len(), 2);
 }
 
+#[test]
+fn fragmented_surface_writes_bridge_four_vertices_but_not_five() {
+    let old = [[1u32; 4]; 200];
+    let mut new = old;
+    // One changed pair per six shadow vertices, then a five-vertex gap.
+    for pair in new[..192].as_chunks_mut::<6>().0 {
+        pair[0][2] = 2;
+        pair[1][2] = 3;
+    }
+    new[193][2] = 4;
+    let encode = |buffer, end| {
+        let mut out = Writer::default();
+        update_records(&mut out, 1, buffer, &old[..end], &new[..end]);
+        out
+    };
+    // The ordinary rule still applies to small edits and label records.
+    assert_eq!(encode("vertex", 192).writes.len(), 32);
+    assert_eq!(encode("record", 200).writes.len(), 33);
+    let out = encode("vertex", 200);
+    assert_eq!(out.writes.len(), 2);
+    assert_eq!(out.writes[0]["length"], 188 * 16);
+    assert_eq!(out.writes[1]["offset"], 193 * 16);
+    assert_eq!(out.writes[1]["length"], 16);
+    let expected = new[..188].iter().chain(&new[193..194]).flatten().map(|word| word.to_le_bytes());
+    assert!(expected.eq(out.payload));
+}
+
 /// The vertices of a triangle or of an edge without their slot, and its shades.
 type Triangle = ([Vec<u32>; 3], Vec<u8>);
 

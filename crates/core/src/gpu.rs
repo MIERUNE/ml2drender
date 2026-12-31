@@ -261,10 +261,13 @@ fn vertex_buffer<const N: usize>(
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
 fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: &[[u32; N]], new: &[[u32; N]]) {
     let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
-    // A terrain edit can touch thousands of isolated wall colors. For a
-    // fragmented stream of single words, bridge up to 128 unchanged bytes
-    // instead of emitting another JSON record and GPU queue call per gap.
-    let max_gap = if N == 1 && runs.len() > 32 { 128 / size_of::<u32>() } else { GAP - 1 };
+    // Terrain edits often leave exactly four unchanged vertices between
+    // shadow writes. Resend those 64 bytes when the buffer is fragmented.
+    let max_gap = match (N, runs.len() > 32) {
+        (1, true) => 128 / size_of::<u32>(), // Packed wall colors.
+        (4, true) if buffer == "vertex" => 4,
+        _ => GAP - 1,
+    };
     runs.dedup_by(|b, a| {
         let near = b.start - a.end <= max_gap;
         if near {
