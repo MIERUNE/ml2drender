@@ -74,8 +74,7 @@ struct Style {
     opacity: f64,
     wall: [f32; 3],
     roof: [f32; 3],
-    // The common flat roof needs no string allocation.
-    shape: Option<String>,
+    shape: RoofShape,
     direction: Option<f64>,
     rise: Option<f64>,
 }
@@ -249,7 +248,7 @@ pub(crate) fn gpu_extrusions(
         // Layout uses the tile's overscaled zoom.
         let layout_value =
             |key| layer.layout(key).is_feature_constant().then(|| ctx.layout(layer, key, None, &tf.tile));
-        let shape = layout_value(Layout::FillExtrusionRoofShape);
+        let shape = layout_value(Layout::FillExtrusionRoofShape).map(|v| RoofShape::parse(v.as_str()));
         let direction = has_dir.then(|| layout_value(Layout::FillExtrusionRoofDirection).map(|v| num(&v)));
         let mut styles = Vec::with_capacity(bucket.groups.len());
         let mut rounded = None;
@@ -266,29 +265,18 @@ pub(crate) fn gpu_extrusions(
                 continue;
             }
             let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
-            let shape = shape.clone().unwrap_or_else(|| layout(Layout::FillExtrusionRoofShape));
-            let shape = shape.as_str().unwrap_or("flat");
-            anchored &= shape == "flat";
+            let shape = shape.unwrap_or_else(|| RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str()));
+            anchored &= shape == RoofShape::Flat;
             let direction = direction.map(|v| v.unwrap_or_else(|| num(&layout(Layout::FillExtrusionRoofDirection))));
             let rise = rise.as_ref().map(|get| get(feature, &tf.tile).max(0.));
-            if shape == "flat" && rounding.is_some() {
+            if shape == RoofShape::Flat && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }
             let alpha = opacity as f32;
             let tint = |[r, g, b, a]: [f32; 4]| [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. });
             let wall = tint(wall(feature, &tf.tile));
             let roof = roof.as_ref().map_or(wall, |get| tint(get(feature, &tf.tile)));
-            styles.push(Style {
-                group,
-                height,
-                base,
-                opacity,
-                wall,
-                roof,
-                shape: (shape != "flat").then(|| shape.to_owned()),
-                direction,
-                rise,
-            });
+            styles.push(Style { group, height, base, opacity, wall, roof, shape, direction, rise });
         }
         // A turn can bring empty tiles into view. Keep the picks indexed
         // relative to contributing tiles, even when the cover changes.
@@ -404,9 +392,8 @@ fn build_mesh(
             let [x, y] = to_world(p);
             camera.local([x + translate[0], y + translate[1]], inputs.origin)
         };
-        for &Style { group, height, base, opacity, wall, roof, ref shape, direction, rise } in &input.styles {
-            let shape = shape.as_deref().unwrap_or("flat");
-            let bucket = if shape == "flat" { rounded.as_ref().unwrap_or(bucket) } else { bucket };
+        for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in &input.styles {
+            let bucket = if shape == RoofShape::Flat { rounded.as_ref().unwrap_or(bucket) } else { bucket };
             let (f, polys) = &bucket.groups[group];
             let alpha = opacity as f32;
             let start = rows.len();
@@ -509,7 +496,7 @@ fn build_mesh(
                 // foundation sample. Its lighting and clipped XY stay fixed.
                 // Wall rows can change count when the AO break crosses an eave.
                 let roof_start = rows.len();
-                if shape == "flat"
+                if shape == RoofShape::Flat
                     && let Some((old, part)) = cached
                 {
                     let range = part.roof.clone();
