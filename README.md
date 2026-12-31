@@ -29,6 +29,8 @@ const png = await image.toPng(); // or image.toWebp(), image.toWebp(80), image.t
 
 The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler). See the [Workers example](https://github.com/MIERUNE/ml2drender/tree/main/examples/cloudflare-workers) for an offline test and a deployment configuration.
 
+JavaScript engines compile most of the WASM when it is first used, which takes about half of the first draw in Chromium and Node.js. To do that earlier, call `warmUp({ wasm })`: it draws a small built-in map without any request. It does not reduce the total work, so call it while nothing waits for the CPU, such as when a server starts or a style is downloading. On Cloudflare Workers, `await warmUp({ wasm })` at the top level of the module runs before the first request.
+
 ### Installation
 
 ```sh
