@@ -37,11 +37,10 @@ pub(in crate::render) fn disk([radius, stroke_width, blur]: [f64; 3], pixel_rati
     [size, (1. / pixel_ratio as f32 / total).max(blur), edge, 0.]
 }
 
-/// Whether circles must be placed in pixels: a tile's own buffer supports neither a rotated view nor
+/// Whether circles must be placed in pixels: a tile's own buffer cannot interleave
 /// circles of another tile between its own.
-pub(crate) fn needs_pixels(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> bool {
-    ctx.transform.bearing_rad != 0.
-        || tiles.len() > 1 && !layer.layout(ex::style::Layout::CircleSortKey).is_feature_constant()
+pub(crate) fn needs_pixels(layer: &Layer, _ctx: &Ctx, tiles: &[TileFeatures]) -> bool {
+    tiles.len() > 1 && !layer.layout(ex::style::Layout::CircleSortKey).is_feature_constant()
 }
 
 impl CircleBucket {
