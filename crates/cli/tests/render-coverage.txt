@@ -92,6 +92,7 @@ color-relief/transparency
 combinations/background-opaque--background-opaque
 combinations/background-opaque--background-translucent
 combinations/background-opaque--circle-translucent
+combinations/background-opaque--fill-extrusion-translucent
 combinations/background-opaque--fill-opaque
 combinations/background-opaque--fill-translucent
 combinations/background-opaque--heatmap-translucent
@@ -102,6 +103,7 @@ combinations/background-opaque--symbol-translucent
 combinations/background-translucent--background-opaque
 combinations/background-translucent--background-translucent
 combinations/background-translucent--circle-translucent
+combinations/background-translucent--fill-extrusion-translucent
 combinations/background-translucent--fill-opaque
 combinations/background-translucent--fill-translucent
 combinations/background-translucent--heatmap-translucent
@@ -112,6 +114,7 @@ combinations/background-translucent--symbol-translucent
 combinations/circle-translucent--background-opaque
 combinations/circle-translucent--background-translucent
 combinations/circle-translucent--circle-translucent
+combinations/circle-translucent--fill-extrusion-translucent
 combinations/circle-translucent--fill-opaque
 combinations/circle-translucent--fill-translucent
 combinations/circle-translucent--heatmap-translucent
@@ -122,9 +125,23 @@ combinations/circle-translucent--symbol-translucent
 combinations/color-relief--hillshade--color-relief--hillshade
 combinations/color-relief--hillshade--vector-fill--color-relief--hillshade
 combinations/color-relief-translucent--hillshade-translucent-low-zoom
+combinations/fill-extrusion--fill-opaque
+combinations/fill-extrusion--fill-translucent
+combinations/fill-extrusion-translucent--background-opaque
+combinations/fill-extrusion-translucent--background-translucent
+combinations/fill-extrusion-translucent--circle-translucent
+combinations/fill-extrusion-translucent--fill-extrusion-translucent
+combinations/fill-extrusion-translucent--fill-opaque
+combinations/fill-extrusion-translucent--fill-translucent
+combinations/fill-extrusion-translucent--heatmap-translucent
+combinations/fill-extrusion-translucent--hillshade-translucent
+combinations/fill-extrusion-translucent--line-translucent
+combinations/fill-extrusion-translucent--raster-translucent
+combinations/fill-extrusion-translucent--symbol-translucent
 combinations/fill-opaque--background-opaque
 combinations/fill-opaque--background-translucent
 combinations/fill-opaque--circle-translucent
+combinations/fill-opaque--fill-extrusion-translucent
 combinations/fill-opaque--fill-opaque
 combinations/fill-opaque--fill-translucent
 combinations/fill-opaque--heatmap-translucent
@@ -135,6 +152,7 @@ combinations/fill-opaque--symbol-translucent
 combinations/fill-translucent--background-opaque
 combinations/fill-translucent--background-translucent
 combinations/fill-translucent--circle-translucent
+combinations/fill-translucent--fill-extrusion-translucent
 combinations/fill-translucent--fill-opaque
 combinations/fill-translucent--fill-translucent
 combinations/fill-translucent--heatmap-translucent
@@ -145,6 +163,7 @@ combinations/fill-translucent--symbol-translucent
 combinations/heatmap-translucent--background-opaque
 combinations/heatmap-translucent--background-translucent
 combinations/heatmap-translucent--circle-translucent
+combinations/heatmap-translucent--fill-extrusion-translucent
 combinations/heatmap-translucent--fill-opaque
 combinations/heatmap-translucent--fill-translucent
 combinations/heatmap-translucent--heatmap-translucent
@@ -155,6 +174,7 @@ combinations/heatmap-translucent--symbol-translucent
 combinations/hillshade-translucent--background-opaque
 combinations/hillshade-translucent--background-translucent
 combinations/hillshade-translucent--circle-translucent
+combinations/hillshade-translucent--fill-extrusion-translucent
 combinations/hillshade-translucent--fill-opaque
 combinations/hillshade-translucent--fill-translucent
 combinations/hillshade-translucent--heatmap-translucent
@@ -165,6 +185,7 @@ combinations/hillshade-translucent--symbol-translucent
 combinations/line-translucent--background-opaque
 combinations/line-translucent--background-translucent
 combinations/line-translucent--circle-translucent
+combinations/line-translucent--fill-extrusion-translucent
 combinations/line-translucent--fill-opaque
 combinations/line-translucent--fill-translucent
 combinations/line-translucent--heatmap-translucent
@@ -175,6 +196,7 @@ combinations/line-translucent--symbol-translucent
 combinations/raster-translucent--background-opaque
 combinations/raster-translucent--background-translucent
 combinations/raster-translucent--circle-translucent
+combinations/raster-translucent--fill-extrusion-translucent
 combinations/raster-translucent--fill-opaque
 combinations/raster-translucent--fill-translucent
 combinations/raster-translucent--heatmap-translucent
@@ -185,6 +207,7 @@ combinations/raster-translucent--symbol-translucent
 combinations/symbol-translucent--background-opaque
 combinations/symbol-translucent--background-translucent
 combinations/symbol-translucent--circle-translucent
+combinations/symbol-translucent--fill-extrusion-translucent
 combinations/symbol-translucent--fill-opaque
 combinations/symbol-translucent--fill-translucent
 combinations/symbol-translucent--heatmap-translucent
@@ -232,6 +255,8 @@ fill-color/oklch
 fill-color/opacity
 fill-color/property-function
 fill-color/zoom-and-property-function
+fill-extrusion-geometry/linestring
+fill-extrusion-rounded-corner-distance/meter-scale
 fill-layer-blend/color
 fill-layer-blend/color-burn
 fill-layer-blend/color-dodge
@@ -794,6 +819,7 @@ projection/identity/hillshade
 projection/identity/image
 projection/identity/tiles
 projection/mercator/raster-planet
+projection/perspective
 raster-alpha/default
 raster-anisotropic-filtering/no-pitch
 raster-brightness/default
@@ -1039,6 +1065,7 @@ runtime-styling/paint-property-default-to-property-expression
 runtime-styling/paint-property-default-to-property-function
 runtime-styling/paint-property-default-to-zoom-expression
 runtime-styling/paint-property-default-to-zoom-function
+runtime-styling/paint-property-fill-flat-to-extrude
 runtime-styling/paint-property-literal-to-default
 runtime-styling/paint-property-literal-to-expression
 runtime-styling/paint-property-literal-to-function
@@ -1110,6 +1137,7 @@ runtime-styling/set-style-paint-property-default-to-property-expression
 runtime-styling/set-style-paint-property-default-to-property-function
 runtime-styling/set-style-paint-property-default-to-zoom-expression
 runtime-styling/set-style-paint-property-default-to-zoom-function
+runtime-styling/set-style-paint-property-fill-flat-to-extrude
 runtime-styling/set-style-paint-property-literal-to-default
 runtime-styling/set-style-paint-property-literal-to-expression
 runtime-styling/set-style-paint-property-literal-to-function
