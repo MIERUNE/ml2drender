@@ -27,14 +27,13 @@ use std::{rc::Rc, sync::Arc};
 
 // A new consumer must retain the same properties as a freshly compiled style.
 pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
-    use crate::LayerType;
-    matches!(ty, LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
+    crate::layer_traits::traits(ty).queryable
 }
 
 // CPU redraw paths do not build extrusion hits. Tile decoding must still
 // retain the properties when the same renderer can prepare a WebGPU frame.
 pub(super) fn needs_properties(ty: &crate::LayerType) -> bool {
-    supports_layer(ty) || (cfg!(feature = "gpu-prototype") && *ty == crate::LayerType::FillExtrusion)
+    crate::layer_traits::traits(ty).hit_properties
 }
 
 // Opt in before decoding. A query can read attributes unused by any style expression.

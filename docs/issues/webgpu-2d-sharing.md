@@ -30,7 +30,7 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 
 ### 1. `fill-extrusion` roofs, lighting, and property evaluation
 
-Both backends currently parse `fill-extrusion-*` properties, evaluate `light` (position, anchor, color, intensity, ambient, shadow intensity), and implement all eight roof shapes (`flat`, `skillion`, `gabled`, `saltbox`, `round`, `hipped`, `pyramidal`, `dome`) independently. `experiment/shared-buildings` (`ec1a5f31`) already demonstrates extracting footprint, height, base, color, and roof-metadata collection into a shared `render/fill/buildings.rs` visitor over cached `FillBucket`s so neither backend re-triangulates footprints on every draw.
+Both backends currently parse `fill-extrusion-*` properties, evaluate `light` (position, anchor, color, intensity, ambient, shadow intensity), and implement all eight roof shapes (`flat`, `skillion`, `gabled`, `saltbox`, `round`, `hipped`, `pyramidal`, `dome`) independently. The CPU path now collects footprints, heights, bases, colors, and roof metadata in the visitor of [`render/fill/buildings.rs`](../../crates/core/src/render/fill/buildings.rs) over cached `FillBucket`s, so it does not triangulate footprints on every draw. The WebGPU path still has its own loop.
 
 Before adding further extrusion features (such as patterns, more roof styles, or light fixes like radius scaling), both backends should share:
 
@@ -40,7 +40,7 @@ Before adding further extrusion features (such as patterns, more roof styles, or
 
 ### 2. Frame-level layer dispatch and feature-index wiring
 
-Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fill-extrusion`, `symbol`, `raster`, `hillshade`, `color-relief`, and `heatmap`, `gpu.rs::build_gpu_frame` mirrors much of [`layer_draw.rs`](../../crates/core/src/layer_draw.rs): visibility checks, `place_symbols`, `frame.get` plus `with_tiles`, and `FeatureIndex` registration (`index_symbols` / `defer_hits`). Consolidating static per-layer capabilities into one table (as explored by `layer_traits.rs` in `ec1a5f31`) and sharing source/visibility preparation reduces the chance of silent omissions when a layer type or compositing option changes.
+Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fill-extrusion`, `symbol`, `raster`, `hillshade`, `color-relief`, and `heatmap`, `gpu.rs::build_gpu_frame` mirrors much of [`layer_draw.rs`](../../crates/core/src/layer_draw.rs): visibility checks, `place_symbols`, `frame.get` plus `with_tiles`, and `FeatureIndex` registration (`index_symbols` / `defer_hits`). Static per-layer capabilities now come from one table, [`layer_traits.rs`](../../crates/core/src/layer_traits.rs), which `gpu.rs` does not read yet. Extending its use and sharing source/visibility preparation reduces the chance of silent omissions when a layer type or compositing option changes.
 
 ### 3. Paint thresholds, dash scaling, and circle disk parameters
 
@@ -56,7 +56,7 @@ Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fi
 
 ## Next checks
 
-1. After #721 lands (or on top of it), unify `fill-extrusion` building extraction, `RoofShape` definitions, and `light` parsing between [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) and `render/fill/extrusion.rs`, starting from `render/fill/buildings.rs` in `ec1a5f31`, and verify both CPU render tests and WebGPU building/shadow tests match.
+1. After #721 lands (or on top of it), unify `fill-extrusion` building extraction, `RoofShape` definitions, and `light` parsing between [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) and `render/fill/extrusion.rs`, starting from [`render/fill/buildings.rs`](../../crates/core/src/render/fill/buildings.rs), and verify both CPU render tests and WebGPU building/shadow tests match.
 2. Extract shared pure helpers for `MIN_OPACITY`, dash key/scale evaluation, and circle disk parameters so [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs), [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), [`render/circle.rs`](../../crates/core/src/render/circle.rs), and their `gpu` counterparts call one definition.
-3. Introduce a single layer-capability table (like `layer_traits.rs` in `ec1a5f31`) shared by [`layer_draw.rs`](../../crates/core/src/layer_draw.rs), query dispatch, and `gpu.rs`.
+3. Read the layer-capability table in [`layer_traits.rs`](../../crates/core/src/layer_traits.rs) from [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) and `gpu.rs` too.
 4. Confirm CPU-vs-GPU parity tests cover the newly added WGSL paths in `pictures.ts` (all five hillshade methods, color-relief stops, raster color adjustments, and heatmap kernels) as well as rotated views and symbol gamma.

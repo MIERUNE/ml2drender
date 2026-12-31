@@ -105,15 +105,7 @@ impl Renderer {
                 .source()
                 .and_then(|id| self.sources.get(id))
                 .is_some_and(|src| matches!(src.data, Data::Tiled(_) | Data::Image { .. })),
-            LayerType::Symbol
-            | LayerType::Fill
-            | LayerType::Line
-            | LayerType::Circle
-            | LayerType::Background
-            | LayerType::Heatmap
-            | LayerType::Hillshade
-            | LayerType::ColorRelief => true,
-            _ => false,
+            ty => crate::layer_traits::traits(ty).projects,
         }
     }
 

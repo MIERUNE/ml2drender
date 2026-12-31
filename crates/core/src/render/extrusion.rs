@@ -6,9 +6,10 @@
 //! along the sun vector (including detached shadows for elevated `fill-extrusion-base > 0` spans),
 //! and composites once with `fill-extrusion-opacity`.
 
-use super::{BucketPaths, Ctx, GeomType, Granularity, Layer, Target, TileFeatures, classify_paths, num, raster};
+use super::fill::{RoofShape, opaque_rgb, visit_buildings};
+use super::{Ctx, Layer, Target, TileFeatures, num, raster};
 use crate::expression::Value;
-use crate::expression::style::{Layout, Light, Paint, RootProperties};
+use crate::expression::style::{Light, Paint, RootProperties};
 use crate::tile::mercator_lat;
 
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.685_578_49;
@@ -49,12 +50,12 @@ impl LightParams {
             }
             _ => [1.15, 210.0, 30.0],
         };
-        let color = eval_prop(Light::Color).and_then(|v| rgb_of(&v)).unwrap_or([1.0, 1.0, 1.0]);
+        let color = eval_prop(Light::Color).and_then(|v| opaque_rgb(&v)).unwrap_or([1.0, 1.0, 1.0]);
         let intensity = eval_prop(Light::Intensity).map_or(0.5, |v| num(&v).clamp(0.0, 1.0) as f32);
         let shadow_intensity = eval_prop(Light::ShadowIntensity).map_or(0.0, |v| num(&v).clamp(0.0, 1.0) as f32);
         let explicit_ambient_color = light
             .is_some_and(|l| l.get(Light::AmbientColor).is_some())
-            .then(|| eval_prop(Light::AmbientColor).and_then(|v| rgb_of(&v)))
+            .then(|| eval_prop(Light::AmbientColor).and_then(|v| opaque_rgb(&v)))
             .flatten();
         let explicit_ambient_intensity = light
             .is_some_and(|l| l.get(Light::AmbientIntensity).is_some())
@@ -148,35 +149,8 @@ impl LightParams {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RoofShape {
-    Flat,
-    Skillion,
-    Gabled,
-    Saltbox,
-    Round,
-    Hipped,
-    Pyramidal,
-    Dome,
-}
-
-impl RoofShape {
-    fn parse(s: Option<&str>) -> Self {
-        match s {
-            Some("skillion") => Self::Skillion,
-            Some("gabled" | "gambrel") => Self::Gabled,
-            Some("saltbox") => Self::Saltbox,
-            Some("round") => Self::Round,
-            Some("hipped" | "half_hipped" | "mansard") => Self::Hipped,
-            Some("pyramidal") => Self::Pyramidal,
-            Some("dome") => Self::Dome,
-            _ => Self::Flat,
-        }
-    }
-
-    fn uses_radial_wedges(self) -> bool {
-        matches!(self, Self::Pyramidal | Self::Dome)
-    }
+fn uses_radial_wedges(shape: RoofShape) -> bool {
+    matches!(shape, RoofShape::Pyramidal | RoofShape::Dome)
 }
 
 /// One star-shaped radial wedge `(center, v0, v1)` from a footprint's centroid to one outer edge.
@@ -430,20 +404,6 @@ impl RoofFrame {
     }
 }
 
-fn rgb_of(v: &Value) -> Option<[f32; 3]> {
-    v.as_color()?;
-    let [r, g, b, a] = super::color(v, 1.0);
-    let a = if a > 0.0 { a } else { 1.0 };
-    Some([(r / a).clamp(0.0, 1.0), (g / a).clamp(0.0, 1.0), (b / a).clamp(0.0, 1.0)])
-}
-
-fn rgb_u8_of(v: &Value, default: [u8; 3]) -> [u8; 3] {
-    match rgb_of(v) {
-        Some([r, g, b]) => [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8],
-        None => default,
-    }
-}
-
 /// Meters per physical pixel at the viewport center.
 fn meters_per_pixel(ctx: &Ctx) -> f64 {
     let t = ctx.transform;
@@ -470,12 +430,6 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let m_per_px = meters_per_pixel(ctx);
     let ao_radius_px = if ao_intensity > 0.0 && ao_radius_m > 0.0 { (ao_radius_m / m_per_px) as f32 } else { 0.0 };
 
-    let paint_props = layer.paint_properties();
-    let has_roof_color = paint_props.is_set(Paint::FillExtrusionRoofColor);
-    let has_roof_height = paint_props.is_set(Paint::FillExtrusionRoofHeight);
-    let has_roof_shape = layer.layout_properties().is_set(Layout::FillExtrusionRoofShape);
-    let has_roof_dir = layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection);
-
     let [cx0, cy0, cx1, cy1] = target.clip;
     if cx0 >= cx1 || cy0 >= cy1 {
         return;
@@ -490,135 +444,69 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let mut shapes: Vec<FeatureShape> = Vec::new();
     let mut max_height_m: f32 = 0.0;
     let mut any_elevated = false;
-    let mut paths = BucketPaths::default();
-    let mut earcut = earcut::Earcut::<f64>::new();
     let mut faces = Vec::new();
-    let mut tri_idx = Vec::new();
-    let mut flat_coords = Vec::new();
-    let mut hole_idx = Vec::new();
-
-    for tf in tiles {
-        let features = ctx.bucket_features(layer, tf, None);
-        if features.is_empty() {
-            continue;
-        }
-        let tr = ctx.translate(layer, "fill-extrusion", &tf.tile);
-        let to_world = ctx.tile_to_world(&tf.tile);
-        let loader = BucketPaths::loader(ctx, tf, Granularity::Fill);
-
-        for bf in &features {
-            if bf.ty != GeomType::Polygon {
+    let mut screen = Vec::new();
+    visit_buildings(layer, ctx, tiles, |i, building| {
+        let tile = &tiles[i].tile;
+        let tr = ctx.translate(layer, "fill-extrusion", tile);
+        let to_world = ctx.tile_to_world(tile);
+        let (height, base) = (building.height as f32, building.base as f32);
+        let direction = building.roof_direction.map(|deg| (deg - ctx.transform.bearing_deg).to_radians());
+        for footprint in building.footprints() {
+            if footprint.triangles.is_empty() {
                 continue;
             }
-            let mut base_color = rgb_u8_of(&ctx.paint(layer, Paint::FillExtrusionColor, Some(bf), &tf.tile), [0, 0, 0]);
-            let height = num(&ctx.paint(layer, Paint::FillExtrusionHeight, Some(bf), &tf.tile)).max(0.0) as f32;
-            let base =
-                (num(&ctx.paint(layer, Paint::FillExtrusionBase, Some(bf), &tf.tile)).max(0.0) as f32).min(height);
-            if has_roof_color {
-                let rc = ctx.paint(layer, Paint::FillExtrusionRoofColor, Some(bf), &tf.tile);
-                if !matches!(rc, Value::Null) {
-                    base_color = rgb_u8_of(&rc, base_color);
-                }
+            screen.clear();
+            screen.extend(footprint.points.iter().map(|&p| {
+                let w = to_world(p);
+                ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+            }));
+            let outer = &screen[..footprint.ring_lens[0]];
+            let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &[x, y] in outer {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
             }
-            let roof_height_val = if has_roof_height {
-                let v = ctx.paint(layer, Paint::FillExtrusionRoofHeight, Some(bf), &tf.tile);
-                (!matches!(v, Value::Null)).then(|| num(&v).max(0.0) as f32)
+            if max_x <= cull_min_x || min_x >= cull_max_x || max_y <= cull_min_y || min_y >= cull_max_y {
+                continue;
+            }
+            any_elevated |= base > 0.01 && height > base;
+            max_height_m = max_height_m.max(height);
+            let frame = if building.shape == RoofShape::Flat {
+                RoofFrame::default()
             } else {
-                None
+                RoofFrame::compute(outer, direction)
             };
-
-            let roof_shape = if has_roof_shape {
-                let v = ctx.eval(layer.layout(Layout::FillExtrusionRoofShape), Some(bf), &tf.tile, ctx.transform.zoom);
-                RoofShape::parse(v.as_str())
+            let eaves = if building.shape == RoofShape::Flat {
+                height
             } else {
-                RoofShape::Flat
-            };
-            let roof_dir_rad = if has_roof_dir {
-                let v =
-                    ctx.eval(layer.layout(Layout::FillExtrusionRoofDirection), Some(bf), &tf.tile, ctx.transform.zoom);
-                v.as_f64().map(|deg| (deg - ctx.transform.bearing_deg).to_radians())
-            } else {
-                None
-            };
-
-            paths.load_with_loader(tf, bf.index, None, &loader);
-            classify_paths(paths.iter(), 500, |poly| {
-                flat_coords.clear();
-                hole_idx.clear();
-                let (mut min_x, mut min_y, mut max_x, mut max_y) =
-                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                for (ri, &(_, ring_idx)) in poly.iter().enumerate() {
-                    let ring = paths.path(ring_idx);
-                    if ring.len() < 3 {
-                        continue;
-                    }
-                    if ri > 0 {
-                        hole_idx.push(flat_coords.len());
-                    }
-                    for &p in ring {
-                        let w = to_world(p);
-                        let s = ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]);
-                        if ri == 0 {
-                            min_x = min_x.min(s[0]);
-                            min_y = min_y.min(s[1]);
-                            max_x = max_x.max(s[0]);
-                            max_y = max_y.max(s[1]);
-                        }
-                        flat_coords.push(s);
-                    }
-                }
-                if flat_coords.len() < 3
-                    || max_x <= cull_min_x
-                    || min_x >= cull_max_x
-                    || max_y <= cull_min_y
-                    || min_y >= cull_max_y
-                {
-                    return;
-                }
-                tri_idx.clear();
-                earcut.earcut(flat_coords.iter().copied(), &hole_idx, &mut tri_idx);
-                if tri_idx.len() < 3 {
-                    return;
-                }
-                max_height_m = max_height_m.max(height);
-                if base > 0.01 && height > base {
-                    any_elevated = true;
-                }
-
-                let outer_screen = &flat_coords[..hole_idx.first().copied().unwrap_or(flat_coords.len())];
-                let frame = if roof_shape == RoofShape::Flat {
-                    RoofFrame::default()
-                } else {
-                    RoofFrame::compute(outer_screen, roof_dir_rad)
-                };
-                let radial =
-                    roof_shape.uses_radial_wedges().then(|| RadialFootprint::from_ring(outer_screen)).flatten();
-                let eaves = if roof_shape == RoofShape::Flat {
-                    height
-                } else {
-                    let rh = roof_height_val.unwrap_or_else(|| {
+                let rise = building.roof_height.map_or_else(
+                    || {
                         let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
                         (0.35 * span_m).min(height - base)
-                    });
-                    (height - rh.max(0.0)).max(base)
-                };
-
-                let first = faces.len();
-                append_faces(&mut faces, &flat_coords, tri_idx.as_chunks::<3>().0);
-                shapes.push(FeatureShape {
-                    faces: first..faces.len(),
-                    bbox: [min_x, min_y, max_x, max_y],
-                    height,
-                    base,
-                    eaves,
-                    color: base_color,
-                    roof_shape,
-                    frame,
-                    radial,
-                });
+                    },
+                    |rise| rise as f32,
+                );
+                (height - rise.max(0.0)).max(base)
+            };
+            let first = faces.len();
+            append_faces(&mut faces, &screen, footprint.triangles.as_chunks::<3>().0);
+            shapes.push(FeatureShape {
+                faces: first..faces.len(),
+                bbox: [min_x, min_y, max_x, max_y],
+                height,
+                base,
+                eaves,
+                color: building.roof,
+                roof_shape: building.shape,
+                frame,
+                radial: uses_radial_wedges(building.shape).then(|| RadialFootprint::from_ring(outer)).flatten(),
             });
         }
-    }
+    });
 
     if shapes.is_empty() {
         return;
@@ -3870,6 +3758,76 @@ mod tests {
             }
         }
         assert!(max_diff <= 4, "expected seamless shadow/AO across tile seam, max_diff={max_diff}");
+    }
+
+    fn ngon_feature(cx: f64, cy: f64, r: f64, sides: usize, props: serde_json::Value) -> serde_json::Value {
+        let mut ring = Vec::with_capacity(sides + 1);
+        for i in 0..=sides {
+            let a = (i % sides) as f64 * std::f64::consts::TAU / sides as f64;
+            ring.push(json!([cx + r * a.cos(), cy + r * a.sin()]));
+        }
+        json!({
+            "type": "Feature",
+            "properties": props,
+            "geometry": { "type": "Polygon", "coordinates": [ring] }
+        })
+    }
+
+    fn town(taller: f64) -> serde_json::Value {
+        let shapes = ["flat", "gabled", "hipped", "dome", "skillion", "round", "saltbox", "pyramidal"];
+        let colors = ["#d8cfc4", "#c86d51", "#6c7f91"];
+        let mut features = Vec::new();
+        for i in 0..64usize {
+            let [x, y] = [(i % 8) as f64, (i / 8) as f64].map(|v| -0.004 + v * 0.001);
+            let h = 8.0 + (i * 37 % 90) as f64 + if i == 27 { taller } else { 0.0 };
+            let base = if i % 7 == 0 { h * 0.4 } else { 0.0 };
+            let props = json!({"h": h, "base": base, "shape": shapes[i % 8], "c": colors[i % 3]});
+            let mut f = if i % 5 == 0 {
+                ngon_feature(x + 0.0004, y + 0.0004, 0.0004, 7, props)
+            } else {
+                rect_feature(x, y, x + 0.0007, y + 0.0008, props)
+            };
+            if i % 5 == 1 {
+                let [a, b, c, d] = [x + 0.0002, y + 0.0002, x + 0.0005, y + 0.0006];
+                f["geometry"]["coordinates"].as_array_mut().unwrap().push(json!([
+                    [a, b],
+                    [a, d],
+                    [c, d],
+                    [c, b],
+                    [a, b]
+                ]));
+            }
+            f["id"] = json!(i);
+            features.push(f);
+        }
+        json!({"version": 8,
+            "light": {"anchor": "map", "position": [1.5, 225, 50], "intensity": 0.7, "shadow-intensity": 0.5},
+            "sources": {"b": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+            "layers": [{"id": "bg", "type": "background", "paint": {"background-color": "#eee"}},
+                {"id": "b", "type": "fill-extrusion", "source": "b",
+                    "layout": {"fill-extrusion-roof-shape": ["get", "shape"]},
+                    "paint": {"fill-extrusion-color": ["get", "c"], "fill-extrusion-height": ["get", "h"],
+                        "fill-extrusion-base": ["get", "base"], "fill-extrusion-opacity": 0.9,
+                        "fill-extrusion-translate": [3, -5],
+                        "fill-extrusion-ambient-occlusion-ground-intensity": 0.4,
+                        "fill-extrusion-ambient-occlusion-ground-radius": 6}}]})
+    }
+
+    #[test]
+    fn edited_and_moved_buildings_match_a_new_renderer() {
+        let view = |x: f64, bearing: f64| View { bearing, ..ortho_view([x, 0.0], 15.3, 256, 256) };
+        let mut r = Renderer::new(&town(0.0).to_string(), view(0.0, 0.0)).unwrap();
+        assert!(r.needs().is_empty());
+        let first = r.render().unwrap();
+        let changed = town(60.0)["sources"]["b"]["data"]["features"][27].clone();
+        r.update_geojson("b", &[changed], &[]).unwrap();
+        for v in [view(0.0, 0.0), view(0.0003, 0.0), view(0.0003, 25.0)] {
+            r.set_view(v);
+            assert!(r.needs().is_empty());
+            let kept = r.render().unwrap();
+            assert_eq!(kept, render_geojson(town(60.0), v));
+            assert_ne!(kept, first);
+        }
     }
 
     #[cfg(simd)]
