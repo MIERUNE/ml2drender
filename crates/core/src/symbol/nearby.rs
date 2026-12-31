@@ -50,14 +50,17 @@ fn reach(inst: &SymbolInstance) -> Option<f64> {
     }
     let texts = || [&inst.text_box, &inst.vertical_text_box].into_iter().flatten();
     let icons = [&inst.icon_box, &inst.vertical_icon_box].into_iter().flatten();
-    if texts().chain(icons.clone()).any(|b| b.anchor != inst.anchor) {
+    if texts().chain(icons.clone()).any(|b| b.anchor_f64() != inst.anchor) {
         return None;
     }
-    let far = |b: &CollisionBox| b.x1.abs().max(b.x2.abs()).hypot(b.y1.abs().max(b.y2.abs()));
+    let far = |b: &CollisionBox| {
+        f64::from(b.x1).abs().max(f64::from(b.x2).abs()).hypot(f64::from(b.y1).abs().max(f64::from(b.y2).abs()))
+    };
     let boxes = texts().chain(icons).map(far).fold(0., f64::max);
+    let scale = f64::from(inst.text_box_scale);
     let shifts = texts().flat_map(|b| {
-        inst.anchor_offsets.iter().map(|(anchor, offset)| {
-            let [x, y] = variable_layout_shift(anchor, b.x2 - b.x1, b.y2 - b.y1, *offset, inst.text_box_scale);
+        inst.anchor_offsets.iter().map(move |&(anchor, offset)| {
+            let [x, y] = variable_layout_shift(anchor, b.width(), b.height(), offset.map(f64::from), scale);
             x.hypot(y)
         })
     });

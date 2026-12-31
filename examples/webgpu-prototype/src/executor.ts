@@ -35,6 +35,7 @@ interface Header {
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
     /** Rotate north-up geometry, then shift it by the pixel-pan offset. */
     rotation?: [number, number, number, number];
+    heightScale?: number;
     contacts?: number;
     shadow?: number;
     ao?: [number, number];
@@ -223,7 +224,7 @@ fn projectSurface(p: vec3f, word: u32) -> Surface {
     if (view.camera.z > 0.0) {
       let r = view.rotation;
       let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
-      return Surface(perspective(xy, p.z), unpack4x8unorm(word), vec2f(1));
+      return Surface(perspective(xy, p.z * view.scale), unpack4x8unorm(word), vec2f(1));
     }
     return Surface(pos, unpack4x8unorm(word), vec2f(1));
   }
@@ -756,9 +757,12 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation, shadow, ao }, i) => {
+    draws.forEach(({ turn, owner, repeat, color, picture, perspective, rotation, heightScale, shadow, ao }, i) => {
       if (ao) data.set([shadow!, ...ao], i * 64 + 12);
-      if (perspective && rotation) data.set(rotation, i * 64 + 24); // SurfaceView.rotation
+      if (perspective && rotation) {
+        data[i * 64 + 15] = heightScale ?? 1; // SurfaceView.scale
+        data.set(rotation, i * 64 + 24); // SurfaceView.rotation
+      }
       if (!turn) return;
       data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);
       data.set(color ?? repeat?.dash ?? [+(picture?.under?.nearest ?? 0)], i * 64 + 20);

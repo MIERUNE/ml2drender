@@ -223,10 +223,10 @@ impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
     }
 
     /// Whether the triangles are fine enough as they are.
-    fn is_flat(&self, points: &[[f64; 2]], indices: &[usize]) -> bool {
+    fn is_flat(&self, points: &[[f64; 2]], indices: &[u32]) -> bool {
         let step2 = self.step * self.step;
-        let short = |i: usize, j: usize| {
-            let (p, q) = (points[i], points[j]);
+        let short = |i: u32, j: u32| {
+            let (p, q) = (points[i as usize], points[j as usize]);
             (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) <= step2
         };
         self.flat
@@ -252,7 +252,7 @@ impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
     fn bends(
         &self,
         points: &[[f64; 2]],
-        indices: &[usize],
+        indices: &[u32],
         crs: &mut Vec<[f64; 2]>,
         safe_r2: f64,
         checked: &mut CheckedEdges,
@@ -279,7 +279,7 @@ impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
         crs.iter().any(|p| !p[0].is_finite())
             || indices.as_chunks::<3>().0.iter().any(|t| {
                 (0..3).any(|i| {
-                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                    let (a, b) = (t[i] as usize, t[(i + 1) % 3] as usize);
                     if skip_interior_bend && inside(crs[a]) && inside(crs[b]) {
                         return false;
                     }
@@ -302,14 +302,14 @@ struct MeshBuilder {
     points: Vec<[f64; 2]>,
     ring_lens: Vec<usize>,
     crs: CrsOffsets,
-    triangles: Vec<usize>,
+    triangles: Vec<u32>,
     outline: Vec<[u32; 2]>,
 
     /// The polygon's points in the CRS, as far as they are known.
     projected: Vec<[f64; 2]>,
     /// The polygon's triangles.
-    indices: Vec<usize>,
-    holes: Vec<usize>,
+    indices: Vec<u32>,
+    holes: Vec<u32>,
     earcut: Option<earcut::Earcut<f64>>,
     checked: CheckedEdges,
     outline_edges: Vec<u64>,
@@ -329,7 +329,7 @@ impl MeshBuilder {
         self.projected.clear();
         for (k, j) in polygon.enumerate() {
             if k != 0 {
-                self.holes.push(self.points.len() - start);
+                self.holes.push((self.points.len() - start) as u32);
             }
             let ring = rings.path(j);
             self.ring_lens.push(ring.len());

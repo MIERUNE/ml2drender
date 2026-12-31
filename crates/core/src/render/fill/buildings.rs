@@ -43,7 +43,7 @@ pub(in crate::render) struct Building<'a> {
     pub(in crate::render) roof_direction: Option<f64>,
     bucket: &'a FillBucket,
     polygons: &'a [FillPolygon],
-    triangles: &'a [usize],
+    triangles: &'a [u32],
 }
 
 /// One polygon, its outer ring first. Not clipped to the tile.
@@ -51,7 +51,7 @@ pub(in crate::render) struct Footprint<'a> {
     pub(in crate::render) points: &'a [[f64; 2]],
     pub(in crate::render) ring_lens: &'a [usize],
     /// Indices into `points`.
-    pub(in crate::render) triangles: &'a [usize],
+    pub(in crate::render) triangles: &'a [u32],
 }
 
 impl Building<'_> {

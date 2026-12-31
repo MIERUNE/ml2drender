@@ -225,6 +225,20 @@ test('layer opacity survives a move between flat, draped and multisampled ground
   }
 });
 
+test('panning flat buildings changes the picture and hits without uploading the mesh', async () => {
+  const frames = await run('buildingPan');
+  for (const [i, frame] of frames.entries()) {
+    if (i === 0) assert.ok(frame.uploaded > 0);
+    else assert.equal(frame.uploaded, 0);
+    assert.ok(frame.equal, JSON.stringify({ i, ...frame }));
+    assert.ok(frame.probes > 0);
+    assert.equal(frame.mismatches, 0);
+    const centered = i % 4 === 0 || i % 4 === 3;
+    assert.deepEqual(frame.center, centered ? [2] : []);
+    assert.equal(!!frame.red, centered);
+  }
+});
+
 test('pitch, shared depth and a foreground ridge agree with visible building hits', async t => {
   const states = await run('ridge');
   for (const state of states) t.diagnostic(JSON.stringify(state));
