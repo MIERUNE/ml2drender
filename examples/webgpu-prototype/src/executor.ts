@@ -6,6 +6,9 @@ import type { Frame, Hits } from './core.ts';
 import * as pictures from './pictures.ts';
 import * as repeats from './repeats.ts';
 
+// A display-only pane does not request a picking index.
+type PreparedFrame = { bytes: Frame['bytes']; hits?: Hits };
+
 type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2' | LabelBuffer | SheetBuffer;
 /** The labels of a tile: which quad and record to draw, the place of each label, and their paint. */
 type LabelBuffer = 'instance' | 'record' | 'paint';
@@ -473,14 +476,16 @@ export class Executor {
   #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer }>();
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   /** Prepared but not presented. The buffers still hold what is on screen. */
-  #pending: Frame[] = [];
-  #shown?: { header: Header; hits: Hits };
+  #pending: PreparedFrame[] = [];
+  #shown?: { header: Header; hits?: Hits };
   uploaded = 0;
 
-  private constructor(device: GPUDevice, canvas: HTMLCanvasElement) {
+  private constructor(device: GPUDevice, canvas: HTMLCanvasElement | OffscreenCanvas) {
     this.#device = device;
     this.#composites = new Composites(device, 'rgba8unorm');
-    this.#context = canvas.getContext('webgpu') as unknown as GPUCanvasContext;
+    const context = canvas.getContext('webgpu');
+    if (!context || !('configure' in context)) throw new Error('WebGPU canvas is unavailable');
+    this.#context = context;
     this.#context.configure({
       device, format: 'rgba8unorm', alphaMode: 'premultiplied',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
@@ -591,12 +596,17 @@ export class Executor {
     };
   }
 
-  static async create(canvas: HTMLCanvasElement): Promise<Executor> {
+  static async create(canvas: HTMLCanvasElement | OffscreenCanvas): Promise<Executor> {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error('WebGPU is unavailable');
     const device = await adapter.requestDevice();
     device.addEventListener('uncapturederror', event => console.error(event.error.message));
-    return new Executor(device, canvas);
+    try {
+      return new Executor(device, canvas);
+    } catch (error) {
+      device.destroy();
+      throw error;
+    }
   }
 
   /** Layers that the presented frame leaves out, and why. */
@@ -607,10 +617,11 @@ export class Executor {
   /** Glyphs and icons in the presented frame, counting each pass. */
   get quads() { return this.#shown!.header.draws.reduce((n, d) => d.label ? n + d.pieces[0]![1] : n, 0); }
 
+  get lost() { return this.#device.lost; }
   get info() { return this.#device.adapterInfo; }
 
   /** Accept a frame without touching the screen, its buffers or its hits. */
-  prepare(frame: Frame) { this.#pending.push(frame); }
+  prepare(frame: PreparedFrame) { this.#pending.push(frame); }
 
   /** Show the newest prepared frame. Frames it overtakes still contribute their uploads. */
   present() {
@@ -644,7 +655,7 @@ export class Executor {
       unusedImages.push(...header.unusedImages);
       this.uploaded += payload.byteLength;
       drops.push(...header.drops);
-      this.#shown?.hits.free();
+      this.#shown?.hits?.free();
       this.#shown = { header, hits };
     }
     this.#pending = [];
@@ -668,8 +679,8 @@ export class Executor {
    * from the CPU.
    */
   change(core: { gpuFrame(): Frame }, edit: () => void) {
-    for (const { hits } of this.#pending) hits.free();
-    this.#shown?.hits.free();
+    for (const { hits } of this.#pending) hits?.free();
+    this.#shown?.hits?.free();
     try {
       edit();
     } finally {
@@ -680,9 +691,9 @@ export class Executor {
 
   /** Forget everything, so that the frames of another core can follow. */
   reset() {
-    for (const { hits } of this.#pending) hits.free();
+    for (const { hits } of this.#pending) hits?.free();
     this.#pending = [];
-    this.#shown?.hits.free();
+    this.#shown?.hits?.free();
     for (const { buffers } of this.#meshes.values()) for (const buffer of Object.values(buffers)) buffer.destroy();
     for (const { texture } of this.#images.values()) texture.destroy();
     for (const map of [this.#meshes, this.#images]) map.clear();
@@ -971,7 +982,7 @@ export class Executor {
   }
 
   /** Feature IDs under a point of the presented frame, topmost first. */
-  hits(x: number, y: number) { return this.#shown!.hits.at(x, y); }
+  hits(x: number, y: number) { return this.#shown!.hits?.at(x, y) ?? []; }
 
   /** Read the canvas back. Call in the task that drew it. */
   async pixels(): Promise<Uint8Array> {
@@ -994,8 +1005,8 @@ export class Executor {
 
   /** Free the hits, the buffers and the device. */
   destroy() {
-    for (const { hits } of this.#pending) hits.free();
-    this.#shown?.hits.free();
+    for (const { hits } of this.#pending) hits?.free();
+    this.#shown?.hits?.free();
     this.#device.destroy();
   }
 

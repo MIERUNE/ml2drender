@@ -13,7 +13,7 @@ export interface GlyphOptions { local: boolean; overlap: boolean }
 export type ContinuousView = View & { pan?: { origin: View['center']; dx: number; dy: number } };
 
 export type WorkerRequest =
-  | { kind: 'init'; continuous?: boolean; glyphs?: GlyphOptions; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
+  | { kind: 'init'; gpu?: boolean; continuous?: boolean; glyphs?: GlyphOptions; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
   | { kind: 'cancel'; generation: number; id: number }
   | { kind: 'clear'; generation: number }
   /** A tile of the Web Mercator grid, or with `crs` of that CRS's grid. */
@@ -21,10 +21,18 @@ export type WorkerRequest =
   | { kind: 'view'; generation: number; id: number; view: ContinuousView; crs?: Crs }
   | { kind: 'source'; generation: number; id: number; tile: SourceTile; crs: Crs };
 
+export interface TileImage {
+  bitmap: ImageBitmap;
+  renderMs: number;
+  loading?: boolean;
+  fading?: boolean;
+  skipped?: string[];
+}
+
 export type WorkerResponse =
   | { kind: 'invalidate'; generation: number }
   | { kind: 'ready'; generation: number }
-  | { kind: 'image'; generation: number; id: number; bitmap: ImageBitmap; renderMs: number; loading?: boolean; fading?: boolean }
+  | ({ kind: 'image'; generation: number; id: number } & TileImage)
   | { kind: 'source'; generation: number; id: number; data: ArrayBuffer; renderMs: number }
   | { kind: 'error'; generation: number; id?: number; message: string };
 
@@ -35,6 +43,7 @@ let shared: SharedCache | undefined;
 let generation = 0;
 const jobs = new Map<number, AbortController>();
 let renderer: MapRenderer | undefined;
+let gpu: Awaited<ReturnType<typeof import('./gpu.ts').createGpu>> | undefined;
 const worker = self as DedicatedWorkerGlobalScope;
 
 // The demo assigns a new projection name every time the definition or grid changes.
@@ -57,6 +66,8 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     jobs.clear();
     releaseSurface();
     generation = request.generation;
+    gpu?.destroy();
+    gpu = undefined;
     renderer?.dispose();
     shared?.dispose();
     shared = undefined;
@@ -74,19 +85,32 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     const onInvalidate = request.continuous ? () => {
       if (request.generation === generation) worker.postMessage({ kind: 'invalidate', generation } satisfies WorkerResponse);
     } : undefined;
-    void MapRenderer.init(request.style, { wasm, onInvalidate, overlapGlyphs: request.glyphs?.overlap ?? true, localIdeographFontFamily: request.glyphs?.local === false ? false : 'sans-serif', cache, symbolFadeDuration: request.symbolFadeDuration, loadResource })
-      .then((loaded) => {
-        if (request.generation !== generation) return loaded.dispose();
-        renderer = loaded;
-        worker.postMessage({ kind: 'ready', generation } satisfies WorkerResponse);
-      })
-      .catch((error: unknown) => {
-        if (request.generation === generation) {
-          shared?.dispose();
-          shared = undefined;
-          worker.postMessage({ kind: 'error', generation, message: String(error) } satisfies WorkerResponse);
-        }
+    try {
+      if (request.gpu && onInvalidate) {
+        const device = await (await import('./gpu.ts')).createGpu(onInvalidate);
+        if (request.generation !== generation) return device.destroy();
+        gpu = device;
+      }
+      const loaded = await MapRenderer.init(request.style, {
+        // Match the standalone WebGPU prototype. Dense 3D tiles can exceed
+        // the CPU default while preparing a replacement vertex buffer.
+        memoryLimit: gpu ? 512 << 20 : undefined,
+        wasm: gpu?.wasm ?? wasm, onInvalidate, overlapGlyphs: request.glyphs?.overlap ?? true,
+        localIdeographFontFamily: request.glyphs?.local === false ? false : 'sans-serif',
+        cache, symbolFadeDuration: request.symbolFadeDuration, loadResource,
       });
+      if (request.generation !== generation) return loaded.dispose();
+      renderer = loaded;
+      worker.postMessage({ kind: 'ready', generation } satisfies WorkerResponse);
+    } catch (error) {
+      if (request.generation === generation) {
+        gpu?.destroy();
+        gpu = undefined;
+        shared?.dispose();
+        shared = undefined;
+        worker.postMessage({ kind: 'error', generation, message: String(error) } satisfies WorkerResponse);
+      }
+    }
     return;
   }
   const active = renderer;
@@ -110,21 +134,30 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
       worker.postMessage({ kind: 'source', generation, id: request.id, data, renderMs: performance.now() - started } satisfies WorkerResponse, [data]);
       return;
     }
-    const target = request.crs ? projection(active, request.crs) : active;
-    const image = request.kind === 'render' ? await target.renderTile(request.tile, { signal })
-      : request.view.pan && !request.crs ? await active.renderPixelPan(request.view, request.view.pan, signal)
-      : await target.renderView(request.view, { signal });
-    if (request.generation !== generation) return;
-    signal.throwIfAborted();
-    const renderMs = performance.now() - started;
-    const bitmap = await frameBitmap(new ImageData(image.data, image.width, image.height));
+    let result: TileImage;
+    if (gpu) {
+      if (request.kind !== 'view' || request.crs) throw new Error('WebGPU requires a Web Mercator view');
+      const frame = await gpu.render(active, request.view, signal);
+      result = { ...frame, renderMs: performance.now() - started };
+    } else {
+      const target = request.crs ? projection(active, request.crs) : active;
+      const image = request.kind === 'render' ? await target.renderTile(request.tile, { signal })
+        : request.view.pan && !request.crs ? await active.renderPixelPan(request.view, request.view.pan, signal)
+        : await target.renderView(request.view, { signal });
+      if (request.generation !== generation) return;
+      signal.throwIfAborted();
+      const renderMs = performance.now() - started;
+      const bitmap = await frameBitmap(new ImageData(image.data, image.width, image.height));
+      result = { bitmap, renderMs, loading: image.isLoading, fading: image.isFading };
+    }
+    const { bitmap } = result;
     if (request.generation !== generation || signal.aborted) {
       bitmap.close();
       signal.throwIfAborted();
       return;
     }
     try {
-      worker.postMessage({ kind: 'image', generation, id: request.id, bitmap, renderMs, loading: image.isLoading, fading: image.isFading } satisfies WorkerResponse, [bitmap]);
+      worker.postMessage({ kind: 'image', generation, id: request.id, ...result } satisfies WorkerResponse, [bitmap]);
     } catch (error) {
       bitmap.close();
       throw error;

@@ -8,7 +8,7 @@ import { distortionSvg, indicatrices, webMercator } from './distortion.ts';
 import { guide, guideSvg, type Marks } from './guide.ts';
 import { type Engine, Pane, type Report } from './pane.ts';
 import type { Crs } from './projections.ts';
-import { fromHash, type Layout, toHash } from './state.ts';
+import { activeEngine, fromHash, type Layout, toHash } from './state.ts';
 import { stylePresets, withGraticule } from './styles.ts';
 
 setWorkerUrl(workerUrl);
@@ -48,8 +48,10 @@ function styleText(): Promise<string> {
   return text;
 }
 
+const engineOf = (side: Side) => activeEngine(state[side], state.globe, !!crs, !!navigator.gpu);
+const gpuError: Partial<Record<Side, string>> = {};
 const ms = (value: number) => value < 1000 ? `${value.toFixed(0)} ms` : `${(value / 1000).toFixed(1)} s`;
-function showReport(side: Side, { message, error, loadedMs, frameMs }: Report) {
+function showReport(side: Side, { message, error, skipped, loadedMs, frameMs }: Report) {
   const output = $('.stats', $(`#top-${side}`));
   output.classList.toggle('error', !!error);
   const parts: (string | Node)[] = [];
@@ -60,7 +62,14 @@ function showReport(side: Side, { message, error, loadedMs, frameMs }: Report) {
   };
   if (!error && loadedMs !== undefined) add('Loaded in', loadedMs);
   if (!error && frameMs !== undefined) add(state[side] === 'tiles' && !state.globe ? 'Tile' : 'Frame', frameMs);
-  output.replaceChildren(...(parts.length ? parts : [message]));
+  if (!parts.length) parts.push(message);
+  if (skipped?.length) parts.push(' · Skipped ' + skipped.length + (skipped.length === 1 ? ' layer' : ' layers'));
+  const fallback = state[side] === 'webgpu' && engineOf(side) !== 'webgpu';
+  if (!error && (fallback || gpuError[side])) {
+    parts.push(!navigator.gpu || gpuError[side] ? ' · WebGPU unavailable' : ' · CPU for this projection');
+  }
+  output.title = gpuError[side] ?? skipped?.join('\n') ?? '';
+  output.replaceChildren(...parts);
 }
 
 const panes = Object.fromEntries(sides.map(side =>
@@ -103,7 +112,12 @@ async function draw(side: Side) {
     const parsed: StyleSpecification = JSON.parse(await styleText());
     if (state.style !== style) return;
     if (parsed?.version !== 8 || !parsed.sources || !Array.isArray(parsed.layers)) throw new Error('A style needs version 8, sources and layers.');
-    await panes[side].show(state.graticule ? withGraticule(parsed) : parsed, state[side], {
+    await panes[side].show(state.graticule ? withGraticule(parsed) : parsed, engineOf(side), {
+      onGpuFailure(error) {
+        gpuError[side] = String(error);
+        state[side] = 'continuous';
+        apply([side]);
+      },
       localFonts: state.localFonts, overlapGlyphs: state.overlapGlyphs, globe: state.globe,
       crs: state.globe ? undefined : crs, camera: () => state.camera, peer: panes[side === 'a' ? 'b' : 'a'].map,
     });
@@ -151,7 +165,7 @@ function marksIn(shown: Crs | undefined): Marks | undefined {
   if (stage.dataset.adjusts) return marks;
   return marks.meridian || marks.radius || marks.bearing !== undefined || marks.distances ? { ...marks, point: false } : undefined;
 }
-const badge = (side: Side) => state[side] === 'gl' ? 'GL' : 'ML';
+const badge = (side: Side) => engineOf(side) === 'webgpu' ? 'GPU' : engineOf(side) === 'gl' ? 'GL' : 'CPU';
 
 function sync() {
   stage.dataset.layout = state.layout;
@@ -206,9 +220,12 @@ function sync() {
   $('#edit').ariaPressed = String(!editor.hidden);
   for (const side of sides) {
     const bar = $(`#top-${side}`);
-    const engine = state[side];
+    const engine = engineOf(side);
     $(`#pane-${side}`).classList.toggle('globe', state.globe);
-    $<HTMLSelectElement>('.engine', bar).value = state.globe && engine === 'tiles' ? 'continuous' : engine;
+    $<HTMLSelectElement>('.engine', bar).value = engine;
+    const gpu = $<HTMLOptionElement>('option[value=webgpu]', bar);
+    gpu.disabled = activeEngine('webgpu', state.globe, !!crs, !!navigator.gpu) !== 'webgpu';
+    gpu.textContent = !navigator.gpu ? 'WebGPU unavailable' : gpu.disabled ? 'WebGPU · Web Mercator only' : 'WebGPU · preview';
     $<HTMLOptionElement>('option[value=tiles]', bar).disabled = state.globe;
     bar.dataset.engine = engine;
     $('.side', bar).textContent = badge(side);
@@ -228,7 +245,11 @@ function apply(redraw: readonly Side[]) {
 for (const side of sides) {
   const bar = $(`#top-${side}`);
   bar.append($<HTMLTemplateElement>('#pane-bar').content.cloneNode(true));
-  $('.engine', bar).onchange = event => { state[side] = (event.target as HTMLSelectElement).value as Engine; apply([side]); };
+  $('.engine', bar).onchange = event => {
+    delete gpuError[side];
+    state[side] = (event.target as HTMLSelectElement).value as Engine;
+    apply([side]);
+  };
 }
 const styleSelect = $<HTMLSelectElement>('#style');
 styleSelect.append(...keys.map(key => new Option(stylePresets[presetKeys.indexOf(key)].label, key)), new Option('Custom style', 'custom'));

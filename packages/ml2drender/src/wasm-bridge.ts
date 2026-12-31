@@ -60,6 +60,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
     rgbaPtr: number, rgbaLen: number, width: number, height: number): void;
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
+  renderer_gpu_frame_ms?(handle: number, pitch: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderInterruptible?(flag: Int32Array, handle: number, oldest: number, nowMs: number, duration: number): number;
   renderer_attributions?(handle: number): number | void;

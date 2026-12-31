@@ -2,6 +2,18 @@
 
 A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
 
+## Compare with the CPU renderer
+
+Run `pnpm demo` from the repository root and choose **WebGPU · preview** in either pane. Choose **CPU · frames** in the other pane to compare the same style and camera. The URL remembers the choice with `a=webgpu` or `b=webgpu`. The demo builds a separate Wasm module for WebGPU and downloads it only when selected. Each rendering worker draws into an offscreen canvas. Frame times include command submission and omit the wait for GPU completion.
+
+The preview supports flat Web Mercator views. Globe and projected views use CPU frames and restore WebGPU when you return to Web Mercator. An unavailable GPU or a failed initialization also falls back to CPU frames. Hover over the skipped layer count to see which layers the prototype omitted and why.
+
+Each WebGPU pane lets Wasm memory grow on demand up to 512 MiB. A dense building layer can exceed the CPU default of 128 MiB while preparing a new set of vertices during a zoom. GPU buffers and JavaScript allocations are additional.
+
+After `pnpm build:wasm` and `pnpm --filter demo-browser build`, run `pnpm --filter demo-browser test:gpu` for the offline comparison in Chrome.
+
+## Standalone prototype
+
 ```sh
 pnpm install
 pnpm --filter demo-webgpu-prototype build:wasm
