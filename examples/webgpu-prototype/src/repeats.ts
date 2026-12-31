@@ -8,20 +8,36 @@
 const ink = (group: number) => `
 @group(${group}) @binding(0) var<storage, read> texels: array<u32>;
 fn sizeOf(image: vec4f) -> vec2f { return vec2f(image.y % 4096, floor(image.y / 4096)); }
-fn pixel(at: u32, size: vec2i, p: vec2i) -> vec4f {
-  let q = (p - 1 + size) % size + 1;
-  return unpack4x8unorm(texels[at + u32(q.y * (size.x + 2) + q.x)]);
-}
+fn wrapEdge(p: vec2i, size: vec2i) -> vec2i { return select(select(p, size, p == vec2i(0)), vec2i(1), p > size); }
 /** p is in pixels, with the border. */
-fn ink(image: vec4f, p: vec2f) -> vec4f {
-  let at = u32(image.x);
-  let size = vec2i(sizeOf(image));
+fn inkAt(at: u32, size: vec2i, p: vec2f) -> vec4f {
   let corner = floor(p - 0.5);
   let f = p - 0.5 - corner;
-  let a = clamp(vec2i(corner), vec2i(0), size + 1);
-  let b = clamp(vec2i(corner) + 1, vec2i(0), size + 1);
-  return mix(mix(pixel(at, size, a), pixel(at, size, vec2i(b.x, a.y)), f.x),
-    mix(pixel(at, size, vec2i(a.x, b.y)), pixel(at, size, b), f.x), f.y);
+  let wa = wrapEdge(clamp(vec2i(corner), vec2i(0), size + 1), size);
+  let wb = wrapEdge(clamp(vec2i(corner) + 1, vec2i(0), size + 1), size);
+  let stride = u32(size.x + 2);
+  let rowA = at + u32(wa.y) * stride;
+  let rowB = at + u32(wb.y) * stride;
+  let c00 = unpack4x8unorm(texels[rowA + u32(wa.x)]);
+  let c10 = unpack4x8unorm(texels[rowA + u32(wb.x)]);
+  let c01 = unpack4x8unorm(texels[rowB + u32(wa.x)]);
+  let c11 = unpack4x8unorm(texels[rowB + u32(wb.x)]);
+  return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+/** Scalar alpha-only sample for SDF derivative evaluation. */
+fn alphaAt(at: u32, size: vec2i, p: vec2f) -> f32 {
+  let corner = floor(p - 0.5);
+  let f = p - 0.5 - corner;
+  let wa = wrapEdge(clamp(vec2i(corner), vec2i(0), size + 1), size);
+  let wb = wrapEdge(clamp(vec2i(corner) + 1, vec2i(0), size + 1), size);
+  let stride = u32(size.x + 2);
+  let rowA = at + u32(wa.y) * stride;
+  let rowB = at + u32(wb.y) * stride;
+  let a00 = f32(texels[rowA + u32(wa.x)] >> 24u);
+  let a10 = f32(texels[rowA + u32(wb.x)] >> 24u);
+  let a01 = f32(texels[rowB + u32(wa.x)] >> 24u);
+  let a11 = f32(texels[rowB + u32(wb.x)] >> 24u);
+  return mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y) * (1.0 / 255.0);
 }`;
 
 /** Images that repeat over the ground. */
@@ -33,12 +49,20 @@ fn repeats(image: vec4f, p: vec2f) -> vec2f {
   let offset = gmod(gmod(gmod(view.offset.xy, size) * 256, size) * 256 + view.offset.zw, size);
   return (abs(view.along) * p + offset) / size;
 }
-fn cell(image: vec4f, v: vec2f) -> vec4f { return ink(image, 1 + fract(v) * sizeOf(image)); }
+fn cell(image: vec4f, v: vec2f) -> vec4f {
+  let size = sizeOf(image);
+  return inkAt(u32(image.x), vec2i(size), 1.0 + fract(v) * size);
+}
 /** 'tint' has the opacity already. 'dx' and 'dy' are what v changes by to the next pixels. */
 fn shade(image: vec4f, tint: vec4f, v: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
-  let c = cell(image, v);
+  let size = sizeOf(image);
+  let at = u32(image.x);
+  let isize = vec2i(size);
+  let c = inkAt(at, isize, 1.0 + fract(v) * size);
   if (image.z > 0) { return c * image.w; }
-  let width = abs(cell(image, v + dx).a - c.a) + abs(cell(image, v + dy).a - c.a);
+  let ax = alphaAt(at, isize, 1.0 + fract(v + dx) * size);
+  let ay = alphaAt(at, isize, 1.0 + fract(v + dy) * size);
+  let width = abs(ax - c.a) + abs(ay - c.a);
   let gamma = max(width * 0.5, 1.0 / 255 / 16);
   return tint * smoothstep(0.75 - gamma, 0.75 + gamma, c.a);
 }`;
@@ -64,8 +88,11 @@ struct Out {
 @vertex fn vertex(@location(0) p: vec2f, @location(1) flags: u32) -> Out {
   let slot = flags & 0x3fffffff;
   let image = images[pickImage(slot)];
-  if (image.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec2f()); }
-  return Out(vec4f(place(p), 0, 1), image, color0(slot), repeats(image, p));
+  let tint = color0(slot);
+  if (image.y == 0 || (image.z > 0 && image.w == 0) || (image.z < 0 && tint.a == 0)) {
+    return Out(${HIDDEN}, vec4f(), vec4f(), vec2f());
+  }
+  return Out(vec4f(place(p), 0, 1), image, tint, repeats(image, p));
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   let dx = dpdx(in.v);
@@ -106,7 +133,10 @@ struct Out {
   if (line.x == 0) { discard; }
   if (view.along < 0) { return in.color * line.x; }
   // Like the CPU, without softening the edges of an SDF.
-  return shade(in.image, in.color, mix(in.v.xy, in.v.zw, line.y), vec2f(), vec2f()) * line.x;
+  let c = cell(in.image, mix(in.v.xy, in.v.zw, line.y));
+  if (in.image.z > 0) { return c * in.image.w * line.x; }
+  let gamma = 1.0 / 255 / 16;
+  return in.color * smoothstep(0.75 - gamma, 0.75 + gamma, c.a) * line.x;
 }`;
 
 /** A square of ground with a pattern. */
@@ -165,9 +195,13 @@ struct Out {
   ${kind === 'gradient' ? '' : 'let progress = 0.0; let row = 0u;'}
   let slot = flags & 0x3fffffff;
   let color = ${kind === 'dash' ? 'color0(slot)' : 'colors[pick0(slot)]'};
-  ${kind === 'linePattern' ? `if (color.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }` : ''}
-  let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
   let stroke = strokes[pickStroke(slot)];
+  ${kind === 'dash'
+    ? `if (color.a == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }`
+    : kind === 'linePattern'
+      ? `if (color.y == 0.0 || color.w == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }`
+      : `if (row == 0xffffffffu || color.x == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }`}
+  let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
   let extrude = vec4f(bytes) / 63;
   let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
   let own = widths[pickWidth(slot)];
@@ -190,13 +224,19 @@ struct Out {
   }`}
   return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), color, vec4f(stroke.xyz, soft), vec4f(side, x, progress), dash.xy, row);
 }
-fn distanceAt(at: u32, x: u32, y: u32) -> f32 {
-  let i = y * 256 + (x & 255);
-  return f32((texels[at + i / 4] >> (i % 4 * 8)) & 255);
-}
 fn distanceIn(at: u32, x: f32, y: u32) -> f32 {
-  let i = u32(i32(floor(x)));
-  return mix(distanceAt(at, i, y), distanceAt(at, i + 1, y), fract(x));
+  let i0 = u32(i32(floor(x))) & 255u;
+  let row = at + y * 64u;
+  let lane = i0 & 3u;
+  let w0 = texels[row + (i0 >> 2u)];
+  let d0 = f32((w0 >> (lane * 8u)) & 255u);
+  var d1: f32;
+  if (lane == 3u) {
+    d1 = f32(texels[row + (((i0 + 1u) & 255u) >> 2u)] & 255u);
+  } else {
+    d1 = f32((w0 >> ((lane + 1u) * 8u)) & 255u);
+  }
+  return mix(d0, d1, fract(x));
 }
 /** The offset of the view has the place of the first row, the width of each, and whether it has steps. */
 fn ramp(row: u32, progress: f32) -> vec4f {
@@ -224,6 +264,7 @@ fn ramp(row: u32, progress: f32) -> vec4f {
   ${kind === 'dash' ? 'return in.color * alpha;' : kind === 'gradient' ? `
   if (in.row == 0xffffffffu) { discard; }
   return ramp(in.row, in.side.w) * in.color.x * alpha;` : `
-  let p = vec2f(fract(in.side.z), 0.5 * in.side.y + 0.5) * (sizeOf(in.color) + 2);
-  return ink(in.color, p) * in.color.w * alpha;`}
+  let size = sizeOf(in.color);
+  let p = vec2f(fract(in.side.z), 0.5 * in.side.y + 0.5) * (size + 2.0);
+  return inkAt(u32(in.color.x), vec2i(size), p) * in.color.w * alpha;`}
 }`;
