@@ -4,8 +4,8 @@
 //! composites. Region paints reuse placement and update picking separately.
 
 use super::{
-    Data, FeatureIndex, FrameTiles, HashMap, LayerType, RasterFades, Renderer, Source, expression, render, reproject,
-    style, symbol,
+    FeatureIndex, FrameTiles, HashMap, LayerType, RasterFades, Renderer, Source, expression, render, reproject, style,
+    symbol,
 };
 #[cfg(feature = "scene-capture")]
 use super::{Scene, SceneItem, scene};
@@ -38,7 +38,42 @@ pub(super) enum LayerPass<'a, 'frame> {
     },
 }
 
+/// Inputs for one visible layer, before either backend allocates a target or builds a mesh.
+/// Raster and DEM layers use their own tile selection. Feature tiles are resolved only
+/// after the layer's group opacity has been checked.
+pub(super) enum LayerInput<'a, 'p> {
+    Background,
+    Raster,
+    Dem,
+    Symbols { placed: &'p symbol::fade::Placed, group: usize },
+    Features { name: &'a str, src: &'a Source },
+    Unsupported,
+}
+
 impl Renderer {
+    pub(super) fn layer_input<'a, 'p>(
+        &'a self,
+        layer: &style::Layer,
+        placed: Option<&'p symbol::fade::Placed>,
+    ) -> Option<LayerInput<'a, 'p>> {
+        Some(match layer.layer_type() {
+            LayerType::Background => LayerInput::Background,
+            LayerType::Raster => LayerInput::Raster,
+            LayerType::Hillshade | LayerType::ColorRelief => LayerInput::Dem,
+            LayerType::Symbol => {
+                let placed = placed?;
+                let group = placed.leaders[layer.layout_zoom_group_index()]?;
+                LayerInput::Symbols { placed, group }
+            }
+            LayerType::Fill | LayerType::FillExtrusion | LayerType::Line | LayerType::Circle | LayerType::Heatmap => {
+                let (name, src) = self.sources.get_key_value(layer.source()?)?;
+                LayerInput::Features { name, src }
+            }
+            // CPU skips these layers. WebGPU reports them to the host.
+            _ => LayerInput::Unsupported,
+        })
+    }
+
     pub(super) fn raster_input(&self, layer: &style::Layer, ctx: &render::Ctx) -> Option<(&Source, RasterParams)> {
         let src = self.sources.get(layer.source()?)?;
         Some((src, RasterParams::new(layer, ctx)?))
@@ -63,8 +98,9 @@ impl Renderer {
             LayerPass::Region { pad } => (None, None, pad),
         };
         let opaque = full.as_ref().is_some_and(|f| f.opaque[i]);
-        match layer.layer_type() {
-            LayerType::Background => {
+        let Some(input) = self.layer_input(layer, Some(placed)) else { return };
+        match input {
+            LayerInput::Background => {
                 #[cfg(feature = "scene-capture")]
                 let mut scene = full.and_then(|f| f.scene.as_deref_mut());
                 #[cfg(feature = "scene-capture")]
@@ -95,33 +131,28 @@ impl Renderer {
                     scene.require_raster(i);
                 }
             }
-            LayerType::Symbol => {
-                if let Some(i) = placed.leaders[layer.layout_zoom_group_index()] {
-                    let placement_margin = full.as_ref().map_or(0.0, |f| f.placement_margin);
-                    symbol::draw::draw_symbol_layer(
-                        main,
-                        layer,
-                        lctx,
-                        placement_margin,
-                        &placed.layers[i].1,
-                        &placed.placements[i],
-                        #[cfg(feature = "scene-capture")]
-                        full.as_mut().and_then(|f| f.scene.as_deref_mut()),
-                    );
-                    if full.is_some()
-                        && let Some(debug) = placed.debug.get(i)
-                    {
-                        symbol::draw::draw_collision_debug(main, lctx, debug);
-                    }
-                    if let Some(index) = full.and_then(|f| f.index.as_deref_mut())
-                        && let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
-                    {
-                        let resolved = frame.get(self, name, src);
-                        self.index_symbols(index, layer, lctx, src, resolved, placed, ((lw, lh), main.clip));
-                    }
+            LayerInput::Symbols { placed, group } => {
+                let placement_margin = full.as_ref().map_or(0.0, |f| f.placement_margin);
+                symbol::draw::draw_symbol_layer(
+                    main,
+                    layer,
+                    lctx,
+                    placement_margin,
+                    &placed.layers[group].1,
+                    &placed.placements[group],
+                    #[cfg(feature = "scene-capture")]
+                    full.as_mut().and_then(|f| f.scene.as_deref_mut()),
+                );
+                if full.is_some()
+                    && let Some(debug) = placed.debug.get(group)
+                {
+                    symbol::draw::draw_collision_debug(main, lctx, debug);
+                }
+                if let Some(index) = full.and_then(|f| f.index.as_deref_mut()) {
+                    self.index_symbols(index, layer, lctx, frame, (placed, group), ((lw, lh), main.clip));
                 }
             }
-            LayerType::Hillshade | LayerType::ColorRelief => {
+            LayerInput::Dem => {
                 if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
                     let drawn = if let Some(wp) = full.as_ref().and_then(|f| f.warp) {
                         self.draw_direct_dem_layer(main, wp, layer, lctx, src)
@@ -161,7 +192,7 @@ impl Renderer {
                     }
                 }
             }
-            LayerType::Raster => {
+            LayerInput::Raster => {
                 if let (Some(draw), Some((src, params, blend))) = (full, raster) {
                     let drawn =
                         main.draw_blended(*blend, |dst| self.draw_raster(dst, params, lctx, src, i, raster_animation));
@@ -170,8 +201,7 @@ impl Renderer {
                     self.draw_raster(main, &params, lctx, src, i, raster_animation);
                 }
             }
-            LayerType::Fill | LayerType::FillExtrusion | LayerType::Line | LayerType::Circle | LayerType::Heatmap => {
-                let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { return };
+            LayerInput::Features { name, src } => {
                 // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
                 let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);
                 if layer_opacity == 0.0 {
@@ -229,7 +259,7 @@ impl Renderer {
                     }
                 });
                 if let Some(draw) = full.as_ref()
-                    && let Some(&(last, rounded)) = draw.last_bucket_use.get(&(name.as_str(), layer.bucket_id))
+                    && let Some(&(last, rounded)) = draw.last_bucket_use.get(&(name, layer.bucket_id))
                     && last == i
                 {
                     Self::release_buckets(src, layer, lctx, rounded);
@@ -244,7 +274,7 @@ impl Renderer {
                     main.composite(off, layer_opacity as f32, blend);
                 }
             }
-            _ => {}
+            LayerInput::Unsupported => {}
         }
     }
 
@@ -279,18 +309,13 @@ impl Renderer {
                 render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled());
             }
             LayerType::Line => {
-                let source_maxzoom = match &src.data {
-                    Data::Tiled(tj) => tj.maxzoom,
-                    Data::GeoJson { index, .. } => index.maxzoom(),
-                    _ => 22,
-                };
                 let paint = layer.paint_properties();
                 render::draw_line(
                     target,
                     layer,
                     ctx,
                     tiles,
-                    source_maxzoom,
+                    src.line_maxzoom().unwrap_or(22),
                     self.max_zoom,
                     paint.is_set(expression::style::Paint::LineGradient),
                     paint.is_set(expression::style::Paint::LinePattern),

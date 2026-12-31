@@ -4,7 +4,7 @@ mod lighting;
 mod roof;
 use super::*;
 use crate::{Error, FeatureIndex, expression::style::Paint};
-use ex::style::Layout;
+use ex::{analysis::Dependencies, style::Layout};
 use lighting::Effects;
 pub(crate) use lighting::ExtrusionLight;
 
@@ -13,7 +13,9 @@ use crate::gpu::{
     camera::{Camera, Tilt, tile_meter},
     extrusion_triangles,
 };
+use crate::query::BuildingTile;
 use crate::render::changes::Revision;
+use std::sync::Arc;
 type Vertex = [f64; 3];
 
 // Clip one triangle in tile x/y and metres above ground, before projection. Only the original ring edges become walls, never the cut edges.
@@ -64,8 +66,7 @@ fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
     n.map(|k| k * n[2].signum() / len)
 }
 
-// Keep the last visible mesh per layer and tile. Re-evaluating the small set of
-// style values avoids guessing which expressions depend on state or zoom.
+// Keep the evaluated rows for comparing meshes when the evaluation inputs change.
 #[derive(PartialEq)]
 struct Style {
     group: usize,
@@ -87,31 +88,27 @@ struct TileInput {
     styles: Vec<Style>,
 }
 
-#[derive(PartialEq)]
-struct Inputs {
-    light: ExtrusionLight,
-    gradient: bool,
-    wall_ao: f64,
-    wall_radius: f64,
+#[derive(Clone, Copy, PartialEq)]
+struct Settings {
+    shadows: bool,
     contacts: bool,
-    tile: TileInput,
 }
 
-struct Pick {
-    feature: usize,
-    range: std::ops::Range<usize>,
-    extent: [[f32; 3]; 2],
+#[derive(PartialEq)]
+struct Inputs {
+    settings: Settings,
+    tile: TileInput,
 }
 
 pub(crate) struct ExtrusionMesh {
     inputs: Inputs,
-    picks: Vec<Pick>,
+    picks: Option<Arc<BuildingTile>>,
     pub(crate) rows: Surface,
     pub(crate) effects: Surface,
     pub(crate) contacts: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn gpu_extrusions<'p>(
     layer: &Layer,
     ctx: &Ctx,
@@ -119,9 +116,10 @@ pub(crate) fn gpu_extrusions<'p>(
     bounds: [usize; 4],
     camera: &Camera,
     light: &ExtrusionLight,
+    reuse_styles: bool,
     previous: impl Fn(&RenderTile) -> Option<&'p Rc<ExtrusionMesh>>,
     mut index: Option<&mut FeatureIndex>,
-) -> Result<(Vec<(RenderTile, Tilt, Rc<ExtrusionMesh>)>, [f64; 2]), Error> {
+) -> Result<(Vec<(RenderTile, Tilt, Rc<ExtrusionMesh>)>, [f64; 2], [f64; 3]), Error> {
     let t = ctx.transform;
     let unsupported = |what: &str| Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id()));
     if t.identity {
@@ -144,19 +142,58 @@ pub(crate) fn gpu_extrusions<'p>(
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
-    let light = light.geometry_light();
+    let shadows = light.shadow > 0.;
     let contacts = ground_ao > 0. && ground_radius > 0.;
+    let settings = Settings { shadows, contacts };
+    let wall_style = [wall_ao, wall_radius, f64::from(gradient)];
+    // The frame tracks zoom, bearing and state. A bucket revision covers feature
+    // inputs, and the tile key includes the overscaled zoom used for layout.
+    let untracked = Dependencies::AVAILABLE_IMAGES
+        | Dependencies::SUPPORTED_SCRIPT
+        | Dependencies::DISTANCE_FROM_CAMERA
+        | Dependencies::PITCH;
+    let reuse_styles = reuse_styles
+        && !layer
+            .layout_properties()
+            .values()
+            .chain(layer.paint_properties().values())
+            .any(|p| p.dependencies().intersects(untracked));
     let mut shaper = super::gpu::Shaper::default();
     let mut scenes = Vec::with_capacity(tiles.len());
     if let Some(idx) = &mut index {
         idx.begin_layer(layer, bounds);
     }
+    let queries = index.is_some();
     for tf in tiles {
-        let mut styles = Vec::new();
         // A layer can mix pitched and flat roofs. Both buckets have identical
         // feature ordering, but each has its own polygon and triangle ranges.
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
+        let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
+        let mut draw = |mesh: Rc<ExtrusionMesh>| {
+            let tilt = camera.tilt(&tf.tile, translate);
+            if let (Some(idx), Some(picks)) = (&mut index, &mesh.picks) {
+                idx.buildings(&mesh.rows, picks, (!camera.tiled).then_some(tilt));
+            }
+            scenes.push((tf.tile, tilt, mesh));
+        };
+        let previous = previous(&tf.tile).filter(|mesh| !camera.tiled && mesh.picks.is_some() == queries);
+        let revision = bucket.edits.log.now();
         let mut rounded = None;
+        if reuse_styles
+            && let Some(old) = previous
+            && old.inputs.settings == settings
+            && old.inputs.tile.revision == revision
+        {
+            // Only flat roofs may have used a second bucket.
+            if old.inputs.tile.rounded.is_some() {
+                rounded = Some(fill_bucket_for_tile(layer, ctx, tf, rounding));
+            }
+            if old.inputs.tile.rounded == rounded.as_ref().map(|b| b.edits.log.now()) {
+                draw(Rc::clone(old));
+                continue;
+            }
+        }
+        let mut styles = Vec::new();
         for (group, (f, _)) in bucket.groups.iter().enumerate() {
             let feature = &bucket.features[*f];
             if feature.ty != GeomType::Polygon {
@@ -177,10 +214,9 @@ pub(crate) fn gpu_extrusions<'p>(
             if shape == RoofShape::Flat && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }
-            let alpha = opacity as f32;
             let tint = |paint: &ex::Value| {
                 let [r, g, b, a] = super::super::color(paint, 1.);
-                [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. })
+                [r, g, b].map(|c| if a > 0. { c / a } else { 0. })
             };
             let wall = tint(&paint(Paint::FillExtrusionColor));
             let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
@@ -189,67 +225,99 @@ pub(crate) fn gpu_extrusions<'p>(
         if styles.is_empty() {
             continue;
         }
-        let tile = TileInput {
-            tile: tf.tile,
-            revision: bucket.edits.log.now(),
-            rounded: rounded.as_ref().map(|b| b.edits.log.now()),
-            styles,
-        };
-        let inputs = Inputs { light, gradient, wall_ao, wall_radius, contacts, tile };
-        let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
-        let mesh = match previous(&tf.tile) {
-            Some(old) if !camera.tiled && old.inputs == inputs => Rc::clone(old),
+        let tile = TileInput { tile: tf.tile, revision, rounded: rounded.as_ref().map(|b| b.edits.log.now()), styles };
+        let inputs = Inputs { settings, tile };
+        let mesh = match previous {
+            Some(old) if old.inputs == inputs => Rc::clone(old),
             _ => {
                 let to_world = ctx.tile_to_world(&tf.tile);
                 let world = |p| {
                     let [x, y] = to_world(p);
                     [x + translate[0], y + translate[1]]
                 };
-                Rc::new(build_mesh(inputs, (&bucket, rounded.as_ref()), camera, world, &mut shaper))
+                let query = queries.then_some((tf, layer.source_layer().is_some()));
+                Rc::new(build_mesh(inputs, light, (&bucket, rounded.as_ref()), camera, world, &mut shaper, query))
             }
         };
-        let tilt = camera.tilt(&tf.tile, translate);
-        if let Some(idx) = &mut index {
-            for pick in &mesh.picks {
-                let tilt = (!camera.tiled).then_some(tilt);
-                idx.extrusion(&mesh.rows, pick.range.clone(), pick.extent, tilt);
-                idx.finish_feature(tf, &bucket.features[pick.feature]);
-            }
-        }
-        scenes.push((tf.tile, tilt, mesh));
+        draw(mesh);
     }
-    Ok((scenes, [ground_ao, ground_radius]))
+    Ok((scenes, [ground_ao, ground_radius], wall_style))
 }
 
-// Fold only losslessly representable quads. The tile clipper can turn a
-// band into an arbitrary fan, and a sloped AO break can have unequal feet.
-fn pack_wall(rows: &mut Vec<[u32; 4]>, start: usize) {
-    let [a, b, d, left, right, c] = &rows[start..] else { return };
-    if a == left && d == right && a[..2] == c[..2] && b[..2] == d[..2] && b[2..] == a[2..] {
-        let packed = [WALL_TAG, c[2], c[3], 0];
-        rows[start + 1] = *d;
-        rows[start + 2] = packed;
-        rows.truncate(start + 3);
+fn pack_rgba(rgb: [f32; 3], alpha: f32) -> u32 {
+    let bytes = [rgb[0], rgb[1], rgb[2], alpha].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+    u32::from_le_bytes(bytes)
+}
+
+fn pack_s10(v: f64) -> u32 {
+    (v.clamp(-1., 1.) * 511. + 511.).round() as u32
+}
+
+fn pack_planar_normal(n: Vertex) -> (u32, u32) {
+    (pack_s10(n[0]) | (pack_s10(n[1]) << 10), 0)
+}
+
+fn pack_curved_normals([n0, n1, n2]: [Vertex; 3]) -> (u32, u32) {
+    let (n0x, n0y) = (pack_s10(n0[0]), pack_s10(n0[1]));
+    let (n1x, n1y) = (pack_s10(n1[0]), pack_s10(n1[1]));
+    let (n2x, n2y) = (pack_s10(n2[0]), pack_s10(n2[1]));
+    let lo = n0x | (n0y << 10) | (n1x << 20) | ((n1y & 3) << 30);
+    let hi = (1u32 << 30) | (n1y >> 2) | (n2x << 8) | (n2y << 18);
+    (lo, hi)
+}
+
+// Clip a vertical wall segment `c -> d` against the tile's `[0, EXTENT]` square.
+// Because the walls are vertical, the clip parameter depends only on `(x, y)` and
+// always yields at most one quad.
+fn clip_wall(c: Vertex, d: Vertex, foot: f64) -> Option<[Vertex; 4]> {
+    let (mut t0, mut t1) = (0_f64, 1_f64);
+    for axis in 0..2 {
+        let delta = d[axis] - c[axis];
+        if delta == 0. {
+            if c[axis] < 0. || c[axis] > EXTENT {
+                return None;
+            }
+        } else {
+            let (lo, hi) = if delta > 0. {
+                ((0. - c[axis]) / delta, (EXTENT - c[axis]) / delta)
+            } else {
+                ((EXTENT - c[axis]) / delta, (0. - c[axis]) / delta)
+            };
+            t0 = t0.max(lo);
+            t1 = t1.min(hi);
+            if t0 >= t1 {
+                return None;
+            }
+        }
     }
+    let at = |t: f64| std::array::from_fn(|i| c[i] + (d[i] - c[i]) * t);
+    let c = if t0 == 0. { c } else { at(t0) };
+    let d = if t1 == 1. { d } else { at(t1) };
+    Some([[c[0], c[1], foot], [d[0], d[1], foot], c, d])
 }
 
 fn build_mesh(
     inputs: Inputs,
+    light: &ExtrusionLight,
     (bucket, rounded): (&Rc<FillBucket>, Option<&Rc<FillBucket>>),
     camera: &Camera,
     to_world: impl Fn([f64; 2]) -> [f64; 2],
     shaper: &mut super::gpu::Shaper,
+    query: Option<(&TileFeatures, bool)>,
 ) -> ExtrusionMesh {
     let tile = &inputs.tile.tile;
     let meter = tile_meter(tile);
-    let Inputs { gradient, wall_ao, wall_radius, ref light, .. } = inputs;
+    let Settings { shadows, contacts } = inputs.settings;
     let mut effects = Effects::default();
     let mut rows = Vec::new();
-    let mut picks = Vec::new();
+    let mut picks = query.map(|(tf, wire_id)| (tf, wire_id, BuildingTile::new(inputs.tile.styles.len())));
+    let features = &bucket.features;
     for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in &inputs.tile.styles {
         let bucket = if shape == RoofShape::Flat { rounded.unwrap_or(bucket) } else { bucket };
         let (f, polys) = &bucket.groups[group];
         let alpha = opacity as f32;
+        let wall_rgba = pack_rgba(wall, alpha);
+        let roof_rgba = pack_rgba(roof, alpha);
         let start = rows.len();
         for polygon in &bucket.polygons[polys.clone()] {
             // Buffered copies in adjacent tiles have no surface here. In
@@ -264,70 +332,61 @@ fn build_mesh(
             let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
             let (low, anchor) = camera.foundation(points, tile);
             let foot = if base == 0. && height > 0. { low - anchor } else { base };
-            let face = |tri: [Vertex; 3],
-                        rgb: [f32; 3],
-                        normal: Option<Vertex>,
-                        wall_side: bool,
-                        rows: &mut Vec<[u32; 4]>,
-                        effects: &mut Effects| {
-                let mut emit = |tri: [Vertex; 3]| {
-                    if light.shadow > 0. && height > 0. {
-                        effects.cast(tri, opacity);
-                    }
-                    if wall_side && camera.tiled {
-                        return;
-                    }
-                    let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
-                    let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
-                        let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
-                            .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
-                    };
-                    let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [f32; 3]| {
+            let roof_face =
+                |tri: [Vertex; 3], normal: Option<Vertex>, rows: &mut Vec<[u32; 4]>, effects: &mut Effects| {
+                    let mut emit = |tri: [Vertex; 3]| {
+                        if shadows && height > 0. {
+                            effects.cast(tri, opacity);
+                        }
+                        let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
                         if camera.tiled {
-                            let world = vertices.map(|([x, y, h], value)| {
-                                let [x, y] = to_world([x, y]);
-                                ([x, y, h], value)
-                            });
-                            camera.clip_triangle(world, |p, v| write(p, shade(v)));
-                        } else {
-                            for (p, value) in vertices {
-                                write(p.map(|v| v as f32), shade(value));
+                            let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
+                                let rgba = [roof[0] * alpha * lr, roof[1] * alpha * lg, roof[2] * alpha * lb, alpha]
+                                    .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+                                rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
+                            };
+                            let world = |v: Vertex| {
+                                let [x, y] = to_world([v[0], v[1]]);
+                                [x, y, v[2]]
+                            };
+                            match normal {
+                                None => {
+                                    let lit = std::array::from_fn(|i| {
+                                        let [x, y, _] = tri[i];
+                                        let n = profile.smooth_normal([x, y], meter);
+                                        (world(lifted[i]), light.incidence(n))
+                                    });
+                                    camera.clip_triangle(lit, |p, cos| write(p, light.diffuse(cos, 0.)));
+                                }
+                                Some(n) => {
+                                    let factor = light.factor(n, 0.);
+                                    let verts = lifted.map(|p| (world(p), 0.));
+                                    camera.clip_triangle(verts, |p, _| write(p, factor));
+                                }
                             }
+                            return;
+                        }
+                        let (n_lo, n_hi) = match normal {
+                            None => {
+                                let normals = std::array::from_fn(|i| {
+                                    let [x, y, _] = tri[i];
+                                    profile.smooth_normal([x, y], meter)
+                                });
+                                pack_curved_normals(normals)
+                            }
+                            Some(n) => pack_planar_normal(n),
+                        };
+                        let words = [roof_rgba, n_lo, n_hi];
+                        for (p, w) in lifted.into_iter().zip(words) {
+                            rows.push([(p[0] as f32).to_bits(), (p[1] as f32).to_bits(), (p[2] as f32).to_bits(), w]);
                         }
                     };
-                    let Some(normal) = normal else {
-                        // Shared roof vertices must get the same lighting regardless
-                        // of which footprint triangle or tile emitted them.
-                        let lit = std::array::from_fn(|i| {
-                            let [x, y, _] = tri[i];
-                            let n = profile.smooth_normal([x, y], meter);
-                            (lifted[i], light.incidence(n))
-                        });
-                        surface(lit, &|cos| light.diffuse(cos, 0.));
-                        return;
-                    };
-                    surface(lifted.map(|p| (p, p[2])), &|elevation| {
-                        let above = (elevation - anchor - foot).max(0.);
-                        let grad = if wall_side && gradient && height > foot {
-                            0.72 + 0.28 * above / (height - foot)
-                        } else {
-                            1.
-                        };
-                        let ao = if wall_side && wall_radius > 0. {
-                            wall_ao * (1. - above / wall_radius).max(0.)
-                        } else {
-                            0.
-                        };
-                        light.factor(normal, ao).map(|c| c * grad as f32)
-                    });
+                    if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
+                        emit(tri);
+                    } else {
+                        clip(&tri, emit);
+                    }
                 };
-                if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
-                    emit(tri);
-                } else {
-                    clip(&tri, emit);
-                }
-            };
             let mut storage = bucket.triangles.borrow_mut();
             let tris = polygon.ensure_triangles(
                 points,
@@ -340,12 +399,13 @@ fn build_mesh(
             for tri in tris.as_chunks::<3>().0 {
                 profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
                     let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                    face(facet, roof, normal, false, &mut rows, &mut effects);
+                    roof_face(facet, normal, &mut rows, &mut effects);
                 });
             }
             if foot == height {
                 continue;
             }
+            let wall_h = ((height - foot) as f32).to_bits();
             let mut offset = 0;
             for &len in lens {
                 let ring = &points[offset..offset + len];
@@ -356,35 +416,38 @@ fn build_mesh(
                     if len == 0. {
                         continue;
                     }
-                    if base == 0. && inputs.contacts {
+                    if base == 0. && contacts {
                         effects.contact(p, q, opacity);
                     }
-                    if camera.tiled && light.shadow == 0. {
+                    if camera.tiled && !shadows {
                         continue;
                     }
-                    let normal = [dy / len, -dx / len, 0.];
                     profile.edge(p, q, |c, d| {
-                        let a = [c[0], c[1], foot];
-                        let b = [d[0], d[1], foot];
-                        let mut quad = |a, b, c, d| {
-                            let start = rows.len();
-                            face([a, b, d], wall, Some(normal), true, &mut rows, &mut effects);
-                            face([a, d, c], wall, Some(normal), true, &mut rows, &mut effects);
-                            pack_wall(&mut rows, start);
-                        };
-                        // Add a horizontal break so AO fades over meters, not the entire facade.
-                        if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
-                            let at = |[x, y, h]: Vertex| [x, y, h.min(foot + wall_radius)];
-                            quad(a, b, at(c), at(d));
-                            quad(at(c), at(d), c, d);
-                        } else {
-                            quad(a, b, c, d);
+                        let Some([a, b, c, d]) = clip_wall(c, d, foot) else { return };
+                        if shadows && height > 0. {
+                            effects.cast([a, b, d], opacity);
+                            effects.cast([a, d, c], opacity);
                         }
+                        if camera.tiled {
+                            return;
+                        }
+                        let ax = (a[0] as f32).to_bits();
+                        let ay = (a[1] as f32).to_bits();
+                        let az = ((anchor + a[2]) as f32).to_bits();
+                        let dx = (d[0] as f32).to_bits();
+                        let dy = (d[1] as f32).to_bits();
+                        let dz = ((anchor + d[2]) as f32).to_bits();
+                        let cz = ((anchor + c[2]) as f32).to_bits();
+                        rows.push([ax, ay, az, wall_rgba]);
+                        rows.push([dx, dy, dz, wall_h]);
+                        rows.push([WALL_TAG, cz, wall_rgba, 0]);
                     });
                 }
             }
         }
-        if start != rows.len() {
+        if let Some((tf, wire_id, index)) = &mut picks
+            && start != rows.len()
+        {
             let mut lo = [f32::INFINITY; 3];
             let mut hi = [f32::NEG_INFINITY; 3];
             for v in extrusion_triangles(&rows[start..]).flatten() {
@@ -394,9 +457,10 @@ fn build_mesh(
                     hi[i] = hi[i].max(a);
                 }
             }
-            picks.push(Pick { feature: *f, range: start..rows.len(), extent: [lo, hi] });
+            index.push(tf, &features[*f], *wire_id, start..rows.len(), [lo, hi]);
         }
     }
+    let picks = picks.map(|(_, _, index)| index.finish());
     let contacts = effects.contacts.len() / 2;
     let mut mask = effects.shadows;
     if mask.is_empty() {

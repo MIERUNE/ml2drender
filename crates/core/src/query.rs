@@ -2,6 +2,8 @@
 pub(crate) mod deferred;
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use extrusion::BuildingTile;
 mod fill;
 mod line;
 mod source;
@@ -103,7 +105,29 @@ struct Record {
     id: Option<FeatureId>,
     feature: ex::Feature,
     shape: crate::render::StoredShape,
+    // Indices in LayerIndex.shapes, or rows in a building surface.
     shapes: std::ops::Range<usize>,
+}
+
+impl Record {
+    fn new(tf: &TileFeatures, f: &BucketFeature, wire_id: bool, shapes: std::ops::Range<usize>) -> Self {
+        // Keep the original tile geometry for matching records, before paint
+        // offsets, line merging or corner rounding. The index outlives the tile.
+        let mut feature = f.feature.clone();
+        let shape = crate::render::HostShape {
+            geometry: &tf.layer.features[f.index].geometry,
+            ty: f.ty,
+            scale: crate::render::EXTENT / tf.layer.extent as f64,
+            tile: Ctx::canonical(&tf.tile),
+        }
+        .store();
+        // As in GL JS, the MVT query filter sees the wire ID even when
+        // the returned feature uses a promoted ID for feature-state.
+        if wire_id {
+            feature.id = tf.layer.features[f.index].id.as_ref().map(FeatureId::to_value);
+        }
+        Self { tile: tf.tile, index: f.index, id: f.id.clone(), feature, shape, shapes }
+    }
 }
 
 // Serialize each match directly into the response. A viewport query can
@@ -195,8 +219,6 @@ impl Serialize for Geometry {
 }
 
 enum Shape {
-    #[cfg(feature = "gpu-prototype")]
-    Building(Box<extrusion::Building>),
     Circle(circle::Hit),
     Fill(fill::Polygon),
     Line(line::Line),
@@ -207,8 +229,6 @@ impl Shape {
     fn bounds(&self) -> Bounds {
         match self {
             Self::Circle(circle) => circle.bounds(),
-            #[cfg(feature = "gpu-prototype")]
-            Self::Building(b) => b.bounds,
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
             Self::Symbol(hit) => hit.bounds,
@@ -218,8 +238,6 @@ impl Shape {
     fn intersects(&self, layer: &LayerIndex, clip: Bounds, bounds: Bounds) -> bool {
         match self {
             Self::Circle(circle) => circle.intersects(bounds),
-            #[cfg(feature = "gpu-prototype")]
-            Self::Building(b) => b.intersects(bounds),
             Self::Fill(polygon) => polygon.intersects(layer, clip, bounds),
             Self::Line(line) => line.intersects(layer, clip, bounds),
             Self::Symbol(hit) => hit.intersects(bounds),
@@ -236,11 +254,13 @@ struct DeltaBase {
     tombstones: HashSet<(RenderTile, usize)>,
 }
 
-/// Immutable per-layer picking geometry in output device pixels, shared across frames
-/// when only other layers change on a fixed camera.
+/// Immutable per-layer picking geometry. Buildings retain tile-space boxes
+/// with this frame's camera. Other shapes are in output device pixels.
 pub(crate) struct LayerIndex {
     pub(crate) style_layer: usize,
     info: LayerInfo,
+    #[cfg(feature = "gpu-prototype")]
+    buildings: Vec<extrusion::Placement>,
     records: Vec<Record>,
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
@@ -269,6 +289,8 @@ impl LayerIndex {
                 source: layer.source().unwrap_or_default().to_owned(),
                 source_layer: layer.source_layer().map(String::from),
             },
+            #[cfg(feature = "gpu-prototype")]
+            buildings: Vec::new(),
             records: Vec::new(),
             shapes: Vec::new(),
             edges: Vec::new(),
@@ -281,6 +303,10 @@ impl LayerIndex {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "gpu-prototype")]
+        if !self.buildings.is_empty() {
+            return false;
+        }
         self.records.is_empty() && self.delta.as_ref().is_none_or(|d| d.base.records.is_empty())
     }
 
@@ -464,22 +490,7 @@ impl FeatureIndex {
                 }
             }
         }
-        // Keep the original tile geometry for matching records, before paint
-        // offsets, line merging or corner rounding. The index outlives the tile.
-        let mut feature = f.feature.clone();
-        let shape = crate::render::HostShape {
-            geometry: &tf.layer.features[f.index].geometry,
-            ty: f.ty,
-            scale: crate::render::EXTENT / tf.layer.extent as f64,
-            tile: Ctx::canonical(&tf.tile),
-        }
-        .store();
-        // As in GL JS, the MVT query filter sees the wire ID even when
-        // the returned feature uses a promoted ID for feature-state.
-        if layer.info.source_layer.is_some() {
-            feature.id = tf.layer.features[f.index].id.as_ref().map(FeatureId::to_value);
-        }
-        layer.records.push(Record { tile: tf.tile, index: f.index, id: f.id.clone(), feature, shape, shapes });
+        layer.records.push(Record::new(tf, f, layer.info.source_layer.is_some(), shapes));
     }
 
     fn geometry(&self, record: &Record) -> Option<Geometry> {
@@ -561,11 +572,7 @@ impl FeatureIndex {
                 (shift(self.clip), shift(bounds))
             };
             seen.clear();
-            let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
-                let record = &src.records[id];
-                if !src.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(src, clip, bounds)) {
-                    return Ok(());
-                }
+            let mut emit_record = |info: &LayerInfo, record: &Record| -> Result<(), Error> {
                 let tile = RenderTile { wrap: 0, ..record.tile };
                 if !seen.insert((tile, record.index)) {
                     return Ok(());
@@ -580,12 +587,12 @@ impl FeatureIndex {
                 }
                 let t = tile.canonical;
                 hits.serialize_element(&QueryHit {
-                    layer: &src.info.id,
-                    layer_type: src.info.kind,
-                    source: &src.info.source,
+                    layer: &info.id,
+                    layer_type: info.kind,
+                    source: &info.source,
                     properties: &record.feature.properties,
                     occurrence: (tile.overscaled_z, t.z, t.x, t.y, record.index),
-                    source_layer: src.info.source_layer.as_deref(),
+                    source_layer: info.source_layer.as_deref(),
                     geometry: self.geometry(record),
                     id: record.id.as_ref().map(|id| match id {
                         FeatureId::Mvt(n) if *n > (1 << 53) - 1 => J::String(n.to_string()),
@@ -593,6 +600,26 @@ impl FeatureIndex {
                     }),
                 })
                 .map_err(json_error)
+            };
+            #[cfg(feature = "gpu-prototype")]
+            if layer.info.kind == "fill-extrusion" {
+                if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+                    if let Some((_, record)) = nearest.filter(|&(i, _)| i == _i) {
+                        emit_record(&layer.info, record)?;
+                    }
+                } else {
+                    for placement in layer.buildings.iter().rev() {
+                        placement.query_box(bounds, |record| emit_record(&layer.info, record))?;
+                    }
+                }
+                continue;
+            }
+            let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
+                let record = &src.records[id];
+                if src.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(src, clip, bounds)) {
+                    emit_record(&src.info, record)?;
+                }
+                Ok(())
             };
             if let Some(delta) = &layer.delta {
                 let rank = |tile: RenderTile| delta.tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
@@ -630,13 +657,6 @@ impl FeatureIndex {
                     }
                 }
             } else {
-                #[cfg(feature = "gpu-prototype")]
-                if layer.info.kind == "fill-extrusion" && bounds[0] == bounds[2] && bounds[1] == bounds[3] {
-                    if let Some((_, id)) = nearest.filter(|&(i, _)| i == _i) {
-                        emit(layer, id)?;
-                    }
-                    continue;
-                }
                 for id in layer.candidates(bounds).rev() {
                     emit(layer, id)?;
                 }

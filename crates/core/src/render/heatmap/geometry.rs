@@ -486,7 +486,7 @@ mod tests {
         ]}));
         for (mode, spans) in [("line", 8), ("polygon", 4), ("point", 0), ("line", 8)] {
             r.set_layout_property("h", "heatmap-geometry-mode", mode).unwrap();
-            let frame = r.gpu_frame().unwrap();
+            let frame = r.gpu_frame().unwrap().to_bytes();
             let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
             let header: Value = serde_json::from_slice(&frame[4..4 + n]).unwrap();
             assert_eq!(header["skipped"], json!([]));

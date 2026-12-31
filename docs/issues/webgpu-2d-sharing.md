@@ -22,7 +22,6 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 | --- | --- | --- | --- | --- |
 | `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof profiles and shading can differ between orthographic CPU and pitched GPU views. |
 | Frame layer dispatch and hit wiring | Medium | [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) | `gpu.rs` (`build_gpu_frame`) | New layer types, compositing rules, or query hooks can be added to one loop and missed in the other. |
-| Symbol pass iteration and quad walk | Low–Medium | [`symbol/draw.rs`](../../crates/core/src/symbol/draw.rs) | `symbol/draw/gpu.rs` | Drift in icon/text pass skipping or bucket chunking. |
 | Fragment/vertex shading math in WGSL | Structural | `render/line/`, `render/raster/`, `render/dem.rs`, `symbol/draw/sdf.rs` | `examples/webgpu-prototype/src/executor.ts`, `pictures.ts` | Unavoidable across Rust and WGSL; needs parity tests rather than shared source. |
 
 ### 1. `fill-extrusion` roofs, lighting, and property evaluation
@@ -33,7 +32,9 @@ A typical map runs one backend. Keep projected geometry, culling and invalidatio
 
 ### 2. Frame-level layer dispatch and feature-index wiring
 
-Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fill-extrusion`, `symbol`, `raster`, `hillshade`, `color-relief`, and `heatmap`, `gpu.rs::build_gpu_frame` mirrors much of [`layer_draw.rs`](../../crates/core/src/layer_draw.rs): visibility checks, `place_symbols`, `frame.get` plus `with_tiles`, and `FeatureIndex` registration (`index_symbols` / `defer_hits`). Static per-layer capabilities now come from one table, [`layer_traits.rs`](../../crates/core/src/layer_traits.rs), which both [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) and `gpu.rs` now read for draping and capability checks.
+[LayerInput](../../crates/core/src/layer_draw.rs) selects the input for a visible layer in CPU drawing, WebGPU preparation and retained feature queries. Feature layers share source lookup, including heatmaps and extrusions. Both backends read the same maximum source zoom for lines. Symbol layers share a placement group but register their own hits through [index_symbols](../../crates/core/src/render_passes.rs). The static capabilities in [layer_traits.rs](../../crates/core/src/layer_traits.rs) guide scheduling and draping.
+
+Visibility, compositing and the lifetime of deferred geometry queries still depend on the frame. The CPU can repaint a clipped region or release a bucket after its last use. WebGPU retains meshes across frames and reports unsupported layers to the host.
 
 ### 3. Paint thresholds, dash scaling, circle disk parameters, and scene light
 
@@ -44,7 +45,9 @@ Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fi
 
 ### 4. Symbol pass traversal
 
-`symbol/draw/gpu.rs` already reuses `collect_pass_items`, `PassPaint`, `PassStyle`, `paint_for`, and now also shares `ICON_EDGE_GAMMA`, `sdf_gamma_base`, and `symbol_font_scale` from [`symbol/draw.rs`](../../crates/core/src/symbol/draw.rs). It still keeps its own GPU-specific `[false, true]` pass grouping and `bucket.quads(sym)` instance emission loop so the CPU path retains its zero-allocation SIMD fast path.
+[`Item`](../../crates/core/src/symbol/draw.rs) groups adjacent labels by bucket and sort key for the halo and fill passes. CPU drawing, WebGPU instance generation and dirty rectangle collection use the same shader size, glyph positions and stretchable icon patches. The CPU uses the same projected corners for rasterization and dirty bounds on a flat map.
+
+[WebGPU](../../crates/core/src/symbol/draw/gpu.rs) keeps tile-relative buffers when labels stay in tile order. When tiles interleave, it stores the pass flags on each instance. A separate fill pass duplicates only the instances of that group. The CPU still rasterizes each pass directly.
 
 ### 5. WGSL shaders vs CPU rasterizers
 

@@ -43,6 +43,7 @@ interface Header {
     shadow?: number;
     ao?: [number, number];
     perspective?: [number, number, number, number];
+    light?: { dir: [number, number, number, number]; ambient: [number, number, number, number]; direct: [number, number, number, number]; gradient: number };
     /** View-relative Mercator origin and sample offsets in device pixels. */
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
     /** The cosine and the sine of the angle by which the tile is turned. */
@@ -155,9 +156,10 @@ fn edgeOf(i: u32) -> Edge {
   let across = select(vec2f(1, 0), vec2f(0, 1), xMajor);
   let side = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
   // onLine only keeps p.x in [lo, hi) and p.y == ceil(center) - 0.5 (within 0.5 px of center),
-  // so a tight strip (±0.1 along, ±0.6 across) covers every kept pixel with ~2x fewer fragments.
-  let end = select(a - along * 0.1, b + along * 0.1, side.x == 1);
-  let p = end + select(-0.6, 0.6, side.y == 1) * across;
+  // so a narrow strip covers every kept pixel. The spare quarter pixel absorbs the rounding of f32
+  // for ends that lie millions of pixels outside the view, as in a tile zoomed in far.
+  let end = select(a - along * 0.25, b + along * 0.25, side.x == 1);
+  let p = end + select(-0.75, 0.75, side.y == 1) * across;
   return Edge(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), slot, true);
 }
 /** The coverage of a pixel, which is zero if the line does not have it, and how far along the line it is. */
@@ -246,6 +248,7 @@ struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
   origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
+  lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
@@ -300,13 +303,23 @@ const SHADE_SURFACE = `
 @fragment fn fs(in: Surface) -> @location(0) vec4f { return illuminate(in.color, in.lighting); }
 `;
 const PLANE = TERRAIN + SHADE_SURFACE;
-const BUILDING = SURFACE + SHADE_SURFACE + `
-// One instance per wall or triangle (see pack_wall). Preserve the exact
-// vertex order even for MSAA. A lone triangle has a degenerate second half.
+const BUILDING = SURFACE + `
+struct BuildingOut {
+  @builtin(position) pos: vec4f,
+  @location(0) @interpolate(linear) tiledColor: vec4f,
+  @location(1) @interpolate(flat) baseColor: vec4f,
+  @location(2) @interpolate(flat) flatInfo: vec4f,
+  @location(3) @interpolate(perspective) vary: vec4f,
+}
+fn unpackS10(bits: u32) -> f32 { return (f32(bits & 1023u) - 511.0) / 511.0; }
+fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
+// One instance per wall or roof triangle. Preserve exact vertex order even
+// for MSAA. A lone triangle has a degenerate second half.
 @vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u,
-              @location(1) b: vec4u, @location(2) c: vec4u) -> Surface {
+              @location(1) b: vec4u, @location(2) c: vec4u) -> BuildingOut {
+  let isWall = c.x == 0xffffffffu;
   var v: vec4u;
-  if (c.x == 0xffffffffu) {
+  if (isWall) {
     let bottom = vec4u(b.xy, a.zw);
     let top = vec4u(a.xy, c.yz);
     v = select(select(a, bottom, i == 1u), b, i == 2u || i == 4u);
@@ -314,7 +327,62 @@ const BUILDING = SURFACE + SHADE_SURFACE + `
   } else {
     v = select(select(a, b, i == 1u), c, i >= 2u);
   }
-  return projectSurface(bitcast<vec3f>(v.xyz), v.w);
+  let p = bitcast<vec3f>(v.xyz);
+  let surf = projectSurface(p, v.w);
+  if (view.wallParams.z == 0.0) {
+    return BuildingOut(surf.pos, surf.color, vec4f(0.0), vec4f(0.0), vec4f(0.0));
+  }
+  let baseColor = unpack4x8unorm(a.w);
+  if (isWall) {
+    let d = bitcast<vec2f>(b.xy) - bitcast<vec2f>(a.xy);
+    let len = length(d);
+    let wn = select(vec2f(0.0, 1.0), vec2f(d.y, -d.x) / len, len > 0.0);
+    let above = p.z - bitcast<f32>(a.z);
+    let wallH = bitcast<f32>(b.w);
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(wn, 0.0, 2.0), vec4f(above, wallH, 0.0, 0.0));
+  }
+  let curved = (c.w >> 30u) != 0u;
+  let n0 = unpackNormal(vec2f(unpackS10(b.w), unpackS10(b.w >> 10u)));
+  if (!curved) {
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(n0, 0.0), vec4f(0.0));
+  }
+  var vn = n0;
+  if (i == 1u) {
+    vn = unpackNormal(vec2f(unpackS10(b.w >> 20u), unpackS10((b.w >> 30u) | ((c.w & 255u) << 2u))));
+  } else if (i >= 2u) {
+    vn = unpackNormal(vec2f(unpackS10(c.w >> 8u), unpackS10(c.w >> 18u)));
+  }
+  return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(0.0, 0.0, 0.0, 1.0), vec4f(vn, 0.0));
+}
+@fragment fn fs(in: BuildingOut) -> @location(0) vec4f {
+  if (view.wallParams.z == 0.0) { return in.tiledColor; }
+  let kind = in.flatInfo.w;
+  var n = in.flatInfo.xyz;
+  var ao = 0.0;
+  var grad = 1.0;
+  if (kind == 1.0) {
+    n = normalize(in.vary.xyz);
+  } else if (kind == 2.0) {
+    let above = max(in.vary.x, 0.0);
+    let wallH = in.vary.y;
+    if (view.wallParams.y > 0.0 && wallH > 0.0) {
+      grad = 0.72 + 0.28 * clamp(above / wallH, 0.0, 1.0);
+    }
+    if (view.lightDirect.w > 0.0) {
+      ao = view.lightAmbient.w * max(1.0 - above / view.lightDirect.w, 0.0);
+    }
+  }
+  var factor: vec3f;
+  if (view.lightDir.w > 0.5 && kind == 0.0 && n.z > 0.9999) {
+    factor = vec3f(1.0);
+  } else if (view.lightDir.w > 0.5 && kind == 2.0) {
+    factor = vec3f((0.75 + 0.2 * (0.5 * n.x - n.y)) * (1.0 - 0.5 * ao));
+  } else {
+    let cosVal = max(dot(n, view.lightDir.xyz), 0.0);
+    factor = clamp((1.0 - ao) * view.lightAmbient.xyz + view.lightDirect.xyz * cosVal, vec3f(0.0), vec3f(1.0));
+  }
+  let rgb = clamp(in.baseColor.rgb * in.baseColor.a * (factor * grad), vec3f(0.0), vec3f(1.0));
+  return vec4f(rgb, in.baseColor.a);
 }
 `;
 
@@ -798,21 +866,14 @@ export class Executor {
    * be prepared, the old picture stays without hits, and the host must show another, such as one
    * from the CPU.
    */
-  change(core: { gpuFrame(): Frame; withGpuFrame?<T>(run: (frame: Frame) => T): T }, edit: () => void) {
+  change(core: { gpuFrame(): Frame }, edit: () => void) {
     for (const { hits } of this.#pending) hits?.free();
     this.#shown?.hits?.free();
     try {
       edit();
     } finally {
-      if (core.withGpuFrame) {
-        core.withGpuFrame(frame => {
-          this.prepare(frame);
-          this.present();
-        });
-      } else {
-        this.prepare(core.gpuFrame());
-        this.present();
-      }
+      this.prepare(core.gpuFrame());
+      this.present();
     }
   }
 
@@ -853,11 +914,17 @@ export class Executor {
           : spanShift ? [...spanShift, 0, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = this.#viewWords;
-    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun }, i) => {
+    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, light }, i) => {
       if (ao) data.set([shadow!, ...ao, 0, ...sun!], i * 64 + 12);
       if (perspective && rotation) {
         data.set(heights!, i * 64 + 14); // SurfaceView.focus and scale
         data.set(rotation, i * 64 + 24); // SurfaceView.rotation
+        if (light) {
+          data.set(light.dir, i * 64 + 28);
+          data.set(light.ambient, i * 64 + 32);
+          data.set(light.direct, i * 64 + 36);
+          data.set([0, light.gradient, 1, 0], i * 64 + 40);
+        }
       }
       if (!turn) return;
       data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);

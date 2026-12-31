@@ -2,8 +2,8 @@
 
 use super::{DirtyFeatures, MAX_QUERY_DELTA, RetainedFrame};
 use crate::{
-    FeatureIndex, FrameOutput, FrameTiles, FrameUpdate, LayerType, RasterFades, Rc, RenderTile, Renderer,
-    ResolvedTiles, Source, hash, query, render, style, symbol,
+    FeatureIndex, FrameOutput, FrameTiles, FrameUpdate, RasterFades, Rc, RenderTile, Renderer, ResolvedTiles, Source,
+    hash, layer_draw::LayerInput, query, render, style, symbol,
 };
 
 impl Renderer {
@@ -143,8 +143,22 @@ impl Renderer {
                 if self.layer_opacity(layer).unwrap_or(1.0) == 0.0 {
                     continue;
                 }
-                let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                    continue;
+                let (name, src) = match self.layer_input(layer, Some(&rf.placed)) {
+                    Some(LayerInput::Features { name, src }) => (name, src),
+                    Some(LayerInput::Symbols { placed, group }) => {
+                        // Symbol hits come from placement boxes, never from a geometry delta.
+                        self.index_symbols(
+                            &mut next_index,
+                            layer,
+                            &ctx,
+                            &mut frame,
+                            (placed, group),
+                            ((w, h), viewport_clip),
+                        );
+                        next_query_layers[i] = next_index.finish_layer();
+                        continue;
+                    }
+                    _ => continue,
                 };
                 let resolved = frame.get(self, name, src);
                 let const_sort_key = render::LayerPaintSpec::for_type(layer.layer_type())
@@ -194,20 +208,8 @@ impl Renderer {
                         }
                     });
                 }
-                if !used_delta {
-                    if layer.layer_type() == &LayerType::Symbol {
-                        self.index_symbols(
-                            &mut next_index,
-                            layer,
-                            &ctx,
-                            src,
-                            resolved,
-                            &rf.placed,
-                            ((w, h), viewport_clip),
-                        );
-                    } else if !next_index.skip(i) {
-                        self.index_vector_layer(&mut next_index, layer, &ctx, src, resolved, (w, h));
-                    }
+                if !used_delta && !next_index.skip(i) {
+                    self.index_vector_layer(&mut next_index, layer, &ctx, src, resolved, (w, h));
                 }
                 if let Some(built) = next_index.finish_layer() {
                     next_query_layers[i] = Some(built);

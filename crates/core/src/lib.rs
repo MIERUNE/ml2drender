@@ -40,6 +40,8 @@ use layer_draw::LayerPass;
 pub(crate) mod geojson;
 #[cfg(feature = "gpu-prototype")]
 mod gpu;
+#[cfg(feature = "gpu-prototype")]
+pub use gpu::{GpuFrame, GpuFramePart};
 mod hash;
 mod image;
 #[cfg(not(target_arch = "wasm32"))]
@@ -964,6 +966,8 @@ impl Renderer {
         self.fades = symbol_fades;
         self.paint_transitions = transitions;
         self.raster_fades = raster_fades;
+        #[cfg(feature = "gpu-prototype")]
+        self.gpu.invalidate_extrusion_styles();
         self.style = compiled.style.clone();
         self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
@@ -1296,6 +1300,8 @@ impl Renderer {
         }
         self.paint_transitions = transitions;
         self.invalidate_frame();
+        #[cfg(feature = "gpu-prototype")]
+        self.gpu.invalidate_extrusion_styles();
         self.global_state = state;
         if update_projection {
             self.refresh_style_projection();
@@ -1723,11 +1729,8 @@ impl Renderer {
                         );
                     }
                     LayerType::Line => {
-                        let maxzoom = match &src.data {
-                            Data::Tiled(tj) => tj.maxzoom,
-                            Data::GeoJson { index, .. } => index.maxzoom(),
-                            _ => return Err(Error::Unsupported("overdraw line source".into())),
-                        };
+                        let maxzoom =
+                            src.line_maxzoom().ok_or_else(|| Error::Unsupported("overdraw line source".into()))?;
                         render::draw_line(
                             &mut target,
                             layer,

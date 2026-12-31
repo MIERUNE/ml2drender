@@ -5,8 +5,8 @@
 //! roofs compare their own height with it. Nothing here depends on the position of the camera, so a moved
 //! view reads the same cells.
 use super::{
-    AoStrengths, Ctx, FeatureShape, Layer, LightParams, Raised, RoofFace, RoofFrame, RoofWindow, ShadowColumns,
-    TileFeatures, append_faces, compute_ground_ao_window, rasterize_roof, repeated,
+    AoEmitter, AoStrengths, Ctx, FeatureShape, Layer, LightParams, Raised, RoofFace, RoofFrame, RoofWindow,
+    ShadowColumns, TileFeatures, append_faces, compute_ground_ao_emitter, rasterize_roof, repeated,
 };
 use crate::hash::FxHasher;
 use crate::render::EXTENT;
@@ -29,9 +29,9 @@ pub(super) struct Grid {
     across: Point,
     down: Point,
     /// The same from output pixels.
-    origin: Point,
-    x: Point,
-    y: Point,
+    pub(super) origin: Point,
+    pub(super) x: Point,
+    pub(super) y: Point,
     /// Output pixels per cell.
     pub(super) scale: f64,
     /// Clockwise from north, or from the y axis of a CRS, to the top of the grid.
@@ -98,6 +98,15 @@ pub(super) struct Field {
     drop: f32,
     /// Metres per step of the stored heights.
     step: f32,
+    /// Precomputed reciprocals and step-scaled constants for `shadow`.
+    step_inv: f32,
+    near_steps: f32,
+    drop_steps: f32,
+    drop_scale: f32,
+    /// Highest `dark` entry across all present strips.
+    max_dark: i16,
+    /// Whether any present strip carries elevated shadow bands.
+    has_band: bool,
     first: i64,
     strips: Vec<Option<Arc<Strip>>>,
 }
@@ -111,6 +120,10 @@ struct Strip {
     solid: Vec<i16>,
     /// All is dark below.
     dark: Vec<i16>,
+    /// Maximum `dark` value per 16x16 cell block (`block_w` blocks per row), and across the whole strip.
+    block_max_dark: Vec<i16>,
+    block_w: usize,
+    max_dark: i16,
     /// All is dark between these heights, below raised structures. Empty without such.
     band: Vec<[i16; 2]>,
     /// Shadow and remaining ambient light on the ground, continued one cell below buildings.
@@ -268,10 +281,20 @@ pub(super) fn field(
         let i = layers.0.iter().position(|k| k.id == layer.id())?;
         Some(layers.0.remove(i)).filter(|k| k.key == key)
     });
+    let drop = (m_per_cell / light.tan_polar.max(1e-6)) as f32;
+    let step_f32 = step as f32;
+    let step_inv = 1. / step_f32;
+    let drop_steps = drop * step_inv;
     let mut field = Field {
         shift,
-        drop: (m_per_cell / light.tan_polar.max(1e-6)) as f32,
-        step: step as f32,
+        drop,
+        step: step_f32,
+        step_inv,
+        near_steps: 0.05 * step_inv,
+        drop_steps,
+        drop_scale: 1. / drop_steps,
+        max_dark: i16::MIN,
+        has_band: false,
         first,
         strips: Vec::with_capacity(count),
     };
@@ -288,6 +311,8 @@ pub(super) fn field(
             if let Some(kept) = kept.filter(|k| k.y0 <= y0 && k.y1 >= y1)
                 && combined(&kept.causes, [y0, y1]) == combined(&causes, [y0, y1])
             {
+                field.max_dark = field.max_dark.max(kept.max_dark);
+                field.has_band |= !kept.band.is_empty();
                 field.strips.push(Some(kept.clone()));
                 continue;
             }
@@ -307,6 +332,8 @@ pub(super) fn field(
         if store.is_some() {
             strip.causes = causes.into_iter().filter(needed).collect();
         }
+        field.max_dark = field.max_dark.max(strip.max_dark);
+        field.has_band |= !strip.band.is_empty();
         field.strips.push(Some(Arc::new(strip)));
     }
     if let Some(store) = store {
@@ -474,28 +501,81 @@ fn build(
     let n = w * h;
     let mut solid = vec![-1f32; n];
     let mut columns = (casts && elevated).then(|| ShadowColumns::new(n));
-    let mut emitters = if ao_cells > 0. { vec![0f32; n] } else { Vec::new() };
     let nothing = RoofWindow { x0: 0, y0: 0, x1: 0, y1: 0 };
     let all = RoofWindow { x0: 0, y0: 0, x1: w, y1: h };
     let mut strengths = AoStrengths::default();
-    for &id in indices {
-        let shape = &shapes[id];
-        let strength = if ao_cells > 0. {
-            let r = ao.radius_m as f32;
+    let mut shape_ao: Vec<f32> = Vec::new();
+    let mut palette: Vec<f32> = Vec::new();
+    if ao_cells > 0. {
+        let r = ao.radius_m as f32;
+        shape_ao.reserve(indices.len());
+        for &id in indices {
+            let shape = &shapes[id];
             let lifted = 1. - (shape.base / r).clamp(0., 1.);
             let strength = ao.intensity * lifted * lifted.sqrt() * ((shape.height - shape.base) / r).clamp(0., 1.);
             // Nearly equal strengths would count as one, depending on what else is in the strip.
-            (strength * 1024.).round() / 1024.
-        } else {
-            0.
-        };
-        strengths.include(strength);
+            let s = (strength * 1024.).round() / 1024.;
+            shape_ao.push(s);
+            if s > 0. {
+                strengths.include(s);
+                if palette.len() <= 255 && !palette.contains(&s) {
+                    palette.push(s);
+                }
+            }
+        }
+        if palette.len() <= 255 {
+            palette.sort_by(f32::total_cmp);
+        }
+    }
+    let mut emitters = if strengths.peak <= 0. {
+        AoEmitter::Empty
+    } else if palette.len() <= 255 {
+        AoEmitter::Indexed {
+            buf: vec![0u8; n],
+            palette,
+            weak_rows: if strengths.mixed { vec![(usize::MAX, 0); h] } else { Vec::new() },
+        }
+    } else {
+        AoEmitter::F32(vec![0f32; n])
+    };
+    #[cfg(simd)]
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        for (pos, &id) in indices.iter().enumerate() {
+            let shape = &shapes[id];
+            let strength = shape_ao.get(pos).copied().unwrap_or(0.);
+            let ao_code = emitters.code_for(strength, shape.bbox, (x0, top_row as f64), all);
+            rasterize_roof(
+                simd,
+                shapes,
+                &faces[shape.faces.clone()],
+                nothing,
+                all,
+                strength,
+                ao_code,
+                m_per_cell,
+                (x0, top_row as f64, w, h),
+                &mut solid,
+                columns.as_mut(),
+                &mut emitters,
+                &mut [],
+                &mut [],
+                &mut [],
+                id as u32,
+            );
+        }
+    });
+    #[cfg(not(simd))]
+    for (pos, &id) in indices.iter().enumerate() {
+        let shape = &shapes[id];
+        let strength = shape_ao.get(pos).copied().unwrap_or(0.);
+        let ao_code = emitters.code_for(strength, shape.bbox, (x0, top_row as f64), all);
         rasterize_roof(
             shapes,
             &faces[shape.faces.clone()],
             nothing,
             all,
             strength,
+            ao_code,
             m_per_cell,
             (x0, top_row as f64, w, h),
             &mut solid,
@@ -509,18 +589,24 @@ fn build(
     }
     let around = RoofWindow { x0: side - 1, y0: before - 1, x1: side + width + 1, y1: h - side + 1 };
     let ambient = if strengths.peak > 0. {
-        compute_ground_ao_window(emitters, w, h, ao_cells, around, strengths)
+        compute_ground_ao_emitter(emitters, w, h, ao_cells, around, strengths)
     } else {
         Vec::new()
     };
 
-    let cells = width * (y1 - y0) as usize;
+    let rows_out = (y1 - y0) as usize;
+    let cells = width * rows_out;
+    let block_w = width.div_ceil(16);
+    let block_h = rows_out.div_ceil(16);
     let mut out = Strip {
         y0,
         y1,
         width,
         solid: vec![0; cells],
         dark: vec![0; cells],
+        block_max_dark: vec![i16::MIN; block_w * block_h],
+        block_w,
+        max_dark: i16::MIN,
         band: if columns.is_some() { vec![[0; 2]; cells] } else { Vec::new() },
         ground: vec![[0; 2]; cells],
         causes: Vec::new(),
@@ -564,12 +650,31 @@ fn build(
             }
         }
         if y >= before && y < h - side {
-            let i = (y - before) * width;
+            let row_idx = y - before;
+            let i = row_idx * width;
             for (to, &v) in out.solid[i..i + width].iter_mut().zip(&row[side..]) {
                 *to = pack(v);
             }
-            for (to, &v) in out.dark[i..i + width].iter_mut().zip(&dark[side..]) {
-                *to = pack(v);
+            let mut row_max = i16::MIN;
+            let b_row = (row_idx >> 4) * block_w;
+            for (bx, (dst_chunk, src_chunk)) in
+                out.dark[i..i + width].chunks_mut(16).zip(dark[side..side + width].chunks(16)).enumerate()
+            {
+                let mut bmax = out.block_max_dark[b_row + bx];
+                for (to, &v) in dst_chunk.iter_mut().zip(src_chunk) {
+                    let p = pack(v);
+                    *to = p;
+                    if p > bmax {
+                        bmax = p;
+                    }
+                }
+                out.block_max_dark[b_row + bx] = bmax;
+                if bmax > row_max {
+                    row_max = bmax;
+                }
+            }
+            if row_max > out.max_dark {
+                out.max_dark = row_max;
             }
             for (to, v) in out.band.iter_mut().skip(i).take(width).zip(band.iter().skip(side)) {
                 *to = v.map(pack);
@@ -660,6 +765,24 @@ fn split(columns: &ShadowColumns, i: usize, top: &mut f32) -> Option<[f32; 2]> {
     raised
 }
 
+/// Precomputed per-roof integer thresholds for fast shadow sampling on a flat roof at height `z`.
+pub(super) struct FlatRoofShadow {
+    z_steps: f32,
+    /// When `strip.band.is_empty()` and every tap has `dark <= sunlit_max`, `shadow == 0.0` exactly.
+    sunlit_max: i32,
+    /// When `strip.band.is_empty()` and every tap has `dark >= shaded_min`, `shadow == 1.0` exactly.
+    shaded_min: i32,
+    /// True when no strip in the field can cast any shadow at this height.
+    pub(super) always_sunlit: bool,
+}
+
+/// Cached strip lookup across a horizontal scanline of flat-roof pixels.
+#[derive(Clone, Copy, Default)]
+pub(super) struct StripCache<'a> {
+    strip_id: i64,
+    strip: Option<&'a Strip>,
+}
+
 impl Field {
     /// The strip with a cell and the cell in it.
     #[inline(always)]
@@ -669,25 +792,229 @@ impl Field {
             .then(|| (strip, (y - strip.y0) as usize * strip.width + (x & ((1 << self.shift) - 1)) as usize))
     }
 
+    /// Precompute integer thresholds for a flat roof at height `z`.
+    #[inline]
+    pub(super) fn flat_roof_shadow(&self, z: f32) -> FlatRoofShadow {
+        let z_steps = z * self.step_inv;
+        let near = self.near_steps;
+        let drop = self.drop_steps;
+        let h = |d: i32| (d as f32 - z_steps) - near;
+        let sunlit_max = if h(i32::from(i16::MAX)) <= 0.0 {
+            i32::from(i16::MAX)
+        } else if h(i32::from(i16::MIN)) > 0.0 {
+            i32::from(i16::MIN) - 1
+        } else {
+            let mut t = (z_steps + near).floor().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i32;
+            while t < i32::from(i16::MAX) && h(t + 1) <= 0.0 {
+                t += 1;
+            }
+            while t >= i32::from(i16::MIN) && h(t) > 0.0 {
+                t -= 1;
+            }
+            t
+        };
+        let shaded_min = if h(i32::from(i16::MIN)) >= drop {
+            i32::from(i16::MIN)
+        } else if h(i32::from(i16::MAX)) < drop {
+            i32::from(i16::MAX) + 1
+        } else {
+            let mut t = (z_steps + near + drop).ceil().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i32;
+            while t > i32::from(i16::MIN) && h(t - 1) >= drop {
+                t -= 1;
+            }
+            while t <= i32::from(i16::MAX) && h(t) < drop {
+                t += 1;
+            }
+            t
+        };
+        let always_sunlit = !self.has_band && i32::from(self.max_dark) <= sunlit_max;
+        FlatRoofShadow { z_steps, sunlit_max, shaded_min, always_sunlit }
+    }
+
+    /// True when every cell in `[min_ix..=max_ix] x [min_iy..=max_iy]` (including the `+1`
+    /// bilinear tap neighbors) is guaranteed to produce `shadow == 0.0` at `params.sunlit_max`.
+    #[inline]
+    pub(super) fn box_sunlit(
+        &self,
+        min_ix: i64,
+        min_iy: i64,
+        max_ix: i64,
+        max_iy: i64,
+        params: &FlatRoofShadow,
+    ) -> bool {
+        if params.always_sunlit {
+            return true;
+        }
+        let s0 = min_ix >> self.shift;
+        let s1 = max_ix >> self.shift;
+        let strip_mask = (1i64 << self.shift) - 1;
+        for s in s0..=s1 {
+            let Some(strip) =
+                usize::try_from(s - self.first).ok().and_then(|idx| self.strips.get(idx)).and_then(Option::as_deref)
+            else {
+                continue;
+            };
+            if !strip.band.is_empty() {
+                return false;
+            }
+            if i32::from(strip.max_dark) <= params.sunlit_max {
+                continue;
+            }
+            let y_lo = min_iy.max(strip.y0);
+            let y_hi = (max_iy + 1).min(strip.y1 - 1);
+            if y_lo > y_hi {
+                continue;
+            }
+            let x_lo = if s == s0 { (min_ix & strip_mask) as usize } else { 0 };
+            let x_hi =
+                if s == s1 { ((max_ix & strip_mask) as usize + 1).min(strip.width - 1) } else { strip.width - 1 };
+            let bx0 = x_lo >> 4;
+            let bx1 = x_hi >> 4;
+            let by0 = (y_lo - strip.y0) as usize >> 4;
+            let by1 = (y_hi - strip.y0) as usize >> 4;
+            for by in by0..=by1 {
+                let row = by * strip.block_w;
+                for &bmax in &strip.block_max_dark[row + bx0..=row + bx1] {
+                    if i32::from(bmax) > params.sunlit_max {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Shadow at pre-transformed cell coordinates `(x, y)` (already offset by `-0.5`) for a flat roof.
+    #[inline(always)]
+    pub(super) fn shadow_flat<'a>(
+        &'a self,
+        x: f64,
+        y: f64,
+        params: &FlatRoofShadow,
+        cache: &mut StripCache<'a>,
+    ) -> f32 {
+        let (left, upper) = (x.floor(), y.floor());
+        let (ix, iy) = (left as i64, upper as i64);
+        let strip_id = ix >> self.shift;
+        let strip = if let Some(s) = cache.strip
+            && cache.strip_id == strip_id
+        {
+            s
+        } else {
+            let found = usize::try_from(strip_id - self.first)
+                .ok()
+                .and_then(|idx| self.strips.get(idx))
+                .and_then(Option::as_deref);
+            cache.strip_id = strip_id;
+            cache.strip = found;
+            let Some(s) = found else { return 0. };
+            s
+        };
+        if iy < strip.y0 || iy + 1 >= strip.y1 {
+            return 0.;
+        }
+        let ry = (iy - strip.y0) as usize;
+        let cx = (ix & ((1 << self.shift) - 1)) as usize;
+        let w = strip.width;
+        let i = ry * w + cx;
+        if strip.band.is_empty() {
+            let d0 = strip.dark[i];
+            let d1 = strip.dark[i + 1];
+            let d2 = strip.dark[i + w];
+            let d3 = strip.dark[i + w + 1];
+            if i32::from(d0.max(d1).max(d2).max(d3)) <= params.sunlit_max {
+                return 0.;
+            }
+            if i32::from(d0.min(d1).min(d2).min(d3)) >= params.shaded_min {
+                return 1.;
+            }
+        }
+        self.shadow_slow(strip, i, (x - left) as f32, (y - upper) as f32, params.z_steps)
+    }
+
+    /// Cached-strip shadow query for walls and pitched surfaces.
+    #[inline(always)]
+    pub(super) fn shadow_cached<'a>(&'a self, grid: &Grid, p: Point, z: f32, cache: &mut StripCache<'a>) -> f32 {
+        let [x, y] = grid.at(p).map(|v| v - 0.5);
+        let (left, upper) = (x.floor(), y.floor());
+        let (ix, iy) = (left as i64, upper as i64);
+        let strip_id = ix >> self.shift;
+        let strip = if let Some(s) = cache.strip
+            && cache.strip_id == strip_id
+        {
+            s
+        } else {
+            let found = usize::try_from(strip_id - self.first)
+                .ok()
+                .and_then(|idx| self.strips.get(idx))
+                .and_then(Option::as_deref);
+            cache.strip_id = strip_id;
+            cache.strip = found;
+            let Some(s) = found else { return 0. };
+            s
+        };
+        if iy < strip.y0 || iy + 1 >= strip.y1 {
+            return 0.;
+        }
+        let ry = (iy - strip.y0) as usize;
+        let cx = (ix & ((1 << self.shift) - 1)) as usize;
+        let w = strip.width;
+        let i = ry * w + cx;
+        let z_steps = z * self.step_inv;
+        let near = self.near_steps;
+        let drop = self.drop_steps;
+        if strip.band.is_empty() {
+            if f32::from(strip.max_dark) - z_steps - near <= 0. {
+                return 0.;
+            }
+            let d0 = strip.dark[i];
+            let d1 = strip.dark[i + 1];
+            let d2 = strip.dark[i + w];
+            let d3 = strip.dark[i + w + 1];
+            if f32::from(d0.max(d1).max(d2).max(d3)) - z_steps - near <= 0. {
+                return 0.;
+            }
+            if f32::from(d0.min(d1).min(d2).min(d3)) - z_steps - near >= drop {
+                return 1.;
+            }
+        }
+        self.shadow_slow(strip, i, (x - left) as f32, (y - upper) as f32, z_steps)
+    }
+
     /// The shadow on a surface `z` metres above the output pixel position `p` of the ground.
+    #[inline]
     pub(super) fn shadow(&self, grid: &Grid, p: Point, z: f32) -> f32 {
         let [x, y] = grid.at(p).map(|v| v - 0.5);
         let (left, upper) = (x.floor(), y.floor());
         let Some((strip, i)) = self.cell(left as i64, upper as i64) else { return 0. };
-        let (fx, fy) = ((x - left) as f32, (y - upper) as f32);
-        let steps = 1. / self.step;
-        let (z, near, drop) = (z * steps, 0.05 * steps, self.drop * steps);
-        let taps = [i, i + 1, i + strip.width, i + strip.width + 1];
+        let z_steps = z * self.step_inv;
+        let near = self.near_steps;
+        let drop = self.drop_steps;
         if strip.band.is_empty() {
-            let heights = taps.map(|j| f32::from(strip.dark[j]) - z - near);
-            if heights.iter().all(|&v| v <= 0.) {
+            if f32::from(strip.max_dark) - z_steps - near <= 0. {
                 return 0.;
             }
-            if heights.iter().all(|&v| v >= drop) {
+            let w = strip.width;
+            let d0 = strip.dark[i];
+            let d1 = strip.dark[i + 1];
+            let d2 = strip.dark[i + w];
+            let d3 = strip.dark[i + w + 1];
+            if f32::from(d0.max(d1).max(d2).max(d3)) - z_steps - near <= 0. {
+                return 0.;
+            }
+            if f32::from(d0.min(d1).min(d2).min(d3)) - z_steps - near >= drop {
                 return 1.;
             }
         }
-        let scale = 1. / drop;
+        self.shadow_slow(strip, i, (x - left) as f32, (y - upper) as f32, z_steps)
+    }
+
+    #[inline(never)]
+    fn shadow_slow(&self, strip: &Strip, i: usize, fx: f32, fy: f32, z: f32) -> f32 {
+        let near = self.near_steps;
+        let drop = self.drop_steps;
+        let scale = self.drop_scale;
+        let taps = [i, i + 1, i + strip.width, i + strip.width + 1];
         let dark = |j: usize| {
             let mut dark = ((f32::from(strip.dark[j]) - z - near) * scale).clamp(0., 1.);
             if let Some(v) = strip.band.get(j) {
@@ -698,9 +1025,10 @@ impl Field {
         };
         let (mut sum, mut total) = (0., 0.);
         let weights = [(1. - fx) * (1. - fy), fx * (1. - fy), (1. - fx) * fy, fx * fy];
+        let solid_limit = z + near + 1.;
         for (j, weight) in taps.into_iter().zip(weights) {
             // Inside of a building there is no light to know about.
-            if f32::from(strip.solid[j]) <= z + near + 1. {
+            if f32::from(strip.solid[j]) <= solid_limit {
                 sum += dark(j) * weight;
                 total += weight;
             }
@@ -708,14 +1036,27 @@ impl Field {
         if total > 1e-3 { sum / total } else { dark(i) }
     }
 
+    /// Precompute horizontal fixed-point step once per layer for `shade_row`.
+    #[inline]
+    pub(super) fn row_step(grid: &Grid) -> [i64; 2] {
+        [grid.x[0], grid.y[0]].map(|v| (v * 65536.).round() as i64)
+    }
+
     /// Darken a row of ground pixels.
-    pub(super) fn shade_row(&self, grid: &Grid, shades: &Shades, x: usize, y: usize, px: &mut [[u8; 4]]) {
+    pub(super) fn shade_row(
+        &self,
+        grid: &Grid,
+        step: [i64; 2],
+        shades: &Shades,
+        x: usize,
+        y: usize,
+        px: &mut [[u8; 4]],
+    ) {
         let start = grid.at([x as f64 + 0.5, y as f64 + 0.5]).map(|v| v - 0.5);
         // Cells in steps of 1 / 65536.
         let origin = start.map(|v| v.floor() as i64);
         let fixed = |v: f64| (v * 65536.).round() as i64;
         let first = [0, 1].map(|k| (origin[k] << 16) + fixed(start[k] - origin[k] as f64));
-        let step = [grid.x[0], grid.y[0]].map(fixed);
         let mut from = 0;
         while from < px.len() {
             let at = |i: usize| [0, 1].map(|k| first[k] + step[k] * i as i64);
@@ -743,46 +1084,173 @@ impl Field {
 pub(super) struct Shades {
     shadow: [[f32; 3]; 256],
     ambient: [[f32; 3]; 256],
+    shadow_gray: [f32; 256],
+    ambient_gray: [f32; 256],
+    gray: bool,
 }
 
 impl Shades {
     pub(super) fn new(light: &LightParams) -> Self {
         let by_byte = |f: &dyn Fn(f32) -> [f32; 3]| std::array::from_fn(|i| f(i as f32 / 255.));
-        Self {
-            shadow: by_byte(&|v| light.ground_dir_share.map(|share| share * (1. - v * light.shadow_intensity))),
-            ambient: by_byte(&|v| light.ground_amb_share.map(|share| share * v)),
-        }
+        let shadow = by_byte(&|v| light.ground_dir_share.map(|share| share * (1. - v * light.shadow_intensity)));
+        let ambient = by_byte(&|v| light.ground_amb_share.map(|share| share * v));
+        let gray = light.ground_dir_share[0] == light.ground_dir_share[1]
+            && light.ground_dir_share[1] == light.ground_dir_share[2]
+            && light.ground_amb_share[0] == light.ground_amb_share[1]
+            && light.ground_amb_share[1] == light.ground_amb_share[2];
+        let shadow_gray = std::array::from_fn(|i| shadow[i][0]);
+        let ambient_gray = std::array::from_fn(|i| ambient[i][0]);
+        Self { shadow, ambient, shadow_gray, ambient_gray, gray }
     }
+}
+
+/// Pixel index range `lo..hi` within `0..len` where `0 <= start + k * step < (limit << 16)`.
+#[inline]
+fn clip_axis(start: i64, step: i64, limit: i64, len: usize) -> Range<usize> {
+    if limit <= 0 || len == 0 {
+        return 0..0;
+    }
+    let hi_bound = i128::from(limit) << 16;
+    let start = i128::from(start);
+    let step = i128::from(step);
+    let n = len as i128;
+    if step == 0 {
+        return if start >= 0 && start < hi_bound { 0..len } else { 0..0 };
+    }
+    let (lo, hi) = if step > 0 {
+        if start >= hi_bound {
+            return 0..0;
+        }
+        let lo = if start < 0 { (-start + step - 1) / step } else { 0 };
+        let hi = (hi_bound - 1 - start) / step + 1;
+        (lo, hi)
+    } else {
+        if start < 0 {
+            return 0..0;
+        }
+        let s = -step;
+        let lo = if start >= hi_bound { (start - hi_bound) / s + 1 } else { 0 };
+        let hi = start / s + 1;
+        (lo, hi)
+    };
+    let lo = lo.clamp(0, n) as usize;
+    let hi = hi.clamp(0, n) as usize;
+    if lo < hi { lo..hi } else { 0..0 }
+}
+
+const LIT_PAIR: u32 = u32::from_le_bytes([0, 255, 0, 255]);
+const SHADOW_MASK: u32 = u32::from_le_bytes([255, 0, 255, 0]);
+const AMBIENT_MASK: u32 = u32::from_le_bytes([0, 255, 0, 255]);
+
+#[inline(always)]
+fn load_pair(ground: &[[u8; 2]], i: usize) -> u32 {
+    let [a, b] = [ground[i], ground[i + 1]];
+    u32::from_le_bytes([a[0], a[1], b[0], b[1]])
+}
+
+#[inline(always)]
+fn bilerp_pair(ab: u32, cd: u32, fx: u32, fy: u32) -> [u8; 2] {
+    if ab == cd && (ab & 0xffff) == (ab >> 16) {
+        let b = ab.to_le_bytes();
+        return [b[0], b[1]];
+    }
+    let inv_fx = 256 - fx;
+    let inv_fy = 256 - fy;
+    let [a0, a1, b0, b1] = ab.to_le_bytes();
+    let [c0, c1, d0, d1] = cd.to_le_bytes();
+    let s = if ((ab | cd) & SHADOW_MASK) == 0 {
+        0
+    } else {
+        let u = u32::from(a0) * inv_fx + u32::from(b0) * fx;
+        let v = u32::from(c0) * inv_fx + u32::from(d0) * fx;
+        ((u * inv_fy + v * fy + 0x8000) >> 16) as u8
+    };
+    let am = if (ab & cd & AMBIENT_MASK) == AMBIENT_MASK {
+        255
+    } else {
+        let u = u32::from(a1) * inv_fx + u32::from(b1) * fx;
+        let v = u32::from(c1) * inv_fx + u32::from(d1) * fx;
+        ((u * inv_fy + v * fy + 0x8000) >> 16) as u8
+    };
+    [s, am]
 }
 
 impl Strip {
     /// Darken pixels from the cell `gx, gy` on, in 1 / 65536 of a cell from the corner of the strip.
-    fn shade(&self, [mut gx, mut gy]: [i64; 2], step: [i64; 2], shades: &Shades, px: &mut [[u8; 4]]) {
+    fn shade(&self, [gx, gy]: [i64; 2], step: [i64; 2], shades: &Shades, px: &mut [[u8; 4]]) {
         let rows = self.y1 - self.y0 - 1;
-        for p in px {
-            let (cx, cy) = (gx >> 16, gy >> 16);
-            let (fx, fy) = ((gx >> 8 & 255) as u32, (gy >> 8 & 255) as u32);
-            gx += step[0];
-            gy += step[1];
-            if !(0..rows).contains(&cy) {
-                continue;
-            }
-            let i = cy as usize * self.width + cx as usize;
-            let Some(&[a, b]) = self.ground[i..].first_chunk::<2>() else { continue };
-            let Some(&[c, d]) = self.ground[i + self.width..].first_chunk::<2>() else { continue };
-            let [shadow, ambient] = if a == b && a == c && a == d {
-                if a == [0, 255] {
+        let xr = clip_axis(gx, step[0], self.width as i64 - 1, px.len());
+        let yr = clip_axis(gy, step[1], rows, px.len());
+        let lo = xr.start.max(yr.start);
+        let hi = xr.end.min(yr.end);
+        if lo >= hi {
+            return;
+        }
+        let gx0 = gx + step[0] * lo as i64;
+        let gy0 = gy + step[1] * lo as i64;
+        let slice = &mut px[lo..hi];
+        let w = self.width;
+        let ground = &self.ground;
+        // All coordinates inside `lo..hi` are in `[0, width - 1)` x `[0, rows)`, so `i32`
+        // fixed-point fits without overflow whenever `rows < 32767` and `width < 32767`.
+        if rows < 32_767 && w < 32_767 && step[0].abs() < (1 << 30) && step[1].abs() < (1 << 30) && shades.gray {
+            let (mut gx, mut gy) = (gx0 as i32, gy0 as i32);
+            let (sx, sy) = (step[0] as i32, step[1] as i32);
+            for p in slice {
+                let cx = (gx >> 16) as usize;
+                let cy = (gy >> 16) as usize;
+                let fx = ((gx >> 8) & 255) as u32;
+                let fy = ((gy >> 8) & 255) as u32;
+                gx = gx.wrapping_add(sx);
+                gy = gy.wrapping_add(sy);
+                let i = cy * w + cx;
+                let ab = load_pair(ground, i);
+                let cd = load_pair(ground, i + w);
+                if ab == LIT_PAIR && cd == LIT_PAIR {
                     continue;
                 }
-                a
-            } else {
-                [0, 1].map(|k| {
-                    let [a, b, c, d] = [a[k], b[k], c[k], d[k]].map(u32::from);
-                    let (u, v) = (a * (256 - fx) + b * fx, c * (256 - fx) + d * fx);
-                    ((u * (256 - fy) + v * fy + 0x8000) >> 16) as u8
-                })
-            };
-            if [shadow, ambient] == [0, 255] {
+                let [shadow, ambient] = bilerp_pair(ab, cd, fx, fy);
+                if shadow == 0 && ambient == 255 {
+                    continue;
+                }
+                let factor =
+                    (shades.ambient_gray[usize::from(ambient)] + shades.shadow_gray[usize::from(shadow)]).clamp(0., 1.);
+                let a = p[3];
+                if a == 255 {
+                    p[0] = (f32::from(p[0]) * factor + 0.5) as u8;
+                    p[1] = (f32::from(p[1]) * factor + 0.5) as u8;
+                    p[2] = (f32::from(p[2]) * factor + 0.5) as u8;
+                } else {
+                    for c in 0..3 {
+                        p[c] = ((f32::from(p[c]) * factor + 0.5) as u8).min(a);
+                    }
+                }
+            }
+            return;
+        }
+        self.shade_slow(gx0, gy0, step, shades, slice);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shade_slow(&self, mut gx: i64, mut gy: i64, step: [i64; 2], shades: &Shades, slice: &mut [[u8; 4]]) {
+        let w = self.width;
+        let ground = &self.ground;
+        for p in slice {
+            let cx = (gx >> 16) as usize;
+            let cy = (gy >> 16) as usize;
+            let fx = ((gx >> 8) & 255) as u32;
+            let fy = ((gy >> 8) & 255) as u32;
+            gx += step[0];
+            gy += step[1];
+            let i = cy * w + cx;
+            let ab = load_pair(ground, i);
+            let cd = load_pair(ground, i + w);
+            if ab == LIT_PAIR && cd == LIT_PAIR {
+                continue;
+            }
+            let [shadow, ambient] = bilerp_pair(ab, cd, fx, fy);
+            if shadow == 0 && ambient == 255 {
                 continue;
             }
             let (direct, ambient) = (shades.shadow[usize::from(shadow)], shades.ambient[usize::from(ambient)]);
@@ -853,11 +1321,32 @@ mod tests {
                     explicit_ambient: None,
                     ground_amb_share: [0.5; 3],
                     ground_dir_share: [0.5; 3],
+                    #[cfg(simd)]
+                    ground_gray: true,
+                    #[cfg(simd)]
+                    white_light: true,
                 };
                 let drop = (m_per_cell / tan_polar) as f32;
-                let mut field = Field { shift: 6, drop, step: 1.0 / 1024.0, first: 0, strips: Vec::new() };
+                let step = 1.0 / 1024.0;
+                let step_inv = 1.0 / step;
+                let drop_steps = drop * step_inv;
+                let mut field = Field {
+                    shift: 6,
+                    drop,
+                    step,
+                    step_inv,
+                    near_steps: 0.05 * step_inv,
+                    drop_steps,
+                    drop_scale: 1.0 / drop_steps,
+                    max_dark: i16::MIN,
+                    has_band: false,
+                    first: 0,
+                    strips: Vec::new(),
+                };
                 let ao = Ao { intensity: 0.0, radius_m: 0.0 };
                 let strip = build(&shapes, &[0], &light, &ao, m_per_cell, 0.0, 0, &field, 0, [35, 150]);
+                field.max_dark = strip.max_dark;
+                field.has_band = !strip.band.is_empty();
                 field.strips.push(Some(Arc::new(strip)));
                 let grid = Grid {
                     size: 1.0,

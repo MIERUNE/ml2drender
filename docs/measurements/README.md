@@ -29,6 +29,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 ## Map sessions and runtime changes
 
 - [Map experience baseline](map-experience.md)
+- [Loading and moving a map compared with MapLibre GL JS](gl-js-experience.md)
 - [Retained frames and partial redraws](vector-draw.md)
 - [Reactive map updates and React and Svelte bindings](reactive-map/README.md)
 - [Style updates at the TypeScript session boundary](structural-edits/session.md)
@@ -37,6 +38,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Session validation and compilation costs](map-session/validation.md)
 - [Feature state transfers in MapSession](map-session/feature-state.md)
 - [Unchanged feature state](feature-state-resend.md)
+- [Building style evaluation on WebGPU pans](building-styles.md)
 - [Querying a displayed frame](feature-queries.md)
 - [Layer edit render coverage](layer-edits.md)
 - [Live layer, source and image render tests](live-layer-edits.md)
@@ -77,6 +79,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Sampling tiled rasters on the Globe](globe-raster-runs.md)
 - [Globe fill redraw optimization](globe-redraw.md)
 - [Globe fill and line subdivision](globe-subdivision.md)
+- [Globe tiles in view](globe-tiles-in-view.md)
 - [Projected path refinement](adaptive-edges.md)
 - [Empty cells in projected tile masks](empty-projection-cells.md)
 - [Projected fill pruning and edge reuse](projected-fill-pruning.md)

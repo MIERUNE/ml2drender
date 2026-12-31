@@ -36,10 +36,6 @@ impl ExtrusionLight {
         }
     }
 
-    pub(super) fn geometry_light(&self) -> Self {
-        Self { shadow: if self.shadow > 0. { 1. } else { 0. }, ..*self }
-    }
-
     pub(super) fn factor(&self, normal: Vertex, ao: f64) -> [f32; 3] {
         // Preserve the prototype's unmodified top color and wall contrast
         // when the style has no explicit light.
@@ -60,6 +56,17 @@ impl ExtrusionLight {
 
     pub(super) fn diffuse(&self, cos: f64, ao: f64) -> [f32; 3] {
         std::array::from_fn(|i| ((1. - ao) * self.ambient[i] + self.direct[i] * cos).clamp(0., 1.) as f32)
+    }
+
+    /// Shader uniforms for GPU-side lighting: `(direction_and_default, ambient, direct)`.
+    pub(crate) fn uniforms(&self) -> ([f32; 4], [f32; 3], [f32; 3]) {
+        let dir = [
+            self.direction[0] as f32,
+            self.direction[1] as f32,
+            self.direction[2] as f32,
+            if self.default_light { 1. } else { 0. },
+        ];
+        (dir, self.ambient.map(|v| v as f32), self.direct.map(|v| v as f32))
     }
 
     /// Where a point casts its shadow, for each unit of its height.

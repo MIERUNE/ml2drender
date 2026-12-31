@@ -213,6 +213,26 @@ const NO_FILL: u32 = 1 << 30;
 const LINEAR: u32 = 1 << 29;
 pub(crate) const RECORD: u32 = LINEAR - 1;
 
+/// Sorted labels carry their pass flags in each instance. Tag the first pass in place
+/// and only duplicate the group if overlapping text needs a separate fill pass.
+fn apply_modes(instances: &mut Vec<[u32; 2]>, start: usize, modes: impl Iterator<Item = Mode>) {
+    let end = instances.len();
+    for (pass, mode) in modes.enumerate() {
+        let from = if pass == 0 {
+            start
+        } else {
+            let next = instances.len();
+            instances.extend_from_within(start..end);
+            next
+        };
+        let bit = |set: bool, bit: u32| if set { bit } else { 0 };
+        let flags = bit(!mode.halo, NO_HALO) | bit(!mode.plain, NO_FILL) | bit(mode.filter == Filter::Linear, LINEAR);
+        for [_, record] in &mut instances[from..] {
+            *record = (*record & RECORD) | flags;
+        }
+    }
+}
+
 /// List what [`draw_symbol_layer`] draws. Where an old label fades below a new one, both only get their opacity, so
 /// slightly more of what is below shows than on the CPU.
 pub(crate) fn gpu_labels(
@@ -256,10 +276,11 @@ pub(crate) fn gpu_labels(
         let style = PassStyle::new(layer, ctx, is_text, pitch == "map", pass.halo_const);
         for items in items.chunk_by(|a, b| across || a.bucket == b.bucket) {
             let bucket = &buckets[items[0].bucket];
-            let modes: Vec<Mode> = style.modes(bucket).collect();
+            let mut modes = style.modes(bucket).peekable();
+            let first = modes.next().expect("every symbol pass draws at least the fill");
             // The CPU draws each group of equal keys on its own, halos first. Then the instances say what they show.
-            let mixed =
-                across || sorted && modes.len() > 1 && items.iter().any(|item| item.sort_key != items[0].sort_key);
+            let mixed = across
+                || sorted && modes.peek().is_some() && items.iter().any(|item| item.sort_key != items[0].sort_key);
             let (tile, corner) = if across {
                 (dummy_tile(), [0.; 2])
             } else {
@@ -274,12 +295,15 @@ pub(crate) fn gpu_labels(
                 paints: Vec::new(),
                 to_screen: [scale[0], scale[1], corner[0], corner[1]],
                 gamma: sdf_gamma_base(ctx, is_text),
-                linear: !mixed && modes[0].filter == Filter::Linear,
-                passes: if mixed { vec![[true; 2]] } else { modes.iter().map(|m| [m.halo, m.plain]).collect() },
+                linear: !mixed && first.filter == Filter::Linear,
+                passes: if mixed {
+                    vec![[true; 2]]
+                } else {
+                    std::iter::once(first).chain(modes).map(|m| [m.halo, m.plain]).collect()
+                },
             };
-            for items in items.chunk_by(|a, b| !mixed || a.bucket == b.bucket && a.sort_key == b.sort_key) {
+            for items in Item::groups(items, mixed) {
                 let bucket = &buckets[items[0].bucket];
-                let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
                 let start = labels.instances.len();
                 for item in items {
                     if matches!(item.positions, Positions::Tile(..)) {
@@ -288,15 +312,13 @@ pub(crate) fn gpu_labels(
                     if item.opacity == 0. {
                         continue;
                     }
-                    let sym = &(if is_text { &bucket.text } else { &bucket.icon })[item.symbol];
-                    let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
+                    let (sym, size) = item.symbol_and_size(bucket, is_text, t.zoom);
                     let font_scale = symbol_font_scale(size, is_text) as f32;
                     let per_quad = matches!(item.positions, Positions::PerQuad(_));
-                    let patches = bucket.quads.patches(sym.quads);
                     let mut section = None;
                     let mut paint = 0;
-                    for (qi, q) in bucket.quads(sym).iter().enumerate() {
-                        let Some((at, angle)) = item.positions.get(qi) else { continue };
+                    for placed in item.quads(bucket, sym) {
+                        let PositionedQuad { quad: q, pos: at, angle, .. } = placed;
                         let changed = section.replace(q.section) != Some(q.section);
                         if changed {
                             let p = paint_for(&mut pass, ctx, bucket, sym, q.section as usize, is_text);
@@ -328,20 +350,12 @@ pub(crate) fn gpu_labels(
                                 (sin as f32).to_bits(),
                             ]);
                         }
-                        let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
-                        let quad = sheet.quad(q.corners, &q.tex, &patch);
+                        let quad = sheet.quad(q.corners, &q.tex, &placed.texture_patch());
                         labels.instances.push([quad, labels.records.len() as u32 - 1]);
                     }
                 }
                 if mixed {
-                    let group = labels.instances.split_off(start);
-                    for mode in style.modes(bucket) {
-                        let bit = |set: bool, bit: u32| if set { bit } else { 0 };
-                        let flags = bit(!mode.halo, NO_HALO)
-                            | bit(!mode.plain, NO_FILL)
-                            | bit(mode.filter == Filter::Linear, LINEAR);
-                        labels.instances.extend(group.iter().map(|&[quad, record]| [quad, record | flags]));
-                    }
+                    apply_modes(&mut labels.instances, start, style.modes(bucket));
                 }
             }
             if !labels.instances.is_empty() {
@@ -433,4 +447,30 @@ fn keep_places<T: Copy + Eq + Hash>(old: &[T], new: &[T], wishes: &[u32]) -> (Ve
         })
         .collect();
     (out, places)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorted_labels_split_only_the_current_group_and_replace_pass_flags() {
+        let mut instances = vec![[9, NO_HALO], [1, 7], [2, 8]];
+        let text = Mode { halo: true, plain: true, is_text: true, filter: Filter::Linear };
+        apply_modes(&mut instances, 1, text.passes(true));
+        assert_eq!(
+            instances,
+            [
+                [9, NO_HALO],
+                [1, 7 | LINEAR | NO_FILL],
+                [2, 8 | LINEAR | NO_FILL],
+                [1, 7 | LINEAR | NO_HALO],
+                [2, 8 | LINEAR | NO_HALO],
+            ]
+        );
+        let icon = Mode { halo: false, plain: true, is_text: false, filter: Filter::Nearest };
+        instances.push([3, 9]);
+        apply_modes(&mut instances, 5, icon.passes(false));
+        assert_eq!(&instances[5..], &[[3, 9 | NO_HALO]]);
+    }
 }
