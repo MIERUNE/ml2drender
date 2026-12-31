@@ -45,6 +45,11 @@ const cpu = () => {
   const { user, system } = process.threadCpuUsage();
   return user + system;
 };
+const median = values => {
+  const sorted = values.toSorted((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return (sorted[mid] + sorted[mid - 1]) / 2;
+};
 for (const [name, { source, layer, height, view }] of Object.entries({ berlin, dense })) {
   const style = { version: 8, sources: { s: source }, layers: [{
     id: 'blocks', source: 's', type: 'fill-extrusion', ...layer,
@@ -52,7 +57,16 @@ for (const [name, { source, layer, height, view }] of Object.entries({ berlin, d
   }] };
   for (const queries of [true, false]) {
     const cores = builds.map(w => new Core(w, style, view(0), queries));
-    const times = [[], []];
+    const times = [[], []], picks = [[], []];
+    const sample = (f, k, timed) => {
+      const ids = [];
+      const start = cpu();
+      for (let y = 300; y < 700; y += 50) for (let x = 350; x < 800; x += 50) {
+        ids.push(f.hits.at(x, y));
+      }
+      if (timed) picks[k].push((cpu() - start) / ids.length);
+      return ids;
+    };
     const frame = (k, i, timed) => {
       const core = cores[k];
       core.setView(view(i));
@@ -73,18 +87,31 @@ for (const [name, { source, layer, height, view }] of Object.entries({ berlin, d
       if (n <= 20) {
         if (!n) assert(a.bytes.length > 10000, 'Empty scene');
         assert(Buffer.from(a.bytes.buffer, a.bytes.byteOffset, a.bytes.length).equals(b.bytes), 'Frame ' + n);
-        if (queries) for (let y = 300; y < 700; y += 50) for (let x = 350; x < 800; x += 50) {
-          assert.deepEqual(a.hits.at(x, y), b.hits.at(x, y));
-        }
       }
+      if (queries) assert.deepEqual(sample(a, first, n > 40), sample(b, 1 - first, n > 40));
       a.hits.free();
       b.hits.free();
     }
     for (const core of cores) core.free();
-    const medians = times.map(t => {
-      t.sort((a, b) => a - b);
-      return (t[39] + t[40]) / 2000;
-    });
-    console.log({ name, queries, beforeMs: medians[0], afterMs: medians[1] });
+    console.log({ name, queries, frameMs: times.map(t => median(t) / 1000),
+      ...(queries && { warmPointUs: picks.map(median) }) });
+    if (!queries) continue;
+    // Fresh renderers, warmed modules. Time the first query separately from the frame.
+    const cold = [[], []], initial = [[], []];
+    for (let n = 0; n < 12; n++) {
+      for (const k of [n % 2, 1 - n % 2]) {
+        const core = new Core(builds[k], style, view(0), true);
+        core.provide(url => resources.get(url));
+        const begin = cpu();
+        const f = core.gpuFrameAt(1e6, 0);
+        const start = cpu();
+        initial[k].push(start - begin);
+        f.hits.at(512, 512);
+        cold[k].push(cpu() - start);
+        f.hits.free();
+        core.free();
+      }
+    }
+    console.log({ name, firstFrameMs: initial.map(t => median(t) / 1000), firstPointMs: cold.map(t => median(t) / 1000) });
   }
 }
