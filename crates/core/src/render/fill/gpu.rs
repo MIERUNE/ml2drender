@@ -10,8 +10,8 @@ use crate::render::{
 #[derive(Default)]
 pub(crate) struct Shaper {
     pub(super) earcut: Option<earcut::Earcut<f64>>,
-    pub(super) holes: Vec<usize>,
-    pub(super) scratch: Vec<usize>,
+    pub(super) holes: Vec<u32>,
+    pub(super) scratch: Vec<u32>,
 }
 
 /// A vertex from which an edge of the outline leads to the next one.
@@ -52,7 +52,7 @@ impl Shapes for FillBucket {
             }
             let mut storage = self.triangles.borrow_mut();
             let triangles = polygon.ensure_triangles(points, rings, &mut storage, earcut, holes, scratch);
-            mesh.indices.extend(triangles.iter().map(|&i| base + i as u32));
+            mesh.indices.extend(triangles.iter().map(|&i| base + i));
             base += points.len() as u32;
             // An open ring, like that of a line, gets its last edge apart from its points.
             start = 0;

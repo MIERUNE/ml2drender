@@ -12,7 +12,7 @@ use crate::reproject::Warp;
 const EDGE_CACHE_MAX_ELEMENTS: usize = 65_536;
 
 pub(super) type EdgeCacheKey = (usize, i32, [u64; 2]);
-pub(super) type EdgeMesh = (Vec<[f64; 2]>, Vec<usize>);
+pub(super) type EdgeMesh = (Vec<[f64; 2]>, Vec<u32>);
 
 /// Single-camera cache of `edge_triangles` meshes on a `FillBucket`.
 /// Shifted when the camera only moves (`Warp::moved_from`), and cleared on any other change of
@@ -360,9 +360,9 @@ pub(super) fn edge_triangles(
     points: &[[f64; 2]],
     ring_lens: &[usize],
     earcut: &mut earcut::Earcut<f64>,
-    holes: &mut Vec<usize>,
-    indices: &mut Vec<usize>,
-) -> (Vec<[f64; 2]>, Vec<usize>) {
+    holes: &mut Vec<u32>,
+    indices: &mut Vec<u32>,
+) -> (Vec<[f64; 2]>, Vec<u32>) {
     let ws = ctx.transform.world_size;
     let mut start = 0;
     let mut rings: Vec<Vec<[f64; 2]>> = ring_lens
@@ -397,12 +397,13 @@ pub(super) fn edge_triangles(
         holes.clear();
         for (i, j) in polygon.into_iter().enumerate() {
             if i > 0 {
-                holes.push(points.len() - base);
+                holes.push((points.len() - base) as u32);
             }
             points.extend_from_slice(&rings[j]);
         }
         indices.clear();
         earcut.earcut_slice(&points[base..], holes, indices);
+        let base = base as u32;
         triangles.extend(indices.iter().map(|&i| base + i));
     }
     (points, triangles)

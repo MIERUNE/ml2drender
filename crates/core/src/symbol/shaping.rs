@@ -249,6 +249,22 @@ impl Shaped {
     }
 }
 
+/// Intern a MapLibre `text-anchor` value to its static name.
+#[inline]
+pub(in crate::symbol) fn canonical_anchor(anchor: &str) -> &'static str {
+    match anchor {
+        "left" => "left",
+        "right" => "right",
+        "top" => "top",
+        "bottom" => "bottom",
+        "top-left" => "top-left",
+        "top-right" => "top-right",
+        "bottom-left" => "bottom-left",
+        "bottom-right" => "bottom-right",
+        _ => "center",
+    }
+}
+
 /// `getAnchorAlignment`: (horizontal, vertical) in 0..1.
 pub fn anchor_alignment(anchor: &str) -> (f64, f64) {
     let h = match anchor {

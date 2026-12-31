@@ -1015,11 +1015,13 @@ impl Renderer {
                         _ => "extrusion",
                     };
                     let mut draw = json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]});
-                    if key.0 == GROUND_EFFECTS || (key.0 != TERRAIN && !camera.tiled) {
+                    if key.0 == GROUND_EFFECTS {
                         draw["rotation"] = json!(camera.rotation());
-                        if ground.is_none() {
-                            draw["perspective"] = json!(camera.drape().0);
-                        }
+                    } else if key.0 != TERRAIN && !camera.tiled {
+                        let tilt = meshes.extrusions[&key.0].tilt(&camera);
+                        draw["rotation"] = json!(tilt.rotation);
+                        draw["heightScale"] = json!(tilt.height_scale);
+                        draw["perspective"] = json!(camera.drape().0);
                     }
                     if let Some(ground) = ground {
                         draw["contacts"] = json!(ground.contacts);

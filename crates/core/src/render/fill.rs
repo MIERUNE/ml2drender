@@ -42,7 +42,7 @@ pub(super) struct FillBucket {
     pub(super) crs: CrsOffsets,
     ring_lens: Vec<usize>,
     /// Indices are relative to each polygon's slice of points.
-    triangles: RefCell<Vec<usize>>,
+    triangles: RefCell<Vec<u32>>,
     /// Directed outline of each polygon's triangles (see `triangle_outline`).
     outline: RefCell<Vec<[u32; 2]>>,
     /// Screen-space `edge_triangles` meshes for the current camera.
@@ -179,19 +179,14 @@ fn short_ring_winding(ring: &[[f64; 2]]) -> Option<bool> {
 /// The edges left when a polygon's triangles, all turned the same way, cancel the edges they
 /// share: the triangles cover what these edges wind around. Pushes nothing if a triangle has no
 /// area or the coordinates are not small integers (the signs here must be exact).
-pub(super) fn triangle_outline(
-    points: &[[f64; 2]],
-    triangles: &[usize],
-    out: &mut Vec<[u32; 2]>,
-    edges: &mut Vec<u64>,
-) {
+pub(super) fn triangle_outline(points: &[[f64; 2]], triangles: &[u32], out: &mut Vec<[u32; 2]>, edges: &mut Vec<u64>) {
     const LIMIT: f64 = (1 << 24) as f64;
     if points.len() > (1 << 31) || !points.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
         return;
     }
     edges.clear();
     for t in triangles.as_chunks::<3>().0 {
-        let [a, b, c] = t.map(|i| points[i]);
+        let [a, b, c] = t.map(|i| points[i as usize]);
         let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         if area == 0.0 {
             return;
@@ -313,9 +308,9 @@ impl FillPolygon {
         points: &[[f64; 2]],
         ring_lens: &[usize],
         earcut: &mut Option<earcut::Earcut<f64>>,
-        holes: &mut Vec<usize>,
-        indices: &'a mut Vec<usize>,
-    ) -> &'a [usize] {
+        holes: &mut Vec<u32>,
+        indices: &'a mut Vec<u32>,
+    ) -> &'a [u32] {
         if ring_lens.len() == 1 {
             let m = points.len() - usize::from(points.len() >= 2 && points.first() == points.last());
             if m < 3 {
@@ -329,7 +324,7 @@ impl FillPolygon {
         let mut offset = 0;
         for (k, &len) in ring_lens.iter().enumerate() {
             if k != 0 {
-                holes.push(offset);
+                holes.push(offset as u32);
             }
             offset += len;
         }
@@ -343,11 +338,11 @@ impl FillPolygon {
         &self,
         points: &[[f64; 2]],
         ring_lens: &[usize],
-        storage: &'a mut Vec<usize>,
+        storage: &'a mut Vec<u32>,
         earcut: &mut Option<earcut::Earcut<f64>>,
-        holes: &mut Vec<usize>,
-        indices: &mut Vec<usize>,
-    ) -> &'a [usize] {
+        holes: &mut Vec<u32>,
+        indices: &mut Vec<u32>,
+    ) -> &'a [u32] {
         let range = self.triangles.get_or_init(|| {
             let start = storage.len();
             storage.extend_from_slice(Self::triangulate(points, ring_lens, earcut, holes, indices));
@@ -364,10 +359,10 @@ impl FillPolygon {
         points: &[[f64; 2]],
         ring_lens: &[usize],
         storage: &'a mut Vec<[u32; 2]>,
-        triangles_storage: &mut Vec<usize>,
+        triangles_storage: &mut Vec<u32>,
         earcut: &mut Option<earcut::Earcut<f64>>,
-        holes: &mut Vec<usize>,
-        indices: &mut Vec<usize>,
+        holes: &mut Vec<u32>,
+        indices: &mut Vec<u32>,
         edges: &mut Vec<u64>,
     ) -> Option<&'a [[u32; 2]]> {
         let range = self.outline.get_or_init(|| {
@@ -414,7 +409,7 @@ impl FillPolygon {
     pub(super) fn boundary<'a>(
         &self,
         points: &[[f64; 2]],
-        triangles: &[usize],
+        triangles: &[u32],
         storage: &'a mut Vec<[u32; 2]>,
         edges: &mut Vec<u64>,
     ) -> Option<&'a [[u32; 2]]> {
@@ -520,8 +515,8 @@ struct FillScratch {
     scan: raster::Scan,
     outline_edges: Vec<u64>,
     earcut: Option<earcut::Earcut<f64>>,
-    earcut_holes: Vec<usize>,
-    earcut_indices: Vec<usize>,
+    earcut_holes: Vec<u32>,
+    earcut_indices: Vec<u32>,
     checked: CheckedEdges,
     pole_screen: Vec<Option<[f64; 2]>>,
     pole_edges: Vec<(usize, usize, bool)>,
@@ -1055,10 +1050,10 @@ pub(super) fn clip_globe_rings(rings: &[Vec<[f64; 2]>], lo: f64, hi: f64) -> Vec
 
 /// Whether triangles turn over when projected, covering area outside their polygon by over 1% of its own:
 /// each edge can be nearly straight while a polygon curves around a singularity.
-fn folded(projected: &[[f64; 2]], indices: &[usize]) -> bool {
+fn folded(projected: &[[f64; 2]], indices: &[u32]) -> bool {
     let (mut covered, mut area) = (0.0, 0.0);
     for &[a, b, c] in indices.as_chunks::<3>().0 {
-        let [a, b, c] = [projected[a], projected[b], projected[c]];
+        let [a, b, c] = [projected[a as usize], projected[b as usize], projected[c as usize]];
         let v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
         covered += v.abs();
         area += v;
@@ -1069,10 +1064,10 @@ fn folded(projected: &[[f64; 2]], indices: &[usize]) -> bool {
 /// Subdivision can place distinct vertices a few ulps apart. At that scale projection
 /// roundoff can dominate the relative midpoint test, even on a smooth tile. Keep the
 /// original check when an edge is shorter than sqrt(epsilon) times the tile extent.
-pub(super) fn bent_short_edge(points: &[[f64; 2]], indices: &[usize], project: impl Fn([f64; 2]) -> [f64; 2]) -> bool {
+pub(super) fn bent_short_edge(points: &[[f64; 2]], indices: &[u32], project: impl Fn([f64; 2]) -> [f64; 2]) -> bool {
     indices.as_chunks::<3>().0.iter().any(|&[a, b, c]| {
-        let check = |i: usize, j: usize| {
-            let (p, q) = (points[i], points[j]);
+        let check = |i: u32, j: u32| {
+            let (p, q) = (points[i as usize], points[j as usize]);
             (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) < f64::EPSILON * EXTENT * EXTENT
                 && p != q
                 && bent(&project, p, q, project(p), project(q), 0.)
