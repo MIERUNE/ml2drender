@@ -44,6 +44,9 @@
   export const getSession: MapHandle['getSession'] = () => session;
   setMapContext({ handle: { flyTo, easeTo, getSession }, collector, presented });
 
+  // Gesture handling is decided when the map mounts, so keep canvas interaction attributes aligned with it.
+  const interactive = untrack(() => Boolean(onViewChange));
+
   let canvasEl: HTMLCanvasElement | undefined = $state();
   let submit: (() => void) | undefined;
   let scheduled = false;
@@ -114,7 +117,7 @@
       const canvasController = controller = attachMapCanvas(drawn, canvas, {
         projection: () => projection,
         getView: fullView,
-        onViewChange: onViewChange
+        onViewChange: interactive
           ? ({ center, zoom, bearing }) => {
               flushSync(() => onViewChange?.({ center, zoom, bearing }));
             }
@@ -170,8 +173,8 @@
 <div class={className} style="position: relative; overflow: hidden;">
   <canvas
     bind:this={canvasEl}
-    tabindex={onViewChange ? 0 : undefined}
-    style="display: block; width: 100%; height: 100%; {onViewChange ? 'touch-action: none;' : ''} {canvasStyle}"
+    tabindex={interactive ? 0 : undefined}
+    style="display: block; width: 100%; height: 100%; {interactive ? 'touch-action: none;' : ''} {canvasStyle}"
   ></canvas>
   {@render children?.()}
 </div>

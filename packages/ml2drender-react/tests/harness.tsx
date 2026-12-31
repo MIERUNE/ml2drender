@@ -46,11 +46,13 @@ export interface HarnessState {
   retain: boolean;
   remote: boolean;
   markerLng: number;
+  /** Unrelated counter to trigger parent re-renders without changing map inputs. */
+  tick: number;
 }
 
-const stats = { requests: 0, offline: false, created: 0, disposed: 0, bystander: 0, submitted: [] as string[][], outcomes: [] as SubmitOutcome[] };
+const stats = { requests: 0, offline: false, created: 0, disposed: 0, bystander: 0, viewSubmitted: 0, submitted: [] as string[][], outcomes: [] as SubmitOutcome[] };
 let state: HarnessState = {
-  mounted: true, base: 'white', overlays: [], dot: false, suspended: false, hidden: false, locked: false, still: false, plain: false, retain: false, remote: false, markerLng: 0,
+  mounted: true, base: 'white', overlays: [], dot: false, suspended: false, hidden: false, locked: false, still: false, plain: false, retain: false, remote: false, markerLng: 0, tick: 0,
 };
 let update: (state: HarnessState) => void;
 let camera: Camera;
@@ -72,6 +74,10 @@ function createSession() {
     submit(next: MapSnapshot) {
       stats.submitted.push([...next.overlays ?? []].map(overlay => overlay.scope));
       return session.submit(next);
+    },
+    submitView(view: MapSnapshot['view']) {
+      stats.viewSubmitted++;
+      return session.submitView(view);
     },
     dispose() {
       stats.disposed++;
@@ -96,7 +102,7 @@ function CameraMap({ state }: { state: HarnessState }) {
         onViewChange={state.still ? undefined : next => { if (!state.locked) setView(next); }}
         onSubmit={state.plain ? undefined : outcome => stats.outcomes.push(outcome)} canvasStyle={{ width: 400, height: 300 }}>
         {state.overlays.map(({ id, color = id, order, slot }) =>
-          <Overlay key={id} scope={id} order={order} slot={slot} sources={sources} layers={fills[color]} />)}
+          <Overlay key={id} scope={id} order={order} slot={slot} sources={sources} layers={fills[color]} globalState={{ tag: id }} />)}
         {state.remote && <Overlay scope="remote" sources={remoteSources} layers={fills.red} />}
         {state.dot && <Overlay scope="dot" order={99} sources={dotSources} layers={dotLayers} />}
         {state.dot && <Marker lngLat={[state.markerLng, 0]}><i id="marker" style={{ display: 'block', width: 2, height: 2 }} /></Marker>}

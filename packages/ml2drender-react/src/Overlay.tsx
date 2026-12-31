@@ -1,6 +1,6 @@
 import type { MapOverlay, OverlayRegistration } from '@ml2drender/wasm';
 import { memo, useLayoutEffect, useMemo, useRef } from 'react';
-import { useMapContext } from './context.ts';
+import { sameEntries, useMapContext } from './context.ts';
 
 export interface OverlayProps extends Omit<MapOverlay, 'style'> {
   sources?: MapOverlay['style']['sources'];
@@ -12,6 +12,15 @@ export interface OverlayProps extends Omit<MapOverlay, 'style'> {
 }
 
 const NO_SOURCES: MapOverlay['style']['sources'] = {};
+
+function sameOverlay(a: MapOverlay, b: MapOverlay): boolean {
+  return a.scope === b.scope && a.slot === b.slot && a.beforeId === b.beforeId
+    && a.style.sources === b.style.sources && a.style.layers === b.style.layers && a.style.state === b.style.state
+    && a.featureState === b.featureState
+    && sameEntries(a.sourceVersions, b.sourceVersions)
+    && sameEntries(a.baseSources, b.baseSources)
+    && sameEntries(a.globalState, b.globalState);
+}
 
 /** Sources and layers owned by one component. IDs are local to `scope`. Keep `sources` and `layers`
  * stable with constants or `useMemo` so that unrelated renders do not compare them again. */
@@ -25,15 +34,27 @@ export const Overlay = memo(function Overlay({ sources = NO_SOURCES, layers, sta
   );
 
   const registration = useRef<OverlayRegistration>(undefined);
-  // Update before registering: the first effect is a no-op on mount, the second only runs on mount.
-  useLayoutEffect(() => { registration.current?.set(overlay, { order }); }, [overlay, order]);
+  const latest = useRef({ overlay, order });
+  const applied = useRef<{ overlay: MapOverlay; order: number }>(undefined);
+
+  // Update before registering: on mount this stores the latest props and skips set(), then the next effect registers.
   useLayoutEffect(() => {
-    const handle = registration.current = collector.register(overlay, { order });
+    latest.current = { overlay, order };
+    if (!registration.current) return;
+    if (applied.current && applied.current.order === order && sameOverlay(applied.current.overlay, overlay)) return;
+    applied.current = { overlay, order };
+    registration.current.set(overlay, { order });
+  }, [overlay, order]);
+
+  useLayoutEffect(() => {
+    const initial = latest.current;
+    const handle = registration.current = collector.register(initial.overlay, { order: initial.order });
+    applied.current = initial;
     return () => {
       registration.current = undefined;
+      applied.current = undefined;
       handle.dispose();
     };
-    // Later changes go through set(), which keeps the drawing position.
   }, [collector]);
 
   return null;

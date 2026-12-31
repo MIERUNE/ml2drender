@@ -279,3 +279,34 @@ test('by default an invalid overlay is logged once and leaves the others alone',
   assert.equal(errors.length, 1, errors.join());
   assert.match(errors[0], /invalid parts/);
 });
+
+test('unrelated parent re-renders skip redundant submit and submitView even with inline overlay records', async () => {
+  await set({ overlays: [{ id: 'green' }] });
+  await color('#00ff00', ...AREA);
+  await settle();
+  const before = await stats();
+  await set({ tick: 1 });
+  await set({ tick: 2 });
+  await settle();
+  const after = await stats();
+  assert.equal(after.submitted.length, before.submitted.length);
+  assert.equal(after.viewSubmitted, before.viewSubmitted);
+  assert.deepEqual(errors, []);
+});
+
+test('changing onViewChange after mount keeps canvas attributes aligned with mount-time gestures', async () => {
+  const canvas = () => page.evaluate(() => {
+    const el = document.querySelector('canvas')!;
+    return { takesWheel: window.harness.takesWheel(), touchAction: getComputedStyle(el).touchAction, tabIndex: el.tabIndex };
+  });
+  await set({ still: true });
+  await settle();
+  assert.deepEqual(await canvas(), { takesWheel: true, touchAction: 'none', tabIndex: 0 });
+  await set({ mounted: false });
+  await set({ mounted: true, still: true });
+  await color('#ffff00');
+  await set({ still: false });
+  await settle();
+  assert.deepEqual(await canvas(), { takesWheel: false, touchAction: 'auto', tabIndex: -1 });
+  assert.deepEqual(errors, []);
+});

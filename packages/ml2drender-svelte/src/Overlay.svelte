@@ -36,17 +36,7 @@
 
   let registration: OverlayRegistration | undefined;
 
-  // Register once on mount and dispose on unmount so updates keep drawing order.
-  $effect.pre(() => {
-    const handle = untrack(() => collector.register(buildOverlay(), { order }));
-    registration = handle;
-    return () => {
-      registration = undefined;
-      handle.dispose();
-    };
-  });
-
-  // Track reactive overlay props (skipping sources guarded by sourceVersions) and update in place.
+  // Update before registering: the first effect tracks props and is a no-op on mount, the second registers once.
   $effect.pre(() => {
     void scope;
     void layerSlot;
@@ -66,5 +56,15 @@
     trackReactive(featureState);
     if (sourceVersions) trackReactive(sourceVersions);
     registration?.set(buildOverlay(), { order });
+  });
+
+  // Register once on mount and dispose on unmount so updates keep drawing order.
+  $effect.pre(() => {
+    const handle = untrack(() => collector.register(buildOverlay(), { order }));
+    registration = handle;
+    return () => {
+      registration = undefined;
+      handle.dispose();
+    };
   });
 </script>
