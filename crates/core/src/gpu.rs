@@ -365,8 +365,8 @@ impl Renderer {
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
         if pitch != 0. || meshes.grid.is_some() {
-            if self.tiled() || self.transform.identity || self.transform.bearing_deg != 0. {
-                return unsupported("pitch and terrain require a north-up Mercator viewport");
+            if self.tiled() || self.transform.identity {
+                return unsupported("pitch and terrain require a Mercator viewport");
             }
             let mut buildings = false;
             for (i, layer) in self.style.layers.iter().enumerate() {
@@ -388,6 +388,9 @@ impl Renderer {
                             drape = Some(camera.drape());
                         }
                     }
+                    // Surface marks use the same depth-tested ground and inverse
+                    // projection as roads, even when listed after a building.
+                    LayerType::Circle | LayerType::Symbol => drape = Some(camera.drape()),
                     LayerType::Fill | LayerType::Line if !buildings => drape = Some(camera.drape()),
                     LayerType::Fill | LayerType::Line => _ = refused.insert(i, "ground layers above extrusions"),
                     _ => _ = refused.insert(i, "this layer type with pitch or terrain"),

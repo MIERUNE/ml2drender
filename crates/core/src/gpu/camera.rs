@@ -1,4 +1,4 @@
-//! North-up perspective shared by terrain, roofs, walls and their pick triangles.
+//! Perspective in the rotated map plane shared by terrain, roofs, walls and their pick triangles.
 use crate::{
     Error,
     tile::{Transform, mercator_x, mercator_y},

@@ -526,7 +526,7 @@ fn a_failed_frame_loses_no_change() {
     let mut scene = Scene::new(json!({}));
     scene.edit(regular(210, place(210), 0.004, 4));
     scene.r.set_view(View { bearing: 30., ..view() });
-    assert!(matches!(scene.r.gpu_frame_at_pitch(10.), Err(Error::Unsupported(_))));
+    assert!(matches!(scene.r.gpu_frame_at_pitch(61.), Err(Error::Unsupported(_))));
     scene.r.render().unwrap();
     scene.edit(regular(100, place(100), 0.004, 4));
     scene.r.set_view(view());

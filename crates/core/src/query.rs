@@ -613,7 +613,7 @@ impl FeatureIndex {
             }
             // Reuse the flat vector index only at the nearest visible surface.
             #[cfg(feature = "gpu-prototype")]
-            let bounds = if self.drape.is_some() && matches!(layer.info.kind, "fill" | "line") {
+            let bounds = if self.drape.is_some() && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol") {
                 let Some([u, v]) = ground_point.filter(|_| nearest.is_none()) else { continue };
                 [u, v, u, v]
             } else {

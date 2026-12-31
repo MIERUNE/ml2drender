@@ -810,6 +810,8 @@ export class Executor {
         darken(this.#ground.view);
         this.#ground.draws = signature;
         this.#ground.meshes = new Set(map.map(d => d.mesh));
+        // Glyph and icon texels can change without changing label instances.
+        for (const draw of map) if (draw.label) this.#ground.meshes.add(draw.label.sheet);
         this.groundPasses++;
       }
     }

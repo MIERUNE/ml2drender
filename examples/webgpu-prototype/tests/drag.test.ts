@@ -125,6 +125,27 @@ test('ground lighting is opt-in and smooth with and without a map texture', asyn
   }
 });
 
+test('a turn with pitch keeps ground labels, icons, circles and picks behind the visible surface', async t => {
+  for (const state of await run('tiltedMarks')) {
+    t.diagnostic(JSON.stringify(state));
+    const { stage, pin, ring, tower, text } = state;
+    if (stage === 'ridge') {
+      assert.deepEqual(pin.hits, []);
+      assert.deepEqual(tower.hits, []);
+      assert.deepEqual(ring.hits, []);
+      assert.deepEqual(text.hits, []);
+      continue;
+    }
+    assert.deepEqual(tower.hits, [13]);
+    assert.ok(tower.color[2]! > tower.color[0]!);
+    assert.deepEqual(pin.hits, [11,11]);
+    assert.equal(pin.color[0], 200);
+    assert.deepEqual(ring.color, ['turn','retina'].includes(stage) ? [255,0,0,255] : [0,255,0,255]);
+    assert.ok(ring.hits.includes(11));
+    assert.ok(text.hits.includes(11));
+  }
+});
+
 test('draped roads and fills follow the nearest visible ground through edits and resize', async t => {
   const states = await run('drape');
   assert.deepEqual(states.map(s => s.passes), [0, 1, 1, 1, 1, 1, 2, 3, 3]);

@@ -357,6 +357,48 @@ const tests = {
     return { states, invalid };
   },
 
+  async tiltedMarks() {
+    // Looking east, points east of the center are up the screen. The tower
+    // covers one pin, even though its layer comes first in the style.
+    const doc = labelStyle([label(11, 336, 160, 'Park'), label(12, 336, 336, 'Hidden')], {
+      'text-allow-overlap': true, 'icon-allow-overlap': true,
+    });
+    const core = new Core(wasm, { ...doc, sources: { ...doc.sources,
+      tower: { type: 'geojson', data: { type: 'Feature', id: 13, properties: {}, geometry: {
+        type: 'Polygon', coordinates: [[[304,304],[368,304],[368,368],[304,368],[304,304]].map(([x,y]) => toLngLat(x!,y!))],
+      } } },
+    }, layers: [doc.layers[0],
+      { id: 'tower', type: 'fill-extrusion', source: 'tower',
+        paint: { 'fill-extrusion-color': '#0000ff', 'fill-extrusion-height': 600 } },
+      { id: 'marks', type: 'circle', source: 'points',
+        paint: { 'circle-color': '#ff0000', 'circle-radius': 14 } },
+      doc.layers[2],
+    ] }, view()).supply();
+    const executor = await gpu();
+    const [w,n] = toLngLat(0,0), [e,s] = toLngLat(512,512);
+    const out = [];
+    for (const stage of ['turn', 'retina', 'paint', 'ridge', 'reset']) {
+      const ratio = stage === 'turn' ? 1 : 2;
+      if (stage === 'turn' || stage === 'retina') core.setView({ ...view(), pitch: 45, bearing: 90, pixelRatio: ratio });
+      if (stage === 'paint') core.edit([{ type: 'paint', id: 'marks', property: 'circle-color', value: '#00ff00' }]);
+      if (stage === 'ridge' || stage === 'reset') core.setTerrain({
+        columns: 5, rows: 2, bounds: [w,s,e,n],
+        elevations: new Float32Array([0,1,0,0,0,0,1,0,0,0]).map(v => stage === 'ridge' ? v * 5000 : 0),
+      });
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      const rgba = await executor.pixels();
+      const at = (x: number, y: number) => {
+        const i = (512 * y * ratio + x) * ratio * 4;
+        return { color: [...rgba.slice(i, i + 4)], hits: executor.hits(x + 0.5 / ratio, y + 0.5 / ratio) };
+      };
+      out.push({ stage, pin: at(167,203), ring: at(177,203), tower: at(331,203), text: at(167,212) });
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async drape() {
     const area = (id: number, x: number, y: number, w: number, h: number) => ({
       type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[

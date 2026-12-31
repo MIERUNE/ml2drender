@@ -68,8 +68,8 @@ pub(crate) fn gpu_extrusions(
 ) -> Result<Vec<[u32; 4]>, Error> {
     let t = ctx.transform;
     let unsupported = |what: &str| Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id()));
-    if t.identity || t.bearing_deg != 0. {
-        return Err(unsupported("extrusions outside north-up Mercator"));
+    if t.identity {
+        return Err(unsupported("extrusions outside Mercator"));
     }
     if layer.paint_properties().is_set(Paint::FillExtrusionPattern) {
         return Err(unsupported("extrusion pattern"));
