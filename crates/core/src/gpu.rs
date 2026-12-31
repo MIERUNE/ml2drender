@@ -89,7 +89,9 @@ pub(crate) fn extrusion_triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = [[u
 pub(crate) struct Meshes {
     grid: Option<Arc<camera::HeightField>>,
     grid_mesh: Option<(u32, [usize; 2])>,
-    grid_changed: bool,
+    // The grid behind the last frame and its building foundations. Several
+    // set_gpu_terrain calls can precede the next successful frame.
+    scene_grid: Option<Arc<camera::HeightField>>,
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
     sheet: Sheet,
@@ -519,9 +521,6 @@ impl Renderer {
         } else {
             Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
-        self.gpu.grid_changed = true;
-        self.gpu.extrusions.clear();
-        self.gpu.building_hits.clear();
         Ok(())
     }
 
@@ -636,6 +635,13 @@ impl Renderer {
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
         let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_deref(), self.tiled());
+        let grid_changed = match (&meshes.scene_grid, &meshes.grid) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
+        let previous_ground = grid_changed
+            .then(|| camera::Camera::new(&self.transform, pitch, meshes.scene_grid.as_deref(), self.tiled()));
         let mut drape = None;
         // The layers that this frame leaves out, by their position, and why.
         let mut refused: HashMap<usize, &str> = HashMap::default();
@@ -765,6 +771,7 @@ impl Renderer {
                                         tiles,
                                         clip,
                                         &camera,
+                                        previous_ground.as_ref(),
                                         scene_light(),
                                         |tile| meshes.extrusions.remove(&(layer.index, *tile)),
                                         meshes.building_hits.remove(&layer.index),
@@ -919,6 +926,7 @@ impl Renderer {
                 .unwrap_or(tiles.len());
             tiles.splice(first..first, effects);
         }
+        let previous_grid = std::mem::replace(&mut meshes.scene_grid, meshes.grid.clone());
         meshes.extrusions = extrusions;
         meshes.building_hits = building_hits;
         let inputs = index.as_mut().and_then(|index| {
@@ -1073,8 +1081,10 @@ impl Renderer {
                     let grid = meshes.grid.as_ref().unwrap();
                     let [cols, rows] = grid.size;
                     let count = (cols - 1) * (rows - 1) * 6;
-                    let id = if old_grid.is_some_and(|(_, size)| size == grid.size) {
-                        old_grid.take().unwrap().0
+                    let (id, update) = if old_grid.is_some_and(|(_, size)| size == grid.size) {
+                        let update =
+                            if grid_changed { grid.changed_rows(previous_grid.as_deref().unwrap()) } else { 0..0 };
+                        (old_grid.take().unwrap().0, update)
                     } else {
                         meshes.next += 1;
                         let index16 = cols * rows <= 65535;
@@ -1093,12 +1103,10 @@ impl Renderer {
                         } else {
                             out.words(meshes.next, "index", 0, &indices);
                         }
-                        meshes.grid_changed = true;
-                        meshes.next
+                        (meshes.next, 0..rows)
                     };
-                    if meshes.grid_changed {
-                        out.words(id, "vertex", 0, grid.vertices().as_flattened());
-                        meshes.grid_changed = false;
+                    if !update.is_empty() {
+                        out.words(id, "vertex", update.start * cols * 4, grid.vertices(update).as_flattened());
                     }
                     meshes.grid_mesh = Some((id, grid.size));
                     draws.push(json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],

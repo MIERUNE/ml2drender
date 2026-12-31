@@ -93,10 +93,26 @@ impl HeightField {
         [(self.z(r, y) - self.z(l, y)) / (r - l) as f64, (self.z(x, b) - self.z(x, t)) / (b - t) as f64]
     }
 
-    pub(super) fn vertices(&self) -> Vec<[u32; 4]> {
+    // Grid positions are uniforms. Only samples and their immediate
+    // neighbors contribute to vertex data (including one-sided slopes).
+    pub(super) fn changed_rows(&self, previous: &Self) -> std::ops::Range<usize> {
+        debug_assert_eq!(self.size, previous.size);
         let [w, h] = self.size;
-        let mut rows = Vec::with_capacity(w * h);
-        for y in 0..h {
+        let mut changed = self
+            .samples
+            .chunks_exact(w)
+            .zip(previous.samples.chunks_exact(w))
+            .enumerate()
+            .filter(|(_, (a, b))| a.iter().zip(*b).any(|(u, v)| u.to_bits() != v.to_bits()));
+        let Some((first, _)) = changed.next() else { return 0..0 };
+        let last = changed.next_back().map_or(first, |(y, _)| y);
+        first.saturating_sub(1)..(last + 2).min(h)
+    }
+
+    pub(super) fn vertices(&self, update: std::ops::Range<usize>) -> Vec<[u32; 4]> {
+        let w = self.size[0];
+        let mut rows = Vec::with_capacity(w * update.len());
+        for y in update {
             for x in 0..w {
                 let [u, v] = self.gradient(x, y).map(|d| (d as f32).to_bits());
                 rows.push([u, v, self.samples[y * w + x].to_bits(), (x | (y << 16)) as u32]);

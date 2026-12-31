@@ -1998,6 +1998,133 @@ fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_quer
 }
 
 #[test]
+fn roof_edits_keep_flat_meshes_and_use_the_latest_direction_for_new_slopes() {
+    let mut features = [regular(1, view().center, 0.008, 4)];
+    features[0]["properties"]["profile"] = json!("flat");
+    let mut layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12,
+                  "fill-extrusion-roof-shape":["get","profile"],"fill-extrusion-roof-direction":15},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-roof-height":45}});
+    let mut r = renderer(&features, &[layer.clone()], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let first = building(&r);
+    let property = "fill-extrusion-roof-direction";
+    for value in [70, 125] {
+        r.set_layout_property("houses", property, json!(value)).unwrap();
+        layer["layout"][property] = json!(value);
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        assert!(Rc::ptr_eq(&first, &building(&r)));
+        assert_eq!(gpu.written, 0);
+    }
+    r.set_paint_property("houses", "fill-extrusion-roof-height", json!(125)).unwrap();
+    layer["paint"]["fill-extrusion-roof-height"] = json!(125);
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert!(Rc::ptr_eq(&first, &building(&r)));
+    features[0]["properties"]["profile"] = json!("gabled");
+    r.update_geojson("s", &features, &[]).unwrap();
+    for direction in [None, Some(65)] {
+        if let Some(direction) = direction {
+            r.set_layout_property("houses", property, json!(direction)).unwrap();
+            layer["layout"][property] = json!(direction);
+        }
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.written > 0);
+        let mut fresh = renderer(&features, &[layer.clone()], view());
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert_eq!(gpu.scene(), expected.scene());
+    }
+}
+
+#[test]
+fn roof_direction_edits_keep_shared_and_split_footprints_distinct() {
+    let features = [regular(1, view().center, 0.008, 4)];
+    let houses = |id: &str| {
+        json!({"id":id,"source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"flat","fill-extrusion-roof-direction":10},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-roof-height":125}})
+    };
+    let mut layers = [houses("left"), houses("right")];
+    let mut r = renderer(&features, &layers, view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    for (key, value, shared) in [
+        ("fill-extrusion-roof-direction", json!(50), false),
+        ("fill-extrusion-roof-direction", json!(70), false),
+        ("fill-extrusion-roof-direction", json!(10), true),
+        ("fill-extrusion-roof-shape", json!("gabled"), false),
+        ("fill-extrusion-roof-direction", json!(135), false),
+    ] {
+        layers[0]["layout"][key] = value.clone();
+        r.set_layout_property("left", key, value).unwrap();
+        assert_eq!(r.style.layers[1].bucket_id == r.style.layers[2].bucket_id, shared);
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let mut fresh = renderer(&features, &layers, view());
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+    }
+}
+
+#[test]
+fn local_terrain_edits_patch_only_moved_foundations() {
+    let features = [regular(1, [0.022, 0.022], 0.004, 4), regular(2, [0.066, 0.066], 0.003, 5)];
+    let layers = [json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12},
+        "paint":{"fill-extrusion-height":350}})];
+    let open = || {
+        let mut r = renderer(&features, &layers, view());
+        r.enable_feature_queries();
+        r
+    };
+    let bounds = [0., 0., 0.088, 0.088];
+    let mut samples = vec![0.; 81];
+    let mut r = open();
+    let mut gpu = Gpu::default();
+    r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let first = building(&r);
+    // The intermediate grid is never drawn. A distant edit changes no foundation.
+    r.set_gpu_terrain(bounds, [9, 9], vec![200.; 81]).unwrap();
+    samples[0] = 200.;
+    r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert!(Rc::ptr_eq(&first, &building(&r)));
+    assert_eq!(gpu.written, 2 * 9 * 16); // north edge and adjacent normals
+    let held = r.take_feature_index().unwrap();
+    let probe = r#"{"bounds":[128,340,128,340]}"#;
+    let previous = held.query_json(probe).unwrap();
+    for elevation in [180., -50., 0.] {
+        samples[6 * 9 + 2] = elevation;
+        r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let grid_id = r.gpu.grid_mesh.unwrap().0;
+        let grid = gpu.header["writes"].as_array().unwrap().iter().find(|w| w["mesh"] == grid_id).unwrap();
+        assert_eq!(grid["offset"], 5 * 9 * 16);
+        assert_eq!(grid["length"], 3 * 9 * 16);
+        let index = r.take_feature_index().unwrap();
+        assert!(index.test_layer("houses").unwrap().delta_base_ptr().is_some());
+        let mut fresh = open();
+        fresh.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+        let reference = fresh.take_feature_index().unwrap();
+        for x in (80..440).step_by(16) {
+            for y in (64..448).step_by(16) {
+                let q = format!(r#"{{"bounds":[{x},{y},{x},{y}]}}"#);
+                assert_eq!(index.query_json(&q).unwrap(), reference.query_json(&q).unwrap());
+            }
+        }
+        assert_eq!(held.query_json(probe).unwrap(), previous);
+    }
+    r.set_gpu_terrain(bounds, [9, 9], samples).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert_eq!(gpu.written, 0);
+}
+
+#[test]
 fn terrain_changes_are_atomic_and_pitch_does_not_leak_to_the_next_frame() {
     let layer = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":220}});
     let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());

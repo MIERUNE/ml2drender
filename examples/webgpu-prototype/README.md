@@ -62,7 +62,7 @@ core.setView({ ...view, bearing: 30, pitch: 45 });
 
 The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The host owns tile selection, fetching and decoding.
 
-The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six 32-bit indices along the NW–SE diagonal. A 129 × 129 grid takes 659,472 bytes on first upload. A replacement of the same dimensions writes 266,256 bytes of vertices and reuses the indices. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
+The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six indices along the NW–SE diagonal. Grids with up to 65,535 samples use 16-bit indices and larger grids use 32-bit indices. A 129 × 129 grid takes 462,864 bytes on first upload. A replacement of the same dimensions reuses the indices and writes only the span of changed rows, including one neighboring row on either side for the normals. Changing one interior sample writes 6,192 bytes of grid vertices. Changing every row writes 266,256 bytes. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
 
 The core groups indices into blocks of up to 8 × 8 cells. Each block includes its shared border samples in the elevation bounds. A camera change tests the eight corners of each bounding box against the near plane and four sides of the view before perspective division. A block is discarded only when all corners are outside the same plane. Consecutive visible ranges share a draw call. The indexed terrain is opaque even under translucent roads, so one pass writes depth and color. A transparent plane under a pitched view without elevations still uses a depth prepass.
 
@@ -136,6 +136,10 @@ Pitch and terrain require a Mercator viewport. The same Wasm instance can also r
 
 In a Mercator viewport, each visible building layer retains one mesh per tile. A pan uploads newly visible tiles. Zooming can change the source tiles or the evaluated paint. With the same zoom and feature-only inputs, a local GeoJSON edit uses the bucket change log to evaluate only the affected groups. Feature state, global state and active paint transitions still require evaluation. Rounded and plain footprints track edits independently.
 
+A batch that edits only roof directions can keep an exclusive footprint bucket. Splitting a shared layout still gives the new group a separate bucket. For a tile with only flat roofs, changing roof direction or rise leaves the building mesh intact. If a later edit adds a sloped roof, it uses the current direction and rise. Uncut flat roofs in a viewport share one elevation and color across all triangles.
+
+The renderer keeps a reference to the last rendered grid while a replacement is waiting. It compares the old and new minimum and maximum elevations under each footprint, using the rounded vertices for flat roofs with rounded corners. With unchanged building inputs it patches up to 32 affected groups per tile when at most half of the groups intersecting the tile move. Larger changes rebuild the tile to batch the uploads. Changes in the number of face, shadow or contact rows can also require a rebuild.
+
 Each building has a range for its faces, one for its shadows and one for its ground AO. A buffered copy can have zero rows. If every range keeps its length, the renderer replaces only those ranges and reuses the style and pick arrays. A change of topology can repack the tile. More than 768 replacements in one buffer cause the renderer to fold them into a new contiguous buffer.
 
 The picking index belongs to the whole layer. With the same projection and tile order, it combines the last complete index with changes to up to 256 building slots. Queries ignore superseded records and compare depth across both sets, preserving draw order at equal depth. Each presented frame keeps its own camera and immutable surfaces, including any offscreen triangles, until the host releases it.
@@ -152,6 +156,21 @@ Run `node --test --test-name-pattern='scattered wall colors|height edits restore
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts calls and bytes passed to `GPUQueue.writeBuffer`, including uniforms. Pass `--queue` to record a second time through `GPUQueue.onSubmittedWorkDone()`. Both timings exclude presentation.
 
+#### Reusing footprints and foundations
+
+Build Wasm here and at `5f909ded`, keeping each checkout's executor. Copy the current `measure-terrain.mjs` into the older checkout for the local edit benchmark. Run `node measure-terrain.mjs --dense --queue` and repeat with `--local` for a single elevation sample. The local benchmark passes the entire 129 × 129 grid back to the core at pitch 42° and bearing 17°. The hill slider regenerates the whole landscape. Each cell gives the range of two Chrome medians in milliseconds at 1024 × 1024, running the builds in both orders with 10 warm-ups and 31 measured updates.
+
+| Change | Submit at `5f909ded` | Submit after | Queue done at `5f909ded` | Queue done after |
+| --- | ---: | ---: | ---: | ---: |
+| One terrain sample | 9.9–10.2 | 1.0–1.1 | 12.2–12.5 | 3.5–4.0 |
+| Hill height | 12.1–12.6 | 9.4–9.5 | 14.5–14.9 | 11.2–14.2 |
+| Roof direction | 11.8–12.5 | 0.6–0.7 | 14.0–14.2 | 3.0 |
+| Roof rise | 2.4–2.5 | 0.6 | 4.8–4.9 | 2.6–2.9 |
+
+For one terrain sample the total transfer fell from 284,048 to 24,112 bytes. Patching individual buildings increased the number of buffer writes from 21 to 51. All 1,024 roofs in this scene are flat, so neither roof control changes their geometry. Omit `--dense` to test 25 mixed roofs. In that scene, direction changes took 2.6–2.7 ms through queue completion, down from 2.9 ms. Whole-landscape changes took 3.3 ms, previously 3.3–3.5 ms.
+
+Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` with and without `--edits`, then repeat both with `--dense`. The edit sequence includes roof direction, individual terrain samples and a combined edit. Both scenes at one and four samples matched across 84 frames, 88,080,384 pixels and 86,016 ordered point queries.
+
 #### Changing terrain and wall AO across a district
 
 In the 1,024-building scene, changing the hill height or the wall AO intensity can change one word in each of thousands of vertex records. The renderer checks for more than 32 separate writes to a rebuilt surface buffer. When the pairs fit within the original upload size and WebGPU limits, one compute dispatch per buffer applies the changed words by index. The temporary GPU buffer costs eight bytes per changed word. Each frame submits its updates before the next frame can overwrite the vertices, including when presentation skips a frame. For denser edits the renderer can join runs across gaps of up to 1 KiB. This can increase bytes on individual updates.
@@ -166,7 +185,7 @@ Build each checkout's Wasm and keep its matching executor. Copy only this versio
 | Wall AO intensity | 37.2–39.8 | 10.5 | 14,349 → 21 | 273,760 → 133,512 |
 | Roof rise on flat roofs | 16.6–16.7 | 4.9 | 1 → 1 | 8,448 → 8,448 |
 
-In a separate `--dense --passes` run, the compute passes averaged 77.3 µs per hill update and 47.7 µs per wall AO update across 50 measured frames. Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` with and without `--edits`, then repeat both with `--dense`. The 60 frames across camera poses, terrain and wall edits at one and four samples matched on all 62,914,560 pixels and 61,440 ordered point queries.
+In a separate `--dense --passes` run, the compute passes averaged 77.3 µs per hill update and 47.7 µs per wall AO update across 50 measured frames. Run `node compare-terrain.mjs /path/to/previous/examples/webgpu-prototype` with and without `--edits`, then repeat both with `--dense`. At `5f909ded`, the 60 frames across camera poses, terrain and wall edits at one and four samples matched on all 62,914,560 pixels and 61,440 ordered point queries.
 
 #### Editing one building in a dense scene
 

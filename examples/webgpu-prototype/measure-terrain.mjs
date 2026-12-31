@@ -85,18 +85,36 @@ try {
 }
 
 async function measureSliders(page) {
-  const out = await page.evaluate(async queue => {
+  const out = await page.evaluate(async ({ queue, local }) => {
     const results = {};
-    for (const [id, start] of [['pitch', 30], ['height', 90], ['hill', 42], ['road', 3], ['lighting', 70],
-      ['rise', 3], ['direction', 50], ['shadow', 20], ['wall', 30], ['ground', 30], ['groundRadius', 3], ['bearing', 15]]) {
+    const sliders = [['pitch', 30], ['height', 90], ['hill', 42], ['road', 3], ['lighting', 70],
+      ['rise', 3], ['direction', 50], ['shadow', 20], ['wall', 30], ['ground', 30], ['groundRadius', 3], ['bearing', 15]];
+    // A DEM update can change just one sample. Keep the camera fixed and
+    // resend the complete grid without regenerating the synthetic hills.
+    let core, gpu, grid, sample;
+    if (local) {
+      const { Core, loadCore } = await import('/src/core.ts');
+      const { Executor } = await import('/src/executor.ts');
+      const { style, landscape } = await import('/src/buildings.ts');
+      const { view } = await import('/src/scene.ts');
+      core = new Core(await loadCore('/ml2drender_wasm.wasm'), style,
+        { ...view(), zoom: 16.6, pitch: 42, bearing: 17, pixelRatio: 2 });
+      gpu = await Executor.create(document.createElement('canvas'));
+      grid = landscape(60);
+      sample = Math.floor(grid.elevations.length / 2) - 6 * grid.columns - 6;
+    }
+    for (const [id, start] of local ? [['local', 30]] : sliders) {
       const slider = document.getElementById(id);
       const rows = [];
       for (let i = 0; i < 41; i++) {
         await new Promise(requestAnimationFrame);
         window.written = window.writeCount = 0;
-        slider.value = String(start + (i % (id === 'road' ? 10 : 20)));
+        const value = start + (i % (id === 'road' ? 10 : 20));
+        if (local) grid.elevations[sample] = value;
+        else slider.value = String(value);
         const before = performance.now();
-        slider.dispatchEvent(new Event('input'));
+        if (local) gpu.change(core, () => core.setTerrain(grid));
+        else slider.dispatchEvent(new Event('input'));
         const ms = performance.now() - before;
         if (queue) await window.mapQueue.onSubmittedWorkDone();
         if (i >= 10) rows.push([ms, window.written, performance.now() - before, window.writeCount]);
@@ -105,9 +123,11 @@ async function measureSliders(page) {
       results[id] = { milliseconds: +median(0).toFixed(2), bytes: median(1), writes: median(3),
         ...(queue ? { throughQueueMs: +median(2).toFixed(2) } : {}) };
     }
+    core?.free();
+    gpu?.destroy();
     return results;
-  }, process.argv.includes('--queue'));
-  console.log('Medians of 31 updates per slider after 10 warm-ups');
+  }, { queue: process.argv.includes('--queue'), local: process.argv.includes('--local') });
+  console.log('Medians of 31 updates after 10 warm-ups');
   console.table(out);
 }
 

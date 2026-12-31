@@ -61,20 +61,29 @@ try {
       for (let y = 8; y < 512; y += 16) for (let x = 8; x < 512; x += 16) hits.push(gpu.hits(x, y).join());
       return { pixels, hits, time: performance.now() - start, triangles, buildings: uploaded('extrusion'), effects: uploaded('effects') };
     };
-    const steps = edits
-      ? [[60, 0.75], [43], [79], [0], [60], [null, 0.3], [null, 0.8], [null, 0], [null, 0.75]]
-      : [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]];
+    const steps = edits ? [
+      { hill: 60, wall: 0.75 }, { hill: 43 }, { hill: 79 }, { hill: 0 }, { hill: 60 },
+      { wall: 0.3 }, { wall: 0.8 }, { wall: 0 }, { wall: 0.75 },
+      { direction: 27 }, { direction: 119 },
+      { local: 30 }, { local: -25 }, { local: 0 }, { direction: 45, local: 15 },
+    ] : [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]].map(([pitch, bearing]) => ({ pitch, bearing }));
     for (const samples of [1, 4]) {
       for (const { gpu } of [before, after]) gpu.setSceneSamples(samples);
       for (const step of steps) {
-        const [pitch, bearing] = edits ? [42, 17] : step;
+        const { pitch = 42, bearing = 17, hill, wall, direction, local } = step;
         if (edits) {
-          const [hill, wall] = step;
-          const terrain = hill == null ? null : landscape(hill);
+          const terrain = hill != null ? landscape(hill) : local != null ? landscape(60) : null;
+          if (local != null) {
+            const middle = Math.floor(terrain.elevations.length / 2);
+            terrain.elevations[middle - 6 * terrain.columns - 6] += local;
+          }
           for (const { core } of [before, after]) {
             if (terrain) core.setTerrain(terrain);
             if (wall != null) core.edit(['blocks', 'tower'].map(id => ({
               type: 'paint', id, property: 'fill-extrusion-ambient-occlusion-wall-intensity', value: wall,
+            })));
+            if (direction != null) core.edit(['blocks', 'tower'].map(id => ({
+              type: 'layout', id, property: 'fill-extrusion-roof-direction', value: direction,
             })));
           }
         }
@@ -101,7 +110,7 @@ try {
             if (before.gpu.hits(u, v).join() !== after.gpu.hits(u, v).join()) adjacentHitDifferences++;
           }
         }
-        rows.push({ samples, ...(edits ? { hill: step[0], wall: step[1] } : { pitch, bearing }), changed, large, max,
+        rows.push({ samples, input: JSON.stringify(step), changed, large, max,
           triangles: b.triangles, buildings: [a.buildings,b.buildings].join(' → '),
           effects: [a.effects,b.effects].join(' → '),
           differentHits: differences.length, adjacentHitDifferences,

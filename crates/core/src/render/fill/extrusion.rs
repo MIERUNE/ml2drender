@@ -68,10 +68,10 @@ fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
 
 // A tile revision fixes the feature inputs. Host state and paint transitions
 // can change on every frame, including frames on an unchanged camera.
-fn reusable_styles(old: &ex::style::Layer, layer: &Layer) -> bool {
+fn reusable_styles(old: &ex::style::Layer, layer: &Layer, flat: bool) -> bool {
     use ex::analysis::Dependencies as D;
+    let fixed = D::FEATURE_PROPERTIES | D::FEATURE_ID | D::GEOMETRY_TYPE | D::GEOMETRY | D::ZOOM;
     let same = |a: &ex::PropertyValue, b: &ex::PropertyValue| {
-        let fixed = D::FEATURE_PROPERTIES | D::FEATURE_ID | D::GEOMETRY_TYPE | D::GEOMETRY | D::ZOOM;
         fixed.contains(a.dependencies())
             && (std::ptr::eq(a, b)
                 || a.as_literal().zip(b.as_literal()).is_some_and(|(x, y)| x.cache_eq(y))
@@ -87,16 +87,20 @@ fn reusable_styles(old: &ex::style::Layer, layer: &Layer) -> bool {
     ]
     .into_iter()
     .all(|k| {
-        old.paint_properties().is_set(k) == layer.paint_properties().is_set(k) && same(old.paint(k), layer.paint(k))
-    }) && [
-        Layout::FillExtrusionRoofShape,
-        Layout::FillExtrusionRoofDirection,
-        Layout::FillExtrusionRoundedCornerDistance,
-    ]
-    .into_iter()
-    .all(|k| {
-        old.layout_properties().is_set(k) == layer.layout_properties().is_set(k) && same(old.layout(k), layer.layout(k))
-    })
+        (flat && k == Paint::FillExtrusionRoofHeight)
+            || (old.paint_properties().is_set(k) == layer.paint_properties().is_set(k)
+                && same(old.paint(k), layer.paint(k)))
+    }) && {
+        // A direction edit can recompile an unchanged shape expression.
+        // All other layout edits invalidate the bucket (sync_affected_layers).
+        // Rounding is evaluated separately and has its own bucket revision.
+        let shape = Layout::FillExtrusionRoofShape;
+        let direction = Layout::FillExtrusionRoofDirection;
+        fixed.contains(layer.layout(shape).dependencies())
+            && (flat
+                || (old.layout_properties().is_set(direction) == layer.layout_properties().is_set(direction)
+                    && same(old.layout(direction), layer.layout(direction))))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -226,6 +230,7 @@ pub(crate) fn gpu_extrusions(
     tiles: &[TileFeatures],
     bounds: [usize; 4],
     camera: &Camera,
+    previous_ground: Option<&Camera>,
     light: &ExtrusionLight,
     mut previous: impl FnMut(&RenderTile) -> Option<Rc<ExtrusionMesh>>,
     saved: Option<BuildingHits>,
@@ -266,7 +271,8 @@ pub(crate) fn gpu_extrusions(
         let mut old = previous(&tf.tile).filter(|_| !camera.tiled);
         let dirty = old.as_ref().and_then(|mesh| {
             let (spec, zoom) = mesh.evaluated.as_ref()?;
-            if !settled || *zoom != t.zoom || !reusable_styles(spec, layer) {
+            let styles = &mesh.inputs.tile.styles;
+            if !settled || *zoom != t.zoom || !reusable_styles(spec, layer, styles.flat == styles.rows.len()) {
                 return None;
             }
             changes(&bucket, mesh.inputs.tile.revision)
@@ -324,7 +330,16 @@ pub(crate) fn gpu_extrusions(
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
         let tilt = camera.tilt(&tf.tile, translate);
         let mut patches = [None, None];
-        let mesh = if let Some(old) = old.as_ref().filter(|old| old.inputs == inputs) {
+        let same_inputs = old.as_ref().is_some_and(|m| m.inputs == inputs);
+        let dirty = match (same_inputs, previous_ground) {
+            (true, None) => Some(Vec::new()),
+            (true, Some(before)) => changed_foundations(&inputs.tile, &bucket, rounded.as_deref(), before, camera),
+            // A simultaneous footprint or paint edit can move the foundation.
+            (false, Some(_)) => None,
+            (false, None) => dirty,
+        };
+        let mesh = if let Some(old) = old.as_ref().filter(|_| same_inputs && dirty.as_ref().is_some_and(Vec::is_empty))
+        {
             Rc::clone(old)
         } else {
             let to_world = ctx.tile_to_world(&tf.tile);
@@ -407,6 +422,42 @@ pub(crate) fn gpu_extrusions(
         BuildingHits { views, bounds, layer: idx.finish_layer().unwrap(), changed }
     });
     Ok((scenes, [ground_ao, ground_radius], hits))
+}
+
+fn outside_tile(polygon: &FillPolygon) -> bool {
+    let [x0, y0, x1, y1] = polygon.bounds.map(f64::from);
+    x1 < 0. || y1 < 0. || x0 > EXTENT || y0 > EXTENT
+}
+
+// The surface depends on the sampled extrema, not on the rest of the
+// elevation grid. Stop comparing early when many buildings move together.
+fn changed_foundations(
+    tile: &TileInput,
+    plain: &FillBucket,
+    rounded: Option<&FillBucket>,
+    before: &Camera,
+    after: &Camera,
+) -> Option<Vec<usize>> {
+    let mut changed = Vec::new();
+    let mut visible = 0;
+    for style in tile.styles.rows.iter() {
+        let bucket = if style.shape == RoofShape::Flat { rounded.unwrap_or(plain) } else { plain };
+        let polygons = &bucket.polygons[bucket.groups[style.group].1.clone()];
+        let mut polygons = polygons.iter().filter(|p| !outside_tile(p)).peekable();
+        visible += usize::from(polygons.peek().is_some());
+        for polygon in polygons {
+            let points = &bucket.points[polygon.points.clone()];
+            if before.foundation(points, &tile.tile) != after.foundation(points, &tile.tile) {
+                changed.push(style.group);
+                if changed.len() > 32 {
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    // Many per-building ranges defeat the tile's batched uploads.
+    (changed.len() * 2 <= visible).then_some(changed)
 }
 
 fn changes(bucket: &FillBucket, revision: Revision) -> Option<Vec<usize>> {
@@ -532,8 +583,7 @@ fn build_mesh(
         for polygon in &bucket.polygons[polys.clone()] {
             // Buffered copies in adjacent tiles have no surface here. In
             // particular, do not upload their contact bands a second time.
-            let [x0, y0, x1, y1] = polygon.bounds.map(f64::from);
-            if x1 < 0. || y1 < 0. || x0 > EXTENT || y0 > EXTENT {
+            if outside_tile(polygon) {
                 continue;
             }
             let points = &bucket.points[polygon.points.clone()];
@@ -608,11 +658,33 @@ fn build_mesh(
                 &mut shaper.holes,
                 &mut shaper.scratch,
             );
-            for tri in tris.as_chunks::<3>().0 {
-                profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
-                    let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                    face(facet, roof, normal, false, &mut rows, &mut effects);
-                });
+            // A flat, uncut roof shares one color and height across the
+            // entire triangulation, including the rounded corners.
+            if shape == RoofShape::Flat
+                && !camera.tiled
+                && points.as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v))
+            {
+                let color = rgba(roof, light.factor([0., 0., 1.], 0.), alpha);
+                let z = ((anchor + height) as f32).to_bits();
+                let shadow = light.shadow > 0. && height > 0.;
+                rows.reserve(tris.len());
+                if shadow {
+                    effects.shadows.reserve(tris.len());
+                }
+                for &i in tris {
+                    let [x, y] = points[i as usize].map(|v| (v as f32).to_bits());
+                    rows.push([x, y, z, color]);
+                    if shadow {
+                        effects.shadows.push([x, y, (height as f32).to_bits(), alpha.to_bits()]);
+                    }
+                }
+            } else {
+                for tri in tris.as_chunks::<3>().0 {
+                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
+                        let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
+                        face(facet, roof, normal, false, &mut rows, &mut effects);
+                    });
+                }
             }
             if foot == height {
                 continue;
@@ -628,7 +700,7 @@ fn build_mesh(
                         continue;
                     }
                     if base == 0. && inputs.contacts {
-                        effects.contact(p, q, opacity);
+                        effects.contact(p, q, len, opacity);
                     }
                     if camera.tiled && light.shadow == 0. {
                         continue;
