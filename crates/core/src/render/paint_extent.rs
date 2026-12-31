@@ -1,7 +1,7 @@
 //! Conservative per-layer paint-extent bounds, static capability descriptors, and
 //! feature-state dependency queries used for dirty-region clipping and partial redraws.
 
-use super::{BucketFeature, BucketInputs, Ctx, EXTENT, HostShape, geometry_type, num};
+use super::{BucketFeature, BucketInputs, Ctx, EXTENT, HostShape, geometry_type};
 use crate::LayerType;
 use crate::expression as ex;
 use crate::expression::analysis::Dependencies as D;
@@ -32,41 +32,14 @@ pub(crate) struct LayerPaintSpec {
     pub(crate) query_extra_paint_props: &'static [Paint],
 }
 
-const CIRCLE_SPEC: LayerPaintSpec = LayerPaintSpec {
-    kind: PaintExtentKind::Circle,
-    translate_prefix: "circle",
-    sort_key: Layout::CircleSortKey,
-    size_paint_props: &[Paint::CircleRadius, Paint::CircleStrokeWidth],
-    size_layout_props: &[],
-    query_extra_paint_props: &[],
-};
-
-const FILL_SPEC: LayerPaintSpec = LayerPaintSpec {
-    kind: PaintExtentKind::Fill,
-    translate_prefix: "fill",
-    sort_key: Layout::FillSortKey,
-    size_paint_props: &[],
-    size_layout_props: &[],
-    query_extra_paint_props: &[Paint::FillPattern],
-};
-
-const LINE_SPEC: LayerPaintSpec = LayerPaintSpec {
-    kind: PaintExtentKind::Line,
-    translate_prefix: "line",
-    sort_key: Layout::LineSortKey,
-    size_paint_props: &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur],
-    size_layout_props: &[Layout::LineJoin, Layout::LineMiterLimit, Layout::LineRoundLimit],
-    query_extra_paint_props: &[],
-};
-
 impl LayerPaintSpec {
     /// Static descriptor for `ty`, regardless of per-layer property exclusions.
     #[inline]
     pub(crate) const fn for_type(ty: &LayerType) -> Option<&'static Self> {
         match ty {
-            LayerType::Circle => Some(&CIRCLE_SPEC),
-            LayerType::Fill => Some(&FILL_SPEC),
-            LayerType::Line => Some(&LINE_SPEC),
+            LayerType::Circle => Some(&super::circle::PAINT_SPEC),
+            LayerType::Fill => Some(&super::fill::PAINT_SPEC),
+            LayerType::Line => Some(&super::line::PAINT_SPEC),
             _ => None,
         }
     }
@@ -76,7 +49,7 @@ impl LayerPaintSpec {
     #[inline]
     pub(crate) fn for_dirty_extent(layer: &Layer) -> Option<&'static Self> {
         let spec = Self::for_type(layer.layer_type())?;
-        if spec.kind == PaintExtentKind::Fill && layer.paint_properties().is_set(Paint::FillRoundedCornerDistance) {
+        if spec.kind == PaintExtentKind::Fill && super::fill::rounding(layer).is_some() {
             return None;
         }
         Some(spec)
@@ -108,76 +81,15 @@ impl LayerPaintSpec {
     fn evaluate_pad_px(
         &self,
         dpr: f64,
-        mut paint: impl FnMut(Paint) -> ex::Value,
-        mut layout: impl FnMut(Layout) -> ex::Value,
+        paint: impl FnMut(Paint) -> ex::Value,
+        layout: impl FnMut(Layout) -> ex::Value,
     ) -> Option<f64> {
         match self.kind {
-            PaintExtentKind::Circle => {
-                circle_paint_pad_px(num(&paint(Paint::CircleRadius)), num(&paint(Paint::CircleStrokeWidth)), dpr)
-            }
-            PaintExtentKind::Fill => Some(FILL_PAINT_PAD_PX),
-            PaintExtentKind::Line => {
-                let width = num(&paint(Paint::LineWidth));
-                let gap = num(&paint(Paint::LineGapWidth));
-                let offset = num(&paint(Paint::LineOffset));
-                let blur = num(&paint(Paint::LineBlur));
-                let join = layout(Layout::LineJoin);
-                let miter = num(&layout(Layout::LineMiterLimit));
-                let round = num(&layout(Layout::LineRoundLimit));
-                line_paint_pad_px(width, gap, offset, blur, join.as_str(), miter, round, dpr)
-            }
+            PaintExtentKind::Circle => super::circle::evaluate_pad_px(dpr, paint),
+            PaintExtentKind::Fill => Some(super::fill::PAD_PX),
+            PaintExtentKind::Line => super::line::evaluate_pad_px(dpr, paint, layout),
         }
     }
-}
-
-/// Conservative physical-pixel padding beyond raw feature geometry for a circle layer's
-/// painted output (radius + stroke width + subpixel/AA margin).
-pub(crate) fn circle_paint_pad_px(radius: f64, stroke_width: f64, dpr: f64) -> Option<f64> {
-    if !(radius >= 0.0 && stroke_width >= 0.0 && (radius + stroke_width).is_finite() && dpr.is_finite() && dpr > 0.0) {
-        return None;
-    }
-    Some((radius + stroke_width) * dpr + 2.0)
-}
-
-/// Conservative physical-pixel padding for a fill layer's painted output (interior + 1px AA outline).
-pub(crate) const FILL_PAINT_PAD_PX: f64 = 2.0;
-
-/// Conservative physical-pixel padding for a line layer's painted output.
-///
-/// Separate from picking (`query::LayerIndex`), which clips to the buffered centerline and omits
-/// miter spikes, blur, and antialias outlines. Matches `line.rs` extrusion bounds:
-/// - `outset = gap/2 + width * (if gap > 0 { 1 } else { 0.5 }) + 0.5 / dpr`
-/// - join extrusion is bounded by `miter_limit.max(2.05)` (miter/bevel) or `round_limit.max(2.05)`
-///   (round), which also covers `i8` extrusion quantization (`128 / 63 ≈ 2.032`) and square caps (`√2`)
-/// - offset extrusion is bounded by `|offset| * 2.05` (`MAX_OFFSET_MITER_LENGTH = 2.0`)
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn line_paint_pad_px(
-    width: f64,
-    gap: f64,
-    offset: f64,
-    blur: f64,
-    join: Option<&str>,
-    miter_limit: f64,
-    round_limit: f64,
-    dpr: f64,
-) -> Option<f64> {
-    if ![width, gap, offset, blur, miter_limit, round_limit, dpr].iter().all(|v| v.is_finite())
-        || width < 0.0
-        || gap < 0.0
-        || blur < 0.0
-        || !(dpr > 0.0)
-    {
-        return None;
-    }
-    let half_stroke = if gap > 0.0 { gap * 0.5 + width } else { width * 0.5 };
-    let outset = half_stroke + 0.5 / dpr;
-    let join_scale = match join {
-        Some("miter") | Some("bevel") => miter_limit.max(2.05),
-        Some("round") => round_limit.max(2.05),
-        _ => miter_limit.max(round_limit).max(2.05),
-    };
-    let pad = (outset * join_scale + offset.abs() * 2.05 + blur) * dpr + 2.5;
-    pad.is_finite().then_some(pad)
 }
 
 /// Conservative feature-constant paint padding `(pad_px, translate_world)` for a style layer.
@@ -211,7 +123,7 @@ pub(crate) fn layer_size_depends_on_feature_state(layer: &Layer) -> bool {
 }
 
 /// Whether `feature-state` can change what queries find in `layer`: the size of its shapes, or
-/// whether a fill's pattern resolves (`query_fill` leaves out polygons without their image).
+/// whether a fill's pattern resolves (`fill::query` leaves out polygons without their image).
 pub(crate) fn layer_queries_depend_on_feature_state(layer: &Layer) -> bool {
     LayerPaintSpec::for_type(layer.layer_type()).is_some_and(|spec| spec.queries_depend_on_feature_state(layer))
 }

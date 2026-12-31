@@ -7,9 +7,55 @@ use crate::Error;
 use crate::render::{
     changes::ChangeLog,
     dummy_tile,
-    gpu::{GRADIENT_PLAN, HeldTile, Mesh, RampKey, Repeat, Shade, Shapes, Shared, TileShapes, tile_shapes},
+    gpu::{
+        Channel, GRADIENT_PLAN, HeldTile, Keys, Mesh, RampKey, Repeat, Shade, Shapes, Shared, TileShapes, tile_shapes,
+    },
 };
 use crate::tile::RenderTile;
+
+/// The vertex layout and paint channels must agree on patterns, gradients and dashes.
+/// A pattern replaces both the gradient and the dash array.
+struct LineTextures {
+    pattern: bool,
+    gradient: bool,
+    dashed: bool,
+    per_feature_dashes: bool,
+}
+
+impl LineTextures {
+    fn new(layer: &Layer) -> Self {
+        let props = layer.paint_properties();
+        let pattern = props.is_set(Paint::LinePattern);
+        let gradient = !pattern && props.is_set(Paint::LineGradient);
+        let dashed = !pattern && props.is_set(Paint::LineDasharray);
+        let per_feature_dashes = dashed && !layer.paint(Paint::LineDasharray).is_feature_constant();
+        Self { pattern, gradient, dashed, per_feature_dashes }
+    }
+}
+
+pub(in crate::render) fn channels(layer: &Layer) -> &'static [Keys] {
+    const LINE: &[Keys] = &[
+        (Channel::Color, &[Paint::LineOpacity, Paint::LineColor]),
+        (Channel::Stroke, &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]),
+        (Channel::DashWidth, &[Paint::LineWidth]),
+    ];
+    const DASHES: &[Keys] = &[LINE[0], LINE[1], (Channel::Dash, &[Paint::LineWidth, Paint::LineDasharray])];
+    const LINE_PATTERN: &[Keys] = &[(Channel::Image, &[Paint::LineOpacity, Paint::LinePattern]), LINE[1], LINE[2]];
+    const GRADIENT: &[Keys] = &[(Channel::Opacity, &[Paint::LineOpacity]), LINE[1], LINE[2]];
+    const GRADIENT_DASHES: &[Keys] = &[GRADIENT[0], LINE[1], DASHES[2]];
+    let LineTextures { pattern, gradient, dashed, per_feature_dashes } = LineTextures::new(layer);
+    if pattern {
+        LINE_PATTERN
+    } else if gradient {
+        if per_feature_dashes { GRADIENT_DASHES } else { GRADIENT }
+    } else if per_feature_dashes {
+        DASHES
+    } else if dashed {
+        LINE
+    } else {
+        &LINE[..2]
+    }
+}
 
 /// What the shader needs of `[width, gap, offset, blur]`.
 pub(crate) fn stroke([width, gap, offset, blur]: [f64; 4], pixel_ratio: f64) -> Shade {
@@ -187,7 +233,7 @@ fn shared_dash(layer: &Layer, ctx: &Ctx, shared: &Shared) -> [f32; 3] {
 
 /// The lines of `layer` and how they differ from what is `held`, or why the prototype cannot
 /// reproduce them. `max_zooms` are those of the source and of the map.
-pub(crate) fn gpu_lines<'a>(
+pub(crate) fn prepare<'a>(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
@@ -202,9 +248,7 @@ pub(crate) fn gpu_lines<'a>(
         bucket.ensure_tessellated(layer, ctx, &tf.tile);
         Some(bucket).filter(|bucket| !bucket.is_empty())
     };
-    let set = |key| layer.paint_properties().is_set(key);
-    let (pattern, gradient) = (set(Paint::LinePattern), !set(Paint::LinePattern) && set(Paint::LineGradient));
-    let dashed = !pattern && set(Paint::LineDasharray);
+    let LineTextures { pattern, gradient, dashed, per_feature_dashes } = LineTextures::new(layer);
     if !pattern && !gradient && !dashed {
         return tile_shapes(layer, ctx, tiles, clip, shared, held, bucket);
     }
@@ -220,8 +264,8 @@ pub(crate) fn gpu_lines<'a>(
     } else {
         tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| bucket(tf).map(|lines| Rc::new(Dashed(lines))))?
     };
-    let own = dashed && !layer.paint(Paint::LineDasharray).is_feature_constant();
-    let dash = if own { None } else { Some(if dashed { shared_dash(layer, ctx, shared) } else { [0.; 3] }) };
+    let dash =
+        if per_feature_dashes { None } else { Some(if dashed { shared_dash(layer, ctx, shared) } else { [0.; 3] }) };
     let mut ramps = ramps.into_inner();
     for shapes in &mut shapes {
         let gradient = ramps.remove(&shapes.tile).map(|(clips, width)| {

@@ -498,7 +498,7 @@ impl Smoothstep {
     }
 }
 
-/// `draw_circle`'s shader, per lane.
+/// `circle::draw`'s shader, per lane.
 pub struct Circle {
     one: v128,
     aa_blur: v128,
@@ -571,7 +571,7 @@ pub fn min(a: v128, b: v128) -> v128 {
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-/// `draw_line`'s shader without dashes, pattern or gradient, per lane: `v` is (round, up).
+/// `line::draw`'s shader without dashes, pattern or gradient, per lane: `v` is (round, up).
 pub struct Line {
     outset: v128,
     inset: v128,

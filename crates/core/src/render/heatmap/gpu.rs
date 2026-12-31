@@ -2,42 +2,22 @@
 use super::*;
 use crate::Error;
 use crate::render::{
-    bucket::BucketFeature,
-    changes::ChangeLog,
-    circle::gpu::CircleBucket,
-    gpu::{HeldTile, Mesh, Shapes, Shared, TileShapes, tile_shapes},
+    gpu::{Channel, HeldTile, Keys, Shared, TileShapes, tile_shapes},
+    point_bucket::{PointBucket, PointLayer},
 };
 use crate::tile::RenderTile;
-use std::rc::Rc;
 
-/// The points of a tile, each with a kernel instead of a circle.
-struct Kernels(Rc<CircleBucket>);
+pub(in crate::render) const CHANNELS: &[Keys] = &[(Channel::Kernel, &[Paint::HeatmapWeight, Paint::HeatmapRadius])];
 
-impl Shapes for Kernels {
+pub(in crate::render) struct Heatmap;
+
+impl PointLayer for Heatmap {
     const KIND: &'static str = "kernel";
     const LAYER: &'static str = "heatmap";
-    const STRIDE: usize = CircleBucket::STRIDE;
-    const CLEARS: bool = true;
-    const INDEXED: bool = false;
-    const CLIPPED: bool = false;
-    type Scratch = ();
-
-    fn slots(&self) -> usize {
-        self.0.slots()
-    }
-
-    fn feature(&self, slot: usize) -> &BucketFeature {
-        self.0.feature(slot)
-    }
-
-    fn log(&self) -> &ChangeLog<usize> {
-        self.0.log()
-    }
-
-    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, scratch: &mut ()) {
-        self.0.add(slot, base, mesh, scratch);
-    }
+    const SORT_KEY: Option<&'static str> = None;
 }
+
+pub(in crate::render) type HeatmapBucket = PointBucket<Heatmap>;
 
 /// How a heatmap turns the density of its kernels into colors.
 pub(crate) struct Heat {
@@ -60,9 +40,7 @@ pub(crate) fn gpu_heatmap<'a>(
     if opacity == 0. || clip[2] < 4 || clip[3] < 4 {
         return Ok(None);
     }
-    let shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
-        CircleBucket::with_points(layer, ctx, tf).map(|bucket| Rc::new(Kernels(bucket)))
-    })?;
+    let shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| HeatmapBucket::with_points(layer, ctx, tf))?;
     let ramp = color_ramp(layer, ctx);
     if shapes.is_empty() && ramp[0] == [0.; 4] {
         return Ok(None);

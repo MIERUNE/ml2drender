@@ -3,6 +3,8 @@
 //! Compares revisions instead of geometry: only features that changed since the last frame are
 //! read from the CPU bucket and converted. A layer's paint is split into channels, so that an edit
 //! of one neither evaluates nor sends the others, and none of them moves a vertex.
+pub(crate) mod picture;
+
 use super::changes::{ChangeLog, Changes, Revision};
 use super::*;
 use crate::Error;
@@ -79,49 +81,15 @@ impl Channel {
     }
 }
 
-type Keys = (Channel, &'static [Paint]);
+pub(super) type Keys = (Channel, &'static [Paint]);
 
-const CIRCLE: &[Keys] = &[
-    (Channel::Faint, &[Paint::CircleOpacity, Paint::CircleColor]),
-    (Channel::Disk, &[Paint::CircleRadius, Paint::CircleStrokeWidth, Paint::CircleBlur]),
-    (Channel::Faint, &[Paint::CircleStrokeOpacity, Paint::CircleStrokeColor]),
-];
-
-/// The paint of a layer, by channel. A fill has a second color only if its outline has its own, and a
-/// circle only if it can have a stroke.
-fn channels(layer: &Layer) -> &'static [Keys] {
-    const FILL: &[Keys] = &[
-        (Channel::Color, &[Paint::FillOpacity, Paint::FillColor]),
-        (Channel::Color, &[Paint::FillOpacity, Paint::FillOutlineColor]),
-    ];
-    const LINE: &[Keys] = &[
-        (Channel::Color, &[Paint::LineOpacity, Paint::LineColor]),
-        (Channel::Stroke, &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]),
-        (Channel::DashWidth, &[Paint::LineWidth]),
-    ];
-    const FILL_PATTERN: &[Keys] = &[FILL[0], (Channel::Image, &[Paint::FillOpacity, Paint::FillPattern])];
-    const OUTLINED_PATTERN: &[Keys] = &[FILL[0], FILL[1], FILL_PATTERN[1]];
-    const DASHES: &[Keys] = &[LINE[0], LINE[1], (Channel::Dash, &[Paint::LineWidth, Paint::LineDasharray])];
-    const LINE_PATTERN: &[Keys] = &[(Channel::Image, &[Paint::LineOpacity, Paint::LinePattern]), LINE[1], LINE[2]];
-    const GRADIENT: &[Keys] = &[(Channel::Opacity, &[Paint::LineOpacity]), LINE[1], LINE[2]];
-    const GRADIENT_DASHES: &[Keys] = &[GRADIENT[0], LINE[1], DASHES[2]];
-    let set = |key| layer.paint_properties().is_set(key);
-    let own_dashes = || set(Paint::LineDasharray) && !layer.paint(Paint::LineDasharray).is_feature_constant();
-    const HEATMAP: &[Keys] = &[(Channel::Kernel, &[Paint::HeatmapWeight, Paint::HeatmapRadius])];
+/// Plan invalidation and tile preparation use the same channel order.
+fn channels(layer: &Layer, ctx: Option<&Ctx>) -> &'static [Keys] {
     match layer.layer_type() {
-        LayerType::Heatmap => HEATMAP,
-        LayerType::Circle if set(Paint::CircleStrokeWidth) => CIRCLE,
-        LayerType::Circle => &CIRCLE[..2],
-        LayerType::Fill if set(Paint::FillPattern) && set(Paint::FillOutlineColor) => OUTLINED_PATTERN,
-        LayerType::Fill if set(Paint::FillPattern) => FILL_PATTERN,
-        LayerType::Fill if set(Paint::FillOutlineColor) => FILL,
-        LayerType::Fill => &FILL[..1],
-        LayerType::Line if set(Paint::LinePattern) => LINE_PATTERN,
-        LayerType::Line if set(Paint::LineGradient) && own_dashes() => GRADIENT_DASHES,
-        LayerType::Line if set(Paint::LineGradient) => GRADIENT,
-        LayerType::Line if own_dashes() => DASHES,
-        LayerType::Line if set(Paint::LineDasharray) => LINE,
-        LayerType::Line => &LINE[..2],
+        LayerType::Heatmap => heatmap::gpu::CHANNELS,
+        LayerType::Circle => circle::gpu::channels(layer, ctx),
+        LayerType::Fill => fill::gpu::channels(layer),
+        LayerType::Line => line::gpu::channels(layer),
         _ => &[],
     }
 }
@@ -136,12 +104,13 @@ pub(crate) fn unedited_plans<'a>(
 ) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 4] {
     let mut plans = std::mem::take(&mut layer.gpu_plans);
     // An unused channel would not notice the edits that concern it.
-    plans[channels(layer).len()..GRADIENT_PLAN].iter_mut().for_each(|plan| drop(plan.take()));
+    let channels = channels(layer, None);
+    plans[channels.len()..GRADIENT_PLAN].iter_mut().for_each(|plan| drop(plan.take()));
     for name in changed {
         if name == Paint::LineGradient.name() {
             plans[GRADIENT_PLAN].take();
         }
-        for (plan, (_, keys)) in plans.iter_mut().zip(channels(layer)) {
+        for (plan, (_, keys)) in plans.iter_mut().zip(channels) {
             if keys.iter().any(|key| key.name() == name) {
                 plan.take();
             }
@@ -797,7 +766,7 @@ impl<'a, 's> Painter<'a, 's> {
                     .map_err(failed)?;
                 let [width, gap, offset, blur] = &self.numbers;
                 let shade =
-                    |i: usize| line::stroke([width[i][0], gap[i][0], offset[i][0], blur[i][0]], self.pixel_ratio);
+                    |i: usize| line::gpu::stroke([width[i][0], gap[i][0], offset[i][0], blur[i][0]], self.pixel_ratio);
                 Ok((0..count).map(shade).collect())
             }
         }
@@ -880,7 +849,7 @@ impl Channel {
                 let opacity = num(&row[0]);
                 if self.min_opacity().is_some_and(|least| opacity < least) { [0.; 4] } else { color(&row[1], opacity) }
             }
-            Self::Stroke => line::stroke([0, 1, 2, 3].map(|i| num(&row[i])), pixel_ratio),
+            Self::Stroke => line::gpu::stroke([0, 1, 2, 3].map(|i| num(&row[i])), pixel_ratio),
             Self::Disk => circle::gpu::disk([0, 1, 2].map(|i| num(&row[i])), pixel_ratio),
             Self::Opacity => [Some(num(&row[0])).filter(|o| *o >= MIN_OPACITY).unwrap_or(0.) as f32, 0., 0., 0.],
             Self::Image | Self::Dash => unreachable!("needs the sheet"),
@@ -926,14 +895,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let floor_env = ctx.eval_environment(ctx.transform.zoom.floor()).with_image_lookup(&lookup);
     let env_of = |channel| if matches!(channel, Channel::DashWidth | Channel::Dash) { &floor_env } else { &env };
-    let stroke = [Paint::CircleStrokeWidth, Paint::CircleStrokeColor, Paint::CircleStrokeOpacity];
-    let channels = if *layer.layer_type() == LayerType::Circle
-        && stroke.iter().any(|&key| ctx.has_paint_transition_key(layer.index, key))
-    {
-        CIRCLE
-    } else {
-        channels(layer)
-    };
+    let channels = channels(layer, Some(ctx));
     let mut painters: Vec<_> = channels
         .iter()
         .zip(&layer.gpu_plans)

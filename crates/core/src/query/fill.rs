@@ -1,9 +1,6 @@
-//! Fill coverage in output pixels. Flat views keep the original rings and
-//! warped views keep the outlines or clipped triangles used by the rasterizer.
+//! Store fill rings, boundaries and triangles in the shared feature index.
 
 use super::{Bounds, FeatureIndex, LayerIndex, Point, Shape, tile::overlaps};
-
-type Edge = [Point; 2];
 
 pub(super) struct Polygon {
     pub(super) bounds: Bounds,
@@ -62,44 +59,9 @@ impl LayerIndex {
     }
 }
 
-// Crossings use a half-open ray so that a shared vertex is counted only once.
-// Applying the same parity test to all rings subtracts holes.
-fn contains(edges: &[Edge], [x, y]: Point) -> bool {
-    let mut inside = false;
-    for &[[ax, ay], [bx, by]] in edges {
-        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
-fn ccw(a: Point, b: Point, c: Point) -> bool {
-    (c[1] - a[1]) * (b[0] - a[0]) > (b[1] - a[1]) * (c[0] - a[0])
-}
-
-pub(super) fn crosses(p: Point, q: Point, a: Point, b: Point) -> bool {
-    ccw(p, a, b) != ccw(q, a, b) && ccw(p, q, a) != ccw(p, q, b)
-}
-
-fn intersects(edges: &[Edge], [l, t, r, b]: Bounds) -> bool {
-    if l == r && t == b {
-        return contains(edges, [l, t]);
-    }
-    let corners = [[l, t], [r, t], [r, b], [l, b]];
-    // A box can enclose a polygon, lie inside it, or cross it with no
-    // vertices of either shape in the other.
-    edges.iter().any(|&[[x, y], _]| l <= x && x < r && t <= y && y < b)
-        || corners.iter().any(|&p| contains(edges, p))
-        || corners
-            .iter()
-            .zip(corners.iter().cycle().skip(1))
-            .any(|(&p, &q)| edges.iter().any(|&[a, b]| crosses(p, q, a, b)))
-}
-
 impl Polygon {
     pub(super) fn intersects(&self, layer: &LayerIndex, clip: Bounds, query: Bounds) -> bool {
         let edges = &layer.edges[self.edges.clone()];
-        layer.intersects_tile(self.mask, clip, self.bounds, query, |rect| intersects(edges, rect))
+        layer.intersects_tile(self.mask, clip, self.bounds, query, |rect| crate::render::fill::intersects(edges, rect))
     }
 }

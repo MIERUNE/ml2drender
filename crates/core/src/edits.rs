@@ -7,7 +7,7 @@ use super::{
         style::{Key, LayerChanges},
     },
     hash::{HashMap, HashSet},
-    render::{BucketInputs, atmosphere::Atmosphere},
+    render::{BucketInputs, atmosphere::Atmosphere, fill},
     style,
     transition::{self, PaintChange, PaintTransitions, is_transitionable},
 };
@@ -260,9 +260,6 @@ fn sync_affected_layers(
         };
         let inserted = changes.previous_index(i).is_none();
         let paint_only = changes.is_paint_only(i);
-        let rounded = |layer: &crate::expression::style::Layer| {
-            layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
-        };
         let edited = changes.edited().binary_search(&i).is_ok();
         if !inserted && (edited || old != new) {
             let inputs = bucket_inputs.get_mut(&old).unwrap();
@@ -278,7 +275,8 @@ fn sync_affected_layers(
                         | LayerType::Circle
                         | LayerType::Symbol
                 )
-                || (*spec.layer_type() == LayerType::Fill && (rounded(layer) || rounded(spec)));
+                || (*spec.layer_type() == LayerType::Fill
+                    && (fill::rounding(layer).is_some() || fill::rounding(spec).is_some()));
             inputs.remove(layer);
         }
         if inserted || edited || old != new {

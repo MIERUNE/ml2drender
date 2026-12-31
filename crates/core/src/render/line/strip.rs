@@ -9,7 +9,7 @@ use super::warped::edge_anchored_into;
 use crate::render::line_segment::Blender;
 use crate::render::raster::{self, Mask, Rgba, Target};
 use crate::render::{
-    BENT_MIN, BucketFeature, EXTENT, RotationGrid, SMOOTH_BUFFER, bent, dem, outside_clip_padded, pattern,
+    BENT_MIN, BucketFeature, EXTENT, RotationGrid, SMOOTH_BUFFER, bent, coordinates, outside_clip_padded, pattern,
 };
 use crate::reproject::Warp;
 use crate::sprite::StyleImage;
@@ -595,14 +595,14 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let planet_scale = warp.planet_scale();
         let ws = ctx.transform.world_size;
         let tile_px = ctx.tile_px(&self.tile.tf.tile);
-        let cos_lut = dem::mercator_cos_lat_lut();
+        let cos_lut = coordinates::mercator_cos_lat_lut();
         extruded_x.clear();
         screen.clear();
         screen.extend(b.vertices.iter().map(|v| {
             let w = (self.to_world)(v.pos);
             let [ox, oy] = stroke.extrude(v);
             let my = (w[1] / ws).clamp(0.0, 1.0);
-            let cos_lat = dem::mercator_cos_lat_with(cos_lut, my) as f64;
+            let cos_lat = coordinates::mercator_cos_lat_with(cos_lut, my) as f64;
             let adj = (1.0 - g) + g * (planet_scale / cos_lat.max(1e-6));
             let dx = ox * adj + tr[0];
             let dy = oy * adj + tr[1];

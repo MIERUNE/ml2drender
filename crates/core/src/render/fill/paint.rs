@@ -1,9 +1,43 @@
 //! The paint of a fill layer and of its features.
 
+use crate::expression::style::{Layout, Paint};
+use crate::render::paint_extent::{LayerPaintSpec, PaintExtentKind};
 use crate::render::{
     BucketFeature, Ctx, Layer, MIN_OPACITY, PaintScan, Pass, Rgba, TileFeatures, Value, color, dummy_tile, num,
     pattern, raster,
 };
+
+pub(in crate::render) const PAINT_SPEC: LayerPaintSpec = LayerPaintSpec {
+    kind: PaintExtentKind::Fill,
+    translate_prefix: "fill",
+    sort_key: Layout::FillSortKey,
+    size_paint_props: &[],
+    size_layout_props: &[],
+    query_extra_paint_props: &[Paint::FillPattern],
+};
+
+/// Conservative physical-pixel padding for a fill layer's painted output (interior + 1px AA outline).
+pub(in crate::render) const PAD_PX: f64 = 2.0;
+
+/// Rounding is a paint property that changes the cached polygon geometry.
+pub(crate) fn rounding(layer: &crate::expression::style::Layer) -> Option<&crate::expression::PropertyValue> {
+    layer
+        .paint_properties()
+        .is_set(Paint::FillRoundedCornerDistance)
+        .then(|| layer.paint(Paint::FillRoundedCornerDistance))
+}
+
+/// Only a direct pan anchors the outline tie break to the gesture.
+pub(crate) fn can_scroll(layer: &Layer, ctx: &crate::expression::EvalContext, direct: bool, progressive: bool) -> bool {
+    if rounding(layer).is_some() || (!direct && layer.paint_properties().is_set(Paint::FillPattern)) {
+        return false;
+    }
+    if progressive && !direct {
+        let aa = layer.paint(Paint::FillAntialias);
+        return aa.is_constant() && !aa.evaluate(ctx).is_truthy();
+    }
+    true
+}
 
 /// How a fill feature is painted: plain color, or an image pattern (optionally SDF, tinted
 /// with the fill color).
@@ -54,7 +88,7 @@ pub(super) struct FeatureFill<'a> {
     pub(super) draws_interior: bool,
 }
 
-/// Layer-wide paint state shared across all tiles in a `draw_fill` call.
+/// Layer-wide paint state shared across all tiles in a `cpu::draw` call.
 pub(super) struct FillLayerPaint<'a> {
     pub(super) transitioning: bool,
     pub(super) has_outline_color: bool,
@@ -71,7 +105,6 @@ pub(super) struct FillLayerPaint<'a> {
 
 impl<'a> FillLayerPaint<'a> {
     pub(super) fn new(layer: &'a Layer, ctx: &'a Ctx, tiles: &[TileFeatures], pass: Pass) -> Option<Self> {
-        use crate::expression::style::Paint;
         let transitioning = ctx.has_paint_transition(layer.index);
         let has_outline_color = !ctx.is_paint_transition_unset(layer.index, Paint::FillOutlineColor)
             && (layer.paint_properties().is_set(Paint::FillOutlineColor)
@@ -114,10 +147,7 @@ impl<'a> FillLayerPaint<'a> {
                 has_outline_color.then(|| color(&ctx.paint(layer, Paint::FillOutlineColor, None, &dummy), opacity));
             (opacity, fill_color, None, outline_color)
         });
-        let rounding = layer
-            .paint_properties()
-            .is_set(Paint::FillRoundedCornerDistance)
-            .then(|| layer.paint(Paint::FillRoundedCornerDistance));
+        let rounding = rounding(layer);
         Some(Self {
             transitioning,
             has_outline_color,
@@ -142,7 +172,6 @@ impl<'a> FillLayerPaint<'a> {
         fill_scan: &mut Option<PaintScan<'_>>,
         pass: Pass,
     ) -> Option<FeatureFill<'a>> {
-        use crate::expression::style::Paint;
         let (opacity, fill_color, tint_color, outline_color) = if let Some(values) = self.shared_values {
             values
         } else if let Some(scan) = fill_scan.as_mut() {

@@ -2,7 +2,7 @@
 //! framebuffer (`ONE, ONE` blending, half-float storage), then upsampled with LINEAR filtering
 //! through the `heatmap-color` ramp.
 
-use super::dem::ramp_texel;
+use super::ramp_texel;
 use super::raster::{self, BitSet, Rgba, Target};
 use super::{Ctx, EXTENT, TileFeatures, num};
 use crate::expression::style::Paint;
