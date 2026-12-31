@@ -3,20 +3,17 @@ use super::*;
 use crate::Error;
 use crate::render::{
     gpu::{Channel, HeldTile, Keys, Shade, Shared, TileShapes, tile_shapes},
-    point_bucket::{PointBucket, PointLayer},
+    point_bucket::{PointBucket, PointLayer, Points},
 };
 use crate::tile::RenderTile;
 use ex::style::Paint;
 
-pub(in crate::render) struct Circle;
+struct Circle;
 
 impl PointLayer for Circle {
     const KIND: &'static str = "point";
     const LAYER: &'static str = "circle";
-    const SORT_KEY: Option<&'static str> = Some(super::SORT_KEY);
 }
-
-pub(in crate::render) type CircleBucket = PointBucket<Circle>;
 
 const CIRCLE: &[Keys] = &[
     (Channel::Faint, &[Paint::CircleOpacity, Paint::CircleColor]),
@@ -69,8 +66,11 @@ pub(crate) fn prepare<'a>(
     if sort_across_tiles(layer, tiles) {
         return Ok(Prepared::Pixels(in_pixels(layer, ctx, tiles, clip, index)));
     }
-    tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| CircleBucket::with_points(layer, ctx, tf))
-        .map(Prepared::Tiles)
+    tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
+        let bucket = PointBucket::of(layer, ctx, tf, Some(SORT_KEY));
+        (!bucket.is_empty()).then(|| Rc::new(Points(bucket, Circle)))
+    })
+    .map(Prepared::Tiles)
 }
 
 /// One instance per point. Queries keep the original f64 positions.

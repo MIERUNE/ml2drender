@@ -911,7 +911,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     clip: [usize; 4],
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
-    bucket: impl Fn(&TileFeatures) -> Option<Rc<S>>,
+    mut bucket: impl FnMut(&TileFeatures) -> Option<Rc<S>>,
 ) -> Result<Vec<TileShapes>, Error> {
     let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id())));
     let names = ctx.images.names();
