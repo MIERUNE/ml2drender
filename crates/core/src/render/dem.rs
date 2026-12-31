@@ -1216,6 +1216,7 @@ mod simd {
         pub el_l: v128,
         pub el_r: v128,
         pub span: v128,
+        pub index: v128,
         pub base: [v128; 4],
         pub end: [v128; 4],
     }
@@ -1248,6 +1249,7 @@ mod simd {
                         el_l: f(a),
                         el_r: f(b),
                         span: f(b - a),
+                        index: f(idx as f32),
                         base: color_vec(ca),
                         end: color_vec(cb),
                     }
@@ -1346,8 +1348,13 @@ impl ColorRamp {
     }
 
     #[cfg(simd)]
-    #[inline]
-    fn shade_el4(&self, el: crate::render::v128::v128, last: &mut usize, k: &super::x4::K) -> super::x4::Shaded {
+    #[inline(always)]
+    fn shade_el4<const OPAQUE: bool>(
+        &self,
+        el: crate::render::v128::v128,
+        last: &mut usize,
+        k: &super::x4::K,
+    ) -> super::x4::Shaded {
         use super::x4;
         use crate::render::v128::*;
         let s = &self.simd;
@@ -1386,20 +1393,27 @@ impl ColorRamp {
             *last = idx;
             // Match lookup's normalized texture coordinates and interpolate before
             // scaling to bytes. Folding the rounding bias into a stop loses a ULP.
-            let n = f32x4_splat(self.elevations.len() as f32);
-            let l = f32x4_splat(idx as f32);
+            let count = self.elevations.len();
+            let l = iv.index;
             let half = f32x4_splat(0.5);
             let ratio = f32x4_div(f32x4_sub(el, iv.el_l), iv.span);
-            let x = f32x4_div(f32x4_add(f32x4_add(l, ratio), half), n);
-            let t = f32x4_sub(f32x4_mul(x, n), half);
-            if !u32x4_all_true(v128_and(f32x4_ge(t, l), f32x4_lt(t, f32x4_add(l, k.one)))) {
+            let pos = f32x4_add(f32x4_add(l, ratio), half);
+            // Scaling by a power of two and back is exact for these texel centers.
+            let texel = if count.is_power_of_two() {
+                pos
+            } else {
+                let n = f32x4_splat(count as f32);
+                f32x4_mul(f32x4_div(pos, n), n)
+            };
+            let t = f32x4_sub(texel, half);
+            if !u32x4_all_true(v128_and(f32x4_ge(t, l), f32x4_le(t, f32x4_add(l, k.one)))) {
                 return self.shade_mixed4(el, k);
             }
             let frac = f32x4_sub(t, l);
             let g = f32x4_sub(k.one, frac);
             let c = std::array::from_fn(|i| {
                 let value = f32x4_add(f32x4_mul(iv.base[i], g), f32x4_mul(iv.end[i], frac));
-                f32x4_mul(value, s.opacity)
+                if OPAQUE { value } else { f32x4_mul(value, s.opacity) }
             });
             return x4::Shaded { c, draw: k.all_ones, uniform: None };
         }
@@ -1419,7 +1433,7 @@ impl ColorRamp {
         k: &super::x4::K,
     ) {
         use super::x4;
-        let shaded = self.shade_el4(el, last, k);
+        let shaded = self.shade_el4::<true>(el, last, k);
         if let Some(px) = shaded.uniform {
             t.px[i..i + 4].fill(px);
         } else {
@@ -1510,7 +1524,7 @@ impl ColorRamp {
                             f32x4_add(f32x4_add(f32x4_mul(px[0], u0), f32x4_mul(px[1], u1)), f32x4_mul(px[2], u2)),
                             u3,
                         );
-                        let s = self.shade_el4(el, row_last, k);
+                        let s = self.shade_el4::<false>(el, row_last, k);
                         let all_keep = u32x4_all_true(keep);
                         match s.uniform {
                             Some(px) if all_keep => t.px[i..i + 4].fill(px),
@@ -1552,7 +1566,7 @@ impl ColorRamp {
                         if all_opaque && u32x4_all_true(keep) {
                             self.store_opaque_el4(t, i, el, &mut row_last, bias, k);
                         } else {
-                            let s = self.shade_el4(el, &mut row_last, k);
+                            let s = self.shade_el4::<false>(el, &mut row_last, k);
                             x4::blend(t, i, s.c, keep);
                         }
                     }
@@ -1736,7 +1750,7 @@ pub fn draw_color_relief_tile(
             let px = x4::sample_pixels_raw::<3>((&dem.data, dem.stride, dem.stride, ramp.filter), u_coord, v_coord, k);
             let el =
                 f32x4_sub(f32x4_add(f32x4_add(f32x4_mul(px[0], u0), f32x4_mul(px[1], u1)), f32x4_mul(px[2], u2)), u3);
-            ramp.shade_el4(el, &mut last, k)
+            ramp.shade_el4::<false>(el, &mut last, k)
         };
         let (pts, uv) = quad_geometry(ctx, tile);
         let (a, b) = ([1, 0, 2], [1, 2, 3]);
@@ -2091,7 +2105,7 @@ pub fn draw_direct_color_relief<'a>(
                     let u = dem.unpack;
                     let part = |i: usize| f32x4_mul(px[i], f(u[i]));
                     let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
-                    let s = ramp.shade_el4(el, &mut last, &k_simd);
+                    let s = ramp.shade_el4::<false>(el, &mut last, &k_simd);
                     let i = row_base + col;
                     if let Some(px) = s.uniform
                         && (!dst.cull
@@ -2126,22 +2140,36 @@ mod tests {
     #[test]
     fn opaque_ramp_rounds_after_interpolation() {
         use crate::render::{v128::*, x4};
-        let elevations = vec![0., 10., 30.];
-        let colors = vec![[1, 255, 11, 255], [0, 0, 100, 255], [255, 255, 0, 255]];
-        let ramp = ColorRamp {
-            simd: simd::ColorRampSimd::new(&elevations, &colors, 1.),
-            elevations,
-            colors,
-            opacity: 1.,
-            filter: Filter::Linear,
-        };
-        let mut target = Target::new(4, 1);
-        let mut last = 0;
-        let k = x4::K::new();
-        for els in [[5_f32.next_down(), 5., 5_f32.next_up(), 9.], [11., 19., 20., 27.], [0., 5., 20., 30.]] {
-            let [a, b, c, d] = els;
-            ramp.store_opaque_el4(&mut target, 0, f32x4(a, b, c, d), &mut last, f32x4_splat(0.5_f32.next_down()), &k);
-            assert_eq!(target.px, els.map(|el| raster::opaque_pixel(ramp.interpolate(el)).unwrap()));
+        for n in [3, 4] {
+            let elevations = [0., 10., 30., 40.][..n].to_vec();
+            let colors = [[1, 255, 11, 255], [0, 0, 100, 255], [255, 255, 0, 255], [60, 20, 0, 255]][..n].to_vec();
+            let ramp = ColorRamp {
+                simd: simd::ColorRampSimd::new(&elevations, &colors, 1.),
+                elevations,
+                colors,
+                opacity: 1.,
+                filter: Filter::Linear,
+            };
+            let mut target = Target::new(4, 1);
+            let mut last = 0;
+            let k = x4::K::new();
+            for els in [
+                [5_f32.next_down(), 5., 5_f32.next_up(), 9.],
+                [11., 19., 20., 27.],
+                [0., 5., 20., 30.],
+                [30., 31., 35., 40_f32.next_down()],
+            ] {
+                let [a, b, c, d] = els;
+                ramp.store_opaque_el4(
+                    &mut target,
+                    0,
+                    f32x4(a, b, c, d),
+                    &mut last,
+                    f32x4_splat(0.5_f32.next_down()),
+                    &k,
+                );
+                assert_eq!(target.px, els.map(|el| raster::opaque_pixel(ramp.interpolate(el)).unwrap()));
+            }
         }
     }
 
