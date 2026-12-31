@@ -1,18 +1,16 @@
 //! Symbol bucket data structures, size curves, quad arena and resolved layout modes.
 
 use std::hash::{Hash, Hasher};
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::rc::Rc;
-#[cfg(feature = "scene-capture")]
 use std::sync::Arc;
 
 use crate::hash::FxHasher;
 
 use super::super::anchors::P;
 use super::super::shaping::{Tex, WritingMode};
-use super::glyphs::{FeatureIcon, FeatureText};
+use super::glyphs::{FeatureIcon, FeatureText, TextContent};
 use crate::expression::Kind;
-use crate::expression::js::round as js_round;
 use crate::render::{BucketFeature, Ctx, num};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
@@ -169,11 +167,47 @@ impl IconPatch {
     }
 }
 
+/// Quantize a quad coordinate (`to_i16(js_round(v * 32.0))`) inline without cross-crate calls.
+#[inline(always)]
+pub(super) fn pack_i16_x32(v: f64) -> i16 {
+    let scaled = v * 32.0;
+    if !scaled.is_finite() {
+        return 0;
+    }
+    let lower = scaled.floor();
+    let rounded = if scaled - lower >= 0.5 { lower + 1.0 } else { lower };
+    rounded as i64 as i16
+}
+
 impl Quad {
+    #[inline]
     pub(super) fn pack(corners: [P; 4], tex: Tex, glyph_offset: P, section: usize) -> Self {
         let y = glyph_offset[1];
         Self {
-            corners: corners.map(|o| [to_i16(js_round(o[0] * 32.0)), to_i16(js_round((y + o[1]) * 32.0))]),
+            corners: corners.map(|o| [pack_i16_x32(o[0]), pack_i16_x32(y + o[1])]),
+            tex,
+            glyph_offset_x: glyph_offset[0] as f32,
+            section: section as u32,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn pack_axis_aligned(
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        tex: Tex,
+        glyph_offset: P,
+        section: usize,
+    ) -> Self {
+        let y = glyph_offset[1];
+        let ix1 = pack_i16_x32(x1);
+        let ix2 = pack_i16_x32(x2);
+        let iy1 = pack_i16_x32(y + y1);
+        let iy2 = pack_i16_x32(y + y2);
+        Self {
+            corners: [[ix1, iy1], [ix2, iy1], [ix1, iy2], [ix2, iy2]],
             tex,
             glyph_offset_x: glyph_offset[0] as f32,
             section: section as u32,
@@ -313,14 +347,103 @@ pub struct SymbolInstance {
     pub cells: Option<Arc<crate::scene::CellText>>,
 }
 
+const FLAG_TEXT_HASH: u8 = 1 << 0;
+const FLAG_ICON_HASH: u8 = 1 << 1;
+const FLAG_SORT_KEY: u8 = 1 << 2;
+
 #[derive(Clone)]
 pub struct SymbolFeature {
     pub f: BucketFeature,
     /// Temporary layout paths. Adjacent line labels may merge them.
     pub geometry: Vec<Vec<P>>,
     pub text: Option<FeatureText>,
-    pub(super) icon: Option<FeatureIcon>,
-    pub sort_key: Option<f64>,
+    icon_hash: u64,
+    sort_key: f64,
+    icon_image: Option<Rc<crate::sprite::StyleImage>>,
+    flags: u8,
+}
+
+impl SymbolFeature {
+    pub(super) fn new(f: BucketFeature, text: Option<FeatureText>) -> Self {
+        Self { f, geometry: Vec::new(), text, icon_hash: 0, sort_key: 0.0, icon_image: None, flags: 0 }
+    }
+
+    #[inline]
+    pub(super) fn set_icon(&mut self, icon: Option<FeatureIcon>) {
+        match icon {
+            Some(icon) => {
+                self.icon_hash = icon.hash;
+                self.icon_image = icon.image;
+                self.flags |= FLAG_ICON_HASH;
+            }
+            None => {
+                self.icon_hash = 0;
+                self.icon_image = None;
+                self.flags &= !FLAG_ICON_HASH;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_sort_key(&mut self, key: Option<f64>) {
+        match key {
+            Some(key) => {
+                self.sort_key = key;
+                self.flags |= FLAG_SORT_KEY;
+            }
+            None => {
+                self.sort_key = 0.0;
+                self.flags &= !FLAG_SORT_KEY;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn has_icon(&self) -> bool {
+        self.flags & FLAG_ICON_HASH != 0
+    }
+
+    #[inline]
+    pub(super) fn icon_image(&self) -> Option<&Rc<crate::sprite::StyleImage>> {
+        self.icon_image.as_ref()
+    }
+
+    #[inline]
+    pub(super) fn icon_hash(&self) -> Option<u64> {
+        (self.flags & FLAG_ICON_HASH != 0).then_some(self.icon_hash)
+    }
+
+    #[inline]
+    pub(super) fn sort_key(&self) -> Option<f64> {
+        (self.flags & FLAG_SORT_KEY != 0).then_some(self.sort_key)
+    }
+}
+
+/// Retained label string on [`BucketSymbol`]: 16 bytes (same as `Box<str>`), zero-alloc when
+/// empty, and shares the feature's `Arc<str>` without copying when plain text is retained.
+#[derive(Default, Clone)]
+pub struct BucketText(Option<Arc<str>>);
+
+impl Deref for BucketText {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.0.as_deref().unwrap_or("")
+    }
+}
+
+impl AsRef<str> for BucketText {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self
+    }
+}
+
+impl std::fmt::Display for BucketText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
 }
 
 /// Per-feature metadata retained by a built [`SymbolBucket`] for placement, fade matching, and
@@ -328,39 +451,81 @@ pub struct SymbolFeature {
 pub struct BucketSymbol {
     pub f: BucketFeature,
     /// Concatenated text for cross-tile border tie-breaking (`tiled` views only).
-    pub text: Box<str>,
+    pub text: BucketText,
     /// Per-section `text-color` overrides; empty unless formatted text overrides color.
     pub text_colors: Box<[Option<crate::expression::color::Color>]>,
-    /// Content hashes for stationary fade matching.
-    pub text_hash: Option<u64>,
-    pub icon_hash: Option<u64>,
-    pub sort_key: Option<f64>,
+    /// Content hashes for stationary fade matching (validity tracked in `flags`).
+    text_hash: u64,
+    icon_hash: u64,
+    sort_key: f64,
+    flags: u8,
 }
 
 impl BucketSymbol {
+    #[inline]
+    pub fn text_hash(&self) -> Option<u64> {
+        (self.flags & FLAG_TEXT_HASH != 0).then_some(self.text_hash)
+    }
+
+    #[inline]
+    pub fn icon_hash(&self) -> Option<u64> {
+        (self.flags & FLAG_ICON_HASH != 0).then_some(self.icon_hash)
+    }
+
+    #[inline]
+    pub fn sort_key(&self) -> Option<f64> {
+        (self.flags & FLAG_SORT_KEY != 0).then_some(self.sort_key)
+    }
+
     pub(super) fn from_feature(feature: SymbolFeature, tiled: bool) -> Self {
+        let mut flags = feature.flags & (FLAG_ICON_HASH | FLAG_SORT_KEY);
+        let icon_hash = feature.icon_hash().unwrap_or(0);
+        let sort_key = feature.sort_key().unwrap_or(0.0);
         let (text, text_colors, text_hash) = match feature.text {
-            Some(FeatureText { formatted: t, .. }) => {
+            Some(FeatureText { content: TextContent::Plain(s), .. }) => {
+                let mut hash = FxHasher::default();
+                s.hash(&mut hash);
+                flags |= FLAG_TEXT_HASH;
+                let text = if tiled && !s.is_empty() { BucketText(Some(s)) } else { BucketText(None) };
+                (text, Box::default(), hash.finish())
+            }
+            Some(FeatureText { content: TextContent::Formatted(t), .. }) => {
                 let mut hash = FxHasher::default();
                 for section in &t.sections {
                     section.text.hash(&mut hash);
                 }
+                flags |= FLAG_TEXT_HASH;
                 let text = if tiled {
-                    t.sections.iter().map(|s| s.text.as_str()).collect::<String>().into_boxed_str()
+                    match t.sections.as_slice() {
+                        [] => BucketText(None),
+                        [only] if only.text.is_empty() => BucketText(None),
+                        [only] => BucketText(Some(Arc::from(only.text.as_str()))),
+                        many => {
+                            let len: usize = many.iter().map(|s| s.text.len()).sum();
+                            if len == 0 {
+                                BucketText(None)
+                            } else {
+                                let mut buf = String::with_capacity(len);
+                                for s in many {
+                                    buf.push_str(&s.text);
+                                }
+                                BucketText(Some(Arc::from(buf)))
+                            }
+                        }
+                    }
                 } else {
-                    Box::default()
+                    BucketText(None)
                 };
                 let text_colors = if t.sections.iter().any(|s| s.text_color.is_some()) {
                     t.sections.iter().map(|s| s.text_color).collect()
                 } else {
                     Box::default()
                 };
-                (text, text_colors, Some(hash.finish()))
+                (text, text_colors, hash.finish())
             }
-            None => (Box::default(), Box::default(), None),
+            None => (BucketText(None), Box::default(), 0),
         };
-        let icon_hash = feature.icon.map(|icon| icon.hash);
-        Self { f: feature.f, text, text_colors, text_hash, icon_hash, sort_key: feature.sort_key }
+        Self { f: feature.f, text, text_colors, text_hash, icon_hash, sort_key, flags }
     }
 }
 
