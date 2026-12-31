@@ -801,6 +801,9 @@ const tests = {
     await capture('wallAgain', () => edit('ambient-occlusion-wall-intensity', 1));
     await capture('wallOff', () => edit('ambient-occlusion-wall-intensity', 0));
     await capture('wallOn', () => edit('ambient-occlusion-wall-intensity', 1));
+    await capture('wallNarrow', () => edit('ambient-occlusion-wall-radius', 100));
+    await capture('wallZeroRadius', () => edit('ambient-occlusion-wall-radius', 0));
+    await capture('wallRestored', () => edit('ambient-occlusion-wall-radius', 300));
     await capture('draped', () => core.setGlobalState({ darkness: 0.6 }));
     await capture('noShadow', () => core.setGlobalState({ darkness: 0 }));
     await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));
@@ -826,7 +829,7 @@ const tests = {
     ] };
     const layer = (id: string, height: number, color: string) => ({
       type: 'fill-extrusion', id, source: 's', filter: ['==', ['id'], 1],
-      // Exercise both building pipelines in the shared depth prepass.
+      // Only the higher layer has wall AO in the shared depth prepass.
       paint: { 'fill-extrusion-height': height, 'fill-extrusion-color': color, 'fill-extrusion-opacity': 0.5,
         'fill-extrusion-ambient-occlusion-wall-radius': 20,
         'fill-extrusion-ambient-occlusion-wall-intensity': id === 'high' ? 0.6 : 0 },

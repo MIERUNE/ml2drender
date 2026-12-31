@@ -302,10 +302,16 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.equal(at('gableAgain').hash, at('gabled').hash);
   assert.notEqual(at('rotated').hash, at('gabled').hash);
   assert.notEqual(at('pitch').hash, at('wall').hash);
-  for (const name of ['wallHalf', 'wallAgain'] as const) assert.equal(at(name).bytes, 0);
+  for (const name of ['wall', 'wallHalf', 'wallAgain', 'wallOff', 'wallOn', 'wallNarrow', 'wallZeroRadius', 'wallRestored']) {
+    assert.equal(at(name).bytes, 0, name);
+    assert.deepEqual(at(name).center, at('pitch').center, name);
+  }
   for (const name of ['wall', 'pitch'] as const) assert.notEqual(at('wallHalf').hash, at(name).hash);
-  for (const name of ['wallAgain', 'wallOn'] as const) assert.equal(at(name).hash, at('wall').hash);
+  for (const name of ['wallAgain', 'wallOn', 'wallRestored'] as const) assert.equal(at(name).hash, at('wall').hash);
   assert.equal(at('wallOff').hash, at('pitch').hash);
+  assert.equal(at('wallZeroRadius').hash, at('pitch').hash);
+  assert.notEqual(at('wallNarrow').hash, at('wall').hash);
+  assert.notEqual(at('wallNarrow').hash, at('pitch').hash);
   assert.notEqual(at('wall').hash, at('draped').hash);
   assert.equal(at('wall').hash, at('noShadow').hash);
   assert.deepEqual(at('hidden').center, []);

@@ -54,7 +54,7 @@ try {
       const n = new DataView(frame.bytes.buffer, frame.bytes.byteOffset).getUint32(0, true);
       const { draws, writes } = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4, 4 + n)));
       const uploaded = kind => writes.reduce((sum, w) =>
-        sum + (draws.some(d => d.kind === kind && (d.mesh === w.mesh || d.wall?.mesh === w.mesh)) ? w.length : 0), 0);
+        sum + (draws.some(d => d.mesh === w.mesh && d.kind === kind) ? w.length : 0), 0);
       const triangles = draws.find(d => d.grid)?.pieces.reduce((sum, [, count]) => sum + count / 3, 0);
       gpu.prepare(frame);
       gpu.present();

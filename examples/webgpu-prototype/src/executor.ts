@@ -41,10 +41,9 @@ interface Header {
     sun?: [number, number];
     contacts?: number;
     shadow?: number;
-    /** The colors at full occlusion, and how strong it is. The vertices have those without any. */
-    wall?: { mesh: number; intensity: number };
     ao?: [number, number];
     perspective?: [number, number, number, number];
+    light?: { dir: [number, number, number, number]; ambient: [number, number, number, number]; direct: [number, number, number, number]; gradient: number };
     /** View-relative Mercator origin and sample offsets in device pixels. */
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
     /** The cosine and the sine of the angle by which the tile is turned. */
@@ -243,7 +242,8 @@ const SURFACE = `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
-  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f, wallAo: f32,
+  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
+  lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
@@ -298,12 +298,23 @@ const SHADE_SURFACE = `
 @fragment fn fs(in: Surface) -> @location(0) vec4f { return illuminate(in.color, in.lighting); }
 `;
 const PLANE = TERRAIN + SHADE_SURFACE;
-const INSTANCE = SURFACE + SHADE_SURFACE + `
-// One instance per wall or triangle (see pack_wall). Preserve the exact
-// vertex order even for MSAA. A lone triangle has a degenerate second half.
-fn instanceVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
+const BUILDING = SURFACE + `
+struct BuildingOut {
+  @builtin(position) pos: vec4f,
+  @location(0) @interpolate(linear) tiledColor: vec4f,
+  @location(1) @interpolate(flat) baseColor: vec4f,
+  @location(2) @interpolate(flat) flatInfo: vec4f,
+  @location(3) @interpolate(perspective) vary: vec4f,
+}
+fn unpackS10(bits: u32) -> f32 { return (f32(bits & 1023u) - 511.0) / 511.0; }
+fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
+// One instance per wall or roof triangle. Preserve exact vertex order even
+// for MSAA. A lone triangle has a degenerate second half.
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u,
+              @location(1) b: vec4u, @location(2) c: vec4u) -> BuildingOut {
+  let isWall = c.x == 0xffffffffu;
   var v: vec4u;
-  if (c.x == 0xffffffffu) {
+  if (isWall) {
     let bottom = vec4u(b.xy, a.zw);
     let top = vec4u(a.xy, c.yz);
     v = select(select(a, bottom, i == 1u), b, i == 2u || i == 4u);
@@ -311,27 +322,62 @@ fn instanceVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
   } else {
     v = select(select(a, b, i == 1u), c, i >= 2u);
   }
-  return v;
+  let p = bitcast<vec3f>(v.xyz);
+  let surf = projectSurface(p, v.w);
+  if (view.wallParams.z == 0.0) {
+    return BuildingOut(surf.pos, surf.color, vec4f(0.0), vec4f(0.0), vec4f(0.0));
+  }
+  let baseColor = unpack4x8unorm(a.w);
+  if (isWall) {
+    let d = bitcast<vec2f>(b.xy) - bitcast<vec2f>(a.xy);
+    let len = length(d);
+    let wn = select(vec2f(0.0, 1.0), vec2f(d.y, -d.x) / len, len > 0.0);
+    let above = p.z - bitcast<f32>(a.z);
+    let wallH = bitcast<f32>(b.w);
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(wn, 0.0, 2.0), vec4f(above, wallH, 0.0, 0.0));
+  }
+  let curved = (c.w >> 30u) != 0u;
+  let n0 = unpackNormal(vec2f(unpackS10(b.w), unpackS10(b.w >> 10u)));
+  if (!curved) {
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(n0, 0.0), vec4f(0.0));
+  }
+  var vn = n0;
+  if (i == 1u) {
+    vn = unpackNormal(vec2f(unpackS10(b.w >> 20u), unpackS10((b.w >> 30u) | ((c.w & 255u) << 2u))));
+  } else if (i >= 2u) {
+    vn = unpackNormal(vec2f(unpackS10(c.w >> 8u), unpackS10(c.w >> 18u)));
+  }
+  return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(0.0, 0.0, 0.0, 1.0), vec4f(vn, 0.0));
 }
-`;
-const BUILDING = INSTANCE + `
-@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u,
-              @location(1) b: vec4u, @location(2) c: vec4u) -> Surface {
-  let v = instanceVertex(i, a, b, c);
-  return projectSurface(bitcast<vec3f>(v.xyz), v.w);
-}
-`;
-// Only layers with wall AO need the second vertex buffer.
-const WALL = INSTANCE + `
-@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u, @location(1) b: vec4u,
-              @location(2) c: vec4u, @location(3) full: vec3u) -> Surface {
-  let v = instanceVertex(i, a, b, c);
-  // Those of a wall are at its foot, the top right and the top left.
-  let wall = select(select(full.x, full.y, i == 2u || i == 4u), full.z, i == 5u);
-  let end = select(full[min(i, 2u)], wall, c.x == 0xffffffffu);
-  var surface = projectSurface(bitcast<vec3f>(v.xyz), v.w);
-  surface.color = mix(surface.color, unpack4x8unorm(end), view.wallAo);
-  return surface;
+@fragment fn fs(in: BuildingOut) -> @location(0) vec4f {
+  if (view.wallParams.z == 0.0) { return in.tiledColor; }
+  let kind = in.flatInfo.w;
+  var n = in.flatInfo.xyz;
+  var ao = 0.0;
+  var grad = 1.0;
+  if (kind == 1.0) {
+    n = normalize(in.vary.xyz);
+  } else if (kind == 2.0) {
+    let above = max(in.vary.x, 0.0);
+    let wallH = in.vary.y;
+    if (view.wallParams.y > 0.0 && wallH > 0.0) {
+      grad = 0.72 + 0.28 * clamp(above / wallH, 0.0, 1.0);
+    }
+    if (view.lightDirect.w > 0.0) {
+      ao = view.lightAmbient.w * max(1.0 - above / view.lightDirect.w, 0.0);
+    }
+  }
+  var factor: vec3f;
+  if (view.lightDir.w > 0.5 && kind == 0.0 && n.z > 0.9999) {
+    factor = vec3f(1.0);
+  } else if (view.lightDir.w > 0.5 && kind == 2.0) {
+    factor = vec3f((0.75 + 0.2 * (0.5 * n.x - n.y)) * (1.0 - 0.5 * ao));
+  } else {
+    let cosVal = max(dot(n, view.lightDir.xyz), 0.0);
+    factor = clamp((1.0 - ao) * view.lightAmbient.xyz + view.lightDirect.xyz * cosVal, vec3f(0.0), vec3f(1.0));
+  }
+  let rgb = clamp(in.baseColor.rgb * in.baseColor.a * (factor * grad), vec3f(0.0), vec3f(1.0));
+  return vec4f(rgb, in.baseColor.a);
 }
 `;
 
@@ -531,8 +577,6 @@ const GRADED: [GPUVertexFormat, number][] = [...STRIP.slice(0, 4), ['float32', 2
 
 const SHEET = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
 
-type BuildingPipelines = { depth: GPURenderPipeline; shade: GPURenderPipeline };
-
 export class Executor {
   readonly #device: GPUDevice;
   readonly #context: GPUCanvasContext;
@@ -569,7 +613,8 @@ export class Executor {
     if (!(mix >= 0 && mix <= 1)) throw new RangeError('Ground lighting must be between 0 and 1');
     this.#groundLighting = mix;
   }
-  readonly #buildingPipelines: (samples: 1 | 4, wall: boolean) => BuildingPipelines;
+  readonly #buildingPipelines: (samples: 1 | 4) => GPURenderPipeline[];
+  readonly #building: Partial<Record<1 | 4, GPURenderPipeline[]>> = {};
   readonly #noCover: GPUTextureView;
   readonly #zeroClass: GPUBuffer;
   readonly #nearestSampler: GPUSampler;
@@ -611,7 +656,8 @@ export class Executor {
     this.#nearestSampler = device.createSampler({ minFilter: 'nearest', magFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#linearSampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#noDarkness = device.createTexture({ size: [1, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
-    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff } = {}, module = device.createShaderModule({ code })) => {
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff } = {}) => {
+      const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
       const groups = [view];
@@ -629,18 +675,18 @@ export class Executor {
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
       ] }));
-      const building = code === BUILDING || code === WALL;
-      const buffers: GPUVertexBufferLayout[] = formats.length ? [{
-        arrayStride: building ? 48 : code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
-        stepMode: building || code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
-        attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
-      }] : [];
-      if (code === WALL) buffers.push({ arrayStride: 12, stepMode: 'instance', attributes: [{ shaderLocation: 3, offset: 0, format: 'uint32x3' }] });
       return device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: groups }),
-        vertex: { module, buffers },
+        vertex: {
+          module,
+          buffers: formats.length ? [{
+            arrayStride: code === BUILDING ? 48 : code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
+            stepMode: code === BUILDING || code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
+            attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
+          }] : [],
+        },
         multisample: { count },
-        depthStencil: building || code === PLANE || code === DRAPE ? {
+        depthStencil: code === BUILDING || code === PLANE || code === DRAPE ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
           depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal',
           stencilReadMask: stencilMask, stencilWriteMask: stencilMask, stencilFront: stencil, stencilBack: stencil,
@@ -674,20 +720,10 @@ export class Executor {
       }
       return result;
     };
-    const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
-    // Depth is tested for exact equality. Use the same vertex shader and
-    // inputs for both passes, without changing how terrain is projected.
-    const plain: Partial<Record<1 | 4, BuildingPipelines>> = {};
-    const occluded: Partial<Record<1 | 4, BuildingPipelines>> = {};
-    this.#buildingPipelines = (count, wall) => {
-      const cache = wall ? occluded : plain;
-      if (cache[count]) return cache[count];
-      const code = wall ? WALL : BUILDING;
-      const module = device.createShaderModule({ code });
-      return cache[count] = {
-        depth: pipeline(code, 0, records, {}, { mode: 'depth', count, stencilMask: 0 }, module),
-        shade: pipeline(code, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 }, module),
-      };
+    this.#buildingPipelines = count => {
+      const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
+      return [pipeline(BUILDING, 0, records, {}, { mode: 'depth', count, stencilMask: 0 }),
+        pipeline(BUILDING, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 })];
     };
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
@@ -868,12 +904,17 @@ export class Executor {
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = this.#viewWords;
-    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, wall }, i) => {
-      if (wall) data[i * 64 + 28] = wall.intensity; // SurfaceView.wallAo
+    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, light }, i) => {
       if (ao) data.set([shadow!, ...ao, 0, ...sun!], i * 64 + 12);
       if (perspective && rotation) {
         data.set(heights!, i * 64 + 14); // SurfaceView.focus and scale
         data.set(rotation, i * 64 + 24); // SurfaceView.rotation
+        if (light) {
+          data.set(light.dir, i * 64 + 28);
+          data.set(light.ambient, i * 64 + 32);
+          data.set(light.direct, i * 64 + 36);
+          data.set([0, light.gradient, 1, 0], i * 64 + 40);
+        }
       }
       if (!turn) return;
       data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);
@@ -1102,6 +1143,7 @@ export class Executor {
       pass?.end();
       pass = undefined;
       const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
+      const [depth, color] = this.#building[samples] ??= this.#buildingPipelines(samples);
       // Merge consecutive terrain and extrusion draws into a single render pass
       // so 4x MSAA color and depth stay on-chip in TBDR tile memory.
       let runEnd = i;
@@ -1127,12 +1169,8 @@ export class Executor {
           depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: moreSurface ? 'store' : 'discard',
           stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: moreSurface ? 'store' : 'discard' },
       });
-      const draw = (j: number, mode: 'depth' | 'shade') => {
+      const draw = (j: number) => {
         const d = draws[j]!;
-        if (d.kind === 'extrusion') {
-          scene.setPipeline(this.#buildingPipelines(samples, !!d.wall)[mode]);
-          if (d.wall) scene.setVertexBuffer(1, this.#meshes.get(d.wall.mesh)!.buffers.vertex!);
-        }
         const mesh = this.#meshes.get(d.mesh)!;
         const buffers = mesh.buffers;
         scene.setVertexBuffer(0, buffers.vertex!);
@@ -1152,12 +1190,11 @@ export class Executor {
         // buildings still need the depth prepass to avoid blending twice.
         const grid = draws[i]!.grid;
         if (!haveRoofs && !grid) {
-          if (terrain) {
-            scene.setPipeline(this.#terrainPipeline(samples, 'depth', false));
-            draw(i, 'depth');
-          } else {
+          scene.setPipeline(terrain ? this.#terrainPipeline(samples, 'depth', false) : depth);
+          if (terrain) draw(i);
+          else {
             // All layers share depth, including those above a 2D overlay.
-            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j, 'depth'); });
+            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
             haveRoofs = true;
           }
         }
@@ -1166,8 +1203,11 @@ export class Executor {
           scene.setPipeline(this.#terrainPipeline(samples, grid ? 'opaque' : 'shade', !!this.#ground));
           if (!grid) scene.setStencilReference(1);
           if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
-        } else scene.setStencilReference(2);
-        for (; i < end; i = next(i + 1)) draw(i, 'shade');
+        } else {
+          scene.setPipeline(color);
+          scene.setStencilReference(2);
+        }
+        for (; i < end; i = next(i + 1)) draw(i);
       }
       scene.end();
       if (aa && painted) aa.composite(encoder, target);

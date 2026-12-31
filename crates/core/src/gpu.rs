@@ -54,15 +54,6 @@ struct Ground {
 
 // The same vertices back both the GPU upload and a frame's surface hits.
 pub(crate) type Surface = Arc<Vec<[u32; 4]>>;
-/// A color for each row of a `Surface`.
-pub(crate) type WallColors = Rc<Vec<[u32; 1]>>;
-
-/// How the walls of buildings darken towards the ground.
-struct WallAo {
-    /// The colors at full strength.
-    colors: WallColors,
-    intensity: f64,
-}
 
 // An extrusion instance occupies three rows. A triangle holds its three
 // vertices. A wall holds opposite corners A and D, then the height and
@@ -107,7 +98,6 @@ pub(crate) struct Meshes {
     circles: HashMap<usize, (u32, usize, Vec<[u32; 7]>)>,
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
-    wall_colors: HashMap<Key, (u32, usize, WallColors)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
     extrusion_frame: Option<ExtrusionFrame>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
@@ -121,8 +111,8 @@ pub(crate) struct Meshes {
 enum Part {
     Grid(camera::GridView),
     Circles(Vec<[u32; 7]>),
-    /// How the view shows them, unless they are already in pixels.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, Option<WallAo>),
+    /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3]),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -703,7 +693,10 @@ impl Renderer {
                     idx.terrain(&ground, drape);
                 }
                 if !ground.is_empty() {
-                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(Arc::new(ground), None, None, None)));
+                    tiles.push((
+                        (TERRAIN, render::dummy_tile()),
+                        Part::Buildings(Arc::new(ground), None, None, [0.; 3]),
+                    ));
                 }
             }
         }
@@ -766,7 +759,7 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
-                            let (scenes, ao, intensity) =
+                            let (scenes, ao, wall) =
                                 self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                                     render::gpu_extrusions(
                                         layer,
@@ -783,13 +776,13 @@ impl Renderer {
                             for (tile, tilt, scene) in scenes {
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
-                                    let walls = scene.occluded.clone().map(|colors| WallAo { colors, intensity });
-                                    let part = Part::Buildings(scene.rows.clone(), view, None, walls);
+                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall);
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
-                                    let part = Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), None);
+                                    let part =
+                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3]);
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !camera.tiled {
@@ -948,7 +941,6 @@ impl Renderer {
         let mut old = std::mem::take(&mut meshes.live);
         let mut old_grid = meshes.grid_mesh.take();
         let mut old_buildings = std::mem::take(&mut meshes.buildings);
-        let mut old_colors = std::mem::take(&mut meshes.wall_colors);
         let mut old_circles = std::mem::take(&mut meshes.circles);
         let mut old_pictures = std::mem::take(&mut meshes.pictures);
         let mut old_numbers = std::mem::take(&mut meshes.numbers);
@@ -1113,7 +1105,7 @@ impl Renderer {
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows, view, ground, walls) => {
+                Part::Buildings(rows, view, ground, wall) => {
                     let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
                     let old = old_buildings.remove(&slot);
                     let (id, cap) = match &old {
@@ -1142,25 +1134,16 @@ impl Renderer {
                             draw["shadow"] = json!(scene_light().shadow);
                             draw["sun"] = json!(scene_light().sun().map(|v| v * view.meter));
                         } else {
+                            let (dir, ambient, direct) = scene_light().uniforms();
                             draw["heights"] = json!([view.focus, view.scale]);
                             draw["perspective"] = json!(camera.drape().0);
+                            draw["light"] = json!({
+                                "dir": dir,
+                                "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
+                                "direct": [direct[0], direct[1], direct[2], wall[1]],
+                                "gradient": wall[2],
+                            });
                         }
-                    }
-                    if let Some(WallAo { colors, intensity }) = walls {
-                        let old = old_colors.remove(&key);
-                        let (id, cap) = match &old {
-                            Some((id, cap, prev)) if Rc::ptr_eq(prev, &colors) => (*id, *cap),
-                            _ => vertex_buffer(
-                                &mut out,
-                                &mut meshes.next,
-                                &mut creates,
-                                &mut drops,
-                                old.as_ref().map(|(id, cap, v)| (*id, *cap, v.as_slice())),
-                                &colors,
-                            ),
-                        };
-                        draw["wall"] = json!({"mesh":id,"intensity":intensity});
-                        meshes.wall_colors.insert(key, (id, cap, colors));
                     }
                     draws.push(draw);
                     meshes.buildings.insert(slot, (id, cap, rows));
@@ -1307,7 +1290,6 @@ impl Renderer {
         drops.extend(old.into_values().map(|(id, _)| id));
         drops.extend(old_grid.map(|(id, _)| id));
         drops.extend(old_buildings.into_values().map(|(id, _, _)| id));
-        drops.extend(old_colors.into_values().map(|(id, _, _)| id));
         drops.extend(old_circles.into_values().map(|(id, _, _)| id));
         drops.extend(old_pictures.into_values().map(|(id, _, _)| id));
         drops.extend(old_numbers.into_values().map(|(id, _, _)| id));
