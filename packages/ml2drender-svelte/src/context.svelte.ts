@@ -128,12 +128,12 @@ export function createInvalidLog(): (outcome: SubmitOutcome) => void {
 // data keep tracking dependencies but submit conservatively instead of retaining
 // a second copy. Versioned sources are represented by their ID and version.
 export function createChangeDetector() {
-  const array = Symbol(), record = Symbol();
+  const array = Symbol(), record = Symbol(), reference = Symbol();
   let previous: unknown[] | undefined;
   return (style: { sources?: unknown } | undefined, versions: Readonly<Record<string, RevisionToken>> | undefined,
     ...fields: unknown[]): boolean => {
     const values: unknown[] = [];
-    const seen = new WeakSet<object>();
+    const seen = new WeakMap<object, number>();
     let comparable = true;
     function add(value: unknown) {
       if (values.length < 4096) values.push(value);
@@ -145,11 +145,18 @@ export function createChangeDetector() {
         return;
       }
       // Binary contents can change without changing the identity of a view.
-      if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || seen.has(value)) {
+      if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
         comparable = false;
         return;
       }
-      seen.add(value);
+      // A shared subtree or cycle only needs to be tracked once.
+      const offset = seen.get(value);
+      if (offset !== undefined) {
+        add(reference);
+        add(offset);
+        return;
+      }
+      seen.set(value, values.length);
       if (Array.isArray(value)) {
         add(array);
         add(value.length);
@@ -164,7 +171,6 @@ export function createChangeDetector() {
           else visit((value as Record<string, unknown>)[key], value === style && key === 'sources');
         }
       }
-      seen.delete(value);
     }
     visit(style);
     visit(versions);
