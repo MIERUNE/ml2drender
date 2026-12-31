@@ -533,7 +533,7 @@ fn symbol_text_and_sort_key_use_wire_id_before_promotion() {
     assert!(r.needs().is_empty());
     let layers = r.place_symbols(&r.ctx(), &mut FrameTiles::default()).layers;
     let label = &layers[0].1[0].features[0];
-    assert_eq!(label.sort_key, Some(7.));
+    assert_eq!(label.sort_key(), Some(7.));
     assert!(matches!(label.f.feature.id, Some(Value::Number(42.))));
 }
 
