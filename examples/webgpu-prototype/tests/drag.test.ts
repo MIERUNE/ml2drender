@@ -259,6 +259,16 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
   assert.notDeepEqual(states[0]!.south.color, states[1]!.south.color);
 });
 
+test('height edits restore unchanged ground AO and skipped uploads invalidate it', async () => {
+  const states = await run('effectEdits');
+  for (const s of states) {
+    assert.ok(s.equal && s.hits, s.stage);
+  }
+  assert.equal(states[2]!.restores, 1);
+  assert.equal(states[3]!.passes, states[2]!.passes);
+  assert.ok(states[4]!.passes > states[3]!.passes);
+});
+
 test('two layers share one ground mask with independent AO strengths and radii', async () => {
   const [both, short, long] = await run('sharedGroundMask');
   assert.ok(short![0]! < long![0]! && short![1] === 255 && long![1]! < 255);

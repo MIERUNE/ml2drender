@@ -27,11 +27,15 @@ try {
       return send.apply(this, args);
     };
   });
+  const passes = process.argv.includes('--passes');
+  if (passes) await page.addInitScript(instrumentPasses);
   const url = new URL('buildings.html', server.resolvedUrls.local[0]);
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  if (process.argv.includes('--samples')) {
+  if (passes) {
+    await measurePasses(page);
+  } else if (process.argv.includes('--samples')) {
     const samples = await page.evaluate(async () => {
       const set = (id, value, event = 'change') => {
         const control = document.getElementById(id);
@@ -104,4 +108,74 @@ async function measureSliders(page) {
   }, process.argv.includes('--queue'));
   console.log('Medians of 31 updates per slider after 10 warm-ups');
   console.table(out);
+}
+
+// Request timestamps only in this benchmark. Resolve after each input so
+// ordinary frames never have to allocate a query set or wait for a readback.
+function instrumentPasses() {
+  const request = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = async function (descriptor = {}) {
+    if (!this.features.has('timestamp-query')) return request.call(this, descriptor);
+    const device = await request.call(this, {
+      ...descriptor, requiredFeatures: [...(descriptor.requiredFeatures ?? []), 'timestamp-query'],
+    });
+    const count = 64;
+    const queries = device.createQuerySet({ type: 'timestamp', count });
+    const resolve = device.createBuffer({ size: count * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    const read = device.createBuffer({ size: count * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    let labels;
+    const begin = GPUCommandEncoder.prototype.beginRenderPass;
+    GPUCommandEncoder.prototype.beginRenderPass = function (pass) {
+      if (!labels) return begin.call(this, pass);
+      const i = labels.length * 2;
+      if (i >= count) throw new Error('Too many passes for the timestamp query set');
+      labels.push(pass.label || 'other');
+      return begin.call(this, { ...pass, timestampWrites: {
+        querySet: queries, beginningOfPassWriteIndex: i, endOfPassWriteIndex: i + 1,
+      } });
+    };
+    window.timePasses = async draw => {
+      labels = [];
+      draw();
+      const names = labels;
+      labels = undefined;
+      if (!names.length) throw new Error('The input did not draw a frame');
+      const encoder = device.createCommandEncoder();
+      const size = names.length * 16;
+      encoder.resolveQuerySet(queries, 0, names.length * 2, resolve, 0);
+      encoder.copyBufferToBuffer(resolve, 0, read, 0, size);
+      device.queue.submit([encoder.finish()]);
+      await read.mapAsync(GPUMapMode.READ, 0, size);
+      const times = new BigUint64Array(read.getMappedRange(0, size));
+      const result = {};
+      for (const [i, name] of names.entries()) {
+        const ns = times[2 * i + 1] - times[2 * i];
+        result[name] = (result[name] ?? 0) + Number(ns) / 1000;
+      }
+      read.unmap();
+      return result;
+    };
+    return device;
+  };
+}
+
+async function measurePasses(page) {
+  const rows = await page.evaluate(async () => {
+    if (!window.timePasses) throw new Error('This adapter does not offer timestamp-query');
+    const rows = [];
+    for (const [id, initial] of [['height', 90], ['pitch', 35], ['road', 3], ['lighting', 70]]) {
+      const slider = document.getElementById(id);
+      const totals = {};
+      for (let i = 0; i < 60; i++) {
+        slider.value = String(initial + i % 4);
+        const frame = await window.timePasses(() => slider.dispatchEvent(new Event('input')));
+        if (i < 10) continue;
+        for (const [pass, us] of Object.entries(frame)) totals[pass] = (totals[pass] ?? 0) + us;
+      }
+      rows.push({ id, ...Object.fromEntries(Object.entries(totals).map(([k, us]) => [k, +(us / 50).toFixed(1)])) });
+    }
+    return rows;
+  });
+  console.log('Mean GPU µs per input over 50 frames after 10 warm-ups. A missing pass was skipped.');
+  console.table(rows);
 }

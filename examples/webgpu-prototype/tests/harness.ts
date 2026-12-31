@@ -623,6 +623,56 @@ const tests = {
     return out;
   },
 
+  async effectEdits() {
+    const tower = (id: number, x: number, height: number) => ({
+      type: 'Feature', id, properties: { height }, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(x, 112), toLngLat(x + 54, 112), toLngLat(x + 54, 184), toLngLat(x, 184), toLngLat(x, 112),
+      ]] },
+    });
+    const features = [tower(1, 96, 600), tower(2, 182, 500)];
+    const style = {
+      version: 8, light: { position: [1, 270, 55], 'shadow-intensity': 0.75 },
+      sources: { city: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      layers: [
+        { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        { id: 'homes', type: 'fill-extrusion', source: 'city', paint: {
+          'fill-extrusion-color': '#456', 'fill-extrusion-height': ['get', 'height'],
+          'fill-extrusion-ambient-occlusion-ground-radius': 400,
+          'fill-extrusion-ambient-occlusion-ground-intensity': 0.6,
+        } },
+      ],
+    };
+    const live = await gpu(), fresh = await gpu();
+    const core = new Core(wasm, style, view());
+    const states = [];
+    for (const [stage, x, height, pitch, bearing] of [
+      ['first', 96, 600, 32, 0], ['grow', 96, 900, 32, 0], ['shrink', 96, 240, 32, 0],
+      ['tilt', 96, 240, 45, 0], ['skip', 108, 650, 45, 0], ['turn', 108, 650, 45, 24],
+      ['flat', 108, 650, 0, 24], ['zero', 108, 0, 0, 24], ['back', 96, 600, 32, 0],
+    ] as const) {
+      const camera = { ...view(), pitch, bearing };
+      core.setView(camera);
+      features[0] = tower(1, x, height);
+      core.edit([{ type: 'update-geojson', id: 'city', upsert: [features[0]], remove: [] }]);
+      if (stage === 'skip') live.prepare(core.gpuFrame());
+      live.prepare(core.gpuFrame());
+      live.present();
+      const reference = new Core(wasm, style, camera);
+      fresh.reset();
+      fresh.prepare(reference.gpuFrame());
+      fresh.present();
+      const [a, b] = await Promise.all([live.pixels(), fresh.pixels()]);
+      const equal = a.every((v, i) => v === b[i]);
+      const hits = [120, 160, 210].every(x => live.hits(x, 140).join() === fresh.hits(x, 140).join());
+      states.push({ stage, equal, hits, passes: live.effectPasses, restores: live.effectRestores });
+      reference.free();
+    }
+    core.free();
+    live.destroy();
+    fresh.destroy();
+    return states;
+  },
+
   async buildingPan() {
     const style = { version: 8, sources: { city: { type: 'geojson', data: polygon() } }, layers: [
       { id: 'tower', type: 'fill-extrusion', source: 'city',

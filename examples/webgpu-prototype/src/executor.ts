@@ -519,6 +519,8 @@ export class Executor {
   /** Number of times this executor repainted its flat map texture. */
   groundPasses = 0;
   #effects?: GroundEffects;
+  get effectPasses() { return this.#effects?.passes ?? 0; }
+  get effectRestores() { return this.#effects?.cachedPasses ?? 0; }
   readonly #noDarkness: GPUTextureView;
   readonly #composites: Composites;
   #groundLighting = 0;
@@ -742,6 +744,7 @@ export class Executor {
         }
       }
       for (const w of header.writes) {
+        this.#effects?.invalidate(w.mesh, w.offset, w.length);
         this.#device.queue.writeBuffer(this.#meshes.get(w.mesh)!.buffers[w.buffer]!, w.offset, payload, w.start, w.length);
       }
       for (const { image, start, width, height } of header.images) {
@@ -794,6 +797,7 @@ export class Executor {
     for (const map of [this.#meshes, this.#images]) map.clear();
     this.#ground?.texture.destroy();
     this.#ground = undefined;
+    this.#effects?.release();
   }
 
   /** Draw the presented frame again, for example after the canvas was cleared. */
@@ -873,7 +877,8 @@ export class Executor {
     if (effectIndex < 0) this.#effects?.release();
     const effectLayers = () => draws.slice(effectIndex, effectEnd).map((d, i) => ({
       offset: (effectIndex + i) * 256, vertices: this.#meshes.get(d.mesh)!.buffers.vertex!,
-      rows: d.pieces[0]![1], contacts: d.contacts ?? 0,
+      rows: d.pieces[0]![1], contacts: d.contacts ?? 0, mesh: d.mesh,
+      transform: [...d.toScreen, ...d.rotation!], shadow: d.shadow!, sun: d.sun!, ao: d.ao!,
     }));
     const darken = (view: GPUTextureView) => {
       if (effectIndex < 0) return;
@@ -1001,6 +1006,7 @@ export class Executor {
       if (signature !== this.#ground.draws) {
         const { view, texture } = this.#ground;
         const resume = (loadOp: GPULoadOp) => encoder.beginRenderPass({
+          label: 'ground map',
           colorAttachments: [{ view, clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }],
           depthStencilAttachment: { view: stencilView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
         });
@@ -1065,6 +1071,7 @@ export class Executor {
       }
       const resolve = Boolean(aa && !painted);
       const scene = encoder.beginRenderPass({
+        label: 'terrain and buildings',
         colorAttachments: [{
           view: aa?.view ?? target, resolveTarget: resolve ? target : undefined,
           loadOp: (aa || !painted) ? 'clear' : 'load',
