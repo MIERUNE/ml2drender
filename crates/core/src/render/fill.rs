@@ -9,6 +9,10 @@ use super::{
 
 mod build;
 #[cfg(feature = "gpu-prototype")]
+mod extrusion;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use extrusion::gpu_extrusions;
+#[cfg(feature = "gpu-prototype")]
 mod gpu;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use gpu::gpu_fills;

@@ -14,7 +14,7 @@ interface Header {
   pixelRatio: number;
   clear: [number, number, number, number];
   /** `shades` has the size of one buffer for each channel: the color, the stroke of a line or the outline color of a fill, and the width that scales dashes. */
-  creates: (MeshSizes | { mesh: number; circles: number } | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
+  creates: (MeshSizes | { mesh: number; vertices: number } | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
   /** Larger buffers for the sheet, which keep what the old ones hold. */
   grows: { mesh: number; sheet: Record<SheetBuffer, number> }[];
   /** New shade buffers, whose contents follow in the writes. */
@@ -22,7 +22,7 @@ interface Header {
   writes: Write[];
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
-  draws: { mesh: number; kind: Kind; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
+  draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number]; dash?: Dash; label?: Label }[];
   drops: number[];
   /** New dash patterns: rows of 256 bytes. */
   dashes: { dash: number; start: number; length: number }[];
@@ -177,6 +177,15 @@ const BACKGROUND = `
   return vec4f(vec2f(vec2u(i & 1u, i >> 1u)) * 4.0 - 1.0, 0, 1);
 }
 @fragment fn fs() -> @location(0) vec4f { return color; }
+`;
+
+const BUILDING = `
+@group(0) @binding(0) var<uniform> transform: vec4f;
+struct Surface { @builtin(position) pos: vec4f, @location(0) color: vec4f }
+@vertex fn vs(@location(0) p: vec3f, @location(1) color: vec4f) -> Surface {
+  return Surface(vec4f(p.xy * transform.xy + transform.zw, p.z, 1), color);
+}
+@fragment fn fs(in: Surface) -> @location(0) vec4f { return in.color; }
 `;
 
 // Shade at the pixel center just as on the CPU. `params` are the center, the size and the soft edge.
@@ -343,6 +352,9 @@ export class Executor {
   readonly #meshes = new Map<number, Mesh>();
   readonly #dashes = new Map<number, { buffer: GPUBuffer; bind: GPUBindGroup }>();
   #stencil?: GPUTexture;
+  #depth?: GPUTexture;
+  readonly #buildingPipelines: () => GPURenderPipeline[];
+  #building?: GPURenderPipeline[];
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   /** Prepared but not presented. The buffers still hold what is on screen. */
   #pending: Frame[] = [];
@@ -360,7 +372,7 @@ export class Executor {
       entries: buffers.map((buffer, binding) => ({ binding, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer })),
     });
     const view = layout({ type: 'uniform', hasDynamicOffset: true });
-    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState) => {
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, depthOnly = false) => {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
@@ -374,11 +386,15 @@ export class Executor {
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
-        depthStencil: { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
+        depthStencil: code === BUILDING ? {
+          format: 'depth24plus-stencil8', depthWriteEnabled: depthOnly,
+          depthCompare: depthOnly ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
+        } : { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
         fragment: {
           module,
           targets: [{
             format: 'rgba8unorm',
+            ...(depthOnly ? { writeMask: 0 } : {}),
             blend: {
               color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
               alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
@@ -386,6 +402,13 @@ export class Executor {
           }],
         },
       });
+    };
+    // First find the nearest surface, then blend it once even for coincident
+    // triangles. Keep the depth/stencil target out of ordinary 2D frames.
+    this.#buildingPipelines = () => {
+      const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['unorm8x4', 12]];
+      return [pipeline(BUILDING, 0, formats, {}, true),
+        pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' })];
     };
     this.#pipelines = {
       background: pipeline(BACKGROUND, 0, [], {}),
@@ -496,14 +519,52 @@ export class Executor {
     }
     const encoder = this.#device.createCommandEncoder();
     const [r, g, b, a] = clear.map(v => v / 255) as Header['clear'];
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: this.#context.getCurrentTexture().createView(),
-        clearValue: { r, g, b, a }, loadOp: 'clear', storeOp: 'store',
-      }],
-      depthStencilAttachment: { view: this.#stencil.createView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
+    const target = this.#context.getCurrentTexture().createView();
+    const stencil = this.#stencil.createView();
+    const begin = (loadOp: GPULoadOp) => encoder.beginRenderPass({
+      colorAttachments: [{ view: target, clearValue: { r, g, b, a }, loadOp, storeOp: 'store' }],
+      depthStencilAttachment: { view: stencil, stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
     });
+    if (this.#depth && (this.#depth.width !== width || this.#depth.height !== height || !draws.some(d => d.kind === 'extrusion' || d.kind === 'terrain'))) {
+      this.#depth.destroy();
+      this.#depth = undefined;
+    }
+    let pass = begin('clear');
+    let hasDepth = false, haveRoofs = false;
     draws.forEach(({ mesh: id, kind, mark, pieces, dash, label, clip: [x0, y0, x1, y1] }, i) => {
+      if (kind === 'extrusion' || kind === 'terrain') {
+        pass.end();
+        this.#depth ??= this.#device.createTexture({ size: [width, height], format: 'depth24plus-stencil8', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+        // Keep the terrain color behind translucent buildings. Their depth
+        // prepass covers ALL extrusion layers before any building is blended.
+        const scene = encoder.beginRenderPass({
+          colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }],
+          depthStencilAttachment: { view: this.#depth.createView(), depthClearValue: 1,
+            depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: 'store',
+            stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: 'store' },
+        });
+        const draw = (j: number) => {
+          const d = draws[j]!;
+          scene.setVertexBuffer(0, this.#meshes.get(d.mesh)!.buffers.vertex!);
+          scene.setBindGroup(0, views.bind, [j * 256]);
+          scene.draw(d.pieces[0]![1]);
+        };
+        const [depth, color] = this.#building ??= this.#buildingPipelines();
+        if (!haveRoofs) {
+          scene.setPipeline(depth);
+          if (kind === 'terrain') draw(i);
+          else {
+            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
+            haveRoofs = true;
+          }
+          hasDepth = true;
+        }
+        scene.setPipeline(color);
+        draw(i);
+        scene.end();
+        pass = begin('load');
+        return;
+      }
       pass.setPipeline(this.#pipelines[kind]);
       pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
       pass.setBindGroup(0, views.bind, [i * 256]);
@@ -627,8 +688,8 @@ export class Executor {
   }
 
   #create(c: Header['creates'][number]) {
-    if ('circles' in c) {
-      this.#meshes.set(c.mesh, { buffers: { vertex: this.#buffer(c.circles, GPUBufferUsage.VERTEX) }, binds: {} });
+    if ('vertices' in c) {
+      this.#meshes.set(c.mesh, { buffers: { vertex: this.#buffer(c.vertices, GPUBufferUsage.VERTEX) }, binds: {} });
       return;
     }
     if ('sheet' in c) {

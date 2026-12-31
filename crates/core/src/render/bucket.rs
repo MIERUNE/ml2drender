@@ -290,6 +290,8 @@ impl BucketInputs {
 
     fn reads_features(layer: &ex::style::Layer) -> bool {
         match layer.layer_type() {
+            #[cfg(feature = "gpu-prototype")]
+            ex::style::LayerType::FillExtrusion => true,
             ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
             ex::style::LayerType::Line => {
                 LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())

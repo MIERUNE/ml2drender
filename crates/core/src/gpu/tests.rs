@@ -21,7 +21,7 @@ impl Gpu {
         let payload = &frame[4 + n..];
         for c in header["creates"].as_array().unwrap() {
             let bytes = |size: &J| vec![0; size.as_u64().unwrap() as usize];
-            if let Some(size) = c.get("circles") {
+            if let Some(size) = c.get("vertices") {
                 let mesh = BTreeMap::from([("vertex".into(), bytes(size))]);
                 assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
                 continue;
@@ -91,8 +91,8 @@ impl Gpu {
                 _ => (3, 1),
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
-            if d["kind"] == "circle" {
-                assert_eq!(pieces[0][1] * 52, mesh["vertex"].len());
+            if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" {
+                assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
                 return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
             }
             if d["kind"] == "point" {
@@ -265,7 +265,10 @@ fn hits(r: &mut Renderer, mut index: Box<FeatureIndex>) -> Vec<String> {
         r.settle_hits();
     }
     index.complete();
-    let point = |x: usize, y: usize| index.query_json(&json!({"bounds":[x, y, x + 1, y + 1]}).to_string()).unwrap();
+    // A box finds all buildings in it, and a point only the nearest one.
+    let point = |x: usize, y: usize| {
+        [1, 0].map(|d| index.query_json(&json!({"bounds":[x, y, x + d, y + d]}).to_string()).unwrap()).concat()
+    };
     (0..512).step_by(24).flat_map(|x| (0..512).step_by(24).map(move |y| (x, y))).map(|(x, y)| point(x, y)).collect()
 }
 
@@ -317,6 +320,7 @@ impl Scene {
     fn set_paint(&mut self, name: &str, value: J) {
         let ty = match name.split('-').next().unwrap() {
             "text" | "icon" => "symbol",
+            "fill" if name.starts_with("fill-extrusion") => "fill-extrusion",
             ty => ty,
         };
         let layer = self.layers.iter_mut().find(|l| l["type"] == ty).unwrap();
@@ -1001,6 +1005,8 @@ random_changes! {
     changes_with_later_hits_match_a_new_renderer_2: Scene::with(vec![line()]).defer(), 11;
     changes_with_later_hits_match_a_new_renderer_3: Scene::with(both()).defer(), 12;
     changes_with_later_hits_match_a_new_renderer_4: Scene::with(both()).defer(), 13;
+    changes_below_and_above_buildings_match_a_new_renderer_1: Scene::with(town()), 14;
+    changes_below_and_above_buildings_match_a_new_renderer_2: Scene::with(town()).defer(), 15;
 }
 
 fn random_changes(mut scene: Scene, seed: u64) {
@@ -1035,7 +1041,16 @@ fn random_changes(mut scene: Scene, seed: u64) {
                 continue;
             }
             let ty = if ty == "symbol" { &types[0] } else { ty };
-            match random(if ty == "line" || ty == "circle" || outlined { 30 } else { 26 }) {
+            match random(if ["line", "circle", "fill-extrusion"].contains(&ty.as_str()) || outlined { 30 } else { 26 })
+            {
+                26.. if ty == "fill-extrusion" => {
+                    let on = json!(["case", ["boolean", ["feature-state", "on"], false], 300, 20]);
+                    let height = [json!(0), json!(100), json!(["get", "key"]), on][random(4)].clone();
+                    match random(3) {
+                        0 => scene.set_paint("fill-extrusion-base", json!([0, 10][random(2)])),
+                        _ => scene.set_paint("fill-extrusion-height", height),
+                    }
+                }
                 26.. if ty == "circle" => {
                     let on = json!(["case", ["boolean", ["feature-state", "on"], false], 12, 2]);
                     let number = [json!(0), json!(3), json!(["get", "kind"]), on][random(4)].clone();
@@ -1138,9 +1153,18 @@ fn random_changes(mut scene: Scene, seed: u64) {
         let written = scene.show();
         small += usize::from(!structural && written > 0 && written < 3000);
     }
-    // Circles that sort across tiles are sent again when their number changes.
-    let sorted = scene.layers[0]["layout"].get("circle-sort-key").is_some();
-    assert!(small > 4 || sorted, "{small} steps were small");
+    // Circles that sort across tiles are sent again when their number changes, and so are buildings.
+    let whole = scene.layers[0]["layout"].get("circle-sort-key").is_some() || types.contains(&"fill-extrusion".into());
+    assert!(small > 4 || whole, "{small} steps were small");
+}
+
+/// Buildings on the parcels, between layers that send only what changed.
+fn town() -> Vec<J> {
+    let mut layers = both();
+    layers.push(json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{"fill-extrusion-color":"#ac0",
+        "fill-extrusion-height":["+",20,["*",40,["get","kind"]]],"fill-extrusion-opacity":0.5}}));
+    layers.push(circle());
+    layers
 }
 
 /// A circle at each corner of the parcels.
@@ -1294,4 +1318,101 @@ fn circles_release_empty_layers() {
     scene.edit(point(1000, [10., 0.044]));
     assert_eq!(scene.show(), 0);
     assert!(scene.gpu.meshes.is_empty());
+}
+
+#[test]
+fn extrusion_depth_tracks_height_edits_and_frame_queries() {
+    let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":["get","height"],"fill-extrusion-opacity":0.5,"fill-extrusion-base":["get","base"],
+        "fill-extrusion-color":["get","color"]}});
+    let block = |id: usize, height: f64| {
+        let mut f = regular(id, [0.044, 0.044], 0.01, 4);
+        f["properties"] = json!({"height":height,"base":0,"color":"#ac0"});
+        f
+    };
+    let mut r = renderer(&[block(1, 200.), block(2, 100.)], &[buildings], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(!gpu.scene().is_empty());
+    let initial = r.take_feature_index().unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.written, 0);
+    r.update_geojson("s", &[block(1, 20.)], &[]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(gpu.written > 0);
+    let query = |index: &FeatureIndex| {
+        let hits: J = serde_json::from_str(&index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap()).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        hits[0]["id"].as_f64().unwrap()
+    };
+    assert_eq!(query(&r.take_feature_index().unwrap()), 2.);
+    assert_eq!(query(&initial), 1.);
+}
+
+#[test]
+fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_queries() {
+    let buildings = json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-color":["match",["get","key"],1,"#ff0000","#0000ff"],
+        "fill-extrusion-height":["get","meters"]}});
+    let mut a = regular(1, [0.026, 0.044], 0.005, 4);
+    let mut b = regular(2, [0.056, 0.044], 0.005, 4);
+    let mut previous = None;
+    for z in [10., 1000.] {
+        a["properties"]["meters"] = json!(z);
+        b["properties"]["meters"] = json!(z);
+        let mut r = renderer(&[a.clone(), b.clone()], std::slice::from_ref(&buildings), View { tiled: true, ..view() });
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame().unwrap());
+        let (_, mesh) = gpu.meshes.first_key_value().unwrap();
+        let data = mesh["vertex"].as_chunks::<16>().0;
+        assert_eq!(data.len(), 12);
+        for expected in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+            assert!(data.iter().any(|v| v[12..] == expected));
+        }
+        let screen = data.iter().map(|v| v[..8].to_vec()).collect::<Vec<_>>();
+        if let Some(old) = previous.replace(screen.clone()) {
+            assert_eq!(screen, old);
+        }
+    }
+}
+
+#[test]
+fn terrain_changes_are_atomic_and_pitch_does_not_leak_to_the_next_frame() {
+    let layer = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":220}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let flat = gpu.scene();
+    let bounds = [-0.02, -0.02, 0.1, 0.1];
+    r.set_gpu_terrain(bounds, [2, 2], vec![400., 0., 0., 300.]).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(60.).unwrap());
+    let hills = gpu.scene();
+    assert_ne!(hills, flat);
+    for p in [f64::NAN, -0.1, 60.1] {
+        assert!(r.gpu_frame_at_pitch(p).is_err());
+    }
+    assert!(r.set_gpu_terrain(bounds, [2, 2], vec![1.; 3]).is_err());
+    assert!(r.set_gpu_terrain(bounds, [2, 2], vec![f32::NAN; 4]).is_err());
+    assert!(r.set_gpu_terrain([0.; 4], [2, 2], vec![0.; 4]).is_err());
+    gpu.apply(&r.gpu_frame_at_pitch(60.).unwrap());
+    assert_eq!(gpu.scene(), hills);
+    assert_eq!(gpu.written, 0);
+    r.set_gpu_terrain([0.; 4], [0, 0], vec![]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.scene(), flat);
+}
+
+#[test]
+fn query_layer_filters_do_not_reveal_an_occluded_roof() {
+    let layer =
+        |id: &str, z: usize| json!({"id":id,"source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":z}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer("tall", 220), layer("low", 20)], view());
+    r.enable_feature_queries();
+    r.gpu_frame_at_pitch(30.).unwrap();
+    let frame = r.take_feature_index().unwrap();
+    let query =
+        |layer: &str| frame.query_json(&json!({"bounds":[256,256,256,256],"layers":[layer]}).to_string()).unwrap();
+    assert_eq!(query("low"), "[]");
+    assert_ne!(query("tall"), "[]");
 }

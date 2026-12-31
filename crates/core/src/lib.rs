@@ -1484,10 +1484,9 @@ impl Renderer {
         for layer in &self.style.layers {
             let Some(id) = layer.source() else { continue };
             let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
-            if matches!(
-                layer.layer_type(),
-                LayerType::Background | LayerType::FillExtrusion | LayerType::Unsupported(_)
-            ) || seen.contains(id)
+            if matches!(layer.layer_type(), LayerType::Background | LayerType::Unsupported(_))
+                || (!cfg!(feature = "gpu-prototype") && *layer.layer_type() == LayerType::FillExtrusion)
+                || seen.contains(id)
                 || html.trim().is_empty()
                 || layer.is_hidden(&ctx)
             {

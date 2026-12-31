@@ -8,6 +8,8 @@ const NEEDS = {
   line: ['line-pattern', 'line-gradient', 'line-layer-opacity', 'line-layer-blend'],
   background: ['background-pattern'],
   circle: ['circle-layer-opacity', 'circle-layer-blend'],
+  'fill-extrusion': ['fill-extrusion-pattern', 'fill-extrusion-roof-height',
+    'fill-extrusion-ambient-occlusion-wall-intensity', 'fill-extrusion-ambient-occlusion-ground-intensity'],
   symbol: [],
 };
 const all = new Map();
@@ -19,6 +21,11 @@ for (const file of files) {
   let count = 0;
   visible.forEach(layer => {
     const needs = NEEDS[layer.type]?.filter(key => layer.paint?.[key] != null) ?? [layer.type];
+    if (layer.type === 'fill-extrusion') {
+      for (const key of ['fill-extrusion-rounded-corner-distance', 'fill-extrusion-roof-shape']) {
+        if (layer.layout?.[key] != null) needs.push(key);
+      }
+    }
     if (!needs.length) count++;
     for (const need of needs) own.set(need, (own.get(need) ?? 0) + 1);
   });

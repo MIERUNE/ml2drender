@@ -19,11 +19,11 @@ impl FillBucket {
         // for paint. Without filtering or sorting, read geometry in tile order
         // and avoid cloning properties and IDs for the whole tile.
         let per_feature = ctx.keeps_bucket_features(layer);
-        let direct = !per_feature
-            && layer.source_filter.is_none()
-            && layer.filter().is_none()
-            && layer.layout("fill-sort-key").is_constant();
-        let mut features = if direct { Vec::new() } else { ctx.bucket_features(layer, tf, Some("fill-sort-key")) };
+        // Extrusions reuse the polygon mesh, but have no fill-sort-key.
+        let sort = (layer.layer_type() == &crate::LayerType::Fill).then_some("fill-sort-key");
+        let unsorted = sort.is_none_or(|name| layer.layout(name).is_constant());
+        let direct = !per_feature && layer.source_filter.is_none() && layer.filter().is_none() && unsorted;
+        let mut features = if direct { Vec::new() } else { ctx.bucket_features(layer, tf, sort) };
         let count = if direct { tf.layer.features.len() } else { features.len() };
         let projection = if count == 0 { None } else { MeshProjection::new(ctx, &tf.tile) };
         let loader = (count > 0).then(|| BucketPaths::loader(ctx, tf, Granularity::Fill));
@@ -76,12 +76,7 @@ impl FillBucket {
             outline: RefCell::new(outline),
             edge_cache: Default::default(),
             unused_mesh: 0,
-            edits: Edits::new(
-                per_feature
-                    && meters <= 0.
-                    && ctx.transform.warp().is_none()
-                    && layer.layout("fill-sort-key").is_constant(),
-            ),
+            edits: Edits::new(per_feature && meters <= 0. && ctx.transform.warp().is_none() && unsorted),
         }
     }
 }

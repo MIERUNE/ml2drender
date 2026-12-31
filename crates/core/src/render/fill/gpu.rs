@@ -10,9 +10,9 @@ use crate::render::{
 /// Buffers for triangulation.
 #[derive(Default)]
 pub(crate) struct Shaper {
-    earcut: Option<earcut::Earcut<f64>>,
-    holes: Vec<usize>,
-    scratch: Vec<usize>,
+    pub(super) earcut: Option<earcut::Earcut<f64>>,
+    pub(super) holes: Vec<usize>,
+    pub(super) scratch: Vec<usize>,
 }
 
 /// A vertex from which an edge of the outline leads to the next one.

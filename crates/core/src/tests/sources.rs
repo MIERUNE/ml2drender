@@ -219,7 +219,10 @@ fn overzoom_keeps_shared_layers_and_exports() {
         assert_eq!(initialized(), names.len());
         names
     };
+    #[cfg(not(feature = "gpu-prototype"))]
     assert_eq!(layers(512, false), ["roads"]);
+    #[cfg(feature = "gpu-prototype")]
+    assert_eq!(layers(512, false), ["land", "roads"]);
     assert_eq!(layers(256, false), ["land", "roads"]);
     assert_eq!(layers(512, true), ["land", "roads"]);
 }
