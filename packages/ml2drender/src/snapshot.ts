@@ -156,6 +156,35 @@ function captureResized(
   return out;
 }
 
+// The array already remembers each raw row. During initial capture, avoid
+// recording a second identity entry for every small object in that row.
+// Keep expensive subtrees (e.g. a line's coordinates) reusable on edits.
+function captureRows(value: readonly unknown[], immutable: WeakMap<object, unknown>): unknown[] {
+  let visited = 0;
+  function copy(raw: unknown): unknown {
+    const start = visited++;
+    if (raw === null || typeof raw !== 'object') return capture(raw);
+    let owned: unknown;
+    if (Array.isArray(raw)) {
+      const out = new Array(raw.length);
+      for (let i = 0; i < raw.length; i++) out[i] = copy(raw[i] ?? null);
+      if (out.length >= 64) immutableArraySource.set(out, raw);
+      owned = out;
+    } else {
+      const out: Fields = Object.create(recordPrototype);
+      for (const key in raw) {
+        if (!Object.hasOwn(raw, key)) continue;
+        const item = (raw as Fields)[key];
+        if (item !== undefined) out[key] = copy(item);
+      }
+      owned = out;
+    }
+    if (visited - start >= 64) immutable.set(raw, owned);
+    return owned;
+  }
+  return copy(value) as unknown[];
+}
+
 function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
   if (Array.isArray(value)) {
     const previous = Array.isArray(base) ? base : undefined;
@@ -202,6 +231,9 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
     return out;
   }
   return captureRecord(value as Fields, base, immutable, (key, field, prev) => {
+    if (key === 'features' && prev === undefined && immutable && Array.isArray(field) && field.length >= 64) {
+      return captureRows(field, immutable);
+    }
     const childIdentity = key === 'layers' || key === 'features' ? 'id' : key === 'overlays' ? 'scope' : undefined;
     return captureField(field, prev, immutable, childIdentity);
   });

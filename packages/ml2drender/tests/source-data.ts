@@ -328,6 +328,10 @@ export async function checkSourceData(create: (options?: InitOptions & SnapshotO
     }));
     const big0 = capture(mk(bigRaw), undefined, bigWm) as StyleSpecification;
     const bigFeats0 = (big0.sources.s as { data: { features: unknown[] } }).data.features;
+    // The array tracks unchanged rows without retaining a mapping per point.
+    assert.equal(bigWm.get(bigRaw), bigFeats0);
+    assert.equal(bigWm.has(bigRaw[0]), false);
+    assert.equal(bigWm.has(bigRaw[0].geometry), false);
     const bigReplaced = bigRaw.slice();
     bigReplaced[40] = {
       type: 'Feature' as const,
@@ -352,6 +356,30 @@ export async function checkSourceData(create: (options?: InitOptions & SnapshotO
     assert.equal(bigFeats2.length, 81);
     assert.equal(bigFeats2[0], bigFeats1[0]);
     assert.equal(bigFeats2[40], bigFeats1[40]);
+    // A shallow edit should reuse an untouched row and the changed row's long line.
+    let lineReads = 0;
+    const line = {
+      type: 'LineString',
+      get coordinates() { lineReads++; return Array.from({ length: 128 }, (_, i) => [i, 0]); },
+    };
+    const rows = [{ ...bigRaw[0], geometry: line }, ...bigRaw.slice(1)];
+    const first = capture({ features: rows }, undefined, bigWm) as { features: typeof rows };
+    const edit = rows.slice();
+    edit[0] = { ...rows[0], properties: { n: 42 } };
+    edit[1] = { ...rows[1], properties: { n: 43 } };
+    const second = capture({ features: edit }, first, bigWm) as typeof first;
+    assert.equal(lineReads, 1);
+    assert.equal(second.features[0].geometry, first.features[0].geometry);
+    assert.equal(second.features[0].properties.n, 42);
+    assert.equal(second.features[1].geometry, first.features[1].geometry);
+    assert.equal(second.features[1].properties.n, 43);
+    assert.equal(second.features[2], first.features[2]);
+    const holes = new Array(80);
+    holes[1] = { optional: undefined, values: [undefined, , 1] };
+    assert.deepEqual(capture({ features: holes }, undefined, bigWm), capture({ features: holes }));
+    assert.throws(() => capture({ features: [...rows, { n: NaN }] }, undefined, bigWm), /finite/);
+    assert.throws(() => capture({ features: [...rows, { n: 1n }] }, undefined, bigWm), /JSON data/);
+
     // Sparse / undefined elements normalize to null consistently.
     const sparseA: unknown[] = new Array(70);
     sparseA[0] = { a: 1 };
