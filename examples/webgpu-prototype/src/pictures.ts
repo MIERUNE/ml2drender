@@ -8,20 +8,15 @@ const picture = (view: string) => `${view}
 ${PI}
 @group(1) @binding(0) var<storage, read> numbers: array<f32>;
 @group(1) @binding(1) var image: texture_2d<f32>;
+@group(1) @binding(3) var nearestSampler: sampler;
+@group(1) @binding(4) var linearSampler: sampler;
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linear) uvq: vec3f }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) uvq: vec3f) -> Out {
   return Out(vec4f(p * view.scale + view.shift, 0, 1), uvq);
 }
-fn texel(p: vec2i) -> vec4f {
-  return textureLoad(image, clamp(p, vec2i(0), vec2i(textureDimensions(image)) - 1), 0);
-}
-/** p is in texels. */
-fn sampled(p: vec2f) -> vec4f {
-  if (view.dash.x != 0) { return texel(vec2i(floor(p))); }
-  let corner = floor(p - 0.5);
-  let f = p - 0.5 - corner;
-  let i = vec2i(corner);
-  return mix(mix(texel(i), texel(i + vec2i(1, 0)), f.x), mix(texel(i + vec2i(0, 1)), texel(i + 1), f.x), f.y);
+fn sampled(uv: vec2f) -> vec4f {
+  if (view.dash.x != 0) { return textureSampleLevel(image, nearestSampler, uv, 0.0); }
+  return textureSampleLevel(image, linearSampler, uv, 0.0);
 }
 fn color4(i: u32) -> vec4f { return vec4f(numbers[i], numbers[i + 1], numbers[i + 2], numbers[i + 3]); }
 `;
@@ -29,22 +24,16 @@ fn color4(i: u32) -> vec4f { return vec4f(numbers[i], numbers[i + 1], numbers[i 
 export const raster = (view: string) => `${picture(view)}
 /** What shows below a tile that is new: \`view.offset\` has the scale and the corner of its part, and how much of the tile shows. */
 @group(1) @binding(2) var parent: texture_2d<f32>;
-fn below(p: vec2i) -> vec4f {
-  return textureLoad(parent, clamp(p, vec2i(0), vec2i(textureDimensions(parent)) - 1), 0);
-}
-fn belowAt(p: vec2f) -> vec4f {
-  if (view.color.x != 0) { return below(vec2i(floor(p))); }
-  let corner = floor(p - 0.5);
-  let f = p - 0.5 - corner;
-  let i = vec2i(corner);
-  return mix(mix(below(i), below(i + vec2i(1, 0)), f.x), mix(below(i + vec2i(0, 1)), below(i + 1), f.x), f.y);
+fn belowAt(uv: vec2f) -> vec4f {
+  if (view.color.x != 0) { return textureSampleLevel(parent, nearestSampler, uv, 0.0); }
+  return textureSampleLevel(parent, linearSampler, uv, 0.0);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
   let uv = in.uvq.xy / in.uvq.z;
-  var t = sampled(uv * vec2f(textureDimensions(image)));
+  var t = sampled(uv);
   if (view.offset.w < 1) {
-    t = mix(belowAt((view.offset.yz + uv * view.offset.x) * vec2f(textureDimensions(parent))), t, view.offset.w);
+    t = mix(belowAt(view.offset.yz + uv * view.offset.x), t, view.offset.w);
   }
   let c = select(t.rgb, t.rgb / t.a, t.a > 0);
   let alpha = t.a * numbers[0];
@@ -78,7 +67,7 @@ fn lit(shade: f32, l: Light) -> vec4f {
   if (foreign(in.position)) { discard; }
   // The texture has one texel more on each side than the tile.
   let size = vec2f(textureDimensions(image));
-  var slope = (sampled(in.uvq.xy * (size - 2) + 1).xy - 128.0 / 255) * 8;
+  var slope = (sampled((in.uvq.xy * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
   // How long a Mercator unit is on the ground.
   if (view.dash.z > 0) { slope *= cosh(PI * (1 - 2 * (view.dash.y + in.uvq.y * view.dash.z))); }
   let strength = numbers[1];
@@ -122,7 +111,7 @@ export const relief = (view: string) => `${picture(view)}
   if (foreign(in.position)) { discard; }
   // The texture has two texels more on each side than the tile.
   let size = vec2f(textureDimensions(image));
-  let bytes = sampled(in.uvq.xy * (size - 4) + 2).rgb * 255;
+  let bytes = sampled((in.uvq.xy * (size - 4) + 2) / size).rgb * 255;
   let height = bytes.r * numbers[0] + bytes.g * numbers[1] + bytes.b * numbers[2] - numbers[3];
   let count = u32(numbers[5]);
   var low = 0u;
@@ -158,21 +147,16 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linea
 export const heatmap = (view: string) => `${view}
 @group(1) @binding(0) var<storage, read> numbers: array<f32>;
 @group(1) @binding(1) var density: texture_2d<f32>;
+@group(1) @binding(4) var linearSampler: sampler;
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(vec2f(vec2u(i & 1u, i >> 1u)) * 4.0 - 1.0, 0, 1);
-}
-fn texel(p: vec2i) -> f32 {
-  return textureLoad(density, clamp(p, vec2i(0), vec2i(textureDimensions(density)) - 1), 0).r;
 }
 fn ramp(i: i32) -> vec4f {
   let at = 1 + clamp(i, 0, 255) * 4;
   return vec4f(numbers[at], numbers[at + 1], numbers[at + 2], numbers[at + 3]);
 }
 @fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let p = position.xy / view.size * vec2f(textureDimensions(density)) - 0.5;
-  let i = vec2i(floor(p));
-  let f = p - floor(p);
-  let d = mix(mix(texel(i), texel(i + vec2i(1, 0)), f.x), mix(texel(i + vec2i(0, 1)), texel(i + 1), f.x), f.y);
+  let d = textureSampleLevel(density, linearSampler, position.xy / view.size, 0.0).r;
   let t = min(d, 2) * 256 - 0.5;
   return mix(ramp(i32(floor(t))), ramp(i32(floor(t)) + 1), fract(t)) * numbers[0];
 }`;
