@@ -310,13 +310,30 @@ pub struct PlacedSymbol {
     pub feature: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CollisionBox {
-    pub anchor: P,
-    pub x1: f64,
-    pub y1: f64,
-    pub x2: f64,
-    pub y2: f64,
+    pub anchor: [i16; 2],
+    pub x1: i16,
+    pub y1: i16,
+    pub x2: i16,
+    pub y2: i16,
+}
+
+impl CollisionBox {
+    #[inline]
+    pub fn anchor_f64(&self) -> P {
+        [f64::from(self.anchor[0]), f64::from(self.anchor[1])]
+    }
+
+    #[inline]
+    pub fn width(&self) -> f64 {
+        f64::from(self.x2) - f64::from(self.x1)
+    }
+
+    #[inline]
+    pub fn height(&self) -> f64 {
+        f64::from(self.y2) - f64::from(self.y1)
+    }
 }
 
 pub struct SymbolInstance {
@@ -337,11 +354,11 @@ pub struct SymbolInstance {
     pub num_vertical_glyph_vertices: usize,
     pub num_icon_vertices: usize,
     pub collision_circle_diameter: Option<f64>,
-    pub text_box_scale: f64,
+    pub text_box_scale: f32,
     /// The text takes part in placement but waits for glyphs.
     pub reserved: bool,
-    /// `text-variable-anchor(-offset)`: anchors with their offsets (em units).
-    pub anchor_offsets: Vec<(String, P)>,
+    /// `text-variable-anchor(-offset)`: anchors with their offsets (em units, Float32).
+    pub anchor_offsets: Box<[(&'static str, [f32; 2])]>,
     /// The label in character cells.
     #[cfg(feature = "scene-capture")]
     pub cells: Option<Arc<crate::scene::CellText>>,

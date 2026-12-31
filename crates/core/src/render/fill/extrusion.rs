@@ -353,7 +353,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                     &mut shaper.scratch,
                 );
                 for tri in tris.as_chunks::<3>().0 {
-                    profile.triangles([0, 1, 2].map(|i| points[tri[i]]), |facet| {
+                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
                         let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
                         face(facet, roof, normal, false, &mut effects);
                     });
