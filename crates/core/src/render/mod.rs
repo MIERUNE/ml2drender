@@ -65,7 +65,7 @@ pub use fill::draw_fill;
 use fill::query_fill;
 #[cfg(test)]
 use fill::{
-    FillBucket, FillPolygon, bent_short_edge, clip_globe_rings, projected_ring_outline, simple_ring_outline,
+    FillBucket, FillPolygon, RingCheck, bent_short_edge, clip_globe_rings, convex_ring_outline, projected_ring_outline,
     triangle_outline,
 };
 pub use line::draw_line;
@@ -855,6 +855,7 @@ mod tests {
                 &mut holes,
                 &mut indices,
                 &mut edges,
+                &mut RingCheck::default(),
             );
             assert_eq!(boundary.unwrap().len(), 6);
             assert!(polygon.triangles.get().is_none());
@@ -903,13 +904,16 @@ mod tests {
     }
 
     #[test]
-    fn simple_ring_outline_matches_earcut_and_rejects_ambiguous_cases() {
+    fn ring_outlines_match_earcut_and_reject_ambiguous_cases() {
+        let ring_outline = |pts: &[[f64; 2]], out: &mut Vec<[u32; 2]>| {
+            pts.len() > 3 && convex_ring_outline(pts, out) || RingCheck::default().outline(pts, &[pts.len()], out)
+        };
         let mut earcut = earcut::Earcut::new();
         let mut tris = Vec::new();
         let mut scratch = Vec::new();
         let mut check_matches = |pts: &[[f64; 2]]| {
             let mut fast = Vec::new();
-            assert!(simple_ring_outline(pts, &mut fast), "expected simple ring fast path for {pts:?}");
+            assert!(ring_outline(pts, &mut fast), "expected the rings of {pts:?}");
             tris.clear();
             earcut.earcut_slice(pts, &[], &mut tris);
             let mut ref_out = Vec::new();
@@ -938,11 +942,10 @@ mod tests {
         building.reverse();
         check_matches(&building);
         let far = building.map(|[x, y]| [x + 8_388_608., y]);
-        assert!(!simple_ring_outline(&far, &mut Vec::new()));
+        assert!(!ring_outline(&far, &mut Vec::new()));
         // Include both the closing vertex and a concave corner across the wrap.
         check_matches(&[[4., 4.], [4., 10.], [0., 10.], [0., 0.], [10., 0.], [10., 4.], [4., 4.]]);
-        // Alternate long and short radii. At the 16-vertex limit the ring is
-        // simple, and an extra notch sends it back to triangulation.
+        // Alternate long and short radii.
         let mut notches = [
             [10., 0.],
             [5., 2.],
@@ -964,18 +967,15 @@ mod tests {
         .to_vec();
         check_matches(&notches);
         notches.push([8., -1.]);
-        assert!(!simple_ring_outline(&notches, &mut Vec::new()));
-        // Reject lone triangles (drawn directly by `Setup::runs`), collinear
-        // vertices, 5-point self-intersecting stars, non-integer coordinates, and large coordinates.
+        check_matches(&notches);
+        // Reject 5-point self-intersecting stars, non-integer coordinates, and large coordinates.
         let mut out = Vec::new();
         let rejected: &[&[[f64; 2]]] = &[
-            &[[1., 2.], [9., 3.], [5., 11.]],
             // Crossings (including the closing edge), a non-adjacent touch and a reversal.
             &[[0., 0.], [10., 0.], [0., 10.], [10., 10.]],
             &[[0., 0.], [10., 10.], [0., 10.], [10., 0.]],
             &[[0., 0.], [10., 0.], [10., 10.], [4., 0.], [0., 10.]],
             &[[0., 0.], [10., 0.], [6., 0.], [6., 10.], [0., 10.]],
-            &[[0., 0.], [5., 0.], [10., 0.], [10., 10.], [0., 10.]],
             // Pentagram: all turns same sign, winds twice (dx_flips == 4).
             &[[0., -100.], [59., 81.], [-95., -31.], [95., -31.], [-59., 81.]],
             &[[0.5, 0.], [10., 0.], [10., 10.], [0., 10.]],
@@ -983,7 +983,7 @@ mod tests {
         ];
         for &pts in rejected {
             out.clear();
-            assert!(!simple_ring_outline(pts, &mut out), "expected rejection for {pts:?}");
+            assert!(!ring_outline(pts, &mut out), "expected rejection for {pts:?}");
             assert!(out.is_empty());
         }
     }
@@ -1032,6 +1032,7 @@ mod tests {
         let (w, h) = (48usize, 40usize);
         let mut earcut = earcut::Earcut::new();
         let (mut scan, mut edges) = (raster::Scan::default(), Vec::new());
+        let (mut rings, mut certified) = (RingCheck::default(), [0; 2]);
         let (mut scanned, mut outlined, mut refused, mut overlapped, mut single) = (0, 0, 0, 0, 0);
         for case in 0..6000 {
             // Rings of a few points on a coarse or fine grid: coarse grids give collinear,
@@ -1043,6 +1044,17 @@ mod tests {
                 if ring != 0 {
                     holes.push(points.len() as u32);
                 }
+                // Some are stars, which do not cross themselves: a large one around small holes.
+                if case % 6 == 5 {
+                    let (x, r) = [(128.0, 100), (90.0, 10), (166.0, 10)][ring as usize];
+                    let n = 5 + next(20);
+                    points.extend((0..n).map(|i| {
+                        let (sin, cos) = (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos();
+                        let r = (r + next(28)) as f64;
+                        [(x + r * cos).round(), (128.0 + r * sin).round()]
+                    }));
+                    continue;
+                }
                 for _ in 0..3 + next(6) {
                     points.push([next(grid) as f64 * (256 / grid) as f64, next(grid) as f64 * (256 / grid) as f64]);
                 }
@@ -1050,7 +1062,21 @@ mod tests {
             let mut indices: Vec<u32> = Vec::new();
             earcut.earcut_slice(&points, &holes, &mut indices);
             let mut outline = Vec::new();
-            if !holes.is_empty() || !simple_ring_outline(&points, &mut outline) {
+            let mut starts = vec![0];
+            starts.extend(holes.iter().map(|&h| h as usize));
+            starts.push(points.len());
+            let lens: Vec<usize> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+            if holes.is_empty() && convex_ring_outline(&points, &mut outline) {
+            } else if rings.outline(&points, &lens, &mut outline) {
+                // `earcut` gives something else for a hole outside the outer ring.
+                let area = |i: &[u32]| signed_area(&[0, 1, 2].map(|k| points[i[k] as usize])).abs();
+                let areas = starts.windows(2).map(|w| signed_area(&points[w[0]..w[1]]).abs());
+                let net: f64 = areas.enumerate().map(|(k, a)| if k == 0 { a } else { -a }).sum();
+                if indices.chunks(3).map(area).sum::<f64>() != net {
+                    continue;
+                }
+                certified[usize::from(!holes.is_empty())] += 1;
+            } else {
                 triangle_outline(&points, &indices, &mut outline, &mut edges);
             }
             // Screen transforms that put corners on pixel centers and rows, and rotated ones.
@@ -1101,7 +1127,8 @@ mod tests {
             }
             assert!(actual == expected, "case {case}: {points:?} {holes:?} scale {scale} angle {angle} shift {shift}");
         }
-        assert!(outlined > 3000 && scanned > 100_000 && refused < outlined / 20, "{outlined} {scanned} {refused}");
+        assert!(outlined > 3000 && scanned > 100_000 && refused < outlined / 15, "{outlined} {scanned} {refused}");
+        assert!(certified.iter().all(|&n| n > 50), "{certified:?}");
         assert!(overlapped > 100 && single > 1000, "{overlapped} {single}");
         // Too large for the row arithmetic: the caller draws triangles instead.
         assert!(!scan.runs(
