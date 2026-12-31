@@ -152,27 +152,52 @@ impl Meshes {
     }
 }
 
+enum Run {
+    Surface(Surface, Range<usize>),
+    Words(Vec<u32>),
+}
+
+impl Run {
+    fn words(&self) -> &[u32] {
+        match self {
+            Self::Surface(rows, run) => rows[run.clone()].as_flattened(),
+            Self::Words(words) => words,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Writer {
-    // Small writes and images are copied as they arrive. Surface vertices already
-    // live in Meshes, so splice their runs in only when the header size is known.
+    // Small writes and images are copied as they arrive. Surfaces and new meshes
+    // are whole vectors already, so splice them in only when the header size is known.
     payload: Vec<u8>,
-    surfaces: Vec<(usize, Surface, Range<usize>)>,
-    surface_bytes: usize,
+    runs: Vec<(usize, Run)>,
+    run_bytes: usize,
     writes: Vec<J>,
 }
 
 impl Writer {
     fn len(&self) -> usize {
-        self.payload.len() + self.surface_bytes
+        self.payload.len() + self.run_bytes
     }
 
     fn surface(&mut self, mesh: u32, rows: &Surface, run: Range<usize>) {
         let start = self.len();
         let offset = run.start * size_of::<[u32; 4]>();
-        self.surface_bytes += std::mem::size_of_val(&rows[run.clone()]);
-        self.surfaces.push((self.payload.len(), Arc::clone(rows), run));
+        self.run(Run::Surface(Arc::clone(rows), run));
         self.record(mesh, "vertex", offset, start);
+    }
+
+    /// Fill a new buffer.
+    fn whole(&mut self, mesh: u32, buffer: &str, words: Vec<u32>) {
+        let start = self.len();
+        self.run(Run::Words(words));
+        self.record(mesh, buffer, 0, start);
+    }
+
+    fn run(&mut self, run: Run) {
+        self.run_bytes += std::mem::size_of_val(run.words());
+        self.runs.push((self.payload.len(), run));
     }
 
     fn finish(self, header: &[u8]) -> Vec<u8> {
@@ -182,9 +207,9 @@ impl Writer {
         bytes.extend_from_slice(header);
         bytes.resize(4 + size, b' ');
         let mut cursor = 0;
-        for (at, rows, run) in self.surfaces {
+        for (at, run) in self.runs {
             bytes.extend_from_slice(&self.payload[cursor..at]);
-            bytes.extend(rows[run].as_flattened().iter().flat_map(|w| w.to_le_bytes()));
+            bytes.extend(run.words().iter().flat_map(|w| w.to_le_bytes()));
             cursor = at;
         }
         bytes.extend_from_slice(&self.payload[cursor..]);
@@ -219,9 +244,23 @@ impl Writer {
         self.write(mesh, buffer, at * 2, pairs);
     }
 
-    fn shades(&mut self, mesh: u32, channel: usize, at: usize, v: &[Shade]) {
-        self.write(mesh, SHADE[channel], at * 16, v.iter().flatten().map(|c| c.to_le_bytes()));
+    fn shades(&mut self, mesh: u32, channel: usize, at: usize, v: &[Shade], packed: bool) {
+        if packed {
+            self.write(mesh, SHADE[channel], at * 4, v.iter().map(|&c| pack_rgba8(c)));
+        } else {
+            self.write(mesh, SHADE[channel], at * 16, v.iter().flatten().map(|c| c.to_le_bytes()));
+        }
     }
+}
+
+#[inline]
+fn pack_rgba8(c: Shade) -> [u8; 4] {
+    c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+}
+
+#[inline]
+fn shade_eq(a: Shade, b: Shade, packed: bool) -> bool {
+    if packed { pack_rgba8(a) == pack_rgba8(b) } else { a == b }
 }
 
 const CLASS_INDEXED: u32 = 0;
@@ -259,12 +298,15 @@ fn update(
     new: Shades,
     slots: usize,
 ) {
+    let packed = held.packed;
+    let stride = if packed { 4 } else { 16 };
     match new {
         Shades::Slots(mut changed) => {
             changed.sort_unstable_by_key(|&(slot, _)| slot);
             let mut dirty = Vec::new();
             for (slot, shade) in changed {
-                if std::mem::replace(&mut held.shades[slot], shade) != shade {
+                let old = std::mem::replace(&mut held.shades[slot], shade);
+                if !shade_eq(old, shade, packed) {
                     dirty.push(slot);
                 }
             }
@@ -277,7 +319,7 @@ fn update(
                     end = dirty[i] + 1;
                     i += 1;
                 }
-                out.shades(id, k, start, &held.shades[start..end]);
+                out.shades(id, k, start, &held.shades[start..end], packed);
             }
         }
         Shades::Palette(rule, shades, Classes::Slots(mut changed)) => {
@@ -303,13 +345,13 @@ fn update(
                 }
                 *old = rule;
             }
-            for run in runs(shades.len(), |i| shades[i] != held.shades[i]) {
-                out.shades(id, k, run.start, &shades[run]);
+            for run in runs(shades.len(), |i| !shade_eq(shades[i], held.shades[i], packed)) {
+                out.shades(id, k, run.start, &shades[run], packed);
             }
             held.shades = shades;
         }
         all => {
-            let new = complete(PaintInputs::Unknown, all, None);
+            let new = complete(PaintInputs::Unknown, all, packed, None);
             let old_mode = class_mode(&held.classes);
             let new_mode = class_mode(&new.classes);
             if new_mode != old_mode {
@@ -330,12 +372,12 @@ fn update(
                 }
             }
             if new.shades.len() == held.shades.len() {
-                for run in runs(new.shades.len(), |i| new.shades[i] != held.shades[i]) {
-                    out.shades(id, k, run.start, &new.shades[run]);
+                for run in runs(new.shades.len(), |i| !shade_eq(new.shades[i], held.shades[i], packed)) {
+                    out.shades(id, k, run.start, &new.shades[run], packed);
                 }
             } else {
-                resizes.push(json!({"mesh":id,"channel":k,"size":new.shades.len() * 16}));
-                out.shades(id, k, 0, &new.shades);
+                resizes.push(json!({"mesh":id,"channel":k,"size":new.shades.len() * stride}));
+                out.shades(id, k, 0, &new.shades, packed);
             }
             *held = new;
         }
@@ -404,7 +446,7 @@ fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Ra
 }
 
 /// All values of a channel, those that did not change from `held`.
-fn complete(inputs: PaintInputs, new: Shades, held: Option<&HeldShades>) -> HeldShades {
+fn complete(inputs: PaintInputs, new: Shades, packed: bool, held: Option<&HeldShades>) -> HeldShades {
     let (shades, classes) = match new {
         Shades::All(shades) => (shades, None),
         Shades::Palette(rule, shades, Classes::All(of)) => (shades, Some((rule, of))),
@@ -419,7 +461,7 @@ fn complete(inputs: PaintInputs, new: Shades, held: Option<&HeldShades>) -> Held
             (shades, None)
         }
     };
-    HeldShades { inputs, shades, classes }
+    HeldShades { inputs, shades, classes, packed }
 }
 
 /// Which value each slot has: that of its class, or its own.
@@ -472,7 +514,11 @@ impl Renderer {
         }
         self.fades = None;
         self.raster_fades = None;
-        self.gpu_frame_with_clocks(pitch, None, None)
+        let result = self.gpu_frame_with_clocks(pitch, None, None);
+        if result.is_ok() {
+            self.evict(0);
+        }
+        result
     }
 
     /// Prepare successive frames of an animated view, like [`Self::render_frame_ms`]: labels and raster tiles fade,
@@ -1110,7 +1156,8 @@ impl Renderer {
                         held.hashes[slot] = hash;
                     }
                     let slots = held.hashes.len();
-                    for (k, (held, (inputs, new))) in held.channels.iter_mut().zip(shapes.channels).enumerate() {
+                    for (k, (held, (inputs, new, _packed))) in held.channels.iter_mut().zip(shapes.channels).enumerate()
+                    {
                         update(&mut out, &mut resizes, (id, k), held, new, slots);
                         held.inputs = inputs;
                     }
@@ -1119,8 +1166,10 @@ impl Renderer {
                 }
                 Geometry::All(mesh, hashes, layout) => {
                     let known = |k: usize| before.as_ref().and_then(|b| b.1.channels.get(k));
-                    let channels: Vec<_> =
-                        (0..).zip(shapes.channels).map(|(k, (inputs, new))| complete(inputs, new, known(k))).collect();
+                    let channels: Vec<_> = (0..)
+                        .zip(shapes.channels)
+                        .map(|(k, (inputs, new, packed))| complete(inputs, new, packed, known(k)))
+                        .collect();
                     // A new mesh leaves frames that still use the old one alone.
                     if let Some(before) = before {
                         old.insert(key, before);
@@ -1131,7 +1180,8 @@ impl Renderer {
                     let index16 = shapes.indexed && !shapes.editable && vertices <= 65535 && indices > 0;
                     let index_bytes = if index16 { (indices as usize).div_ceil(2) * 4 } else { indices as usize * 4 };
                     let modes: Vec<u32> = channels.iter().map(|c| class_mode(&c.classes)).collect();
-                    let sizes: Vec<_> = channels.iter().map(|c| c.shades.len() * 16).collect();
+                    let sizes: Vec<_> =
+                        channels.iter().map(|c| c.shades.len() * if c.packed { 4 } else { 16 }).collect();
                     creates.push(json!({
                         "mesh": id,
                         "vertex": vertices as usize * shapes.stride * 4,
@@ -1141,18 +1191,18 @@ impl Renderer {
                         "modes": modes,
                         "shades": sizes,
                     }));
-                    out.words(id, "vertex", 0, &mesh.vertices);
+                    out.whole(id, "vertex", mesh.vertices);
                     if index16 {
                         out.words_u16(id, "index", 0, &mesh.indices);
                     } else {
-                        out.words(id, "index", 0, &mesh.indices);
+                        out.whole(id, "index", mesh.indices);
                     }
                     for (k, channel) in channels.iter().enumerate() {
                         if modes[k] == CLASS_INDEXED {
                             let classes = &channel.classes.as_ref().expect("indexed classes").1;
                             out.words(id, CLASS[k], 0, classes);
                         }
-                        out.shades(id, k, 0, &channel.shades);
+                        out.shades(id, k, 0, &channel.shades, channel.packed);
                     }
                     (id, HeldTile { kind: shapes.kind, revision: shapes.revision, layout, hashes, channels })
                 }

@@ -967,65 +967,105 @@ impl Warp {
     pub fn for_each_owner_run(
         &self,
         zoom: u8,
-        mut lookup: impl FnMut([f64; 2]) -> u32,
+        lookup: impl FnMut([f64; 2]) -> u32,
         mut emit: impl FnMut(usize, usize, usize, u32),
+    ) {
+        self.for_each_owner_block(zoom, lookup, |y0, y1, x0, x1, id| {
+            for y in y0..y1 {
+                emit(y, x0, x1, id);
+            }
+        });
+    }
+
+    /// Emit owned rectangular blocks `(y0, y1, x0, x1, owner)` in increasing x order per band.
+    /// Missing coordinates have no owner (`u32::MAX`) and may skip lookup entirely.
+    pub(crate) fn for_each_owner_block(
+        &self,
+        zoom: u8,
+        mut lookup: impl FnMut([f64; 2]) -> u32,
+        mut emit: impl FnMut(usize, usize, usize, usize, u32),
     ) {
         let [w, h] = self.size;
         let o = self.offset;
         let n = (1u64 << zoom) as f64;
+        let empty = self.is_empty();
+        let all_valid = self.all_valid;
+        let central_x = self.central_x;
+        let cols = self.cols;
+        let nodes_slice = self.nodes.as_slice();
+        let mut last_cell: Option<((i64, i64), u32)> = None;
         let mut y = 0usize;
         while y < h {
             let fy = y + o;
             let rows = (GRID - fy % GRID).min(h - y);
             let row_cell = fy / GRID;
             // A strip of adjacent interior cells usually belongs to one tile.
-            // Emit it once per row, keeping mixed cells on the exact path.
+            // Emit it once per band, keeping mixed cells on the exact path.
             let mut pending: Option<(usize, usize, u32)> = None;
+            let row0 = row_cell * cols;
+            let row1 = row0 + cols;
             for i in o / GRID..(o + w).div_ceil(GRID) {
-                let k = row_cell * self.cols + i;
                 let x = (i * GRID).saturating_sub(o);
                 let right = ((i + 1) * GRID - o).min(w);
-                let common = if self.is_empty() {
+                let common = if empty {
                     None
                 } else {
-                    let nodes =
-                        [self.nodes[k], self.nodes[k + 1], self.nodes[k + self.cols], self.nodes[k + self.cols + 1]];
+                    let a = nodes_slice[row0 + i];
+                    let b = nodes_slice[row0 + i + 1];
+                    let c = nodes_slice[row1 + i];
+                    let d = nodes_slice[row1 + i + 1];
                     // world_row yields only missing coordinates throughout this cell.
-                    if nodes.iter().all(|p| p[0].is_nan()) && !self.cell_touches_globe(i, row_cell) {
+                    if !all_valid
+                        && a[0].is_nan()
+                        && b[0].is_nan()
+                        && c[0].is_nan()
+                        && d[0].is_nan()
+                        && !self.cell_touches_globe(i, row_cell)
+                    {
                         continue;
                     }
-                    let a = nodes[0];
                     let guard = 32.0 * f64::EPSILON * a[0].abs().max(a[1].abs()).max(1.0);
                     let eps = guard * n;
-                    let tx = (a[0] * n).floor();
-                    let ty = (a[1] * n).floor();
+                    let ax = a[0] * n;
+                    let ay = a[1] * n;
+                    let tx = ax.floor();
+                    let ty = ay.floor();
                     let dx_lim = 0.25 - guard;
                     let cx_lim = 0.5 - guard;
                     let lo_x = tx + eps;
                     let hi_x = tx + 1.0 - eps;
                     let lo_y = ty + eps;
                     let hi_y = ty + 1.0 - eps;
-                    let safe = self.central_x.is_none_or(|c| {
-                        (a[0] - c).abs() < cx_lim
-                            && (nodes[1][0] - c).abs() < cx_lim
-                            && (nodes[2][0] - c).abs() < cx_lim
-                            && (nodes[3][0] - c).abs() < cx_lim
-                    }) && {
-                        let ax = a[0] * n;
-                        let ay = a[1] * n;
-                        ax > lo_x
-                            && ax < hi_x
-                            && ay > lo_y
-                            && ay < hi_y
-                            && nodes[1..].iter().all(|p| {
-                                (p[0] - a[0]).abs() < dx_lim && {
-                                    let px = p[0] * n;
-                                    let py = p[1] * n;
-                                    px > lo_x && px < hi_x && py > lo_y && py < hi_y
-                                }
-                            })
-                    };
-                    safe.then(|| lookup(a))
+                    let safe = central_x.is_none_or(|cx| {
+                        (a[0] - cx).abs() < cx_lim
+                            && (b[0] - cx).abs() < cx_lim
+                            && (c[0] - cx).abs() < cx_lim
+                            && (d[0] - cx).abs() < cx_lim
+                    }) && ax > lo_x
+                        && ax < hi_x
+                        && ay > lo_y
+                        && ay < hi_y
+                        && [b, c, d].into_iter().all(|p| {
+                            (p[0] - a[0]).abs() < dx_lim && {
+                                let px = p[0] * n;
+                                let py = p[1] * n;
+                                px > lo_x && px < hi_x && py > lo_y && py < hi_y
+                            }
+                        });
+                    if safe {
+                        let key = (tx as i64, ty as i64);
+                        let id = match last_cell {
+                            Some((k, id)) if k == key => id,
+                            _ => {
+                                let id = lookup(a);
+                                last_cell = Some((key, id));
+                                id
+                            }
+                        };
+                        Some(id)
+                    } else {
+                        None
+                    }
                 };
                 if let Some((_, end, id)) = &mut pending
                     && *end == x
@@ -1035,9 +1075,7 @@ impl Warp {
                     continue;
                 }
                 if let Some((left, right, id)) = pending.take() {
-                    for j in 0..rows {
-                        emit(y + j, left, right, id);
-                    }
+                    emit(y, y + rows, left, right, id);
                 }
                 if let Some(id) = common {
                     if id != u32::MAX {
@@ -1052,22 +1090,20 @@ impl Warp {
                             let id = lookup(sample(cur + o, fy + j));
                             if id != run_id {
                                 if run_id != u32::MAX && cur > run_start {
-                                    emit(y + j, run_start, cur, run_id);
+                                    emit(y + j, y + j + 1, run_start, cur, run_id);
                                 }
                                 run_start = cur;
                                 run_id = id;
                             }
                         }
                         if run_id != u32::MAX && right > run_start {
-                            emit(y + j, run_start, right, run_id);
+                            emit(y + j, y + j + 1, run_start, right, run_id);
                         }
                     }
                 }
             }
             if let Some((left, right, id)) = pending {
-                for j in 0..rows {
-                    emit(y + j, left, right, id);
-                }
+                emit(y, y + rows, left, right, id);
             }
             y += rows;
         }

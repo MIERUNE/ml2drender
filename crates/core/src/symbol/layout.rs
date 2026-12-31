@@ -535,51 +535,25 @@ impl Builder<'_> {
         } else {
             None
         };
-        let inline_points = point && features.len() >= 512;
         let scale = EXTENT / tf.layer.extent as f64;
         let int_scale = scale.trunc() == scale;
+        let mut scratch_pts = Vec::new();
+        let mut scratch_offsets = Vec::new();
+        let all_outside: fn(&[[f64; 2]]) -> bool = |pts| pts.iter().all(|p| is_outside(*p));
         features.retain_mut(|label| {
             let f = &mut label.f;
-            if inline_points
-                && f.ty == GeomType::Point
-                && let crate::mvt::Geometry::Point(p) = &tf.layer.features[f.index].geometry
+            let raw_geom = &tf.layer.features[f.index].geometry;
+            let is_inline_point =
+                point && f.ty == GeomType::Point && matches!(raw_geom, crate::mvt::Geometry::Point(_));
+            if is_inline_point
+                && !self.tiled
+                && let crate::mvt::Geometry::Point(p) = raw_geom
             {
-                if !self.tiled {
-                    let q = [p[0] as f64 * scale, p[1] as f64 * scale];
-                    let pt = if int_scale { q } else { q.map(f64::round) };
-                    if is_outside(pt) {
-                        return false;
-                    }
-                }
-                let text = &label.text;
-                let has_text = text.as_ref().is_some_and(|t| !t.is_empty());
-                let (icon, sort_key) = if let Some(scan) = &mut icon_scan {
-                    let row = f.properties(scan, None);
-                    #[cfg(test)]
-                    for (key, value) in [Layout::IconImage, Layout::SymbolSortKey].into_iter().zip(row) {
-                        assert_eq!(value.to_json(), self.ctx.layout(self.layer, key, Some(f), &tile).to_json());
-                    }
-                    (FeatureIcon::from_value(self.ctx, &row[0]), Some(num(&row[1])))
-                } else {
-                    let icon = icons.get(self.ctx, &tile, f);
-                    let sort_key = sort_prop.map(|p| num(&self.ctx.eval(p, Some(f), &tile, tile.overscaled_z as f64)));
-                    (icon, sort_key)
-                };
-                if !has_text && icon.is_none() {
+                let q = [p[0] as f64 * scale, p[1] as f64 * scale];
+                let pt = if int_scale { q } else { q.map(f64::round) };
+                if is_outside(pt) {
                     return false;
                 }
-                if !bucket.has_cursive_text
-                    && let Some(t) = text
-                {
-                    bucket.has_cursive_text = !t.content.allows_letter_spacing();
-                }
-                self.layer.promote_bucket_id(&mut f.feature);
-                if self.layer.promote_id.is_some() {
-                    f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
-                }
-                label.set_icon(icon);
-                label.set_sort_key(sort_key);
-                return true;
             }
             let text = &label.text;
             let has_text = text.as_ref().is_some_and(|t| !t.is_empty());
@@ -598,13 +572,13 @@ impl Builder<'_> {
             if !has_text && icon.is_none() {
                 return false;
             }
-            label.geometry = tf.scaled_geometry(f.index);
-            if point
-                && !self.tiled
-                && f.ty == GeomType::Point
-                && label.geometry.iter().flatten().all(|p| is_outside(*p))
-            {
-                return false;
+            if !is_inline_point {
+                let reject = (point && !self.tiled && f.ty == GeomType::Point).then_some(all_outside);
+                let Some(paths) = raw_geom.scaled_paths_unless(scale, &mut scratch_pts, &mut scratch_offsets, reject)
+                else {
+                    return false;
+                };
+                label.geometry = paths;
             }
             if !bucket.has_cursive_text
                 && let Some(t) = text

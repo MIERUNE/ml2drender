@@ -140,6 +140,10 @@ impl RawLines {
 struct TessellatedLines {
     /// Flattened vertices and per-line metadata for all features in this bucket.
     vertices: Vec<Vertex>,
+    /// Parallel `(uv_x, split)` gradient coordinates (empty unless any feature has `lineMetrics`).
+    gradients: Vec<(f32, u32)>,
+    /// Parallel exact `linesofar` values (empty unless any vertex exceeds the 29-bit inline range).
+    linesofar_f64: Vec<f64>,
     /// First vertex index of each line, relative to its feature's vertex slice.
     line_starts: Vec<u32>,
     line_scales: Vec<f64>,
@@ -181,12 +185,16 @@ impl TessellatedLines {
     fn from_builder(mut b: Builder, mut lines: Vec<FeatureLines>) -> Self {
         // The bucket outlives this render. Drop the growth slack once for the whole tile.
         b.vertices.shrink_to_fit();
+        b.gradients.shrink_to_fit();
+        b.linesofar_f64.shrink_to_fit();
         b.line_starts.shrink_to_fit();
         b.line_scales.shrink_to_fit();
         b.clips.shrink_to_fit();
         lines.shrink_to_fit();
         Self {
             vertices: b.vertices,
+            gradients: b.gradients,
+            linesofar_f64: b.linesofar_f64,
             line_starts: b.line_starts,
             line_scales: b.line_scales,
             lines,
@@ -197,8 +205,11 @@ impl TessellatedLines {
     }
 
     fn slice(&self, fl: FeatureLines) -> LineSlice<'_> {
+        let range = fl.vertices_start as usize..fl.vertices_end as usize;
         LineSlice {
-            vertices: &self.vertices[fl.vertices_start as usize..fl.vertices_end as usize],
+            vertices: &self.vertices[range.clone()],
+            gradients: if self.gradients.is_empty() { &[] } else { &self.gradients[range.clone()] },
+            linesofar_f64: if self.linesofar_f64.is_empty() { &[] } else { &self.linesofar_f64[range] },
             line_starts: &self.line_starts[fl.lines_start as usize..fl.lines_end as usize],
             line_scales: &self.line_scales[fl.lines_start as usize..fl.lines_end as usize],
         }
@@ -236,6 +247,8 @@ pub(super) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             LineGeom::Raw(g) => g.points.cache_bytes() + bytes(&g.path_starts) + bytes(&g.lines),
             LineGeom::Tessellated(g) => {
                 bytes(&g.vertices)
+                    + bytes(&g.gradients)
+                    + bytes(&g.linesofar_f64)
                     + bytes(&g.line_starts)
                     + bytes(&g.line_scales)
                     + bytes(&g.lines)
@@ -561,7 +574,7 @@ impl LineBucket {
                 }
                 LineGeom::Tessellated(tess) => {
                     for vertices in tess.slice(fl).paths() {
-                        let path = vertices.iter().filter(|v| v.source_point).map(|v| v.pos);
+                        let path = vertices.iter().filter(|v| v.source_point()).map(|v| v.pos);
                         index.line_path(offset_path(path, offset).map(project), radius);
                     }
                 }
@@ -634,7 +647,7 @@ impl LineBucket {
                     let w = lp.width * transform.pixel_ratio;
                     let c = crate::scene::rgba8(lp.c);
                     for vertices in tess.slice(fl).paths() {
-                        let path = vertices.iter().filter(|v| v.source_point).map(|v| v.pos);
+                        let path = vertices.iter().filter(|v| v.source_point()).map(|v| v.pos);
                         scene.push_line(c, w, offset_path(path, lp.offset).map(project), clip);
                     }
                 }
@@ -762,7 +775,7 @@ pub fn draw_line(
         let bucket = match cached {
             Some(bucket) => bucket,
             None => {
-                let bucket = LineBucket::new(layer, ctx, tf, tile.prefers_raw());
+                let bucket = LineBucket::new(layer, ctx, tf, tile.prefers_raw(&style));
                 let bucket = tf.store_geometry(layer, ctx, 0.0, false, bucket);
                 if bucket.is_empty() {
                     continue;
@@ -847,9 +860,11 @@ fn draw_tessellated(
     let LineGeom::Tessellated(tess) = geom else { unreachable!() };
     let gradient = style.has_gradient.then(|| Gradient::new(layer, ctx, &tess.clips, gradient_width(tess)));
     let strips = StripPainter::new(style, tile, target.clip, ctx.tile_to_world(&tf.tile), gradient);
-    let rotations = std::cell::LazyCell::new(|| ctx.rotations(&tf.tile));
+    let mut cached_rotations: Option<Rc<super::RotationGrid>> = None;
+    let mut get_rotations = || Rc::clone(cached_rotations.get_or_insert_with(|| ctx.rotations(&tf.tile)));
     let warped = tile.warped.as_ref();
     let crs = warped.filter(|w| tile.quad.is_none() && w.cacheable).map(|w| tess.crs_points(|p| w.to_crs(p)));
+    let zoom_scale = 2f64.powf(ctx.transform.zoom - style.floor_zoom.max(0.0));
     for (i, &fl) in tess.lines.iter().enumerate().skip(from) {
         let f = &bucket.features[fl.feature_index()];
         let Some(values) = paints.visible(fl, f) else { continue };
@@ -880,11 +895,37 @@ fn draw_tessellated(
                     });
                     tile.draw_thin_strip(&painter, target, affine, tess, fl, dash, &mut scratch.segments);
                     continue;
+                } else if tile.quad.is_some()
+                    && tile.thin_warp
+                    && texture.length > 0.0
+                    && values.width * dpr <= 3.0
+                    && let Some(layout) = tile.feature_layout(style, f)
+                    && layout.cap != super::line_segment::Cap::Square
+                    && let Some(painter) = style.thin_painter(values, layout, false, &tf.tile, tile.clip)
+                {
+                    let quad = tile.quad.unwrap();
+                    let width = style.dash_width(f, &tf.tile, values.width);
+                    let gamma = (1.0 / dpr / texture.length) as f32;
+                    let scale = 1.0 / (texture.length * width * dpr * zoom_scale);
+                    if tile.draw_quad_dashed_tess(
+                        &painter,
+                        target,
+                        quad,
+                        tess,
+                        fl,
+                        texture,
+                        gamma,
+                        width as f32,
+                        scale,
+                        scratch,
+                    ) {
+                        continue;
+                    }
                 }
             }
         }
         let warped =
-            warped.map(|_| (rotations.as_ref(), crs.map(|c| c.points.iter(c.starts[i] as usize..c.points.len()))));
+            warped.map(|_| (&mut get_rotations, crs.map(|c| c.points.iter(c.starts[i] as usize..c.points.len()))));
         strips.draw(target, &mut scratch.vertices, f, values, dash, tess.slice(fl), warped);
     }
 }
@@ -1096,7 +1137,29 @@ mod tests {
         assert_eq!(b.line_scales, [0.0]);
         assert_eq!(b.line_starts, [0]);
         assert!(!b.vertices.is_empty());
-        assert!(b.vertices.iter().all(|v| v.uv_x == 0.0 && v.split == 1));
+        assert_eq!(b.gradients.len(), b.vertices.len());
+        assert!(b.gradients.iter().all(|&(uv_x, split)| uv_x == 0.0 && split == 1));
+    }
+
+    #[test]
+    fn large_line_metrics_linesofar_spills_to_exact_f64_table() {
+        let mut b = Builder::default();
+        // First path has small inline distances; second spills past the 29-bit inline half-distance.
+        b.add_line(&[[0.0, 0.0], [100.0, 0.0]], false, "miter", "butt", 2.0, 1.0, 1.0);
+        let first_len = b.vertices.len();
+        assert!(b.linesofar_f64.is_empty());
+        assert!(b.gradients.is_empty());
+        b.clip = Some((0.5, 0.500_001));
+        b.line_length = 4.0e9; // scaled_distance * line_length ~= 2e9 > 2^30
+        b.add_line(&[[0.0, 10.0], [100.0, 10.0]], false, "miter", "butt", 2.0, 1.0, 1.0);
+        assert_eq!(b.linesofar_f64.len(), b.vertices.len());
+        assert_eq!(b.gradients.len(), b.vertices.len());
+        let slice = b.as_slice();
+        assert_eq!(slice.linesofar(0), 0.0);
+        assert_eq!(slice.linesofar(first_len - 1), 100.0);
+        assert_eq!(slice.gradient(0), (0.0, 0));
+        assert_eq!(slice.linesofar(first_len), 2.0e9);
+        assert_eq!(slice.gradient(first_len).1, 1);
     }
 
     #[test]
@@ -1328,6 +1391,8 @@ mod tests {
             cvv: [0., f64::MAX],
             cuu: [0.; 2],
             cuv: [0.; 2],
+            linear: None,
+            conformal: None,
         };
         let exact = draw(None);
         assert!(exact.iter().any(|p| (127..=128).contains(&p[3])));
@@ -1539,14 +1604,23 @@ mod tests {
         assert_eq!(promoted.lines.len(), tess.lines.len());
         assert_eq!(promoted.line_starts, tess.line_starts);
         assert_eq!(promoted.line_scales, tess.line_scales);
+        assert_eq!(std::mem::size_of::<tessellate::Vertex>(), 24);
+        assert!(tess.gradients.is_empty());
+        assert!(tess.linesofar_f64.is_empty());
         assert_eq!(promoted.vertices.len(), tess.vertices.len());
-        for (a, b) in promoted.vertices.iter().zip(&tess.vertices) {
-            assert_eq!(a.pos, b.pos);
-            assert_eq!(a.extrude, b.extrude);
-            assert_eq!(a.offset, b.offset);
-            assert_eq!(a.round, b.round);
-            assert_eq!(a.up, b.up);
-            assert_eq!(a.linesofar, b.linesofar);
+        for (fl_p, fl_t) in promoted.lines.iter().zip(&tess.lines) {
+            let sp = promoted.slice(*fl_p);
+            let st = tess.slice(*fl_t);
+            assert_eq!(sp.vertices.len(), st.vertices.len());
+            for i in 0..sp.vertices.len() {
+                let (a, b) = (sp.vertices[i], st.vertices[i]);
+                assert_eq!(a.pos, b.pos);
+                assert_eq!(a.extrude, b.extrude);
+                assert_eq!(a.offset, b.offset);
+                assert_eq!(a.round(), b.round());
+                assert_eq!(a.up(), b.up());
+                assert_eq!(sp.linesofar(i), st.linesofar(i));
+            }
         }
     }
 

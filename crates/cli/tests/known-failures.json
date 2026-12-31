@@ -61,7 +61,7 @@
     "combinations/heatmap-translucent--symbol-translucent": {"max_hyab_rmse": 0.017573},
     "combinations/hillshade-translucent--background-translucent": {"max_hyab_rmse": 0.006013},
     "combinations/hillshade-translucent--circle-translucent": {"max_hyab_rmse": 0.010898},
-    "combinations/hillshade-translucent--fill-extrusion-translucent": {"max_hyab_rmse": 0.00994},
+    "combinations/hillshade-translucent--fill-extrusion-translucent": {"max_hyab_rmse": 0.009941},
     "combinations/hillshade-translucent--fill-opaque": {"max_hyab_rmse": 0.009894},
     "combinations/hillshade-translucent--fill-translucent": {"max_hyab_rmse": 0.010281},
     "combinations/hillshade-translucent--heatmap-translucent": {"max_hyab_rmse": 0.018772},

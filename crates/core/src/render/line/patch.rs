@@ -49,7 +49,10 @@ impl LineBucket {
                     point_bounds(raw_points.iter())
                 }
                 LineGeom::Tessellated(tess) => {
-                    if !tess.clips.is_empty() || feature.feature.properties.contains_key(crate::geojson::CLIP_START) {
+                    if !tess.clips.is_empty()
+                        || !tess.linesofar_f64.is_empty()
+                        || feature.feature.properties.contains_key(crate::geojson::CLIP_START)
+                    {
                         return None;
                     }
                     let local;
@@ -65,7 +68,7 @@ impl LineBucket {
                     for path in paths.iter().filter(|_| feature.ty != GeomType::Point) {
                         joints.add_line(&mut b, path, is_polygon, self.overscaling);
                     }
-                    if slot.is_some() == b.vertices.is_empty() {
+                    if !b.linesofar_f64.is_empty() || slot.is_some() == b.vertices.is_empty() {
                         return None;
                     }
                     let Some(slot) = slot else {
