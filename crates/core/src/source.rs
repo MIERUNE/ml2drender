@@ -79,16 +79,16 @@ impl TileJson {
 fn geojson_filter<'a>(
     filter: Option<&'a expression::Expression>,
     check: &'a (dyn Fn(&str) -> bool + Sync),
-) -> impl FnMut(&J) -> bool + 'a {
+) -> impl FnMut(&J, &J) -> bool + 'a {
     let mut scan = filter.map(|e| e.scan());
-    move |f| {
+    move |id, props| {
         let Some(scan) = &mut scan else { return true };
-        let properties = match expression::Value::from_json(&f["properties"]) {
+        let properties = match expression::Value::from_json(props) {
             expression::Value::Object(o) => expression::Properties::Object(o),
             _ => Default::default(),
         };
         let mut feature = expression::Feature::new(properties);
-        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        feature.id = (!id.is_null()).then(|| expression::Value::from_json(id));
         let ctx = expression::EvalContext::new(&feature).with_supported_script(check);
         matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
     }
@@ -101,6 +101,14 @@ pub(crate) struct GeoJsonConfig {
 }
 
 impl GeoJsonConfig {
+    pub(crate) fn builder(&self, count: usize) -> geojson::Builder {
+        geojson::Builder::new(self.options.clone(), count, self.filter.is_none())
+    }
+
+    pub(crate) fn filter<'a>(&'a self, check: &'a (dyn Fn(&str) -> bool + Sync)) -> impl FnMut(&J, &J) -> bool + 'a {
+        geojson_filter(self.filter.as_deref(), check)
+    }
+
     pub(crate) fn from_options(o: GeoJsonOptions, identity: bool) -> Self {
         let scale = geojson::EXTENT / 512.0;
         let cluster = o.cluster.map(|c| supercluster::Options {
@@ -135,8 +143,10 @@ impl GeoJsonConfig {
         bytes: &[u8],
         check: &(dyn Fn(&str) -> bool + Sync),
     ) -> Option<(geojson::GeoJsonIndex, bool)> {
-        let mut keep = geojson_filter(self.filter.as_deref(), check);
-        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut keep)
+        let mut keep = self.filter(check);
+        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut |f| {
+            self.filter.is_none() || keep(&f["id"], &f["properties"])
+        })
     }
 
     pub(crate) fn build(
@@ -150,7 +160,8 @@ impl GeoJsonConfig {
             && data["type"] == "FeatureCollection"
             && let Some(features) = data.get_mut("features").and_then(J::as_array_mut)
         {
-            features.retain(geojson_filter(self.filter.as_deref(), check));
+            let mut keep = self.filter(check);
+            features.retain(|f| keep(&f["id"], &f["properties"]));
         }
         let mut index = geojson::GeoJsonIndex::new(&data, self.options.clone());
         if inline && self.filter.is_none() {

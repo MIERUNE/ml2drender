@@ -37,10 +37,14 @@ fn feature_key(f: &J, o: &Options) -> Option<Id> {
     if f["type"] != "Feature" {
         return None;
     }
+    raw_key(&f["id"], &f["properties"], o)
+}
+
+pub(super) fn raw_key(raw: &J, properties: &J, o: &Options) -> Option<Id> {
     let id = if let Some(name) = &o.promote_id {
-        f["properties"].get(name)?
+        properties.get(name)?
     } else {
-        o.layer_promote_id.as_ref().and_then(|name| f["properties"].get(name)).unwrap_or(&f["id"])
+        o.layer_promote_id.as_ref().and_then(|name| properties.get(name)).unwrap_or(raw)
     };
     key(id)
 }
@@ -188,11 +192,15 @@ impl GeoJsonIndex {
             return;
         }
         let Some(raw) = data["features"].as_array() else { return };
+        self.collect_hidden(raw.len(), |row, options| feature_key(&raw[row], options));
+    }
+
+    pub(super) fn collect_hidden(&mut self, count: usize, mut key: impl FnMut(usize, &Options) -> Option<Id>) {
         let mut hidden = Vec::new();
         let mut next = 0;
-        for i in self.features[1].iter().map(|f| f.row).chain([raw.len()]) {
+        for i in self.features[1].iter().map(|f| f.row).chain([count]) {
             while next < i {
-                let Some(id) = feature_key(&raw[next], &self.options) else { return };
+                let Some(id) = key(next, &self.options) else { return };
                 hidden.push((next, id));
                 next += 1;
             }
