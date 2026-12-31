@@ -20,14 +20,13 @@ impl ExtrusionLight {
             Some(ex::Value::Array(p)) if p.len() == 3 => [num(&p[0]), num(&p[1]), num(&p[2])],
             _ => [1.15, 210., 30.],
         };
-        // Normals are in tile coordinates. Cast shadows in the rotated
-        // ground texture, before the camera applies perspective.
+        // Normals and shadow offsets share the same north-up coordinates.
+        // The executor turns the whole mask with the map.
         let rotation = ctx.transform.bearing_rad;
         let map_fixed = get(Light::Anchor).is_some_and(|v| v.as_str() == Some("map"));
         let azimuth = azimuth.to_radians();
         let map_angle = if map_fixed { azimuth } else { azimuth - rotation };
         let (sa, ca) = map_angle.sin_cos();
-        let (sx, cx) = (map_angle + rotation).sin_cos();
         let (sp, cp) = polar.to_radians().sin_cos();
         let direction = [sa * sp, -ca * sp, cp];
         let intensity = get(Light::Intensity).as_ref().map_or(0.5, num).clamp(0., 1.);
@@ -45,7 +44,7 @@ impl ExtrusionLight {
         Self {
             default_light: light.is_none(),
             direction,
-            shadow_xy: [sx * sp, -cx * sp],
+            shadow_xy: [sa * sp, -ca * sp],
             ambient: rgb(Light::AmbientColor).unwrap_or(color).map(|c| c * ambient),
             direct: color.map(|c| c * intensity * r.max(0.)),
             shadow: if cp > 1e-5 && intensity * r > 0. { shadow } else { 0. },
@@ -85,7 +84,7 @@ impl ExtrusionLight {
     }
 }
 
-// Device-space coordinates on the flat map, before draping. The GPU takes
+// North-up device offsets on the flat map, before rotation and draping. The GPU takes
 // the maximum darkness so overlaps and shared edges never stack.
 #[derive(Default)]
 pub(crate) struct Effects(pub(crate) Vec<[u32; 4]>);

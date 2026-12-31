@@ -28,6 +28,9 @@ interface Header {
   /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
    * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
+    /** Rotate north-up geometry, then shift it by the pixel-pan offset. */
+    rotation?: [number, number, number, number];
+    perspective?: [number, number, number, number];
     /** View-relative Mercator origin and sample offsets in device pixels. */
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
     /** The cosine and the sine of the angle by which the tile is turned. */
@@ -226,16 +229,28 @@ const SURFACE = `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
-  origin: vec2f, stepX: vec2f, stepY: vec2f,
+  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
-  @builtin(position) pos: vec4f, @location(0) color: vec4f,
+  @builtin(position) pos: vec4f, @location(0) @interpolate(linear) color: vec4f,
   @location(1) lighting: vec2f,
+}
+fn perspective(xy: vec2f, h: f32) -> vec4f {
+  let tilt = view.camera.xy;
+  let focal = view.camera.z;
+  let w = focal - dot(vec2f(xy.y, h), tilt);
+  let plane = vec2f(xy.x, h * tilt.x - xy.y * tilt.y);
+  return vec4f(plane * (2.0 * focal) / view.size, w - view.camera.w, w);
 }
 @vertex fn vs(@location(0) p: vec3f, @location(1) word: u32) -> Surface {
   let pos = vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
   if (view.terrain == 0.0) {
+    if (view.camera.z > 0.0) {
+      let r = view.rotation;
+      let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+      return Surface(perspective(xy, p.z), unpack4x8unorm(word), vec2f(1));
+    }
     return Surface(pos, unpack4x8unorm(word), vec2f(1));
   }
   let base = vec4f(202, 219, 184, 255) / 255.0;
@@ -244,11 +259,7 @@ struct Surface {
     // perspective directly, using the same metric slopes as the CPU.
     let xy = view.origin + f32(word & 65535u) * view.stepX + f32(word >> 16u) * view.stepY;
     let h = (p.z - view.focus) * view.scale;
-    let tilt = view.camera.xy;
-    let focal = view.camera.z;
-    let w = focal - dot(vec2f(xy.y, h), tilt);
-    let plane = vec2f(xy.x, h * tilt.x - xy.y * tilt.y);
-    let clip = vec4f(plane * (2.0 * focal) / view.size, w - view.camera.w, w);
+    let clip = perspective(xy, h);
     let slope = p.xy * view.scale / vec2f(length(view.stepX), length(view.stepY));
     let cosine = (1.0 + dot(slope, vec2f(0.55, 0.45))) * inverseSqrt(1.0 + dot(slope, slope));
     let light = 0.55 + 0.45 * clamp(cosine, 0.0, 1.2);
@@ -451,8 +462,7 @@ export class Executor {
   #depth?: GPUTexture;
   #samples: 1 | 4 = 1;
   #msaa?: SceneMSAA;
-  readonly #drapePipeline: (samples: 1 | 4) => GPURenderPipeline;
-  readonly #drape: Partial<Record<1 | 4, GPURenderPipeline>> = {};
+  readonly #terrainPipeline: (samples: 1 | 4, grid: boolean, draped: boolean) => GPURenderPipeline;
 
   /** Change coverage sampling for terrain and buildings on the next draw. */
   setSceneSamples(samples: 1 | 4) {
@@ -505,7 +515,7 @@ export class Executor {
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
     ] });
     this.#noCover = this.#coverTexture(1, 1).createView();
-    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, depthOnly = false, count = 1, textured = false) => {
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, mode: 'shade' | 'depth' | 'opaque' = 'shade', count = 1, textured = false) => {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
@@ -533,14 +543,14 @@ export class Executor {
         },
         multisample: { count },
         depthStencil: code === BUILDING || code === DRAPE ? {
-          format: 'depth24plus-stencil8', depthWriteEnabled: depthOnly,
-          depthCompare: depthOnly ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
+          format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
+          depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
         } : { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
         fragment: {
           module,
           targets: [{
             format: 'rgba8unorm',
-            ...(depthOnly ? { writeMask: 0 } : {}),
+            ...(mode === 'depth' ? { writeMask: 0 } : {}),
             blend: {
               color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
               alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
@@ -552,13 +562,23 @@ export class Executor {
     // First find the nearest surface, then blend it once even for coincident
     // triangles. Keep the depth/stencil target out of ordinary 2D frames.
     const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
-    this.#drapePipeline = count => pipeline(DRAPE, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, false, count);
+    const terrain = new Map<string, GPURenderPipeline>();
+    this.#terrainPipeline = (samples, grid, draped) => {
+      const key = [samples, grid, draped].join('/');
+      let result = terrain.get(key);
+      if (!result) {
+        result = pipeline(draped ? DRAPE : BUILDING, 0, formats,
+          grid ? {} : { compare: 'equal', passOp: 'increment-clamp' }, grid ? 'opaque' : 'shade', samples);
+        terrain.set(key, result);
+      }
+      return result;
+    };
     this.#buildingPipelines = count => {
-      return [pipeline(BUILDING, 0, formats, {}, true, count),
-        pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, false, count)];
+      return [pipeline(BUILDING, 0, formats, {}, 'depth', count),
+        pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, 'shade', count)];
     };
     const textured = (code: string, corners = true) =>
-      pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, false, 1, true);
+      pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, 'shade', 1, true);
     this.#pipelines = {
       raster: textured(pictures.raster(PLACE)),
       hillshade: textured(pictures.hillshade(PLACE)),
@@ -705,16 +725,17 @@ export class Executor {
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     const views = this.#view(draws.length);
     const data = new Float32Array(draws.length * 64);
-    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label, picture, intensity, grid }, i) =>
+    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], dash, label, picture, intensity, grid, perspective, rotation }, i) =>
       data.set(kind === 'background' ? [sx, sy, tx, ty] : kind === 'point' ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
-        ...(grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
+        ...(perspective ?? rotation ?? (grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
           : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
           : dash ? [dash.along, dash.offset, dash.soft, dash.full ? -dash.rows : dash.rows, pixelRatio]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
-          : [intensity ?? 0, 0, 0, 0, pixelRatio])], i * 64));
+          : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
     const whole = new Uint32Array(data.buffer);
-    draws.forEach(({ turn, owner }, i) => {
+    draws.forEach(({ turn, owner, perspective, rotation }, i) => {
+      if (perspective && rotation) data.set(rotation, i * 64 + 24); // SurfaceView.rotation
       if (!turn) return;
       whole[i * 64 + 13] = owner?.[1] ?? 0;
       data.set(turn, i * 64 + 14);
@@ -819,8 +840,8 @@ export class Executor {
       this.#ground = undefined;
     }
     if (drape) {
-      const pipeline = this.#drape[samples] ??= this.#drapePipeline(samples);
       if (!this.#ground) {
+        const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid), true);
         const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
         const view = texture.createView();
@@ -902,10 +923,14 @@ export class Executor {
           scene.setBindGroup(0, views.bind, [j * 256]);
           if (d.grid) {
             scene.setIndexBuffer(buffers.index!, 'uint32');
-            scene.drawIndexed(d.pieces[0]![1]);
+            for (const [first, count] of d.pieces) scene.drawIndexed(count, 1, first);
           } else scene.draw(d.pieces[0]![1]);
         };
-        if (!haveRoofs) {
+        // The indexed grid is opaque even under a transparent map texture.
+        // Shade the closest sample in one pass. Transparent planes and
+        // buildings still need the depth prepass to avoid blending twice.
+        const grid = draws[i]!.grid;
+        if (!haveRoofs && !grid) {
           scene.setPipeline(depth);
           if (terrain) draw(i);
           else {
@@ -913,11 +938,11 @@ export class Executor {
             draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
             haveRoofs = true;
           }
-          hasDepth = true;
         }
-        if (terrain && this.#ground) {
-          scene.setPipeline(this.#drape[samples]!);
-          scene.setBindGroup(1, this.#ground.bind);
+        hasDepth = true;
+        if (grid || (terrain && this.#ground)) {
+          scene.setPipeline(this.#terrainPipeline(samples, !!grid, !!this.#ground));
+          if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
         } else scene.setPipeline(color);
         for (; i < end; i = next(i + 1)) draw(i);
         scene.end();

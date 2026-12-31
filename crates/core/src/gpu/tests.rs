@@ -96,8 +96,10 @@ impl Gpu {
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
             if !d["grid"].is_null() {
-                assert_eq!(pieces[0][1] * 4, mesh["index"].len());
-                let triangles = mesh["index"].as_chunks::<12>().0.iter().map(|tri| {
+                let visible = pieces.iter().flat_map(|&[first, count]| {
+                    mesh["index"][first * 4..(first + count) * 4].as_chunks::<12>().0.iter()
+                });
+                let triangles = visible.map(|tri| {
                     let points = [0, 1, 2].map(|k| {
                         let i = u32::from_le_bytes(word(tri, k)) as usize;
                         [0, 1, 2, 3].map(|j| u32::from_le_bytes(word(&mesh["vertex"], 4 * i + j))).to_vec()
@@ -108,7 +110,8 @@ impl Gpu {
             }
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
                 assert_eq!(pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 }, mesh["vertex"].len());
-                return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
+                let camera = json!([d["rotation"], d["perspective"]]);
+                return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
             }
             if d["kind"] == "point" || d["kind"] == "kernel" {
                 let circles = pieces.iter().flat_map(|&[first, count]| first..first + count);
@@ -1554,11 +1557,12 @@ fn map_light_turns_with_the_footprint_and_viewport_light_stays_fixed() {
         assert_eq!(gpu.header["skipped"], json!([]));
         let effect = gpu.header["draws"].as_array().unwrap().iter().find(|d| d["kind"] == "effects").unwrap();
         let bytes = &gpu.meshes[&effect["mesh"].as_u64().unwrap()]["vertex"];
-        let mut far = [0_f32; 2];
+        let [c, s, tx, ty]: [f64; 4] = serde_json::from_value(effect["rotation"].clone()).unwrap();
+        let mut far = [0_f64; 2];
         for v in bytes.as_chunks::<16>().0 {
-            for (axis, value) in far.iter_mut().enumerate() {
-                *value = value.max(f32::from_le_bytes(v[axis * 4..axis * 4 + 4].try_into().unwrap()) - 256.);
-            }
+            let [x, y] = [0, 4].map(|i| f32::from_le_bytes(v[i..i + 4].try_into().unwrap()) as f64);
+            far[0] = far[0].max(x * c - y * s + tx);
+            far[1] = far[1].max(x * s + y * c + ty);
         }
         far
     };
@@ -1591,4 +1595,31 @@ fn a_rotated_pitched_frame_keeps_its_circle_hits_after_returning_to_flat() {
     assert!(ids(&mut old, 376, 256).is_empty());
     assert_eq!(ids(&mut flat, 376, 256), [42.]);
     assert!(ids(&mut flat, 256, 180).is_empty());
+}
+
+#[test]
+fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":450,"fill-extrusion-ambient-occlusion-ground-radius":2,
+        "fill-extrusion-ambient-occlusion-ground-intensity":0.5}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(1, view().center, 0.002, 4)], &[layer])).unwrap();
+    doc["light"] = json!({"anchor":"map","shadow-intensity":0.4});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    r.enable_feature_queries();
+    r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![0.; 129 * 129]).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let first = gpu.scene();
+    assert_eq!(first.len(), 3);
+    assert!(first[0].2.len() < 128 * 128 / 2);
+    for (pitch, bearing) in [(42., 0.), (42., 29.), (60., 90.), (0., 0.)] {
+        r.set_view(View { bearing, ..view() });
+        gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+        assert_eq!(gpu.written, 0);
+        let scene = gpu.scene();
+        assert_eq!(scene == first, pitch == 0.);
+        assert!(!scene[0].2.is_empty());
+        let index = r.take_feature_index().unwrap();
+        assert_ne!(index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap(), "[]");
+    }
 }

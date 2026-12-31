@@ -7,10 +7,16 @@ export class GroundEffects {
 
   constructor(private readonly device: GPUDevice, viewLayout: GPUBindGroupLayout) {
     const mask = device.createShaderModule({ code: `
-      @group(0) @binding(0) var<uniform> transform: vec4f;
+      struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f }
+      @group(0) @binding(0) var<uniform> view: View;
       struct Pixel { @builtin(position) pos: vec4f, @location(0) strength: f32 }
       @vertex fn vs(@location(0) p: vec3f) -> Pixel {
-        return Pixel(vec4f(p.xy * transform.xy + transform.zw, 0, 1), p.z);
+        let r = view.rotation;
+        var xy = p.xy;
+        if (any(r.xy != vec2f(0))) {
+          xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw + view.size * 0.5;
+        }
+        return Pixel(vec4f(xy * view.transform.xy + view.transform.zw, 0, 1), p.z);
       }
       @fragment fn fs(p: Pixel) -> @location(0) f32 { return p.strength; }
     ` });

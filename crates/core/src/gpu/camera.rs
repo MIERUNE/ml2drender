@@ -14,7 +14,22 @@ pub(crate) struct HeightField {
     step: [f64; 2],
     pub(super) size: [usize; 2],
     max_height: f64,
+    blocks: Vec<Block>,
     samples: Vec<f32>,
+}
+
+// Each block occupies one contiguous run of indices. Include the shared
+// border samples in both blocks so a ridge cannot disappear at a seam.
+struct Block {
+    start: [usize; 2],
+    end: [usize; 2],
+    heights: [f64; 2],
+}
+
+impl Block {
+    fn count(&self) -> usize {
+        (self.end[0] - self.start[0]) * (self.end[1] - self.start[1]) * 6
+    }
 }
 
 impl HeightField {
@@ -38,7 +53,24 @@ impl HeightField {
             return Err(Error::Unsupported("empty GPU elevation grid".into()));
         }
         let max_height = samples.iter().fold(0_f64, |m, h| m.max(f64::from(h.abs())));
-        Ok(Self { origin, step, size, samples, max_height })
+        const SIDE: usize = 8;
+        let [cols, rows] = size;
+        let mut blocks = Vec::new();
+        for y in (0..rows - 1).step_by(SIDE) {
+            for x in (0..cols - 1).step_by(SIDE) {
+                let end = [(x + SIDE).min(cols - 1), (y + SIDE).min(rows - 1)];
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for row in y..=end[1] {
+                    for &h in &samples[row * cols + x..=row * cols + end[0]] {
+                        lo = lo.min(h);
+                        hi = hi.max(h);
+                    }
+                }
+                blocks.push(Block { start: [x, y], end, heights: [lo.into(), hi.into()] });
+            }
+        }
+        Ok(Self { origin, step, size, samples, max_height, blocks })
     }
 
     fn z(&self, x: usize, y: usize) -> f64 {
@@ -68,10 +100,12 @@ impl HeightField {
     pub(super) fn indices(&self) -> Vec<u32> {
         let [w, h] = self.size.map(|n| n as u32);
         let mut indices = Vec::with_capacity(((w - 1) * (h - 1) * 6) as usize);
-        for y in 0..h - 1 {
-            for x in 0..w - 1 {
-                let a = y * w + x;
-                indices.extend([a, a + 1, a + w + 1, a, a + w + 1, a + w]);
+        for block in &self.blocks {
+            for y in block.start[1]..block.end[1] {
+                for x in block.start[0]..block.end[0] {
+                    let a = y as u32 * w + x as u32;
+                    indices.extend([a, a + 1, a + w + 1, a, a + w + 1, a + w]);
+                }
             }
         }
         indices
@@ -208,6 +242,22 @@ impl<'a> Camera<'a> {
         }
     }
 
+    // Store north-up device offsets. Rotation around the target and
+    // perspective can then change without rewriting the surface buffers.
+    pub(crate) fn local(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        [(x - self.t.center[0]) * self.t.pixel_ratio, (y - self.t.center[1]) * self.t.pixel_ratio]
+    }
+
+    pub(crate) fn elevation(&self, h: f64) -> f64 {
+        (h - self.focus_z) * self.scale
+    }
+
+    pub(super) fn rotation(&self) -> [f64; 4] {
+        let (s, c) = self.t.bearing_rad.sin_cos();
+        let [x, y] = self.t.world_to_screen(self.t.center);
+        [c, s, x - self.center[0], y - self.center[1]]
+    }
+
     pub(super) fn drape(&self) -> Drape {
         Drape([self.sin, self.cos, self.focal, self.focal * 0.01])
     }
@@ -305,6 +355,50 @@ impl GridView {
     pub(super) fn uniforms(self) -> serde_json::Value {
         serde_json::json!({"camera":self.camera.0, "focus":self.focus, "scale":self.scale,
             "origin":self.origin,"x":self.x,"y":self.y})
+    }
+
+    // The five clip distances are affine before perspective division.
+    // Cull only when all eight corners of a block lie outside the same plane.
+    fn visible(self, block: &Block) -> bool {
+        let [sin, cos, focal, near] = self.camera.0;
+        let [cx, cy] = self.center.map(|p| p + 1.);
+        let mut outside = 31u8;
+        for i in [block.start[0], block.end[0]] {
+            for j in [block.start[1], block.end[1]] {
+                let [x, y] = [0, 1].map(|k| self.origin[k] + i as f64 * self.x[k] + j as f64 * self.y[k]);
+                for h in block.heights {
+                    let z = (h - self.focus) * self.scale;
+                    let w = focal - y * sin - z * cos;
+                    let v = y * cos - z * sin;
+                    let mut mask = u8::from(w < near - 1.);
+                    mask |= u8::from(x * focal < -cx * w) << 1;
+                    mask |= u8::from(x * focal > cx * w) << 2;
+                    mask |= u8::from(v * focal < -cy * w) << 3;
+                    mask |= u8::from(v * focal > cy * w) << 4;
+                    outside &= mask;
+                    if outside == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn pieces(self, grid: &HeightField) -> Vec<[usize; 2]> {
+        let mut runs: Vec<[usize; 2]> = Vec::new();
+        let mut first = 0;
+        for block in &grid.blocks {
+            let count = block.count();
+            if self.visible(block) {
+                match runs.last_mut() {
+                    Some([start, len]) if *start + *len == first => *len += count,
+                    _ => runs.push([first, count]),
+                }
+            }
+            first += count;
+        }
+        runs
     }
 
     // Parameterize the pick ray by eye distance / focal length. In grid

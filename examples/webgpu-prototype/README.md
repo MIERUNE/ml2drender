@@ -42,7 +42,9 @@ core.setView({ ...view, bearing: 30, pitch: 45 });
 
 The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The host owns tile selection, fetching and decoding.
 
-The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six 32-bit indices along the NW–SE diagonal. A 129 × 129 grid takes 659,472 bytes on first upload. A replacement of the same dimensions writes 266,256 bytes of vertices and reuses the indices. Camera motion changes only the grid uniforms. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
+The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six 32-bit indices along the NW–SE diagonal. A 129 × 129 grid takes 659,472 bytes on first upload. A replacement of the same dimensions writes 266,256 bytes of vertices and reuses the indices. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
+
+The core groups indices into blocks of up to 8 × 8 cells. Each block includes its shared border samples in the elevation bounds. A camera change tests the eight corners of each bounding box against the near plane and four sides of the view before perspective division. A block is discarded only when all corners are outside the same plane. Consecutive visible ranges share a draw call. The indexed terrain is opaque even under translucent roads, so one pass writes depth and color. A transparent plane under a pitched view without elevations still uses a depth prepass.
 
 The core calculates the grid origin relative to the camera in double precision. The vertex shader applies the two rotated sample steps, elevation and pitch, then the GPU clips the triangles. Extreme views use the previous CPU projection path to limit loss of precision, including when the origin, grid span or elevation exceeds 65,536 device pixels.
 
@@ -110,15 +112,43 @@ Run `node measure-terrain.mjs --samples` after building Wasm. One local Chrome r
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use the presented frame’s camera and immutable height samples. The core intersects the pick ray with the grid one row at a time, testing the triangles of crossed cells for the nearest ground depth. It compares this depth to projected building triangles before applying layer filters. A frame with CPU-projected terrain keeps projected triangles for picking. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-Pitch and terrain require a Mercator viewport. The CPU renderer skips extrusions. Extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The core still projects and packs building meshes on the CPU for every new frame, even when no vertex bytes change. An executor-only redraw reuses those meshes. The 2D editing timings below do not measure this work.
+Pitch and terrain require a Mercator viewport. The CPU renderer skips extrusions. Extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The viewport stores north-up building vertices and ground effects relative to the map center. The shader rotates both and applies perspective to buildings. Changing pitch or bearing can reuse the buffers when coverage, lighting and geometry are stable. Viewport-anchored light can change baked shading and shadow direction on a turn. A change of center or zoom can also cause uploads. Orthographic tile output still uses CPU-projected roofs.
 
-Run `node --test --test-name-pattern='terrain reuses|a turn with pitch|4x MSAA|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
+The core still constructs, packs and compares geometry on each new frame. With queries enabled, it projects a separate set of triangles for picking. The viewport can retain offscreen building triangles that the CPU previously discarded. An executor-only redraw reuses the buffers. The 2D editing timings below do not measure this work.
+
+Run `node --test --test-name-pattern='terrain block|terrain reuses|a turn with pitch|4x MSAA|roof styles|extrusions|building demo|foreground ridge|draped roads|ground lighting' tests/drag.test.ts` after building Wasm. The Chrome tests check all eleven profiles, edits to roof direction, rounded corners, AO and shadow state. They probe colors and IDs for overlapping translucent buildings in separate layers, changes to height and base, terrain occlusion, a courtyard, a tile seam and a hidden layer. The drape test also checks a paint edit in a skipped frame and a device pixel ratio change. [Core tests](../../crates/core/src/gpu/tests.rs) also put buildings between a fill, a line and circles that send only what changed, and compare vertices, colors, point hits and box hits with a new renderer after 100 random steps, half of which leave hits for later.
 
 ### Cost of camera and scene changes
 
 Run `node measure-terrain.mjs` in this directory after building Wasm. The script opens the demo in Chrome and changes one slider per animation frame. It measures the synchronous input handler through command submission and counts bytes passed to `GPUQueue.writeBuffer`, including uniforms. It excludes GPU completion and display latency.
 
-For a comparison, build the prototype at `6b57395c` in a separate worktree and keep its `public/ml2drender_wasm.wasm`. Pass that file to `node measure-terrain.mjs --wasm /path/to/previous.wasm` to run the previous core with the same executor. Run the previous and current builds in both orders. The table gives the range of the two medians per build, each over 31 updates after 10 warm-ups. This four-tile scene ran in Chrome on Apple Metal at 1024 × 1024 with one sample. Bearing runs last, with pitch at 40°.
+#### Camera motion with reusable buildings and visible terrain blocks
+
+Run the script in this checkout and at `7ca4d62b`, each with its own executor and Wasm. The four-tile demo ran in Chrome on Apple Metal at 1024 × 1024. The following medians cover 31 updates after 10 warm-ups per slider. The bearing slider runs after the lighting and style edits, at 40° pitch.
+
+| Control | Bytes at `7ca4d62b` | Bytes now |
+| --- | ---: | ---: |
+| Pitch | 157,952 | 6,656 |
+| Bearing | 643,516 | 6,844 |
+| Tower height | 10,048 | 10,048 |
+| Generate, join and change terrain | 469,168 | 469,168 |
+
+Add `--samples` in each checkout for time through queue completion. Two runs in opposite order gave the following ranges of medians over 40 updates per configuration. A pipeline cache refactor between runs left the shaders and draw calls unchanged. Presentation latency is excluded.
+
+| 1024 × 1024 | At `7ca4d62b` | Now |
+| --- | ---: | ---: |
+| Pitch, 1 sample | 2.60–2.80 ms | 2.40–2.50 ms |
+| Pitch, 4 samples | 2.90–2.95 ms | 2.80 ms |
+| Lighting redraw, 1 sample | 1.40 ms | 1.30 ms |
+| Lighting redraw, 4 samples | 1.70–1.80 ms | 1.60–1.80 ms |
+
+The reduction in writes is much larger than the timing change. Four-sample redraw ranges overlap. Prototype Wasm grew by 3,666 bytes, or 1,530 bytes with `gzip -cn9`.
+
+Run `node compare-terrain.mjs /path/to/7ca4d62b.wasm` for per-mesh writes, visibility and hit probes using the current executor for both cores. The six camera poses submitted 4,608–12,800 of 32,768 terrain triangles per frame. Buildings and ground effects had no writes after the first pose. A separate replay with each revision's own executor at one and four samples returned identical ordered IDs at all 12,288 probes. Of 12,582,912 pixels, 18,179 differed, 85 by more than eight levels in any channel, with a maximum difference of 137. This includes changes to building projection and the orientation of the ground AO corner fans. The isolated terrain test compares culled draws against all indices on a grid with a ridge and partial edge blocks. Alpha matched exactly, as did RGB at one sample. At four samples the largest RGB difference was one level.
+
+#### Earlier comparison of CPU-projected terrain and the resident grid
+
+To reproduce the original comparison at `7ca4d62b`, build the prototype at `6b57395c` in a separate worktree and keep its `public/ml2drender_wasm.wasm`. Pass that file to `node measure-terrain.mjs --wasm /path/to/previous.wasm` to run the previous core with the same executor. Run the previous and current builds in both orders. The table gives the range of the two medians per build, each over 31 updates after 10 warm-ups. This four-tile scene ran in Chrome on Apple Metal at 1024 × 1024 with one sample. Bearing runs last, with pitch at 40°.
 
 | Control | Previous | Resident grid | Previous bytes | Resident grid bytes |
 | --- | ---: | ---: | ---: | ---: |
@@ -130,7 +160,7 @@ For a comparison, build the prototype at `6b57395c` in a separate worktree and k
 
 The grid alone sends no geometry during camera motion. When the hill changes, the full grid costs 54,464 more bytes per update across the scene than the previous visible triangle updates. The prototype Wasm grew by 16,327 bytes, or 3,966 bytes with `gzip -cn9`.
 
-Add `--samples` to both commands to wait for `onSubmittedWorkDone()` after each update. At 1024 × 1024 and four samples, pitch changes took 3.75–3.80 ms through queue completion with the previous core and 2.95–3.30 ms with the resident grid. At one sample they took 3.5 and 2.7–3.2 ms respectively. A fixed-camera lighting redraw showed a regression in both orders. At four samples it went from 1.4–1.5 to 1.7–2.55 ms, and at one sample from 1.2–1.3 to 1.35–1.9 ms. The new path submits the full grid every time, including samples outside the viewport, while the previous core culled projected triangles. Profile this cost before choosing a culling strategy. Queue completion excludes presentation.
+Add `--samples` to both commands to wait for `onSubmittedWorkDone()` after each update. At 1024 × 1024 and four samples, pitch changes took 3.75–3.80 ms through queue completion with the previous core and 2.95–3.30 ms with the resident grid. At one sample they took 3.5 and 2.7–3.2 ms respectively. A fixed-camera lighting redraw showed a regression in both orders. At four samples it went from 1.4–1.5 to 1.7–2.55 ms, and at one sample from 1.2–1.3 to 1.35–1.9 ms. That version submitted the full grid every time, including samples outside the viewport, while the previous core culled projected triangles. Queue completion excludes presentation.
 
 Run `node compare-terrain.mjs /path/to/previous.wasm` to compare six camera positions at one and four samples with 70% ground lighting. On this run 60,886 of 12,582,912 pixels differed. A channel differed by more than eight steps at 67 pixels, at most nine in one frame, with a maximum difference of 101. Projection and interpolation now run in the shader. The ordered IDs agreed at all 12,288 probes. The median time to query 1,024 positions per frame went from 20.15 to 6.6 ms in this replay, including the JS and Wasm boundary. The Rust test `grid_ray_agrees_with_projected_triangles` also compares visibility and depth at 15,750 points including near-plane clipping.
 

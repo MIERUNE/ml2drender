@@ -36,13 +36,19 @@ try {
     const rows = [];
     const sample = async ({ core, gpu }, camera) => {
       core.setView(camera);
-      gpu.prepare(core.gpuFrame());
+      const frame = core.gpuFrame();
+      const n = new DataView(frame.bytes.buffer, frame.bytes.byteOffset).getUint32(0, true);
+      const { draws, writes } = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4, 4 + n)));
+      const uploaded = kind => writes.reduce((sum, w) =>
+        sum + (draws.some(d => d.mesh === w.mesh && d.kind === kind) ? w.length : 0), 0);
+      const triangles = draws.find(d => d.grid)?.pieces.reduce((sum, [, count]) => sum + count / 3, 0);
+      gpu.prepare(frame);
       gpu.present();
       const pixels = await gpu.pixels();
       const hits = [];
       const start = performance.now();
       for (let y = 8; y < 512; y += 16) for (let x = 8; x < 512; x += 16) hits.push(gpu.hits(x, y).join());
-      return { pixels, hits, time: performance.now() - start };
+      return { pixels, hits, time: performance.now() - start, triangles, buildings: uploaded('extrusion'), effects: uploaded('effects') };
     };
     for (const samples of [1, 4]) {
       for (const { gpu } of [before, after]) gpu.setSceneSamples(samples);
@@ -59,6 +65,8 @@ try {
           max = Math.max(max, d);
         }
         rows.push({ samples, pitch, bearing, changed, large, max,
+          triangles: b.triangles, buildings: [a.buildings,b.buildings].join(' → '),
+          effects: [a.effects,b.effects].join(' → '),
           differentHits: a.hits.filter((v, i) => v !== b.hits[i]).length,
           beforeMs: +a.time.toFixed(2), afterMs: +b.time.toFixed(2) });
       }

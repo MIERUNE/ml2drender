@@ -747,7 +747,7 @@ impl Renderer {
                     }
                     meshes.grid_mesh = Some((id, grid.size));
                     draws.push(json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],
-                        "mark":0,"pieces":[[0,count]],"grid":view.uniforms()}));
+                        "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
                 Part::Buildings(rows) => {
@@ -764,7 +764,14 @@ impl Renderer {
                         GROUND_EFFECTS => "effects",
                         _ => "extrusion",
                     };
-                    draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}));
+                    let mut draw = json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]});
+                    if key.0 == GROUND_EFFECTS || (key.0 != TERRAIN && !camera.tiled) {
+                        draw["rotation"] = json!(camera.rotation());
+                        if key.0 != GROUND_EFFECTS {
+                            draw["perspective"] = json!(camera.drape().0);
+                        }
+                    }
+                    draws.push(draw);
                     meshes.buildings.insert(key.0, (id, rows));
                     continue;
                 }

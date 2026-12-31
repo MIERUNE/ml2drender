@@ -75,6 +75,7 @@ pub(crate) fn gpu_extrusions(
         return Err(unsupported("extrusion pattern"));
     }
     let mut rows = Vec::new();
+    let mut picks = Vec::new();
     let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
     let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
     let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
@@ -100,9 +101,9 @@ pub(crate) fn gpu_extrusions(
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
         let to_world = ctx.tile_to_world(&tf.tile);
         let meter = camera.meter() * EXTENT / (ctx.tile_px(&tf.tile) * t.pixel_ratio);
-        let screen = |p| {
+        let local = |p| {
             let [x, y] = to_world(p);
-            t.world_to_screen([x + translate[0], y + translate[1]])
+            camera.local([x + translate[0], y + translate[1]])
         };
         for (group, (f, polys)) in bucket.groups.iter().enumerate() {
             let feature = &bucket.features[*f];
@@ -129,7 +130,7 @@ pub(crate) fn gpu_extrusions(
             };
             let wall = paint(Paint::FillExtrusionColor);
             let roof = if roof_color { paint(Paint::FillExtrusionRoofColor) } else { wall.clone() };
-            let start = rows.len();
+            picks.clear();
             for polygon in &bucket.polygons[polys.clone()] {
                 // Buffered copies in adjacent tiles have no surface here. In
                 // particular, do not upload their contact bands a second time.
@@ -155,7 +156,7 @@ pub(crate) fn gpu_extrusions(
                         if light.shadow > 0. && height > 0. {
                             light.cast(
                                 tri.map(|[x, y, h]| {
-                                    let [u, v] = screen([x, y]);
+                                    let [u, v] = local([x, y]);
                                     [u, v, h]
                                 }),
                                 camera.meter(),
@@ -170,10 +171,24 @@ pub(crate) fn gpu_extrusions(
                             let [u, v] = to_world([x, y]);
                             [u + translate[0], v + translate[1], anchor + h]
                         });
+                        if index.is_some() {
+                            camera
+                                .triangle(world, |[x, y, z], _| picks.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]));
+                        }
                         let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
                             let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
                                 .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
                             rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
+                        };
+                        let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [f32; 3]| {
+                            if camera.tiled {
+                                camera.clip_triangle(vertices, |p, v| write(p, shade(v)));
+                            } else {
+                                for ([x, y, h], value) in vertices {
+                                    let [u, v] = camera.local([x, y]);
+                                    write([u as f32, v as f32, camera.elevation(h) as f32], shade(value));
+                                }
+                            }
                         };
                         let Some(normal) = normal else {
                             // Shared roof vertices must get the same lighting regardless
@@ -183,10 +198,10 @@ pub(crate) fn gpu_extrusions(
                                 let n = profile.smooth_normal([x, y], meter);
                                 (world[i], light.incidence(n))
                             });
-                            camera.clip_triangle(lit, |p, cos| write(p, light.diffuse(cos, 0.)));
+                            surface(lit, &|cos| light.diffuse(cos, 0.));
                             return;
                         };
-                        camera.triangle(world, |p, elevation| {
+                        surface(world.map(|p| (p, p[2])), &|elevation| {
                             let above = (elevation - anchor - foot).max(0.);
                             let grad = if wall_side && gradient && height > foot {
                                 0.72 + 0.28 * above / (height - foot)
@@ -198,7 +213,7 @@ pub(crate) fn gpu_extrusions(
                             } else {
                                 0.
                             };
-                            write(p, light.factor(normal, ao).map(|c| c * grad as f32));
+                            light.factor(normal, ao).map(|c| c * grad as f32)
                         });
                     };
                     if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
@@ -236,7 +251,7 @@ pub(crate) fn gpu_extrusions(
                             continue;
                         }
                         if base == 0. && ground_ao > 0. && ground_radius > 0. {
-                            effects.contact(screen(p), screen(q), ground_radius, ground_ao * opacity);
+                            effects.contact(local(p), local(q), ground_radius, ground_ao * opacity);
                         }
                         if camera.tiled && light.shadow == 0. {
                             continue;
@@ -262,7 +277,7 @@ pub(crate) fn gpu_extrusions(
                 }
             }
             if let Some(idx) = &mut index {
-                idx.extrusion(&rows[start..]);
+                idx.extrusion(&picks);
                 idx.finish_feature(tf, feature);
             }
         }

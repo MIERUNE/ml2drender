@@ -103,6 +103,17 @@ for (const [name, layout, paint] of [
   }
 });
 
+test('terrain block culling preserves coverage at ridges and partial edge blocks', async t => {
+  for (const state of await run('terrainBlocks')) {
+    t.diagnostic(JSON.stringify(state));
+    assert.equal(state.alpha, 0);
+    // The resolved color can round differently across MSAA draws.
+    assert.ok(state.max <= (state.samples === 4 ? 2 : 0));
+    assert.ok(state.drawn < state.total);
+    assert.equal(state.drawn === 0, state.pan === 2000);
+  }
+});
+
 test('terrain reuses both buffers during camera motion and indices during elevation edits', async t => {
   const states = await run('residentGrid');
   t.diagnostic(JSON.stringify(states));

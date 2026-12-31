@@ -320,6 +320,52 @@ const tests = {
     return out;
   },
 
+  async terrainBlocks() {
+    const core = new Core(wasm, { version: 8, sources: {}, layers: [] }, view());
+    const executor = await gpu();
+    executor.setGroundLighting(1);
+    const columns = 76, rows = 67;
+    const [w, n] = toLngLat(-768, -768), [e, s] = toLngLat(1280, 1280);
+    const elevations = Float32Array.from({ length: columns * rows }, (_, k) =>
+      750 * Math.sin(k % columns) + (Math.floor(k / columns) === 40 ? 9500 : 0));
+    core.setTerrain({ bounds: [w, s, e, n], columns, rows, elevations });
+    const total = (columns - 1) * (rows - 1) * 6;
+    const cases = [];
+    for (const samples of [1, 4] as const) {
+      executor.setSceneSamples(samples);
+      for (const [pitch, bearing, pan] of [[0, 0, 0], [42, 27, 0], [60, 95, 280], [60, -135, 0], [0, 0, 2000]] as const) {
+        core.setView({ ...view(pan), pitch, bearing });
+        executor.prepare(core.gpuFrame());
+        executor.present();
+        const culled = await executor.pixels();
+        // Replay the identical index buffer without culling. A repeat
+        // frame contains only the header, so no payload needs to move.
+        const frame = core.gpuFrame();
+        const header = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4)));
+        const grid = header.draws[0];
+        const drawn = grid.pieces.reduce((sum: number, pair: number[]) => sum + pair[1]!, 0);
+        grid.pieces = [[0, total]];
+        const json = new TextEncoder().encode(JSON.stringify(header));
+        const bytes = new Uint8Array(4 + json.length);
+        new DataView(bytes.buffer).setUint32(0, json.length, true);
+        bytes.set(json, 4);
+        executor.prepare({ bytes, hits: frame.hits });
+        executor.present();
+        const all = await executor.pixels();
+        let max = 0, alpha = 0;
+        for (let i = 0; i < all.length; i++) {
+          const delta = Math.abs(all[i]! - culled[i]!);
+          if (i % 4 === 3) alpha = Math.max(alpha, delta);
+          else max = Math.max(max, delta);
+        }
+        cases.push({ pitch, bearing, pan, samples, drawn, total, max, alpha });
+      }
+    }
+    executor.destroy();
+    core.free();
+    return cases;
+  },
+
   async residentGrid() {
     const [west, north] = toLngLat(0, 0), [east, south] = toLngLat(512, 512);
     const core = new Core(wasm, { version: 8, sources: {}, layers: [] }, view());
