@@ -962,6 +962,8 @@ impl Renderer {
         self.fades = symbol_fades;
         self.paint_transitions = transitions;
         self.raster_fades = raster_fades;
+        #[cfg(feature = "gpu-prototype")]
+        self.gpu.invalidate_extrusion_styles();
         self.style = compiled.style.clone();
         self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
@@ -1294,6 +1296,8 @@ impl Renderer {
         }
         self.paint_transitions = transitions;
         self.invalidate_frame();
+        #[cfg(feature = "gpu-prototype")]
+        self.gpu.invalidate_extrusion_styles();
         self.global_state = state;
         if update_projection {
             self.refresh_style_projection();

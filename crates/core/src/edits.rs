@@ -527,6 +527,8 @@ impl Renderer {
         {
             return Ok(());
         }
+        #[cfg(feature = "gpu-prototype")]
+        self.gpu.invalidate_extrusion_styles();
         let (old_atmosphere, update_projection) = rebind_state_defaults(style, &changes);
         let transitions = collect_paint_transition_targets(
             style,

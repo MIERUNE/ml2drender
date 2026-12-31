@@ -37,6 +37,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Session validation and compilation costs](map-session/validation.md)
 - [Feature state transfers in MapSession](map-session/feature-state.md)
 - [Unchanged feature state](feature-state-resend.md)
+- [Building style evaluation on WebGPU pans](building-styles.md)
 - [Querying a displayed frame](feature-queries.md)
 - [Layer edit render coverage](layer-edits.md)
 - [Live layer, source and image render tests](live-layer-edits.md)
