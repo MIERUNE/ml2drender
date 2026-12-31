@@ -625,7 +625,8 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             })
         });
         let field = field.flatten();
-        let seen = field.as_ref().map(|(f, g)| (f, g));
+        // Without a shadow, only the ground needs the field.
+        let seen = field.as_ref().filter(|_| light.shadow_intensity > 0.).map(|(f, g)| (f, g));
         // Opaque buildings leave less ground to darken.
         let opaque = opacity >= 1.0;
         if opaque {
