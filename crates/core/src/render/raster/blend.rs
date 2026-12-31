@@ -187,6 +187,13 @@ impl LayerBlend {
         !matches!(self, LayerBlend::Normal | LayerBlend::PlusLighter | LayerBlend::Screen)
     }
 
+    /// The composite of premultiplied `s` (the layer) over premultiplied `d` (the backdrop),
+    /// quantized to premultiplied RGBA8.
+    #[cfg(simd)]
+    pub(in crate::render) fn apply_rgba(self, s: Rgba, d: Rgba) -> [u8; 4] {
+        self.apply(s, d).map(|v| round(v.clamp(0.0, 1.0) * 255.0) as u8)
+    }
+
     /// The composite of premultiplied `s` (the layer) over premultiplied `d` (the backdrop).
     fn apply(self, s: Rgba, d: Rgba) -> Rgba {
         use LayerBlend::*;
@@ -328,6 +335,45 @@ impl Target {
                 }
                 _ => {}
             }
+        }
+        #[cfg(simd)]
+        if matches!(
+            mode,
+            LayerBlend::PlusLighter
+                | LayerBlend::Screen
+                | LayerBlend::Multiply
+                | LayerBlend::Overlay
+                | LayerBlend::HardLight
+                | LayerBlend::Difference
+                | LayerBlend::Exclusion
+                | LayerBlend::Darken
+                | LayerBlend::Lighten
+        ) {
+            let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
+            if full {
+                let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    crate::render::simd::composite_blend(simd, &mut self.px, &layer.px, occ, opacity, mode));
+            } else {
+                let w = self.w;
+                let cull = self.cull;
+                let layer_depth = self.layer;
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    for y in y0..y1 {
+                        let range = y * w + x0..y * w + x1;
+                        let occ = cull.then(|| (&self.occ[range.clone()], layer_depth));
+                        crate::render::simd::composite_blend(
+                            simd,
+                            &mut self.px[range.clone()],
+                            &layer.px[range],
+                            occ,
+                            opacity,
+                            mode,
+                        );
+                    }
+                });
+            }
+            return;
         }
         let w = self.w;
         for y in y0..y1 {

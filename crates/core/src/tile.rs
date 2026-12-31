@@ -212,6 +212,11 @@ impl Transform {
         }
     }
 
+    /// Without the margin that extends the coverage.
+    pub(crate) fn viewport_height_px(&self) -> f64 {
+        (self.viewport_size[1] * self.pixel_ratio).round()
+    }
+
     /// Round the viewport before adding the integer pixel margins. Converting
     /// a padded CSS size back to pixels can move an exact half below the tie.
     pub(crate) fn pixel_size(&self) -> [usize; 2] {

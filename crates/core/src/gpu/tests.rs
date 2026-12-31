@@ -197,7 +197,7 @@ impl Gpu {
                 return (d["clip"].clone(), d["grid"].clone(), triangles.collect());
             }
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
-                let used = pieces[0][1] * if d["kind"] == "circle" { 52 } else { 16 };
+                let used = pieces[0][1] * if d["kind"] == "circle" { 28 } else { 16 };
                 assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
                 let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"]]);
                 return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())]);
@@ -232,7 +232,7 @@ impl Gpu {
                     quad.extend((texels..texels + words).map(|i| u32::from_le_bytes(word(&sheet["texels"], i))));
                     let mut record = read(&mesh["record"], (at[1] & 0x1fff_ffff) as usize, 6);
                     quad.push(at[1] >> 29);
-                    let paint = read(&mesh["paint"], std::mem::take(&mut record[3]) as usize, 12);
+                    let paint = read(&mesh["paint"], std::mem::take(&mut record[3]) as usize, 6);
                     ([quad, record, paint], Vec::new())
                 });
                 let mut label = d["label"].clone();
@@ -1199,7 +1199,7 @@ fn labels_send_what_changed() {
     assert!(kinds.len() == 3 && kinds[1] > 20 && kinds[2] > 60, "{kinds:?}");
     assert_eq!(scene.show(), 0);
     scene.set_paint("text-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
-    assert_written(&mut scene, [("paint", 48)]);
+    assert_written(&mut scene, [("paint", 24)]);
     // The first label is always placed.
     scene.edit(regular(0, [0.0041, 0.004], 0.003, 4));
     let fill = mesh_bytes(4);
@@ -1720,7 +1720,7 @@ fn circles_that_sort_across_tiles_keep_their_order() {
     scene.edit(point(1700, [0.0101, 0.0102]));
     scene.show();
     scene.edit(point(1700, [0.0102, 0.0102]));
-    assert_eq!(scene.show(), 52);
+    assert_eq!(scene.show(), 28);
     // One tile needs no such order.
     scene.set_view(View { center: [0.044, 0.044], width: 256, height: 256, ..view() });
     scene.show();

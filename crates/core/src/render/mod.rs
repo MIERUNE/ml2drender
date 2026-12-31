@@ -240,6 +240,8 @@ pub struct Ctx<'a> {
     bucket_inputs: Option<&'a HashMap<usize, BucketInputs>>,
     queryable: bool,
     pub(crate) keep_buckets: bool,
+    /// Shadows of extrusions from earlier frames.
+    pub(crate) shadow_strips: Option<&'a RefCell<extrusion::Kept>>,
     /// Lay text out in the output's character cells instead of glyphs.
     #[cfg(feature = "scene-capture")]
     pub cells: Option<&'a crate::scene::TextCells>,
@@ -275,6 +277,7 @@ impl<'a> Ctx<'a> {
             bucket_inputs: None,
             queryable: false,
             keep_buckets: true,
+            shadow_strips: None,
             #[cfg(feature = "scene-capture")]
             cells: None,
             paint_transitions: None,

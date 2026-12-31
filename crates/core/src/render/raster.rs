@@ -38,6 +38,8 @@ pub struct Target {
     /// When non-empty, the topmost opaque-pass layer (`layer` value, 0 = none) of each pixel,
     /// standing in for the depth buffer: layers below it skip the pixel, which it overwrites.
     pub occ: Vec<u8>,
+    /// One over the distance from the camera to the nearest extrusion. Empty until a layer needs it.
+    pub depth: Vec<f32>,
     /// Depth of this layer, shared by layers with the same opaque occluders.
     pub layer: u8,
     /// Whether `occ` can hide anything from the layers being drawn.
@@ -95,6 +97,7 @@ impl Target {
             px,
             opaque: BitSet::default(),
             occ: Vec::new(),
+            depth: Vec::new(),
             layer: 0,
             cull: false,
             clip: [0, 0, w, h],
