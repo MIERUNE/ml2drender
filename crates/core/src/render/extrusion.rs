@@ -625,7 +625,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     }
 
     // Pad the height/AO buffer so buildings just outside the tile/clip cast AO and shadows seamlessly in.
-    let ao_pad = ao_radius_px.ceil() as usize;
+    // Cap the border before adding it to window coordinates. The radius
+    // itself still controls the falloff, even when it exceeds usize::MAX.
+    let ao_pad = (ao_radius_px.ceil() as usize).min(MAX_PAD_PX);
     let shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4 && max_height_m > 0.0;
     let shadow_reach =
         if shadows { ((f64::from(max_height_m) / m_per_px) * light.tan_polar).ceil() as usize } else { 0 };
@@ -3414,6 +3416,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ground_ao_window_handles_radius_beyond_addressable_pixels() {
+        let style = json!({
+            "version": 8,
+            "sources": {"b": {"type": "geojson", "data":
+                rect_feature(-0.00005, -0.00005, 0.00005, 0.00005, json!({}))
+            }},
+            "layers": [{"id": "b", "source": "b", "type": "fill-extrusion", "paint": {
+                "fill-extrusion-height": 10,
+                "fill-extrusion-ambient-occlusion-ground-intensity": 0.5,
+                "fill-extrusion-ambient-occlusion-ground-radius": 1e25
+            }}]
+        });
+        let img = render_geojson(style, ortho_view([0., 0.], 16., 17, 17));
+        assert_eq!(img[(8 * 17 + 8) * 4 + 3], 255);
     }
 
     #[test]
