@@ -23,6 +23,15 @@ pub struct ParentFade {
 }
 
 impl ParentFade {
+    /// The scale and the corner of a child in the parent.
+    fn part(&self, child: &TileId) -> Option<[f64; 3]> {
+        let parent = self.parent_id;
+        let dz = child.z.checked_sub(parent.z).filter(|&d| d > 0)?;
+        let scale = 1.0 / (1u64 << dz) as f64;
+        let corner = |child: u32, parent: u32| (child as u64 - ((parent as u64) << dz)) as f64 * scale;
+        Some([scale, corner(child.x, parent.x), corner(child.y, parent.y)])
+    }
+
     #[inline]
     fn mix(&self, parent: [f32; 4], child: [f32; 4]) -> [f32; 4] {
         let inv = 1.0 - self.t;
@@ -222,11 +231,7 @@ pub fn draw_quad(
     let (tw, th) = tex.size();
     let neutral = params.neutral_color();
     let fade_uv = fade.and_then(|f| {
-        let child = q.tile.canonical;
-        let dz = child.z.checked_sub(f.parent_id.z).filter(|&d| d > 0)?;
-        let scale = 1.0 / (1u64 << dz) as f64;
-        let ox = (child.x as u64 - ((f.parent_id.x as u64) << dz)) as f64 * scale;
-        let oy = (child.y as u64 - ((f.parent_id.y as u64) << dz)) as f64 * scale;
+        let [scale, ox, oy] = f.part(&q.tile.canonical)?;
         let (pw, ph) = f.tex.size();
         Some((f, scale, ox, oy, pw as f64 * scale, ph as f64 * scale))
     });

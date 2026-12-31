@@ -4,7 +4,7 @@ mod atlas;
 #[cfg(feature = "gpu-prototype")]
 mod gpu;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use gpu::{DashKey, gpu_lines, stroke};
+pub(crate) use gpu::{dash_rows, gpu_lines, stroke};
 mod patch;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod proptests;
@@ -799,17 +799,26 @@ pub fn draw_line(
         }
         let Some(from) = tile.draw_raw(target, &bucket, &mut paints, &mut dashes, &mut scratch) else { continue };
         bucket.ensure_tessellated(layer, ctx, &tf.tile);
-        let gradient_width = |tess: &TessellatedLines| {
-            if !layer.paint(Paint::LineGradient).is_step() {
-                return 256;
-            }
-            let z = tf.tile.canonical.z;
-            let overzoom = if z == source_maxzoom { 2f64.powf(map_max_zoom - z as f64).ceil() } else { 1.0 };
-            let coverage = tess.max_line_length / EXTENT * 1024.0 * overzoom;
-            (coverage.max(1.0) as u64).next_power_of_two().clamp(256, MAX_TEXTURE_SIZE) as usize
-        };
+        let gradient_width =
+            |tess: &TessellatedLines| gradient_width(layer, &tf.tile, tess, (source_maxzoom, map_max_zoom));
         draw_tessellated(target, &style, &tile, &bucket, from, &mut paints, gradient_width, &mut dashes, &mut scratch);
     }
+}
+
+/// How many colors a row of a gradient has. `max_zooms` are those of the source and of the map.
+fn gradient_width(
+    layer: &Layer,
+    tile: &crate::tile::RenderTile,
+    tess: &TessellatedLines,
+    (source, map): (u8, f64),
+) -> usize {
+    if !layer.paint(Paint::LineGradient).is_step() {
+        return 256;
+    }
+    let z = tile.canonical.z;
+    let overzoom = if z == source { 2f64.powf(map - z as f64).ceil() } else { 1.0 };
+    let coverage = tess.max_line_length / EXTENT * 1024.0 * overzoom;
+    (coverage.max(1.0) as u64).next_power_of_two().clamp(256, MAX_TEXTURE_SIZE) as usize
 }
 
 /// Draw the features of a tessellated bucket, starting with `from`.

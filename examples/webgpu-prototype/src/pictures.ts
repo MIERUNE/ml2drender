@@ -27,9 +27,25 @@ fn color4(i: u32) -> vec4f { return vec4f(numbers[i], numbers[i + 1], numbers[i 
 `;
 
 export const raster = (view: string) => `${picture(view)}
+/** What shows below a tile that is new: \`view.offset\` has the scale and the corner of its part, and how much of the tile shows. */
+@group(1) @binding(2) var parent: texture_2d<f32>;
+fn below(p: vec2i) -> vec4f {
+  return textureLoad(parent, clamp(p, vec2i(0), vec2i(textureDimensions(parent)) - 1), 0);
+}
+fn belowAt(p: vec2f) -> vec4f {
+  if (view.color.x != 0) { return below(vec2i(floor(p))); }
+  let corner = floor(p - 0.5);
+  let f = p - 0.5 - corner;
+  let i = vec2i(corner);
+  return mix(mix(below(i), below(i + vec2i(1, 0)), f.x), mix(below(i + vec2i(0, 1)), below(i + 1), f.x), f.y);
+}
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
-  let t = sampled(in.uvq.xy / in.uvq.z * vec2f(textureDimensions(image)));
+  let uv = in.uvq.xy / in.uvq.z;
+  var t = sampled(uv * vec2f(textureDimensions(image)));
+  if (view.offset.w < 1) {
+    t = mix(belowAt((view.offset.yz + uv * view.offset.x) * vec2f(textureDimensions(parent))), t, view.offset.w);
+  }
   let c = select(t.rgb, t.rgb / t.a, t.a > 0);
   let alpha = t.a * numbers[0];
   let w = vec3f(numbers[5], numbers[6], numbers[7]);

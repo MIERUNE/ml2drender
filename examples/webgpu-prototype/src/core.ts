@@ -23,6 +23,8 @@ interface Exports extends MemoryExports {
   renderer_provide(handle: number, url: number, urlLength: number, data: number, length: number, found: number): void;
   encode_png(ptr: number, len: number, width: number, height: number): number;
   renderer_gpu_frame(handle: number): number;
+  renderer_gpu_frame_ms(handle: number, pitch: number, oldest: number, now: number, symbolFade: number): number;
+  renderer_render_frame_ms(handle: number, oldest: number, now: number, symbolFade: number): number;
   renderer_render(handle: number, oldest: number): number;
   renderer_take_feature_index(handle: number): number;
   feature_index_query(index: number, ptr: number, len: number): number;
@@ -171,6 +173,14 @@ export class Core {
   gpuFrame(): Frame {
     return this.#frame(this.#pitch === 0 ? this.#w.renderer_gpu_frame(this.#handle)
       : this.#w.renderer_gpu_frame_pitched(this.#handle, this.#pitch));
+  }
+  /** Like `gpuFrame`, with fades and paint transitions at a time in milliseconds. It shows what is there while resources are missing. */
+  gpuFrameAt(now: number, symbolFade = 300): Frame {
+    return this.#frame(this.#w.renderer_gpu_frame_ms(this.#handle, this.#pitch, 0, now, symbolFade));
+  }
+  /** The CPU's frame at a time. */
+  renderAt(now: number, symbolFade = 300): Frame {
+    return this.#frame(this.#w.renderer_render_frame_ms(this.#handle, 0, now, symbolFade));
   }
   /** Straight-alpha RGBA from the CPU renderer. */
   render(): Frame {

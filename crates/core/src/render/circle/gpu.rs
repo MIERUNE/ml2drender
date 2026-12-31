@@ -1,12 +1,11 @@
 //! Prototype: the circles of one tile for a GPU, in tile units.
 use super::*;
 use crate::Error;
-use crate::feature_state::FeatureStateKey;
 use crate::render::{
     Edits,
     bucket::BucketKey,
     changes::ChangeLog,
-    gpu::{HeldTile, Mesh, Shade, Shapes, TileShapes, tile_shapes},
+    gpu::{HeldTile, Mesh, Shade, Shapes, Shared, TileShapes, tile_shapes},
     patch::replace,
 };
 use crate::tile::RenderTile;
@@ -146,8 +145,8 @@ pub(crate) fn gpu_points<'a>(
     ctx: &Ctx,
     tiles: &[TileFeatures],
     clip: [usize; 4],
-    states: &ChangeLog<FeatureStateKey>,
+    shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
 ) -> Result<Vec<TileShapes>, Error> {
-    tile_shapes(layer, ctx, tiles, clip, states, held, |tf| CircleBucket::with_points(layer, ctx, tf))
+    tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| CircleBucket::with_points(layer, ctx, tf))
 }

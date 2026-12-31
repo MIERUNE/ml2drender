@@ -522,7 +522,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         );
     }
 
-    /// `None` if the image of the feature's pattern is missing.
+    /// `None` if the image of the feature's pattern is missing, or if its dashes have no length.
     fn texture<'t>(&self, f: &BucketFeature, width: f64, dash: Option<&'t Dash>) -> Option<Texture<'t>>
     where
         'a: 't,
@@ -539,6 +539,9 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         }
         let solid = Texture { pattern: None, dash: None, scale_x: 0.0 };
         let Some(dash) = dash else { return Some(solid) };
+        if dash.length <= 0.0 {
+            return None;
+        }
         // The gradient variant of the shader omits the device pixel ratio.
         let gamma = (if self.gradient.is_some() { 1.0 } else { 1.0 / style.dpr } / dash.length) as f32;
         let width = style.dash_width(f, tile, width);

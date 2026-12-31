@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 struct Gpu {
     meshes: BTreeMap<u64, BTreeMap<String, Vec<u8>>>,
-    dashes: BTreeMap<u64, Vec<u8>>,
     header: J,
     written: usize,
 }
@@ -57,14 +56,6 @@ impl Gpu {
             mesh.get_mut(w["buffer"].as_str().unwrap()).unwrap()[offset..offset + length]
                 .copy_from_slice(&payload[start..start + length]);
         }
-        for d in header["dashes"].as_array().unwrap() {
-            let [id, start, length] = ["dash", "start", "length"].map(|k| d[k].as_u64().unwrap());
-            let rows = payload[start as usize..(start + length) as usize].to_vec();
-            assert!(self.dashes.insert(id, rows).is_none());
-        }
-        for id in header["unusedDashes"].as_array().unwrap() {
-            self.dashes.remove(&id.as_u64().unwrap()).unwrap();
-        }
         for id in header["drops"].as_array().unwrap() {
             self.meshes.remove(&id.as_u64().unwrap()).unwrap();
         }
@@ -75,13 +66,30 @@ impl Gpu {
     /// What each draw shows, whatever the room between features.
     fn scene(&self) -> Vec<(J, J, Vec<Triangle>)> {
         let draws = self.header["draws"].as_array().unwrap();
-        let used = draws.iter().flat_map(|d| [&d["mesh"], &d["label"]["sheet"]]).filter_map(J::as_u64);
+        let used = draws.iter().flat_map(|d| [&d["mesh"], &d["label"]["sheet"], &d["sheet"]]).filter_map(J::as_u64);
         let held: BTreeSet<u64> = self.meshes.iter().filter(|(_, m)| !m.contains_key("quads")).map(|m| *m.0).collect();
         let used: BTreeSet<u64> = used.collect();
         assert!(used.is_superset(&held) && self.meshes.len() <= held.len() + 1, "no mesh leaks");
         let word = |b: &[u8], i: usize| -> [u8; 4] { b[i * 4..i * 4 + 4].try_into().unwrap() };
         let at = |d: &J| json!([d["toScreen"], d["turn"], d["owner"]]);
+        // What is in the sheet instead of where it is.
+        let texels = |d: &J, at: f64, words: usize| -> Vec<u8> {
+            let Some(sheet) = d["sheet"].as_u64().filter(|_| words > 0) else { return Vec::new() };
+            self.meshes[&sheet]["texels"][at as usize * 4..][..words * 4].to_vec()
+        };
+        let dash = |d: &J, dash: &[f64]| texels(d, dash[0], dash[1].abs() as usize * 64);
+        let image = |d: &J, image: &[f64]| {
+            let [w, h] = [image[1] as usize % 4096, image[1] as usize / 4096];
+            texels(d, image[0], if w > 0 { (w + 2) * (h + 2) } else { 0 })
+        };
+        let floats = |b: &[u8]| -> Vec<f64> { (0..4).map(|i| f32::from_le_bytes(word(b, i)).into()).collect() };
         let draw = |d: &J| {
+            if d["kind"] == "sheets" || d["kind"] == "world" {
+                let color: Vec<f64> = serde_json::from_value(d["color"].clone()).unwrap();
+                let pixels = if d["kind"] == "sheets" { image(d, &color) } else { Vec::new() };
+                let what = json!([at(d), color[1], color[2], color[3], d["repeat"]]);
+                return (d["clip"].clone(), what, vec![([vec![], vec![], vec![]], pixels)]);
+            }
             if d["kind"] == "background" {
                 return (d["clip"].clone(), at(d), vec![]);
             }
@@ -91,7 +99,9 @@ impl Gpu {
                     return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
                 }
                 "line" => (4, 2),
-                "dash" => (6, 3),
+                "dash" | "linePattern" => (6, 3),
+                "gradient" => (8, 3),
+                "fillPattern" => (3, if mesh.contains_key(CLASS[2]) { 3 } else { 2 }),
                 _ => (3, 1),
             };
             let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
@@ -140,7 +150,8 @@ impl Gpu {
                         ((quad[10] & 0xffff) * (quad[10] >> 16), std::mem::take(&mut quad[9]) as usize);
                     let words = if quad[11] == 0 { size.div_ceil(4) } else { size } as usize;
                     quad.extend((texels..texels + words).map(|i| u32::from_le_bytes(word(&sheet["texels"], i))));
-                    let mut record = read(&mesh["record"], at[1] as usize, 6);
+                    let mut record = read(&mesh["record"], (at[1] & 0x1fff_ffff) as usize, 6);
+                    quad.push(at[1] >> 29);
                     let paint = read(&mesh["paint"], std::mem::take(&mut record[3]) as usize, 12);
                     ([quad, record, paint], Vec::new())
                 });
@@ -149,8 +160,9 @@ impl Gpu {
                 return (d["clip"].clone(), json!([d["toScreen"], label]), quads.collect());
             }
             let [vertex, index] = ["vertex", "index"].map(|k| &mesh[k]);
-            if d["kind"] == "outline" {
-                let k = usize::from(mesh.contains_key(CLASS[1]));
+            if d["kind"] == "outline" || d["kind"] == "outlinePattern" {
+                // The interior has shown the images.
+                let k = usize::from(mesh.contains_key(CLASS[1 + usize::from(d["kind"] == "outlinePattern")]));
                 let read = |v: usize| [0, 1, 2].map(|i| u32::from_le_bytes(word(vertex, v * 3 + i)));
                 let edges = pieces.iter().flat_map(|&[first, count]| first..first + count);
                 let edges = edges.map(|v| (v, read(v))).filter(|(_, [.., flags])| flags >> 31 == 1);
@@ -177,17 +189,37 @@ impl Gpu {
                 (c[0].0 != c[1].0 || c[1].0 != c[2].0).then(|| {
                     let shade = |k: usize| {
                         let class = u32::from_le_bytes(word(&mesh[CLASS[k]], c[0].1)) as usize;
-                        mesh[SHADE[k]][class * 16..][..16].iter().copied()
+                        let shade = &mesh[SHADE[k]][class * 16..][..16];
+                        let own = floats(shade);
+                        let place = match d["kind"].as_str().unwrap() {
+                            "fillPattern" if k == channels - 1 => Some((0, image(d, &own))),
+                            "linePattern" if k == 0 => Some((0, image(d, &own))),
+                            "dash" | "gradient" if k == 2 && own[2] != 0. => Some((4, dash(d, &own[1..]))),
+                            _ => None,
+                        };
+                        let mut shade = shade.to_vec();
+                        if let Some((at, pixels)) = place {
+                            shade[at..at + 4].fill(0);
+                            shade.extend(pixels);
+                        }
+                        shade
                     };
                     let shades = (0..channels).flat_map(shade).collect();
                     (c.map(|c| c.0), shades)
                 })
             });
-            let mut dash = d["dash"].clone();
-            if let Some(id) = dash.get("id").and_then(J::as_u64) {
-                dash["id"] = json!(self.dashes[&id]);
+            let mut repeat = d["repeat"].clone();
+            let numbers = |v: &J| serde_json::from_value::<Vec<f64>>(v.clone()).ok();
+            if let Some(all) = numbers(&repeat["dash"]) {
+                repeat["dash"][0] = json!(dash(d, &all));
             }
-            (d["clip"].clone(), json!([d["toScreen"], d["mark"], dash]), triangles.collect())
+            let triangles: Vec<Triangle> = triangles.collect();
+            if let Some(ramp) = numbers(&repeat["gradient"]) {
+                let rows = triangles.iter().flat_map(|t| &t.0).map(|v| v[6]).filter(|row| *row != u32::MAX).max();
+                repeat["gradient"][0] =
+                    json!(texels(d, ramp[0], rows.map_or(0, |n| n as usize + 1) * ramp[1] as usize));
+            }
+            (d["clip"].clone(), json!([d["toScreen"], d["mark"], repeat]), triangles)
         };
         draws.iter().map(draw).collect()
     }
@@ -197,6 +229,14 @@ fn parcel(id: usize, ring: &[[f64; 2]]) -> J {
     let ring: Vec<_> = ring.iter().chain(&ring[..1]).collect();
     json!({"type":"Feature","id":id,"properties":{"key":id,"kind":id % 3},
         "geometry":{"type":"Polygon","coordinates":[ring]}})
+}
+
+/// The boundary of a parcel, along which a gradient can run.
+fn path(mut feature: J) -> J {
+    if feature["geometry"]["type"] == "Polygon" {
+        feature["geometry"] = json!({"type":"LineString","coordinates":feature["geometry"]["coordinates"][0]});
+    }
+    feature
 }
 
 /// A regular polygon.
@@ -236,9 +276,11 @@ fn style(features: &[J], paint: &J, layout: &J) -> String {
 }
 
 fn document(features: &[J], layers: &[J]) -> String {
+    let graded = layers.iter().any(|l| l["id"] == "graded");
+    let features: Vec<_> = features.iter().map(|f| if graded { path(f.clone()) } else { f.clone() }).collect();
     let background = json!({"id":"bg","type":"background","paint":{"background-color":"#fff"}});
     let layers: Vec<_> = [&background].into_iter().chain(layers).collect();
-    json!({"version":8,"glyphs":"/{fontstack}/{range}","sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
+    json!({"version":8,"glyphs":"/{fontstack}/{range}","sources":{"s":{"type":"geojson","lineMetrics":graded,"data":{"type":"FeatureCollection","features":features}}},
         "layers":layers})
     .to_string()
 }
@@ -247,9 +289,16 @@ fn view() -> View {
     View { center: [0.044, 0.044], zoom: 12., width: 512, height: 512, tiled: false, ..View::tile(0, 0, 0, 512) }
 }
 
+/// Images for patterns.
+const IMAGES: [(&str, usize, usize, bool); 3] = [("hatch", 6, 4, false), ("cross", 5, 9, false), ("shape", 8, 8, true)];
+
 /// A renderer that has the glyphs and images of the labels.
 fn renderer(features: &[J], layers: &[J], view: View) -> Renderer {
     let mut r = Renderer::new(&document(features, layers), view).unwrap();
+    for (name, w, h, sdf) in IMAGES {
+        let pixels: Vec<u8> = (0..w * h).flat_map(|i| [(i * 7 % 200) as u8, 0, 40, 255 - (i % 5 * 20) as u8]).collect();
+        r.add_image_rgba(name, &pixels, [w, h], &json!({"sdf":sdf}).to_string()).unwrap();
+    }
     if layers.iter().any(|l| l["type"] == "symbol") {
         let options = |sdf: bool| json!({"sdf":sdf}).to_string();
         let pixels = |k: usize| (0..8 * 8 * 4).map(|i| (i * k % 251) as u8).collect::<Vec<_>>();
@@ -315,7 +364,9 @@ impl Scene {
     }
 
     fn edit(&mut self, feature: J) {
-        self.r.update_geojson("s", std::slice::from_ref(&feature), &[]).unwrap();
+        let graded = self.layers.iter().any(|l| l["id"] == "graded");
+        let shape = if graded { path(feature.clone()) } else { feature.clone() };
+        self.r.update_geojson("s", &[shape], &[]).unwrap();
         let id = &feature["id"];
         match self.features.iter_mut().find(|f| f["id"] == *id) {
             Some(old) => *old = feature,
@@ -361,6 +412,7 @@ impl Scene {
         assert!(self.gpu.scene() == expected.scene(), "triangles or colors differ");
         assert_eq!(self.gpu.header["covers"], expected.header["covers"]);
         assert_eq!(self.gpu.header["skipped"], expected.header["skipped"]);
+        assert_eq!(self.gpu.header["groups"], expected.header["groups"]);
         let index = self.r.take_feature_index().unwrap();
         let expected = fresh.take_feature_index().unwrap();
         let expected = hits(&mut fresh, expected);
@@ -657,21 +709,152 @@ fn sorted_lines_and_joints_by_feature_match() {
 
 #[test]
 fn a_layer_that_a_shader_cannot_draw_is_left_out() {
-    let mut scene = Scene::with(both());
-    let whole = scene.gpu.meshes.len();
-    for (value, skipped) in [(json!([0, 0]), 1), (json!([2, 1]), 0), (json!([0, 0]), 1), (J::Null, 0)] {
-        scene.set_paint("line-dasharray", if value.is_null() { value } else { json!(["literal", value]) });
-        // The other layer is drawn, and its features are found.
+    let mut layers = both();
+    layers.push(json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{"fill-extrusion-height":20}}));
+    let mut scene = Scene::with(layers);
+    let whole = scene.gpu.header["draws"].as_array().unwrap().len();
+    for (value, skipped) in [(json!("hatch"), 1), (J::Null, 0), (json!("cross"), 1), (J::Null, 0)] {
+        scene.set_paint("fill-extrusion-pattern", value);
+        // The other layers are drawn, and their features are found.
         scene.show();
         let list = scene.gpu.header["skipped"].as_array().unwrap();
         assert_eq!(list.len(), skipped);
         assert!(
-            list.iter().all(|s| s["layer"] == "lines" && s["reason"].as_str().unwrap().contains("dasharray")),
+            list.iter().all(|s| s["layer"] == "houses" && s["reason"].as_str().unwrap().contains("pattern")),
             "{list:?}"
         );
-        assert_eq!(scene.gpu.meshes.len(), if skipped > 0 { whole / 2 } else { whole });
+        assert_eq!(scene.gpu.header["draws"].as_array().unwrap().len(), whole - skipped);
         let index = scene.r.take_feature_index();
         assert!(index.is_none(), "the hits were taken");
+    }
+}
+
+#[test]
+fn a_layer_is_put_on_the_others_as_a_whole() {
+    let mut scene = Scene::with(vec![outlined(), line()]);
+    let groups = |scene: &Scene| scene.gpu.header["groups"].clone();
+    assert_eq!(groups(&scene), json!([]));
+    scene.set_paint("line-layer-opacity", json!(0.5));
+    assert_eq!(scene.show(), 0, "nothing in the layer changes");
+    assert_eq!(groups(&scene), json!([{"first":2,"end":3,"opacity":0.5,"blend":"normal"}]));
+    scene.set_paint("fill-layer-blend", json!("multiply"));
+    assert_eq!(scene.show(), 0);
+    let fill = json!({"first":0,"end":2,"opacity":1.0,"blend":"multiply"});
+    assert_eq!(groups(&scene), json!([fill, {"first":2,"end":3,"opacity":0.5,"blend":"normal"}]));
+    // Like on the CPU, a layer without opacity is not there to be found.
+    scene.set_paint("line-layer-opacity", json!(0));
+    scene.show();
+    assert_eq!(groups(&scene), json!([fill]));
+    scene.set_paint("line-layer-opacity", json!(1));
+    scene.show();
+    assert_eq!(groups(&scene), json!([fill]));
+}
+
+fn patterned(name: &str) -> J {
+    let mut layer = if name.starts_with("fill") { outlined() } else { line() };
+    layer["paint"][name] = match name {
+        "line-gradient" => gradient("#f00"),
+        _ => json!(["match", ["get", "kind"], 0, "hatch", "cross"]),
+    };
+    if name == "line-gradient" {
+        layer["id"] = json!("graded");
+    }
+    layer
+}
+
+fn gradient(end: &str) -> J {
+    json!(["interpolate", ["linear"], ["line-progress"], 0, "#00f", 1, end])
+}
+
+#[test]
+fn a_pattern_is_sent_once() {
+    for (name, layer) in [("fill-pattern", patterned("fill-pattern")), ("line-pattern", patterned("line-pattern"))] {
+        let mut scene = Scene::with(vec![layer]);
+        assert_eq!(scene.show(), 0);
+        scene.set_paint(name, json!("cross"));
+        let n = scene.show();
+        assert!(n <= 16 * 3 + 400 * 4, "{name}: {n}, the image is there already");
+        scene.set_paint(name, json!("shape"));
+        let n = scene.show();
+        assert!((1..=16 * 3 + 400 * 4 + 400).contains(&n), "{name}: {n}, only the new image");
+        scene.edit(regular(210, place(210), 0.004, 4));
+        let n = scene.show();
+        assert!((1..3000).contains(&n), "{name}: {n}");
+        // Without its image, a feature is not shown.
+        scene.set_paint(name, json!(["match", ["get", "kind"], 0, "missing", "hatch"]));
+        scene.show();
+    }
+}
+
+#[test]
+fn an_image_that_changes_is_sent_again() {
+    let mut scene = Scene::with(vec![patterned("fill-pattern")]);
+    let replace = |r: &mut Renderer, k: usize| {
+        let pixels: Vec<u8> = (0..6 * 4 * 4).map(|i| if i % 4 == 3 { 255 } else { (i * k % 200) as u8 }).collect();
+        r.remove_image("hatch").unwrap();
+        r.add_image_rgba("hatch", &pixels, [6, 4], "{}").unwrap();
+    };
+    for k in [3, 5, 3] {
+        replace(&mut scene.r, k);
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        assert!((1..3000).contains(&scene.gpu.written), "{}", scene.gpu.written);
+        let mut fresh = renderer(&scene.features, &scene.layers, scene.view);
+        replace(&mut fresh, k);
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame().unwrap());
+        assert!(scene.gpu.scene() == expected.scene(), "the pixels differ");
+    }
+}
+
+#[test]
+fn a_gradient_changes_apart_from_the_lines() {
+    let mut scene = Scene::with(vec![patterned("line-gradient")]);
+    assert_eq!(scene.gpu.header["draws"][0]["kind"], "gradient");
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("line-gradient", gradient("#0f0"));
+    let ramp = scene.show();
+    assert!((1..100_000).contains(&ramp), "{ramp}, only the new colors");
+    scene.set_paint("line-gradient", gradient("#f00"));
+    scene.show();
+    // Colors that nobody uses any more do not pile up.
+    let size = |scene: &Scene| {
+        let sheet = scene.gpu.header["draws"][0]["sheet"].as_u64().unwrap();
+        scene.gpu.meshes[&sheet]["texels"].len()
+    };
+    let mut most = 0;
+    for i in 0..60 {
+        scene.set_paint("line-gradient", gradient(&format!("#{:06x}", i * 4001 + 1)));
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        most = most.max(size(&scene));
+    }
+    scene.show();
+    assert!(most < 24 << 20, "{most}");
+}
+
+#[test]
+fn dashes_by_feature_share_their_rows() {
+    let mut scene = Scene::with(vec![dashed()]);
+    let by_kind = |a: J, b: J| json!(["match", ["get", "kind"], 0, ["literal", a], ["literal", b]]);
+    scene.set_paint("line-dasharray", by_kind(json!([2, 1]), json!([3, 1])));
+    scene.show();
+    scene.set_paint("line-dasharray", by_kind(json!([3, 1]), json!([2, 1])));
+    let n = scene.show();
+    assert!(n <= 400 * 16, "{n}, both rows are there already");
+    scene.set_paint("line-width", json!(6));
+    scene.show();
+}
+
+/// The CPU shows nothing either.
+#[test]
+fn dashes_without_a_length_hide_the_line() {
+    for value in [json!([0, 0]), json!(["match", ["get", "kind"], 0, ["literal", [0, 0]], ["literal", [0, 0]]])] {
+        let mut layer = line();
+        layer["paint"]["line-dasharray"] = value;
+        let mut scene = Scene::with(vec![layer]);
+        let shown = scene.r.render().unwrap();
+        let empty = renderer(&scene.features, &[], view()).render().unwrap();
+        let differ = shown.iter().zip(&empty).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0);
     }
 }
 
@@ -728,6 +911,51 @@ fn a_gpu_frame_leaves_the_later_hits_of_the_cpu_frame_alone() {
     }
 }
 
+/// The colors on the way from one to another, whatever the slots are.
+#[test]
+fn paint_moves_with_time() {
+    let mut scene = Scene::with(both());
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        (scene.gpu.written, scene.gpu.header["pending"] == true)
+    };
+    assert_eq!(at(&mut scene, 0.), (0, false));
+    scene.set_paint("line-color", json!("#0f0"));
+    let (first, pending) = at(&mut scene, 1000.);
+    assert!(pending && first <= 400 * 20, "{first}");
+    let (next, pending) = at(&mut scene, 1100.);
+    assert!(pending && (1..=400 * 20).contains(&next), "{next}, every feature has its own color on the way");
+    let (last, pending) = at(&mut scene, 1400.);
+    assert!(!pending && last > 0);
+    assert_eq!(at(&mut scene, 1500.), (0, false));
+    assert!(scene.show() == 0, "a frame without a time shows the same");
+    // One color for all needs only itself.
+    scene.set_paint("line-color", json!("#00f"));
+    at(&mut scene, 2000.);
+    assert_eq!(at(&mut scene, 2100.), (16, true));
+    // A frame without a time ends the transition.
+    scene.show();
+    assert_eq!(scene.gpu.header["pending"], false);
+}
+
+#[test]
+fn labels_fade_with_time() {
+    let mut scene = Scene::with(labels());
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        (written(scene), scene.gpu.header["pending"] == true)
+    };
+    at(&mut scene, 0.);
+    scene.set_view(View { zoom: 12.6, ..view() });
+    assert!(at(&mut scene, 1000.).1);
+    // New labels are sent once they show at all.
+    at(&mut scene, 1100.);
+    let (sizes, pending) = at(&mut scene, 1170.);
+    assert!(pending && sizes.keys().all(|k| k == "paint"), "{sizes:?}, only the opacities change");
+    assert!(!at(&mut scene, 1500.).1);
+    scene.show();
+}
+
 /// Independent sequences, so that they run at the same time.
 macro_rules! random_changes {
     ($($name:ident: $scene:expr, $seed:expr;)*) => {$(
@@ -748,10 +976,11 @@ fn dashed() -> J {
 fn dashes_change_apart_from_the_lines() {
     let mut scene = Scene::with(vec![dashed()]);
     let kind = |scene: &Scene| scene.gpu.header["draws"][0]["kind"].clone();
-    assert_eq!((kind(&scene), scene.gpu.dashes.len()), ("dash".into(), 1));
+    assert_eq!(kind(&scene), "dash");
     scene.set_paint("line-dasharray", json!([3, 1, 1]));
     assert_eq!(scene.show(), 256, "only the new pattern is sent");
-    assert_eq!(scene.gpu.dashes.len(), 1);
+    scene.set_paint("line-dasharray", json!([2, 1]));
+    assert_eq!(scene.show(), 0, "the old pattern is still there");
     // The width scales the dashes too.
     scene.set_paint("line-width", json!(6));
     assert_written(&mut scene, [("shade1", 16), ("shade2", 16)]);
@@ -771,7 +1000,7 @@ fn dashes_change_apart_from_the_lines() {
     // A solid line has other vertices.
     scene.set_paint("line-dasharray", json!(null));
     assert!(scene.show() > 100_000);
-    assert_eq!((kind(&scene), scene.gpu.dashes.len()), ("line".into(), 0));
+    assert_eq!(kind(&scene), "line");
     scene.set_paint("line-dasharray", json!([2, 1]));
     assert!(scene.show() > 100_000);
 }
@@ -1014,6 +1243,7 @@ fn labels_of_all_kinds_match_a_new_renderer() {
         (json!({"icon-text-fit":"both","text-variable-anchor":["top","left"]}), json!({"text-translate":[3,4]})),
         (json!({"text-field":["format","A",{"text-color":"#f00"},["image","dot"],"B",{"font-scale":2}]}), json!({})),
         (json!({"text-allow-overlap":true,"icon-allow-overlap":true}), json!({})),
+        (json!({"text-allow-overlap":true,"symbol-sort-key":["get","kind"]}), json!({"text-halo-width":2})),
         (json!({"text-size":["interpolate",["linear"],["zoom"],12,["+",8,["get","kind"]],13,20]}), json!({})),
     ] {
         let mut layers = labels();
@@ -1069,6 +1299,11 @@ random_changes! {
     dash_changes_match_a_new_renderer_1: Scene::with(vec![dashed()]), 17;
     dash_changes_match_a_new_renderer_2: Scene::with(vec![dashed()]).defer(), 18;
     dash_changes_match_a_new_renderer_3: Scene::with(vec![outlined(), dashed()]), 19;
+    pattern_changes_match_a_new_renderer_1: Scene::with(vec![patterned("fill-pattern")]), 27;
+    pattern_changes_match_a_new_renderer_2: Scene::with(vec![patterned("line-pattern")]), 28;
+    pattern_changes_match_a_new_renderer_3: Scene::with(vec![patterned("fill-pattern"), line()]).defer(), 29;
+    gradient_changes_match_a_new_renderer_1: Scene::with(vec![patterned("line-gradient")]), 30;
+    gradient_changes_match_a_new_renderer_2: Scene::with(vec![patterned("line-gradient")]).defer(), 31;
     outline_changes_match_a_new_renderer_1: Scene::with(vec![outlined()]), 14;
     outline_changes_match_a_new_renderer_2: Scene::with(vec![outlined()]), 15;
     outline_changes_match_a_new_renderer_3: Scene::with(vec![outlined(), line()]).defer(), 16;
@@ -1094,9 +1329,20 @@ fn random_changes(mut scene: Scene, seed: u64) {
         (state >> 33) as usize % n
     };
     let outlined = scene.layers[0]["paint"]["fill-antialias"] == true;
+    let paints = scene.layers[0]["paint"].clone();
+    let repeats = ["fill-pattern", "line-pattern", "line-gradient"].into_iter().find(|name| !paints[name].is_null());
     for step in 0..50 {
         let mut structural = false;
         for _ in 0..1 + random(3) {
+            if let Some(name) = repeats.filter(|_| random(4) == 0) {
+                let by_kind = json!(["match", ["get", "kind"], 0, "missing", 1, "shape", "hatch"]);
+                let on = json!(["case", ["boolean", ["feature-state", "on"], false], "cross", "hatch"]);
+                let images = [J::Null, json!("hatch"), by_kind, on][random(4)].clone();
+                let gradients = [J::Null, gradient("#0f0"), gradient("#f0f"), gradient("#f00")][random(4)].clone();
+                scene.set_paint(name, if name == "line-gradient" { gradients } else { images });
+                structural = true;
+                continue;
+            }
             let ty = &types[random(types.len())];
             if ty == "symbol" && random(2) == 0 {
                 let on = json!(["case", ["boolean", ["feature-state", "on"], false], "#f00", "#333"]);

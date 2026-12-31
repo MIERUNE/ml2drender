@@ -13,6 +13,7 @@ use crate::expression::{
     style::{Key, LayerType, Paint},
 };
 use crate::feature_state::FeatureStateKey;
+use crate::symbol::draw::gpu::Sheet;
 
 /// What a shader reads for each slot or class from one channel.
 pub(crate) type Shade = [f32; 4];
@@ -25,8 +26,16 @@ pub(crate) enum Channel {
     Faint,
     /// How far a line reaches from its center, how far its gap does, its soft edge, and its offset.
     Stroke,
+    /// The opacity alone, for lines whose color comes from a pattern or a gradient.
+    Opacity,
+    /// Where the pixels of a pattern are, `width + 4096 * height`, the pixel ratio (negative for an SDF)
+    /// and the opacity. All zero if nothing shows.
+    Image,
     /// The width of a dashed line at the integer zoom, which scales its dashes.
     DashWidth,
+    /// Like `DashWidth`, with the dashes of the feature: where their rows are, how many (negative if they
+    /// have no gap) and their length.
+    Dash,
     /// How far a circle reaches, its soft edge, and where its stroke starts.
     Disk,
     /// The weight and the radius of a point of a heatmap.
@@ -36,7 +45,7 @@ pub(crate) enum Channel {
 impl Channel {
     fn zoom(self, ctx: &Ctx) -> f64 {
         let zoom = ctx.transform.zoom;
-        if self == Self::DashWidth { zoom.floor() } else { zoom }
+        if matches!(self, Self::DashWidth | Self::Dash) { zoom.floor() } else { zoom }
     }
 
     /// The lowest opacity that shows, if this is a color.
@@ -53,12 +62,25 @@ impl Channel {
         match self {
             Self::Stroke => &[0, 1, 3],
             Self::Disk => &[0],
+            // A feature without its image cannot be hit.
+            Self::Image => &[1],
             _ => &[],
         }
+    }
+
+    /// Whether values are places in the sheet.
+    fn uses_sheet(self) -> bool {
+        matches!(self, Self::Image | Self::Dash)
     }
 }
 
 type Keys = (Channel, &'static [Paint]);
+
+const CIRCLE: &[Keys] = &[
+    (Channel::Faint, &[Paint::CircleOpacity, Paint::CircleColor]),
+    (Channel::Disk, &[Paint::CircleRadius, Paint::CircleStrokeWidth, Paint::CircleBlur]),
+    (Channel::Faint, &[Paint::CircleStrokeOpacity, Paint::CircleStrokeColor]),
+];
 
 /// The paint of a layer, by channel. A fill has a second color only if its outline has its own, and a
 /// circle only if it can have a stroke.
@@ -72,33 +94,48 @@ fn channels(layer: &Layer) -> &'static [Keys] {
         (Channel::Stroke, &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]),
         (Channel::DashWidth, &[Paint::LineWidth]),
     ];
-    const CIRCLE: &[Keys] = &[
-        (Channel::Faint, &[Paint::CircleOpacity, Paint::CircleColor]),
-        (Channel::Disk, &[Paint::CircleRadius, Paint::CircleStrokeWidth, Paint::CircleBlur]),
-        (Channel::Faint, &[Paint::CircleStrokeOpacity, Paint::CircleStrokeColor]),
-    ];
+    const FILL_PATTERN: &[Keys] = &[FILL[0], (Channel::Image, &[Paint::FillOpacity, Paint::FillPattern])];
+    const OUTLINED_PATTERN: &[Keys] = &[FILL[0], FILL[1], FILL_PATTERN[1]];
+    const DASHES: &[Keys] = &[LINE[0], LINE[1], (Channel::Dash, &[Paint::LineWidth, Paint::LineDasharray])];
+    const LINE_PATTERN: &[Keys] = &[(Channel::Image, &[Paint::LineOpacity, Paint::LinePattern]), LINE[1], LINE[2]];
+    const GRADIENT: &[Keys] = &[(Channel::Opacity, &[Paint::LineOpacity]), LINE[1], LINE[2]];
+    const GRADIENT_DASHES: &[Keys] = &[GRADIENT[0], LINE[1], DASHES[2]];
+    let set = |key| layer.paint_properties().is_set(key);
+    let own_dashes = || set(Paint::LineDasharray) && !layer.paint(Paint::LineDasharray).is_feature_constant();
     const HEATMAP: &[Keys] = &[(Channel::Kernel, &[Paint::HeatmapWeight, Paint::HeatmapRadius])];
     match layer.layer_type() {
         LayerType::Heatmap => HEATMAP,
-        LayerType::Circle if layer.paint_properties().is_set(Paint::CircleStrokeWidth) => CIRCLE,
+        LayerType::Circle if set(Paint::CircleStrokeWidth) => CIRCLE,
         LayerType::Circle => &CIRCLE[..2],
-        LayerType::Fill if layer.paint_properties().is_set(Paint::FillOutlineColor) => FILL,
+        LayerType::Fill if set(Paint::FillPattern) && set(Paint::FillOutlineColor) => OUTLINED_PATTERN,
+        LayerType::Fill if set(Paint::FillPattern) => FILL_PATTERN,
+        LayerType::Fill if set(Paint::FillOutlineColor) => FILL,
         LayerType::Fill => &FILL[..1],
-        LayerType::Line if layer.paint_properties().is_set(Paint::LineDasharray) => LINE,
+        LayerType::Line if set(Paint::LinePattern) => LINE_PATTERN,
+        LayerType::Line if set(Paint::LineGradient) && own_dashes() => GRADIENT_DASHES,
+        LayerType::Line if set(Paint::LineGradient) => GRADIENT,
+        LayerType::Line if own_dashes() => DASHES,
+        LayerType::Line if set(Paint::LineDasharray) => LINE,
         LayerType::Line => &LINE[..2],
         _ => &[],
     }
 }
 
+/// The slot after those of the channels has a plan that only tells whether a gradient was edited.
+pub(crate) const GRADIENT_PLAN: usize = 3;
+
 /// Take the plans that an edit of the paint properties `changed` leaves as they are.
 pub(crate) fn unedited_plans<'a>(
     layer: &mut Layer,
     changed: impl Iterator<Item = &'a str>,
-) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 3] {
+) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 4] {
     let mut plans = std::mem::take(&mut layer.gpu_plans);
     // An unused channel would not notice the edits that concern it.
-    plans[channels(layer).len()..].iter_mut().for_each(|plan| drop(plan.take()));
+    plans[channels(layer).len()..GRADIENT_PLAN].iter_mut().for_each(|plan| drop(plan.take()));
     for name in changed {
+        if name == Paint::LineGradient.name() {
+            plans[GRADIENT_PLAN].take();
+        }
         for (plan, (_, keys)) in plans.iter_mut().zip(channels(layer)) {
             if keys.iter().any(|key| key.name() == name) {
                 plan.take();
@@ -119,25 +156,31 @@ pub(crate) enum PaintInputs {
         global_state: Option<Option<GlobalState>>,
         /// Strokes are in device pixels in part.
         pixel_ratio: u64,
+        /// The sheet and the images, for values that depend on them.
+        images: Option<[u64; 2]>,
     },
     /// Depends on something that is not tracked here.
     Unknown,
 }
 
 impl PaintInputs {
-    fn new(plan: &Rc<PropertyPlan>, ctx: &Ctx, zoom: f64, states: &ChangeLog<FeatureStateKey>) -> Self {
+    fn new(plan: &Rc<PropertyPlan>, ctx: &Ctx, channel: Channel, shared: &Shared) -> Self {
         type D = Dependencies;
         let reads = plan.dependencies();
-        let host = D::PITCH | D::BEARING | D::DISTANCE_FROM_CAMERA | D::AVAILABLE_IMAGES | D::SUPPORTED_SCRIPT;
-        if reads.intersects(host) {
+        let host = D::PITCH | D::BEARING | D::DISTANCE_FROM_CAMERA | D::SUPPORTED_SCRIPT;
+        if reads.intersects(host) || reads.contains(D::AVAILABLE_IMAGES) && channel != Channel::Image {
             return Self::Unknown;
         }
         Self::Plan {
             plan: plan.clone(),
-            zoom: reads.contains(D::ZOOM).then_some(zoom.to_bits()),
-            feature_state: reads.contains(D::FEATURE_STATE).then(|| states.now()),
+            zoom: reads.contains(D::ZOOM).then_some(channel.zoom(ctx).to_bits()),
+            feature_state: reads.contains(D::FEATURE_STATE).then(|| shared.states.now()),
             global_state: reads.contains(D::GLOBAL_STATE).then(|| ctx.global_state.cloned()),
             pixel_ratio: ctx.transform.pixel_ratio.to_bits(),
+            images: channel.uses_sheet().then(|| {
+                let images = if channel == Channel::Image { shared.images(ctx) } else { 0 };
+                [shared.sheet.borrow().generation, images]
+            }),
         }
     }
 
@@ -145,12 +188,13 @@ impl PaintInputs {
     fn same_but_states(&self, other: &Self) -> bool {
         match (self, other) {
             (
-                Self::Plan { plan: p, zoom: z, global_state: g, pixel_ratio: r, .. },
-                Self::Plan { plan, zoom, global_state, pixel_ratio, .. },
+                Self::Plan { plan: p, zoom: z, global_state: g, pixel_ratio: r, images: i, .. },
+                Self::Plan { plan, zoom, global_state, pixel_ratio, images, .. },
             ) => {
                 Rc::ptr_eq(p, plan)
                     && z == zoom
                     && r == pixel_ratio
+                    && i == images
                     && match (g, global_state) {
                         (Some(a), Some(b)) => GlobalState::changed_keys(a.as_ref(), b.as_ref()).next().is_none(),
                         (a, b) => a.is_none() && b.is_none(),
@@ -158,6 +202,86 @@ impl PaintInputs {
             }
             _ => false,
         }
+    }
+}
+
+/// What the rows of a gradient are made from. The plan is replaced when the gradient is edited.
+#[derive(Clone)]
+pub(crate) struct RampKey {
+    pub(crate) plan: Rc<PropertyPlan>,
+    pub(crate) state: Option<GlobalState>,
+    pub(crate) width: usize,
+    pub(crate) clips: Vec<(f64, f64)>,
+}
+
+impl RampKey {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.plan, &other.plan)
+            && self.width == other.width
+            && self.clips == other.clips
+            && GlobalState::changed_keys(self.state.as_ref(), other.state.as_ref()).next().is_none()
+    }
+}
+
+/// What all layers of a frame share.
+pub(crate) struct Shared<'a> {
+    pub(crate) states: &'a ChangeLog<FeatureStateKey>,
+    pub(crate) sheet: std::cell::RefCell<&'a mut Sheet>,
+    images: std::cell::OnceCell<u64>,
+    /// Whether a place in the sheet does not fit in a channel.
+    full: std::cell::Cell<bool>,
+}
+
+impl<'a> Shared<'a> {
+    pub(crate) fn new(states: &'a ChangeLog<FeatureStateKey>, sheet: &'a mut Sheet) -> Self {
+        Self { states, sheet: sheet.into(), images: Default::default(), full: Default::default() }
+    }
+
+    /// Differs if a name got another image. The sheet keeps those that a channel uses, so none of
+    /// them has the address of an old one.
+    fn images(&self, ctx: &Ctx) -> u64 {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        let hasher = BuildHasherDefault::<crate::hash::FxHasher>::default();
+        let hash = |(name, image): (&String, &Rc<_>)| hasher.hash_one((name, Rc::as_ptr(image) as usize));
+        *self.images.get_or_init(|| ctx.images.iter().map(hash).fold(0, u64::wrapping_add))
+    }
+
+    /// Numbers up to 2^24 are exact in a channel.
+    fn place(&self, at: u32) -> f32 {
+        self.full.set(self.full.get() || at > 1 << 24);
+        at as f32
+    }
+
+    /// `Channel::Image`, if the opacity is not below `least`.
+    pub(crate) fn image(&self, ctx: &Ctx, name: &Value, opacity: f64, least: f64) -> Shade {
+        let image = pattern::image_name(name).and_then(|name| ctx.images.get(name));
+        let Some(image) = image.filter(|i| opacity >= least && i.w > 0 && i.h > 0) else { return [0.; 4] };
+        self.full.set(self.full.get() || image.w.max(image.h) >= 4096);
+        let ratio = image.pixel_ratio as f32;
+        [
+            self.place(self.sheet.borrow_mut().pattern(image)),
+            (image.w + 4096 * image.h) as f32,
+            if image.sdf { -ratio } else { ratio },
+            opacity as f32,
+        ]
+    }
+
+    /// Where the rows of a pattern of dashes are, how many (negative if they have no gap) and its length.
+    pub(crate) fn dash(&self, lengths: &Value, round: bool) -> [f32; 3] {
+        let Value::Array(lengths) = lengths else { return [0.; 3] };
+        let lengths: Vec<f64> = lengths.iter().map(num).collect();
+        let length: f64 = lengths.iter().sum();
+        if lengths.is_empty() {
+            return [0.; 3];
+        }
+        let (at, rows) = self.sheet.borrow_mut().dash(lengths, round);
+        [self.place(at), rows as f32, length as f32]
+    }
+
+    /// The place of a gradient's first row.
+    pub(crate) fn ramp(&self, key: RampKey, rows: impl FnOnce() -> Vec<[u8; 4]>) -> Result<f32, Error> {
+        let at = self.place(self.sheet.borrow_mut().ramp(key, rows));
+        if self.full.get() { Err(Error::Unsupported("GPU prototype: too many gradients".into())) } else { Ok(at) }
     }
 }
 
@@ -372,13 +496,25 @@ pub(crate) enum Outline {
     Everywhere,
 }
 
-/// How a tile of dashed lines uses its dashes. Lengths are in CSS pixels at the integer zoom.
-pub(crate) struct DashScale {
-    pub(crate) dash: Rc<line::DashKey>,
-    /// For each tile unit.
-    pub(crate) along: f64,
-    /// Tile units for each unit of a line's offset.
-    pub(crate) offset: f64,
+/// What repeats in a tile. Its pixels are in the sheet.
+pub(crate) enum Repeat {
+    /// For the kinds `fillPattern` and `outlinePattern`: what `pattern_pos` needs, and whether outlines
+    /// have a color of their own.
+    Fill { offset: [f32; 4], along: f64, outlined: bool },
+    Line {
+        /// Whether it is an image, for the kind `linePattern`.
+        pattern: bool,
+        /// CSS pixels at the integer zoom for each tile unit.
+        along: f64,
+        /// Tile units for each unit of a line's offset.
+        offset: f64,
+        /// How soft the ends of dashes are.
+        soft: f64,
+        /// The dashes of all features, unless they have their own.
+        dash: Option<[f32; 3]>,
+        /// Where the first row of a gradient is, its width, and whether it has steps.
+        gradient: Option<[f32; 3]>,
+    },
 }
 
 pub(crate) struct TileShapes {
@@ -397,8 +533,7 @@ pub(crate) struct TileShapes {
     pub(crate) geometry: Geometry,
     pub(crate) channels: Vec<(PaintInputs, Shades)>,
     pub(crate) outline: Outline,
-    /// For the kind `dash`, unless this zoom has no dashes.
-    pub(crate) dash: Option<DashScale>,
+    pub(crate) repeat: Option<Repeat>,
     /// For the kind `kernel`.
     pub(crate) intensity: Option<f32>,
     /// The features of the source layer whose hits changed. `None` if any may have.
@@ -459,9 +594,15 @@ fn rebuilt<S: Shapes>(shapes: &S, scratch: &mut S::Scratch, held: Option<&HeldTi
 }
 
 /// How one channel of a layer is evaluated in this frame.
-struct Painter<'a> {
+struct Painter<'a, 's> {
+    layer: &'a Layer,
+    ctx: &'a Ctx<'a>,
+    shared: &'a Shared<'s>,
+    keys: &'static [Paint],
     channel: Channel,
     pixel_ratio: f64,
+    /// Whether a value is on its way to another, which every frame evaluates again.
+    moving: bool,
     /// `None` if all features share the values.
     plan: Option<&'a Rc<PropertyPlan>>,
     palette: Option<(Rule, Vec<Shade>)>,
@@ -476,21 +617,43 @@ struct Painter<'a> {
 /// Opacities below this show nothing.
 const MIN_OPACITY: f64 = 0.01;
 
-impl<'a> Painter<'a> {
+impl<'a, 's> Painter<'a, 's> {
     fn new(
         layer: &'a Layer,
-        ctx: &Ctx<'a>,
+        ctx: &'a Ctx<'a>,
         env: &Environment<'a>,
         slot: &'a std::cell::OnceCell<Rc<PropertyPlan>>,
+        shared: &'a Shared<'s>,
         (channel, keys): Keys,
     ) -> Self {
         let pixel_ratio = ctx.transform.pixel_ratio;
-        let shared = keys.iter().all(|&key| layer.paint(key).is_feature_constant());
-        let plan = (!shared).then(|| slot.get_or_init(|| Rc::new(layer.property_plan(keys.iter().copied()))));
-        let constant = |key| ctx.eval_paint(layer, layer.paint(key), None, &dummy_tile(), channel.zoom(ctx));
-        let palette = if shared {
+        // Until its own color has come, an outline has that of its fill.
+        let unset = keys.contains(&Paint::FillOutlineColor)
+            && ctx.is_paint_transition_unset(layer.index, Paint::FillOutlineColor);
+        let keys = if unset { &[Paint::FillOpacity, Paint::FillColor] } else { keys };
+        // The width that scales dashes does not take part, like on the CPU.
+        let moving = unset
+            || !matches!(channel, Channel::DashWidth | Channel::Dash)
+                && keys.iter().any(|&key| ctx.has_paint_transition_key(layer.index, key));
+        let same = keys.iter().all(|&key| {
+            layer.paint(key).is_feature_constant() && !(moving && ctx.transitions_from_features(layer.index, key))
+        });
+        let plan = (!same && !moving).then(|| slot.get_or_init(|| Rc::new(layer.property_plan(keys.iter().copied()))));
+        let constant = |key| {
+            if moving {
+                return ctx.paint(layer, key, None, &dummy_tile());
+            }
+            ctx.eval_paint(layer, layer.paint(key), None, &dummy_tile(), channel.zoom(ctx))
+        };
+        let palette = if same && channel == Channel::Image {
+            // The name is that of the integer zoom, but not the opacity.
+            let name = ctx.eval_paint(layer, layer.paint(keys[1]), None, &dummy_tile(), ctx.transform.zoom.floor());
+            Some((Rule::Shared, vec![shared.image(ctx, &name, num(&constant(keys[0])), MIN_OPACITY)]))
+        } else if same {
             let row: Vec<Value> = keys.iter().map(|&key| constant(key)).collect();
             Some((Rule::Shared, vec![channel.shade(&row, pixel_ratio)]))
+        } else if moving {
+            None
         } else if let Some(least) = channel.min_opacity()
             && layer.paint(keys[0]).is_feature_constant()
         {
@@ -510,27 +673,57 @@ impl<'a> Painter<'a> {
             None
         };
         Self {
+            layer,
+            ctx,
+            shared,
+            keys,
             channel,
             pixel_ratio,
+            moving,
             plan,
             palette,
-            scan: plan.map(|plan| PaintScan::new(ctx, layer, plan, env)),
+            scan: plan.filter(|_| !channel.uses_sheet()).map(|plan| PaintScan::new(ctx, layer, plan, env)),
             columns: None,
             numbers: Default::default(),
             colors: Vec::new(),
         }
     }
 
-    fn one(&mut self, feature: &BucketFeature) -> Shade {
+    fn one(&mut self, feature: &BucketFeature, tile: &RenderTile) -> Shade {
+        let Self { layer, ctx, shared, keys, .. } = *self;
+        let paint = |key, zoom| {
+            if self.moving && ctx.has_paint_transition_key(layer.index, key) {
+                return ctx.paint(layer, key, Some(feature), tile);
+            }
+            ctx.eval_paint(layer, layer.paint(key), Some(feature), tile, zoom)
+        };
+        let zoom = self.channel.zoom(ctx);
+        match self.channel {
+            Channel::Image => {
+                let constant = layer.paint(keys[1]).is_feature_constant();
+                let whole = if constant { ctx.transform.zoom.floor() } else { tile.overscaled_z as f64 };
+                return shared.image(ctx, &paint(keys[1], whole), num(&paint(keys[0], zoom)), MIN_OPACITY);
+            }
+            Channel::Dash => {
+                let cap = ctx.layout(layer, crate::expression::style::Layout::LineCap, Some(feature), tile);
+                let [at, rows, length] = shared.dash(&paint(keys[1], zoom), cap.as_str() == Some("round"));
+                return [num(&paint(keys[0], zoom)) as f32, at, rows, length];
+            }
+            _ => {}
+        }
+        if self.moving {
+            let row: Vec<Value> = keys.iter().map(|&key| paint(key, zoom)).collect();
+            return self.channel.shade(&row, self.pixel_ratio);
+        }
         let scan = self.scan.as_mut().expect("shared paint has a palette");
         self.channel.shade(scan.evaluate(feature), self.pixel_ratio)
     }
 
-    fn all(&mut self, shapes: &impl Shapes, env: &'a Environment<'a>) -> Result<Vec<Shade>, Error> {
+    fn all(&mut self, shapes: &impl Shapes, tile: &RenderTile, env: &'a Environment<'a>) -> Result<Vec<Shade>, Error> {
         let count = shapes.slots();
         let plan = self.plan.expect("shared paint has a palette");
-        if plan.dependencies().contains(Dependencies::GEOMETRY) {
-            return Ok((0..count).map(|slot| self.one(shapes.feature(slot))).collect());
+        if plan.dependencies().contains(Dependencies::GEOMETRY) || self.channel.uses_sheet() {
+            return Ok((0..count).map(|slot| self.one(shapes.feature(slot), tile)).collect());
         }
         let failed = |e| Error::Unsupported(format!("GPU prototype: {e}"));
         let states = self.scan.as_ref().and_then(|s| s.states);
@@ -557,6 +750,12 @@ impl<'a> Painter<'a> {
                     if o < least { [0.; 4] } else { c.map(|v| (v * o) as f32) }
                 };
                 Ok(opacity.iter().zip(&self.colors).map(shade).collect())
+            }
+            Channel::Image | Channel::Dash => unreachable!("evaluated one by one"),
+            Channel::Opacity => {
+                let [opacity, ..] = &mut self.numbers;
+                write(scan, rows, &mut [PaintColumn::Number(opacity)]).map_err(failed)?;
+                Ok(opacity.iter().map(|&[o]| if o < MIN_OPACITY { [0.; 4] } else { [o as f32, 0., 0., 0.] }).collect())
             }
             Channel::DashWidth => {
                 let [width, ..] = &mut self.numbers;
@@ -591,12 +790,12 @@ impl<'a> Painter<'a> {
     fn paint(
         &mut self,
         shapes: &impl Shapes,
-        layer: &Layer,
+        tile: &RenderTile,
         inputs: &PaintInputs,
         env: &'a Environment<'a>,
-        states: &ChangeLog<FeatureStateKey>,
         known: Option<(&HeldShades, &[usize])>,
     ) -> Result<Shades, Error> {
+        let (layer, states) = (self.layer, self.shared.states);
         if let Some((rule, shades)) = &self.palette {
             let class = |slot: usize| rule.class(shapes.feature(slot));
             let classes = match known {
@@ -606,6 +805,9 @@ impl<'a> Painter<'a> {
                 _ => Classes::All((0..shapes.slots()).map(class).collect()),
             };
             return Ok(Shades::Palette(rule.clone(), shades.clone(), classes));
+        }
+        if self.moving {
+            return Ok(Shades::All((0..shapes.slots()).map(|slot| self.one(shapes.feature(slot), tile)).collect()));
         }
         // The slots whose geometry or state changed, if nothing else did.
         let few = known.filter(|(held, _)| held.inputs.same_but_states(inputs)).and_then(|(held, changed)| {
@@ -629,9 +831,9 @@ impl<'a> Painter<'a> {
         });
         match few {
             Some(few) => {
-                Ok(Shades::Slots(few.into_iter().map(|slot| (slot, self.one(shapes.feature(slot)))).collect()))
+                Ok(Shades::Slots(few.into_iter().map(|slot| (slot, self.one(shapes.feature(slot), tile))).collect()))
             }
-            None => Ok(Shades::All(self.all(shapes, env)?)),
+            None => Ok(Shades::All(self.all(shapes, tile, env)?)),
         }
     }
 }
@@ -654,6 +856,8 @@ impl Channel {
             }
             Self::Stroke => line::stroke([0, 1, 2, 3].map(|i| num(&row[i])), pixel_ratio),
             Self::Disk => circle::gpu::disk([0, 1, 2].map(|i| num(&row[i])), pixel_ratio),
+            Self::Opacity => [Some(num(&row[0])).filter(|o| *o >= MIN_OPACITY).unwrap_or(0.) as f32, 0., 0., 0.],
+            Self::Image | Self::Dash => unreachable!("needs the sheet"),
             Self::DashWidth => [num(&row[0]) as f32, 0., 0., 0.],
             Self::Kernel => [num(&row[0]) as f32, num(&row[1]) as f32, 0., 0.],
         }
@@ -686,24 +890,28 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     ctx: &Ctx,
     tiles: &[TileFeatures],
     clip: [usize; 4],
-    states: &ChangeLog<FeatureStateKey>,
+    shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
     bucket: impl Fn(&TileFeatures) -> Option<Rc<S>>,
 ) -> Result<Vec<TileShapes>, Error> {
     let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id())));
-    if ctx.has_paint_transition(layer.index) {
-        return unsupported("a paint transition");
-    }
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let floor_env = ctx.eval_environment(ctx.transform.zoom.floor()).with_image_lookup(&lookup);
-    let env_of = |channel| if channel == Channel::DashWidth { &floor_env } else { &env };
-    let channels = channels(layer);
+    let env_of = |channel| if matches!(channel, Channel::DashWidth | Channel::Dash) { &floor_env } else { &env };
+    let stroke = [Paint::CircleStrokeWidth, Paint::CircleStrokeColor, Paint::CircleStrokeOpacity];
+    let channels = if *layer.layer_type() == LayerType::Circle
+        && stroke.iter().any(|&key| ctx.has_paint_transition_key(layer.index, key))
+    {
+        CIRCLE
+    } else {
+        channels(layer)
+    };
     let mut painters: Vec<_> = channels
         .iter()
         .zip(&layer.gpu_plans)
-        .map(|(&keys, slot)| Painter::new(layer, ctx, env_of(keys.0), slot, keys))
+        .map(|(&keys, slot)| Painter::new(layer, ctx, env_of(keys.0), slot, shared, keys))
         .collect();
     let mut scratch = S::Scratch::default();
     let mut out = Vec::new();
@@ -740,11 +948,10 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         let mut shades = Vec::with_capacity(painters.len());
         let mut hits = changed.clone();
         for (i, painter) in painters.iter_mut().enumerate() {
-            let inputs = painter
-                .plan
-                .map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, painter.channel.zoom(ctx), states));
+            let inputs =
+                painter.plan.map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, painter.channel, shared));
             let known = known.map(|(held, changed)| (&held.channels[i], changed));
-            let new = painter.paint(shapes, layer, &inputs, env_of(painter.channel), states, known)?;
+            let new = painter.paint(shapes, &tf.tile, &inputs, env_of(painter.channel), known)?;
             let reach = painter.channel.reach();
             if !reach.is_empty() {
                 let moved = known.and_then(|(held, _)| moved_hits(held, &new, reach));
@@ -752,21 +959,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             }
             shades.push((inputs, new));
         }
-        let tr = ctx.translate(layer, S::LAYER, &tf.tile);
-        let world = ctx.tile_to_world(&tf.tile);
-        let screen = |p: [f64; 2]| {
-            let w = world(p);
-            ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
-        };
-        let (a, b, right) = (screen([0., 0.]), screen([EXTENT, EXTENT]), screen([EXTENT, 0.]));
-        let side = [right[0] - a[0], right[1] - a[1]];
-        let length = side[0].hypot(side[1]);
-        // A north-up view scales and shifts each axis on its own.
-        let (turn, scale) = if side[1] == 0. && side[0] > 0. {
-            ([1., 0.], [b[0] - a[0], b[1] - a[1]])
-        } else {
-            (side.map(|v| v / length), [length; 2])
-        };
+        let (turn, to_screen) = placement(ctx, &tf.tile, ctx.translate(layer, S::LAYER, &tf.tile));
         out.push(TileShapes {
             kind: S::KIND,
             stride: S::STRIDE,
@@ -775,15 +968,37 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             clip,
             owned,
             turn,
-            to_screen: [scale[0] / EXTENT, scale[1] / EXTENT, a[0], a[1]],
+            to_screen,
             revision: shapes.log().now(),
             geometry,
             channels: shades,
             outline: Outline::None,
-            dash: None,
+            repeat: None,
             intensity: None,
             features: hits.map(|slots| slots.iter().map(|&slot| shapes.feature(slot).index).collect()),
         });
     }
+    if shared.full.get() {
+        return unsupported("too many patterns");
+    }
     Ok(out)
+}
+
+/// How a tile that is moved by `tr` maps to the output: `TileShapes::turn` and `TileShapes::to_screen`.
+pub(crate) fn placement(ctx: &Ctx, tile: &RenderTile, tr: [f64; 2]) -> ([f64; 2], [f64; 4]) {
+    let world = ctx.tile_to_world(tile);
+    let screen = |p: [f64; 2]| {
+        let w = world(p);
+        ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+    };
+    let (a, b, right) = (screen([0., 0.]), screen([EXTENT, EXTENT]), screen([EXTENT, 0.]));
+    let side = [right[0] - a[0], right[1] - a[1]];
+    let length = side[0].hypot(side[1]);
+    // A north-up view scales and shifts each axis on its own.
+    let (turn, scale) = if side[1] == 0. && side[0] > 0. {
+        ([1., 0.], [b[0] - a[0], b[1] - a[1]])
+    } else {
+        (side.map(|v| v / length), [length; 2])
+    };
+    (turn, [scale[0] / EXTENT, scale[1] / EXTENT, a[0], a[1]])
 }

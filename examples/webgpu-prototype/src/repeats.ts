@@ -1,0 +1,205 @@
+// Shaders for what repeats: patterns, dashes and gradients. Their pixels are in the sheet that labels use too. They
+// follow the CPU's formulas in crates/core/src/render/{pattern.rs,line/strip.rs,line/atlas.rs}.
+
+/**
+ * Where an image is, its width + 4096 * its height, its pixel ratio (negative for an SDF) and its opacity. The sheet
+ * has a transparent border around it, for which this reads the opposite edge instead.
+ */
+const ink = (group: number) => `
+@group(${group}) @binding(0) var<storage, read> texels: array<u32>;
+fn sizeOf(image: vec4f) -> vec2f { return vec2f(image.y % 4096, floor(image.y / 4096)); }
+fn pixel(at: u32, size: vec2i, p: vec2i) -> vec4f {
+  let q = (p - 1 + size) % size + 1;
+  return unpack4x8unorm(texels[at + u32(q.y * (size.x + 2) + q.x)]);
+}
+/** p is in pixels, with the border. */
+fn ink(image: vec4f, p: vec2f) -> vec4f {
+  let at = u32(image.x);
+  let size = vec2i(sizeOf(image));
+  let corner = floor(p - 0.5);
+  let f = p - 0.5 - corner;
+  let a = clamp(vec2i(corner), vec2i(0), size + 1);
+  let b = clamp(vec2i(corner) + 1, vec2i(0), size + 1);
+  return mix(mix(pixel(at, size, a), pixel(at, size, vec2i(b.x, a.y)), f.x),
+    mix(pixel(at, size, vec2i(a.x, b.y)), pixel(at, size, b), f.x), f.y);
+}`;
+
+/** Images that repeat over the ground. */
+const ground = (group: number) => `${ink(group)}
+fn gmod(x: vec2f, y: vec2f) -> vec2f { return x - y * floor(x / y); }
+/** The position in repeats. */
+fn repeats(image: vec4f, p: vec2f) -> vec2f {
+  let size = sizeOf(image) / abs(image.z);
+  let offset = gmod(gmod(gmod(view.offset.xy, size) * 256, size) * 256 + view.offset.zw, size);
+  return (abs(view.along) * p + offset) / size;
+}
+fn cell(image: vec4f, v: vec2f) -> vec4f { return ink(image, 1 + fract(v) * sizeOf(image)); }
+/** 'tint' has the opacity already. 'dx' and 'dy' are what v changes by to the next pixels. */
+fn shade(image: vec4f, tint: vec4f, v: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+  let c = cell(image, v);
+  if (image.z > 0) { return c * image.w; }
+  let width = abs(cell(image, v + dx).a - c.a) + abs(cell(image, v + dy).a - c.a);
+  let gamma = max(width * 0.5, 1.0 / 255 / 16);
+  return tint * smoothstep(0.75 - gamma, 0.75 + gamma, c.a);
+}`;
+
+const HIDDEN = 'vec4f(0, 0, 0, 1)';
+
+export const fillPattern = (view: string) => `${view}
+@group(1) @binding(2) var<storage, read> imageClasses: array<u32>;
+@group(1) @binding(3) var<storage, read> images: array<vec4f>;
+${ground(2)}
+struct Out {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) image: vec4f,
+  @location(1) @interpolate(flat) tint: vec4f,
+  @location(2) @interpolate(linear) v: vec2f,
+}
+@vertex fn vertex(@location(0) p: vec2f, @location(1) flags: u32) -> Out {
+  let slot = flags & 0x3fffffff;
+  let image = images[imageClasses[slot]];
+  if (image.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec2f()); }
+  return Out(vec4f(place(p), 0, 1), image, colors[classes[slot]], repeats(image, p));
+}
+@fragment fn fragment(in: Out) -> @location(0) vec4f {
+  let dx = dpdx(in.v);
+  let dy = dpdy(in.v);
+  if (foreign(in.position)) { discard; }
+  return shade(in.image, in.tint, in.v, dx, dy);
+}`;
+
+/** The outline of a fill with a pattern, or with a color of its own if `along` is negative. `edges` finds its pixels. */
+export const outlinePattern = (edges: string) => `${edges}
+@group(1) @binding(3) var<storage, read> imageClasses: array<u32>;
+@group(1) @binding(4) var<storage, read> images: array<vec4f>;
+${ground(2)}
+struct Out {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) color: vec4f,
+  @location(1) @interpolate(flat) ends: vec4f,
+  @location(2) @interpolate(flat) image: vec4f,
+  @location(3) @interpolate(flat) v: vec4f,
+}
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
+  let edge = edgeOf(i);
+  let slot = edge.slot & 0x3fffffff;
+  let image = images[imageClasses[slot]];
+  if (!edge.shows || image.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec4f()); }
+  let v = vec4f(repeats(image, corner(i / 6)), repeats(image, corner(i / 6 + 1)));
+  return Out(edge.position, colors[classes[slot]], edge.ends, image, v);
+}
+@fragment fn fragment(in: Out) -> @location(0) vec4f {
+  if (foreign(in.position)) { discard; }
+  let line = onLine(in.position.xy, in.ends);
+  if (line.x == 0) { discard; }
+  if (view.along < 0) { return in.color * line.x; }
+  // Like the CPU, without softening the edges of an SDF.
+  return shade(in.image, in.color, mix(in.v.xy, in.v.zw, line.y), vec2f(), vec2f()) * line.x;
+}`;
+
+/** A square of ground with a pattern. */
+export const sheets = (view: string) => `${view}
+${ground(1)}
+struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linear) v: vec2f }
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
+  let p = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 8192;
+  return Out(vec4f(place(p), 0, 1), repeats(view.color, p));
+}
+@fragment fn fragment(in: Out) -> @location(0) vec4f { return cell(view.color, in.v) * view.color.w; }`;
+
+/** A square of ground with one color. */
+export const world = (view: string) => `${view}
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(place(vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 8192), 0, 1);
+}
+@fragment fn fragment() -> @location(0) vec4f { return view.color; }`;
+
+/**
+ * Lines whose color or coverage varies along them. For `view.dash`: CSS pixels at the integer zoom for each tile unit,
+ * tile units for each unit of offset, how soft the ends of dashes are, and whether lines have dashes of their own.
+ * `view.color` has the place, the rows and the length of those that all lines have.
+ */
+export const strip = (view: string, kind: 'dash' | 'linePattern' | 'gradient') => `${view}
+@group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
+@group(1) @binding(3) var<storage, read> strokes: array<vec4f>;
+/** The width at the integer zoom, and the dashes. */
+@group(1) @binding(4) var<storage, read> widthClasses: array<u32>;
+@group(1) @binding(5) var<storage, read> widths: array<vec4f>;
+${ink(2)}
+struct Out {
+  @builtin(position) position: vec4f,
+  /** The color, the image of a pattern, or the opacity of a gradient. */
+  @location(0) @interpolate(flat) color: vec4f,
+  @location(1) @interpolate(flat) stroke: vec4f,
+  @location(2) @interpolate(linear) side: vec4f,
+  /** Where the dashes are and how many rows they have. */
+  @location(3) @interpolate(flat) dash: vec2f,
+  @location(4) @interpolate(flat) row: u32,
+}
+@vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) along: f32, @location(3) longer: f32,
+    ${kind === 'gradient' ? '@location(4) progress: f32, @location(5) row: u32, @location(6) flags: u32' : '@location(4) flags: u32'}) -> Out {
+  ${kind === 'gradient' ? '' : 'let progress = 0.0; let row = 0u;'}
+  let slot = flags & 0x3fffffff;
+  let color = colors[classes[slot]];
+  ${kind === 'linePattern' ? `if (color.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }` : ''}
+  let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
+  let stroke = strokes[strokeClasses[slot]];
+  let extrude = vec4f(bytes) / 63;
+  let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
+  let own = widths[widthClasses[slot]];
+  // A line that grows from nothing uses its current width.
+  var width = own.x;
+  if (width <= 0) { width = select(2 * stroke.x - 1 / view.ratio, stroke.x - stroke.y, stroke.y > 0); }
+  var dash = select(view.color.xyz, own.yzw, view.dash.w != 0);
+  var x = 0.0;
+  var soft = 0.0;
+  ${kind === 'linePattern' ? `
+  let size = sizeOf(color);
+  x = along * size.y / size.x * view.dash.x / width;` : `
+  if (dash.y != 0) {
+    if (dash.z <= 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }
+    let repeats = view.dash.x / dash.z / width;
+    soft = view.dash.z / dash.z / width;
+    // Dashes without gaps are a solid line, unless the line is very thin.
+    if (dash.y < 0 && soft <= 0.5) { dash.y = 0; }
+    x = along * repeats - longer * stroke.w * view.dash.y * repeats;
+  }`}
+  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), color, vec4f(stroke.xyz, soft), vec4f(side, x, progress), dash.xy, row);
+}
+fn distanceAt(at: u32, x: u32, y: u32) -> f32 {
+  let i = y * 256 + (x & 255);
+  return f32((texels[at + i / 4] >> (i % 4 * 8)) & 255);
+}
+fn distanceIn(at: u32, x: f32, y: u32) -> f32 {
+  let i = u32(i32(floor(x)));
+  return mix(distanceAt(at, i, y), distanceAt(at, i + 1, y), fract(x));
+}
+/** The offset of the view has the place of the first row, the width of each, and whether it has steps. */
+fn ramp(row: u32, progress: f32) -> vec4f {
+  let width = view.offset.y;
+  let at = u32(view.offset.x) + row * u32(width);
+  let u = clamp(progress, 0, 1) * width;
+  if (view.offset.z != 0) { return unpack4x8unorm(texels[at + u32(min(u, width - 1))]); }
+  let t = u - 0.5;
+  let i = clamp(vec2f(floor(t), floor(t) + 1), vec2f(0), vec2f(width - 1));
+  return mix(unpack4x8unorm(texels[at + u32(i.x)]), unpack4x8unorm(texels[at + u32(i.y)]), fract(t));
+}
+@fragment fn fragment(in: Out) -> @location(0) vec4f {
+  if (foreign(in.position)) { discard; }
+  let d = length(in.side.xy) * in.stroke.x;
+  var alpha = clamp(min(d - (in.stroke.y - in.stroke.z), in.stroke.x - d) / in.stroke.z, 0, 1);
+  let soft = in.stroke.w;
+  if (in.dash.y != 0 && soft > 0) {
+    let last = abs(in.dash.y) - 1;
+    let y = clamp(last / 2 * (1 - in.side.y), 0, last);
+    let x = in.side.z * 256 - 0.5;
+    let at = u32(in.dash.x);
+    let distance = mix(distanceIn(at, x, u32(y)), distanceIn(at, x, min(u32(y) + 1, u32(last))), fract(y)) / 255;
+    alpha *= smoothstep(0.5 - soft, 0.5 + soft, distance);
+  }
+  ${kind === 'dash' ? 'return in.color * alpha;' : kind === 'gradient' ? `
+  if (in.row == 0xffffffffu) { discard; }
+  return ramp(in.row, in.side.w) * in.color.x * alpha;` : `
+  let p = vec2f(fract(in.side.z), 0.5 * in.side.y + 0.5) * (sizeOf(in.color) + 2);
+  return ink(in.color, p) * in.color.w * alpha;`}
+}`;

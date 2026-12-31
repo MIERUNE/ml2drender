@@ -35,6 +35,14 @@ impl Pixels {
     }
 }
 
+/// The parent that shows below a new tile.
+pub(crate) struct Under {
+    pub(crate) pixels: Pixels,
+    pub(crate) nearest: bool,
+    /// The part of the parent: its scale and corner. Then how much of the child shows.
+    pub(crate) place: [f32; 4],
+}
+
 /// Triangles with one texture.
 pub(crate) struct Picture {
     pub(crate) pixels: Pixels,
@@ -43,6 +51,7 @@ pub(crate) struct Picture {
     pub(crate) vertices: Vec<[f32; 5]>,
     /// What else the shader needs of the tile.
     pub(crate) place: [f32; 2],
+    pub(crate) under: Option<Under>,
     /// The tile, if others own a part of its pixels.
     pub(crate) owner: Option<RenderTile>,
 }
@@ -74,12 +83,14 @@ impl RasterParams {
         ctx: &Ctx,
         quad: &Quad,
         texture: &Rc<Texture>,
+        fade: Option<&ParentFade>,
         owner: Option<RenderTile>,
     ) -> Vec<Picture> {
         let (g, vertices) = quad.vertices(ctx);
         let (w, h) = texture.size();
         // Like the CPU, both triangles of a plain tile use the level of the first one.
         let plain = g == 1 && quad.warp == [0., 0., 1.];
+        let fade = fade.and_then(|fade| Some((fade, fade.part(&quad.tile.canonical)?)));
         let mut shared = None;
         let mut out: Vec<Picture> = Vec::new();
         for first in (0..g).flat_map(|y| (0..g).map(move |x| y * (g + 1) + x)) {
@@ -91,13 +102,25 @@ impl RasterParams {
                 let nearest = filter == Filter::Nearest;
                 let same =
                     |p: &&mut Picture| p.nearest == nearest && matches!(p.pixels, Pixels::Image(_, l) if l == level);
-                let vertices = triangle.map(vertex);
+                let rows = triangle.map(vertex);
                 match out.iter_mut().find(same) {
-                    Some(picture) => picture.vertices.extend(vertices),
+                    Some(picture) => picture.vertices.extend(rows),
                     None => out.push(Picture {
+                        // A quad of a tile has one level.
+                        under: fade.map(|(fade, [scale, x, y])| {
+                            let (w, h) = fade.tex.size();
+                            let (points, uvs) = (triangle.map(|v| v.0), triangle.map(|v| v.1));
+                            let lambda = mip_lambda(points, uvs, w as f64 * scale, h as f64 * scale);
+                            let (level, filter) = fade.tex.level_index(self.mag, Filter::Linear, lambda);
+                            Under {
+                                pixels: Pixels::Image(Rc::clone(&fade.tex), level),
+                                nearest: filter == Filter::Nearest,
+                                place: [scale as f32, x as f32, y as f32, fade.t],
+                            }
+                        }),
                         pixels: Pixels::Image(Rc::clone(texture), level),
                         nearest,
-                        vertices: vertices.into(),
+                        vertices: rows.into(),
                         place: [0.; 2],
                         owner,
                     }),

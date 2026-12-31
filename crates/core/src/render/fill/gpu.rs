@@ -1,10 +1,9 @@
 //! Prototype: solid fills for a GPU.
 use super::*;
 use crate::Error;
-use crate::feature_state::FeatureStateKey;
 use crate::render::{
     changes::ChangeLog,
-    gpu::{HeldTile, Mesh, Outline, Shapes, TileShapes, tile_shapes},
+    gpu::{HeldTile, Mesh, Outline, Repeat, Shapes, Shared, TileShapes, tile_shapes},
 };
 
 /// Buffers for triangulation.
@@ -69,29 +68,31 @@ impl Shapes for FillBucket {
     }
 }
 
-/// The solid fills of `layer` and how they differ from what is `held`, or why the prototype cannot
+/// The fills of `layer` and how they differ from what is `held`, or why the prototype cannot
 /// reproduce them.
 pub(crate) fn gpu_fills<'a>(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
     clip: [usize; 4],
-    states: &ChangeLog<FeatureStateKey>,
+    shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
 ) -> Result<Vec<TileShapes>, Error> {
     let Some(lp) = FillLayerPaint::new(layer, ctx, tiles, Pass::All) else { return Ok(Vec::new()) };
-    let limits = [(lp.has_pattern, "fill-pattern"), (lp.rounding.is_some(), "rounded corners")];
-    if let Some((_, what)) = limits.iter().find(|(set, _)| *set) {
-        return Err(Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id())));
-    }
     let outline = match (lp.antialias, lp.outline_hidden) {
         (false, _) => Outline::None,
         (true, true) => Outline::Outside,
         (true, false) => Outline::Everywhere,
     };
-    let mut shapes = tile_shapes(layer, ctx, tiles, clip, states, held, |tf| {
-        Some(fill_bucket_for_tile(layer, ctx, tf, None)).filter(|bucket| !bucket.groups.is_empty())
+    let mut shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
+        Some(fill_bucket_for_tile(layer, ctx, tf, lp.rounding)).filter(|bucket| !bucket.groups.is_empty())
     })?;
-    shapes.iter_mut().for_each(|tile| tile.outline = outline);
+    for shapes in &mut shapes {
+        shapes.outline = outline;
+        shapes.repeat = lp.has_pattern.then(|| {
+            let pattern = pattern::TilePattern::new(ctx, &shapes.tile);
+            Repeat::Fill { offset: pattern.corner(), along: pattern.tile_ratio, outlined: lp.has_outline_color }
+        });
+    }
     Ok(shapes)
 }

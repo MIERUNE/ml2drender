@@ -1,4 +1,4 @@
-import { Core, loadCore, type Frame, type View } from '../src/core.ts';
+import { Core, Hits, loadCore, type Frame, type View } from '../src/core.ts';
 import { Executor } from '../src/executor.ts';
 import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Shape } from '../src/scene.ts';
 
@@ -37,8 +37,10 @@ async function compare(executor: Executor, parcels: Shape[], camera: View, layer
 function difference(actual: Uint8Array, executor: Executor, fresh: Frame, probes: readonly (readonly [number, number])[] = PROBES): Difference {
   let pixels = 0, far = 0, max = 0;
   for (let i = 0; i < actual.length; i += 4) {
-    const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(actual[i + k]! - fresh.bytes[i + k]!)));
-    if (d > 1) pixels++;
+    // The CPU gives colors without their alpha.
+    const alpha = fresh.bytes[i + 3]!;
+    const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(actual[i + k]! - fresh.bytes[i + k]! * (k < 3 ? alpha / 255 : 1))));
+    if (d > (alpha < 255 ? 2 : 1)) pixels++;
     if (d > 8) far++;
     max = Math.max(max, d);
   }
@@ -66,7 +68,16 @@ const turns: Step[] = [{ view: { bearing: 25 } }, { view: { bearing: -100, zoom:
 const mixed: Step[] = [{ name: 'a parent', missing: ONE }, { name: 'a turned parent', view: { bearing: 25 } }, { name: 'far', view: { bearing: 0, zoom: 11.6 } }];
 const by = (from: unknown, to: unknown, input: unknown = ['get', 'kind']) => ['interpolate', ['linear'], input, 0, from, 2, to];
 
+const byId = (a: unknown, b: unknown, c: unknown) => ['match', ['%', ['id'], 3], 0, a, 1, b, c];
+const ramp = (how: unknown[], ...stops: unknown[]) => [...how, ...stops];
+/** Lines through several tiles, with sharp turns. */
+const wires = () => Array.from({ length: 6 }, (_, i) => ({ type: 'Feature', id: i, properties: { kind: i % 3 }, geometry: { type: 'LineString',
+  coordinates: [[-300, 40 + i * 70], [180 + i * 11, 20 + i * 83], [260 - i * 7, 330 - i * 21], [900, 60 + i * 65]].map(([x, y]) => toLngLat(x!, y!)) } }));
+
 /** The layer that each case is about, its source, and what changes. */
+const blends = (type: string): Step[] => ['multiply', 'plus-lighter', 'screen', 'overlay', 'hard-light', 'difference', 'exclusion', 'darken', 'lighten', 'soft-light',
+  'color-dodge', 'color-burn', 'hue', 'saturation', 'color', 'luminosity'].map(blend => ({ paint: [`${type}-layer-blend`, blend] }));
+
 const CASES = {
   raster: [{ type: 'raster' }, source('photo', 'raster', { tileSize: 256 }), [
     { view: { zoom: 12.4 } }, { view: { zoom: 11.6, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, { paint: ['raster-opacity', 0.6] }, { paint: ['raster-hue-rotate', 70] },
@@ -88,28 +99,78 @@ const CASES = {
     { paint: ['heatmap-opacity', 0.7] }, { paint: ['heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, '#ffd', 0.4, '#f80', 1, '#400']] },
     { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns]],
   fill: [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]), 'fill-opacity': 0.5 } }, source('squares', 'vector'), [
-    ...turns, { paint: ['fill-opacity', 1] }, { paint: ['fill-outline-color', '#000'] }, ...turns, ...mixed]],
+    ...turns, { paint: ['fill-opacity', 1] }, { paint: ['fill-outline-color', '#000'] }, ...turns, ...mixed,
+    { paint: ['fill-rounded-corner-distance', 40] }, { view: { bearing: 30, zoom: 12.4 } }]],
   line: [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-color': by('#f00', '#00f', ['%', ['id'], 3]), 'line-width': 6, 'line-opacity': 0.5 } }, source('squares', 'vector'), [
     ...turns, { paint: ['line-offset', 5] }, { paint: ['line-translate', [6, 3]] }, ...turns, ...mixed, { view: { zoom: 12 } },
     { paint: ['line-dasharray', ['literal', [2, 1]]] }, ...turns]],
-} satisfies Record<string, [object, object, Step[]]>;
+  'fill pattern': [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-pattern': 'dot', 'fill-opacity': 0.8 } }, source('squares', 'vector'), [
+    { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns, { paint: ['fill-pattern', 'mark'] }, { paint: ['fill-color', '#00f'] }, ...turns,
+    { paint: ['fill-outline-color', '#a00'] }, { paint: ['fill-pattern', byId('dot', 'mark', 'none')] }, { paint: ['fill-color', by('#f00', '#00f', ['%', ['id'], 3])] },
+    { paint: ['fill-opacity', by(0.4, 1, ['%', ['id'], 3])] }, ...turns, { paint: ['fill-outline-color', undefined] }, { paint: ['fill-antialias', false] }, ...mixed]],
+  'line pattern': [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-pattern': 'dot', 'line-width': 12 } }, source('squares', 'vector'), [
+    { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns, { paint: ['line-opacity', 0.5] }, { paint: ['line-pattern', byId('dot', 'mark', 'none')] },
+    { paint: ['line-width', by(5, 16, ['%', ['id'], 3])] }, { paint: ['line-offset', 5] }, { paint: ['line-gap-width', 6] }, ...turns, ...mixed]],
+  'dashes by feature': [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-dasharray': byId(['literal', [2, 1]], ['literal', [4, 1, 1, 1]], ['literal', [1, 0]]), 'line-width': 6 } },
+    source('squares', 'vector'), [{ view: { zoom: 12.4 } }, { paint: ['line-width', by(3, 9, ['%', ['id'], 3])] }, { layout: ['line-cap', 'round'] }, ...turns, { paint: ['line-dasharray', byId(['literal', [0, 0]], ['literal', [4, 1, 1, 1]], ['literal', [1, 0]])] }, { paint: ['line-dasharray', ['literal', [1, 2]]] },
+      { paint: ['line-dasharray', ['step', ['zoom'], ['literal', [3, 1]], 12, ['literal', [1, 1]]]] }, { view: { zoom: 11.6 } }]],
+  gradient: [{ type: 'line', layout: { 'line-miter-limit': 100 }, paint: { 'line-gradient': ramp(['interpolate', ['linear'], ['line-progress']], 0, '#f00', 0.5, '#0f0', 1, '#00f'), 'line-width': 8 } },
+    { type: 'geojson', lineMetrics: true, data: { type: 'FeatureCollection', features: wires() } }, [
+      { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['line-opacity', by(0.3, 1)] }, ...turns, { paint: ['line-gradient', ['step', ['line-progress'], '#f00', 0.3, '#0a0', 0.7, 'rgba(0,0,255,0.5)']] },
+      { view: { zoom: 13 } }, { view: { zoom: 12 } }, { paint: ['line-width', by(4, 12)] }, { paint: ['line-dasharray', ['literal', [2, 1]]] }, { paint: ['line-dasharray', byId(['literal', [2, 1]], ['literal', [1, 1]], ['literal', [4, 2]])] }, ...turns]],
+  'background pattern': [{ type: 'background', paint: { 'background-pattern': 'dot' } }, null, [
+    { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, { paint: ['background-opacity', 0.5] }, ...turns, { paint: ['background-pattern', 'mark'] }, { view: { zoom: 1, center: [139, 75] } }, { view: { bearing: 30 } }]],
+  'end of the world': [{ type: 'background', paint: { 'background-color': '#48c' } }, null, [
+    { view: { zoom: 1, center: [139, 75] } }, { view: { bearing: 30 } }, { paint: ['background-opacity', 0.5] }, { view: { zoom: 0.5, bearing: -100, center: [139, 0] } }]],
+  'fill as a whole': [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#0c4', ['%', ['id'], 3]), 'fill-opacity': 0.8, 'fill-outline-color': '#024', 'fill-layer-opacity': 0.5 } }, source('squares', 'vector'), [
+    ...turns, ...blends('fill'), { paint: ['fill-layer-opacity', 1] }, { paint: ['fill-layer-blend', undefined] }, { paint: ['fill-layer-opacity', ['interpolate', ['linear'], ['zoom'], 12, 0.2, 13, 0.7]] }, { view: { zoom: 12.4, pixelRatio: 2 } }]],
+  'line as a whole': [{ type: 'line', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-color': by('#f00', '#0c4', ['%', ['id'], 3]), 'line-width': 9, 'line-layer-opacity': 0.5 } }, source('squares', 'vector'), [
+    ...turns, ...blends('line')]],
+  'raster as a whole': [{ type: 'raster' }, source('photo', 'raster', { tileSize: 256 }), [...blends('raster'), ...turns]],
+  // Without a background.
+  'see through': [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#0c4', ['%', ['id'], 3]), 'fill-opacity': 0.8, 'fill-layer-opacity': 0.7 } }, source('squares', 'vector'), blends('fill')],
+} satisfies Record<string, [object, object | null, Step[]]>;
+
+/** Frames after a change at a time in milliseconds. */
+const after = (start: number, change: Step & { late?: boolean }) => [{ at: start, ...change }, ...[70, 150, 230, 400].map(ms => ({ at: start + ms, ...(change.late && { late: ms < 200 }) }))];
+const squares = { data: source('squares', 'vector') };
+const dots = { data: { type: 'geojson', data: { type: 'FeatureCollection', features: points(400) } } };
+const ANIMATIONS = {
+  labels: [[{ id: 'labels', type: 'symbol', source: 'data', layout: { 'text-field': ['get', 'name'], 'text-font': ['Test Font'], 'text-size': 14, 'icon-image': 'dot', 'text-anchor': 'top', 'text-offset': [0, 0.6] },
+    paint: { 'text-color': '#024', 'text-halo-color': '#fff', 'text-halo-width': 1.5 } }], dots, [
+    ...after(1000, { view: { zoom: 12.6 } }), ...after(2000, { view: { zoom: 11.7 } }), ...after(3000, { view: { center: [139.02, 35.01] } }), ...after(4000, { paint: ['text-color', '#f00'] })]],
+  raster: [[{ id: 'layer', type: 'raster', source: 'data' }], { data: source('photo', 'raster', { tileSize: 256 }) }, [
+    ...after(1000, { view: { zoom: 13 } }), ...after(2000, { view: { zoom: 12 } }), ...after(3000, { view: { zoom: 13.2 }, late: true })]],
+  fill: [[{ id: 'layer', type: 'fill', source: 'data', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]) } }], squares, [
+    ...after(1000, { paint: ['fill-color', '#0a0'] }), ...after(2000, { paint: ['fill-opacity', by(0.2, 1, ['%', ['id'], 3])] }), ...after(3000, { paint: ['fill-outline-color', '#000'] }),
+    ...after(4000, { paint: ['fill-translate', [20, 10]] }), ...after(5000, { paint: ['fill-layer-opacity', 0.3] }), ...after(6000, { paint: ['fill-outline-color', undefined] }), ...after(7000, { view: { zoom: 13 }, late: true })]],
+  line: [[{ id: 'layer', type: 'line', source: 'data', 'source-layer': 'squares', layout: { 'line-miter-limit': 100 }, paint: { 'line-width': 4 } }], squares, [
+    ...after(1000, { paint: ['line-width', 12] }), ...after(2000, { paint: ['line-color', by('#f00', '#00f', ['%', ['id'], 3])] }), ...after(3000, { paint: ['line-dasharray', ['literal', [2, 1]]] }),
+    ...after(4000, { paint: ['line-width', by(4, 9, ['%', ['id'], 3])] })]],
+  circle: [[{ id: 'layer', type: 'circle', source: 'data', paint: { 'circle-radius': 8 } }], dots, [
+    ...after(1000, { paint: ['circle-radius', by(4, 12)] }), ...after(2000, { paint: ['circle-stroke-width', 4] }), ...after(3000, { paint: ['circle-color', '#f00'] }), ...after(4000, { paint: ['circle-stroke-width', undefined] })]],
+  heatmap: [[{ id: 'layer', type: 'heatmap', source: 'data', paint: { 'heatmap-radius': 30 } }], dots, [
+    ...after(1000, { paint: ['heatmap-radius', by(10, 40)] }), ...after(2000, { paint: ['heatmap-intensity', 0.5] })]],
+  background: [[{ id: 'layer', type: 'background', paint: { 'background-color': '#f00' } }], {}, after(1000, { paint: ['background-color', '#00f'] })],
+} satisfies Record<string, [object[], object, (Step & { at: number; late?: boolean })[]]>;
 
 const tests = {
   /** Change a layer between two others, and compare each state with the CPU. */
   async layer(name: keyof typeof CASES, count?: number) {
-    const [layer, data, steps] = CASES[name] as unknown as [{ paint?: Record<string, unknown>; layout?: Record<string, unknown> }, object, Step[]];
+    const [layer, data, steps] = CASES[name] as unknown as [{ paint?: Record<string, unknown>; layout?: Record<string, unknown> }, object | null, Step[]];
     const doc = {
       version: 8,
-      sources: { data, areas: { type: 'geojson', data: { type: 'FeatureCollection', features: features(20) } } },
+      sources: { ...(data && { data }), areas: { type: 'geojson', data: { type: 'FeatureCollection', features: features(20) } } },
       layers: [
         { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } },
         { id: 'below', type: 'fill', source: 'areas', paint: { 'fill-antialias': false, 'fill-color': '#fc8', 'fill-opacity': 0.5 } },
-        { paint: {}, layout: {}, ...structuredClone(layer), id: 'layer', source: 'data' },
+        { paint: {}, layout: {}, ...structuredClone(layer), id: 'layer', ...(data && { source: 'data' }) },
         // The CPU draws thin lines with approximate edges, but not with such miters.
         { id: 'above', type: 'line', source: 'areas', layout: { 'line-miter-limit': 100 }, paint: { 'line-color': '#8cf', 'line-width': 5 } },
       ],
     };
-    const own = doc.layers[2] as unknown as Record<'paint' | 'layout', Record<string, unknown>>;
+    if (name === 'see through') doc.layers.shift();
+    const own = doc.layers.find(l => l.id === 'layer') as unknown as Record<'paint' | 'layout', Record<string, unknown>>;
     let camera = view(), missing: Parameters<typeof answer>[0] = NONE;
     const start = (layers = doc.layers) => new Core(wasm, { ...doc, layers }, camera).supply().provide(answer(missing));
     let core = start();
@@ -125,11 +186,12 @@ const tests = {
         executor.reset();
       }
       executor.change(core, () => {
-        if (change) core.edit([{ type: kind, id: 'layer', property: change[0], value: change[1] }]);
+        if (change) core.edit([{ type: kind, id: 'layer', property: change[0], value: change[1] ?? null }]);
         if (step.view) core.setView(camera = { ...camera, ...step.view });
         core.supply().provide(answer(missing));
       });
-      if (change) own[kind][change[0]] = change[1];
+      if (change?.[1] === undefined) delete own[kind][change?.[0] ?? ''];
+      else own[kind][change[0]] = change[1];
       const { uploaded, skipped } = executor;
       executor.redraw();
       const actual = await executor.pixels();
@@ -141,6 +203,37 @@ const tests = {
       out.push({ name: step.name ?? JSON.stringify(step), uploaded, ...result, shown, skipped: JSON.stringify(skipped) });
     }
     core.free();
+    executor.destroy();
+    return out;
+  },
+
+  /** Two renderers follow the same steps in time, one on each side. */
+  async animation(name: keyof typeof ANIMATIONS) {
+    const [layers, sources, steps] = ANIMATIONS[name] as unknown as [{ id: string }[], object, (Step & { at: number; late?: boolean })[]];
+    const doc = { ...labelStyle(points(1), {}, {}), sources, layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } }, ...layers] };
+    let camera = view();
+    const cores = [0, 1].map(() => new Core(wasm, doc, camera).supply().provide(answer(NONE))) as [Core, Core];
+    const executor = await gpu();
+    const out: (Difference & { name: string; uploaded: number; moved: number; pending: boolean; skipped: string })[] = [];
+    let last: Frame | undefined;
+    for (const step of [{ at: 0 }, ...steps] as (Step & { at: number; late?: boolean })[]) {
+      if (step.view) camera = { ...camera, ...step.view };
+      for (const core of cores) {
+        if (step.paint) core.edit([{ type: 'paint', id: layers.at(-1)!.id, property: step.paint[0], value: step.paint[1] ?? null }]);
+        if (step.view) core.setView(camera);
+        if (!step.late) core.supply().provide(answer(NONE));
+      }
+      executor.prepare(cores[0].gpuFrameAt(step.at));
+      executor.present();
+      const { uploaded, skipped, pending } = executor;
+      executor.redraw();
+      const actual = await executor.pixels();
+      const frame = cores[1].renderAt(step.at);
+      const moved = last ? difference(frame.bytes, executor, { bytes: last.bytes, hits: new Hits(wasm, 0) }, []).pixels : 0;
+      last = { bytes: frame.bytes, hits: new Hits(wasm, 0) };
+      out.push({ name: JSON.stringify(step), uploaded, ...difference(actual, executor, frame), moved, pending, skipped: JSON.stringify(skipped) });
+    }
+    cores.forEach(core => core.free());
     executor.destroy();
     return out;
   },

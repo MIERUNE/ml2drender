@@ -22,7 +22,7 @@ mod kernel;
 mod libm4;
 mod line;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use line::{DashKey, gpu_lines};
+pub(crate) use line::{dash_rows, gpu_lines};
 mod line_segment;
 mod paint_extent;
 mod patch;
@@ -82,7 +82,7 @@ pub use tile_warp::{BENT_MIN, RotationGrid};
 use tile_warp::{TileClipInv, TileSmooth, bent, bounds_overlap, outside_clip, outside_clip_padded};
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use {
-    background::background_color,
+    background::{Sheeted, background_color, gpu_background},
     circle::gpu::{gpu_points, needs_pixels},
     circle::gpu_circles,
 };
@@ -287,6 +287,14 @@ impl<'a> Ctx<'a> {
 
     pub(crate) fn has_paint_transition_key(&self, layer_index: usize, key: ex::style::Paint) -> bool {
         self.paint_transitions.is_some_and(|pt| pt.get(layer_index, key).is_some())
+    }
+
+    /// Whether a transition of `key` comes from a value that depends on the feature.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn transitions_from_features(&self, layer_index: usize, key: ex::style::Paint) -> bool {
+        self.paint_transitions
+            .and_then(|pt| pt.get(layer_index, key))
+            .is_some_and(|active| active.starts_from_features())
     }
 
     pub(crate) fn is_paint_transition_unset(&self, layer_index: usize, key: ex::style::Paint) -> bool {
