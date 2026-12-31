@@ -17,6 +17,22 @@ cargo run --locked -p ml2d-webp --profile native --example webp_encode -- 512 51
 cargo run --locked -p ml2d-webp --profile native --example time_lossy
 ```
 
+## Counting VP8 levels by class
+
+The baseline is `d416805d`, which counted every decision of a level as it went. The encoder now counts each level once, by size class, and derives the decisions when it writes the probabilities. The files are identical.
+
+The inputs are twelve 1024² vector map tiles (OpenFreeMap Liberty, zoom 14, Tokyo, Berlin and Seoul). Times are thread CPU times in Node 26 with Wasm SIMD128 on Apple Silicon, taking the fastest of 10 alternating runs per tile and averaging the tiles.
+
+| Quality | Mean bytes | Wasm ms before | Wasm ms after | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 50 | 87 KB | 8.01 | 7.08 | −12% |
+| 80 | 136 KB | 10.22 | 8.66 | −15% |
+| 95 | 258 KB | 15.61 | 12.61 | −19% |
+
+Images of a single macroblock row take the same time as before. The counts take 16 KB instead of 8 KB, plus 8 KB while the decisions are derived.
+
+Building the zigzag copy and its end without branches as well was 1 to 2% slower than this version, so it did not ship.
+
 ## VP8 probabilities fitted to each image
 
 The baseline is `49db39e1`, which always used the default coefficient probabilities, a linear quality scale and rounding to the nearest level. The inputs are five 256² satellite tiles from the MapLibre GL JS render tests and one 512² vector map tile. Bytes and times are totals and PSNR is the mean over RGB. Times are medians of 15 encodes in Node 26.13.0 with Wasm SIMD128 on Apple Silicon. `cwebp` is version 1.6.0 with `-m 0`.
