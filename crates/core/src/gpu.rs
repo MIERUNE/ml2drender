@@ -55,6 +55,22 @@ struct Ground {
 // The same vertices back both the GPU upload and a frame's surface hits.
 pub(crate) type Surface = Arc<Vec<[u32; 4]>>;
 
+// An extrusion instance occupies three rows. A triangle holds its three
+// vertices. A wall holds opposite corners A and D, then the height and
+// color of C. B is directly below D and shares A's height and color.
+// The tag occupies a coordinate slot (0xffffffff is not a finite f32).
+// Keep instances in paint order, including ties in the depth prepass.
+pub(crate) const WALL_TAG: u32 = u32::MAX;
+
+pub(crate) fn extrusion_triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = [[u32; 4]; 3]> {
+    rows.as_chunks::<3>().0.iter().flat_map(|&[a, d, c]| {
+        let wall = c[0] == WALL_TAG;
+        let first = if wall { [a, [d[0], d[1], a[2], a[3]], d] } else { [a, d, c] };
+        let second = wall.then_some([a, d, [a[0], a[1], c[1], c[2]]]);
+        std::iter::once(first).chain(second)
+    })
+}
+
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
 pub(crate) struct Meshes {

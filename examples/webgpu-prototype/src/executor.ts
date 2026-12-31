@@ -217,7 +217,7 @@ fn perspective(xy: vec2f, h: f32) -> vec4f {
   let plane = vec2f(xy.x, h * tilt.x - xy.y * tilt.y);
   return vec4f(plane * (2.0 * focal) / view.size, w - view.camera.w, w);
 }
-@vertex fn vs(@location(0) p: vec3f, @location(1) word: u32) -> Surface {
+fn projectSurface(p: vec3f, word: u32) -> Surface {
   let pos = vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
   if (view.terrain == 0.0) {
     if (view.camera.z > 0.0) {
@@ -249,13 +249,36 @@ fn illuminate(color: vec4f, lighting: vec2f) -> vec4f {
   return vec4f(color.rgb * (lighting.x / max(lighting.y, 1e-9)), color.a);
 }
 `;
-const BUILDING = SURFACE + `
+const TERRAIN = SURFACE + `
+@vertex fn vs(@location(0) p: vec3f, @location(1) word: u32) -> Surface {
+  return projectSurface(p, word);
+}
+`;
+const SHADE_SURFACE = `
 @fragment fn fs(in: Surface) -> @location(0) vec4f { return illuminate(in.color, in.lighting); }
+`;
+const PLANE = TERRAIN + SHADE_SURFACE;
+const BUILDING = SURFACE + SHADE_SURFACE + `
+// One instance per wall or triangle (see pack_wall). Preserve the exact
+// vertex order even for MSAA. A lone triangle has a degenerate second half.
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) a: vec4u,
+              @location(1) b: vec4u, @location(2) c: vec4u) -> Surface {
+  var v: vec4u;
+  if (c.x == 0xffffffffu) {
+    let bottom = vec4u(b.xy, a.zw);
+    let top = vec4u(a.xy, c.yz);
+    v = select(select(a, bottom, i == 1u), b, i == 2u || i == 4u);
+    if (i == 5u) { v = top; }
+  } else {
+    v = select(select(a, b, i == 1u), c, i >= 2u);
+  }
+  return projectSurface(bitcast<vec3f>(v.xyz), v.w);
+}
 `;
 
 // Invert the perspective division at the fragment depth, just like
 // Drape::map_point. This also works for triangles clipped at the near plane.
-const DRAPE = SURFACE + `
+const DRAPE = TERRAIN + `
 @group(1) @binding(0) var ground: texture_2d<f32>;
 @group(1) @binding(1) var linearSampler: sampler;
 @fragment fn fs(in: Surface) -> @location(0) vec4f {
@@ -442,7 +465,7 @@ export class Executor {
   #depth?: GPUTexture;
   #samples: 1 | 4 = 1;
   #msaa?: SceneMSAA;
-  readonly #terrainPipeline: (samples: 1 | 4, grid: boolean, draped: boolean) => GPURenderPipeline;
+  readonly #terrainPipeline: (samples: 1 | 4, mode: 'depth' | 'opaque' | 'shade', draped: boolean) => GPURenderPipeline;
 
   /** Change coverage sampling for terrain and buildings on the next draw. */
   setSceneSamples(samples: 1 | 4) {
@@ -520,13 +543,13 @@ export class Executor {
         vertex: {
           module,
           buffers: formats.length ? [{
-            arrayStride: code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
-            stepMode: code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
+            arrayStride: code === BUILDING ? 48 : code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
+            stepMode: code === BUILDING || code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
         multisample: { count },
-        depthStencil: code === BUILDING || code === DRAPE ? {
+        depthStencil: code === BUILDING || code === PLANE || code === DRAPE ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
           depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal', stencilFront: stencil, stencilBack: stencil,
         } : { format: 'stencil8', stencilFront: stencil, stencilBack: stencil },
@@ -547,19 +570,21 @@ export class Executor {
     // triangles. Keep the depth/stencil target out of ordinary 2D frames.
     const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
     const terrain = new Map<string, GPURenderPipeline>();
-    this.#terrainPipeline = (samples, grid, draped) => {
-      const key = [samples, grid, draped].join('/');
+    this.#terrainPipeline = (samples, mode, draped) => {
+      const key = [samples, mode, draped].join('/');
       let result = terrain.get(key);
       if (!result) {
-        result = pipeline(draped ? DRAPE : BUILDING, 0, formats,
-          grid ? {} : { compare: 'equal', passOp: 'increment-clamp' }, { mode: grid ? 'opaque' : 'shade', count: samples });
+        result = pipeline(draped ? DRAPE : PLANE, 0, formats,
+          mode === 'shade' ? { compare: 'equal', passOp: 'increment-clamp' } : {},
+          { mode, count: samples });
         terrain.set(key, result);
       }
       return result;
     };
     this.#buildingPipelines = count => {
-      return [pipeline(BUILDING, 0, formats, {}, { mode: 'depth', count }),
-        pipeline(BUILDING, 0, formats, { compare: 'equal', passOp: 'increment-clamp' }, { count })];
+      const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
+      return [pipeline(BUILDING, 0, records, {}, { mode: 'depth', count }),
+        pipeline(BUILDING, 0, records, { compare: 'equal', passOp: 'increment-clamp' }, { count })];
     };
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
@@ -857,7 +882,7 @@ export class Executor {
     }
     if (drape) {
       if (!this.#ground) {
-        const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid), true);
+        const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid) ? 'opaque' : 'shade', true);
         const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
         const view = texture.createView();
@@ -961,14 +986,15 @@ export class Executor {
           if (d.grid) {
             scene.setIndexBuffer(buffers.index!, 'uint32');
             for (const [first, count] of d.pieces) scene.drawIndexed(count, 1, first);
-          } else scene.draw(d.pieces[0]![1]);
+          } else if (d.kind === 'extrusion') scene.draw(6, d.pieces[0]![1] / 3);
+          else scene.draw(d.pieces[0]![1]);
         };
         // The indexed grid is opaque even under a transparent map texture.
         // Shade the closest sample in one pass. Transparent planes and
         // buildings still need the depth prepass to avoid blending twice.
         const grid = draws[i]!.grid;
         if (!haveRoofs && !grid) {
-          scene.setPipeline(depth);
+          scene.setPipeline(terrain ? this.#terrainPipeline(samples, 'depth', false) : depth);
           if (terrain) draw(i);
           else {
             // All layers share depth, including those above a 2D overlay.
@@ -977,8 +1003,8 @@ export class Executor {
           }
         }
         hasDepth = true;
-        if (grid || (terrain && this.#ground)) {
-          scene.setPipeline(this.#terrainPipeline(samples, !!grid, !!this.#ground));
+        if (terrain) {
+          scene.setPipeline(this.#terrainPipeline(samples, grid ? 'opaque' : 'shade', !!this.#ground));
           if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
         } else scene.setPipeline(color);
         for (; i < end; i = next(i + 1)) draw(i);

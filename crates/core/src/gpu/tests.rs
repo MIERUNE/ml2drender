@@ -1950,3 +1950,28 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(!Rc::ptr_eq(&held, &r.gpu.extrusions[&1]));
 }
+
+#[test]
+fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":200,"fill-extrusion-vertical-gradient":true}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let surface = &r.gpu.extrusions[&1].rows;
+    let instances = surface.as_chunks::<3>().0;
+    let walls: Vec<_> = instances.iter().filter(|r| r[2][0] == WALL_TAG).collect();
+    assert_eq!(walls.len(), 4);
+    assert_eq!(instances.len(), 6);
+    assert_eq!(extrusion_triangles(surface).count(), 10);
+    for wall in walls {
+        let [a, d, c] = *wall;
+        let mut triangles = extrusion_triangles(wall);
+        assert_eq!(triangles.next(), Some([a, [d[0], d[1], a[2], a[3]], d]));
+        assert_eq!(triangles.next(), Some([a, d, [a[0], a[1], c[1], c[2]]]));
+        assert!(triangles.next().is_none());
+    }
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    assert_eq!(gpu.written, 0);
+}

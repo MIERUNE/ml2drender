@@ -8,7 +8,7 @@ use ex::style::Layout;
 use lighting::Effects;
 pub(crate) use lighting::ExtrusionLight;
 
-use crate::gpu::{Surface, camera::Camera};
+use crate::gpu::{Surface, WALL_TAG, camera::Camera, extrusion_triangles};
 use crate::render::changes::Revision;
 type Vertex = [f64; 3];
 
@@ -238,6 +238,18 @@ pub(crate) fn gpu_extrusions(
 
 type Buckets = (usize, Rc<FillBucket>, Option<Rc<FillBucket>>);
 
+// Fold only losslessly representable quads. The tile clipper can turn a
+// band into an arbitrary fan, and a sloped AO break can have unequal feet.
+fn pack_wall(rows: &mut Vec<[u32; 4]>, start: usize) {
+    let [a, b, d, left, right, c] = &rows[start..] else { return };
+    if a == left && d == right && a[..2] == c[..2] && b[..2] == d[..2] && b[2..] == a[2..] {
+        let packed = [WALL_TAG, c[2], c[3], 0];
+        rows[start + 1] = *d;
+        rows[start + 2] = packed;
+        rows.truncate(start + 3);
+    }
+}
+
 fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -> ExtrusionMesh {
     let t = ctx.transform;
     let Inputs { gradient, wall_ao, wall_radius, ref light, .. } = inputs;
@@ -272,11 +284,12 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                 let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
                 let (low, anchor) = camera.foundation(points, &to_world);
                 let foot = if base == 0. && height > 0. { low - anchor } else { base };
-                let mut face = |tri: [Vertex; 3],
-                                rgb: [f32; 3],
-                                normal: Option<Vertex>,
-                                wall_side: bool,
-                                effects: &mut Effects| {
+                let face = |tri: [Vertex; 3],
+                            rgb: [f32; 3],
+                            normal: Option<Vertex>,
+                            wall_side: bool,
+                            rows: &mut Vec<[u32; 4]>,
+                            effects: &mut Effects| {
                     let mut emit = |tri: [Vertex; 3]| {
                         if light.shadow > 0. && height > 0. {
                             light.cast(
@@ -355,7 +368,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                 for tri in tris.as_chunks::<3>().0 {
                     profile.triangles([0, 1, 2].map(|i| points[tri[i]]), |facet| {
                         let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                        face(facet, roof, normal, false, &mut effects);
+                        face(facet, roof, normal, false, &mut rows, &mut effects);
                     });
                 }
                 if foot == height {
@@ -382,8 +395,10 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
                             let a = [c[0], c[1], foot];
                             let b = [d[0], d[1], foot];
                             let mut quad = |a, b, c, d| {
-                                face([a, b, d], wall, Some(normal), true, &mut effects);
-                                face([a, d, c], wall, Some(normal), true, &mut effects);
+                                let start = rows.len();
+                                face([a, b, d], wall, Some(normal), true, &mut rows, &mut effects);
+                                face([a, d, c], wall, Some(normal), true, &mut rows, &mut effects);
+                                pack_wall(&mut rows, start);
                             };
                             // Add a horizontal break so AO fades over meters, not the entire facade.
                             if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
@@ -400,7 +415,7 @@ fn build_mesh(inputs: Inputs, buckets: &[Buckets], ctx: &Ctx, camera: &Camera) -
             if start != rows.len() {
                 let mut lo = [f32::INFINITY; 3];
                 let mut hi = [f32::NEG_INFINITY; 3];
-                for v in &rows[start..] {
+                for v in extrusion_triangles(&rows[start..]).flatten() {
                     for i in 0..3 {
                         let a = f32::from_bits(v[i]);
                         lo[i] = lo[i].min(a);

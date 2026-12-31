@@ -17,7 +17,7 @@ pub(super) struct Building {
 
 // Read the projected position, ignoring the packed color or terrain lighting.
 fn triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = Triangle> {
-    rows.as_chunks::<3>().0.iter().map(|tri| tri.map(|v| [v[0], v[1], v[2]].map(f32::from_bits)))
+    crate::gpu::extrusion_triangles(rows).map(|tri| tri.map(|v| [v[0], v[1], v[2]].map(f32::from_bits)))
 }
 
 pub(super) enum Terrain {
