@@ -10,6 +10,41 @@ struct Gpu {
     written: usize,
 }
 
+#[test]
+fn fragmented_color_updates_bridge_short_gaps_and_keep_byte_offsets() {
+    let old = vec![[0u32]; 1_200];
+    let mut new = old.clone();
+    // 32 unchanged words between edits, then a gap of 33 before the last one.
+    for i in 0..33 {
+        new[1 + i * 33] = [0x11223344];
+    }
+    new[1 + 32 * 33 + 34] = [0x99aabbcc];
+    let mut out = Writer::default();
+    out.shades(7, 0, 1, &[[1., 0., 0., 1.]]);
+    update_records(&mut out, 8, "vertex", &old, &new);
+    assert_eq!(out.writes.len(), 3);
+    assert_eq!(out.writes[1]["offset"], 4);
+    assert_eq!(out.writes[1]["start"], 16);
+    assert_eq!(out.writes[1]["length"], (32 * 33 + 1) * 4);
+    assert_eq!(out.writes[2]["length"], 4);
+    let payload = out.payload.as_flattened();
+    assert_eq!(&payload[..4], &1f32.to_le_bytes());
+    let mut actual = vec![0u8; old.len() * 4];
+    for write in &out.writes[1..] {
+        let at = write["offset"].as_u64().unwrap() as usize;
+        let pos = write["start"].as_u64().unwrap() as usize;
+        let len = write["length"].as_u64().unwrap() as usize;
+        actual[at..at + len].copy_from_slice(&payload[pos..pos + len]);
+    }
+    assert_eq!(actual, new.iter().flat_map(|row| row[0].to_le_bytes()).collect::<Vec<_>>());
+
+    // Small edits still send only the individual colors.
+    let mut out = Writer::default();
+    update_records(&mut out, 8, "vertex", &old[..40], &new[..40]);
+    assert_eq!(out.writes.len(), 2);
+    assert_eq!(out.payload.len(), 2);
+}
+
 /// The vertices of a triangle or of an edge without their slot, and its shades.
 type Triangle = ([Vec<u32>; 3], Vec<u8>);
 

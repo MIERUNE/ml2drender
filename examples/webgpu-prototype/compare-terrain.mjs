@@ -29,7 +29,7 @@ try {
   if (process.argv.includes('--dense')) url.searchParams.set('dense', '1');
   await page.goto(url.href);
   await page.waitForFunction(() => document.querySelector('#heightValue').textContent === '105 m');
-  const results = await page.evaluate(async ({ edits, wall }) => {
+  const results = await page.evaluate(async ({ edits, wall, hill }) => {
     const { Core, loadCore } = await import('/src/core.ts');
     const { Executor } = await import('/src/executor.ts');
     const { style, landscape } = await import('/src/buildings.ts');
@@ -63,25 +63,32 @@ try {
         return +((v[mid - 1] + v[mid]) / 2).toFixed(2);
       };
       for (const [operation, change] of Object.entries(actions)) {
-        const times = [[], []], done = [[], []], bytes = [[], []];
+        const times = [[], []], done = [[], []], bytes = [[], []], writes = [[], []];
         for (let i = 0; i < 50; i++) {
           for (const j of i % 2 ? [1, 0] : [0, 1]) {
             await new Promise(requestAnimationFrame);
             const { core, gpu } = j ? after : before;
+            let frame;
+            const source = { gpuFrame: () => (frame = core.gpuFrame()) };
             const start = performance.now();
-            gpu.change(core, () => change(core, i));
+            gpu.change(source, () => change(core, i));
             const sent = performance.now();
             await gpu.idle();
             if (i >= 10) {
               times[j].push(sent - start);
               done[j].push(performance.now() - start);
               bytes[j].push(gpu.uploaded);
+              // Decode the write list outside both timed intervals.
+              const data = frame.bytes;
+              const n = new DataView(data.buffer, data.byteOffset).getUint32(0, true);
+              writes[j].push(JSON.parse(new TextDecoder().decode(data.subarray(4, 4 + n))).writes.length);
             }
           }
         }
         rows.push({ operation, beforeMs: median(times[0]), afterMs: median(times[1]),
           beforeQueueMs: median(done[0]), afterQueueMs: median(done[1]),
-          beforePayload: median(bytes[0]), afterPayload: median(bytes[1]) });
+          beforePayload: median(bytes[0]), afterPayload: median(bytes[1]),
+          beforeWrites: median(writes[0]), afterWrites: median(writes[1]) });
       }
     }
     const sample = async ({ core, gpu }, camera, intensity) => {
@@ -103,10 +110,16 @@ try {
     };
     if (!edits) for (const samples of [1, 4]) {
       for (const { gpu } of [before, after]) gpu.setSceneSamples(samples);
-      const poses = wall ? [0.75, 0.01, 0.3, 0.5, 0.99, 1, 0, 0.75].map(i => [42, 17, i])
+      const poses = hill ? [60, 42, 43, 60, 61, 60].map(h => [42, 17, undefined, h])
+        : wall ? [0.75, 0.01, 0.3, 0.5, 0.99, 1, 0, 0.75].map(i => [42, 17, i])
         : [[0,0], [25,0], [42,17], [45,90], [60,-37], [60,170]];
-      for (const [pitch, bearing, intensity] of poses) {
-        const camera = !wall || !rows.length
+      for (const [pitch, bearing, intensity, height] of poses) {
+        if (hill) {
+          const terrain = landscape(height);
+          before.core.setTerrain(terrain);
+          after.core.setTerrain(terrain);
+        }
+        const camera = !(wall || hill) || !rows.length
           ? { ...view(), zoom: 16.6, pixelRatio: 2, pitch, bearing } : undefined;
         const a = await sample(before, camera, intensity);
         const b = await sample(after, camera, intensity);
@@ -130,7 +143,7 @@ try {
             if (before.gpu.hits(u, v).join() !== after.gpu.hits(u, v).join()) adjacentHitDifferences++;
           }
         }
-        rows.push({ samples, pitch, bearing, ...(wall ? { intensity } : {}), changed, large, max,
+        rows.push({ samples, pitch, bearing, ...(hill ? { height } : wall ? { intensity } : {}), changed, large, max,
           triangles: b.triangles, buildings: [a.buildings,b.buildings].join(' → '),
           effects: [a.effects,b.effects].join(' → '),
           differentHits: differences.length, adjacentHitDifferences,
@@ -143,7 +156,7 @@ try {
       gpu.destroy();
     }
     return rows;
-  }, { edits: process.argv.includes('--edits'), wall: process.argv.includes('--wall') });
+  }, { edits: process.argv.includes('--edits'), wall: process.argv.includes('--wall'), hill: process.argv.includes('--hill') });
   if (errors.length) throw new Error(errors.join('\n'));
   console.table(results);
 } finally {

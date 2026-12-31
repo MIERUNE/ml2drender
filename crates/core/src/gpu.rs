@@ -143,16 +143,18 @@ impl Meshes {
 
 #[derive(Default)]
 struct Writer {
-    payload: Vec<u8>,
+    // Word-sized elements let the little-endian encoder copy contiguous
+    // records directly. All offsets and lengths in the header are bytes.
+    payload: Vec<[u8; 4]>,
     writes: Vec<J>,
 }
 
 impl Writer {
     /// Write to `offset` of a buffer. `offset` and the length are multiples of four.
     fn write(&mut self, mesh: u32, buffer: &str, offset: usize, bytes: impl Iterator<Item = [u8; 4]>) {
-        let start = self.payload.len();
-        self.payload.extend(bytes.flatten());
-        let length = self.payload.len() - start;
+        let start = self.payload.len() * 4;
+        self.payload.extend(bytes);
+        let length = self.payload.len() * 4 - start;
         if length == 0 {
             return;
         }
@@ -259,8 +261,12 @@ fn vertex_buffer<const N: usize>(
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
 fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: &[[u32; N]], new: &[[u32; N]]) {
     let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
+    // A terrain edit can touch thousands of isolated wall colors. For a
+    // fragmented stream of single words, bridge up to 128 unchanged bytes
+    // instead of emitting another JSON record and GPU queue call per gap.
+    let max_gap = if N == 1 && runs.len() > 32 { 128 / size_of::<u32>() } else { GAP - 1 };
     runs.dedup_by(|b, a| {
-        let near = b.start - a.end < GAP;
+        let near = b.start - a.end <= max_gap;
         if near {
             a.end = b.end;
         }
@@ -826,8 +832,8 @@ impl Renderer {
                             let i = images.iter().position(|i| i.pixels.same(pixels)).unwrap_or_else(|| {
                                 meshes.next += 1;
                                 let (width, height, texels) = pixels.read();
-                                let start = out.payload.len();
-                                out.payload.extend(texels.as_flattened());
+                                let start = out.payload.len() * 4;
+                                out.payload.extend_from_slice(texels);
                                 let id = meshes.next;
                                 new_images.push(json!({"image":id,"start":start,"width":width,"height":height}));
                                 images.push(Image { id, pixels: pixels.clone(), used: false });
@@ -1080,15 +1086,15 @@ impl Renderer {
         let pending = clocks.labels.is_some_and(|(fades, _)| fades.pending)
             || clocks.rasters.is_some_and(|(fades, _)| fades.pending)
             || !self.paint_transitions.is_empty();
-        let mut header =
-            json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
-            "draws":draws,"drops":drops,"covers":covers,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
-            .to_string()
-            .into_bytes();
+        let mut frame = json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,
+            "draws":draws,"drops":drops,"covers":covers,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images});
+        frame["writes"] = J::Array(out.writes);
+        let mut header = serde_json::to_vec(&frame).unwrap();
         header.resize(header.len().next_multiple_of(4), b' ');
-        let mut bytes = (header.len() as u32).to_le_bytes().to_vec();
-        bytes.append(&mut header);
-        bytes.append(&mut out.payload);
+        let mut bytes = Vec::with_capacity(4 + header.len() + out.payload.len() * 4);
+        bytes.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(out.payload.as_flattened());
         Ok((bytes, index, inputs))
     }
 }
