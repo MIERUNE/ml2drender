@@ -95,16 +95,12 @@ function freeze(value: unknown): void {
 
 // Derive the ID from the captured properties. Reactive getters can change
 // between reads, even within one synchronous operation.
-function own(input: Input, name?: Key, base?: IndexedFeature, verifyId = false): IndexedFeature {
+function own(input: Input, name?: Key, base?: IndexedFeature): IndexedFeature {
   const row = capture(input, base) as IndexedFeature;
   if (row === base) return row;
   if (row.type !== 'Feature') throw new TypeError('Expected a feature');
   if (name !== undefined) {
-    const id = makeId(name, row.properties);
-    if (verifyId && row.id !== undefined && key(row.id) !== key(id)) {
-      throw new Error(`The key of ${row.id} changed to ${id}. Remove the feature and insert it again`);
-    }
-    row.id = id;
+    row.id = makeId(name, row.properties);
   }
   freeze(row);
   return row;
@@ -260,23 +256,27 @@ export class FeatureSet {
     const name = this.#counter.key;
     // Resolve a key only once. The one-argument form treats a supplied ID as
     // the original target, even if that row has since been removed.
-    const input = name === undefined ? { ...feature } : feature;
-    const keyed = name === undefined ? undefined : own(input, name, undefined, target === undefined);
-    const id = target ?? key((keyed ?? input).id);
-    if (keyed && target !== undefined && key(keyed.id) !== id) throw new Error('Feature key changed');
+    const input = { ...feature };
+    if (name !== undefined) {
+      // Read getters once, before locating the base for the deep capture. The
+      // key fields are scalar, so a shallow copy of the properties suffices.
+      if (input.properties) input.properties = { ...input.properties };
+      const derived = makeId(name, input.properties);
+      if (target !== undefined && key(derived) !== target) throw new Error('Feature key changed');
+      if (target === undefined && input.id !== undefined && key(input.id) !== key(derived)) {
+        throw new Error(`The key of ${input.id} changed to ${derived}. Remove the feature and insert it again`);
+      }
+      input.id = derived;
+    }
+    const id = target ?? key(input.id);
     const [i, j] = this.#locate(id);
     const { key: tag, rows } = this.#chunks[i];
     const previous = rows[j];
-    let row = keyed;
-    if (row) {
-      if (sameValue(row, previous)) return this;
-    } else {
-      // Preserve the stored ID when the caller supplies only a lookup alias.
-      if (input.id === undefined) input.id = previous.id;
-      row = own(input, undefined, previous);
-      if (row === previous) return this;
-      if (key(row.id) !== id) throw new Error('Feature ID changed');
-    }
+    // Preserve the stored ID when the caller supplies only a lookup alias.
+    if (input.id === undefined) input.id = previous.id;
+    const row = own(input, undefined, previous);
+    if (row === previous) return this;
+    if (key(row.id) !== id) throw new Error('Feature ID changed');
     const chunks = this.#chunks.slice();
     const updated = rows.slice();
     updated[j] = row;

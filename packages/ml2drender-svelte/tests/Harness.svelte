@@ -81,7 +81,7 @@
 {#if current.mounted}
   <Map
     {style}
-    {slots}
+    slots={current.overlays.length ? { ...slots } : slots}
     {view}
     {projection}
     createSession={current.plain ? undefined : createSession}
@@ -95,7 +95,7 @@
         order={item.order}
         layerSlot={item.slot}
         {sources}
-        layers={fills[item.color ?? item.id]}
+        layers={[...fills[item.color ?? item.id]]}
       />
     {/each}
     {#if current.dot}

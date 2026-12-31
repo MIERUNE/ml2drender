@@ -123,44 +123,54 @@ export function createInvalidLog(): (outcome: SubmitOutcome) => void {
   };
 }
 
-/** Deeply read reactive properties so Svelte 5 `$effect` tracks nested `$state` mutations. */
-export function trackReactive(value: unknown, seen = new WeakSet<object>()): void {
-  if (!value || typeof value !== 'object') return;
-  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return;
-  // The data of a FeatureSet is replaced, never edited, and reading it builds every feature.
-  if (isIndexedCollection(value)) return;
-  if (seen.has(value)) return;
-  seen.add(value);
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i++) trackReactive(value[i], seen);
-    return;
-  }
-  for (const key of Object.keys(value)) {
-    trackReactive((value as Record<string, unknown>)[key], seen);
-  }
-}
-
-/** Track reactive fields of a style while skipping sources guarded by `sourceVersions`. */
-export function trackStyle(
-  style: StyleSpecification,
-  sourceVersions?: Readonly<Record<string, RevisionToken>>,
-): void {
-  const seen = new WeakSet<object>();
-  seen.add(style);
-  for (const key of Object.keys(style)) {
-    const val = (style as Record<string, unknown>)[key];
-    if (key === 'sources' && val && typeof val === 'object') {
-      const sources = val as Record<string, unknown>;
-      seen.add(sources);
-      for (const id of Object.keys(sources)) {
-        if (sourceVersions && Object.prototype.hasOwnProperty.call(sourceVersions, id)) {
-          void sourceVersions[id];
-        } else {
-          trackReactive(sources[id], seen);
+// Compare small inline declarations while reading their reactive fields. Keep
+// only scalar values, since a proxy may be mutated between effects. For large
+// data keep tracking dependencies but submit conservatively instead of retaining
+// a second copy. Versioned sources are represented by their ID and version.
+export function createChangeDetector() {
+  const array = Symbol(), record = Symbol();
+  let previous: unknown[] | undefined;
+  return (style: { sources?: unknown } | undefined, versions: Readonly<Record<string, RevisionToken>> | undefined,
+    ...fields: unknown[]): boolean => {
+    const values: unknown[] = [];
+    const seen = new WeakSet<object>();
+    let comparable = true;
+    function add(value: unknown) {
+      if (values.length < 4096) values.push(value);
+      else comparable = false;
+    }
+    function visit(value: unknown, sources = false) {
+      if (!value || typeof value !== 'object' || isIndexedCollection(value)) {
+        add(value);
+        return;
+      }
+      // Binary contents can change without changing the identity of a view.
+      if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || seen.has(value)) {
+        comparable = false;
+        return;
+      }
+      seen.add(value);
+      if (Array.isArray(value)) {
+        add(array);
+        add(value.length);
+        for (let i = 0; i < value.length; i++) visit(value[i]);
+      } else {
+        const keys = Object.keys(value);
+        add(record);
+        add(keys.length);
+        for (const key of keys) {
+          add(key);
+          if (sources && versions && Object.hasOwn(versions, key)) add(versions[key]);
+          else visit((value as Record<string, unknown>)[key], value === style && key === 'sources');
         }
       }
-    } else {
-      trackReactive(val, seen);
+      seen.delete(value);
     }
-  }
+    visit(style);
+    visit(versions);
+    for (const field of fields) visit(field);
+    const before = previous;
+    previous = comparable ? values : undefined;
+    return !comparable || !before || before.length !== values.length || values.some((v, i) => !Object.is(v, before[i]));
+  };
 }
