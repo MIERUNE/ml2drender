@@ -1022,6 +1022,43 @@ fn paint_moves_with_time() {
     assert_eq!(scene.gpu.header["pending"], false);
 }
 
+/// The CPU indexes what it draws, so its hits have the size on the way.
+#[test]
+fn hits_grow_with_a_size_in_transition() {
+    let by_kind = |small: f64, large: f64| json!(["match", ["get", "kind"], 0, small, large]);
+    let dots = json!({"id":"dots","type":"circle","source":"s","paint":{"circle-radius":2}});
+    for (layer, name, sizes) in [
+        (dots.clone(), "circle-radius", [json!(22), json!(3)]),
+        (dots.clone(), "circle-radius", [by_kind(20., 10.), json!(4)]),
+        (dots, "circle-stroke-width", [json!(20), json!(0)]),
+        (line(), "line-width", [json!(24), json!(2)]),
+        (line(), "line-width", [by_kind(20., 10.), json!(4)]),
+    ] {
+        let mut scene = Scene::with(vec![layer.clone()]);
+        let mut cpu = renderer(&scene.features, &[layer], scene.view);
+        cpu.enable_feature_queries();
+        let check = |scene: &mut Scene, cpu: &mut Renderer, now: f64| {
+            scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap();
+            cpu.render_frame_ms(0, Some(now), 300.).unwrap();
+            let expected = cpu.take_feature_index().unwrap();
+            let expected = hits(cpu, expected);
+            let index = scene.r.take_feature_index().unwrap();
+            hits(&mut scene.r, index) == expected
+        };
+        assert!(check(&mut scene, &mut cpu, 0.));
+        for (k, size) in sizes.into_iter().enumerate() {
+            let id = scene.layers[0]["id"].clone();
+            scene.set_paint(name, size.clone());
+            let edit = json!([{"type":"paint","id":id,"property":name,"value":size}]).to_string();
+            cpu.apply_layer_edits_json(&edit).unwrap();
+            let start = 1000. * (k + 1) as f64;
+            for after in [0., 100., 500.] {
+                assert!(check(&mut scene, &mut cpu, start + after), "{name} {size} after {after} ms");
+            }
+        }
+    }
+}
+
 #[test]
 fn labels_fade_with_time() {
     let mut scene = Scene::with(labels());
