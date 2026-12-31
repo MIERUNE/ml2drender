@@ -30,13 +30,9 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 
 ### 1. `fill-extrusion` roofs, lighting, and property evaluation
 
-Both backends currently parse `fill-extrusion-*` properties, evaluate `light` (position, anchor, color, intensity, ambient, shadow intensity), and implement all eight roof shapes (`flat`, `skillion`, `gabled`, `saltbox`, `round`, `hipped`, `pyramidal`, `dome`) independently. The CPU path now collects footprints, heights, bases, colors, and roof metadata in the visitor of [`render/fill/buildings.rs`](../../crates/core/src/render/fill/buildings.rs) over cached `FillBucket`s, so it does not triangulate footprints on every draw. The WebGPU path still has its own loop.
+Both renderers use cached `FillBucket` footprints and parse roof names with [`RoofShape`](../../crates/core/src/render/fill/buildings.rs). WebGPU retains the enum in its building styles, avoiding an owned string for every pitched roof. Its mesh builder preserves changes of pitch for gambrel, half-hipped and mansard roofs. The CPU renderer uses its gabled and hipped profiles for those styles.
 
-Before adding further extrusion features (such as patterns, more roof styles, or light fixes like radius scaling), both backends should share:
-
-- Building extraction from `FillBucket` (footprints, heights, bases, unlit wall/roof colors, and roof metadata).
-- `RoofShape` parsing and oriented roof frame / height-profile rules, keeping only rasterization vs mesh triangulation backend-specific.
-- `light` property parsing and direction/intensity normalization, so CPU orthographic shading and GPU 3D lighting interpret the style spec identically.
+A typical map runs one backend. Keep projected geometry, culling and invalidation local to that backend. For example, the CPU needs heights and normals for orthographic shading while WebGPU can retain wall instances across pans. Measure each path separately. The comparison demo is useful for checking style interpretation, but does not justify a second runtime cache.
 
 ### 2. Frame-level layer dispatch and feature-index wiring
 
@@ -56,7 +52,7 @@ Now that the WebGPU prototype covers `background`, `fill`, `line`, `circle`, `fi
 
 ## Next checks
 
-1. After #721 lands (or on top of it), unify `fill-extrusion` building extraction, `RoofShape` definitions, and `light` parsing between [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) and `render/fill/extrusion.rs`, starting from [`render/fill/buildings.rs`](../../crates/core/src/render/fill/buildings.rs), and verify both CPU render tests and WebGPU building/shadow tests match.
+1. Check light defaults, units and anchor handling with matching style fixtures in both renderers.
 2. Extract shared pure helpers for `MIN_OPACITY`, dash key/scale evaluation, and circle disk parameters so [`render/fill/paint.rs`](../../crates/core/src/render/fill/paint.rs), [`render/line/style.rs`](../../crates/core/src/render/line/style.rs), [`render/circle.rs`](../../crates/core/src/render/circle.rs), and their `gpu` counterparts call one definition.
 3. Read the layer-capability table in [`layer_traits.rs`](../../crates/core/src/layer_traits.rs) from [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) and `gpu.rs` too.
 4. Confirm CPU-vs-GPU parity tests cover the newly added WGSL paths in `pictures.ts` (all five hillshade methods, color-relief stops, raster color adjustments, and heatmap kernels) as well as rotated views and symbol gamma.

@@ -1774,7 +1774,8 @@ fn eval_pitched_roof(
             let n = normalize3([frame.u[0] as f32 * slope, frame.u[1] as f32 * slope, 1.0]);
             (z, n)
         }
-        RoofShape::Gabled => {
+        // Orthographic shading approximates the extra changes in pitch.
+        RoofShape::Gabled | RoofShape::Gambrel => {
             // Ridge runs along `v` at `du = 0`; descends symmetrically along `+/- u`.
             let t = (du.abs() / frame.half_u).clamp(0.0, 1.0) as f32;
             let z = eaves + rise * (1.0 - t);
@@ -1803,7 +1804,7 @@ fn eval_pitched_roof(
             let n = normalize3([-frame.u[0] as f32 * dz_du_m, -frame.u[1] as f32 * dz_du_m, 1.0]);
             (z, n)
         }
-        RoofShape::Hipped => {
+        RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Mansard => {
             // Ridge along longer axis; slopes down on all 4 sides at equal pitch.
             let (long_d, long_h, short_d, short_h, long_axis, short_axis) = if frame.half_v >= frame.half_u {
                 (dv, frame.half_v, du, frame.half_u, frame.v, frame.u)

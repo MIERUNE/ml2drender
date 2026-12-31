@@ -1,6 +1,6 @@
 //! Split footprint triangles along ridges and changes of pitch. Starting from
 //! the triangulated footprint preserves cutouts and concave boundaries.
-use super::Vertex;
+use super::{RoofShape, Vertex};
 
 type Point = [f64; 2];
 
@@ -33,7 +33,7 @@ fn lerp(a: Point, b: Point, t: f64) -> Point {
 
 impl Roof {
     pub(super) fn new(
-        shape: &str,
+        shape: RoofShape,
         ring: &[Point],
         direction: Option<f64>,
         height: Option<f64>,
@@ -42,7 +42,7 @@ impl Roof {
         meters: f64,
     ) -> Self {
         let flat = || Self { profile: Profile::Flat, top, rise: 0., axes: [[0.; 3]; 2], cuts: vec![] };
-        if shape == "flat" || height == Some(0.) || base >= top || ring.len() < 3 {
+        if shape == RoofShape::Flat || height == Some(0.) || base >= top || ring.len() < 3 {
             return flat();
         }
         // u points downhill (clockwise from north), v runs along the ridge.
@@ -86,22 +86,22 @@ impl Roof {
             cuts.push(line);
         };
         let profile = match shape {
-            "skillion" => Profile::Skillion,
-            "gabled" | "saltbox" => {
-                let ridge = if shape == "saltbox" { -0.35 } else { 0. };
+            RoofShape::Skillion => Profile::Skillion,
+            RoofShape::Gabled | RoofShape::Saltbox => {
+                let ridge = if shape == RoofShape::Saltbox { -0.35 } else { 0. };
                 cut(1., 0., -ridge);
                 Profile::Gable(ridge)
             }
-            "gambrel" => {
+            RoofShape::Gambrel => {
                 for k in [-0.65, 0., 0.65] {
                     cut(1., 0., k);
                 }
                 Profile::Gambrel
             }
-            "hipped" | "half_hipped" | "pyramidal" | "mansard" => {
-                let aspect = if shape == "pyramidal" { 1. } else { (half[1] / half[0]).clamp(1.2, 100.) };
-                let end = if shape == "half_hipped" { 0.5 } else { 0. };
-                let mansard = shape == "mansard";
+            RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Pyramidal | RoofShape::Mansard => {
+                let aspect = if shape == RoofShape::Pyramidal { 1. } else { (half[1] / half[0]).clamp(1.2, 100.) };
+                let end = if shape == RoofShape::HalfHipped { 0.5 } else { 0. };
+                let mansard = shape == RoofShape::Mansard;
                 cut(1., 0., 0.);
                 for sign in [-1., 1.] {
                     for side in [-1., 1.] {
@@ -114,15 +114,15 @@ impl Roof {
                 }
                 Profile::Hip { aspect, end, mansard }
             }
-            "round" | "dome" => {
+            RoofShape::Round | RoofShape::Dome => {
                 for i in 1..12 {
                     let x = (std::f64::consts::PI * i as f64 / 12.).cos();
                     cut(1., 0., x);
-                    if shape == "dome" {
+                    if shape == RoofShape::Dome {
                         cut(0., 1., x);
                     }
                 }
-                if shape == "dome" {
+                if shape == RoofShape::Dome {
                     // Retain a hemisphere over an elliptical footprint. For a
                     // rectangle, taper smoothly all the way to its four edges
                     // instead of cutting a circle through a coarse mesh.
@@ -135,7 +135,7 @@ impl Roof {
                     Profile::Round
                 }
             }
-            _ => return flat(),
+            RoofShape::Flat => return flat(),
         };
         Self { profile, top, rise, axes, cuts }
     }
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn curved_normals_follow_the_surface_in_metric_space() {
         for shape in ["round", "dome"] {
-            let roof = Roof::new(shape, &RING, Some(37.), Some(2.), 15., 0., 0.25);
+            let roof = Roof::new(RoofShape::parse(Some(shape)), &RING, Some(37.), Some(2.), 15., 0., 0.25);
             for p in [[0., 0.], [-1., 2.], [0.9, -1.3]] {
                 let n = roof.smooth_normal(p, 4.);
                 assert!((n.iter().map(|x| x * x).sum::<f64>() - 1.).abs() < 1e-12);
@@ -286,7 +286,7 @@ mod tests {
     fn curved_normals_are_finite_at_eaves_and_corners() {
         let circle = [[1., 0.], [0., 1.], [-1., 0.], [0., -1.]];
         for (shape, ring) in [("round", RING), ("dome", RING), ("dome", circle)] {
-            let roof = Roof::new(shape, &ring, Some(0.), Some(2.), 15., 0., 1.);
+            let roof = Roof::new(RoofShape::parse(Some(shape)), &ring, Some(0.), Some(2.), 15., 0., 1.);
             assert_eq!(roof.smooth_normal([0., 0.], 1.), [0., 0., 1.]);
             for p in ring {
                 let n = roof.smooth_normal(p, 1.);
@@ -295,18 +295,18 @@ mod tests {
                 assert!((n.iter().map(|x| x * x).sum::<f64>() - 1.).abs() < 1e-12);
             }
         }
-        let barrel = Roof::new("round", &RING, Some(0.), Some(2.), 15., 0., 1.);
+        let barrel = Roof::new(RoofShape::Round, &RING, Some(0.), Some(2.), 15., 0., 1.);
         assert_eq!(barrel.smooth_normal([0., 4.], 1.), [0., 1., 0.]);
         assert_eq!(barrel.smooth_normal([1., 2.], 1.), barrel.smooth_normal([-1., 2.], 1.));
     }
 
     #[test]
     fn dome_meets_the_eaves_without_a_flat_strip_inside_rectangular_corners() {
-        let roof = Roof::new("dome", &RING, None, Some(10.), 15., 0., 1.);
+        let roof = Roof::new(RoofShape::Dome, &RING, None, Some(10.), 15., 0., 1.);
         assert_eq!(roof.vertex([2., 3.])[2], 5.);
         assert!(roof.vertex([1.8, 3.])[2] > 5.);
         let circle = [[1., 0.], [0., 1.], [-1., 0.], [0., -1.]];
-        let roof = Roof::new("dome", &circle, Some(0.), Some(10.), 15., 0., 1.);
+        let roof = Roof::new(RoofShape::Dome, &circle, Some(0.), Some(10.), 15., 0., 1.);
         assert!((roof.vertex([0.6, 0.8])[2] - 5.).abs() < 1e-6);
     }
 
@@ -325,7 +325,7 @@ mod tests {
             "round",
             "dome",
         ] {
-            let roof = Roof::new(shape, &RING, None, Some(20.), 15., 3., 1.);
+            let roof = Roof::new(RoofShape::parse(Some(shape)), &RING, None, Some(20.), 15., 3., 1.);
             let (mut area, mut peak) = (0., 0_f64);
             for tri in [[0, 1, 2], [2, 3, 0]] {
                 roof.triangles(tri.map(|i| RING[i]), |[a, b, c]| {
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn east_slope_and_zero_height() {
-        let roof = |h| Roof::new("skillion", &RING, Some(90.), h, 10., 0., 2.);
+        let roof = |h| Roof::new(RoofShape::Skillion, &RING, Some(90.), h, 10., 0., 2.);
         assert!((roof(Some(6.)).vertex([2., 0.])[2] - 4.).abs() < 1e-10);
         assert_eq!(roof(Some(0.)).vertex([2., 0.])[2], 10.);
         assert_eq!(roof(None).vertex([-2., 0.])[2], 10.);
