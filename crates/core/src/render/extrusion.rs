@@ -714,9 +714,55 @@ fn mark_run(start: usize, end: usize, shift: usize, masks: &mut [u16]) {
     } else {
         masks[first] |= left << shift;
         masks[last] |= right << shift;
-        for m in &mut masks[first + 1..last] {
-            *m |= 7 << shift;
+        let middle = &mut masks[first + 1..last];
+        let bits = 7 << shift;
+        #[cfg(simd)]
+        let middle = {
+            let (groups, tail) = middle.as_chunks_mut::<8>();
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => mark_groups(simd, groups, bits));
+            tail
+        };
+        for m in middle {
+            *m |= bits;
         }
+    }
+}
+
+#[cfg(simd)]
+#[inline(always)]
+fn mark_groups<S: fearless_simd::Simd>(simd: S, groups: &mut [[u16; 8]], bits: u16) {
+    use fearless_simd::{prelude::*, u16x8};
+    let bits = u16x8::splat(simd, bits);
+    for group in groups {
+        *group = (u16x8::from_slice(simd, group) | bits).to_array();
+    }
+}
+
+/// Flat, grounded roofs need just a height and material per center sample.
+/// Equal heights keep the last material. All walls contribute to AO.
+#[cfg(simd)]
+#[inline(always)]
+fn flat_centers<S: fearless_simd::Simd>(
+    simd: S,
+    heights: &mut [f32],
+    owners: &mut [u32],
+    emitters: &mut [f32],
+    z: f32,
+    id: u32,
+    strength: f32,
+) {
+    use fearless_simd::{f32x4, prelude::*, u32x4};
+    let z = f32x4::splat(simd, z);
+    let id = u32x4::splat(simd, id);
+    for (h, owner) in heights.as_chunks_mut::<4>().0.iter_mut().zip(owners.as_chunks_mut::<4>().0) {
+        let old = f32x4::from_slice(simd, h);
+        let keep = z.simd_ge(old);
+        *h = keep.select(z, old).to_array();
+        *owner = keep.select(id, u32x4::from_slice(simd, owner)).to_array();
+    }
+    let strength = f32x4::splat(simd, strength);
+    for e in emitters.as_chunks_mut::<4>().0 {
+        *e = strength.max_precise(f32x4::from_slice(simd, e)).to_array();
     }
 }
 
@@ -769,7 +815,21 @@ fn rasterize_roof(
             if shift != 3 {
                 return;
             }
-            for x in (start + 1) / 3..(end + 1) / 3 {
+            let centers = (start + 1) / 3..(end + 1) / 3;
+            #[cfg(simd)]
+            let centers = if centers.len() >= 4 && flat && normal_buf.is_empty() && columns.is_none() {
+                let count = centers.len() / 4 * 4;
+                let i = row + centers.start;
+                let heights = &mut height_buf[i..i + count];
+                let owners = &mut roof_ids[i..i + count];
+                let emitters = if track_ao { &mut ao_emitter[i..i + count] } else { &mut [][..] };
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    flat_centers(simd, heights, owners, emitters, shape.height, id, ao_strength));
+                centers.start + count..centers.end
+            } else {
+                centers
+            };
+            for x in centers {
                 let idx = row + x;
                 if track_ao && ao_strength > ao_emitter[idx] {
                     ao_emitter[idx] = ao_strength;
@@ -1685,6 +1745,49 @@ mod tests {
         assert_eq!(masks.map(u16::count_ones), [4, 6, 2, 6, 9, 3, 2, 3, 1]);
         assert_eq!(heights, [2., 2., -1., 2., 2., -1., -1., -1., -1.]);
         assert_eq!(ids[7], 1);
+    }
+
+    #[test]
+    fn flat_roof_spans_match_the_general_path_with_ties_and_partial_groups() {
+        let make_shape = |height| super::FeatureShape {
+            triangles: vec![[[0., 0.], [19., 0.], [19., 4.]], [[0., 0.], [19., 4.], [0., 4.]]],
+            height,
+            base: 0.,
+            eaves: height,
+            color: [0; 3],
+            roof_shape: super::RoofShape::Flat,
+            frame: super::RoofFrame::default(),
+            radial: None,
+        };
+        let shapes = [make_shape(10.), make_shape(10.)];
+        let draw = |normals: &mut [[f32; 3]], ao| {
+            let mut heights = std::array::from_fn::<_, 76, _>(|i| [5., 10., 15.][i % 3]);
+            let mut emitters = if ao { vec![0.0; 76] } else { Vec::new() };
+            for e in emitters.iter_mut().step_by(3) {
+                *e = 0.8;
+            }
+            let mut ids = [0; 76];
+            let mut masks = [0; 76];
+            super::rasterize_roof(
+                &shapes,
+                0.4,
+                1.,
+                (0., 0., 19, 4),
+                &mut heights,
+                None,
+                &mut emitters,
+                normals,
+                &mut ids,
+                &mut masks,
+                1,
+            );
+            (heights, ids, masks, emitters)
+        };
+        for ao in [false, true] {
+            let actual = draw(&mut [], ao);
+            assert_eq!(actual, draw(&mut [[0.; 3]; 76], ao));
+            assert_eq!(actual.1[..3], [1, 1, 0]);
+        }
     }
 
     #[test]
