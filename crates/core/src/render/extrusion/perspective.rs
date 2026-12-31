@@ -322,9 +322,7 @@ pub(super) fn draw(
             let height_px = building.height * px_per_m;
             let upper = if pitch.is_some() { height_px } else { height_px.min(focal - near) };
             let share = (upper - base_px) / (height_px - base_px);
-            let steep = (building.height / 150.).sqrt() as f32;
-            let least = 0.98 - 0.28 * light.intensity;
-            let [low, high] = [0., 1.].map(|v| ((v + building.base as f32) * steep).clamp(least, 1.));
+            let [low, high] = light.wall_gradient(building.height, building.base);
             let mut start = 0;
             for (k, &len) in footprint.ring_lens.iter().enumerate() {
                 let (ring, points) = (&footprint.points[start..start + len], &screen[start..start + len]);
@@ -364,14 +362,7 @@ pub(super) fn draw(
                             f.shadow(g, [p[0] + normal[0] * away, p[1] + normal[1] * away], z) * light.shadow_intensity
                         });
                         let ao = if wall_ao > 0. { wall_ao * (1. - z / ao_reach).max(0.) } else { 0. };
-                        if shadow == 0. && ao == 0. {
-                            return rgb;
-                        }
-                        let [ambient, direct] = shares;
-                        std::array::from_fn(|c| {
-                            let left = ambient[c] * (1. - ao) + direct[c] * (1. - shadow);
-                            (rgb[c] * left / (ambient[c] + direct[c]).max(1e-6)).max(light.darkest(c))
-                        })
+                        light.dim_wall(rgb, shares, ao, shadow)
                     };
                     let plain = shadows.is_none() && wall_ao == 0.;
                     let corner = |p: Point, z: f64, up: f64| [p[0], p[1], z, up];

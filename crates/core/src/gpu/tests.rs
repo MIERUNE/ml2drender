@@ -1835,6 +1835,37 @@ fn pitch_keeps_building_vertices_and_picks_with_each_frames_camera() {
 }
 
 #[test]
+fn extrusion_colors_match_cpu_roof_pixels_at_different_bearings() {
+    let footprint = regular(1, view().center, 0.01, 4);
+    let layer = json!({"id":"roof","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"skillion","fill-extrusion-roof-direction":75},
+        "paint":{"fill-extrusion-height":90,"fill-extrusion-roof-height":72,
+            "fill-extrusion-roof-color":"#804122"}});
+    let mut doc: J = serde_json::from_str(&document(&[footprint], &[layer])).unwrap();
+    for light in [
+        None,
+        Some(json!({"anchor":"map","position":[1.8,80,47],"color":"#ffe3ab","intensity":0.8})),
+        Some(json!({"anchor":"viewport","position":[1.2,115,55],"intensity":0.6,"color":"#f49375",
+                  "ambient-intensity":0.3})),
+        Some(json!({"ambient-color":"#12bcef","ambient-intensity":0.8,"intensity":0.})),
+    ] {
+        if let Some(light) = light {
+            doc["light"] = light;
+        }
+        for bearing in [0., 37., -90.] {
+            let mut r = Renderer::new(&doc.to_string(), View { bearing, ..view() }).unwrap();
+            r.gpu_frame_at_pitch(40.).unwrap();
+            let mesh = building(&r);
+            let gpu = mesh.rows[0][3].to_le_bytes();
+            let pixels = r.render().unwrap();
+            let i = (256 * 512 + 256) * 4;
+            let cpu = &pixels[i..i + 4];
+            assert!(gpu.iter().zip(cpu).all(|(x, y)| x.abs_diff(*y) <= 1), "{bearing}: {gpu:?} vs {cpu:?}");
+        }
+    }
+}
+
+#[test]
 fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_queries() {
     let buildings = json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{
         "fill-extrusion-color":["match",["get","key"],1,"#ff0000","#0000ff"],
@@ -1851,7 +1882,8 @@ fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_quer
         let (_, mesh) = gpu.meshes.first_key_value().unwrap();
         let data = mesh["vertex"].as_chunks::<16>().0;
         assert_eq!(data.len(), 12);
-        for expected in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+        // The default GL JS light includes a 0.03 material offset and a luminance-dependent peak.
+        for expected in [[255, 10, 10, 255], [11, 11, 255, 255]] {
             assert!(data.iter().any(|v| v[12..] == expected));
         }
         let screen = data.iter().map(|v| v[..8].to_vec()).collect::<Vec<_>>();

@@ -65,6 +65,12 @@ fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
     n.map(|k| k * n[2].signum() / len)
 }
 
+struct WallPaint {
+    from: [f32; 3],
+    to: [f32; 3],
+    shares: [[f32; 3]; 2],
+}
+
 // Keep the last visible mesh per layer and tile. Re-evaluating the small set of
 // style values avoids guessing which expressions depend on state or zoom.
 #[derive(PartialEq)]
@@ -73,8 +79,8 @@ struct Style {
     height: f64,
     base: f64,
     opacity: f64,
-    wall: [f32; 3],
-    roof: [f32; 3],
+    wall: [u8; 3],
+    roof: [u8; 3],
     shape: RoofShape,
     direction: Option<f64>,
     rise: Option<f64>,
@@ -173,13 +179,9 @@ pub(crate) fn gpu_extrusions<'p>(
             if shape == RoofShape::Flat && rounding.is_some() {
                 rounded.get_or_insert_with(|| fill_bucket_for_tile(layer, ctx, tf, rounding));
             }
-            let alpha = opacity as f32;
-            let tint = |paint: &ex::Value| {
-                let [r, g, b, a] = super::super::color(paint, 1.);
-                [r, g, b].map(|c| if a > 0. { c * alpha / a } else { 0. })
-            };
-            let wall = tint(&paint(Paint::FillExtrusionColor));
-            let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
+            let tint = |key| super::buildings::building_rgb(&paint(key));
+            let wall = tint(Paint::FillExtrusionColor).unwrap_or_default();
+            let roof = roof_color.then(|| tint(Paint::FillExtrusionRoofColor)).flatten().unwrap_or(wall);
             styles.push(Style { group, height, base, opacity, wall, roof, shape, direction, rise });
         }
         if styles.is_empty() {
@@ -246,6 +248,7 @@ fn build_mesh(
         let bucket = if shape == RoofShape::Flat { rounded.unwrap_or(bucket) } else { bucket };
         let (f, polys) = &bucket.groups[group];
         let alpha = opacity as f32;
+        let gradient_ends = light.wall_gradient(height, base);
         let start = rows.len();
         for polygon in &bucket.polygons[polys.clone()] {
             // Buffered copies in adjacent tiles have no surface here. In
@@ -262,22 +265,21 @@ fn build_mesh(
             let (low, anchor) = camera.foundation(points, tile);
             let foot = if base == 0. && height > 0. { low - anchor } else { base };
             let face = |tri: [Vertex; 3],
-                        rgb: [f32; 3],
                         normal: Option<Vertex>,
-                        wall_side: bool,
+                        wall_paint: Option<&WallPaint>,
                         rows: &mut Vec<[u32; 4]>,
                         effects: &mut Effects| {
                 let mut emit = |tri: [Vertex; 3]| {
-                    if light.shadow > 0. && height > 0. {
+                    if light.shadow_intensity > 0. && height > 0. {
                         effects.cast(tri, opacity);
                     }
-                    if wall_side && camera.tiled {
+                    if wall_paint.is_some() && camera.tiled {
                         return;
                     }
                     let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
                     let mut write = |[x, y, z]: [f32; 3], [lr, lg, lb]: [f32; 3]| {
-                        let rgba = [rgb[0] * lr, rgb[1] * lg, rgb[2] * lb, alpha]
-                            .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+                        let rgba =
+                            [lr * alpha, lg * alpha, lb * alpha, alpha].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
                         rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
                     };
                     let mut surface = |vertices: [(Vertex, f64); 3], shade: &dyn Fn(f64) -> [f32; 3]| {
@@ -293,31 +295,31 @@ fn build_mesh(
                             }
                         }
                     };
+                    if let Some(paint) = wall_paint {
+                        surface(lifted.map(|p| (p, p[2])), &|elevation| {
+                            let z = elevation - anchor;
+                            let t = ((z - foot) / (height - foot)).clamp(0., 1.) as f32;
+                            let rgb = [0, 1, 2].map(|c| paint.from[c] + (paint.to[c] - paint.from[c]) * t);
+                            let ao =
+                                if wall_radius > 0. { wall_ao * (1. - z.max(0.) / wall_radius).max(0.) } else { 0. };
+                            light.dim_wall(rgb, paint.shares, ao as f32, 0.)
+                        });
+                        return;
+                    }
                     let Some(normal) = normal else {
                         // Shared roof vertices must get the same lighting regardless
                         // of which footprint triangle or tile emitted them.
                         let lit = std::array::from_fn(|i| {
                             let [x, y, _] = tri[i];
                             let n = profile.smooth_normal([x, y], meter);
-                            (lifted[i], light.incidence(n))
+                            (lifted[i], f64::from(light.facing(n.map(|v| v as f32))))
                         });
-                        surface(lit, &|cos| light.diffuse(cos, 0.));
+                        surface(lit, &|cos| light.surface(roof, cos as f32, 1., 0.));
                         return;
                     };
-                    surface(lifted.map(|p| (p, p[2])), &|elevation| {
-                        let above = (elevation - anchor - foot).max(0.);
-                        let grad = if wall_side && gradient && height > foot {
-                            0.72 + 0.28 * above / (height - foot)
-                        } else {
-                            1.
-                        };
-                        let ao = if wall_side && wall_radius > 0. {
-                            wall_ao * (1. - above / wall_radius).max(0.)
-                        } else {
-                            0.
-                        };
-                        light.factor(normal, ao).map(|c| c * grad as f32)
-                    });
+                    let facing = light.facing(normal.map(|v| v as f32));
+                    let rgb = light.surface(roof, facing, 1., 0.);
+                    surface(lifted.map(|p| (p, 0.)), &|_| rgb);
                 };
                 if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
                     emit(tri);
@@ -337,7 +339,7 @@ fn build_mesh(
             for tri in tris.as_chunks::<3>().0 {
                 profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), &cuts, |facet| {
                     let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                    face(facet, roof, normal, false, &mut rows, &mut effects);
+                    face(facet, normal, None, &mut rows, &mut effects);
                 });
             }
             if foot == height {
@@ -353,25 +355,28 @@ fn build_mesh(
                     if len == 0. {
                         continue;
                     }
-                    if base == 0. && inputs.contacts {
-                        effects.contact(p, q, opacity);
+                    if height > base && inputs.contacts {
+                        effects.contact(p, q, base, height, opacity);
                     }
-                    if camera.tiled && light.shadow == 0. {
+                    if camera.tiled && light.shadow_intensity == 0. {
                         continue;
                     }
-                    let normal = [dy / len, -dx / len, 0.];
+                    let facing = light.facing([(dy / len) as f32, (-dx / len) as f32, 0.]);
+                    let ends = if gradient && dx != 0. { gradient_ends } else { [1.; 2] };
+                    let [from, to] = ends.map(|v| light.surface(wall, facing, v, 0.));
+                    let paint = WallPaint { from, to, shares: light.shares(wall.map(|v| f32::from(v) / 255.), facing) };
                     profile.edge(p, q, &cuts, k == 0, |c, d| {
                         let a = [c[0], c[1], foot];
                         let b = [d[0], d[1], foot];
                         let mut quad = |a, b, c, d| {
                             let start = rows.len();
-                            face([a, b, d], wall, Some(normal), true, &mut rows, &mut effects);
-                            face([a, d, c], wall, Some(normal), true, &mut rows, &mut effects);
+                            face([a, b, d], None, Some(&paint), &mut rows, &mut effects);
+                            face([a, d, c], None, Some(&paint), &mut rows, &mut effects);
                             pack_wall(&mut rows, start);
                         };
                         // Add a horizontal break so AO fades over meters, not the entire facade.
-                        if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
-                            let at = |[x, y, h]: Vertex| [x, y, h.min(foot + wall_radius)];
+                        if wall_ao > 0. && wall_radius > foot.max(0.) && wall_radius < c[2].max(d[2]) {
+                            let at = |[x, y, h]: Vertex| [x, y, h.min(wall_radius)];
                             quad(a, b, at(c), at(d));
                             quad(at(c), at(d), c, d);
                         } else {

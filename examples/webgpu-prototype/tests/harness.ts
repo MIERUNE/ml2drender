@@ -751,7 +751,7 @@ const tests = {
     const executor = await gpu();
     const edit = (property: string, value: unknown, type = 'paint') =>
       core.edit([{ type, id: 'b', property: 'fill-extrusion-' + property, value }]);
-    const probes: { stage: string; hash: number; near: number; far: number; west: number; corner: number[]; center: number[]; east: number[]; rise: number[]; shades: number; bytes: number }[] = [];
+    const probes: { stage: string; hash: number; near: number; far: number; west: number; corner: number[]; center: number[]; east: number[]; cpu?: { roof: number; near: number; far: number[] }; ground: number[]; rise: number[]; shades: number; bytes: number }[] = [];
     const capture = async (stage: string, change: () => void) => {
       executor.change(core, change);
       const pixels = await executor.pixels();
@@ -761,7 +761,15 @@ const tests = {
       // Sample well inside the footprint across both possible ridge directions.
       const shades = (dx: number, dy: number) => new Set(Array.from({ length: 73 }, (_, i) =>
         at(135 + dx * (i - 36), 156 + dy * (i - 36)))).size;
-      probes.push({ stage, hash, shades: Math.max(shades(1, 0), shades(0, 1)), near: at(194, 160), far: at(213, 160), west: at(70, 160),
+      const far = (160 * 512 + 213) * 4;
+      let reference;
+      if (['flat', 'shadow', 'contact', 'both', 'lifted', 'detached', 'ambient', 'tinted', 'colored'].includes(stage)) {
+        const cpu = core.render();
+        const red = (x: number, y: number) => cpu.bytes[(y * 512 + x) * 4]!;
+        reference = { roof: red(112, 150), near: red(194, 160), far: [...cpu.bytes.slice(far, far + 4)] };
+        cpu.hits.free();
+      }
+      probes.push({ stage, cpu: reference, ground: [...pixels.slice(far, far + 4)], hash, shades: Math.max(shades(1, 0), shades(0, 1)), near: at(194, 160), far: at(213, 160), west: at(70, 160),
         corner: executor.hits(84, 104), center: executor.hits(140, 160), east: executor.hits(213, 160),
         rise: [at(112, 150), at(166, 150)], bytes: executor.uploaded });
     };
@@ -772,6 +780,13 @@ const tests = {
       core.setGlobalState({ darkness: 0 });
       edit('ambient-occlusion-ground-intensity', 0.8);
     });
+    await capture('both', () => core.setGlobalState({ darkness: 0.6 }));
+    await capture('lifted', () => {
+      core.setGlobalState({ darkness: 0 });
+      edit('base', 150);
+    });
+    await capture('detached', () => edit('base', 350));
+    await capture('restored', () => edit('base', 0));
     await capture('weaker', () => edit('ambient-occlusion-ground-intensity', 0.4));
     await capture('wider', () => edit('ambient-occlusion-ground-radius', 650));
     await capture('clear', () => edit('ambient-occlusion-ground-intensity', 0));
@@ -798,10 +813,14 @@ const tests = {
     await capture('hidden', () => edit('opacity', ['case', ['==', ['id'], 42], 0, 1]));
     await capture('shown', () => edit('opacity', ['case', ['==', ['id'], 42], 1, 0]));
     await capture('eastLight', () => {
+      // The CPU evaluates layer opacity without a feature. Finish the ID-dependent
+      // opacity checks before comparing the two lighting implementations.
+      edit('opacity', 1);
       core.setView(view());
       core.setGlobalState({ darkness: 0.6, sunPosition: [1, 90, 45] });
     });
-    await capture('ambient', () => core.setGlobalState({ direct: 0, ambient: 1, darkness: 0.6 }));
+    await capture('colored', () => core.setGlobalState({ skyTint: '#00ffff', darkness: 0.6, sunPosition: [1, 270, 45] }));
+    await capture('ambient', () => core.setGlobalState({ direct: 0, ambient: 1, darkness: 0.6, skyTint: '#ffffff' }));
     await capture('tinted', () => core.setGlobalState({ direct: 0, ambient: 1, skyTint: '#00ffff' }));
     executor.destroy();
     core.free();
@@ -892,7 +911,7 @@ const tests = {
         return { color: [...rgba.slice(offset, offset + 4)], hits: executor.hits(x + 0.5, y + 0.5) };
       };
       // The same Wasm instance can switch back to orthographic rendering
-      // between GPU frames. Lighting differs, but roof order must survive edits.
+      // between GPU frames. Compare lighting and roof order after each edit.
       const cpu = core.render();
       const offset = (512 * 250 + 140) * 4;
       const cpuRoof = [...cpu.bytes.slice(offset, offset + 3)];

@@ -21,6 +21,7 @@ pub mod heatmap;
 mod kernel;
 #[cfg(simd)]
 mod libm4;
+mod lighting;
 mod line;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use line::{dash_rows, gpu_lines};

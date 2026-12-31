@@ -251,7 +251,7 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
       assert.deepEqual(overlap.hits, [stage === 'swap' ? 2 : 1]);
       if (stage === 'lower') assert.ok(overlap.color[0]! > overlap.color[1]!);
       else {
-        const expected = stage === 'swap' ? [128,128,255,255] : [255,128,128,255];
+        const expected = stage === 'swap' ? [132,132,255,255] : [255,132,132,255];
         expected.forEach((v,i) => assert.ok(Math.abs(overlap.color[i]! - v) <= 1));
       }
     }
@@ -277,13 +277,27 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.ok(at('eastLight').west < 200);
   assert.equal(at('eastLight').far, 255);
   assert.equal(at('ambient').far, 255);
-  assert.deepEqual(at('ambient').rise, [215, 215]);
+  assert.deepEqual(at('ambient').rise, [223, 223]);
   assert.deepEqual(at('tinted').rise, [0, 0]);
   assert.ok(at('shadow').far < 200);
   assert.deepEqual(at('shadow').east, []);
   assert.equal(at('shadow').hash, at('repeat').hash);
   assert.equal(at('repeat').bytes, 0);
   assert.ok(at('contact').near < 255);
+  // Direct and ambient loss add where a shadow falls inside the AO band.
+  assert.ok(Math.abs(at('both').near - (at('contact').near + at('shadow').near - 255)) <= 2);
+  assert.ok(at('lifted').near > at('contact').near && at('lifted').near < 255);
+  assert.equal(at('detached').near, 255);
+  const [red, green, blue] = at('colored').ground;
+  assert.ok(red! < green! && green === blue);
+  for (const name of ['flat', 'shadow', 'contact', 'both', 'lifted', 'detached', 'colored', 'ambient', 'tinted']) {
+    const f = at(name);
+    assert.ok(Math.abs(f.rise[0]! - f.cpu!.roof) <= 1, name);
+    f.ground.forEach((v, i) => assert.ok(Math.abs(v - f.cpu!.far[i]!) <= 2, name));
+    // CPU distances start at the nearest covered pixel center. The GPU
+    // measures from the wall itself, up to half a pixel closer here.
+    assert.ok(Math.abs(f.near - f.cpu!.near) <= 6, name);
+  }
   assert.equal(at('contact').far, 255);
   // Four wall instances, with no copies from neighboring tiles.
   assert.equal(at('contact').bytes, 4 * 32);
@@ -294,10 +308,10 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   const roofs = frames.slice(frames.indexOf(at('skillion')), frames.indexOf(at('gableAgain')));
   assert.equal(new Set(roofs.map(f => f.hash)).size, 10);
   for (const roof of roofs) assert.deepEqual(roof.center, [42]);
-  // A barrel has twelve bands of geometry. The color ramp should be
+  // A barrel has sixteen bands of geometry. The color ramp should be
   // smoother than that, while a gable must retain its sharp ridge.
-  assert.ok(at('round').shades > 12);
-  assert.ok(at('dome').shades > 12);
+  assert.ok(at('round').shades > 16);
+  assert.ok(at('dome').shades > 16);
   assert.equal(at('rotated').shades, 2);
   assert.equal(at('gableAgain').hash, at('gabled').hash);
   assert.notEqual(at('rotated').hash, at('gabled').hash);
@@ -323,7 +337,7 @@ test('4x MSAA smooths the silhouette without double blending or changing hits', 
     assert.equal(on!.ground, off!.ground);
     assert.ok(on!.partial > off!.partial + 100);
     assert.deepEqual(on!.color, off!.color);
-    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 127) <= 1 && Math.abs(on!.color[2]! - 127) <= 1);
+    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 132) <= 1 && Math.abs(on!.color[2]! - 132) <= 1);
   }
 });
 
@@ -340,9 +354,9 @@ test('extrusions use depth for drawing and picking and blend a translucent layer
     const tint = (rgb: number[], expected: number[]) => expected.forEach((v,i) => assert.ok(Math.abs(rgb[i]! - v) <= 1));
     assert.deepEqual(f.overlap.hits, [front]);
     assert.ok(front === 1 ? f.cpuRoof[0]! > f.cpuRoof[2]! : f.cpuRoof[2]! > f.cpuRoof[0]!);
-    tint(f.overlap.color, front === 1 ? [255,128,128,255] : [128,128,255,255]);
+    tint(f.overlap.color, [...f.cpuRoof, 255]);
     assert.deepEqual(f.roof.hits, [3]);
-    tint(f.roof.color, [128,255,128,255]);
+    tint(f.roof.color, [131,255,131,255]);
     assert.deepEqual(f.seam, f.roof);
     assert.deepEqual(f.outer, f.roof);
     assert.deepEqual(f.hole, white);

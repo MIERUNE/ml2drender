@@ -1,7 +1,7 @@
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
 import { SceneMSAA } from './msaa.ts';
 import { Composites, type Group } from './composite.ts';
-import { GroundEffects } from './ground-effects.ts';
+import { GROUND_LIGHT, GroundEffects } from './ground-effects.ts';
 import type { Frame, Hits } from './core.ts';
 import * as pictures from './pictures.ts';
 import * as repeats from './repeats.ts';
@@ -41,7 +41,8 @@ interface Header {
     sun?: [number, number];
     contacts?: number;
     shadow?: number;
-    ao?: [number, number];
+    ao?: [number, number, number];
+    groundLight?: [number[], number[]];
     perspective?: [number, number, number, number];
     /** View-relative Mercator origin and sample offsets in device pixels. */
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
@@ -215,15 +216,15 @@ const BACKGROUND = `
 @fragment fn fs() -> @location(0) vec4f { return color; }
 `;
 
-const SURFACE = `
+const SURFACE = GROUND_LIGHT + `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
-  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
+  origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f, groundLight: GroundLight, backdrop: vec4f,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
-  @builtin(position) pos: vec4f, @location(0) @interpolate(linear) color: vec4f,
+  @builtin(position) pos: vec4f, @location(0) color: vec4f,
   @location(1) lighting: vec2f,
 }
 fn perspective(xy: vec2f, h: f32) -> vec4f {
@@ -306,9 +307,12 @@ const DRAPE = TERRAIN + `
   if (any(xy < vec2f(0)) || any(xy >= view.size)) { return illuminate(in.color, in.lighting); }
   let uv = xy / view.size;
   let ink = textureSampleLevel(ground, linearSampler, uv, 0.0);
-  let d = textureSampleLevel(darkness, linearSampler, uv, 0.0).r;
-  let base = ink + in.color * (1.0 - ink.a);
-  return illuminate(vec4f(base.rgb * (1.0 - d), base.a + (1.0 - base.a) * d), in.lighting);
+  let d = groundLoss(view.groundLight, textureSampleLevel(darkness, linearSampler, uv, 0.0).rg);
+  // The opaque bottom background is a canvas clear, outside the map texture.
+  // Include it before applying a colored shadow to the transparent ground plane.
+  let groundColor = in.color + view.backdrop * (1.0 - in.color.a);
+  let base = ink + groundColor * (1.0 - ink.a);
+  return illuminate(vec4f(base.rgb * (1.0 - d), base.a), in.lighting);
 }
 `;
 
@@ -797,9 +801,15 @@ export class Executor {
           : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
+    const groundLight = draws.find(d => d.kind === 'effects')?.groundLight;
     const whole = new Uint32Array(data.buffer);
     draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun }, i) => {
-      if (ao) data.set([shadow!, ...ao, 0, ...sun!], i * 64 + 12);
+      if (ao) data.set([shadow!, ...ao, ...sun!], i * 64 + 12);
+      if (groundLight && (ao || kind === 'terrain')) {
+        data.set(groundLight[0], i * 64 + 28);
+        data.set(groundLight[1], i * 64 + 32);
+        if (kind === 'terrain') data.set(clear.map(v => v / 255), i * 64 + 36);
+      }
       if (perspective && rotation) {
         data.set(heights!, i * 64 + 14); // SurfaceView.focus and scale
         data.set(rotation, i * 64 + 24); // SurfaceView.rotation

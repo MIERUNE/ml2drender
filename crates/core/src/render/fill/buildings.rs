@@ -7,8 +7,6 @@ use crate::expression::style::{Layout, Light, Paint, RootProperties};
 /// Parsed `light` root properties shared by CPU orthographic and WebGPU extrusion shading.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::render) struct SceneLight {
-    #[cfg(feature = "gpu-prototype")]
-    pub(in crate::render) is_default: bool,
     pub(in crate::render) anchor_map: bool,
     pub(in crate::render) radius: f64,
     pub(in crate::render) azimuth_deg: f64,
@@ -44,8 +42,6 @@ impl SceneLight {
             .then(|| eval_prop(Light::AmbientIntensity).map(|v| num(&v).clamp(0.0, 1.0) as f32))
             .flatten();
         Self {
-            #[cfg(feature = "gpu-prototype")]
-            is_default: light.is_none(),
             anchor_map,
             radius,
             azimuth_deg,
@@ -194,6 +190,10 @@ pub(in crate::render) fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
     Some([r, g, b].map(|c| (c / a).clamp(0., 1.)))
 }
 
+pub(super) fn building_rgb(v: &Value) -> Option<[u8; 3]> {
+    opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8))
+}
+
 /// The buildings of a layer, evaluated once for all that a frame draws from them.
 pub(in crate::render) struct Buildings {
     /// By tile.
@@ -230,14 +230,14 @@ impl Buildings {
             for &(index, ref polygons) in &bucket.groups {
                 let feature = &bucket.features[index];
                 let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
-                let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
                 let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
                 if !height.is_finite() {
                     continue;
                 }
                 let base = num(&paint(Paint::FillExtrusionBase)).max(0.).min(height);
-                let wall = rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default();
-                let roof = roof_color.then(|| rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall);
+                let wall = building_rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default();
+                let roof =
+                    roof_color.then(|| building_rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall);
                 if feature.ty == GeomType::Polygon {
                     for p in &bucket.polygons[polygons.clone()] {
                         let points = &bucket.points[p.points.clone()];

@@ -594,7 +594,7 @@ impl Renderer {
                     LayerType::Background if i == 0 => {}
                     LayerType::FillExtrusion => {
                         buildings = true;
-                        if scene_light().shadow > 0.
+                        if scene_light().shadow_intensity > 0.
                             || layer.paint_properties().is_set("fill-extrusion-ambient-occlusion-ground-intensity")
                         {
                             drape = Some(camera.drape());
@@ -1056,8 +1056,9 @@ impl Renderer {
                         if let Some(Ground { contacts, ao: [ao, radius], .. }) = ground {
                             // Lengths on the ground in units of the tile.
                             draw["contacts"] = json!(contacts);
-                            draw["ao"] = json!([ao, radius * view.meter]);
-                            draw["shadow"] = json!(scene_light().shadow);
+                            draw["ao"] = json!([ao, radius * view.meter, radius]);
+                            draw["groundLight"] = json!(scene_light().ground_shares());
+                            draw["shadow"] = json!(scene_light().shadow_intensity);
                             draw["sun"] = json!(scene_light().sun().map(|v| v * view.meter));
                         } else {
                             draw["heights"] = json!([view.focus, view.scale]);
