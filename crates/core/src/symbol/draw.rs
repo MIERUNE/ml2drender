@@ -272,10 +272,39 @@ pub fn draw_symbol_layer(
     #[cfg(feature = "scene-capture")] scene: Option<&mut crate::Scene>,
 ) {
     let Some(first) = buckets.first() else { return };
+    let has_icon = buckets.iter().zip(placements).any(|(b, ps)| !b.icon.is_empty() && ps.iter().any(|p| p.icon));
+    let has_text = buckets.iter().zip(placements).any(|(b, ps)| !b.text.is_empty() && ps.iter().any(|p| p.text));
+    #[cfg(feature = "scene-capture")]
+    let has_cells =
+        ctx.cells.is_some() && scene.is_some() && buckets.iter().any(|b| !b.text.is_empty() && !b.instances.is_empty());
+    #[cfg(feature = "scene-capture")]
+    let has_fallback = scene.is_some() && buckets.iter().any(|b| !b.fallback_labels.is_empty());
+    #[cfg(not(feature = "scene-capture"))]
+    let (has_cells, has_fallback) = (false, false);
+    if !has_icon && !has_text && !has_cells && !has_fallback {
+        return;
+    }
+    let show_icon = has_icon && pass_shows(layer, ctx, &first.tile, false);
+    let show_text = (has_text || has_fallback) && pass_shows(layer, ctx, &first.tile, true);
+    if !show_icon && !show_text && !has_cells {
+        return;
+    }
     let res = Resolved::for_view(layer, ctx, &first.tile);
-    let mut order: Vec<usize> = (0..buckets.len()).collect();
-    sort_bucket_indices(&mut order, buckets, ctx.transform);
-    if pass_shows(layer, ctx, &first.tile, false) {
+    let mut stack_order = [0usize; 8];
+    let mut heap_order = Vec::new();
+    let order: &mut [usize] = if buckets.len() <= stack_order.len() {
+        for (i, slot) in stack_order[..buckets.len()].iter_mut().enumerate() {
+            *slot = i;
+        }
+        &mut stack_order[..buckets.len()]
+    } else {
+        heap_order.extend(0..buckets.len());
+        &mut heap_order
+    };
+    if order.len() > 1 {
+        sort_bucket_indices(order, buckets, ctx.transform);
+    }
+    if show_icon {
         draw_pass(
             target,
             layer,
@@ -284,7 +313,7 @@ pub fn draw_symbol_layer(
             &res,
             buckets,
             placements,
-            &order,
+            order,
             false,
             #[cfg(feature = "scene-capture")]
             None,
@@ -292,12 +321,14 @@ pub fn draw_symbol_layer(
     }
     #[cfg(feature = "scene-capture")]
     if ctx.cells.is_some() {
-        if let Some(scene) = scene {
-            capture_cells(layer, ctx, buckets, placements, &order, scene);
+        if let Some(scene) = scene
+            && has_cells
+        {
+            capture_cells(layer, ctx, buckets, placements, order, scene);
         }
         return;
     }
-    if pass_shows(layer, ctx, &first.tile, true) {
+    if show_text {
         draw_pass(
             target,
             layer,
@@ -306,7 +337,7 @@ pub fn draw_symbol_layer(
             &res,
             buckets,
             placements,
-            &order,
+            order,
             true,
             #[cfg(feature = "scene-capture")]
             scene,
@@ -386,7 +417,14 @@ fn collect_pass_items(
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let along_line = rotation_alignment != "viewport" && res.placement != "point";
-    let has_variable = !res.text_along_line()
+    let has_icon_text_fit = !is_text
+        && layer
+            .layout(crate::expression::style::Layout::IconTextFit)
+            .evaluate(&ctx.eval_context(t.zoom))
+            .as_str()
+            .is_some_and(|s| s != "none");
+    let has_variable = (is_text || has_icon_text_fit)
+        && !res.text_along_line()
         && [
             crate::expression::style::Layout::TextVariableAnchor,
             crate::expression::style::Layout::TextVariableAnchorOffset,
@@ -394,10 +432,7 @@ fn collect_pass_items(
         .iter()
         .any(|&k| layer.layout_properties().is_set(k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
-    let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
-    let has_icon_text_fit =
-        lay_now(crate::expression::style::Layout::IconTextFit).as_str().is_some_and(|s| s != "none");
-    let keep_upright = {
+    let keep_upright = along_line && {
         use crate::expression::style::Layout as K;
         let key = if is_text { K::TextKeepUpright } else { K::IconKeepUpright };
         layer.layout(key).evaluate(&ctx.eval_context(t.zoom)).is_truthy()
@@ -408,10 +443,14 @@ fn collect_pass_items(
     // Screen angle of the tile x axis (`u_rotate_symbol` / rotate-with-map label planes).
     let map_angle = t.bearing_rad;
     let mut items: Vec<Item> = Vec::new();
+    let mut owner: Vec<usize> = Vec::new();
+    let mut line_positions: Vec<Option<Vec<(P, f64)>>> = Vec::new();
+    let mut tr_self: Option<P> = None;
+    let mut tr_text: Option<P> = None;
     for &bi in order {
         let bucket = &buckets[bi];
         let symbols = if is_text { &bucket.text } else { &bucket.icon };
-        if symbols.is_empty() {
+        if symbols.is_empty() || !placements[bi].iter().any(|p| if is_text { p.text } else { p.icon }) {
             continue;
         }
         let tile = bucket.tile;
@@ -419,8 +458,11 @@ fn collect_pass_items(
         // GL JS copies the shifted text anchor to the fitted icon. Its quad still
         // uses the icon's own rotation alignment.
         let update_text_fit_icon = !is_text && has_variable && has_icon_text_fit && !bucket.text.is_empty();
-        let anchor_prefix = if update_text_fit_icon { "text" } else { prefix };
-        let tr = ctx.translate(layer, anchor_prefix, &tile);
+        let tr = if update_text_fit_icon {
+            *tr_text.get_or_insert_with(|| ctx.translate(layer, "text", &tile))
+        } else {
+            *tr_self.get_or_insert_with(|| ctx.translate(layer, prefix, &tile))
+        };
         let translation = [tr[0] * to_tile, tr[1] * to_tile];
         let to_world = ctx.tile_to_world(&tile);
         let globe_dist_ratio = |tile_pt: P| -> f64 {
@@ -432,11 +474,9 @@ fn collect_pass_items(
                 None => 1.0,
             }
         };
-        let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
-        let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-        let text_size = &bucket.text_size;
         // Keep only visible owners. One-based indices leave zero for a hidden symbol.
-        let mut owner = vec![0usize; symbols.len()];
+        owner.clear();
+        owner.resize(symbols.len(), 0);
         let mut any_visible = false;
         let (listed, all) = match which {
             #[cfg(feature = "gpu-prototype")]
@@ -501,6 +541,9 @@ fn collect_pass_items(
         if !any_visible {
             continue;
         }
+        let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
+        let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
+        let text_size = &bucket.text_size;
         // In the order of the symbols, those of the listed instances.
         let listed: Option<Vec<usize>> = listed.map(|instances: Vec<usize>| {
             let symbols = |ii: usize| {
@@ -520,8 +563,9 @@ fn collect_pass_items(
         }
         // `updateLineLabels`: in symbol order, a horizontal label too steep for its line hands
         // over to the vertical one that follows it.
-        let mut line_positions: Vec<Option<Vec<(P, f64)>>> = vec![None; if along_line { symbols.len() } else { 0 }];
         if along_line {
+            line_positions.clear();
+            line_positions.resize(symbols.len(), None);
             let mut use_vertical = false;
             let rotate_to_line = res.text_rotation_alignment == "map";
             // Cull anchors against the placement view, even when the framebuffer
