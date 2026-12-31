@@ -111,8 +111,8 @@ pub(crate) struct Meshes {
 enum Part {
     Grid(camera::GridView),
     Circles(Vec<[u32; 7]>),
-    /// How the view shows them, unless they are already in pixels.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>),
+    /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3]),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -693,7 +693,10 @@ impl Renderer {
                     idx.terrain(&ground, drape);
                 }
                 if !ground.is_empty() {
-                    tiles.push(((TERRAIN, render::dummy_tile()), Part::Buildings(Arc::new(ground), None, None)));
+                    tiles.push((
+                        (TERRAIN, render::dummy_tile()),
+                        Part::Buildings(Arc::new(ground), None, None, [0.; 3]),
+                    ));
                 }
             }
         }
@@ -756,28 +759,30 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
-                            let (scenes, ao) = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                                render::gpu_extrusions(
-                                    layer,
-                                    &ctx,
-                                    tiles,
-                                    clip,
-                                    &camera,
-                                    scene_light(),
-                                    reuse_styles,
-                                    |tile| meshes.extrusions.get(&(layer.index, *tile)),
-                                    index.as_deref_mut(),
-                                )
-                            })?;
+                            let (scenes, ao, wall) =
+                                self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                    render::gpu_extrusions(
+                                        layer,
+                                        &ctx,
+                                        tiles,
+                                        clip,
+                                        &camera,
+                                        scene_light(),
+                                        reuse_styles,
+                                        |tile| meshes.extrusions.get(&(layer.index, *tile)),
+                                        index.as_deref_mut(),
+                                    )
+                                })?;
                             for (tile, tilt, scene) in scenes {
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
-                                    let part = Part::Buildings(scene.rows.clone(), view, None);
+                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall);
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
-                                    let part = Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground));
+                                    let part =
+                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3]);
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !camera.tiled {
@@ -1100,7 +1105,7 @@ impl Renderer {
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows, view, ground) => {
+                Part::Buildings(rows, view, ground, wall) => {
                     let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
                     let old = old_buildings.remove(&slot);
                     let (id, cap) = match &old {
@@ -1129,8 +1134,15 @@ impl Renderer {
                             draw["shadow"] = json!(scene_light().shadow);
                             draw["sun"] = json!(scene_light().sun().map(|v| v * view.meter));
                         } else {
+                            let (dir, ambient, direct) = scene_light().uniforms();
                             draw["heights"] = json!([view.focus, view.scale]);
                             draw["perspective"] = json!(camera.drape().0);
+                            draw["light"] = json!({
+                                "dir": dir,
+                                "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
+                                "direct": [direct[0], direct[1], direct[2], wall[1]],
+                                "gradient": wall[2],
+                            });
                         }
                     }
                     draws.push(draw);
