@@ -144,7 +144,7 @@ export const relief = (view: string) => `${picture(view)}
 export const kernel = (view: string) => `${view}
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linear) p: vec2f, @location(1) @interpolate(flat) peak: f32 }
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) center: vec2f, @location(1) flags: u32) -> Out {
-  let kernel = colors[classes[flags & 0x3fffffff]];
+  let kernel = colors[pick0(flags & 0x3fffffff)];
   let peak = kernel.x * view.dash.x * 0.3989423;
   const ZERO = 1.0 / 255 / 16;
   if (flags >> 31 == 0 || !(peak > ZERO)) { return Out(vec4f(0, 0, 0, 1), vec2f(), 0); }
