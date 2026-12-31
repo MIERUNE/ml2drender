@@ -454,6 +454,7 @@ fn quad_geometry(ctx: &Ctx, tile: &RenderTile) -> ([[f64; 2]; 4], [[f32; 2]; 4])
 }
 
 /// Draw a tile quad; `shade` gets the tile fraction.
+#[cfg(not(simd))]
 fn draw_quad(
     target: &mut Target,
     ctx: &Ctx,
@@ -494,7 +495,7 @@ pub fn draw_hillshade_tile(
         Some(params.shade(deriv))
     };
     #[cfg(simd)]
-    if params.method == 0 {
+    {
         #[cold]
         #[inline(never)]
         fn init_slopes(dem: &DemTile, zoom: f64, identity: bool, filter: Filter) -> (&crate::image::Level, Filter) {
@@ -519,7 +520,8 @@ pub fn draw_hillshade_tile(
                 let k = super::x4::K::new();
                 quad.setup.runs(|y, x0, x1| {
                     let (cut, l, r) = quad.row(y, x0, x1);
-                    if params.filter == Filter::Linear
+                    if params.method != 4
+                        && params.filter == Filter::Linear
                         && l.gx[1] == 0.0
                         && l.row == r.row
                         && l.gx == r.gx
@@ -547,8 +549,8 @@ pub fn draw_hillshade_tile(
                 super::x4::triangle(target, mask, p, v, &mut shade, &mut shade4);
             }
         }
-        return;
     }
+    #[cfg(not(simd))]
     draw_quad(target, ctx, tile, mask, &mut shade);
 }
 
@@ -591,9 +593,20 @@ mod simd {
         }
     }
 
-    /// `HillshadeParams` of the standard method, and the tile's row scale and slope texture
-    /// size, as vectors.
+    /// Pre-splatted directional light for `basic`, `multidirectional`, and `combined` hillshade.
+    struct LightSimd {
+        sin_alt: v128,
+        cos_alt: v128,
+        cos_az: v128,
+        sin_az: v128,
+        highlight: [v128; 4],
+        shadow: [v128; 4],
+    }
+
+    /// `HillshadeParams` and the tile's row scale and slope texture size, as vectors.
     pub struct Standard {
+        method: u8,
+        skip_flat: bool,
         filter: Filter,
         sw: v128,
         sw2: v128,
@@ -612,9 +625,12 @@ mod simd {
         inv255: v128,
         q: v128,
         q2: v128,
+        exag2: v128,
         azimuth: v128,
         pi: v128,
         inv_pi: v128,
+        two_over_pi: v128,
+        four_over_pi2: v128,
         half_pi: v128,
         /// Degree-15 Estrin minimax odd polynomial for `atan(t)` on `[0, 1]` (max error < 2e-7 rad).
         atan_c: [v128; 8],
@@ -624,7 +640,9 @@ mod simd {
         grayscale: bool,
         accent: [v128; 4],
         shadow: [v128; 4],
+        highlight: [v128; 4],
         diff: [v128; 4],
+        lights: Vec<LightSimd>,
         /// The last group's v[1] and scale factor.
         cache: core::cell::Cell<Option<(v128, v128)>>,
     }
@@ -640,7 +658,26 @@ mod simd {
                 && hi0[0] == hi0[2]
                 && p.accent[0] == p.accent[1]
                 && p.accent[0] == p.accent[2];
+            let weight = if p.method == 3 { 1.0 / p.sources as f32 } else { 1.0 };
+            let lights = if matches!(p.method, 1 | 3 | 4) {
+                p.lights
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &[sin_alt, cos_alt, cos_az, sin_az])| LightSimd {
+                        sin_alt: f(sin_alt),
+                        cos_alt: f(cos_alt),
+                        cos_az: f(cos_az),
+                        sin_az: f(sin_az),
+                        highlight: p.highlights[i].map(|c| f(c * weight)),
+                        shadow: p.shadows[i].map(|c| f(c * weight)),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Standard {
+                method: p.method,
+                skip_flat: matches!(p.method, 0..=2),
                 filter: p.filter,
                 sw: f(sw),
                 sw2: f(sw - 2.0),
@@ -659,9 +696,12 @@ mod simd {
                 inv255: f(1.0 / 255.0),
                 q: f(0.625),
                 q2: f(0.625 * 0.625),
+                exag2: f(intensity * 2.0),
                 azimuth: f(p.azimuth),
                 pi: f(PI),
                 inv_pi: f(1.0 / PI),
+                two_over_pi: f(2.0 / PI),
+                four_over_pi2: f(4.0 / (PI * PI)),
                 half_pi: f(PI / 2.0),
                 atan_c: [
                     9.999_999e-1,
@@ -675,14 +715,35 @@ mod simd {
                 ]
                 .map(f),
                 k: f((intensity * 2.0).clamp(0.0, 1.0)),
-                pow: (intensity != 0.5)
+                pow: (p.method == 0 && intensity != 0.5)
                     .then(|| Box::new(PowParams { l: L4::new(), base: p.base, base_max: p.base_max, max })),
                 grayscale,
                 accent: p.accent.map(f),
                 shadow: sh0.map(f),
+                highlight: hi0.map(f),
                 diff: std::array::from_fn(|k| f(hi0[k] - sh0[k])),
+                lights,
                 cache: core::cell::Cell::new(None),
             }
+        }
+
+        /// Fast `atan(t)` for non-negative `t >= 0` (max error < 2e-7 rad).
+        #[inline]
+        fn fast_atan_pos(&self, t: v128) -> v128 {
+            let swap = f32x4_gt(t, self.one);
+            let z = v128_bitselect(f32x4_div(self.one, t), t, swap);
+            let z2 = f32x4_mul(z, z);
+            let z4 = f32x4_mul(z2, z2);
+            let z8 = f32x4_mul(z4, z4);
+            let c = &self.atan_c;
+            let p01 = f32x4_add(c[0], f32x4_mul(z2, c[1]));
+            let p23 = f32x4_add(c[2], f32x4_mul(z2, c[3]));
+            let p45 = f32x4_add(c[4], f32x4_mul(z2, c[5]));
+            let p67 = f32x4_add(c[6], f32x4_mul(z2, c[7]));
+            let p03 = f32x4_add(p01, f32x4_mul(z4, p23));
+            let p47 = f32x4_add(p45, f32x4_mul(z4, p67));
+            let a = f32x4_mul(z, f32x4_add(p03, f32x4_mul(z8, p47)));
+            v128_bitselect(f32x4_sub(self.half_pi, a), a, swap)
         }
 
         /// Fast octant-reduced `atan2(y, x)` for finite `x != 0` (max error < 2e-7 rad).
@@ -721,7 +782,7 @@ mod simd {
                     s.at(f32x4_extract_lane::<3>(y)),
                 )
             });
-            let s = f32x4_div(self.eight_over_255, scale);
+            let s = if self.method == 4 { scale } else { f32x4_div(self.eight_over_255, scale) };
             self.cache.set(Some((y, s)));
             s
         }
@@ -734,22 +795,33 @@ mod simd {
             v: &[v128; 2],
             k: &x4::K,
         ) -> x4::Shaded {
-            let tp0 = f32x4_mul(f32x4_add(f32x4_mul(v[0], self.sw2), self.one), self.inv_sw);
-            let tp1 = f32x4_mul(f32x4_add(f32x4_mul(v[1], self.sh2), self.one), self.inv_sh);
-            let px = x4::sample_pixels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tp0, tp1, k);
-            // Flat pixels (`px == 128`) have zero slope and shade to transparent `[0; 4]`.
-            if u32x4_all_true(v128_and(f32x4_eq(px[0], self.mid255), f32x4_eq(px[1], self.mid255))) {
-                return x4::Shaded { draw: k.zero, c: [self.zero; 4], uniform: None };
-            }
             // The scale factor depends on v[1] only (constant along rows of an unrotated tile).
-            let inv_scale = if let Some((cv, cs)) = self.cache.get()
+            let scale = if let Some((cv, cs)) = self.cache.get()
                 && u32x4_all_true(i32x4_eq(cv, v[1]))
             {
                 cs
             } else {
                 self.eval_inv_scale(v[1])
             };
-            let d = [px[0], px[1]].map(|p| f32x4_mul(f32x4_sub(p, self.mid255), inv_scale));
+            // Basic lighting is sensitive to byte rounding even on shallow slopes.
+            // Match the scalar sampler, including normalization before interpolation.
+            if self.method == 4 {
+                let tp0 = f32x4_div(f32x4_add(f32x4_mul(v[0], self.sw2), self.one), self.sw);
+                let tp1 = f32x4_div(f32x4_add(f32x4_mul(v[1], self.sh2), self.one), f32x4_splat(lvl.h as f32));
+                let px = x4::sample_slopes(lvl, filter, tp0, tp1, k);
+                let d =
+                    px.map(|p| f32x4_div(f32x4_mul(f32x4_sub(p, f32x4_splat(128.0 / 255.0)), f32x4_splat(8.0)), scale));
+                return x4::Shaded { draw: k.all_ones, c: self.shade_deriv(d), uniform: None };
+            }
+            let tp0 = f32x4_mul(f32x4_add(f32x4_mul(v[0], self.sw2), self.one), self.inv_sw);
+            let tp1 = f32x4_mul(f32x4_add(f32x4_mul(v[1], self.sh2), self.one), self.inv_sh);
+            let px = x4::sample_pixels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tp0, tp1, k);
+            // Flat pixels (`px == 128`) have zero slope and shade to transparent `[0; 4]`
+            // for `standard`, `combined`, and `igor`.
+            if self.skip_flat && u32x4_all_true(v128_and(f32x4_eq(px[0], self.mid255), f32x4_eq(px[1], self.mid255))) {
+                return x4::Shaded { draw: k.zero, c: [self.zero; 4], uniform: None };
+            }
+            let d = [px[0], px[1]].map(|p| f32x4_mul(f32x4_sub(p, self.mid255), scale));
             x4::Shaded { draw: k.all_ones, c: self.shade_deriv(d), uniform: None }
         }
 
@@ -810,7 +882,9 @@ mod simd {
                     let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
                     let tx = f32x4_mul(f32x4_mul(f32x4_add(f32x4_mul(u, self.sw2), self.one), self.inv_sw), self.sw);
                     let px = x4::sample_const_row_raw::<2>(row0, row1, wmax, tx, fy, gy, k);
-                    if !u32x4_all_true(v128_and(f32x4_eq(px[0], self.mid255), f32x4_eq(px[1], self.mid255))) {
+                    if !self.skip_flat
+                        || !u32x4_all_true(v128_and(f32x4_eq(px[0], self.mid255), f32x4_eq(px[1], self.mid255)))
+                    {
                         let d = [
                             f32x4_mul(f32x4_sub(px[0], self.mid255), inv_scale),
                             f32x4_mul(f32x4_sub(px[1], self.mid255), inv_scale),
@@ -862,43 +936,127 @@ mod simd {
         }
 
         #[inline]
-        fn shade_deriv(&self, d: [v128; 2]) -> [v128; 4] {
-            // `shade`, standard method.
-            let len2 = f32x4_add(f32x4_mul(d[0], d[0]), f32x4_mul(d[1], d[1]));
-            let (ka, ks) = match &self.pow {
-                None => {
-                    // For exaggeration == 0.5, k == 1.0 and scaled == atan(q * len), so
-                    // cos(atan(t)) = 1 / sqrt(1 + t^2), sin(atan(t)) = t / sqrt(1 + t^2).
-                    let t2 = f32x4_mul(self.q2, len2);
-                    let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, t2)));
-                    (f32x4_sub(self.one, inv), f32x4_mul(f32x4_sqrt(t2), inv))
+        fn normal_length(&self, b0: v128, b1: v128) -> v128 {
+            f32x4_sqrt(f32x4_add(f32x4_add(self.one, f32x4_mul(b0, b0)), f32x4_mul(b1, b1)))
+        }
+
+        // Keep the scalar order through the division. Reassociating the products or
+        // multiplying by a reciprocal can move a translucent channel across a byte boundary.
+        #[inline]
+        fn cang(&self, b0: v128, b1: v128, norm: v128, light: &LightSimd) -> v128 {
+            let y = f32x4_mul(f32x4_mul(b1, light.cos_az), light.cos_alt);
+            let x = f32x4_mul(f32x4_mul(b0, light.sin_az), light.cos_alt);
+            let num = f32x4_sub(light.sin_alt, f32x4_sub(y, x));
+            f32x4_min(f32x4_pmax(f32x4_div(num, norm), self.zero), self.one)
+        }
+
+        #[inline]
+        fn lit(&self, shade: v128, light: &LightSimd) -> [v128; 4] {
+            let hi = f32x4_gt(shade, self.half);
+            let two_s = f32x4_mul(self.two, shade);
+            let w = v128_bitselect(f32x4_sub(two_s, self.one), f32x4_sub(self.one, two_s), hi);
+            std::array::from_fn(|c| f32x4_mul(v128_bitselect(light.highlight[c], light.shadow[c], hi), w))
+        }
+
+        #[inline]
+        pub(super) fn shade_deriv(&self, d: [v128; 2]) -> [v128; 4] {
+            match self.method {
+                // basic
+                4 => {
+                    let b0 = f32x4_mul(d[0], self.exag2);
+                    let b1 = f32x4_mul(d[1], self.exag2);
+                    let norm = self.normal_length(b0, b1);
+                    let shade = self.cang(b0, b1, norm, &self.lights[0]);
+                    self.lit(shade, &self.lights[0])
                 }
-                Some(pow) => {
-                    let (sin, cos) = pow.sin_cos(len2, self.q, self.one);
-                    (f32x4_mul(f32x4_sub(self.one, cos), self.k), f32x4_mul(sin, self.k))
+                // multidirectional
+                3 => {
+                    let b0 = f32x4_mul(d[0], self.exag2);
+                    let b1 = f32x4_mul(d[1], self.exag2);
+                    let norm = self.normal_length(b0, b1);
+                    let mut out = [self.zero; 4];
+                    for light in &self.lights {
+                        let shade = self.cang(b0, b1, norm, light);
+                        let contrib = self.lit(shade, light);
+                        for c in 0..4 {
+                            out[c] = f32x4_add(out[c], contrib[c]);
+                        }
+                    }
+                    out
                 }
-            };
-            let aspect = v128_bitselect(
-                self.fast_atan2(d[1], f32x4_neg(d[0])),
-                v128_bitselect(self.half_pi, f32x4_neg(self.half_pi), f32x4_gt(d[1], self.zero)),
-                f32x4_ne(d[0], self.zero),
-            );
-            // GLSL `mod(x, 2)`.
-            let x = f32x4_add(f32x4_mul(f32x4_add(aspect, self.azimuth), self.inv_pi), self.half);
-            let m = f32x4_sub(x, f32x4_mul(self.two, f32x4_floor(f32x4_mul(x, self.half))));
-            let shade = f32x4_abs(f32x4_sub(m, self.one));
-            if self.grayscale {
-                let sc0 = f32x4_mul(f32x4_add(self.shadow[0], f32x4_mul(self.diff[0], shade)), ks);
-                let sc3 = f32x4_mul(f32x4_add(self.shadow[3], f32x4_mul(self.diff[3], shade)), ks);
-                let kai = f32x4_mul(ka, f32x4_sub(self.one, sc3));
-                let rgb = f32x4_add(f32x4_mul(self.accent[0], kai), sc0);
-                let a = f32x4_add(f32x4_mul(self.accent[3], kai), sc3);
-                return [rgb, rgb, rgb, a];
+                // igor
+                2 => {
+                    let b0 = f32x4_mul(d[0], self.exag2);
+                    let b1 = f32x4_mul(d[1], self.exag2);
+                    let len = f32x4_sqrt(f32x4_add(f32x4_mul(b0, b0), f32x4_mul(b1, b1)));
+                    let slope = f32x4_mul(self.fast_atan_pos(len), self.two_over_pi);
+                    let aspect = v128_bitselect(
+                        self.fast_atan2(b1, f32x4_neg(b0)),
+                        v128_bitselect(self.half_pi, f32x4_neg(self.half_pi), f32x4_gt(b1, self.zero)),
+                        f32x4_ne(b0, self.zero),
+                    );
+                    let x = f32x4_add(f32x4_mul(f32x4_add(aspect, self.azimuth), self.inv_pi), self.half);
+                    let m = f32x4_sub(x, f32x4_mul(self.two, f32x4_floor(f32x4_mul(x, self.half))));
+                    let aspect_strength = f32x4_sub(self.one, f32x4_abs(f32x4_sub(m, self.one)));
+                    let ws = f32x4_mul(slope, aspect_strength);
+                    let wh = f32x4_mul(slope, f32x4_sub(self.one, aspect_strength));
+                    std::array::from_fn(|c| f32x4_add(f32x4_mul(self.shadow[c], ws), f32x4_mul(self.highlight[c], wh)))
+                }
+                // combined
+                1 => {
+                    let b0 = f32x4_mul(d[0], self.exag2);
+                    let b1 = f32x4_mul(d[1], self.exag2);
+                    let len2 = f32x4_add(f32x4_mul(b0, b0), f32x4_mul(b1, b1));
+                    let norm = self.normal_length(b0, b1);
+                    let cang = self.cang(b0, b1, norm, &self.lights[0]);
+                    // For `cang in [0, 1]`, `acos(cang) == atan2(sqrt(1 - cang^2), cang)`.
+                    let sin_c = f32x4_sqrt(f32x4_pmax(f32x4_sub(self.one, f32x4_mul(cang, cang)), self.zero));
+                    let c = v128_bitselect(self.fast_atan2(sin_c, cang), self.half_pi, f32x4_ne(cang, self.zero));
+                    let s = f32x4_mul(self.fast_atan_pos(f32x4_sqrt(len2)), self.four_over_pi2);
+                    let ws = f32x4_mul(c, s);
+                    let wh = f32x4_mul(f32x4_sub(self.half_pi, c), s);
+                    std::array::from_fn(|i| f32x4_add(f32x4_mul(self.shadow[i], ws), f32x4_mul(self.highlight[i], wh)))
+                }
+                // standard
+                _ => {
+                    let len2 = f32x4_add(f32x4_mul(d[0], d[0]), f32x4_mul(d[1], d[1]));
+                    let (ka, ks) = match &self.pow {
+                        None => {
+                            // For exaggeration == 0.5, k == 1.0 and scaled == atan(q * len), so
+                            // cos(atan(t)) = 1 / sqrt(1 + t^2), sin(atan(t)) = t / sqrt(1 + t^2).
+                            let t2 = f32x4_mul(self.q2, len2);
+                            let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, t2)));
+                            (f32x4_sub(self.one, inv), f32x4_mul(f32x4_sqrt(t2), inv))
+                        }
+                        Some(pow) => {
+                            let (sin, cos) = pow.sin_cos(len2, self.q, self.one);
+                            (f32x4_mul(f32x4_sub(self.one, cos), self.k), f32x4_mul(sin, self.k))
+                        }
+                    };
+                    let aspect = v128_bitselect(
+                        self.fast_atan2(d[1], f32x4_neg(d[0])),
+                        v128_bitselect(self.half_pi, f32x4_neg(self.half_pi), f32x4_gt(d[1], self.zero)),
+                        f32x4_ne(d[0], self.zero),
+                    );
+                    // GLSL `mod(x, 2)`.
+                    let x = f32x4_add(f32x4_mul(f32x4_add(aspect, self.azimuth), self.inv_pi), self.half);
+                    let m = f32x4_sub(x, f32x4_mul(self.two, f32x4_floor(f32x4_mul(x, self.half))));
+                    let shade = f32x4_abs(f32x4_sub(m, self.one));
+                    if self.grayscale {
+                        let sc0 = f32x4_mul(f32x4_add(self.shadow[0], f32x4_mul(self.diff[0], shade)), ks);
+                        let sc3 = f32x4_mul(f32x4_add(self.shadow[3], f32x4_mul(self.diff[3], shade)), ks);
+                        let kai = f32x4_mul(ka, f32x4_sub(self.one, sc3));
+                        let rgb = f32x4_add(f32x4_mul(self.accent[0], kai), sc0);
+                        let a = f32x4_add(f32x4_mul(self.accent[3], kai), sc3);
+                        return [rgb, rgb, rgb, a];
+                    }
+                    let sc: [v128; 4] = std::array::from_fn(|c| {
+                        f32x4_mul(f32x4_add(self.shadow[c], f32x4_mul(self.diff[c], shade)), ks)
+                    });
+                    let kai = f32x4_mul(ka, f32x4_sub(self.one, sc[3]));
+                    std::array::from_fn(|c| f32x4_add(f32x4_mul(self.accent[c], kai), sc[c]))
+                }
             }
-            let sc: [v128; 4] =
-                std::array::from_fn(|c| f32x4_mul(f32x4_add(self.shadow[c], f32x4_mul(self.diff[c], shade)), ks));
-            let kai = f32x4_mul(ka, f32x4_sub(self.one, sc[3]));
-            std::array::from_fn(|c| f32x4_add(f32x4_mul(self.accent[c], kai), sc[c]))
         }
     }
 
@@ -1416,7 +1574,7 @@ pub fn draw_direct_hillshade<'a>(
         (tex, (sw - 2.0) / sw, 1.0 / sw)
     };
     #[cfg(simd)]
-    let simd_std = (params.method == 0).then(|| (simd::Standard::new(params, None, 1.0, 1.0), super::x4::K::new()));
+    let simd_std = Some((simd::Standard::new(params, None, 1.0, 1.0), super::x4::K::new()));
     let local_turn = |row: usize,
                       col: usize,
                       p: [f64; 2],
@@ -1812,6 +1970,85 @@ mod tests {
             let expected = crate::tile::mercator_lat(my).to_radians().cos() as f32;
             let actual = mercator_cos_lat(my);
             assert!((actual - expected).abs() < 6e-6, "my={my}: actual={actual} expected={expected}");
+        }
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn hillshade_simd_matches_scalar_across_all_methods() {
+        use crate::render::v128::*;
+        let slopes: [[f32; 2]; 12] = [
+            [0.0, 0.0],
+            [0.0, 1.2],
+            [0.0, -0.7],
+            [0.8, 0.0],
+            [-1.5, 0.0],
+            [0.3, 0.4],
+            [-0.9, 1.7],
+            [2.4, -0.5],
+            [-3.1, -2.2],
+            [0.01, -0.02],
+            [6.5, 4.1],
+            [-0.15, 3.8],
+        ];
+        for method in ["standard", "combined", "igor", "multidirectional", "basic"] {
+            let paint = if method == "multidirectional" {
+                serde_json::json!({
+                    "hillshade-method": method,
+                    "hillshade-exaggeration": 0.65,
+                    "hillshade-illumination-direction": [315, 45, 180],
+                    "hillshade-illumination-altitude": [45, 30, 60],
+                    "hillshade-highlight-color": ["#fff0c0", "#d0f0ff", "#ffffff"],
+                    "hillshade-shadow-color": ["#102040", "#301020", "#000000"],
+                })
+            } else {
+                serde_json::json!({
+                    "hillshade-method": method,
+                    "hillshade-exaggeration": 0.65,
+                    "hillshade-illumination-direction": 315,
+                    "hillshade-illumination-altitude": 45,
+                    "hillshade-highlight-color": "#fff0c0",
+                    "hillshade-shadow-color": "#102040",
+                    "hillshade-accent-color": "#204010",
+                })
+            };
+            let style = serde_json::json!({
+                "version": 8,
+                "sources": {"d": {"type": "raster-dem", "tiles": ["https://example.invalid/{z}/{x}/{y}.png"]}},
+                "layers": [{"id": "h", "type": "hillshade", "source": "d", "paint": paint}],
+            });
+            let r = crate::Renderer::new(&style.to_string(), crate::View::tile(0, 0, 0, 256)).unwrap();
+            let params = HillshadeParams::new(&r.style.layers[0], &r.ctx()).unwrap();
+            let s4 = simd::Standard::new(&params, None, 1.0, 1.0);
+            for chunk in slopes.as_chunks::<4>().0 {
+                let d = [
+                    f32x4(chunk[0][0], chunk[1][0], chunk[2][0], chunk[3][0]),
+                    f32x4(chunk[0][1], chunk[1][1], chunk[2][1], chunk[3][1]),
+                ];
+                let out = s4.shade_deriv(d);
+                let got: [[f32; 4]; 4] = std::array::from_fn(|c| {
+                    [
+                        f32x4_extract_lane::<0>(out[c]),
+                        f32x4_extract_lane::<1>(out[c]),
+                        f32x4_extract_lane::<2>(out[c]),
+                        f32x4_extract_lane::<3>(out[c]),
+                    ]
+                });
+                for (lane, &deriv) in chunk.iter().enumerate() {
+                    let expected = params.shade(deriv);
+                    if method == "basic" {
+                        assert_eq!(got.map(|c| c[lane]), expected);
+                    }
+                    for c in 0..4 {
+                        assert!(
+                            (got[c][lane] - expected[c]).abs() < 2e-5,
+                            "method={method} deriv={deriv:?} c={c}: got={} expected={}",
+                            got[c][lane],
+                            expected[c]
+                        );
+                    }
+                }
+            }
         }
     }
 }
