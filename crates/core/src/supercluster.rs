@@ -26,9 +26,9 @@ struct KdBush {
 }
 
 impl KdBush {
-    fn new(coords: &[[i32; 2]], node_size: usize) -> KdBush {
+    fn new(coords: Vec<[i32; 2]>, node_size: usize) -> KdBush {
         let n = coords.len();
-        let mut t = KdBush { ids: (0..n as u32).collect(), coords: coords.to_vec(), node_size };
+        let mut t = KdBush { ids: (0..n as u32).collect(), coords, node_size };
         if n > 0 {
             t.sort(0, n - 1, 0);
         }
@@ -210,25 +210,64 @@ pub struct Options {
     pub properties: ClusterProperties,
 }
 
-/// Per-item data: zoom it was processed at, id, parent cluster id, point count, props index.
-#[derive(Clone, Copy)]
+/// A point or cluster can survive many zooms but joins a parent only once.
 struct Item {
-    zoom: i64,
+    xy: [i32; 2],
     id: i64,
     parent_id: i64,
-    num: i64,
-    prop: i64,
+    num: usize,
+    prop: Option<usize>,
+}
+
+/// Indices start with the valid points, followed by clusters in creation order.
+/// Keep the arrays separate so the first merge doesn't double the point allocation.
+struct Items {
+    points: Vec<Item>,
+    clusters: Vec<Item>,
+}
+
+impl Items {
+    fn push_cluster(&mut self, cluster: Item) -> usize {
+        let index = self.points.len() + self.clusters.len();
+        self.clusters.push(cluster);
+        index
+    }
+
+    fn set_parent(&mut self, index: usize, id: i64) {
+        if index < self.points.len() {
+            self.points[index].parent_id = id;
+        } else {
+            self.clusters[index - self.points.len()].parent_id = id;
+        }
+    }
+}
+
+impl std::ops::Index<usize> for Items {
+    type Output = Item;
+
+    fn index(&self, index: usize) -> &Item {
+        self.points.get(index).unwrap_or_else(|| &self.clusters[index - self.points.len()])
+    }
 }
 
 struct Tree {
     kd: KdBush,
-    coords: Vec<[i32; 2]>,
-    data: Vec<Item>,
+    /// KDBush returns positions in this zoom's input order. These positions also
+    /// determine the public cluster IDs, independent of the shared item indices.
+    order: Vec<usize>,
+}
+
+impl Tree {
+    fn new(order: Vec<usize>, items: &Items) -> Self {
+        let coords = order.iter().map(|&i| items[i].xy).collect();
+        Self { kd: KdBush::new(coords, 64), order }
+    }
 }
 
 pub struct ClusterIndex {
     options: Options,
     points: Vec<Point>,
+    items: Items,
     trees: Vec<Tree>,
     /// Tree index per zoom (0..=maxZoom+1).
     zoom_tree: Vec<usize>,
@@ -240,35 +279,34 @@ impl ClusterIndex {
         let max_zoom = options.max_zoom as usize;
         let mut idx = ClusterIndex {
             options,
+            items: Items { points: Vec::with_capacity(points.len()), clusters: Vec::new() },
             points,
             trees: Vec::new(),
             zoom_tree: vec![0; max_zoom + 2],
             cluster_props: Vec::new(),
         };
         let fits = |c: f64| encode(c).abs() < MAX_INTEGER;
-        let (mut coords, mut data) = (Vec::with_capacity(idx.points.len()), Vec::with_capacity(idx.points.len()));
         for (i, p) in idx.points.iter().enumerate() {
             if !fits(p.xy[0]) || !fits(p.xy[1]) {
                 continue;
             }
-            coords.push([js_round(encode(p.xy[0])) as i32, js_round(encode(p.xy[1])) as i32]);
-            data.push(Item { zoom: max_zoom as i64 + 1, id: i as i64, parent_id: -1, num: 1, prop: -1 });
+            let xy = [js_round(encode(p.xy[0])) as i32, js_round(encode(p.xy[1])) as i32];
+            idx.items.points.push(Item { xy, id: i as i64, parent_id: -1, num: 1, prop: None });
         }
         // Zoom levels share a tree when clustering changed nothing (`isSameAsTree`).
-        let mut trees = vec![Tree { kd: KdBush::new(&coords, 64), coords, data }];
+        let count = idx.items.points.len();
+        let mut trees = vec![Tree::new((0..count).collect(), &idx.items)];
         let mut cur = 0;
         let mut search = KdSearch::default();
+        let mut visited = vec![false; count];
         idx.zoom_tree[max_zoom + 1] = 0;
         for z in (0..=max_zoom).rev() {
-            let (mut next_coords, mut next_data) = idx.cluster(&mut trees[cur], z as i64, &mut search);
-            let same = next_data.len() == trees[cur].data.len()
-                && next_data.iter().zip(&trees[cur].data).all(|(a, b)| a.id == b.id);
-            if !same {
-                if next_data.capacity() > next_data.len().saturating_mul(2) {
-                    next_coords.shrink_to_fit();
-                    next_data.shrink_to_fit();
+            let mut next = idx.cluster(&trees[cur], z, &mut search, &mut visited);
+            if next != trees[cur].order {
+                if next.capacity() > next.len().saturating_mul(2) {
+                    next.shrink_to_fit();
                 }
-                trees.push(Tree { kd: KdBush::new(&next_coords, 64), coords: next_coords, data: next_data });
+                trees.push(Tree::new(next, &idx.items));
                 cur = trees.len() - 1;
             }
             idx.zoom_tree[z] = cur;
@@ -279,8 +317,8 @@ impl ClusterIndex {
 
     /// The mapped properties of a point (`options.map`), or a cluster's accumulated ones.
     fn map(&self, item: &Item, map_scans: &mut [crate::expression::ExpressionScan<'_>]) -> Object {
-        if item.num > 1 {
-            return self.cluster_props[item.prop as usize].clone();
+        if let Some(prop) = item.prop {
+            return self.cluster_props[prop].clone();
         }
         let feature = VmFeature::from_properties(self.points[item.id as usize].props.clone());
         let ctx = EvalContext::new(&feature).with_supported_script(&crate::symbol::is_supported_script);
@@ -292,86 +330,76 @@ impl ClusterIndex {
             .collect()
     }
 
-    fn cluster(&mut self, tree: &mut Tree, zoom: i64, search: &mut KdSearch) -> (Vec<[i32; 2]>, Vec<Item>) {
+    fn cluster(&mut self, tree: &Tree, zoom: usize, search: &mut KdSearch, visited: &mut [bool]) -> Vec<usize> {
         let o = &self.options;
         let r = o.radius / (o.extent * 2f64.powi(zoom as i32)) * SCALE;
-        let reduce = !o.properties.is_empty();
-        let props_spec = self.options.properties.clone();
+        let props_spec = &o.properties;
         let mut map_scans: Vec<_> = props_spec.iter().map(|p| p.map.scan()).collect();
         let mut reduce_scans: Vec<_> = props_spec.iter().map(|p| p.reduce.scan()).collect();
         let n_points = self.points.len() as i64;
-        let cap = tree.data.len().min(65536);
-        let (mut next_coords, mut next_data) = (Vec::with_capacity(cap), Vec::with_capacity(cap));
-        for index in 0..tree.data.len() {
-            if tree.data[index].zoom <= zoom {
+        let mut next = Vec::with_capacity(tree.order.len().min(65536));
+        visited[..tree.order.len()].fill(false);
+        for (index, &item) in tree.order.iter().enumerate() {
+            if visited[index] {
                 continue;
             }
-            tree.data[index].zoom = zoom;
-            let [cx, cy] = tree.coords[index];
+            visited[index] = true;
+            let [cx, cy] = self.items[item].xy;
             let (x, y) = (cx as f64, cy as f64);
             let neighbors = search.within(&tree.kd, x, y, r);
-            let origin = tree.data[index].num;
+            let origin = self.items[item].num;
             let mut num = origin;
             for &n in neighbors {
-                if tree.data[n].zoom > zoom {
-                    num += tree.data[n].num;
+                if !visited[n] {
+                    num += self.items[tree.order[n]].num;
                 }
             }
-            if num > origin && num >= self.options.min_points as i64 {
+            if num > origin && num >= o.min_points as usize {
                 let (mut wx, mut wy) = (x * origin as f64, y * origin as f64);
-                let mut prop_index = -1;
-                let id = ((index as i64) << 5) + (zoom + 1) + n_points;
-                tree.data[index].parent_id = id;
+                let mut props = (!props_spec.is_empty()).then(|| self.map(&self.items[item], &mut map_scans));
+                let id = ((index as i64) << 5) + (zoom as i64 + 1) + n_points;
+                self.items.set_parent(item, id);
                 for &n in neighbors {
-                    if tree.data[n].zoom <= zoom {
+                    if visited[n] {
                         continue;
                     }
-                    tree.data[n].zoom = zoom;
-                    tree.data[n].parent_id = id;
-                    let n2 = tree.data[n].num as f64;
-                    let [nx, ny] = tree.coords[n];
+                    visited[n] = true;
+                    let neighbor = tree.order[n];
+                    self.items.set_parent(neighbor, id);
+                    let n2 = self.items[neighbor].num as f64;
+                    let [nx, ny] = self.items[neighbor].xy;
                     wx += nx as f64 * n2;
                     wy += ny as f64 * n2;
-                    if reduce {
-                        if prop_index < 0 {
-                            let p = self.map(&tree.data[index], &mut map_scans);
-                            prop_index = self.cluster_props.len() as i64;
-                            self.cluster_props.push(p);
-                        }
-                        let other = VmFeature::from_properties(self.map(&tree.data[n], &mut map_scans));
+                    if let Some(acc) = &mut props {
+                        let other = VmFeature::from_properties(self.map(&self.items[neighbor], &mut map_scans));
                         let mut ctx =
                             EvalContext::new(&other).with_supported_script(&crate::symbol::is_supported_script);
-                        let acc = &mut self.cluster_props[prop_index as usize];
                         for (p, scan) in props_spec.iter().zip(reduce_scans.iter_mut()) {
                             ctx.accumulated = acc.get(&p.name).cloned();
                             acc.insert(p.name.clone(), scan.evaluate(&ctx));
                         }
                     }
                 }
-                next_coords.push([js_round(wx / num as f64) as i32, js_round(wy / num as f64) as i32]);
-                next_data.push(Item {
-                    zoom: self.options.max_zoom as i64 + 1,
-                    id,
-                    parent_id: -1,
-                    num,
-                    prop: prop_index,
+                let xy = [js_round(wx / num as f64) as i32, js_round(wy / num as f64) as i32];
+                let prop = props.map(|p| {
+                    self.cluster_props.push(p);
+                    self.cluster_props.len() - 1
                 });
+                next.push(self.items.push_cluster(Item { xy, id, parent_id: -1, num, prop }));
             } else {
-                next_coords.push(tree.coords[index]);
-                next_data.push(tree.data[index]);
+                next.push(item);
                 if num > 1 {
                     for &n in neighbors {
-                        if tree.data[n].zoom <= zoom {
+                        if visited[n] {
                             continue;
                         }
-                        tree.data[n].zoom = zoom;
-                        next_coords.push(tree.coords[n]);
-                        next_data.push(tree.data[n]);
+                        visited[n] = true;
+                        next.push(tree.order[n]);
                     }
                 }
             }
         }
-        (next_coords, next_data)
+        next
     }
 
     /// `getTile`: clusters and points of tile `z/x/y`, wrapping only in Mercator.
@@ -400,7 +428,7 @@ impl ClusterIndex {
     }
 
     fn cluster_properties(&self, d: &Item) -> Object {
-        let mut props = if d.prop < 0 { Object::default() } else { self.cluster_props[d.prop as usize].clone() };
+        let mut props = d.prop.map(|i| self.cluster_props[i].clone()).unwrap_or_default();
         let count = d.num as f64;
         let abbrev = if count >= 10000.0 {
             Value::String(format!("{}k", js_number_to_string(js_round(count / 1000.0))).into())
@@ -424,10 +452,10 @@ impl ClusterIndex {
         }
     }
 
-    fn feature_for_item(&self, tree: &Tree, i: usize) -> ClusterFeature {
-        let d = &tree.data[i];
+    fn feature_for_item(&self, i: usize) -> ClusterFeature {
+        let d = &self.items[i];
         let (props, px, py, mut id) = if d.num > 1 {
-            let [cx, cy] = tree.coords[i];
+            let [cx, cy] = d.xy;
             (
                 Arc::new(self.cluster_properties(d)),
                 decode(cx as f64),
@@ -457,36 +485,34 @@ impl ClusterIndex {
             return Err(no_cluster());
         }
         let tree = &self.trees[self.zoom_tree[origin_zoom]];
-        if origin_id >= tree.data.len() {
+        if origin_id >= tree.order.len() {
             return Err(no_cluster());
         }
         Ok((origin_zoom, origin_id))
     }
 
-    fn child_indices(&self, cluster_id: i64) -> Result<(usize, Vec<usize>), crate::Error> {
+    fn child_indices(&self, cluster_id: i64) -> Result<Vec<usize>, crate::Error> {
         let (origin_zoom, origin_id) = self.origin(cluster_id)?;
         let tree = &self.trees[self.zoom_tree[origin_zoom]];
         let r = self.options.radius / (self.options.extent * 2f64.powi(origin_zoom as i32 - 1)) * SCALE;
-        let [cx, cy] = tree.coords[origin_id];
+        let [cx, cy] = self.items[tree.order[origin_id]].xy;
         let (x, y) = (cx as f64, cy as f64);
         let mut search = KdSearch::default();
         let children: Vec<usize> = search
             .within(&tree.kd, x, y, r)
             .iter()
-            .copied()
-            .filter(|&i| tree.data[i].parent_id == cluster_id)
+            .map(|&i| tree.order[i])
+            .filter(|&i| self.items[i].parent_id == cluster_id)
             .collect();
         if children.is_empty() {
             return Err(crate::Error::Style("No cluster with the specified id.".into()));
         }
-        Ok((origin_zoom, children))
+        Ok(children)
     }
 
     /// `getChildren`: immediate children (sub-clusters or leaf points) of `cluster_id`.
     pub fn children(&self, cluster_id: i64) -> Result<Vec<ClusterFeature>, crate::Error> {
-        let (origin_zoom, indices) = self.child_indices(cluster_id)?;
-        let tree = &self.trees[self.zoom_tree[origin_zoom]];
-        Ok(indices.into_iter().map(|i| self.feature_for_item(tree, i)).collect())
+        Ok(self.child_indices(cluster_id)?.into_iter().map(|i| self.feature_for_item(i)).collect())
     }
 
     /// `getLeaves`: original leaf points belonging to `cluster_id`, with pagination.
@@ -497,41 +523,39 @@ impl ClusterIndex {
         offset: usize,
     ) -> Result<Vec<ClusterFeature>, crate::Error> {
         // Always validate `cluster_id`, even when `limit == Some(0)`.
-        let (origin_zoom, indices) = self.child_indices(cluster_id)?;
+        let indices = self.child_indices(cluster_id)?;
         let limit = limit.unwrap_or(usize::MAX);
         let mut leaves = Vec::new();
         if limit == 0 {
             return Ok(leaves);
         }
         let mut skipped = 0usize;
-        self.append_leaves(origin_zoom, &indices, &mut leaves, limit, offset, &mut skipped)?;
+        self.append_leaves(&indices, &mut leaves, limit, offset, &mut skipped)?;
         Ok(leaves)
     }
 
     fn append_leaves(
         &self,
-        origin_zoom: usize,
         indices: &[usize],
         leaves: &mut Vec<ClusterFeature>,
         limit: usize,
         offset: usize,
         skipped: &mut usize,
     ) -> Result<(), crate::Error> {
-        let tree = &self.trees[self.zoom_tree[origin_zoom]];
         for &i in indices {
-            let d = &tree.data[i];
+            let d = &self.items[i];
             if d.num > 1 {
-                let count = d.num as usize;
+                let count = d.num;
                 if *skipped + count <= offset {
                     *skipped += count;
                     continue;
                 }
-                let (child_zoom, child_indices) = self.child_indices(d.id)?;
-                self.append_leaves(child_zoom, &child_indices, leaves, limit, offset, skipped)?;
+                let child_indices = self.child_indices(d.id)?;
+                self.append_leaves(&child_indices, leaves, limit, offset, skipped)?;
             } else if *skipped < offset {
                 *skipped += 1;
             } else {
-                leaves.push(self.feature_for_item(tree, i));
+                leaves.push(self.feature_for_item(i));
             }
             if leaves.len() == limit {
                 return Ok(());
@@ -546,13 +570,12 @@ impl ClusterIndex {
         let mut expansion_zoom = origin_zoom - 1;
         let mut current = cluster_id;
         while expansion_zoom <= self.options.max_zoom as usize {
-            let (oz, children) = self.child_indices(current)?;
+            let children = self.child_indices(current)?;
             expansion_zoom += 1;
             if children.len() != 1 {
                 break;
             }
-            let tree = &self.trees[self.zoom_tree[oz]];
-            let next = &tree.data[children[0]];
+            let next = &self.items[children[0]];
             if next.num <= 1 {
                 break;
             }
@@ -564,10 +587,10 @@ impl ClusterIndex {
     fn add(&self, layer: &mut Layer, tree: &Tree, ids: &[usize], x: f64, y: f64, z2: f64) {
         let extent = self.options.extent;
         for &i in ids {
-            let d = &tree.data[i];
+            let d = &self.items[tree.order[i]];
             let cluster = d.num > 1;
             let (props, px, py, id) = if cluster {
-                let [cx, cy] = tree.coords[i];
+                let [cx, cy] = d.xy;
                 (
                     Arc::new(self.cluster_properties(d)),
                     decode(cx as f64),
@@ -596,12 +619,50 @@ mod tests {
 
     #[test]
     fn repeated_searches_keep_depth_first_order_and_clear_previous_results() {
-        let kd = KdBush::new(&[[-10, 0], [0, 0], [10, 0]], 1);
+        let kd = KdBush::new(vec![[-10, 0], [0, 0], [10, 0]], 1);
         let mut search = KdSearch::default();
         assert_eq!(search.within(&kd, 0., 0., 10.), [1, 2, 0]);
         assert_eq!(search.within(&kd, -10., 0., 1.), [0]);
         assert_eq!(search.range(&kd, 0., 0., 10., 0.), [1, 2]);
         assert!(search.range(&kd, 20., 0., 30., 0.).is_empty());
+    }
+
+    #[test]
+    fn shared_items_keep_source_ids_and_zoom_local_cluster_ids() {
+        // Skip one out-of-range point. The first pair merges at z=8, so the
+        // second pair starts at position 1 in the z=6 tree, but at source ID 3.
+        let points = [3.0, 0.2, 0.2, 0.5, 0.5 + 1.0 / 256.0, 0.5 + 1.0 / 16.0, 0.8].map(|x| Point {
+            id: None,
+            xy: [x, 0.5],
+            props: Arc::new(Object::default()),
+        });
+        let idx = ClusterIndex::new(
+            points.into(),
+            Options {
+                max_zoom: 8,
+                min_points: 2,
+                radius: 1.0,
+                extent: 8.0,
+                generate_id: true,
+                identity: false,
+                promote_id: None,
+                properties: Arc::from([]),
+            },
+        );
+        // Four trees refer to six original points and just three new clusters.
+        assert_eq!(idx.trees.iter().map(|tree| tree.order.len()).collect::<Vec<_>>(), [6, 5, 4, 3]);
+        assert_eq!(idx.items.points.len(), 6);
+        assert_eq!(idx.items.clusters.len(), 3);
+        let ids = |features: Vec<ClusterFeature>| {
+            features.into_iter().map(|f| f.id.unwrap().as_f64().unwrap() as usize).collect::<Vec<_>>()
+        };
+        // IDs are (position << 5) + origin zoom + all seven source points.
+        assert_eq!(ids(idx.children(16).unwrap()), [1, 2]);
+        assert_eq!(ids(idx.children(45).unwrap()), [3, 4]);
+        assert_eq!(ids(idx.children(41).unwrap()), [45, 5]);
+        assert_eq!(ids(idx.leaves(41, Some(2), 1).unwrap()), [4, 5]);
+        assert_eq!(idx.expansion_zoom(45).unwrap(), 6);
+        assert!(idx.children(44).is_err());
     }
 
     #[test]
