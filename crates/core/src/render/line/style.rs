@@ -7,6 +7,7 @@ use crate::expression::{
     Value,
     style::{Layout, Paint},
 };
+pub(super) use crate::render::MIN_OPACITY;
 use crate::render::line_segment::{self, PathPainter, ThinLayout};
 use crate::render::raster::{Rgba, Target};
 use crate::render::{BucketFeature, Ctx, EXTENT, color, dummy_tile, num, pattern};
@@ -15,7 +16,37 @@ use crate::style::Layer;
 use crate::tile::RenderTile;
 use std::rc::Rc;
 
-pub(super) const MIN_OPACITY: f64 = 0.01;
+/// Tile-unit to integer-zoom CSS-pixel ratio along a stroke for `line-dasharray` and `line-pattern`.
+#[inline]
+pub(super) fn dash_along_scale(floor_zoom: f64, canonical_z: u8) -> f64 {
+    512.0 * 2f64.powf(floor_zoom.max(0.0) - canonical_z as f64) / EXTENT
+}
+
+/// Evaluate `line-dasharray` at the integer camera zoom.
+#[inline]
+pub(super) fn eval_dasharray(
+    layer: &Layer,
+    ctx: &Ctx,
+    f: Option<&BucketFeature>,
+    tile: &RenderTile,
+    floor_zoom: f64,
+) -> Value {
+    ctx.eval_paint(layer, layer.paint(Paint::LineDasharray), f, tile, floor_zoom)
+}
+
+/// Whether `line-cap` makes a dash pattern round. A non-data-driven dasharray uses the layer's cap
+/// only when `line-cap` is feature-constant too.
+#[inline]
+pub(super) fn dash_is_round(
+    layer: &Layer,
+    ctx: &Ctx,
+    shared_dash: bool,
+    f: Option<&BucketFeature>,
+    tile: &RenderTile,
+) -> bool {
+    (!shared_dash || layer.layout(Layout::LineCap).is_feature_constant())
+        && ctx.layout(layer, Layout::LineCap, f, tile).as_str() == Some("round")
+}
 
 /// The properties of a `LinePaint`, in the order of `Layer::line_plan`.
 pub(super) const PAINT_KEYS: [Paint; 6] =
@@ -106,9 +137,9 @@ impl<'a> LineStyle<'a> {
             transitioning,
             shared_paint: !transitioning && PAINT_KEYS.iter().all(|&key| layer.paint(key).is_feature_constant()),
             shared_dims: shared_line_dims(layer, ctx),
-            shared_layout: ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
+            shared_layout: [Layout::LineJoin, Layout::LineCap, Layout::LineMiterLimit, Layout::LineRoundLimit]
                 .iter()
-                .all(|&name| layer.layout(name).is_feature_constant()),
+                .all(|&key| layer.layout(key).is_feature_constant()),
             shared_dash: layer.paint(Paint::LineDasharray).is_feature_constant(),
             const_floor_width,
             can_thin,
@@ -145,15 +176,13 @@ impl<'a> LineStyle<'a> {
         tile: &RenderTile,
     ) -> Option<usize> {
         let Self { layer, ctx, .. } = *self;
-        let Value::Array(a) = ctx.eval_paint(layer, layer.paint(Paint::LineDasharray), f, tile, self.floor_zoom) else {
+        let Value::Array(a) = eval_dasharray(layer, ctx, f, tile, self.floor_zoom) else {
             return None;
         };
         if a.is_empty() {
             return None;
         }
-        // A non-data-driven dasharray uses the layer's cap only if that is constant too.
-        let round = (!self.shared_dash || layer.layout(Layout::LineCap).is_feature_constant())
-            && ctx.layout(layer, Layout::LineCap, f, tile).as_str() == Some("round");
+        let round = dash_is_round(layer, ctx, self.shared_dash, f, tile);
         let found = dashes.iter().position(|d| {
             d.round == round && d.lengths.len() == a.len() && d.lengths.iter().copied().eq(a.iter().map(num))
         });

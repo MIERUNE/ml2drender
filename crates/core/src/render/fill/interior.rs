@@ -287,6 +287,7 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
                         &mut scratch.earcut_holes,
                         &mut scratch.earcut_indices,
                         &mut scratch.outline_edges,
+                        &mut scratch.rings,
                     )
                 } else {
                     None
@@ -303,6 +304,7 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
                     &mut scratch.earcut_holes,
                     &mut scratch.earcut_indices,
                     &mut scratch.outline_edges,
+                    &mut scratch.rings,
                 );
                 boundary.is_some_and(|boundary| {
                     painter.scan_pattern(&mut scratch.scan, active_screen, boundary, tile, img, opacity)

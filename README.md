@@ -142,7 +142,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| ArrayBuffer \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Any other value rejects the render with a `TypeError`. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `onResourceError` | unset (sessions: `console.warn`) | `({ url, kind, message }) => void`. Receives each downloaded resource that could not be read, such as an HTML page served instead of a tile. The map is still drawn, as if the resource were empty or missing. Throw to fail the renders that wait for it. Not called for `null` or for downloads that failed. |
 | `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, evaluated independently of each layer's filter. See [Filtering a source](#filtering-a-source). |
-| `lineBreaking` | `'unicode'` | Where labels may break into lines. `'unicode'` follows the Unicode line breaking algorithm (UAX #14), so a line does not start with a small kana, a long vowel mark or a closing bracket. It also keeps a number with the ideograph after it, as in 3丁目. `'gl-js'` breaks labels where MapLibre GL JS does. Both wrap Thai, Lao, Khmer and Burmese between the words that the host's `Intl.Segmenter` finds. `@ml2drender/node` has no such dictionary and keeps their words together on one line. Labels can break, and collide, differently between the two. |
+| `lineBreaking` | `'unicode'` | Where labels may break into lines. `'unicode'` follows the Unicode line breaking algorithm (UAX #14), so a line does not start with a small kana, a long vowel mark or a closing bracket. It also keeps a number with the ideograph after it, as in 3丁目. `'gl-js'` breaks labels where MapLibre GL JS does. Both also wrap Thai, Lao, Khmer and Burmese between words. `@ml2drender/wasm` finds the words with the host's `Intl.Segmenter` and `@ml2drender/node` with its own dictionary, so some long names break at different places. Labels can break, and collide, differently between the two. |
 | `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `memoryLimit` | `128 * 1024 * 1024` | Wasm only. Maximum linear memory per instance in bytes. Choose an integer from 8 MiB through 2 GiB. The limit rounds down to a multiple of 64 KiB. |
 | `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
@@ -1123,8 +1123,9 @@ cargo build --release --locked -p ml2drender-cli --features font-faces
 cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
 ```
 
-In native packages, `font-faces` also turns on `word-breaks`, a dictionary that wraps long labels in Thai, Lao, Khmer
-and Burmese between words. It works without `font-faces` too. The Wasm module asks the host's `Intl.Segmenter` instead.
+The `word-breaks` feature adds a dictionary that wraps long labels in Thai, Lao, Khmer and Burmese between words. The
+Python package and `@ml2drender/node` have it by default. In the Swift package and the CLI, `font-faces` turns it on
+too. The Wasm module asks the host's `Intl.Segmenter` instead.
 
 For the JS package pass the compiled module to `MapRenderer.init(style, {wasm})`.
 Shaping runs per grapheme cluster. Full-run shaping, system font lookup and

@@ -588,13 +588,10 @@ impl Renderer {
                 if layer.is_hidden(&eval) {
                     continue;
                 }
-                match layer.layer_type() {
+                let ty = layer.layer_type();
+                let layer_traits = crate::layer_traits::traits(ty);
+                match ty {
                     LayerType::Background if i == 0 => {}
-                    LayerType::Raster | LayerType::Hillshade | LayerType::ColorRelief | LayerType::Heatmap
-                        if !buildings =>
-                    {
-                        drape = Some(camera.drape());
-                    }
                     LayerType::FillExtrusion => {
                         buildings = true;
                         if scene_light().shadow > 0.
@@ -603,11 +600,18 @@ impl Renderer {
                             drape = Some(camera.drape());
                         }
                     }
-                    // Surface marks use the same depth-tested ground and inverse
-                    // projection as roads, even when listed after a building.
-                    LayerType::Circle | LayerType::Symbol => drape = Some(camera.drape()),
-                    LayerType::Fill | LayerType::Line if !buildings => drape = Some(camera.drape()),
-                    LayerType::Fill | LayerType::Line => _ = refused.insert(i, "ground layers above extrusions"),
+                    // Surface marks (`circle`, `symbol`) use the same depth-tested ground and
+                    // inverse projection as roads, even when listed after a building.
+                    _ if layer_traits.drawn && !layer_traits.surface => drape = Some(camera.drape()),
+                    _ if layer_traits.clipped_to_tiles && !buildings => drape = Some(camera.drape()),
+                    _ if layer_traits.clipped_to_tiles => _ = refused.insert(i, "ground layers above extrusions"),
+                    _ if layer_traits.projects
+                        && !layer_traits.queryable
+                        && *ty != LayerType::Background
+                        && !buildings =>
+                    {
+                        drape = Some(camera.drape());
+                    }
                     _ => _ = refused.insert(i, "this layer type with pitch or terrain"),
                 }
             }

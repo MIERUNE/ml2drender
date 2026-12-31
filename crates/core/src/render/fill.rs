@@ -9,7 +9,7 @@ use super::{
 
 mod build;
 mod buildings;
-pub(super) use buildings::{Building, Buildings, RoofShape, opaque_rgb};
+pub(super) use buildings::{Building, Buildings, RoofShape, SceneLight};
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
 #[cfg(feature = "gpu-prototype")]
@@ -21,10 +21,12 @@ pub(crate) use gpu::gpu_fills;
 mod interior;
 mod paint;
 mod patch;
+mod rings;
 mod tile;
 
 use interior::{BucketCaches, FillPainter, draw_polygon};
 use paint::{FillLayerPaint, FillPaint};
+pub(super) use rings::RingCheck;
 use tile::{EdgeCache, FillTile, fill_tile};
 
 type FillGroup = (usize, std::ops::Range<usize>);
@@ -52,9 +54,9 @@ pub(super) struct FillBucket {
     unused_mesh: usize,
 }
 
-/// A single simple ring is already the boundary left by cancelling the interior
+/// A single convex ring is already the boundary left by cancelling the interior
 /// edges of its triangulation. Keep lone triangles on the direct draw path.
-pub(super) fn simple_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> bool {
+pub(super) fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> bool {
     const LIMIT: f64 = (1 << 24) as f64;
     let m = points.len() - usize::from(points.len() >= 2 && points.first() == points.last());
     let ring = &points[..m];
@@ -69,8 +71,6 @@ pub(super) fn simple_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) 
             true
         } else if turns.iter().all(|&v| v < 0.) {
             false
-        } else if let Some(positive) = short_ring_winding(ring) {
-            positive
         } else {
             return false;
         };
@@ -81,7 +81,7 @@ pub(super) fn simple_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) 
         });
         return true;
     }
-    let Some(positive) = convex_winding(ring).or_else(|| short_ring_winding(ring)) else {
+    let Some(positive) = convex_winding(ring) else {
         return false;
     };
     for i in 0..m {
@@ -142,38 +142,6 @@ fn convex_winding(points: &[[f64; 2]]) -> Option<bool> {
         return None;
     }
     Some(sign > 0.0)
-}
-
-/// Certify small concave rings such as building footprints. Bound the pairwise
-/// test to 104 pairs and keep larger rings on the triangulation path.
-fn short_ring_winding(ring: &[[f64; 2]]) -> Option<bool> {
-    let n = ring.len();
-    // The area sum and earcut's translated version must both be exact.
-    // At most 16 terms, each smaller than 2^24 * 2^25.
-    if n > 16 || ring.iter().flatten().any(|v| v.abs() >= (1 << 23) as f64) {
-        return None;
-    }
-    // With small integer coordinates the cross products are exact. A strict
-    // separating line excludes both crossings and non-adjacent touches.
-    for i in 0..n {
-        let (a, b) = (ring[i], ring[(i + 1) % n]);
-        let mut c_side = side(a, b, ring[(i + 2) % n]);
-        if c_side == 0.0 {
-            return None;
-        }
-        // Each non-adjacent pair once. The closing edge meets the first.
-        let end = if i == 0 { n - 1 } else { n };
-        for j in i + 2..end {
-            let c = ring[j];
-            let d = ring.get(j + 1).copied().unwrap_or(ring[0]);
-            let d_side = side(a, b, d);
-            if c_side * d_side <= 0.0 && side(c, d, a) * side(c, d, b) <= 0.0 {
-                return None;
-            }
-            c_side = d_side;
-        }
-    }
-    Some(signed_area(ring) > 0.0)
 }
 
 /// The edges left when a polygon's triangles, all turned the same way, cancel the edges they
@@ -351,8 +319,8 @@ impl FillPolygon {
         &storage[range.clone()]
     }
 
-    // Build only on the first visible, solid draw. Un-triangulated single simple
-    // Mercator rings emit their oriented boundary directly without calling `earcut` or sorting edges.
+    // Build only on the first visible, solid draw. Un-triangulated polygons whose rings neither
+    // touch nor cross emit their oriented boundary directly without calling `earcut` or sorting edges.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn boundary_lazy<'a>(
         &self,
@@ -364,6 +332,7 @@ impl FillPolygon {
         holes: &mut Vec<u32>,
         indices: &mut Vec<u32>,
         edges: &mut Vec<u64>,
+        rings: &mut RingCheck,
     ) -> Option<&'a [[u32; 2]]> {
         let range = self.outline.get_or_init(|| {
             let start = storage.len();
@@ -376,9 +345,12 @@ impl FillPolygon {
                 if m <= 3 {
                     return start..start;
                 }
-                if simple_ring_outline(points, storage) {
+                if convex_ring_outline(points, storage) {
                     return start..storage.len();
                 }
+            }
+            if self.triangles.get().is_none() && rings.outline(points, ring_lens, storage) {
+                return start..storage.len();
             }
             // A solid scan reuses the outline. Keep Mercator indices in scratch
             // until a pattern or triangle fallback actually needs them.
@@ -513,6 +485,7 @@ struct PreparedOutlines<'a, F> {
 struct FillScratch {
     scan: raster::Scan,
     outline_edges: Vec<u64>,
+    rings: RingCheck,
     earcut: Option<earcut::Earcut<f64>>,
     earcut_holes: Vec<u32>,
     earcut_indices: Vec<u32>,

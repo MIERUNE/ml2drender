@@ -4,6 +4,7 @@ use super::{
     tables::{DEFAULT, Probs, UPDATES},
 };
 use crate::Error;
+use std::ops::Range;
 
 // Internal nodes are positive indices. A leaf is the complement of its symbol.
 pub(super) const Y: [[i8; 2]; 4] = [[!4, 1], [2, 3], [!0, !1], [!2, !3]];
@@ -733,84 +734,101 @@ impl TokenWriter {
 }
 
 /// How often each decision was false and true.
-pub(super) struct Counts([[[[[u32; 2]; 11]; 3]; 8]; 4]);
+type Decisions = [[[[[u32; 2]; 11]; 3]; 8]; 4];
+
+/// How often each kind of level was coded, by plane, position, state and class. One cell per level
+/// says which decisions it took, so counting needs no branches on its size.
+/// The state is the context, or `AFTER_ZERO`, where the block cannot end.
+pub(super) struct Counts([[[[u32; 16]; 4]; 16]; 4]);
+
+const AFTER_ZERO: usize = 3;
+
+// Levels that take the same decisions share a class: 0, 1, 2, 3, 4, 5.., 7.., 11.., 19.., 35.. and 67...
+const CLASS: [u8; 68] = {
+    let mut classes = [0; 68];
+    let mut n = 0;
+    while n < classes.len() {
+        classes[n] = match n {
+            0..5 => n as u8,
+            5..7 => 5,
+            7..11 => 6,
+            11..19 => 7,
+            19..35 => 8,
+            35..67 => 9,
+            _ => 10,
+        };
+        n += 1;
+    }
+    classes
+};
+// The class of the end of a block, after those of the levels.
+const END: usize = 11;
 
 impl Counts {
+    pub fn new() -> Self {
+        Self([[[[0; 16]; 4]; 16]; 4])
+    }
+
     #[inline]
     pub fn block_empty(&mut self, plane: usize, ctx: usize) {
         let start = usize::from(plane == 0);
-        self.0[plane][BAND[start]][ctx][0][0] += 1;
+        self.0[plane][start][ctx][END] += 1;
     }
 
-    /// Count decisions for a block, copying its `start..end` zigzag coefficients into `dst`,
+    /// Count the levels of a block, copying its `start..end` zigzag coefficients into `dst`,
     /// and return its 1-based zigzag end (0 if all zero).
-    pub fn block_into(&mut self, plane: usize, mut ctx: usize, coeff: &Levels, dst: &mut [i16]) -> usize {
+    #[inline]
+    pub fn block_into(&mut self, plane: usize, ctx: usize, coeff: &Levels, dst: &mut [i16]) -> usize {
         let start = usize::from(plane == 0);
-        let mut end = 0;
-        for i in (start..16).rev() {
-            if coeff[ZIGZAG[i]] != 0 {
-                end = i + 1;
-                break;
-            }
-        }
-        let plane_counts = &mut self.0[plane];
-        if end == 0 {
-            plane_counts[BAND[start]][ctx][0][0] += 1;
+        let Some(last) = (start..16).rev().find(|&i| coeff[ZIGZAG[i]] != 0) else {
+            self.block_empty(plane, ctx);
             return 0;
-        }
-        let mut skip = false;
+        };
+        let end = last + 1;
+        let counts = &mut self.0[plane];
+        let mut state = ctx;
         for i in start..end {
             let raw = coeff[ZIGZAG[i]];
             dst[i - start] = raw;
-            let v = i32::from(raw);
-            let c = &mut plane_counts[BAND[i]][ctx];
-            if !skip {
-                c[0][1] += 1;
-            }
-            if v == 0 {
-                c[1][0] += 1;
-                skip = true;
-                ctx = 0;
-                continue;
-            }
-            skip = false;
-            c[1][1] += 1;
-            let n = v.abs();
-            if n == 1 {
-                c[2][0] += 1;
-                ctx = 1;
-                continue;
-            }
-            c[2][1] += 1;
-            if n <= 4 {
-                c[3][0] += 1;
-                if n == 2 {
-                    c[4][0] += 1;
-                } else {
-                    c[4][1] += 1;
-                    c[5][usize::from(n == 4)] += 1;
-                }
-            } else {
-                c[3][1] += 1;
-                if n < 11 {
-                    c[6][0] += 1;
-                    c[7][usize::from(n >= 7)] += 1;
-                } else if n < 35 {
-                    c[6][1] += 1;
-                    c[8][0] += 1;
-                    c[9][usize::from(n >= 19)] += 1;
-                } else {
-                    c[6][1] += 1;
-                    c[8][1] += 1;
-                    c[10][usize::from(n >= 67)] += 1;
-                }
-            }
-            ctx = 2;
+            let n = usize::from(raw.unsigned_abs()).min(CLASS.len() - 1);
+            // The masks change nothing. They spare the bounds checks.
+            counts[i][state & 3][usize::from(CLASS[n]) & 15] += 1;
+            state = if n == 0 { AFTER_ZERO } else { n.min(2) };
         }
         if end < 16 {
-            plane_counts[BAND[end]][ctx][0][0] += 1;
+            counts[end][state & 3][END] += 1;
         }
         end
+    }
+
+    fn decisions(&self) -> Decisions {
+        let mut decisions = [[[[[0; 2]; 11]; 3]; 8]; 4];
+        for (plane, positions) in decisions.iter_mut().zip(&self.0) {
+            for (i, states) in positions.iter().enumerate() {
+                for (state, n) in states.iter().enumerate() {
+                    let nodes = &mut plane[BAND[i]][if state == AFTER_ZERO { 0 } else { state }];
+                    let mut add = |node: usize, no: Range<usize>, yes: Range<usize>| {
+                        nodes[node][0] += n[no].iter().sum::<u32>();
+                        nodes[node][1] += n[yes].iter().sum::<u32>();
+                    };
+                    // The ranges are the classes on each side of the decision.
+                    if state != AFTER_ZERO {
+                        add(0, END..END + 1, 0..END);
+                    }
+                    add(1, 0..1, 1..END);
+                    add(2, 1..2, 2..END);
+                    add(3, 2..5, 5..END);
+                    add(4, 2..3, 3..5);
+                    add(5, 3..4, 4..5);
+                    add(6, 5..7, 7..END);
+                    add(7, 5..6, 6..7);
+                    add(8, 7..9, 9..END);
+                    add(9, 7..8, 8..9);
+                    add(10, 9..10, 10..END);
+                }
+            }
+        }
+        decisions
     }
 }
 
@@ -852,18 +870,15 @@ fn cost([no, yes]: [u32; 2], prob: u8) -> u64 {
 }
 
 impl Counts {
-    pub fn new() -> Self {
-        Self([[[[[0; 2]; 11]; 3]; 8]; 4])
-    }
-
     /// Write the probabilities that save more than their eight bits, and return the table in use.
     pub fn write_probs(&self, header: &mut Writer) -> Result<Probs, Error> {
+        let decisions = self.decisions();
         let mut probs = DEFAULT;
         for (i, plane) in probs.iter_mut().enumerate() {
             for (j, band) in plane.iter_mut().enumerate() {
                 for (k, nodes) in band.iter_mut().enumerate() {
                     for (l, prob) in nodes.iter_mut().enumerate() {
-                        let count = self.0[i][j][k][l];
+                        let count = decisions[i][j][k][l];
                         let update = UPDATES[i][j][k][l];
                         let best = probability(count);
                         let flag = |bit: bool| cost([u32::from(!bit), u32::from(bit)], update);
@@ -917,6 +932,97 @@ mod tests {
             assert_eq!(&writer.data[3..], &19u64.to_be_bytes()[8 - bytes..]);
             assert_eq!((writer.low, writer.bits), (7, 3));
         }
+    }
+
+    // Follow the decisions of a block one by one, as TokenWriter does.
+    fn count_decisions(counts: &mut Decisions, plane: usize, mut ctx: usize, coeff: &Levels) {
+        let start = usize::from(plane == 0);
+        let end = (start..16).rev().find(|&i| coeff[ZIGZAG[i]] != 0).map_or(start, |i| i + 1);
+        let mut skip = false;
+        for i in start..end {
+            let v = i32::from(coeff[ZIGZAG[i]]);
+            let c = &mut counts[plane][BAND[i]][ctx];
+            if !skip {
+                c[0][1] += 1;
+            }
+            if v == 0 {
+                c[1][0] += 1;
+                skip = true;
+                ctx = 0;
+                continue;
+            }
+            skip = false;
+            c[1][1] += 1;
+            let n = v.abs();
+            if n == 1 {
+                c[2][0] += 1;
+                ctx = 1;
+                continue;
+            }
+            c[2][1] += 1;
+            if n <= 4 {
+                c[3][0] += 1;
+                if n == 2 {
+                    c[4][0] += 1;
+                } else {
+                    c[4][1] += 1;
+                    c[5][usize::from(n == 4)] += 1;
+                }
+            } else {
+                c[3][1] += 1;
+                if n < 11 {
+                    c[6][0] += 1;
+                    c[7][usize::from(n >= 7)] += 1;
+                } else if n < 35 {
+                    c[6][1] += 1;
+                    c[8][0] += 1;
+                    c[9][usize::from(n >= 19)] += 1;
+                } else {
+                    c[6][1] += 1;
+                    c[8][1] += 1;
+                    c[10][usize::from(n >= 67)] += 1;
+                }
+            }
+            ctx = 2;
+        }
+        if end < 16 {
+            counts[plane][BAND[end]][ctx][0][0] += 1;
+        }
+    }
+
+    #[test]
+    fn level_classes_give_the_decisions_of_each_level() {
+        let mut counts = Counts::new();
+        let mut expected = [[[[[0; 2]; 11]; 3]; 8]; 4];
+        let mut seed = 37u32;
+        let mut random = |n: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) % n
+        };
+        for case in 0..60_000 {
+            let (plane, ctx) = (case % 4, random(3) as usize);
+            let (length, bits) = (random(17) as usize, random(12));
+            let mut block = [0; 16];
+            for &i in &ZIGZAG[..length] {
+                block[i] = random(1 << bits) as i16 * if random(2) == 0 { 1 } else { -1 };
+            }
+            if plane == 0 {
+                block[0] = 0;
+            }
+            let mut stored = [0; 16];
+            let end = counts.block_into(plane, ctx, &block, &mut stored);
+            count_decisions(&mut expected, plane, ctx, &block);
+
+            let start = usize::from(plane == 0);
+            let mut restored = [0; 16];
+            for i in start..end {
+                restored[ZIGZAG[i]] = stored[i - start];
+            }
+            assert_eq!(restored, block);
+            assert!(end == 0 || block[ZIGZAG[end - 1]] != 0);
+        }
+        assert_eq!(counts.decisions(), expected);
+        assert!(expected[..3].iter().flatten().flatten().flatten().flatten().filter(|&&n| n > 0).count() > 500);
     }
 
     #[test]

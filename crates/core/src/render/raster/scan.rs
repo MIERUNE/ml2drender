@@ -340,7 +340,7 @@ impl Scan {
         f: &mut impl FnMut(usize, usize, usize, usize),
     ) -> bool {
         let [a, b, c, d, ..] = p else { return false };
-        // simple_ring_outline emits either orientation in vertex order.
+        // convex_ring_outline emits either orientation in vertex order.
         let (b, d) = match outline {
             [[0, 1], [1, 2], [2, 3], [3, 0]] => (b, d),
             [[1, 0], [2, 1], [3, 2], [0, 3]] => (d, b),
@@ -803,8 +803,37 @@ pub(super) fn line_solid(
     if min_m > min_hi as f64 + shift || max_m <= min_lo as f64 + shift {
         return;
     }
-    let inv_dm = 1.0 / (major_b - major_a);
     let w = t.w;
+    if minor_d == 0.0 && (major_b - major_a).abs() > 1e-300 {
+        let boundary = minor_a.ceil();
+        let edge = (boundary - shift) as usize;
+        if edge <= min_lo || edge > min_hi {
+            return;
+        }
+        let j = edge - 1;
+        let d = (boundary - 0.5 - minor_a).abs() as f32;
+        let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
+        let cb = blender.prepare(alpha);
+        if x_major {
+            let row_base = j * w;
+            for i in start..end {
+                let index = row_base + i;
+                if visible(t, index, i, j) {
+                    t.px[index] = cb.blend(t.px[index]);
+                }
+            }
+        } else {
+            let mut index = start * w + j;
+            for i in start..end {
+                if visible(t, index, j, i) {
+                    t.px[index] = cb.blend(t.px[index]);
+                }
+                index += w;
+            }
+        }
+        return;
+    }
+    let inv_dm = 1.0 / (major_b - major_a);
     for i in start..end {
         let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
         let boundary = cur.ceil();

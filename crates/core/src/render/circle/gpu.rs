@@ -26,15 +26,13 @@ const POINT: u32 = 1 << 31;
 
 /// How far a circle reaches, its soft edge, and where its stroke starts, for the shader.
 pub(in crate::render) fn disk([radius, stroke_width, blur]: [f64; 3], pixel_ratio: f64) -> Shade {
-    let [radius, stroke_width, blur] = [radius, stroke_width, blur].map(|v| v as f32);
-    let total = radius + stroke_width;
-    let size = (f64::from(total) * pixel_ratio) as f32;
+    let d = CircleDisk::new(radius as f32, stroke_width as f32, blur as f32, pixel_ratio);
+    let size = d.size as f32;
     // Without an extent the rest may not be a number.
     if !(size > 0. && size.is_finite()) {
         return [if size < 0. { size } else { 0. }, 0., 0., 0.];
     }
-    let edge = if stroke_width < 0.01 { -1. } else { radius / total };
-    [size, (1. / pixel_ratio as f32 / total).max(blur), edge, 0.]
+    [size, d.blur, d.edge, 0.]
 }
 
 /// Whether circles must be placed in pixels: a tile's own buffer cannot interleave
