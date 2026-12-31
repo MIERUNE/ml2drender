@@ -219,7 +219,7 @@ pub(super) fn field(
     // The scale of the map changes with the latitude. Small steps keep the cells while a view moves.
     let m_per_cell = ((m_per_px * grid.scale).log2() * 1024.).round() / 1024.;
     let m_per_cell = m_per_cell.exp2();
-    let casts = light.shadow_intensity > 0. && light.tan_polar > 1e-4;
+    let casts = light.casts_shadows();
     let mut shapes = collect(layer, ctx, tiles, buildings, &grid, m_per_cell);
     let max_height = shapes.shapes.iter().fold(0f32, |v, s| v.max(s.height));
     if max_height <= 0. {
@@ -485,7 +485,7 @@ fn build(
     left: i64,
     [y0, y1]: [i64; 2],
 ) -> Strip {
-    let casts = light.shadow_intensity > 0. && light.tan_polar > 1e-4;
+    let casts = light.casts_shadows();
     let elevated = indices.iter().any(|&i| shapes[i].base > 0.01 && shapes[i].height > shapes[i].base);
     let width = (1usize << field.shift) + 1;
     // One more cell on each side continues the ground below buildings.
@@ -553,9 +553,9 @@ fn build(
         y0,
         y1,
         width,
-        solid: vec![0; cells],
+        solid: if casts { vec![0; cells] } else { Vec::new() },
         rays: None,
-        dark: if rays.is_none() { vec![0; cells] } else { Vec::new() },
+        dark: if uniform { vec![0; cells] } else { Vec::new() },
         band: if bands { vec![[0; 2]; cells] } else { Vec::new() },
         ground: vec![[0; 2]; cells],
         causes: Vec::new(),
@@ -566,12 +566,11 @@ fn build(
     let pack = |v: f32| ((v * steps) as i32).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
     let byte = |v: f32| (v * 255. + 0.5) as i32 as u8;
     let shadow = |v: f32| byte(((v - 0.05) / drop).clamp(0., 1.) * alpha);
-    let mut dark = vec![LIT; w];
+    let mut dark = if uniform { vec![LIT; w] } else { Vec::new() };
     let mut band = if bands { vec![[LIT; 2]; w] } else { Vec::new() };
     let mut raised = vec![None; band.len()];
     // The rows above, at and below the one whose ground is stored.
     let mut around_row: [Ground; 3] = std::array::from_fn(|_| Ground::new(w));
-    let mut edges = vec![0; width];
     for y in 0..h {
         let row = &mut solid[y * w..(y + 1) * w];
         let below = &mut around_row[2];
@@ -609,7 +608,7 @@ fn build(
                 *a = byte(v);
             }
         }
-        if y >= before && y < h - side {
+        if casts && y >= before && y < h - side {
             let i = (y - before) * width;
             for (to, &v) in out.solid[i..i + width].iter_mut().zip(&row[side..]) {
                 *to = pack(v);
@@ -626,7 +625,7 @@ fn build(
         // The ground of the row before, now that all its neighbors are known.
         if y > before && y <= h - side {
             let i = (y - 1 - before) * width;
-            continue_ground(&around_row, side, &mut edges, &mut out.ground[i..i + width]);
+            continue_ground(&around_row, side, &mut out.ground[i..i + width]);
         }
         around_row.rotate_left(1);
         if uniform {
@@ -726,35 +725,49 @@ impl Ground {
 }
 
 /// Store the middle row. Below the edge of a building the ground is the mean of the open cells around.
-/// Deeper inside nothing reads it. `edges` is scratch space.
-fn continue_ground(rows: &[Ground; 3], side: usize, edges: &mut [u8], out: &mut [[u8; 2]]) {
+/// Deeper inside nothing reads it.
+fn continue_ground(rows: &[Ground; 3], side: usize, out: &mut [[u8; 2]]) {
     let [above, row, below] = rows;
     let width = out.len();
     for ((to, &shadow), &ambient) in out.iter_mut().zip(&row.shadow[side..]).zip(&row.ambient[side..]) {
         *to = [shadow, ambient];
     }
-    let (left, middle, right) = (&row.open[side - 1..], &row.open[side..], &row.open[side + 1..]);
-    let beside = left[..width].iter().zip(&right[..width]).zip(&above.open[side..]).zip(&below.open[side..]);
-    for ((edge, &open), (((a, b), c), d)) in edges.iter_mut().zip(middle).zip(beside) {
-        *edge = (a | b | c | d) & (open ^ 1);
-    }
-    for (start, group) in (0..).step_by(16).zip(edges.chunks(16)) {
-        if group.iter().fold(0, |all, e| all | e) == 0 {
-            continue;
-        }
-        for (x, _) in (start..).zip(group).filter(|(_, edge)| **edge != 0) {
-            let (mut sum, mut count) = ([0u32; 2], 0);
-            for row in rows {
-                for x in x + side - 1..=x + side + 1 {
-                    if row.open[x] != 0 {
-                        sum = [sum[0] + u32::from(row.shadow[x]), sum[1] + u32::from(row.ambient[x])];
-                        count += 1;
-                    }
+    let mut extend = |x: usize| {
+        let (mut sum, mut count) = ([0u32; 2], 0);
+        for row in rows {
+            for x in x + side - 1..=x + side + 1 {
+                if row.open[x] != 0 {
+                    sum = [sum[0] + u32::from(row.shadow[x]), sum[1] + u32::from(row.ambient[x])];
+                    count += 1;
                 }
             }
-            // An edge has an open cell beside it.
-            out[x] = sum.map(|s| ((s + count / 2) / count) as u8);
         }
+        // An edge has an open cell beside it.
+        out[x] = sum.map(|s| ((s + count / 2) / count) as u8);
+    };
+    // Open flags are 0 or 1. A neighbor can exceed the center only at an inner edge.
+    let mut x = 0;
+    #[cfg(simd)]
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        use fearless_simd::{prelude::*, u8x16};
+        let load = |r: &Ground, i: usize| u8x16::from_slice(simd, &r.open[i..i + 16]);
+        while x + 16 <= width {
+            let i = x + side;
+            let beside = load(row, i - 1) | load(row, i + 1) | load(above, i) | load(below, i);
+            let mut edges = beside.simd_gt(load(row, i)).to_bitmask() as u32;
+            while edges != 0 {
+                extend(x + edges.trailing_zeros() as usize);
+                edges &= edges - 1;
+            }
+            x += 16;
+        }
+    });
+    while x < width {
+        let i = x + side;
+        if (row.open[i - 1] | row.open[i + 1] | above.open[i] | below.open[i]) > row.open[i] {
+            extend(x);
+        }
+        x += 1;
     }
 }
 
@@ -789,9 +802,21 @@ impl Field {
         let [x, y] = grid.at(p).map(|v| v - 0.5);
         let (left, upper) = (x.floor(), y.floor());
         let Some((strip, i)) = self.cell(left as i64, upper as i64) else { return 0. };
-        let (fx, fy) = ((x - left) as f32, (y - upper) as f32);
         let steps = 1. / self.step;
         let (height, near, drop) = (z * steps, 0.05 * steps, self.drop * steps);
+        if strip.rays.is_none() && strip.band.is_empty() {
+            // The strip includes one extra column for the right-hand samples.
+            // Compare in packed units before computing any bilinear weights.
+            let &[a, b] = strip.dark[i..].first_chunk::<2>().unwrap();
+            let &[c, d] = strip.dark[i + strip.width..].first_chunk::<2>().unwrap();
+            if f32::from(a.max(b).max(c.max(d))) - height - near <= 0. {
+                return 0.;
+            }
+            if f32::from(a.min(b).min(c.min(d))) - height - near >= drop {
+                return self.opacity.unwrap_or(1.);
+            }
+        }
+        let (fx, fy) = ((x - left) as f32, (y - upper) as f32);
         let taps = [i, i + 1, i + strip.width, i + strip.width + 1];
         let weights = [(1. - fx) * (1. - fy), fx * (1. - fy), (1. - fx) * fy, fx * fy];
         let ceiling = height + near + 1.;
@@ -803,15 +828,6 @@ impl Field {
             });
         }
         let alpha = self.opacity.unwrap_or(1.);
-        if strip.band.is_empty() {
-            let heights = taps.map(|j| f32::from(strip.dark[j]) - height - near);
-            if heights.iter().all(|&v| v <= 0.) {
-                return 0.;
-            }
-            if heights.iter().all(|&v| v >= drop) {
-                return alpha;
-            }
-        }
         let scale = 1. / drop;
         alpha
             * strip.interpolate(taps, weights, ceiling, |j| {
@@ -940,6 +956,31 @@ impl Kept {
 mod tests {
     use super::*;
     use crate::render::extrusion::RoofShape;
+
+    #[test]
+    fn ground_edges_match_individual_cells_across_simd_boundaries() {
+        for width in [1, 15, 16, 17, 31, 32, 65, 513] {
+            for side in [1, 7] {
+                let w = width + 2 * side;
+                let mut rows = std::array::from_fn(|_| Ground::new(w));
+                for (y, row) in rows.iter_mut().enumerate() {
+                    for x in 0..w {
+                        row.shadow[x] = (x * 31 + y * 17) as u8;
+                        row.ambient[x] = (x * 7 + y * 41) as u8;
+                        row.open[x] = u8::from((x + y * 3) % 23 < 6 || (x + y) % 11 == 0);
+                    }
+                }
+                let mut out = vec![[0; 2]; width];
+                continue_ground(&rows, side, &mut out);
+                for (x, &pixel) in out.iter().enumerate() {
+                    // One output cell always takes the scalar tail.
+                    let mut expected = [[0; 2]];
+                    continue_ground(&rows, side + x, &mut expected);
+                    assert_eq!(pixel, expected[0], "{width} cells, {side} padding, column {x}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn heights_in_shadow_match_rays_through_a_building_and_a_bridge() {

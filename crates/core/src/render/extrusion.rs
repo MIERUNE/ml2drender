@@ -331,7 +331,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         if opacity == Some(0.) {
             return;
         }
-        let field = (ao_radius_px > 0.0 || light.shadow_intensity > 0.0).then(|| {
+        let field = (ao_radius_px > 0.0 || light.casts_shadows()).then(|| {
             let ao =
                 field::Ao { intensity: if ao_radius_px > 0.0 { ao_intensity } else { 0.0 }, radius_m: ao_radius_m };
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
@@ -342,7 +342,8 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             })
         });
         let field = field.flatten();
-        let seen = field.as_ref().map(|(f, g)| (f, g));
+        // Ground AO alone needs the field only for the ground pass.
+        let seen = field.as_ref().filter(|_| light.casts_shadows()).map(|(f, g)| (f, g));
         // Opaque buildings leave less ground to darken.
         let opaque = opacity == Some(1.);
         if opaque {
@@ -446,7 +447,7 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     // Cap the border before adding it to window coordinates. The radius
     // itself still controls the falloff, even when it exceeds usize::MAX.
     let ao_pad = (ao_radius_px.ceil() as usize).min(MAX_PAD_PX);
-    let shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4 && max_height_m > 0.0;
+    let shadows = light.casts_shadows() && max_height_m > 0.0;
     let shadow_reach =
         if shadows { ((f64::from(max_height_m) / m_per_px) * light.tan_polar).ceil() as usize } else { 0 };
     let sun_x = -light.shadow_xy[0];

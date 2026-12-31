@@ -69,3 +69,29 @@ The final comparison against `df450726` used two batches with alternating build 
 | Same at 60 degrees | 8 | 20.988 | 22.987 |
 
 All twelve opaque scene checksums matched. Timings varied between batches, even for the unchanged ground. The opaque shadow scenes were slower in both batches. The two-height SIMD sweep reduces the cost of the new tile calculation, but these measurements show a remaining performance regression against the original renderer.
+
+## Reducing the cost of opaque shadows
+
+The CPU renderer reuses the sunlit and fully shaded colors of each planar roof facet. For grounded buildings of uniform opacity it compares the highest and lowest of four packed shadow samples with the receiver before computing interpolation weights. The ground pass checks 16 cells at a time for building edges and averages open neighbors only at those edges. With ground AO alone, it skips storing the two 16-bit height arrays used for roof and wall shadows.
+
+This comparison uses the same 132 buildings and the release example above on macOS arm64. Each angle uses all six orders of three builds, with one warm-up and 21 timed frames per run. Times are medians of the six run medians in thread CPU milliseconds. Pitched snapshots still rebuild the shadow field on every frame.
+
+| Scene | Pitch | Before weighting (`df450726`) | Weighted (`cf5e87ca`) | Optimized | Change from weighted |
+|---|---:|---:|---:|---:|---:|
+| `shadows` | 0° | 6.198 | 7.181 | 4.684 | -34.8% |
+| `shadows` | 50° | 20.830 | 22.162 | 19.435 | -12.3% |
+| `shadows` | 60° | 23.974 | 25.455 | 22.627 | -11.1% |
+| `profiles` | 0° | 7.990 | 8.742 | 5.674 | -35.1% |
+| `profiles` | 50° | 23.792 | 25.410 | 22.835 | -10.1% |
+| `profiles` | 60° | 26.516 | 29.464 | 25.816 | -12.4% |
+| `buildings` | 0° | 2.506 | 1.918 | 1.653 | -13.8% |
+| `buildings` | 50° | 6.123 | 6.029 | 5.536 | -8.2% |
+| `buildings` | 60° | 7.556 | 7.487 | 6.619 | -11.6% |
+| `ground` | 0° | 0.560 | 0.339 | 0.333 | -1.8% |
+| `ground` | 50° | 2.320 | 2.294 | 2.463 | +7.4% |
+| `ground` | 60° | 2.893 | 2.977 | 2.875 | -3.4% |
+| `tile-opacity` | 0° | 4.357 | 5.121 | 4.949 | -3.4% |
+
+For both shadow scenes (`shadows` and `profiles`), the optimized renderer beat `cf5e87ca` in all six runs at every angle. The unchanged ground pass varied by up to 7.4% between those two builds. The orthographic `tile-opacity` scene uses a separate rendering path. It still took 13.6% longer than the version that gave translucent buildings full-strength shadows.
+
+All 13 RGBA checksums matched `cf5e87ca`, including `5446012d94fb0a3e` for `tile-opacity`. The example's PNG output also matched byte for byte at 0°, 1°, 15°, 30°, 37.5°, 45°, 50°, 55° and 60°.

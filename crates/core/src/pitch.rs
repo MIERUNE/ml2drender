@@ -310,6 +310,34 @@ mod tests {
     }
 
     #[test]
+    fn ground_ao_without_cast_shadows_only_darkens_the_ground() {
+        let mut style = town(vec![block(0., 36., "#deb887")]);
+        style["light"] = json!({"position":[1.5,245.,52.],"shadow-intensity":0.});
+        style["layers"][0]["layout"] = json!({"fill-extrusion-roof-shape":"gabled"});
+        style["layers"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!({"id":"bg","type":"background","paint":{"background-color":"#fff"}}));
+        for angle in [0., 50.] {
+            let paint = &mut style["layers"][1]["paint"];
+            paint["fill-extrusion-ambient-occlusion-ground-radius"] = json!(8);
+            paint["fill-extrusion-ambient-occlusion-ground-intensity"] = json!(0.);
+            let plain = render(&style, view(), angle);
+            style["layers"][1]["paint"]["fill-extrusion-ambient-occlusion-ground-intensity"] = json!(0.8);
+            let shaded = render(&style, view(), angle);
+            let mut changed = 0;
+            for (&a, &b) in plain.as_chunks::<4>().0.iter().zip(shaded.as_chunks::<4>().0) {
+                if a != b {
+                    assert_eq!(a, [255; 4]);
+                    assert!(b[0] < 255 && b[3] == 255);
+                    changed += 1;
+                }
+            }
+            assert!(changed > 0, "pitch {angle}");
+        }
+    }
+
+    #[test]
     fn straight_down_uses_the_existing_renderer() {
         let style = town(vec![block(50., 45., "red")]);
         for v in [view(), View { tiled: true, ..view() }] {

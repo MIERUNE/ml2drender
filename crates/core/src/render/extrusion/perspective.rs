@@ -258,6 +258,13 @@ pub(super) fn draw(
                         Some(r) if !r.curved() => Some(slope(r.at(middle, m_per_px).1)),
                         Some(_) => None,
                     };
+                    // A planar facet has one normal. Most pixels are either fully lit or fully shaded.
+                    let lit = plain.map(|(facing, _)| {
+                        if facing == up { sunlit } else { round(light.surface(building.roof, facing, 1., 0.)) }
+                    });
+                    let shadows = shadows.filter(|_| plain.is_none_or(|(facing, _)| facing > 0.));
+                    let shaded =
+                        shadows.and(plain).map(|(facing, _)| round(light.surface(building.roof, facing, 1., 1.)));
                     let corner = |p: Point| {
                         let h = roof.as_ref().map_or(building.height, |r| r.height(p));
                         [p[0], p[1], h * px_per_m, 0.]
@@ -279,14 +286,24 @@ pub(super) fn draw(
                                     let cx = x as f64 + 0.5;
                                     let q = (depth[0] * cx + depth[1] * cy + depth[2]).clamp(range[0], range[1]);
                                     canvas.put(x, y, q as f32, || {
-                                        if roof.is_none() && shadows.is_none() {
-                                            return sunlit;
+                                        if let Some(rgb) = lit.filter(|_| shadows.is_none()) {
+                                            return rgb;
                                         }
                                         let (p, height) = lens.position([cx, cy], 1. / q);
                                         let (facing, lift) =
                                             plain.unwrap_or_else(|| slope(roof.as_ref().unwrap().at(p, m_per_px).1));
                                         let z = height / px_per_m;
                                         let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32 + lift));
+                                        if shadow == 0.
+                                            && let Some(rgb) = lit
+                                        {
+                                            return rgb;
+                                        }
+                                        if shadow == 1.
+                                            && let Some(rgb) = shaded
+                                        {
+                                            return rgb;
+                                        }
                                         round(light.surface(building.roof, facing, 1., shadow))
                                     });
                                 }

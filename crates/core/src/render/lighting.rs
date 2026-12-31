@@ -96,6 +96,11 @@ impl LightParams {
         }
     }
 
+    /// Near-vertical light casts no measurable horizontal shadow.
+    pub(super) fn casts_shadows(&self) -> bool {
+        self.shadow_intensity > 0. && self.tan_polar > 1e-4
+    }
+
     /// Shade a surface with unit normal `n` and shadow occlusion `shadow` in `[0, 1]`.
     #[inline]
     pub(super) fn shade_roof(&self, base_rgb: [u8; 3], n: [f32; 3], shadow: f32) -> [u8; 3] {
