@@ -1536,7 +1536,7 @@ impl Renderer {
             let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
             if *layer.layer_type() == LayerType::Background
                 || !layer_traits::traits(layer.layer_type()).drawn
-                || (layer.layer_type() == &LayerType::FillExtrusion && self.active_warp().is_some())
+                || (layer.layer_type() == &LayerType::FillExtrusion && self.active_warp().is_some_and(|w| w.is_globe()))
                 || seen.contains(id)
                 || html.trim().is_empty()
                 || layer.is_hidden(&ctx)

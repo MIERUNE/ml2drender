@@ -476,9 +476,45 @@ impl RoofFrame {
 /// Meters per physical pixel at the viewport center.
 fn meters_per_pixel(ctx: &Ctx) -> f64 {
     let t = ctx.transform;
+    if let Some(warp) = t.warp() {
+        return warp.meters_per_pixel().unwrap_or(f64::NAN);
+    }
     let lat_deg = mercator_lat(t.center[1] / t.world_size);
     let cos_lat = lat_deg.to_radians().cos().max(1e-3);
     (EARTH_CIRCUMFERENCE_M * cos_lat) / (t.world_size * t.pixel_ratio)
+}
+
+/// Tile units to coordinates of the CRS of a projected output, moved by `fill-extrusion-translate`.
+fn tile_to_crs<'a>(ctx: &'a Ctx, tile: &super::RenderTile, tr: [f64; 2]) -> Option<impl Fn([f64; 2]) -> [f64; 2] + 'a> {
+    let warp = ctx.transform.warp()?;
+    // Where a fill draws the same point.
+    let (project, ..) = ctx.tile_to_crs(tile, super::Granularity::Fill)?;
+    let (to_world, size) = (ctx.tile_to_world(tile), ctx.transform.world_size);
+    Some(move |p| {
+        if tr == [0.; 2] {
+            return project(p);
+        }
+        let w = to_world(p);
+        warp.world_to_crs([(w[0] + tr[0]) / size, (w[1] + tr[1]) / size])
+    })
+}
+
+/// Tile units to output pixels, moved by `fill-extrusion-translate`.
+fn tile_to_screen<'a>(layer: &Layer, ctx: &'a Ctx, tile: &super::RenderTile) -> impl Fn([f64; 2]) -> [f64; 2] + 'a {
+    let tr = ctx.translate(layer, "fill-extrusion", tile);
+    let (to_world, to_crs) = (ctx.tile_to_world(tile), tile_to_crs(ctx, tile, tr));
+    move |p| {
+        if let (Some(warp), Some(to_crs)) = (ctx.transform.warp(), &to_crs) {
+            return warp.crs_to_screen(to_crs(p));
+        }
+        let w = to_world(p);
+        ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
+    }
+}
+
+/// Whether a projected output has no place for some of the points.
+fn off_map(ctx: &Ctx, points: &[[f64; 2]]) -> bool {
+    ctx.transform.is_projected() && points.iter().flatten().any(|v| !v.is_finite())
 }
 
 fn clockwise(ring: &[[f64; 2]]) -> bool {
@@ -513,9 +549,19 @@ struct Raised {
 }
 
 impl Raised {
-    fn new(b: &Building) -> Self {
+    /// `at` is a point of the footprint in tile units.
+    fn new(b: &Building, ctx: &Ctx, tile: &super::RenderTile, at: [f64; 2]) -> Self {
+        // Up in a projected output is the y axis of its CRS, not north.
+        let north = |deg: f64| {
+            let turn = ctx.transform.warp().map_or(0., |warp| {
+                let project = Ctx::tile_projector(warp, tile);
+                let (a, b) = (project(at), project([at[0], at[1] - 16.]));
+                (b[0] - a[0]).atan2(b[1] - a[1]).to_degrees()
+            });
+            if turn.is_finite() { deg + turn } else { deg }
+        };
         let (height, base) = (b.height as f32, b.base as f32);
-        Self { shape: b.shape, height, base, roof_height: b.roof_height, direction: b.roof_direction }
+        Self { shape: b.shape, height, base, roof_height: b.roof_height, direction: b.roof_direction.map(north) }
     }
 
     /// The frame over `outer` in output pixels, the height of the eaves, and the radial faces.
@@ -540,7 +586,7 @@ impl Raised {
 /// Draw a `fill-extrusion` layer at `pitch` 0 with ground AO and directional shadows. Map tiles look at
 /// every roof from straight above, so that separate tiles meet. Other views have a `perspective`.
 pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], perspective: bool) {
-    if ctx.transform.is_projected() || tiles.is_empty() {
+    if ctx.transform.warp().is_some_and(|w| w.is_globe()) || tiles.is_empty() {
         return;
     }
     let dummy = super::dummy_tile();
@@ -554,6 +600,9 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
 
     let light = LightParams::eval(ctx.light, ctx);
     let m_per_px = meters_per_pixel(ctx);
+    if !m_per_px.is_finite() {
+        return;
+    }
     let ao_radius_px = if ao_intensity > 0.0 && ao_radius_m > 0.0 { (ao_radius_m / m_per_px) as f32 } else { 0.0 };
 
     let [cx0, cy0, cx1, cy1] = target.clip;
@@ -617,23 +666,26 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let mut any_elevated = false;
     let mut faces = Vec::new();
     let mut screen = Vec::new();
+    let mut placed = None;
     Buildings::new(layer, ctx, tiles).visit(|i, building| {
         if !building.is_area() {
             return;
         }
         let tile = &tiles[i].tile;
-        let tr = ctx.translate(layer, "fill-extrusion", tile);
-        let to_world = ctx.tile_to_world(tile);
+        if placed.as_ref().is_none_or(|&(of, _)| of != i) {
+            placed = Some((i, tile_to_screen(layer, ctx, tile)));
+        }
+        let Some((_, to_screen)) = &placed else { return };
         let (height, base) = (building.height as f32, building.base as f32);
         for footprint in building.footprints() {
             if footprint.triangles.is_empty() || repeated(tiles, i, &footprint.points[..footprint.ring_lens[0]]) {
                 continue;
             }
             screen.clear();
-            screen.extend(footprint.points.iter().map(|&p| {
-                let w = to_world(p);
-                ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
-            }));
+            screen.extend(footprint.points.iter().map(|&p| to_screen(p)));
+            if off_map(ctx, &screen) {
+                continue;
+            }
             let outer = &screen[..footprint.ring_lens[0]];
             let (mut min_x, mut min_y, mut max_x, mut max_y) =
                 (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -648,11 +700,12 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             }
             any_elevated |= base > 0.01 && height > base;
             max_height_m = max_height_m.max(height);
-            let (frame, eaves, radial) = Raised::new(building).over(outer, ctx.transform.bearing_deg, m_per_px);
-            let first = faces.len();
+            let (frame, eaves, radial) =
+                Raised::new(building, ctx, tile, footprint.points[0]).over(outer, ctx.transform.bearing_deg, m_per_px);
+            let start = faces.len();
             append_faces(&mut faces, &screen, footprint.triangles.as_chunks::<3>().0);
             shapes.push(FeatureShape {
-                faces: first..faces.len(),
+                faces: start..faces.len(),
                 bbox: [min_x, min_y, max_x, max_y],
                 height,
                 base,
@@ -3856,6 +3909,7 @@ fn smooth4<S: fearless_simd::Simd>(simd: S, raw: &[f32], height: &[f32], w: usiz
 mod tests {
     use super::{RadialFootprint, RoofFrame, RoofShape, perspective, uses_radial_wedges};
     use crate::{Renderer, View};
+    use crate::{projection::test_crs, reproject::ProjectedView};
     use serde_json::json;
 
     #[test]
@@ -5365,5 +5419,111 @@ mod tests {
             let v = RoofFrame::compute(&turned, None).v;
             assert!(v[0] * c + v[1] * s < -0.999, "{deg}: {v:?}");
         }
+    }
+
+    fn projected(method: &str, params: &[(&str, f64)], [x, y]: [f64; 2], units: f64, bearing: f64) -> ProjectedView {
+        let half = units * 128.;
+        ProjectedView {
+            projjson: test_crs::projected(method, test_crs::WGS84, params),
+            bbox: [x - half, y - half, x + half, y + half],
+            bearing,
+            width: 256,
+            height: 256,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        }
+    }
+
+    fn render_projected(style: &serde_json::Value, view: &ProjectedView) -> Vec<u8> {
+        let mut r = Renderer::new(&style.to_string(), camera_view([0.0, 0.0], 0.0)).unwrap();
+        r.set_projected_view(view).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap()
+    }
+
+    /// How many of 1000 pixels differ by more than `by`.
+    fn differing(a: &[u8], b: &[u8], by: u8) -> usize {
+        let (a, b) = (a.as_chunks::<4>().0, b.as_chunks::<4>().0);
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > by)).count() * 1000 / a.len()
+    }
+
+    #[test]
+    fn buildings_of_a_transverse_mercator_far_from_its_meridian_only_turn() {
+        // The projection keeps angles, and turns north by more than 8 degrees here.
+        let (lng, lat) = (10., 60.);
+        let house = |x: f64, y: f64, h: f64, deg: f64| {
+            let f = rect_feature(lng + x, lat + y, lng + x + 0.0008, lat + y + 0.0003, json!({"h": h, "c": "#cba"}));
+            let mut f = f;
+            f["properties"]["d"] = json!(deg);
+            f
+        };
+        let mut style = blocks(
+            vec![house(-0.0014, 0.0002, 30., 0.), house(0.0004, 0.0001, 12., 90.), house(-0.0004, -0.0006, 20., 40.)],
+            json!({"fill-extrusion-ambient-occlusion-ground-intensity": 0.7,
+                "fill-extrusion-ambient-occlusion-ground-radius": 9}),
+        );
+        style["layers"][1]["layout"] =
+            json!({"fill-extrusion-roof-shape": "gabled", "fill-extrusion-roof-direction": ["get", "d"]});
+        style["light"] = json!({"anchor": "viewport", "position": [1.15, 220, 50], "shadow-intensity": 0.8});
+        let params = [("Scale factor at natural origin", 1.)];
+        let crs =
+            crate::projection::Projection::parse(&test_crs::projected("Transverse Mercator", test_crs::WGS84, &params));
+        let crs = crs.unwrap();
+        let ([x, y], north) = (crs.forward(lng, lat), crs.forward(lng, lat + 0.001));
+        let turn = (north[0] - x).atan2(north[1] - y).to_degrees();
+        assert!(turn.abs() > 8., "{turn}");
+        // The scale of Web Mercator there, against that of the ellipsoid.
+        let apart = (north[0] - x).hypot(north[1] - y) / 0.001;
+        let mercator_apart = |v: f64| (crate::tile::mercator_y(v) - crate::tile::mercator_y(v + 0.001)) / 0.001;
+        let units = apart / mercator_apart(lat) / (512. * 16.5f64.exp2());
+        let picture = render_projected(&style, &projected("Transverse Mercator", &params, [x, y], units, turn));
+        let mercator = render_geojson(style, View { ..camera_view([lng, lat], 0.0) });
+        let share = differing(&picture, &mercator, 12);
+        assert!(share <= 15, "{share} of 1000 pixels");
+    }
+
+    #[test]
+    fn projected_tiles_join() {
+        let params = [("Longitude of natural origin", -2.), ("Scale factor at natural origin", 0.9996)];
+        let style = bridges(None);
+        let tile = |x: f64, width: u32| {
+            let view = projected("Transverse Mercator", &params, [x, 0.], 0.85, 0.);
+            let half = 0.85 * f64::from(width) / 2.;
+            let bbox = [x - half, view.bbox[1], x + half, view.bbox[3]];
+            render_projected(&style, &ProjectedView { bbox, width, tiled: true, ..view })
+        };
+        let (left, right) = (tile(222_600. - 0.85 * 128., 256), tile(222_600. + 0.85 * 128., 256));
+        let joined: Vec<u8> = left.chunks(1024).zip(right.chunks(1024)).flat_map(|(a, b)| [a, b].concat()).collect();
+        let whole = tile(222_600., 512);
+        assert!(differing(&whole, &vec![255; whole.len()], 8) > 300);
+        // The shadows of each tile start at its own pixels, which moves their edges by a part of a pixel.
+        let share = differing(&joined, &whole, 40);
+        assert_eq!(share, 0);
+    }
+
+    #[test]
+    fn kept_shadows_of_projected_views_match_new_ones() {
+        let params = [("Longitude of natural origin", -2.), ("Scale factor at natural origin", 0.9996)];
+        let style = bridges(None);
+        let mut r = Renderer::new(&style.to_string(), camera_view([0.0, 0.0], 0.0)).unwrap();
+        let mut reused = 0;
+        for (dx, dy, units, bearing) in [
+            (0., 0., 0.85, 0.),
+            (30., 0., 0.85, 0.),
+            (30., 12., 0.85, 21.),
+            (30., 12., 0.7, 21.),
+            (-160., 90., 1.5, 0.),
+            (0., 0., 0.85, 0.),
+        ] {
+            let view = projected("Transverse Mercator", &params, [222_600. + dx, dy], units, bearing);
+            let before = r.shadow_strips.borrow().clone();
+            r.set_projected_view(&view).unwrap();
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap() == render_projected(&style, &view), "{dx} {dy} {units} {bearing}");
+            reused += r.shadow_strips.borrow().shared(&before).1;
+        }
+        assert!(reused > 0);
     }
 }
