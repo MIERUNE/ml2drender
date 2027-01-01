@@ -343,17 +343,27 @@ const tests = {
     return states;
   },
 
-  async uprightTerrain() {
+  async uprightTerrain(kind: 'label' | 'icon' | 'circle') {
     const out = [];
     const e = await gpu();
-    for (const projection of ['mercator', 'globe']) {
+    const crs = { type: 'ProjectedCRS', base_crs: geographic,
+      conversion: { method: { name: 'Equal Earth' }, parameters: [] } };
+    const layer = kind === 'circle'
+      ? { type: 'circle', paint: { 'circle-color': 'red', 'circle-radius': 10, 'circle-pitch-scale': 'viewport' } }
+      : kind === 'icon'
+        ? { type: 'symbol', layout: { 'icon-image': 'mark', 'icon-size': 2 }, paint: { 'icon-color': 'red' } }
+        : { type: 'symbol', layout: { 'text-field': 'A', 'text-size': 32,
+          'text-font': ['Shapes'], 'text-pitch-alignment': 'viewport' }, paint: { 'text-color': 'red' } };
+    for (const projection of ['mercator', 'globe', 'geographic', 'equalEarth']) {
       const camera: View = { ...view(), center: [0, 0], zoom: 11.4, width: 256, height: 256, pitch: 50, bearing: 0 };
-      const core = new Core(wasm, { version: 8, projection: { type: projection }, glyphs: '/{fontstack}/{range}',
+      const core = new Core(wasm, { version: 8, projection: { type: projection === 'globe' ? 'globe' : 'mercator' },
+        glyphs: '/{fontstack}/{range}',
         sources: { s: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
           geometry: { type: 'Point', coordinates: [0, 0.012] } } } },
-        layers: [{ id: 'label', type: 'symbol', source: 's', layout: { 'text-field': 'A', 'text-size': 32,
-          'text-font': ['Shapes'], 'text-pitch-alignment': 'viewport' }, paint: { 'text-color': 'red' } }],
+        layers: [{ id: kind, source: 's', ...layer }],
       }, camera);
+      if (projection === 'geographic') core.setProjectedView(geographic, [-0.03, -0.03, 0.03, 0.03], camera);
+      if (projection === 'equalEarth') core.setProjectedView(crs, [-3600, -3600, 3600, 3600], camera);
       for (const high of [false, true, false]) {
         const z = high ? 900 : 0;
         core.setTerrain({ bounds: [-0.2, -0.024, 0.2, 0.024], columns: 2, rows: 5,

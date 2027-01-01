@@ -253,10 +253,15 @@ pub(crate) enum Ground<'a> {
     Picture(&'a Ctx<'a>, (usize, usize)),
 }
 
-/// Whether the layer can have labels or icons that lie on the ground.
-pub(crate) fn lies_on_ground(layer: &Layer, ctx: &Ctx) -> bool {
+/// Whether the layer has a visible text or icon pass with the requested alignment.
+pub(crate) fn has_symbol_pass(layer: &Layer, ctx: &Ctx, on_ground: bool) -> bool {
+    use crate::expression::style::Layout;
     let res = Resolved::for_view(layer, ctx, &dummy_tile());
-    let shows = |is_text: bool, pitch: &str| pitch == "map" && pass_shows(layer, ctx, &dummy_tile(), is_text);
+    let shows = |is_text: bool, pitch: &str| {
+        (pitch == "map") == on_ground
+            && layer.layout_properties().is_set(if is_text { Layout::TextField } else { Layout::IconImage })
+            && pass_shows(layer, ctx, &dummy_tile(), is_text)
+    };
     shows(true, res.text_pitch_alignment) || shows(false, res.icon_pitch_alignment)
 }
 
@@ -288,6 +293,12 @@ pub(crate) fn gpu_labels(
             continue;
         }
         let pitch = if is_text { res.text_pitch_alignment } else { res.icon_pitch_alignment };
+        // The CRS ground picture already includes pitch and reprojection.
+        // Map-aligned quads use that picture's original coordinates.
+        let (ctx, ground) = match ground {
+            Ground::Picture(flat, _) if pitch == "map" && flat.transform.is_projected() => (flat, Ground::None),
+            _ => (ctx, ground),
+        };
         let which = shown.map_or(Which::All, |shown| Which::Listed(shown));
         let (items, sorted) = collect_pass_items(layer, ctx, 0., &res, buckets, placements, &order, is_text, which);
         #[cfg(test)]
