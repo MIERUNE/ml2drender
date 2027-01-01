@@ -181,6 +181,9 @@ pub(super) enum Creases {
     /// The long center line, which has a positive and a negative side. On each of these, a hip separates each
     /// end, where it is positive, from the slope between them. The breaks of a mansard are per side and per end.
     Hips { middle: Line, hips: [[Line; 2]; 2], breaks: Option<[[Line; 2]; 2]> },
+    /// Two diagonals. They are equal in sign on the faces along the first axis, and the second is positive on the
+    /// face in the positive direction. The strips of a dome are per axis and direction.
+    Faces { diagonals: [Line; 2], strips: [[Vec<Line>; 2]; 2] },
 }
 
 impl Creases {
@@ -190,9 +193,21 @@ impl Creases {
         (at, (0..2).find(|&end| side(hips[at][end], p) > 0.))
     }
 
+    /// The axis and the direction of the face at `p`, as in `strips`.
+    fn face(diagonals: &[Line; 2], p: Point) -> (usize, usize) {
+        let [a, b] = diagonals.map(|line| side(line, p) > 0.);
+        (usize::from(a != b), usize::from(b))
+    }
+
     pub(super) fn split(&self, polygon: &[Point], emit: &mut impl FnMut(&[Point])) {
         let (middle, hips, breaks) = match self {
             Self::Across(lines) => return Space::Screen.split(polygon, lines, emit),
+            Self::Faces { diagonals, strips } => {
+                return Space::Screen.split(polygon, diagonals, &mut |part| {
+                    let (axis, toward) = Self::face(diagonals, centroid(part));
+                    Space::Screen.split(part, &strips[axis][toward], emit);
+                });
+            }
             Self::Hips { middle, hips, breaks } => (*middle, hips, breaks),
         };
         // Endless hips would also cut the slopes beyond the end of the ridge, where nothing bends.
@@ -214,6 +229,14 @@ impl Creases {
     pub(super) fn cuts(&self, a: Point, b: Point) -> Vec<f64> {
         let (middle, hips, breaks) = match self {
             Self::Across(lines) => return crossings(a, b, lines),
+            Self::Faces { diagonals, strips } => {
+                let mut cuts = crossings(a, b, diagonals);
+                for (axis, toward) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    let here = |&t: &f64| Self::face(diagonals, mix(a, b, t)) == (axis, toward);
+                    cuts.extend(crossings(a, b, &strips[axis][toward]).into_iter().filter(here));
+                }
+                return cuts;
+            }
             Self::Hips { middle, hips, breaks } => (*middle, hips, breaks),
         };
         let slope = |t: f64| Self::slope(middle, hips, mix(a, b, t));
@@ -279,13 +302,14 @@ impl Roof {
                 };
             }
             RoofShape::Pyramidal | RoofShape::Dome if self.radial.is_none() => {
-                out.extend([-1., 1.].map(|s| line(1. / half_u, s / half_v, 0.)));
-                if self.shape == RoofShape::Dome {
-                    for i in 1..STRIPS {
-                        out.extend([-1., 1.].map(|s| line(1., 0., s * bend(i) * half_u)));
-                        out.extend([-1., 1.].map(|s| line(0., 1., s * bend(i) * half_v)));
-                    }
-                }
+                let strips = |a: f64, b: f64, half: f64| {
+                    let count = if self.shape == RoofShape::Dome { STRIPS } else { 1 };
+                    [-1., 1.].map(|s| (1..count).map(|i| line(a, b, -s * bend(i) * half)).collect())
+                };
+                return Creases::Faces {
+                    diagonals: [-1., 1.].map(|s| line(1. / half_u, s / half_v, 0.)),
+                    strips: [strips(1., 0., half_u), strips(0., 1., half_v)],
+                };
             }
             RoofShape::Pyramidal | RoofShape::Dome => {}
         }
@@ -306,6 +330,9 @@ impl RadialFootprint {
             // Zero on the two sides and positive between them.
             let through = |[x, y]: Point, s: f64| [-y * s, x * s, (y * c[0] - x * c[1]) * s];
             let sides = [through(wedge.e0, 1.), through(wedge.e1, -1.)];
+            if sides.iter().any(|&s| triangle.iter().all(|&p| side(s, p) <= 0.)) {
+                continue;
+            }
             let mut lines = Vec::new();
             if shape == RoofShape::Dome {
                 let [x, y] = wedge.grad_t;
