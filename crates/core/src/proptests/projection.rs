@@ -1,12 +1,57 @@
 use super::cases;
 use crate::projection::test_crs;
-use crate::reproject::Warp;
+use crate::reproject::{ProjectedView, TileMatrix, TileMatrixSet, Warp};
 use crate::tile::Transform;
-use crate::{Projection, View};
+use crate::{Projection, Renderer, View};
 use proptest::prelude::*;
 
 proptest! {
     #![proptest_config(cases(128))]
+
+    /// A gap between the edges shows as a seam, and a zoom on the other side of `minzoom` hides a layer on one tile.
+    #[test]
+    fn neighboring_projected_tiles_share_edges_and_zoom(
+        z in 0u32..20,
+        at in [0.0f64..1.0, 0.0f64..1.0],
+        half in prop_oneof![Just(6_378_137.0 * std::f64::consts::PI), 1e3f64..2e7],
+        grid in 0..3,
+    ) {
+        let n = 1u32 << z;
+        let [x, y] = at.map(|v| (v * f64::from(n)) as u32);
+        let level = |z: u32, bottom_left| TileMatrix {
+            origin: [-half, if bottom_left { -half } else { half }],
+            bottom_left,
+            cell_size: 2.0 * half / 256.0 / f64::from(1u32 << z),
+            tile_width: 256,
+            tile_height: 256,
+            matrix_width: 1 << z,
+            matrix_height: 1 << z,
+        };
+        let set = match grid {
+            0 => TileMatrixSet::Quad { origin: [-half, half], extent_at_zoom0: 2.0 * half },
+            _ => TileMatrixSet::Matrices((0..=z).map(|z| level(z, grid == 2)).collect()),
+        };
+        let crs = test_crs::projected("Popular Visualisation Pseudo Mercator", test_crs::WGS84, &[]);
+        let mut r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 512)).unwrap();
+        let mut tile = |x, y| {
+            let view = ProjectedView::tile(&crs, &set, z, x, y, 512).unwrap();
+            r.set_projected_view(&view).unwrap();
+            (view.bbox, r.view.zoom)
+        };
+        // Between integers the last bits may differ.
+        let same_zoom = |a: f64, b: f64| (a - b).abs() < 1e-9 && a.floor() == b.floor() && a.ceil() == b.ceil();
+        let (own, zoom) = tile(x, y);
+        if x + 1 < n {
+            let (east, east_zoom) = tile(x + 1, y);
+            prop_assert_eq!(own[2], east[0]);
+            prop_assert!(same_zoom(zoom, east_zoom), "{} and {}", zoom, east_zoom);
+        }
+        if y + 1 < n {
+            let (next, next_zoom) = tile(x, y + 1);
+            if grid == 2 { prop_assert_eq!(own[3], next[1]) } else { prop_assert_eq!(own[1], next[3]) }
+            prop_assert!(same_zoom(zoom, next_zoom), "{} and {}", zoom, next_zoom);
+        }
+    }
 
     #[test]
     fn transform_world_screen_roundtrip(

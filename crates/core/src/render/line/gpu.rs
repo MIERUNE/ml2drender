@@ -1,7 +1,7 @@
 //! Prototype: lines for a GPU. The shader applies the width, the dashes and the patterns.
 use super::atlas::{Gradient, LINE_ATLAS_WIDTH, make_dash};
 use super::strip::Stroke;
-use super::tessellate::offset_distances_into;
+use super::tessellate::for_each_offset_vertex;
 use super::*;
 use crate::Error;
 use crate::render::{
@@ -126,6 +126,13 @@ fn projected<S: Shapes>(
     });
 }
 
+fn packed_vertex(v: &Vertex, slot: usize) -> [u32; 4] {
+    let [x, y] = v.pos.map(|p| (p as f32).to_bits());
+    let ([ex, ey], [ox, oy]) = (v.extrude, v.offset);
+    let flags = if v.round() { ROUND } else { 0 } | if v.up() { UP } else { 0 };
+    [x, y, u32::from_le_bytes([ex, ey, ox, oy].map(|e| e as u8)), slot as u32 | flags]
+}
+
 impl Shapes for LineBucket {
     fn project(
         self: &Rc<Self>,
@@ -147,6 +154,14 @@ impl Shapes for LineBucket {
         self.with_triangles(|tess| tess.lines.len())
     }
 
+    fn mesh_size(&self) -> [usize; 2] {
+        self.with_triangles(|tess| {
+            // Each strip needs two vertices before it emits its first triangle.
+            let vertices = tess.vertices.len();
+            [vertices, vertices.saturating_sub(2 * tess.line_starts.len()) * 3]
+        })
+    }
+
     fn feature(&self, slot: usize) -> &BucketFeature {
         &self.features[self.with_triangles(|tess| tess.lines[slot].feature_index())]
     }
@@ -159,12 +174,7 @@ impl Shapes for LineBucket {
         assert!((slot as u32) < ROUND, "too many lines in a tile");
         self.with_triangles(|tess| {
             let line = tess.slice(tess.lines[slot]);
-            mesh.vertices.extend(line.vertices.iter().flat_map(|v| {
-                let [x, y] = v.pos.map(|p| (p as f32).to_bits());
-                let ([ex, ey], [ox, oy]) = (v.extrude, v.offset);
-                let flags = if v.round() { ROUND } else { 0 } | if v.up() { UP } else { 0 };
-                [x, y, u32::from_le_bytes([ex, ey, ox, oy].map(|e| e as u8)), slot as u32 | flags]
-            }));
+            mesh.vertices.extend(line.vertices.iter().flat_map(|v| packed_vertex(v, slot)));
             mesh.indices.extend(line.triangles().flatten().map(|i| base + i as u32));
         });
     }
@@ -190,10 +200,14 @@ impl Shapes for Dashed {
     /// Like a solid line, with the distance along it before the slot, and how much longer the line is
     /// at an offset of one.
     const STRIDE: usize = LineBucket::STRIDE + 2;
-    type Scratch = (Mesh, Vec<f64>);
+    type Scratch = ();
 
     fn slots(&self) -> usize {
         self.0.slots()
+    }
+
+    fn mesh_size(&self) -> [usize; 2] {
+        self.0.mesh_size()
     }
 
     fn feature(&self, slot: usize) -> &BucketFeature {
@@ -204,20 +218,33 @@ impl Shapes for Dashed {
         self.0.log()
     }
 
-    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, (solid, longer): &mut Self::Scratch) {
-        solid.vertices.clear();
-        solid.indices.clear();
-        self.0.add(slot, base, solid, &mut ());
-        mesh.indices.append(&mut solid.indices);
+    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, _: &mut ()) {
+        self.add_line(slot, base, mesh, None);
+    }
+}
+
+impl Dashed {
+    /// Write the final vertex layout as we accumulate offset distances along each path.
+    #[inline]
+    fn add_line(&self, slot: usize, base: u32, mesh: &mut Mesh, rows: Option<&[u32]>) {
+        assert!((slot as u32) < ROUND, "too many lines in a tile");
         self.0.with_triangles(|tess| {
             let line = tess.slice(tess.lines[slot]);
-            offset_distances_into(line, true, 1., longer);
-            let vertices = solid.vertices.as_chunks::<{ LineBucket::STRIDE }>().0;
-            mesh.vertices.extend(vertices.iter().enumerate().zip(longer).flat_map(
-                |((i, &[x, y, extrude, slot]), longer)| {
-                    [x, y, extrude, (line.linesofar(i) as f32).to_bits(), (*longer as f32).to_bits(), slot]
-                },
-            ));
+            for_each_offset_vertex(line, true, 1., |i, v, longer| {
+                let [x, y, extrude, flags] = packed_vertex(v, slot);
+                let along = (line.linesofar(i) as f32).to_bits();
+                let longer = (longer as f32).to_bits();
+                if let Some(rows) = rows {
+                    let (uv_x, split) = line.gradient(i);
+                    // Without `lineMetrics`, a line has no row and does not show.
+                    let row = split.checked_sub(1).map_or(u32::MAX, |clip| rows[clip as usize]);
+                    let progress = if uv_x.is_nan() { 0. } else { uv_x };
+                    mesh.vertices.extend_from_slice(&[x, y, extrude, along, longer, progress.to_bits(), row, flags]);
+                } else {
+                    mesh.vertices.extend_from_slice(&[x, y, extrude, along, longer, flags]);
+                }
+            });
+            mesh.indices.extend(line.triangles().flatten().map(|i| base + i as u32));
         });
     }
 }
@@ -246,10 +273,14 @@ impl Shapes for Graded {
     const LAYER: &'static str = LineBucket::KIND;
     /// Like a dashed line, with the progress and the row before the slot.
     const STRIDE: usize = Dashed::STRIDE + 2;
-    type Scratch = (Mesh, <Dashed as Shapes>::Scratch);
+    type Scratch = ();
 
     fn slots(&self) -> usize {
         self.lines.slots()
+    }
+
+    fn mesh_size(&self) -> [usize; 2] {
+        self.lines.mesh_size()
     }
 
     fn feature(&self, slot: usize) -> &BucketFeature {
@@ -260,22 +291,8 @@ impl Shapes for Graded {
         self.lines.log()
     }
 
-    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, (dashed, scratch): &mut Self::Scratch) {
-        dashed.vertices.clear();
-        dashed.indices.clear();
-        self.lines.add(slot, base, dashed, scratch);
-        mesh.indices.append(&mut dashed.indices);
-        self.lines.0.with_triangles(|tess| {
-            let line = tess.slice(tess.lines[slot]);
-            let vertices = dashed.vertices.as_chunks::<{ Dashed::STRIDE }>().0;
-            mesh.vertices.extend(vertices.iter().enumerate().flat_map(|(i, &[x, y, extrude, along, longer, slot])| {
-                let (uv_x, split) = line.gradient(i);
-                // Without `lineMetrics`, a line has no row and does not show.
-                let row = split.checked_sub(1).map_or(u32::MAX, |clip| self.rows[clip as usize]);
-                let progress = if uv_x.is_nan() { 0. } else { uv_x };
-                [x, y, extrude, along, longer, progress.to_bits(), row, slot]
-            }));
-        });
+    fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, _: &mut ()) {
+        self.lines.add_line(slot, base, mesh, Some(&self.rows));
     }
 }
 

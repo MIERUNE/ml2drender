@@ -1,7 +1,12 @@
 //! The grid only speeds up queries, and hits agree with the drawn pixels.
 
 use super::{Bounds, FeatureIndex};
-use crate::{Renderer, View, proptests::cases};
+use crate::{
+    Renderer, View,
+    projection::test_crs,
+    proptests::cases,
+    reproject::{ProjectedView, TileMatrixSet},
+};
 use proptest::prelude::*;
 use serde_json::{Value as J, json};
 
@@ -28,26 +33,56 @@ fn geometry() -> impl Strategy<Value = J> {
     ]
 }
 
-fn draw(geometries: &[J], globe: bool, view: View, layers: J) -> (Vec<u8>, FeatureIndex) {
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Space {
+    Mercator,
+    Globe,
+    Identity,
+    Geographic,
+    EqualEarth,
+}
+
+fn spaces() -> impl Strategy<Value = Space> {
+    use Space::*;
+    prop::sample::select(vec![Mercator, Globe, Identity, Geographic, EqualEarth])
+}
+
+fn draw(geometries: &[J], space: Space, view: View, layers: J) -> (Vec<u8>, FeatureIndex) {
     let features: Vec<J> = geometries
         .iter()
         .enumerate()
         .map(|(i, g)| json!({"type": "Feature", "id": i, "properties": {}, "geometry": g}))
         .collect();
     let style = json!({
-        "version": 8, "projection": {"type": if globe { "globe" } else { "mercator" }},
+        "version": 8, "projection": {"type": match space {
+            Space::Globe => "globe",
+            Space::Identity => "identity",
+            _ => "mercator",
+        }},
         "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
         "layers": layers
     });
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
     r.enable_feature_queries();
+    let crs = match space {
+        Space::Geographic => Some((test_crs::geographic(), 180.0)),
+        Space::EqualEarth => Some((test_crs::projected("Equal Earth", test_crs::WGS84, &[]), 17_243_959.06)),
+        _ => None,
+    };
+    if let Some((crs, half)) = crs {
+        let grid = TileMatrixSet::Quad { origin: [-half, half], extent_at_zoom0: 2.0 * half };
+        r.set_projected_view(&ProjectedView::camera(&crs, &grid, &view).unwrap()).unwrap();
+    }
     assert!(r.needs().is_empty());
     let pixels = r.render().unwrap();
     (pixels, *r.take_feature_index().unwrap())
 }
 
 fn views() -> impl Strategy<Value = View> {
-    (-180.0f64..180.0, -60.0f64..60.0, 0.0f64..5.0, -180.0f64..180.0).prop_map(|(lng, lat, zoom, bearing)| View {
+    // A host that pans on and on passes longitudes of other worlds.
+    let world = prop_oneof![6 => Just(0.0), 1 => Just(-360.0), 1 => Just(360.0)];
+    let center = (-180.0f64..180.0, world).prop_map(|(lng, world)| lng + world);
+    (center, -60.0f64..60.0, 0.0f64..5.0, -180.0f64..180.0).prop_map(|(lng, lat, zoom, bearing)| View {
         center: [lng, lat],
         zoom,
         bearing,
@@ -61,16 +96,16 @@ fn query(index: &FeatureIndex, bounds: Bounds) -> String {
 }
 
 proptest! {
-    #![proptest_config(cases(64))]
+    #![proptest_config(cases(256))]
 
     #[test]
     fn grid_queries_match_a_full_scan(
         geometries in prop::collection::vec(geometry(), 1..12),
-        globe in any::<bool>(),
+        space in spaces(),
         view in views(),
         boxes in prop::collection::vec((-20.0f64..276.0, -20.0f64..276.0, 0.0f64..90.0, 0.0f64..90.0), 1..12),
     ) {
-        let (_, mut index) = draw(&geometries, globe, view, json!([
+        let (_, mut index) = draw(&geometries, space, view, json!([
             {"id": "fill", "type": "fill", "source": "s"},
             {"id": "line", "type": "line", "source": "s", "paint": {"line-width": 9, "line-offset": 5}},
             {"id": "circle", "type": "circle", "source": "s", "paint": {"circle-radius": 40}}
@@ -91,29 +126,64 @@ proptest! {
     #[test]
     fn point_hits_match_the_drawn_pixels(
         geometries in prop::collection::vec(geometry(), 1..5),
-        globe in any::<bool>(),
+        space in spaces(),
         view in views(),
         kind in prop::sample::select(vec!["fill", "line", "circle"]),
-        points in prop::collection::vec((1usize..255, 1usize..255), 64),
+        translate in prop_oneof![Just([0, 0]), [-30i32..=30, -30i32..=30]],
+        offset in prop_oneof![Just(0), -20i32..=20],
+        points in prop::collection::vec((1usize..255, 1usize..255), 1024),
     ) {
-        let paint = match kind {
+        // Strokes that reach over the curved edge of the map are not always hit there, nor are shifted ones near the
+        // edge of a globe.
+        prop_assume!(kind != "line" || space != Space::EqualEarth);
+        let (translate, offset) = if space == Space::Globe { ([0, 0], 0) } else { (translate, offset) };
+        let mut geometries = geometries;
+        if kind == "line" && space == Space::Geographic {
+            // The same at the straight sides of this map.
+            let lines = geometries.iter_mut().map(|g| &mut g["coordinates"]);
+            for p in lines.flat_map(|c| if c[0][0].is_array() { &mut c[0] } else { c }.as_array_mut().into_iter().flatten()) {
+                if let Some(x) = p[0].as_f64() {
+                    p[0] = json!(x * 0.9);
+                }
+            }
+        }
+        if kind == "line" && offset != 0 {
+            // Hits and strokes round off the inside of a sharp corner differently, so keep to straight lines.
+            for g in &mut geometries {
+                let positions = match g["type"].as_str() {
+                    Some("Polygon") => g["coordinates"][0].as_array(),
+                    Some("Point") => None,
+                    _ => g["coordinates"].as_array(),
+                };
+                if let Some([a, b, ..]) = positions.map(Vec::as_slice) {
+                    *g = json!({"type": "LineString", "coordinates": [a, b]});
+                }
+            }
+        }
+        let mut paint = match kind {
             "fill" => json!({"fill-antialias": false}),
-            "line" => json!({"line-width": 12}),
+            "line" => json!({"line-width": 12, "line-offset": offset}),
             _ => json!({"circle-radius": 14}),
         };
+        paint[format!("{kind}-translate")] = json!(translate);
         let filter = if kind == "fill" { json!(["==", ["geometry-type"], "Polygon"]) } else { json!(true) };
         // Line hits ignore cap and join styles. Round ones draw the same area.
         let layout = if kind == "line" { json!({"line-cap": "round", "line-join": "round"}) } else { json!({}) };
-        let (pixels, index) = draw(&geometries, globe, view, json!([{"id": "l", "type": kind, "source": "s", "filter": filter, "layout": layout, "paint": paint}]));
+        let (pixels, index) = draw(&geometries, space, view, json!([{
+            "id": "l", "type": kind, "source": "s", "filter": filter, "layout": layout, "paint": paint
+        }]));
         let alpha = |x: usize, y: usize| pixels[(y * SIZE as usize + x) * 4 + 3];
+        // Long lines bend in degrees, and hits follow the bend a little less closely than strokes.
+        let reach = if kind == "line" && space == Space::Geographic { 2 } else { 1 };
         for (x, y) in points {
             // Only pixels whose neighbors agree are clearly inside or outside.
-            let around: Vec<u8> = (y - 1..=y + 1).flat_map(|y| (x - 1..=x + 1).map(move |x| (x, y))).map(|(x, y)| alpha(x, y)).collect();
+            let near = |v: usize| v.saturating_sub(reach)..=(v + reach).min(SIZE as usize - 1);
+            let around: Vec<u8> = near(y).flat_map(|y| near(x).map(move |x| (x, y))).map(|(x, y)| alpha(x, y)).collect();
             let [px, py] = [x as f64 + 0.5, y as f64 + 0.5];
             let hit = query(&index, [px, py, px, py]) != "[]";
             if around.iter().all(|&a| a == 255) {
                 prop_assert!(hit, "no hit on a drawn {} at {},{}", kind, x, y);
-            } else if around.iter().all(|&a| a == 0) && !(globe && kind == "line") {
+            } else if around.iter().all(|&a| a == 0) && !(space == Space::Globe && kind == "line") {
                 // A globe narrows the drawn line toward its edge, but not the hit area.
                 prop_assert!(!hit, "a hit on nothing for {} at {},{}", kind, x, y);
             }
@@ -178,7 +248,7 @@ fn globe_line_hits_cross_the_antimeridian_with_the_stroke() {
     let layers = json!([{
         "id": "l", "type": "line", "source": "s", "layout": {"line-cap": "round"}, "paint": {"line-width": 12}
     }]);
-    let (pixels, index) = draw(&[line], true, view, layers);
+    let (pixels, index) = draw(&[line], Space::Globe, view, layers);
     let mut west = 0;
     for x in 110..150 {
         let hit = query(&index, [x as f64 + 0.5, 128.5, x as f64 + 0.5, 128.5]) != "[]";

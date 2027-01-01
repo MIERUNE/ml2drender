@@ -104,9 +104,8 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
         startingGpu = false;
       }
       const loaded = await MapRenderer.init(request.style, {
-        // Match the standalone WebGPU prototype. Dense 3D tiles can exceed
-        // the CPU default while preparing a replacement vertex buffer.
-        memoryLimit: gpu ? 512 << 20 : undefined,
+        // Like `createBrowserMap`. Large screens and dense 3D tiles can exceed the default.
+        memoryLimit: gpu || request.continuous ? 512 << 20 : undefined,
         wasm: gpu?.wasm ?? wasm, onInvalidate, onError, overlapGlyphs: request.glyphs?.overlap ?? true,
         localIdeographFontFamily: request.glyphs?.local === false ? false : 'sans-serif',
         cache, symbolFadeDuration: request.symbolFadeDuration, loadResource,

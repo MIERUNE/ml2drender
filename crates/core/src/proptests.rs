@@ -11,6 +11,7 @@ mod geometry;
 mod mvt;
 mod projection;
 mod raster;
+mod symmetry;
 
 use proptest::prelude::ProptestConfig;
 

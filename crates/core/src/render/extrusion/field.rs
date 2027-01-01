@@ -6,7 +6,7 @@
 //! view reads the same cells.
 use super::{
     AoEmitter, AoStrengths, Casters, Column, Ctx, FeatureShape, Layer, LightParams, Raised, RoofFace, RoofFrame,
-    RoofWindow, ShadowColumns, TileFeatures, append_faces, compute_ground_ao_emitter, rasterize_roof, repeated,
+    RoofWindow, ShadowColumns, Slopes, TileFeatures, append_faces, compute_ground_ao_emitter, rasterize_roof, repeated,
 };
 use crate::hash::FxHasher;
 use crate::render::EXTENT;
@@ -79,7 +79,7 @@ impl Grid {
         Self { size, across, down, origin, x, y, scale, turn_deg: light.azimuth_deg }
     }
 
-    fn at(&self, p: Point) -> Point {
+    pub(super) fn at(&self, p: Point) -> Point {
         [dot(self.x, p) + self.origin[0], dot(self.y, p) + self.origin[1]]
     }
 
@@ -207,11 +207,11 @@ struct Shapes {
 }
 
 /// The rows that a convex polygon has between two columns.
-fn rows(polygon: &[Point; 4], left: f64, right: f64) -> Option<[f64; 2]> {
+fn rows(polygon: &[Point], left: f64, right: f64) -> Option<[f64; 2]> {
     let mut out = [f64::INFINITY, f64::NEG_INFINITY];
     let mut add = |y: f64| out = [out[0].min(y), out[1].max(y)];
     for (i, a) in polygon.iter().enumerate() {
-        let b = polygon[(i + 1) % 4];
+        let b = polygon[(i + 1) % polygon.len()];
         if (left..=right).contains(&a[0]) {
             add(a[1]);
         }
@@ -224,7 +224,7 @@ fn rows(polygon: &[Point; 4], left: f64, right: f64) -> Option<[f64; 2]> {
     (out[0] <= out[1]).then_some(out)
 }
 
-/// The field for the output pixels of `area`, and the way to it. A `partial` frame keeps the strips beside it.
+/// The field for the convex shape `area` in output pixels, which can depend on the greatest height, and the way to it. A `partial` frame keeps the strips beside it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn field(
     layer: &Layer,
@@ -235,7 +235,7 @@ pub(super) fn field(
     ao: &Ao,
     m_per_px: f64,
     partial: bool,
-    area: impl Fn(f64) -> [Point; 2],
+    area: impl Fn(f64) -> Vec<Point>,
 ) -> Option<(Field, Grid)> {
     let grid = Grid::new(ctx, light);
     // The scale of the map changes with the latitude. Small steps keep the cells while a view moves.
@@ -273,16 +273,15 @@ pub(super) fn field(
     key.write_u64(ctx.transform.crs_key().unwrap_or(0));
     let key = key.finish();
 
-    let [lo, hi] = area(f64::from(max_height));
-    let polygon = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]].map(|p| grid.at(p));
+    let polygon: Vec<_> = area(f64::from(max_height)).into_iter().map(|p| grid.at(p)).collect();
     if !polygon.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
         return None;
     }
     let shift = (4 * pad).next_power_of_two().trailing_zeros().clamp(6, 9);
     let width = f64::from(1u32 << shift);
-    let across = polygon.map(|p| p[0]);
-    let first = ((across.into_iter().fold(f64::INFINITY, f64::min) - 2.) / width).floor() as i64;
-    let last = ((across.into_iter().fold(f64::NEG_INFINITY, f64::max) + 2.) / width).floor() as i64;
+    let across = polygon.iter().map(|p| p[0]);
+    let first = ((across.clone().fold(f64::INFINITY, f64::min) - 2.) / width).floor() as i64;
+    let last = ((across.fold(f64::NEG_INFINITY, f64::max) + 2.) / width).floor() as i64;
     let count = usize::try_from(last.checked_sub(first)?.checked_add(1)?).ok()?;
 
     let reach = |h: f32| if casts { f64::from(h) / m_per_cell * light.tan_polar } else { 0. };
@@ -596,7 +595,7 @@ fn build(
                 &mut solid,
                 columns.as_mut(),
                 &mut emitters,
-                &mut [],
+                &mut Slopes::Normals(&mut []),
                 &mut [],
                 &mut [],
                 id as u32,
@@ -620,7 +619,7 @@ fn build(
             &mut solid,
             columns.as_mut(),
             &mut emitters,
-            &mut [],
+            &mut Slopes::Normals(&mut []),
             &mut [],
             &mut [],
             id as u32,
@@ -1197,7 +1196,12 @@ impl Field {
         y: usize,
         px: &mut [[u8; 4]],
     ) {
-        let start = grid.at([x as f64 + 0.5, y as f64 + 0.5]).map(|v| v - 0.5);
+        self.shade_line(grid, [x as f64 + 0.5, y as f64 + 0.5], step, shades, px);
+    }
+
+    /// The same from a position on the ground on, in steps of 1 / 65536 cells per pixel.
+    pub(super) fn shade_line(&self, grid: &Grid, from: Point, step: [i64; 2], shades: &Shades, px: &mut [[u8; 4]]) {
+        let start = grid.at(from).map(|v| v - 0.5);
         // Cells in steps of 1 / 65536.
         let origin = start.map(|v| v.floor() as i64);
         let fixed = |v: f64| (v * 65536.).round() as i64;

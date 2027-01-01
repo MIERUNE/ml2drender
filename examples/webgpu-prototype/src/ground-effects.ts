@@ -133,6 +133,7 @@ export class GroundEffects {
     const over: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
     this.#composite = device.createRenderPipeline({
       layout: 'auto', vertex: { module: composite },
+      depthStencil: { format: 'stencil8', stencilWriteMask: 0 },
       fragment: { module: composite, targets: [{ format: 'rgba8unorm', blend: { color: over, alpha: over } }] },
     });
   }
@@ -264,13 +265,13 @@ export class GroundEffects {
     return target.view;
   }
 
-  draw(encoder: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
-       views: GPUBindGroup, layers: Layer[], receivers: boolean) {
-    this.renderMask(encoder, width, height, views, layers, receivers);
-    const overlay = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }] });
-    overlay.setPipeline(this.#composite);
-    overlay.setBindGroup(0, this.#pictures[0]!.bind);
-    overlay.draw(3);
-    overlay.end();
+  /** Draw at the original position in the flat layer order, after preparing the mask. */
+  composite(pass: GPURenderPassEncoder) {
+    const { texture, bind } = this.#pictures[0]!;
+    // The preceding tile may have clipped the pass to a small rectangle.
+    pass.setScissorRect(0, 0, texture.width, texture.height);
+    pass.setPipeline(this.#composite);
+    pass.setBindGroup(0, bind);
+    pass.draw(3);
   }
 }

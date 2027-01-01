@@ -313,7 +313,11 @@ impl Builder {
         self.scaled_distance = 0.0;
         self.total_distance = 0.0;
         if let Some(c) = self.clip {
-            self.clips.push(c);
+            // The current 1-based ramp index is clips.len(). Consecutive paths
+            // often cover the same [0, 1] interval and can share the last row.
+            if self.clips.last() != Some(&c) {
+                self.clips.push(c);
+            }
             self.total_distance = vertices.windows(2).map(|w| dist(w[0], w[1])).sum();
             self.update_scaled_distance();
             self.max_line_length = self.max_line_length.max(self.total_distance);
@@ -617,17 +621,21 @@ pub(in crate::render) fn offset_near_join(normal: P, offset_normal: P) -> P {
 }
 
 /// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
-/// it, per unit of offset (times the line's `linesofar` per distance if `scaled`), scaled by `k`
-/// into `out`. Between two vertices of a segment, the offset line is longer by the change in how
+/// it, per unit of offset (times the line's `linesofar` per distance if `scaled`), scaled by `k`.
+/// Between two vertices of a segment, the offset line is longer by the change in how
 /// far their offset vectors reach along it; the vertices of a join share a position and add nothing.
-pub(super) fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out: &mut Vec<f64>) {
-    out.clear();
-    out.reserve(b.vertices.len());
-    for (idx, path) in b.paths().enumerate() {
+pub(super) fn for_each_offset_vertex(
+    b: LineSlice<'_>,
+    scaled: bool,
+    k: f64,
+    mut emit: impl FnMut(usize, &Vertex, f64),
+) {
+    for (idx, range) in b.path_ranges().enumerate() {
         let scale = if scaled { b.line_scales[idx] } else { 1.0 };
         let mut d = 0.0;
         let mut prev: Option<(P, P)> = None;
-        for v in path {
+        for i in range {
+            let v = &b.vertices[i];
             let side = if v.up() { -1.0 } else { 1.0 };
             let o = v.offset.map(|o| side * o as f64 / EXTRUDE_SCALE);
             if let Some((p, po)) = prev {
@@ -636,10 +644,16 @@ pub(super) fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out:
                     d += ((o[0] - po[0]) * dx + (o[1] - po[1]) * dy) / (dx * dx + dy * dy).sqrt();
                 }
             }
-            out.push(d * scale * k);
+            emit(i, v, d * scale * k);
             prev = Some((v.pos, o));
         }
     }
+}
+
+pub(super) fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out: &mut Vec<f64>) {
+    out.clear();
+    out.reserve(b.vertices.len());
+    for_each_offset_vertex(b, scaled, k, |_, _, distance| out.push(distance));
 }
 
 #[cfg(test)]

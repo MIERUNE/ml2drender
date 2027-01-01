@@ -39,7 +39,7 @@ impl Renderer {
             let t = &self.transform;
             view.center = [t.center[0] / t.world_size * 360. - 180., tile::mercator_lat(t.center[1] / t.world_size)];
         }
-        let pitch = if self.projection.is_active() { self.tilt() } else { 0. };
+        let pitch = if !view.tiled && self.projection.is_active() { self.pitch } else { 0. };
         Some(ScreenCamera { view, projection, pitch })
     }
 }
@@ -166,7 +166,26 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gpu-prototype")]
+    #[test]
+    fn symbol_filters_follow_pitch_and_stay_level_on_tiles() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"mark","type":"symbol","source":"s","filter":[">",["pitch"],30],
+            "layout":{"icon-image":"dot","icon-allow-overlap":true}}]}"#;
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut r = Renderer::new(style, view).unwrap();
+        r.add_image_rgba("dot", &[255, 0, 0, 255].repeat(64), [8, 8], "{}").unwrap();
+        let painted = |r: &mut Renderer| r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] != 0);
+        assert!(!painted(&mut r));
+        assert!(r.set_pitch(45.));
+        assert!(painted(&mut r));
+        r.set_view(View { tiled: true, ..view });
+        assert!(!painted(&mut r));
+        r.set_view(view);
+        assert!(painted(&mut r));
+        assert!(r.set_pitch(0.));
+        assert!(!painted(&mut r));
+    }
+
     #[test]
     fn a_tilted_camera_finds_the_ground_again() {
         let view = View { center: [139.5, 35.5], zoom: 3.0, bearing: 37.0, ..View::tile(0, 0, 0, 512) };
@@ -174,13 +193,27 @@ mod tests {
             let style = format!(r#"{{"version":8,"projection":{{"type":"{projection}"}},"sources":{{}},"layers":[]}}"#);
             let mut r = Renderer::new(&style, View { tiled: false, ..view }).unwrap();
             let flat = r.screen_camera().unwrap().project([150., 45.]).unwrap();
-            r.set_gpu_pitch(50.);
+            assert!(r.set_pitch(50.));
             let camera = r.screen_camera().unwrap();
             assert_eq!(camera.projection == ScreenProjection::Mercator, projection == "mercator");
             close(camera.project(view.center).unwrap(), [256.; 2]);
             let tilted = camera.project([150., 45.]).unwrap();
             assert!((tilted[1] - flat[1]).abs() > 5., "{tilted:?} vs {flat:?}");
             close(camera.unproject(tilted).unwrap(), [150., 45.]);
+            #[cfg(feature = "gpu-prototype")]
+            {
+                assert!(r.set_gpu_pitch(30.));
+                assert!(r.set_gpu_pitch(50.));
+                close(r.screen_camera().unwrap().project([150., 45.]).unwrap(), tilted);
+            }
+            r.set_view(View { tiled: true, ..view });
+            let tile = r.screen_camera().unwrap();
+            assert_eq!(tile.pitch, 0.);
+            close(tile.project([150., 45.]).unwrap(), flat);
+            r.set_view(View { tiled: false, ..view });
+            close(r.screen_camera().unwrap().project([150., 45.]).unwrap(), tilted);
+            assert!(r.set_pitch(0.));
+            close(r.screen_camera().unwrap().project([150., 45.]).unwrap(), flat);
         }
     }
 

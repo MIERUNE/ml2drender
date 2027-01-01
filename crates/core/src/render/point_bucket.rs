@@ -118,6 +118,10 @@ impl<L: PointLayer> Shapes for Points<L> {
         self.0.features.len()
     }
 
+    fn mesh_size(&self) -> [usize; 2] {
+        [self.0.points.len(), 0]
+    }
+
     fn feature(&self, slot: usize) -> &BucketFeature {
         &self.0.features[slot]
     }

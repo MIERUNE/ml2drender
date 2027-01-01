@@ -1,5 +1,11 @@
 const PAGE_BYTES = 65536;
 const DEFAULT_BYTES = 128 << 20;
+export const BROWSER_MEMORY_LIMIT = 512 << 20;
+
+// The bundled build imports memory. Older caller-supplied modules can own theirs.
+export function supportsMemoryLimit(module?: WebAssembly.Module): boolean {
+  return !module || WebAssembly.Module.imports(module).some(i => i.kind === 'memory' && i.module === 'env' && i.name === 'memory');
+}
 
 /** Normalize once for both instance sharing and the engine's page limit.
  * Zero is reserved for a legacy module that owns its memory. */
@@ -7,7 +13,7 @@ export function wasmLimit(module: WebAssembly.Module | undefined, bytes?: number
   if (bytes !== undefined && (!Number.isSafeInteger(bytes) || bytes < (8 << 20) || bytes > 2 ** 31)) {
     throw new RangeError('memoryLimit must be an integer byte count between 8 MiB and 2 GiB');
   }
-  if (module && !WebAssembly.Module.imports(module).some(i => i.kind === 'memory' && i.module === 'env' && i.name === 'memory')) {
+  if (!supportsMemoryLimit(module)) {
     if (bytes !== undefined) throw new Error('This WASM build does not support memoryLimit');
     return 0;
   }

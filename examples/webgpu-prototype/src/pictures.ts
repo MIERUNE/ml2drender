@@ -80,58 +80,58 @@ fn gain(zoom: f32) -> f32 {
   return min(zoom - 15, 0) * select(select(0.3, 0.35, zoom < 4.5), 0.4, zoom < 2);
 }
 /** The cosine of the angle between the light and the ground. */
-fn facing(d: vec2f, ray: vec4f) -> f32 {
-  return clamp((ray.x - (d.y * ray.z * ray.y - d.x * ray.w * ray.y)) / sqrt(1 + dot(d, d)), 0, 1);
+fn facing(d: vec2f, ray: vec4f, normalLength: f32) -> f32 {
+  return clamp((ray.x - (d.y * ray.z * ray.y - d.x * ray.w * ray.y)) / normalLength, 0, 1);
 }
 fn lit(shade: f32, l: Light) -> vec4f {
-  if (shade > 0.5) { return l.highlight * (2 * shade - 1); }
-  return l.shadow * (1 - 2 * shade);
+  return select(l.shadow, l.highlight, shade > 0.5) * abs(2 * shade - 1);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
   // The texture has one texel more on each side than the tile.
   let size = vec2f(textureDimensions(image));
-  var slope = (sampled((pictureUV(in) * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
+  let uv = pictureUV(in);
+  var slope = (sampled((uv * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
   // How long a Mercator unit is on the ground.
   if (view.dash.z > 0) {
-    slope *= cosh(PI * (1 - 2 * (view.dash.y + pictureUV(in).y * view.dash.z)));
+    slope *= cosh(PI * (1 - 2 * (view.dash.y + uv.y * view.dash.z)));
     let middle = numbers[10 + 12 * u32(numbers[5])];
     if (middle >= 0) { slope *= exp2(gain(round(-log2(view.dash.z))) - gain(middle)); }
   }
   let strength = numbers[1];
-  let azimuth = numbers[2];
-  let first = light(0);
-  let turned = abs(wrap((aspect(slope) + azimuth) / PI + 0.5) - 1);
+  let method = i32(numbers[0]);
   let boosted = slope * strength * 2;
-  switch (i32(numbers[0])) {
-    case 1: {
-      let c = acos(facing(boosted, first.ray));
-      let s = atan(length(boosted)) * 4 / PI / PI;
-      return first.shadow * c * s + first.highlight * (PI / 2 - c) * s;
-    }
-    case 2: {
-      let s = atan(length(boosted)) * 2 / PI;
-      return first.shadow * s * (1 - turned) + first.highlight * s * turned;
-    }
-    case 3: {
+  // Only the directional methods need a normal. All lights share its length.
+  if (method == 1 || method == 3 || method == 4) {
+    let normalLength = sqrt(1 + dot(boosted, boosted));
+    if (method == 3) {
       let count = u32(numbers[5]);
       var sum = vec4f();
       for (var i = 0u; i < count; i++) {
         let l = light(i);
-        sum += lit(facing(boosted, l.ray), l) / f32(count);
+        sum += lit(facing(boosted, l.ray, normalLength), l) / f32(count);
       }
       return sum;
     }
-    case 4: { return lit(facing(boosted, first.ray), first); }
-    default: {
-      var angle = atan(0.625 * length(slope));
-      if (strength != 0.5) { angle = (pow(numbers[3], angle) - 1) / numbers[4] * PI / 2; }
-      let k = clamp(strength * 2, 0, 1);
-      let accent = color4(6) * (1 - cos(angle)) * k;
-      let shade = mix(first.shadow, first.highlight, turned) * sin(angle) * k;
-      return accent * (1 - shade.a) + shade;
-    }
+    let first = light(0);
+    let shade = facing(boosted, first.ray, normalLength);
+    if (method == 4) { return lit(shade, first); }
+    let c = acos(shade);
+    let s = atan(length(boosted)) * 4 / PI / PI;
+    return first.shadow * c * s + first.highlight * (PI / 2 - c) * s;
   }
+  let first = light(0);
+  let turned = abs(wrap((aspect(slope) + numbers[2]) / PI + 0.5) - 1);
+  if (method == 2) {
+    let s = atan(length(boosted)) * 2 / PI;
+    return first.shadow * s * (1 - turned) + first.highlight * s * turned;
+  }
+  var angle = atan(0.625 * length(slope));
+  if (strength != 0.5) { angle = (pow(numbers[3], angle) - 1) / numbers[4] * PI / 2; }
+  let k = clamp(strength * 2, 0, 1);
+  let accent = color4(6) * (1 - cos(angle)) * k;
+  let shade = mix(first.shadow, first.highlight, turned) * sin(angle) * k;
+  return accent * (1 - shade.a) + shade;
 }`;
 
 export const relief = (view: string, globe = false) => `${picture(view, globe)}
@@ -177,7 +177,7 @@ struct Out { @builtin(position) position: vec4f, @location(0) p: vec2f, @locatio
 @fragment fn fragment(in: Out) -> @location(0) vec4f { return vec4f(in.peak * exp(-4.5 * dot(in.p, in.p)), 0, 0, 0); }`;
 
 /** The Gaussian integrated over a line segment or one strip of a polygon.
- * Inputs are device pixels. Match render/heatmap/geometry.rs. */
+ * Inputs are device pixels, on a tilted map those of the map from above. Match render/heatmap/geometry.rs. */
 export const heatSpans = (view: string) => `${view}
 struct Span {
   @builtin(position) position: vec4f,
@@ -191,6 +191,11 @@ struct Span {
   let p = corner * (size.xy + 4 * size.z);
   let shifted = vec4f((frame.xy + view.dash.xy) / view.smaller, frame.zw);
   let screen = shifted.xy + p.x * frame.zw + p.y * vec2f(-frame.w, frame.z);
+  // On a tilted map, this is a point of the ground from the middle of the view.
+  let tilt = view.offset;
+  if (tilt.z != 0) {
+    return Span(vec4f(screen * vec2f(1, -tilt.y) / view.size * 2, 0, 1 - screen.y * tilt.x / tilt.z), shifted, size);
+  }
   return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, size);
 }
 fn cdf(x: f32) -> f32 {
@@ -206,7 +211,14 @@ fn integral(x: f32, h: f32) -> f32 {
 @fragment fn fragment(in: Span) -> @location(0) vec4f {
   // Evaluate at the texel center. Interpolation from snapped corners shifts
   // a narrow Gaussian across an entire long segment.
-  let d = in.position.xy * (view.size / floor(view.size / 4)) - in.frame.xy;
+  var at = in.position.xy * (view.size / floor(view.size / 4));
+  let tilt = view.offset;
+  if (tilt.z != 0) {
+    at -= view.size / 2;
+    let y = at.y / (tilt.y + at.y * tilt.x / tilt.z);
+    at = vec2f(at.x * (1 - y * tilt.x / tilt.z), y);
+  }
+  let d = at - in.frame.xy;
   let along = dot(d, in.frame.zw) / in.data.z;
   let across = dot(d, vec2f(-in.frame.w, in.frame.z)) / in.data.z;
   var row = exp(-0.5 * across * across);

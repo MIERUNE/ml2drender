@@ -305,6 +305,31 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// The same frame with another camera.
+    #[cfg(feature = "cpu-extrusion")]
+    pub(crate) fn seen_by<'b>(&'b self, transform: &'b Transform) -> Ctx<'b> {
+        Ctx {
+            pitch: self.pitch,
+            text_quality: self.text_quality,
+            line_breaking: self.line_breaking,
+            #[cfg(feature = "label-reports")]
+            keep_label_text: self.keep_label_text,
+            #[cfg(feature = "font-faces")]
+            script_check: self.script_check,
+            tiled: self.tiled,
+            light: self.light,
+            global_state: self.global_state,
+            source_state: self.source_state.clone(),
+            feature_states: self.feature_states,
+            bucket_inputs: self.bucket_inputs,
+            queryable: self.queryable,
+            keep_buckets: self.keep_buckets,
+            shadow_strips: self.shadow_strips,
+            paint_transitions: self.paint_transitions,
+            ..Ctx::new(transform, self.images)
+        }
+    }
+
     pub(crate) fn with_bucket_inputs(mut self, groups: &'a HashMap<usize, BucketInputs>, queryable: bool) -> Self {
         self.bucket_inputs = Some(groups);
         self.queryable = queryable;

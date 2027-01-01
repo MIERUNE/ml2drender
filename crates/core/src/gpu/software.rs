@@ -35,9 +35,14 @@ impl Renderer {
         self.set_gpu_pitch(0.);
     }
 
-    /// Set the output tilt before polling resources. Globe and explicit CRS
-    /// views use the tilted cover. Mercator uses the original level texture.
+    /// Set the output tilt before polling resources. Only the Mercator mesh
+    /// pass for terrain or elevated lines needs a level ground picture.
     pub fn prepare_perspective_at_pitch(&mut self, pitch: f64) -> Result<(), Error> {
+        self.prepare_software_camera(pitch).map(|_| ())
+    }
+
+    /// Return whether ordinary Mercator can draw directly with the shared camera.
+    fn prepare_software_camera(&mut self, pitch: f64) -> Result<bool, Error> {
         let projected = matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
             || self.active_warp().is_some_and(|w| w.globeness() > 0.);
         let margin = self.active_warp().map_or(self.view.margin != 0, |w| w.margin != 0);
@@ -46,10 +51,12 @@ impl Renderer {
                 "perspective requires a map viewport without margins and pitch in 0..=60".into(),
             ));
         }
-        self.set_gpu_pitch(if projected { pitch } else { 0. });
+        let direct =
+            !projected && !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some());
+        self.set_gpu_pitch(if projected || direct { pitch } else { 0. });
         // A preceding WebGPU frame may still have a much larger ground cover.
         self.forget_reach();
-        Ok(())
+        Ok(direct)
     }
 
     /// Render straight RGBA on the CPU. Call `prepare_perspective_at_pitch`
@@ -70,7 +77,13 @@ impl Renderer {
     }
 
     fn software_frame(&mut self, pitch: f64, clock: Option<(u64, f64, f64)>) -> Result<(Vec<u8>, bool), Error> {
-        self.prepare_perspective_at_pitch(pitch)?;
+        let previous = self.pitch;
+        // Keep ordinary Mercator on the shared patterned building and shadow path.
+        if self.prepare_software_camera(pitch)? {
+            let result = self.software_pixels(clock);
+            self.set_pitch(previous);
+            return result;
+        }
         let globe = self.active_warp().is_some_and(|w| w.globeness() > 0.);
         if globe {
             self.settle_gpu_ground();
@@ -91,15 +104,11 @@ impl Renderer {
             }
             raised |= *layer.layer_type() == LayerType::FillExtrusion;
         }
-        let draw = |r: &mut Self| match clock {
-            Some((oldest, now, fade)) => r.render_frame_ms(oldest, Some(now), fade),
-            None => r.render().map(|bytes| (bytes, false)),
-        };
         if globe && self.gpu.host_grid.is_some() && self.gpu.surface.is_none() {
             return Err(Error::Unsupported("globe grid exceeds terrain coverage".into()));
         }
         if self.active_warp().is_some() && !raised && self.gpu.ground().0.is_none() {
-            return draw(self);
+            return self.software_pixels(clock);
         }
         let [width, height] = self.active_warp().map_or_else(|| self.transform.pixel_size(), |warp| warp.size);
         // Bound additional full-frame buffers before drawing the texture.
@@ -113,7 +122,7 @@ impl Renderer {
         // the other. Keep tile and symbol buckets across both kinds of frame.
         self.invalidate_frame();
         self.gpu.ground_pitch = Some(pitch);
-        let flat = draw(self);
+        let flat = self.software_pixels(clock);
         self.gpu.ground_pitch = None;
         self.invalidate_frame();
         let (mut bytes, pending) = flat?;
@@ -190,6 +199,13 @@ impl Renderer {
         };
         self.feature_index = index;
         Ok((out.into_flattened(), pending))
+    }
+
+    fn software_pixels(&mut self, clock: Option<(u64, f64, f64)>) -> Result<(Vec<u8>, bool), Error> {
+        match clock {
+            Some((oldest, now, fade)) => self.render_frame_ms(oldest, Some(now), fade),
+            None => self.render().map(|bytes| (bytes, false)),
+        }
     }
 
     fn perspective(

@@ -87,6 +87,7 @@ export class Composites {
       ['layer', GPUTextureUsage.RENDER_ATTACHMENT, groups.length > 0], ['backdrop', GPUTextureUsage.COPY_DST, reads],
     ] as const) {
       const old = this.#textures.get(name);
+      if (!needed && !old) continue;
       if (needed && old?.width === width && old.height === height) continue;
       old?.destroy();
       this.#textures.delete(name);

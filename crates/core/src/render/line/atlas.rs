@@ -2,6 +2,8 @@
 
 use crate::render::Ctx;
 use crate::render::raster::{self, Rgba};
+#[cfg(simd)]
+use crate::render::{v128::*, x4};
 use crate::style::Layer;
 
 pub(super) const LINE_ATLAS_WIDTH: usize = 256;
@@ -273,13 +275,7 @@ impl Dash {
     /// Four-lane flat-cap (`n == 0`) coverage for `|phase| < 4e6` (so `x0` fits in `i32`).
     #[cfg(simd)]
     #[inline]
-    pub(super) fn coverage_flat4(
-        &self,
-        phase: crate::render::v128::v128,
-        e0_255: crate::render::v128::v128,
-        inv_span_255: crate::render::v128::v128,
-    ) -> crate::render::v128::v128 {
-        use crate::render::v128::*;
+    pub(super) fn coverage_flat4(&self, phase: v128, e0_255: v128, inv_span_255: v128) -> v128 {
         let zero = f32x4_splat(0.0);
         let one = f32x4_splat(1.0);
         let tx = f32x4_sub(f32x4_mul(phase, f32x4_splat(LINE_ATLAS_WIDTH as f32)), f32x4_splat(0.5));
@@ -309,14 +305,36 @@ impl Dash {
     #[inline]
     pub(super) fn coverage_round4(
         &self,
-        phase: crate::render::v128::v128,
-        across: crate::render::v128::v128,
-        e0_255: crate::render::v128::v128,
-        inv_span_255: crate::render::v128::v128,
+        phase: v128,
+        across: v128,
+        e0_255: v128,
+        inv_span_255: v128,
         cutoff_positive: bool,
-        cutoff_u8: crate::render::v128::v128,
-    ) -> Option<crate::render::v128::v128> {
-        use crate::render::v128::*;
+        cutoff_u8: v128,
+    ) -> Option<v128> {
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let (w, fx, fy) = self.gather4(phase, across);
+        if cutoff_positive && !v128_any_true(u8x16_sub_sat(w, cutoff_u8)) {
+            return None;
+        }
+        let mask8 = u32x4_splat(0xff);
+        let t0 = f32x4_convert_u32x4(v128_and(w, mask8));
+        let t1 = f32x4_convert_u32x4(v128_and(u32x4_shr(w, 8), mask8));
+        let b0 = f32x4_convert_u32x4(v128_and(u32x4_shr(w, 16), mask8));
+        let b1 = f32x4_convert_u32x4(u32x4_shr(w, 24));
+        let top = f32x4_add(t0, f32x4_mul(f32x4_sub(t1, t0), fx));
+        let bot = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
+        let sdf255 = f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), fy));
+        let t = f32x4_clamp01(f32x4_mul(f32x4_sub(sdf255, e0_255), inv_span_255), zero, one);
+        Some(f32x4_mul(f32x4_mul(t, t), f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), t))))
+    }
+
+    /// The four neighboring atlas bytes per pixel, plus the two interpolation weights.
+    /// Callers keep the phase small enough to wrap the floor through a signed i32.
+    #[cfg(simd)]
+    #[inline(always)]
+    fn gather4(&self, phase: v128, across: v128) -> (v128, v128, v128) {
         let zero = f32x4_splat(0.0);
         let one = f32x4_splat(1.0);
         let tx = f32x4_sub(f32x4_mul(phase, f32x4_splat(LINE_ATLAS_WIDTH as f32)), f32x4_splat(0.5));
@@ -358,19 +376,23 @@ impl Dash {
             packed[k] = top | (bot << 16);
         }
         let w = u32x4(packed[0], packed[1], packed[2], packed[3]);
-        if cutoff_positive && !v128_any_true(u8x16_sub_sat(w, cutoff_u8)) {
-            return None;
+        (w, fx, fy)
+    }
+
+    /// Match `sample` at caps and on gradients. These triangles use weighted sums
+    /// and normalize before smoothstep, unlike the straight strip fast path.
+    #[cfg(simd)]
+    #[inline]
+    pub(super) fn sample4(&self, phase: v128, across: v128, k: &x4::K) -> v128 {
+        if !u32x4_all_true(f32x4_lt(f32x4_abs(phase), f32x4_splat(4_000_000.))) {
+            let (p, a) = (x4::lanes(phase), x4::lanes(across));
+            let lane = |i: usize| self.sample(p[i], self.n as f32 * (1. - a[i]));
+            return f32x4(lane(0), lane(1), lane(2), lane(3));
         }
-        let mask8 = u32x4_splat(0xff);
-        let t0 = f32x4_convert_u32x4(v128_and(w, mask8));
-        let t1 = f32x4_convert_u32x4(v128_and(u32x4_shr(w, 8), mask8));
-        let b0 = f32x4_convert_u32x4(v128_and(u32x4_shr(w, 16), mask8));
-        let b1 = f32x4_convert_u32x4(u32x4_shr(w, 24));
-        let top = f32x4_add(t0, f32x4_mul(f32x4_sub(t1, t0), fx));
-        let bot = f32x4_add(b0, f32x4_mul(f32x4_sub(b1, b0), fx));
-        let sdf255 = f32x4_add(top, f32x4_mul(f32x4_sub(bot, top), fy));
-        let t = f32x4_clamp01(f32x4_mul(f32x4_sub(sdf255, e0_255), inv_span_255), zero, one);
-        Some(f32x4_mul(f32x4_mul(t, t), f32x4_sub(f32x4_splat(3.0), f32x4_mul(f32x4_splat(2.0), t))))
+        let (packed, fx, fy) = self.gather4(phase, across);
+        let [a, b, c, d] = k.channels_raw::<4>(packed);
+        let lerp = |a, b, t| f32x4_add(f32x4_mul(a, f32x4_sub(k.one, t)), f32x4_mul(b, t));
+        f32x4_div(lerp(lerp(a, b, fx), lerp(c, d, fx), fy), k.f255)
     }
 
     /// Bilinear `REPEAT` sample at texture x `u` (0..1 per period) and row offset `r` in
@@ -432,6 +454,39 @@ impl Gradient {
             })
             .collect();
         Gradient { width, rows, nearest }
+    }
+
+    /// Four `sample` lookups in the same 1-based clip row.
+    #[cfg(simd)]
+    #[inline]
+    pub(super) fn sample4(&self, u: v128, split: usize, k: &x4::K) -> [v128; 4] {
+        let Some(row) = split.checked_sub(1).and_then(|r| self.rows.get(r)) else {
+            return [k.zero; 4];
+        };
+        // Zero-length clips have NaN progress and use the first texel.
+        let u = v128_bitselect(k.zero, f32x4_clamp01(u, k.zero, k.one), f32x4_ne(u, u));
+        let x = f32x4_mul(u, f32x4_splat(self.width as f32));
+        let read = |i| {
+            let idx = i32x4_max(k.zero, i32x4_min(i, i32x4_splat(self.width as i32 - 1)));
+            let at = |i: u32| u32::from_le_bytes(row[i as usize]);
+            let packed = u32x4(
+                at(u32x4_extract_lane::<0>(idx)),
+                at(u32x4_extract_lane::<1>(idx)),
+                at(u32x4_extract_lane::<2>(idx)),
+                at(u32x4_extract_lane::<3>(idx)),
+            );
+            k.channels_raw::<4>(packed).map(|v| f32x4_div(v, k.f255))
+        };
+        if self.nearest {
+            return read(i32x4_trunc_sat_f32x4(x));
+        }
+        let t = f32x4_sub(x, k.half);
+        let floor = f32x4_floor(t);
+        let f = f32x4_sub(t, floor);
+        let i = i32x4_trunc_sat_f32x4(floor);
+        let a = read(i);
+        let b = read(i32x4_add(i, i32x4_splat(1)));
+        std::array::from_fn(|j| f32x4_add(f32x4_mul(a[j], f32x4_sub(k.one, f)), f32x4_mul(b[j], f)))
     }
 
     /// `CLAMP_TO_EDGE` sample of row `split` (1-based) at `u`.

@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { SceneMSAA } from '../src/msaa.ts';
 import { GroundEffects } from '../src/ground-effects.ts';
 
-test('replacing a caster with a contact-only mesh clears the old shadow heights', t => {
+function mockTextureUsage(t: TestContext) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'GPUTextureUsage');
   t.after(() => {
     if (original) Object.defineProperty(globalThis, 'GPUTextureUsage', original);
     else Reflect.deleteProperty(globalThis, 'GPUTextureUsage');
   });
   Object.assign(globalThis, { GPUTextureUsage: { RENDER_ATTACHMENT: 1, TEXTURE_BINDING: 2, COPY_DST: 4, COPY_SRC: 8 } });
+}
+
+test('replacing a caster with a contact-only mesh clears the old shadow heights', t => {
+  mockTextureUsage(t);
   const device = {
     createShaderModule() {}, createPipelineLayout() {}, createBindGroup() {},
     createRenderPipeline: () => ({ getBindGroupLayout() {} }),
@@ -41,4 +46,46 @@ test('replacing a caster with a contact-only mesh clears the old shadow heights'
   render(contact, 64);
   assert.notEqual(effects.heights, view);
   assert.deepEqual(heights, [[3, 6], [3], [3]]);
+
+  // Composite into the caller's pass, independent of the preceding tile's scissor.
+  const calls: number[][] = [];
+  effects.composite({
+    setScissorRect(...rect: number[]) { calls.push(rect); },
+    setPipeline() {}, setBindGroup() {},
+    draw(count: number) { calls.push([count]); },
+  } as unknown as GPURenderPassEncoder);
+  assert.deepEqual(calls, [[0, 0, 64, 32], [3]]);
+});
+
+test('MSAA keeps the overlay pipeline across resizes and only discards resolve-only color', t => {
+  mockTextureUsage(t);
+  const usages: number[] = [];
+  let pipelines = 0, bindings = 0, destroyed = 0;
+  const device = {
+    createTexture({ size, usage }: { size: number[]; usage: number }) {
+      usages.push(usage);
+      return { width: size[0], height: size[1], usage, createView: () => ({}), destroy() { destroyed++; } };
+    },
+    createShaderModule() {},
+    createRenderPipeline() { pipelines++; return { getBindGroupLayout() {} }; },
+    createBindGroup() { bindings++; return {}; },
+  } as unknown as GPUDevice;
+  const encoder = {
+    beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }),
+  } as unknown as GPUCommandEncoder;
+  const aa = new SceneMSAA(device);
+  // Missing TRANSIENT_ATTACHMENT falls back to a render attachment without sampling.
+  aa.view(64, 32, true);
+  Object.assign(GPUTextureUsage, { TRANSIENT_ATTACHMENT: 16 });
+  aa.view(64, 32, true);
+  assert.equal(pipelines, 0);
+  for (const width of [64, 64, 128]) {
+    aa.view(width, 32, false);
+    aa.composite(encoder, {} as GPUTextureView);
+  }
+  aa.release();
+  assert.deepEqual(usages, [1, 17, 3, 3]);
+  assert.equal(pipelines, 1);
+  assert.equal(bindings, 2);
+  assert.equal(destroyed, 4);
 });

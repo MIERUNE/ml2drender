@@ -600,9 +600,8 @@ pub struct Renderer {
     defer_hits: bool,
     #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
-    /// The pitch of a globe in degrees.
-    #[cfg(feature = "gpu-prototype")]
-    gpu_pitch: f64,
+    /// How far the camera tilts, in degrees.
+    pitch: f64,
     /// Whether frames are for a GPU, which can show terrain.
     #[cfg(feature = "gpu-prototype")]
     gpu_view: bool,
@@ -812,8 +811,7 @@ impl Renderer {
             feature_index: None,
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
-            #[cfg(feature = "gpu-prototype")]
-            gpu_pitch: 0.,
+            pitch: 0.,
             #[cfg(feature = "gpu-prototype")]
             gpu_view: false,
             defer_hits: false,
@@ -1036,28 +1034,29 @@ impl Renderer {
         }
     }
 
-    /// Camera pitch in degrees, set by the WebGPU prototype.
-    fn tilt(&self) -> f64 {
-        #[cfg(feature = "gpu-prototype")]
-        return self.gpu_pitch;
-        #[cfg(not(feature = "gpu-prototype"))]
-        0.
+    /// Tilt the camera by 0 to 60 degrees towards what is at the top of the view. Call this before `needs`, since a
+    /// tilted view shows more. Map tiles and projected views do not tilt. Return whether `pitch` is in that range.
+    pub fn set_pitch(&mut self, pitch: f64) -> bool {
+        let valid = (0.0..=60.).contains(&pitch);
+        if valid && pitch != self.pitch {
+            self.pitch = pitch;
+            self.refresh_style_projection();
+        }
+        valid
     }
 
     /// Whether the view is that of a tilted flat map without terrain. That is a globe before it bends.
-    #[cfg(feature = "gpu-prototype")]
     fn tilts_flat_map(&self, view: &View) -> bool {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
-        self.gpu_pitch != 0.
+        #[cfg(feature = "gpu-prototype")]
+        let level = !self.lifts_ground();
+        #[cfg(not(feature = "gpu-prototype"))]
+        let level = true;
+        self.pitch != 0.
+            && level
             && self.style.globeness_with_state(zoom, self.global_state.as_ref()) == 0.
             && !view.tiled
             && !self.style.is_identity_with_state(zoom, self.global_state.as_ref())
-            && !self.lifts_ground()
-    }
-
-    #[cfg(not(feature = "gpu-prototype"))]
-    fn tilts_flat_map(&self, _: &View) -> bool {
-        false
     }
 
     fn apply_style_projection(&mut self, view: View) {
@@ -1073,7 +1072,8 @@ impl Renderer {
                 }
             }
             let clamped = View { zoom, ..view };
-            let (warp, mercator) = reproject::Warp::new_tilted_globe(&clamped, globeness, self.tilt());
+            let (warp, mercator) =
+                reproject::Warp::new_tilted_globe(&clamped, globeness, if view.tiled { 0. } else { self.pitch });
             #[cfg(feature = "gpu-prototype")]
             let mercator = self.over_relief(&clamped, &warp, mercator);
             self.view = mercator.unwrap_or(clamped);
@@ -1433,7 +1433,7 @@ impl Renderer {
     /// rendered directly into the projected output; image sources are rendered in Mercator and
     /// warped. Call `needs()` again afterwards.
     pub fn set_projected_view(&mut self, view: &reproject::ProjectedView) -> Result<(), Error> {
-        let pitch = if view.tiled || view.margin != 0 { 0. } else { self.tilt() };
+        let pitch = self.projected_pitch(view);
         if matches!(self.projection.active(), Some(ActiveProjection::Projected(v, warp)) if v == view && warp.has_crs_pitch(pitch))
         {
             return Ok(());
@@ -1646,7 +1646,8 @@ impl Renderer {
 
     fn draws_layer(&self, layer: &style::Layer) -> bool {
         layer_traits::traits(layer.layer_type()).drawn
-            && (*layer.layer_type() != LayerType::FillExtrusion || !self.active_warp().is_some_and(|w| w.is_globe()))
+            && (*layer.layer_type() != LayerType::FillExtrusion
+                || !self.active_warp().is_some_and(|w| w.is_globe() && w.globeness() > 0.))
     }
 
     /// Whether the source of a layer is needed. Perspective frames draw globe buildings separately from the base map.
@@ -1695,16 +1696,39 @@ impl Renderer {
         ctx
     }
 
+    // Only the experimental perspective API tilts explicit CRS viewports.
+    fn projected_pitch(&self, view: &reproject::ProjectedView) -> f64 {
+        #[cfg(feature = "gpu-prototype")]
+        if self.gpu_view && !view.tiled && view.margin == 0 {
+            return self.pitch;
+        }
+        let _ = view;
+        0.
+    }
+
+    // The requested pitch survives a switch to tiles or a projected box, but
+    // style expressions must see the camera actually drawing this frame.
+    fn style_pitch(&self) -> f64 {
+        if let Some(ActiveProjection::Projected(view, _)) = self.projection.active() {
+            return self.projected_pitch(view);
+        }
+        if self.tiled() || self.transform.identity {
+            return 0.;
+        }
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(pitch) = self.gpu.ground_pitch {
+            return pitch;
+        }
+        self.pitch
+    }
+
     fn ctx(&self) -> render::Ctx<'_> {
         self.ctx_for(&self.transform)
     }
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
-        #[cfg(feature = "gpu-prototype")]
-        {
-            ctx.pitch = self.gpu.ground_pitch.unwrap_or_else(|| self.tilt());
-        }
+        ctx.pitch = self.style_pitch();
         #[cfg(feature = "label-reports")]
         {
             ctx.keep_label_text = self.label_reports;

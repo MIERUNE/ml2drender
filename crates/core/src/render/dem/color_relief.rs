@@ -176,6 +176,58 @@ mod tests {
         }
     }
 
+    #[cfg(simd)]
+    proptest::proptest! {
+        #![proptest_config(crate::proptests::cases(256))]
+
+        /// Four pixels at a time must get the colors that `interpolate` gives each of them.
+        #[test]
+        fn ramp_lanes_match_single_elevations(
+            // Equal neighbors are stops that coincide.
+            steps in proptest::collection::vec((0u32..4000, proptest::prelude::any::<[u8; 4]>()), 2..9),
+            opaque in proptest::prelude::any::<bool>(),
+            opacity in 0.0f32..=1.0,
+            lanes in proptest::collection::vec([-0.2f32..1.2, -0.2f32..1.2, -0.2f32..1.2, -0.2f32..1.2], 32),
+            spread in proptest::sample::select(vec![1.0f32, 0.05]),
+        ) {
+            use crate::render::{v128::*, x4};
+            let mut at = -500.0;
+            let (elevations, colors): (Vec<f32>, Vec<[u8; 4]>) = steps
+                .into_iter()
+                .map(|(step, [r, g, b, a])| {
+                    at += step.saturating_sub(400) as f32 / 8.0;
+                    (at, [r, g, b, if opaque { 255 } else { a }])
+                })
+                .unzip();
+            let opacity = if opaque { 1.0 } else { opacity };
+            let ramp = ColorRamp {
+                simd: simd::ColorRampSimd::new(&elevations, &colors, opacity),
+                elevations,
+                colors,
+                opacity,
+                filter: Filter::Linear,
+            };
+            let (low, high) = (ramp.elevations[0], at);
+            let (k, mut last) = (x4::K::new(), 0);
+            for lanes in lanes {
+                // Lanes close to each other usually share an interval, which is the fast path.
+                let els = lanes.map(|v| low + (high - low) * (lanes[0] + (v - lanes[0]) * spread));
+                let el = f32x4(els[0], els[1], els[2], els[3]);
+                let expected = els.map(|el| ramp.interpolate(el));
+                if opaque {
+                    let mut target = Target::new(4, 1);
+                    ramp.store_opaque_el4(&mut target, 0, el, &mut last, f32x4_splat(0.5f32.next_down()), &k);
+                    let expected = expected.map(|c| raster::opaque_pixel(c).unwrap());
+                    proptest::prop_assert_eq!(&target.px[..], &expected[..], "{:?}", els);
+                } else {
+                    let channels = ramp.shade_el4::<false>(el, &mut last, &k).c.map(x4::lanes);
+                    let actual: [Rgba; 4] = std::array::from_fn(|i| channels.map(|c| c[i]));
+                    proptest::prop_assert_eq!(actual, expected, "{:?}", els);
+                }
+            }
+        }
+    }
+
     #[test]
     fn pack_dem_rounds_negative_half_steps_toward_positive_infinity() {
         let factors = [0., 0., 1., 0.];

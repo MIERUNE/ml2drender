@@ -1,4 +1,4 @@
-//! Roofs and walls as a camera above the center of the view sees them, like GL JS at `pitch` 0.
+//! Roofs and walls viewed in perspective, with the same tilt as the ground.
 //! Which surface hides which depends on the camera, so this needs a depth buffer. It is allocated on
 //! the first such layer of a frame and shared by the later ones, as in GL JS.
 use super::{
@@ -26,6 +26,137 @@ pub(super) fn hidden_margin(ctx: &Ctx, clip: [usize; 4], height_px: f64) -> [usi
         .map(|v| v.abs().ceil() as usize)
 }
 
+/// A camera that is tilted around the center of the view. Places on the ground are those of the level map, in
+/// output pixels, and so are heights.
+pub(super) struct Tilt {
+    sin: f64,
+    cos: f64,
+    center: Point,
+    /// The distance from the center of the view.
+    focal: f64,
+    near: f64,
+}
+
+impl Tilt {
+    pub(super) fn new(level: &crate::tile::Transform, [sin, cos]: [f64; 2]) -> Self {
+        let height = level.viewport_height_px();
+        Self { sin, cos, center: level.pixel_size().map(|v| v as f64 * 0.5), focal: 1.5 * height, near: height / 50. }
+    }
+
+    /// The place on the ground below the camera.
+    fn foot(&self) -> Point {
+        [self.center[0], self.center[1] + self.focal * self.sin]
+    }
+
+    /// To the right and down from the middle of the output, and away from the camera.
+    fn turn(&self, [x, y]: Point, z: f64) -> [f64; 3] {
+        let (x, y) = (x - self.center[0], y - self.center[1]);
+        [x, y * self.cos - z * self.sin, self.focal - y * self.sin - z * self.cos]
+    }
+
+    /// The place at a distance `w` that shows at an output position, and its height.
+    fn place(&self, [x, y]: Point, w: f64) -> (Point, f64) {
+        let s = w / self.focal;
+        let (x, y, z) = ((x - self.center[0]) * s, (y - self.center[1]) * s, self.focal - w);
+        ([x + self.center[0], y * self.cos + z * self.sin + self.center[1]], z * self.cos - y * self.sin)
+    }
+
+    /// The place on the ground that shows at an output position, and how far the next pixel is from there.
+    pub(super) fn ground(&self, [x, y]: Point) -> (Point, f64) {
+        let (x, y) = (x - self.center[0], y - self.center[1]);
+        let s = self.focal * self.cos / (self.focal * self.cos + y * self.sin);
+        ([x * s + self.center[0], y * s / self.cos + self.center[1]], s)
+    }
+
+    /// The ground below all that can show: what shows in the output and the way from there to the camera.
+    pub(super) fn receivers(&self, [w, h]: [f64; 2]) -> [Point; 5] {
+        let [a, b, c, d] = [[0., 0.], [w, 0.], [w, h], [0., h]].map(|p| self.ground(p).0);
+        let foot = self.foot();
+        [a, b, c, [foot[0], foot[1].max(c[1])], d]
+    }
+
+    /// Whether a part of the output can show what stands from `low` to `high` on a footprint.
+    fn shows(&self, footprint: &[Point], [low, high]: [f64; 2], [x0, y0, x1, y1]: [usize; 4]) -> bool {
+        let [left, right] = [x0, x1].map(|v| v as f64 - self.center[0]);
+        let [top, bottom] = [y0, y1].map(|v| v as f64 - self.center[1]);
+        let mut beyond = [true; 5];
+        for &p in footprint {
+            for z in [low, high] {
+                let [x, y, w] = self.turn(p, z);
+                let (x, y) = (x * self.focal, y * self.focal);
+                let outside = [x < left * w, x > right * w, y < top * w, y > bottom * w, w < self.near];
+                beyond = std::array::from_fn(|i| beyond[i] && outside[i]);
+            }
+        }
+        beyond == [false; 5]
+    }
+
+    /// A convex polygon in the output. Its corners come with a height instead of a distance.
+    fn polygon(&self, corners: &[Corner], emit: &mut impl FnMut(&[Corner])) {
+        let mut out = [[0.; 4]; 6];
+        let mut n = 0;
+        let turned = |&[x, y, z, v]: &Corner| {
+            let [x, y, w] = self.turn([x, y], z);
+            [x, y, w, v]
+        };
+        let Some(last) = corners.last() else { return };
+        let mut a = turned(last);
+        for b in corners.iter().map(turned) {
+            // Cut it where it reaches the camera.
+            if (a[2] < self.near) != (b[2] < self.near) {
+                let t = (self.near - a[2]) / (b[2] - a[2]);
+                out[n] = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t);
+                n += 1;
+            }
+            if b[2] >= self.near {
+                out[n] = b;
+                n += 1;
+            }
+            a = b;
+        }
+        if n < 3 {
+            return;
+        }
+        for c in &mut out[..n] {
+            let [x, y, w, v] = *c;
+            let s = self.focal / w;
+            *c = [x * s + self.center[0], y * s + self.center[1], 1. / w, v / w];
+        }
+        emit(&out[..n]);
+    }
+}
+
+#[cfg(test)]
+impl Tilt {
+    pub(super) fn check(&self) {
+        let near = |a: Point, b: Point| assert!((0..2).all(|k| (a[k] - b[k]).abs() < 1e-6), "{a:?} {b:?}");
+        for (p, z) in [([10., 20.], 0.), ([200., 290.], 35.), (self.center, 0.), ([440., 5.], 120.)] {
+            let [x, y, w] = self.turn(p, z);
+            let shown = [x, y].map(|v| v * self.focal / w);
+            let shown = [0, 1].map(|k| shown[k] + self.center[k]);
+            let (q, height) = self.place(shown, w);
+            near(p, q);
+            near([z, 0.], [height, 0.]);
+            if z == 0. {
+                let (q, step) = self.ground(shown);
+                near(p, q);
+                near([p[0] + step, p[1]], self.ground([shown[0] + 1., shown[1]]).0);
+            }
+        }
+        // Nothing is as close to the camera as the camera.
+        near(self.place([3., 4.], 0.).0, self.foot());
+    }
+}
+
+fn depth_range(corners: &[Corner]) -> [f64; 2] {
+    corners.iter().fold([f64::INFINITY, 0.], |[lo, hi], c| [lo.min(c[2]), hi.max(c[2])])
+}
+
+/// The triangles of a convex polygon.
+fn fan(corners: &[Corner]) -> impl Iterator<Item = [Corner; 3]> + '_ {
+    corners[1..].windows(2).map(|edge| [corners[0], edge[0], edge[1]])
+}
+
 /// A raised roof above output pixels.
 pub(super) struct Roof {
     pub(super) shape: RoofShape,
@@ -39,6 +170,69 @@ pub(super) struct Roof {
 /// The strips of a curved profile from its ridge to the eaves.
 const STRIPS: usize = 8;
 
+/// Zero where `a * x + b * y + c` is.
+type Line = [f64; 3];
+
+/// The lines along which a roof bends, apart from radial faces.
+#[allow(clippy::large_enum_variant)] // One at a time, on the stack.
+pub(super) enum Creases {
+    /// Each bends the whole roof, or is a strip of a curve.
+    Across(Vec<Line>),
+    /// The long center line, which has a positive and a negative side. On each of these, a hip separates each
+    /// end, where it is positive, from the slope between them. The breaks of a mansard are per side and per end.
+    Hips { middle: Line, hips: [[Line; 2]; 2], breaks: Option<[[Line; 2]; 2]> },
+}
+
+impl Creases {
+    /// The side of a hipped roof at `p`, and the end if that is where it slopes to.
+    fn slope(middle: Line, hips: &[[Line; 2]; 2], p: Point) -> (usize, Option<usize>) {
+        let at = usize::from(side(middle, p) > 0.);
+        (at, (0..2).find(|&end| side(hips[at][end], p) > 0.))
+    }
+
+    pub(super) fn split(&self, polygon: &[Point], emit: &mut impl FnMut(&[Point])) {
+        let (middle, hips, breaks) = match self {
+            Self::Across(lines) => return Space::Screen.split(polygon, lines, emit),
+            Self::Hips { middle, hips, breaks } => (*middle, hips, breaks),
+        };
+        // Endless hips would also cut the slopes beyond the end of the ridge, where nothing bends.
+        Space::Screen.split(polygon, &[middle], &mut |half| {
+            let (at, _) = Self::slope(middle, hips, centroid(half));
+            Space::Screen.split(
+                half,
+                &hips[at],
+                &mut |part| match (breaks, Self::slope(middle, hips, centroid(part))) {
+                    (None, _) => emit(part),
+                    (Some([_, ends]), (_, Some(end))) => Space::Screen.split(part, &[ends[end]], emit),
+                    (Some([sides, _]), (at, None)) => Space::Screen.split(part, &[sides[at]], emit),
+                },
+            );
+        });
+    }
+
+    /// Where a wall from `a` to `b` crosses a bend, in any order.
+    pub(super) fn cuts(&self, a: Point, b: Point) -> Vec<f64> {
+        let (middle, hips, breaks) = match self {
+            Self::Across(lines) => return crossings(a, b, lines),
+            Self::Hips { middle, hips, breaks } => (*middle, hips, breaks),
+        };
+        let slope = |t: f64| Self::slope(middle, hips, mix(a, b, t));
+        let mut cuts = crossings(a, b, &[middle]);
+        for k in 0..2 {
+            cuts.extend(crossings(a, b, &hips[k]).into_iter().filter(|&t| slope(t).0 == k));
+            if let Some([sides, ends]) = breaks {
+                cuts.extend(crossings(a, b, &[sides[k]]).into_iter().filter(|&t| slope(t) == (k, None)));
+                cuts.extend(crossings(a, b, &[ends[k]]).into_iter().filter(|&t| slope(t).1 == Some(k)));
+            }
+        }
+        cuts
+    }
+}
+
+fn centroid(part: &[Point]) -> Point {
+    [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64)
+}
+
 impl Roof {
     pub(super) fn curved(&self) -> bool {
         matches!(self.shape, RoofShape::Round | RoofShape::Dome)
@@ -49,7 +243,7 @@ impl Roof {
     }
 
     /// Where the roof bends, apart from radial faces. Curves are cut into strips.
-    pub(super) fn creases(&self) -> Vec<[f64; 3]> {
+    pub(super) fn creases(&self) -> Creases {
         let RoofFrame { center, u, v, half_u, half_v } = self.frame;
         // Zero where `a * du + b * dv + c` is, in pixels from the center along the two axes.
         let line = |a: f64, b: f64, c: f64| {
@@ -74,14 +268,15 @@ impl Roof {
                 let (ridge, short_h) = ((half_v - half_u).abs(), half_u.min(half_v));
                 let lower = if self.shape == RoofShape::HalfHipped { RoofShape::HALF_HIP * short_h } else { 0. };
                 let line = |long: f64, short: f64, c| if along { line(short, long, c) } else { line(long, short, c) };
-                out.push(line(0., 1., 0.));
-                for s in [-1., 1.] {
-                    out.extend([-1., 1.].map(|t| line(s, t, -ridge - lower)));
-                    if self.shape == RoofShape::Mansard {
-                        out.push(line(0., 1., s * RoofShape::PITCH_BREAK * short_h));
-                        out.push(line(1., 0., s * (ridge + RoofShape::PITCH_BREAK * short_h)));
-                    }
-                }
+                let signs = [-1., 1.];
+                let out = |at: f64| at * RoofShape::PITCH_BREAK * short_h;
+                return Creases::Hips {
+                    middle: line(0., 1., 0.),
+                    hips: signs.map(|at| signs.map(|end| line(end, -at, -ridge - lower))),
+                    breaks: (self.shape == RoofShape::Mansard).then(|| {
+                        [signs.map(|at| line(0., 1., -out(at))), signs.map(|end| line(1., 0., -end * ridge - out(end)))]
+                    }),
+                };
             }
             RoofShape::Pyramidal | RoofShape::Dome if self.radial.is_none() => {
                 out.extend([-1., 1.].map(|s| line(1. / half_u, s / half_v, 0.)));
@@ -94,12 +289,12 @@ impl Roof {
             }
             RoofShape::Pyramidal | RoofShape::Dome => {}
         }
-        out
+        Creases::Across(out)
     }
 
     /// Cut a triangle of the footprint into convex parts that are flat, or nearly flat on a curve.
-    pub(super) fn facets(&self, triangle: [Point; 3], creases: &[[f64; 3]], emit: &mut impl FnMut(&[Point])) {
-        let Some(radial) = &self.radial else { return Space::Screen.split(&triangle, creases, emit) };
+    pub(super) fn facets(&self, triangle: [Point; 3], creases: &Creases, emit: &mut impl FnMut(&[Point])) {
+        let Some(radial) = &self.radial else { return creases.split(&triangle, emit) };
         radial.facets(triangle, self.shape, emit);
     }
 }
@@ -127,6 +322,18 @@ impl RadialFootprint {
             });
         }
     }
+}
+
+#[test]
+fn a_transparent_texel_still_claims_its_depth_in_the_layer() {
+    let mut target = Target::new(1, 1);
+    target.depth = vec![0.];
+    let mut canvas = Canvas { alpha: 255, target: &mut target, colors: vec![[0; 4]] };
+    canvas.put_rgba(0, 0, 1., || [0; 4]);
+    canvas.put_rgba(0, 0, 1., || [255; 4]);
+    assert_eq!(canvas.colors[0][3], 0);
+    canvas.put_rgba(0, 0, 2., || [255; 4]);
+    assert_eq!(canvas.colors[0], [255; 4]);
 }
 
 struct Canvas<'a> {
@@ -160,13 +367,48 @@ impl Canvas<'_> {
         } else {
             let [x0, y0, x1, _] = self.target.clip;
             let color = &mut self.colors[(y - y0) * (x1 - x0) + x - x0];
-            // Of two surfaces in one place, GL JS blends the first.
-            if depth == nearest && color[3] != 0 {
+            // Buffered copies of the same wall can have different pattern origins.
+            // GL JS stencils the first hit even when its texel is transparent.
+            if depth == nearest && *color != [0; 4] {
                 return;
             }
-            *color = shade();
+            let rgba = shade();
+            // Reserve all-zero for untouched pixels. The compositor skips zero alpha.
+            *color = if rgba[3] == 0 { [1, 0, 0, 0] } else { rgba };
         }
         self.target.depth[i] = depth;
+    }
+
+    /// `put` for pixels from `from` to `to` of a plane with one color. Its depth is `start` at pixel 0 and grows
+    /// by `step` per pixel.
+    #[inline(always)]
+    fn put_plane(&mut self, y: usize, from: usize, to: usize, [step, start]: [f64; 2], range: [f64; 2], rgb: [u8; 3]) {
+        let depth = |x: usize| (step * (x as f64 + 0.5) + start).clamp(range[0], range[1]) as f32;
+        if self.target.cull {
+            return (from..to).for_each(|x| self.put(x, y, depth(x), || rgb));
+        }
+        let color = [rgb[0], rgb[1], rgb[2], self.alpha];
+        let row = y * self.target.w;
+        let depths = &mut self.target.depth[row + from..row + to];
+        if self.colors.is_empty() {
+            let pixels = &mut self.target.px[row + from..row + to];
+            for (k, (px, nearest)) in pixels.iter_mut().zip(depths).enumerate() {
+                let q = depth(from + k);
+                if q >= *nearest {
+                    (*px, *nearest) = (color, q);
+                }
+            }
+        } else {
+            let [x0, y0, x1, _] = self.target.clip;
+            let row = (y - y0) * (x1 - x0);
+            let pixels = &mut self.colors[row + from - x0..row + to - x0];
+            for (k, (px, nearest)) in pixels.iter_mut().zip(depths).enumerate() {
+                let q = depth(from + k);
+                if q > *nearest || q == *nearest && px[3] == 0 {
+                    (*px, *nearest) = (color, q);
+                }
+            }
+        }
     }
 
     /// `put` for pixels from `from` to `to` that share a depth and a color.
@@ -296,6 +538,7 @@ pub(super) fn draw(
     light: &LightParams,
     opacity: Option<f32>,
     shadows: Option<(&Field, &Grid)>,
+    tilt: Option<&Tilt>,
 ) {
     let (clip, target, mut index) = match output {
         Output::Frame(t, i) => (t.clip, Some(t), i),
@@ -327,12 +570,19 @@ pub(super) fn draw(
     let wall_ao = if walls.radius > 0. { walls.intensity as f32 } else { 0. };
     let ao_reach = walls.radius as f32;
     let (m_per_px, ground) = (meters_per_pixel(ctx), |p: Point, w: f64| {
+        if let Some(tilt) = tilt {
+            return tilt.place(p, w).0;
+        }
         let s = w / focal;
         [0, 1].map(|k| (p[k] - center[k]) * s + center[k])
     });
     let mut clipped = Vec::new();
+    // What a camera below a roof or behind a wall would see of it does not show.
+    let eye = tilt.map_or(center, Tilt::foot);
+    let eye_m = tilt.map_or(f64::INFINITY, |t| focal * t.cos / px_per_m);
     let (mut screen, mut base_pts, mut top_pts, mut placed) = (Vec::new(), Vec::new(), Vec::new(), None);
 
+    let mut wall_origins = crate::hash::HashMap::default();
     buildings.visit(|i, building| {
         let alpha = if opacity.is_some() { 255 } else { (building.opacity * 255.).round().max(1.) as u8 };
         if let Some(canvas) = &mut canvas {
@@ -348,7 +598,7 @@ pub(super) fn draw(
         let pattern = building.pattern.map(|image| super::Pattern::new(ctx, layer, tile, image));
         let distance = |z: f64| focal - z * px_per_m;
         let (top, bottom) = (distance(building.height), distance(building.base));
-        if bottom <= near {
+        if tilt.is_none() && bottom <= near {
             return;
         }
         let at_scale = |p: [f64; 2], s: f64| [(p[0] - center[0]) * s + center[0], (p[1] - center[1]) * s + center[1]];
@@ -375,7 +625,14 @@ pub(super) fn draw(
             base_pts.clear();
             top_pts.clear();
             let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-            for &p in &screen {
+            if let Some(tilt) = tilt {
+                let heights = [building.base, building.height.max(building.base)].map(|z| z * px_per_m);
+                if !tilt.shows(&screen, heights, clip) {
+                    continue;
+                }
+                bounds = [x0, y0, x1, y1].map(|v| v as f64);
+            }
+            for &p in screen.iter().filter(|_| tilt.is_none()) {
                 let bp = at_scale(p, s_bottom);
                 let tp = at_scale(p, s_top_clamped);
                 base_pts.push(bp);
@@ -396,9 +653,12 @@ pub(super) fn draw(
                     Raised::new(building, ctx, tile, footprint.points[0]).over(outer, t.bearing_deg, m_per_px);
                 Roof { shape: building.shape, frame, radial, eaves, rise: building.height as f32 - eaves, m_per_px }
             });
-            let roof = roof.filter(|roof| roof.rise > 1e-4);
-            let creases = roof.as_ref().map(Roof::creases).unwrap_or_default();
-            if roof.is_none()
+            let roof = roof.filter(|roof| roof.rise > 1e-4).map(|roof| {
+                let creases = roof.creases();
+                (roof, creases)
+            });
+            if tilt.is_none()
+                && roof.is_none()
                 && top > near
                 && building.is_area()
                 && let Some(hits) = &mut index
@@ -410,13 +670,78 @@ pub(super) fn draw(
                     }));
                 }
             }
-            if let Some(roof) = roof.as_ref().filter(|_| top > near) {
+            if let Some((roof, creases)) = roof.as_ref().filter(|_| tilt.is_some() || top > near) {
                 let mut facet = |part: &[Point]| {
-                    let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
+                    let middle = centroid(part);
                     // A slope is up to half a cell of rise away from the stored heights, which would dot it.
                     let cell_m = shadows.map_or(0., |(_, g)| m_per_px * g.scale) as f32;
                     let slope = |n: [f32; 3]| (light.facing(n), 0.5 * cell_m * n[0].hypot(n[1]) / n[2].max(0.1));
                     let plain = (!roof.curved()).then(|| slope(roof.at(middle).1));
+                    // A plane has one color in the sun and one in the shade. Facing away from the sun they are equal.
+                    let lit = plain.map(|(facing, _)| round(light.surface(building.roof, facing, 1., 0.)));
+                    let shadows = shadows.filter(|_| plain.is_none_or(|(facing, _)| facing > 0.));
+                    let shaded =
+                        shadows.and(plain).map(|(facing, _)| round(light.surface(building.roof, facing, 1., 1.)));
+                    let mut fill = |tri: [Corner; 3], range: [f64; 2]| {
+                        if let Some(hits) = &mut index {
+                            hits.building_face(tri.map(|[x, y, z, _]| [x, y, z]));
+                        }
+                        let Some(canvas) = &mut canvas else { return };
+                        let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { return };
+                        let depth = plane(&tri, 2);
+                        if let Some(color) = lit.filter(|_| shadows.is_none() && pattern.is_none()) {
+                            setup.runs_dyn(&mut |y, from, to| {
+                                let start = depth[1] * (y as f64 + 0.5) + depth[2];
+                                canvas.put_plane(y, from, to, [depth[0], start], range, color);
+                            });
+                            return;
+                        }
+                        setup.runs_dyn(&mut |y, from, to| {
+                            let cy = y as f64 + 0.5;
+                            for x in from..to {
+                                let cx = x as f64 + 0.5;
+                                let q = (depth[0] * cx + depth[1] * cy + depth[2]).clamp(range[0], range[1]);
+                                canvas.put_rgba(x, y, q as f32, || {
+                                    let (p, z) = match tilt {
+                                        Some(tilt) => tilt.place([cx, cy], 1. / q),
+                                        None => (ground([cx, cy], 1. / q), focal - 1. / q),
+                                    };
+                                    let (facing, lift) = plain.unwrap_or_else(|| slope(roof.at(p).1));
+                                    let z = z / px_per_m;
+                                    let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32 + lift));
+                                    if let Some(texture) = &pattern {
+                                        pack(texture.roof(p, light.pattern_light(facing, 1., shadow)))
+                                    } else {
+                                        let known = match shadow {
+                                            0. => lit,
+                                            1. => shaded,
+                                            _ => None,
+                                        };
+                                        let [r, g, b] = known
+                                            .unwrap_or_else(|| round(light.surface(building.roof, facing, 1., shadow)));
+                                        [r, g, b, alpha]
+                                    }
+                                });
+                            }
+                        });
+                    };
+                    if let Some(tilt) = tilt {
+                        let corner = |p: Point| [p[0], p[1], f64::from(roof.at(p).0) * px_per_m, 0.];
+                        let first = corner(part[0]);
+                        for edge in part[1..].windows(2) {
+                            let tri = [first, corner(edge[0]), corner(edge[1])];
+                            tilt.polygon(&tri, &mut |seen| {
+                                // From below, a roof shows its other side.
+                                let turns = |[a, b, c]: [Corner; 3]| {
+                                    (b[0] - a[0]) * (c[1] - a[1]) > (c[0] - a[0]) * (b[1] - a[1])
+                                };
+                                if turns(tri) == turns([seen[0], seen[1], seen[2]]) {
+                                    fan(seen).for_each(|tri| fill(tri, depth_range(seen)));
+                                }
+                            });
+                        }
+                        return;
+                    }
                     let corner = |p: Point| {
                         let w = distance(f64::from(roof.at(p).0));
                         let [x, y] = at(p, w);
@@ -424,39 +749,14 @@ pub(super) fn draw(
                     };
                     let first = corner(part[0]);
                     for edge in part[1..].windows(2) {
-                        let tri = [first, corner(edge[0]), corner(edge[1])];
-                        if let Some(hits) = &mut index {
-                            hits.building_face(tri.map(|[x, y, z, _]| [x, y, z]));
-                        }
-                        let Some(canvas) = &mut canvas else { continue };
-                        let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
-                        let depth = plane(&tri, 2);
-                        let range = [inv_bottom, 1. / top];
-                        setup.runs_dyn(&mut |y, from, to| {
-                            let cy = y as f64 + 0.5;
-                            for x in from..to {
-                                let cx = x as f64 + 0.5;
-                                let q = (depth[0] * cx + depth[1] * cy + depth[2]).clamp(range[0], range[1]);
-                                canvas.put_rgba(x, y, q as f32, || {
-                                    let p = ground([cx, cy], 1. / q);
-                                    let (facing, lift) = plain.unwrap_or_else(|| slope(roof.at(p).1));
-                                    let z = (focal - 1. / q) / px_per_m;
-                                    let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32 + lift));
-                                    if let Some(texture) = &pattern {
-                                        pack(texture.roof(p, light.pattern_light(facing, 1., shadow)))
-                                    } else {
-                                        let [r, g, b] = round(light.surface(building.roof, facing, 1., shadow));
-                                        [r, g, b, alpha]
-                                    }
-                                });
-                            }
-                        });
+                        fill([first, corner(edge[0]), corner(edge[1])], [inv_bottom, 1. / top]);
                     }
                 };
                 for triangle in triangles {
-                    roof.facets(triangle.map(|i| screen[i as usize]), &creases, &mut facet);
+                    roof.facets(triangle.map(|i| screen[i as usize]), creases, &mut facet);
                 }
-            } else if top > near
+            } else if tilt.is_none()
+                && top > near
                 && building.is_area()
                 && let Some(texture) = &pattern
                 && let Some(canvas) = &mut canvas
@@ -475,10 +775,7 @@ pub(super) fn draw(
                         }
                     });
                 }
-            } else if top > near
-                && building.is_area()
-                && let Some(canvas) = &mut canvas
-            {
+            } else if building.is_area() && (if tilt.is_some() { building.height < eye_m } else { top > near }) {
                 let depth = inv_top_clamped as f32;
                 let flat_shadow = shadows.and_then(|(f, g)| {
                     let params = f.flat_roof_shadow(building.height as f32);
@@ -514,7 +811,52 @@ pub(super) fn draw(
                     }
                     Some((f, g, params))
                 });
-                if let Some((f, g, params)) = flat_shadow {
+                if let Some(tilt) = tilt {
+                    let z = building.height * px_per_m;
+                    let mut cache = StripCache::default();
+                    for triangle in triangles {
+                        let corners = triangle.map(|i| screen[i as usize]).map(|[x, y]| [x, y, z, 0.]);
+                        tilt.polygon(&corners, &mut |seen| {
+                            let range = depth_range(seen);
+                            for tri in fan(seen) {
+                                if let Some(hits) = &mut index {
+                                    hits.building_face(tri.map(|[x, y, z, _]| [x, y, z]));
+                                }
+                                let Some(canvas) = &mut canvas else { continue };
+                                let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else {
+                                    continue;
+                                };
+                                let depth = plane(&tri, 2);
+                                setup.runs_dyn(&mut |y, from, to| {
+                                    let cy = y as f64 + 0.5;
+                                    let d = depth[1] * cy + depth[2];
+                                    for x in from..to {
+                                        let cx = x as f64 + 0.5;
+                                        let q = (depth[0] * cx + d).clamp(range[0], range[1]);
+                                        canvas.put_rgba(x, y, q as f32, || {
+                                            let p = tilt.place([cx, cy], 1. / q).0;
+                                            let shadow = flat_shadow.as_ref().map_or(0., |(f, g, params)| {
+                                                let [gx, gy] = g.at(p).map(|v| v - 0.5);
+                                                f.shadow_flat(gx, gy, params, &mut cache)
+                                            });
+                                            if let Some(texture) = &pattern {
+                                                return pack(texture.roof(p, light.pattern_light(up, 1., shadow)));
+                                            }
+                                            let [r, g, b] = if shadow == 0. {
+                                                sunlit
+                                            } else {
+                                                round(light.surface(building.roof, up, 1., shadow))
+                                            };
+                                            [r, g, b, alpha]
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                    }
+                } else if let Some((f, g, params)) = flat_shadow
+                    && let Some(canvas) = &mut canvas
+                {
                     let shaded = round(light.surface(building.roof, up, 1., 1.));
                     let s = top / focal;
                     let sunlit_px = [sunlit[0], sunlit[1], sunlit[2], 255];
@@ -589,7 +931,7 @@ pub(super) fn draw(
                             }
                         });
                     }
-                } else {
+                } else if let Some(canvas) = &mut canvas {
                     for triangle in triangles {
                         let Some(setup) = raster::Setup::new(clip, triangle.map(|i| top_pts[i as usize])) else {
                             continue;
@@ -611,7 +953,7 @@ pub(super) fn draw(
             let mut start = 0;
             for (k, &len) in footprint.ring_lens.iter().enumerate() {
                 let (ring, points) = (&footprint.points[start..start + len], &screen[start..start + len]);
-                let (ring_base, ring_top) = (&base_pts[start..start + len], &top_pts[start..start + len]);
+                let placed = start..start + len;
                 start += len;
                 if entirely_outside(ring) {
                     continue;
@@ -619,22 +961,11 @@ pub(super) fn draw(
                 let turn = if building.is_area() && super::clockwise(ring) != (k == 0) { -1. } else { 1. };
                 // A line has no wall from its end to its start.
                 let walls = if building.is_area() { len } else { len.saturating_sub(1) };
+                let crosses_tile = patterned && ring.as_flattened().iter().any(|v| !(0.0..=EXTENT).contains(v));
                 let mut distance_along: f64 = 0.;
                 for i in 0..walls {
                     let j = (i + 1) % len;
-                    let clipped_wall = ![ring[i], ring[j]].as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v));
-                    let (a, b) = if clipped_wall {
-                        let vertex = |[x, y]: Point| [x, y, 0.];
-                        let Some([a, b, _, _]) = crate::render::fill::clip_wall(vertex(ring[i]), vertex(ring[j]), 0.)
-                        else {
-                            continue;
-                        };
-                        (to_screen([a[0], a[1]]), to_screen([b[0], b[1]]))
-                    } else {
-                        (points[i], points[j])
-                    };
-                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-                    if dx == 0. && dy == 0. || on_boundary([ring[i], ring[j]]) {
+                    if on_boundary([ring[i], ring[j]]) {
                         continue;
                     }
                     // Count hidden walls too. GL JS stores the rounded distances
@@ -648,8 +979,49 @@ pub(super) fn draw(
                         edge = [(distance_along + len).round(), distance_along.round()];
                         distance_along += len;
                     }
+                    let clipped_wall = ![ring[i], ring[j]].as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v));
+                    // GL JS paints the buffered wall from the first tile. Keep
+                    // that origin for both pieces, while clipping geometry for hits.
+                    let mut wall_pattern = None;
+                    if crosses_tile && let Some(image) = building.pattern {
+                        let id = tile.canonical;
+                        let endpoints = [ring[i], ring[j]].map(|[x, y]| {
+                            [(f64::from(id.x) * EXTENT + x).to_bits(), (f64::from(id.y) * EXTENT + y).to_bits()]
+                        });
+                        let key = (id.z, tile.wrap, endpoints);
+                        let (first, distances) = *wall_origins.entry(key).or_insert((*tile, edge));
+                        if first != *tile {
+                            wall_pattern = Some(super::Pattern::new(ctx, layer, &first, image));
+                            edge = distances;
+                        }
+                    }
+                    let (a, b) = if clipped_wall {
+                        let vertex = |[x, y]: Point| [x, y, 0.];
+                        let Some([a, b, _, _]) = crate::render::fill::clip_wall(vertex(ring[i]), vertex(ring[j]), 0.)
+                        else {
+                            continue;
+                        };
+                        (to_screen([a[0], a[1]]), to_screen([b[0], b[1]]))
+                    } else {
+                        (points[i], points[j])
+                    };
+                    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+                    if dx == 0. && dy == 0. {
+                        continue;
+                    }
+                    // The texture advances along the original edge, including
+                    // the part clipped away at the tile boundary.
+                    if clipped_wall && pattern.is_some() {
+                        let [x, y] = points[i];
+                        let (u, v) = (points[j][0] - x, points[j][1] - y);
+                        let span = edge[1] - edge[0];
+                        edge = [a, b].map(|p| {
+                            let t = if u.abs() > v.abs() { (p[0] - x) / u } else { (p[1] - y) / v };
+                            edge[0] + t * span
+                        });
+                    }
                     // The camera sees only the front of a wall.
-                    if (dy * (center[0] - a[0]) - dx * (center[1] - a[1])) * turn <= 0. {
+                    if (dy * (eye[0] - a[0]) - dx * (eye[1] - a[1])) * turn <= 0. {
                         continue;
                     }
                     // Not `hypot`, which is slow without a fused multiply-add as in Wasm.
@@ -697,8 +1069,8 @@ pub(super) fn draw(
                         let [x, y] = at(p, w);
                         [x, y, 1. / w, up / w]
                     };
-                    let mut draw_panel_quad = |quad: [Corner; 4], range: [f64; 2]| {
-                        for tri in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
+                    let mut draw_panel_quad = |corners: &[Corner], range: [f64; 2]| {
+                        for tri in fan(corners) {
                             if let Some(hits) = &mut index {
                                 hits.building_face(tri.map(|[x, y, z, _]| [x, y, z]));
                             }
@@ -707,7 +1079,7 @@ pub(super) fn draw(
                             let no_cull = !canvas.target.cull;
                             let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
                             let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
-                            if let Some(texture) = &pattern {
+                            if let Some(texture) = wall_pattern.as_ref().or(pattern.as_ref()) {
                                 let [lo, hi] = if gradient { [low, high] } else { [1.; 2] };
                                 setup.runs_dyn(&mut |y, left, right| {
                                     for x in left..right {
@@ -728,41 +1100,9 @@ pub(super) fn draw(
                                     }
                                 });
                             } else if plain && let Some(flat_rgb) = flat {
-                                let flat_px = [flat_rgb[0], flat_rgb[1], flat_rgb[2], alpha];
                                 setup.runs_dyn(&mut |y, left, right| {
-                                    let cy = y as f64 + 0.5;
-                                    let d = depth[1] * cy + depth[2];
-                                    if no_cull && opaque {
-                                        let row = y * canvas.target.w;
-                                        let depths = &mut canvas.target.depth[row + left..row + right];
-                                        let pixels = &mut canvas.target.px[row + left..row + right];
-                                        for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
-                                            let q = (depth[0] * ((left + k) as f64 + 0.5) + d).clamp(range[0], range[1])
-                                                as f32;
-                                            if q >= *nearest {
-                                                *px = flat_px;
-                                                *nearest = q;
-                                            }
-                                        }
-                                    } else if no_cull {
-                                        let row = y * canvas.target.w;
-                                        let crow = (y - y0) * (x1 - x0);
-                                        let depths = &mut canvas.target.depth[row + left..row + right];
-                                        let pixels = &mut canvas.colors[crow + left - x0..crow + right - x0];
-                                        for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
-                                            let q = (depth[0] * ((left + k) as f64 + 0.5) + d).clamp(range[0], range[1])
-                                                as f32;
-                                            if q > *nearest || (q == *nearest && px[3] == 0) {
-                                                *px = flat_px;
-                                                *nearest = q;
-                                            }
-                                        }
-                                    } else {
-                                        for x in left..right {
-                                            let q = (depth[0] * (x as f64 + 0.5) + d).clamp(range[0], range[1]);
-                                            canvas.put(x, y, q as f32, || flat_rgb);
-                                        }
-                                    }
+                                    let start = depth[1] * (y as f64 + 0.5) + depth[2];
+                                    canvas.put_plane(y, left, right, [depth[0], start], range, flat_rgb);
                                 });
                             } else if plain {
                                 let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
@@ -871,7 +1211,19 @@ pub(super) fn draw(
                             }
                         }
                     };
-                    let Some(roof) = &roof else {
+                    // The height of a wall at its two ends, and how much of the whole height that is.
+                    let upright = |a: Point, b: Point, [upper_a, upper_b]: [[f64; 2]; 2]| {
+                        let corner = |[x, y]: Point, [z, up]: [f64; 2]| [x, y, z * px_per_m, up];
+                        let foot = [building.base, 0.];
+                        [corner(a, foot), corner(b, foot), corner(b, upper_b), corner(a, upper_a)]
+                    };
+                    let Some((roof, creases)) = &roof else {
+                        if let Some(tilt) = tilt {
+                            let quad = upright(a, b, [[building.height, 1.]; 2]);
+                            tilt.polygon(&quad, &mut |seen| draw_panel_quad(seen, depth_range(seen)));
+                            continue;
+                        }
+                        let (ring_base, ring_top) = (&base_pts[placed.clone()], &top_pts[placed.clone()]);
                         let [ba, bb] = if clipped_wall {
                             [a, b].map(|p| at_scale(p, s_bottom))
                         } else {
@@ -888,20 +1240,25 @@ pub(super) fn draw(
                             [tb[0], tb[1], inv_top_clamped, share_over_upper],
                             [ta[0], ta[1], inv_top_clamped, share_over_upper],
                         ];
-                        draw_panel_quad(quad, [inv_bottom, inv_top_clamped]);
+                        draw_panel_quad(&quad, [inv_bottom, inv_top_clamped]);
                         continue;
                     };
                     let mut panel = |a: Point, b: Point, [upper_a, upper_b]: [[f64; 2]; 2]| {
+                        if let Some(tilt) = tilt {
+                            let quad = upright(a, b, [upper_a, upper_b]);
+                            tilt.polygon(&quad, &mut |seen| draw_panel_quad(seen, depth_range(seen)));
+                            return;
+                        }
                         let quad = [
                             corner(a, bottom, 0.),
                             corner(b, bottom, 0.),
                             corner(b, upper_b[0], upper_b[1]),
                             corner(a, upper_a[0], upper_a[1]),
                         ];
-                        draw_panel_quad(quad, [inv_bottom, 1. / upper_a[0].min(upper_b[0])]);
+                        draw_panel_quad(&quad, [inv_bottom, 1. / upper_a[0].min(upper_b[0])]);
                     };
                     // The wall ends at the roof, which can bend above it.
-                    let mut cuts = crossings(a, b, &creases);
+                    let mut cuts = creases.cuts(a, b);
                     // Around a courtyard, a radial roof can bend anywhere.
                     if roof.radial.is_some() && k != 0 {
                         cuts.extend((1..STRIPS).map(|i| i as f64 / STRIPS as f64));
@@ -910,6 +1267,10 @@ pub(super) fn draw(
                     let rim = |p: Point| {
                         // The distance to a radial roof can miss 1 at the edge by its rounding.
                         let z = if roof.radial.is_some() && k == 0 { roof.eaves } else { roof.at(p).0 };
+                        if tilt.is_some() {
+                            let z = f64::from(z).clamp(building.base, building.height);
+                            return [z, (z - building.base) / h_span];
+                        }
                         let w = distance(f64::from(z)).max(near).min(bottom);
                         [w, (bottom - w) / (bottom - top)]
                     };

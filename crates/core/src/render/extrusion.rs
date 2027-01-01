@@ -1,4 +1,4 @@
-//! `fill-extrusion` at `pitch` 0: orthographic for map tiles, and with walls in `perspective` for other views.
+//! Orthographic buildings on tiles, with perspective roofs and walls in Mercator views.
 //!
 //! Draws extruded building roofs into a per-layer height buffer (`height`, sloped `z(x, y)` for
 //! `fill-extrusion-roof-*` shapes, and `base`), evaluates ground ambient occlusion from scanline
@@ -342,6 +342,38 @@ impl RoofPaint {
     }
 }
 
+/// What a sloped roof leaves in each visible pixel.
+enum Slopes<'a> {
+    /// For shadows and patterns, which change the light later. Empty if all roofs are flat.
+    Normals(&'a mut [[f32; 3]]),
+    /// The color, for one paint without them. Most pixels repeat the last normal.
+    Colors { buf: &'a mut [[u8; 4]], light: &'a LightParams, paint: &'a RoofPaint, last: ([f32; 3], [u8; 4]) },
+}
+
+impl Slopes<'_> {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Normals(buf) if buf.is_empty())
+    }
+
+    #[inline(always)]
+    fn set(&mut self, i: usize, normal: [f32; 3]) {
+        match self {
+            Self::Normals(buf) => {
+                if !buf.is_empty() {
+                    buf[i] = normal;
+                }
+            }
+            Self::Colors { buf, light, paint, last } => {
+                if last.0 != normal {
+                    let [r, g, b] = paint.lit(light, normal, 0.);
+                    *last = (normal, [r, g, b, 255]);
+                }
+                buf[i] = last.1;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RoofFace {
     Triangle([[f64; 2]; 3]),
@@ -604,6 +636,18 @@ impl TileRoof {
     }
 }
 
+// Both drawing and deferred queries use the same level footprint, then
+// project each clipped roof and wall with the tilt of the ground.
+fn ground_and_tilt<'a>(
+    ctx: &'a Ctx<'_>,
+    level: Option<&'a (crate::tile::Transform, [f64; 2])>,
+) -> (Option<Ctx<'a>>, Option<perspective::Tilt>) {
+    match level {
+        Some((t, pitch)) => (Some(ctx.seen_by(t)), Some(perspective::Tilt::new(t, *pitch))),
+        None => (None, None),
+    }
+}
+
 pub(crate) fn query(
     layer: &Layer,
     ctx: &Ctx,
@@ -612,6 +656,10 @@ pub(crate) fn query(
     perspective: bool,
     index: &mut crate::FeatureIndex,
 ) {
+    let level = ctx.transform.before_tilt();
+    let (above, tilt) = ground_and_tilt(ctx, level.as_ref());
+    let ctx = above.as_ref().unwrap_or(ctx);
+    let tilt = tilt.as_ref();
     if ctx.transform.warp().is_some_and(|w| w.is_globe()) || tiles.is_empty() {
         return;
     }
@@ -631,6 +679,7 @@ pub(crate) fn query(
             &light,
             buildings.uniform_opacity(),
             None,
+            tilt,
         );
     }
     visit_roofs(layer, ctx, tiles, &buildings, clip.map(|v| v as f64), m_per_px, Some(index), |_, _, _, _| {});
@@ -742,7 +791,7 @@ fn visit_roofs<'a>(
     });
 }
 
-/// Draw a `fill-extrusion` layer at `pitch` 0 with ground AO and directional shadows. Map tiles look at
+/// Draw a `fill-extrusion` layer with ground AO and directional shadows. Map tiles look at
 /// every roof from straight above, so that separate tiles meet. Other views have a `perspective`.
 pub fn draw_fill_extrusion(
     target: &mut Target,
@@ -756,6 +805,10 @@ pub fn draw_fill_extrusion(
     if let Some(hits) = &mut index {
         hits.begin_layer(layer, target.clip);
     }
+    let level = ctx.transform.before_tilt();
+    let (above, tilt) = ground_and_tilt(ctx, level.as_ref());
+    let ctx = above.as_ref().unwrap_or(ctx);
+    let tilt = tilt.as_ref();
     if ctx.transform.warp().is_some_and(|w| w.is_globe()) || tiles.is_empty() {
         return;
     }
@@ -794,8 +847,12 @@ pub fn draw_fill_extrusion(
                 field::Ao { intensity: if ao_radius_px > 0.0 { ao_intensity } else { 0.0 }, radius_m: ao_radius_m };
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
             field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
+                if let Some(tilt) = tilt {
+                    return tilt.receivers([target.w, target.h].map(|v| v as f64)).to_vec();
+                }
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
-                [[cx0 as f64 - l, cy0 as f64 - t], [cx1 as f64 + r, cy1 as f64 + b]]
+                let (x, y) = ([cx0 as f64 - l, cx1 as f64 + r], [cy0 as f64 - t, cy1 as f64 + b]);
+                vec![[x[0], y[0]], [x[1], y[0]], [x[1], y[1]], [x[0], y[1]]]
             })
         });
         let field = field.flatten();
@@ -813,11 +870,19 @@ pub fn draw_fill_extrusion(
                 &light,
                 opacity,
                 seen,
+                tilt,
             );
         }
         if let Some((field, grid)) = &field {
             let shades = field::Shades::new(&light);
             let step = field::Field::row_step(grid);
+            let shade = |x: usize, y: usize, px: &mut [[u8; 4]]| {
+                let Some(tilt) = tilt else { return field.shade_row(grid, step, &shades, x, y, px) };
+                // A row of the output is one of the ground, farther away.
+                let (from, scale) = tilt.ground([x as f64 + 0.5, y as f64 + 0.5]);
+                let step = [grid.x[0], grid.y[0]].map(|v| (v * scale * 65536.).round() as i64);
+                field.shade_line(grid, from, step, &shades, px);
+            };
             if !target.cull && opaque {
                 for y in cy0..cy1 {
                     let row = y * target.w;
@@ -832,14 +897,7 @@ pub fn draw_fill_extrusion(
                             i += 1;
                         }
                         if from < i {
-                            field.shade_row(
-                                grid,
-                                step,
-                                &shades,
-                                cx0 + from,
-                                y,
-                                &mut target.px[row + cx0 + from..row + cx0 + i],
-                            );
+                            shade(cx0 + from, y, &mut target.px[row + cx0 + from..row + cx0 + i]);
                         }
                     }
                 }
@@ -855,7 +913,7 @@ pub fn draw_fill_extrusion(
                             x += 1;
                         }
                         if show {
-                            field.shade_row(grid, step, &shades, from, y, &mut target.px[row + from..row + x]);
+                            shade(from, y, &mut target.px[row + from..row + x]);
                         }
                     }
                 }
@@ -871,6 +929,7 @@ pub fn draw_fill_extrusion(
                 &light,
                 opacity,
                 seen,
+                tilt,
             );
         }
         return;
@@ -1032,13 +1091,23 @@ pub fn draw_fill_extrusion(
     } else {
         AoEmitter::F32(vec![0.0f32; ao_n])
     };
-    let mut normal_buf = if flat { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
+    // Without shadows and patterns, the color of a sloped roof only depends on its normal.
+    let colored = !flat && !shadows && patterns.is_empty() && same_paint;
+    let mut normal_buf = if flat || colored { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
+    // Transparent where no roof covers the center of the pixel.
+    let mut color_buf = if colored { vec![[0u8; 4]; visible] } else { Vec::new() };
     let mut roof_ids = vec![0u32; visible];
     let mut coverage = vec![0u16; visible];
     let paints: Vec<RoofPaint> = if same_paint {
         vec![RoofPaint::new(&light, shapes[0].color, shapes[0].opacity)]
     } else {
         shapes.iter().map(|s| RoofPaint::new(&light, s.color, s.opacity)).collect()
+    };
+
+    let mut slopes = if colored {
+        Slopes::Colors { buf: &mut color_buf, light: &light, paint: &paints[0], last: ([f32::NAN; 3], [0; 4]) }
+    } else {
+        Slopes::Normals(&mut normal_buf)
     };
 
     // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
@@ -1067,7 +1136,7 @@ pub fn draw_fill_extrusion(
                 &mut height_buf,
                 columns.as_mut(),
                 &mut ao_emitter,
-                &mut normal_buf,
+                &mut slopes,
                 &mut roof_ids,
                 &mut coverage,
                 id as u32,
@@ -1097,7 +1166,7 @@ pub fn draw_fill_extrusion(
             &mut height_buf,
             columns.as_mut(),
             &mut ao_emitter,
-            &mut normal_buf,
+            &mut slopes,
             &mut roof_ids,
             &mut coverage,
             id as u32,
@@ -1153,6 +1222,7 @@ pub fn draw_fill_extrusion(
             &coverage,
             &roof_ids,
             &normal_buf,
+            &color_buf,
             &shadow_buf,
             &ao_buf,
             bw,
@@ -1171,6 +1241,7 @@ pub fn draw_fill_extrusion(
         &coverage,
         &roof_ids,
         &normal_buf,
+        &color_buf,
         &shadow_buf,
         &ao_buf,
         bw,
@@ -1193,6 +1264,7 @@ fn composite_rows<S: fearless_simd::Simd>(
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
+    color_buf: &[[u8; 4]],
     shadow_buf: &[f32],
     ao_buf: &[f32],
     bw: usize,
@@ -1282,6 +1354,11 @@ fn composite_rows<S: fearless_simd::Simd>(
                 dx += 1;
                 continue;
             }
+            if mask == 0x1ff && !color_buf.is_empty() && paints[0].opacity >= 1. {
+                target.px[t_idx] = color_buf[row_v + dx];
+                dx += 1;
+                continue;
+            }
             let b_idx = row_b + dx;
             let v_idx = row_v + dx;
             let wx = wx_off + dx;
@@ -1300,6 +1377,7 @@ fn composite_rows<S: fearless_simd::Simd>(
                 coverage,
                 roof_ids,
                 normal_buf,
+                color_buf,
                 shadow_buf,
                 ao_buf,
                 flat,
@@ -1318,6 +1396,7 @@ fn composite_rows_scalar(
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
+    color_buf: &[[u8; 4]],
     shadow_buf: &[f32],
     ao_buf: &[f32],
     bw: usize,
@@ -1346,7 +1425,7 @@ fn composite_rows_scalar(
             let wx = (pad_l - window.x0) + (x - cx0);
             composite_one(
                 target, t_idx, b_idx, v_idx, wx, bw, window, light, paints, same_paint, coverage, roof_ids, normal_buf,
-                shadow_buf, ao_buf, flat, patterns,
+                color_buf, shadow_buf, ao_buf, flat, patterns,
             );
         }
     }
@@ -1367,6 +1446,7 @@ fn composite_one(
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
+    color_buf: &[[u8; 4]],
     shadow_buf: &[f32],
     ao_buf: &[f32],
     flat: bool,
@@ -1411,7 +1491,11 @@ fn composite_one(
             target.px[t_idx] = raster::blend_pixel(target.px[t_idx], src.map(|v| v * opacity));
             return;
         }
-        let lit = if flat { paint.lit_flat(light, shadow) } else { paint.lit(light, normal_buf[lighting.1], shadow) };
+        let lit = match color_buf.get(lighting.1) {
+            Some(&[r, g, b, 255]) => [r, g, b],
+            None if !flat => paint.lit(light, normal_buf[lighting.1], shadow),
+            _ => paint.lit_flat(light, shadow),
+        };
         if opacity >= 1.0 {
             target.px[t_idx] = [lit[0], lit[1], lit[2], 255];
         } else {
@@ -2020,7 +2104,7 @@ fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
     ao_emitter: &mut AoEmitter,
-    normal_buf: &mut [[f32; 3]],
+    slopes: &mut Slopes,
     roof_ids: &mut [u32],
     coverage: &mut [u16],
     id: u32,
@@ -2119,7 +2203,7 @@ fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
         height_buf,
         columns,
         ao_emitter,
-        normal_buf,
+        slopes,
         roof_ids,
         coverage,
         id,
@@ -2137,7 +2221,7 @@ fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
         height_buf,
         columns,
         ao_emitter,
-        normal_buf,
+        slopes,
         roof_ids,
         coverage,
         id,
@@ -2167,7 +2251,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
     ao_emitter: &mut AoEmitter,
-    normal_buf: &mut [[f32; 3]],
+    slopes: &mut Slopes,
     roof_ids: &mut [u32],
     coverage: &mut [u16],
     id: u32,
@@ -2299,7 +2383,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                 ao_emitter.write_run_simd(simd, ao_win.index(ax0, y), ax1 - ax0, ao_strength, ao_code);
             }
         }
-        if flat && normal_buf.is_empty() && visible_y && !columns.as_ref().is_some_and(|c| c.weighted.is_some()) {
+        if flat && slopes.is_empty() && visible_y && !columns.as_ref().is_some_and(|c| c.weighted.is_some()) {
             let win_lo = c_lo.max(window.x0);
             let win_hi = c_hi.min(window.x1);
             // A lower roof can still be the highest caster of the stronger opacity.
@@ -2424,9 +2508,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                 height_buf[idx] = z;
                 if visible_y && (window.x0..window.x1).contains(&x) {
                     let vi = window.index(x, y);
-                    if !normal_buf.is_empty() {
-                        normal_buf[vi] = normal;
-                    }
+                    slopes.set(vi, normal);
                     roof_ids[vi] = id;
                 }
             }
@@ -2452,7 +2534,7 @@ fn rasterize_roof_scalar(
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
     ao_emitter: &mut AoEmitter,
-    normal_buf: &mut [[f32; 3]],
+    slopes: &mut Slopes,
     roof_ids: &mut [u32],
     coverage: &mut [u16],
     id: u32,
@@ -2584,9 +2666,7 @@ fn rasterize_roof_scalar(
                 height_buf[idx] = z;
                 if visible_y && (window.x0..window.x1).contains(&x) {
                     let vi = window.index(x, y);
-                    if !normal_buf.is_empty() {
-                        normal_buf[vi] = normal;
-                    }
+                    slopes.set(vi, normal);
                     roof_ids[vi] = id;
                 }
             }
@@ -5344,7 +5424,7 @@ mod tests {
                     &mut heights,
                     Some(&mut columns),
                     &mut ao,
-                    &mut [],
+                    &mut super::Slopes::Normals(&mut []),
                     &mut ids,
                     &mut coverage,
                     1,
@@ -5363,7 +5443,7 @@ mod tests {
                 &mut heights,
                 Some(&mut columns),
                 &mut ao,
-                &mut [],
+                &mut super::Slopes::Normals(&mut []),
                 &mut ids,
                 &mut coverage,
                 1,
@@ -5451,7 +5531,7 @@ mod tests {
                     &mut heights,
                     None,
                     &mut no_ao,
-                    &mut [],
+                    &mut super::Slopes::Normals(&mut []),
                     &mut ids,
                     &mut masks,
                     i as u32,
@@ -5470,7 +5550,7 @@ mod tests {
                 &mut heights,
                 None,
                 &mut no_ao,
-                &mut [],
+                &mut super::Slopes::Normals(&mut []),
                 &mut ids,
                 &mut masks,
                 i as u32,
@@ -5527,7 +5607,7 @@ mod tests {
                     &mut heights,
                     None,
                     &mut emitters,
-                    normals,
+                    &mut super::Slopes::Normals(normals),
                     &mut ids,
                     &mut masks,
                     1,
@@ -5546,7 +5626,7 @@ mod tests {
                 &mut heights,
                 None,
                 &mut emitters,
-                normals,
+                &mut super::Slopes::Normals(normals),
                 &mut ids,
                 &mut masks,
                 1,
@@ -5617,7 +5697,7 @@ mod tests {
                     &mut heights,
                     Some(&mut columns),
                     &mut emitters,
-                    normals,
+                    &mut super::Slopes::Normals(normals),
                     &mut ids,
                     &mut masks,
                     id as u32,
@@ -6521,7 +6601,7 @@ mod tests {
     fn opacity_follows_the_visible_building_in_tiles_and_camera_views() {
         let left = rect_feature(-0.0013, -0.00033, -0.00022, 0.00033, json!({"c":"#063","h":24,"a":0.2}));
         let right = rect_feature(0.00022, -0.00033, 0.0013, 0.00033, json!({"c":"#063","h":24,"a":0.8}));
-        for tiled in [true, false] {
+        for (tiled, pitch) in [(true, 0.), (false, 0.), (false, 45.)] {
             let view = View { tiled, ..ortho_view([0., 0.], 16., 259, 161) };
             for (shape, ao) in [("flat", 0.), ("flat", 1.), ("gabled", 1.)] {
                 let render = |features, opacity| {
@@ -6534,7 +6614,7 @@ mod tests {
                         }),
                     );
                     style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape":shape});
-                    render_geojson(style, view)
+                    tilted(&style, view, pitch)
                 };
                 let a = render(vec![left.clone()], json!(0.2));
                 let b = render(vec![right.clone()], json!(0.8));
@@ -6610,9 +6690,10 @@ mod tests {
         let right = rect_feature(0.0003, -0.0002, 0.0007, 0.0002, json!({"h":60,"image":"tile"}));
         let style =
             blocks(vec![left, right], json!({"fill-extrusion-pattern":["get","image"],"fill-extrusion-color":"blue"}));
-        for tiled in [false, true] {
+        for (tiled, pitch) in [(false, 0.), (true, 0.), (false, 55.)] {
             let view = View { tiled, ..camera_view([0., 0.], 17.) };
             let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            assert!(r.set_pitch(pitch));
             let empty = r.render().unwrap();
             assert!(empty.iter().all(|c| *c == 255));
             r.add_image_rgba("brick", &[255, 0, 0, 255, 80, 0, 0, 255], [2, 1], "{}").unwrap();
@@ -6701,6 +6782,41 @@ mod tests {
     }
 
     #[test]
+    fn tilted_patterns_apply_each_opacity_once_and_skip_hidden_hits() {
+        let tower = |x: f64, a: f64| rect_feature(x - 0.00012, -0.00015, x + 0.00012, 0.00015, json!({"h":55,"a":a}));
+        let draw = |features, opacity, deferred| {
+            let style = blocks(features, json!({"fill-extrusion-pattern":"brick","fill-extrusion-opacity":opacity}));
+            let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 0.)).unwrap();
+            assert!(r.set_pitch(55.));
+            r.add_image_rgba("brick", &[255, 0, 0, 128].repeat(16), [4, 4], "{}").unwrap();
+            r.enable_feature_queries();
+            if deferred {
+                r.defer_feature_hits();
+            }
+            assert!(r.needs().is_empty());
+            let pixels = r.render().unwrap();
+            let mut index = r.take_feature_index().unwrap();
+            r.settle_hits();
+            index.complete();
+            let hits = index.query_json(r#"{"bounds":[0,0,256,256]}"#).unwrap();
+            let hits: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+            assert!(!hits.is_empty() && hits.iter().all(|h| h["properties"]["a"] != 0.));
+            pixels
+        };
+        let left = tower(-0.00055, 0.25);
+        let right = tower(0.00055, 0.75);
+        let a = draw(vec![left.clone()], json!(0.25), false);
+        let b = draw(vec![right.clone()], json!(0.75), false);
+        assert!(a.iter().any(|&v| v < 240) && b.iter().any(|&v| v < 200));
+        for deferred in [false, true] {
+            let mixed = draw(vec![left.clone(), tower(0., 0.), right.clone()], json!(["get", "a"]), deferred);
+            for (&v, (&l, &r)) in mixed.iter().zip(a.iter().zip(&b)) {
+                assert!(v.abs_diff(l.min(r)) <= 1);
+            }
+        }
+    }
+
+    #[test]
     fn extrusion_patterns_move_with_the_building_and_respect_sprite_density() {
         let feature = rect_feature(-0.0005, -0.0003, 0.0005, 0.0003, json!({"h":0}));
         let draw = |dx: i32, ratio: i32| {
@@ -6756,6 +6872,40 @@ mod tests {
         assert!(r.needs().is_empty());
         assert!(r.render().unwrap().iter().all(|&v| v == 255));
         assert_eq!(r.take_feature_index().unwrap().query_json(r#"{"bounds":[128,128,128,128]}"#).unwrap(), "[]");
+    }
+
+    #[test]
+    fn tilted_patterned_roofs_and_walls_match_deferred_hits() {
+        let tower = rect_feature(-0.00035, -0.00015, 0.00035, 0.00015, json!({"h":65}));
+        for shape in ["flat", "gabled"] {
+            let mut style = blocks(vec![tower.clone()], json!({"fill-extrusion-pattern":"brick"}));
+            style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape":shape});
+            for deferred in [false, true] {
+                let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 12.)).unwrap();
+                assert!(r.set_pitch(55.));
+                r.add_image_rgba("brick", &[255, 0, 0, 255], [1, 1], "{}").unwrap();
+                r.enable_feature_queries();
+                if deferred {
+                    r.defer_feature_hits();
+                }
+                assert!(r.needs().is_empty());
+                let pixels = r.render().unwrap();
+                let mut index = r.take_feature_index().unwrap();
+                r.settle_hits();
+                index.complete();
+                let mut count = 0;
+                for y in (4..256).step_by(9) {
+                    for x in (4..256).step_by(9) {
+                        let colored = pixels[4 * (y * 256 + x) + 1] != 255;
+                        let (u, v) = (x as f64 + 0.5, y as f64 + 0.5);
+                        let hits = index.query_json(&json!({"bounds":[u,v,u,v]}).to_string()).unwrap();
+                        assert_eq!(hits != "[]", colored, "{shape} {deferred} {x} {y}");
+                        count += usize::from(colored);
+                    }
+                }
+                assert!(count > 20);
+            }
+        }
     }
 
     #[test]
@@ -6832,6 +6982,143 @@ mod tests {
         let turned = render_geojson(blocks(vec![tall], json!({})), camera_view([0.0004, -0.0004], 0.0));
         let shades: std::collections::HashSet<_> = turned.as_chunks::<4>().0.iter().collect();
         assert!(shades.len() > 10, "a wall gets darker towards the ground");
+    }
+
+    fn tilted(style: &serde_json::Value, view: View, pitch: f64) -> Vec<u8> {
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        assert!(r.set_pitch(pitch));
+        assert!(r.needs().is_empty());
+        r.render().unwrap()
+    }
+
+    #[test]
+    fn a_tilt_finds_the_places_that_it_shows() {
+        let level = crate::tile::Transform::new([10., 50.], 15., 20., 300., 200., 1.5);
+        let pitch = 52f64.to_radians();
+        let tilt = perspective::Tilt::new(&level, [pitch.sin(), pitch.cos()]);
+        tilt.check();
+    }
+
+    #[test]
+    fn a_tilted_building_stands_on_its_fill() {
+        let rect = || rect_feature(0.0001, -0.0003, 0.0006, 0.0002, json!({"h": 0.001, "c": "#000"}));
+        let walls = blocks(vec![rect()], json!({"fill-extrusion-vertical-gradient": false}));
+        let mut ground = walls.clone();
+        ground["layers"][1] =
+            json!({"id": "b", "type": "fill", "source": "b", "paint": {"fill-color": "#000", "fill-antialias": false}});
+        for (pitch, bearing, pixel_ratio, margin, height) in
+            [(30., 0., 1., 0, 256), (60., 0., 1., 0, 256), (60., 130., 2., 0, 201), (45., -20., 1.5, 20, 256)]
+        {
+            let view = View { pixel_ratio, margin, height, ..camera_view([0.0002, 0.0], bearing) };
+            let (standing, lying) = (tilted(&walls, view, pitch), tilted(&ground, view, pitch));
+            assert!(differing(&lying, &vec![255; lying.len()], 130) > 20);
+            let share = differing(&standing, &lying, 130);
+            assert!(share <= 1, "{share} of 1000 pixels at {pitch} {bearing}");
+            assert!(differing(&lying, &render_geojson(ground.clone(), view), 130) > 5, "it tilts");
+        }
+    }
+
+    #[test]
+    fn a_tilt_shows_the_nearest_surface_in_any_order() {
+        let features = || -> Vec<_> {
+            (0..5)
+                .map(|i| {
+                    let y = -0.0005 + 0.0002 * f64::from(i);
+                    rect_feature(-0.0004, y, 0.0004, y + 0.0001, json!({"h": 20 + 15 * i, "c": format!("#{i}{i}8")}))
+                })
+                .collect()
+        };
+        let view = camera_view([0., 0.], 10.);
+        let forward = tilted(&blocks(features(), json!({})), view, 55.);
+        let backward = tilted(&blocks(features().into_iter().rev().collect(), json!({})), view, 55.);
+        assert!(forward == backward);
+        assert!(forward != render_geojson(blocks(features(), json!({})), view));
+    }
+
+    #[test]
+    fn queries_find_the_surface_that_a_tilt_shows() {
+        let low = rect_feature(-0.0003, 0.0001, 0.0003, 0.0004, json!({"h": 30, "c": "#00f"}));
+        let tall = rect_feature(-0.0001, -0.0003, 0.0002, -0.0001, json!({"h": 60, "c": "#f00"}));
+        for (pitch, deferred, shape) in
+            [(40., false, "flat"), (60., true, "flat"), (60., false, "gabled"), (50., true, "dome")]
+        {
+            let mut style = blocks(vec![tall.clone(), low.clone()], json!({}));
+            style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape": shape});
+            let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 20.)).unwrap();
+            assert!(r.set_pitch(pitch));
+            r.enable_feature_queries();
+            if deferred {
+                r.defer_feature_hits();
+            }
+            assert!(r.needs().is_empty());
+            let pixels = r.render().unwrap();
+            let mut index = r.take_feature_index().unwrap();
+            r.settle_hits();
+            index.complete();
+            let mut seen = [0; 3];
+            for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate().step_by(7) {
+                let [x, y] = [i % 256, i / 256].map(|v| v as f64 + 0.5);
+                let hits = index.query_json(&json!({"bounds": [x, y, x, y]}).to_string()).unwrap();
+                let hits: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+                let (surface, expected) = match px {
+                    [r, _, b, _] if r > b => (0, vec![60.]),
+                    [r, _, b, _] if r < b => (1, vec![30.]),
+                    _ => (2, vec![]),
+                };
+                seen[surface] += 1;
+                let found: Vec<_> = hits.iter().map(|hit| hit["properties"]["h"].as_f64().unwrap()).collect();
+                assert_eq!(found, expected, "{x} {y} {pitch} {shape}");
+            }
+            assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn a_tilt_cuts_buildings_that_reach_the_camera() {
+        // The camera is 384 pixels away, and at this pitch half as high.
+        let m_per_px = super::EARTH_CIRCUMFERENCE_M / (512. * 16.5f64.exp2());
+        let camera = 384. * 60f64.to_radians().cos() * m_per_px;
+        // South of the view, around the place below the camera.
+        let around = |h: f64| rect_feature(-0.0004, -0.004, 0.0004, -0.0003, json!({"h": h, "c": "#00f"}));
+        for shape in ["flat", "gabled", "dome"] {
+            let draw = |h: f64| {
+                let mut style = blocks(vec![around(h)], json!({}));
+                style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape": shape});
+                tilted(&style, camera_view([0., 0.], 0.), 60.)
+            };
+            let share = |px: &[u8]| px.as_chunks::<4>().0.iter().filter(|p| p[2] > p[0]).count();
+            assert!(share(&draw(0.5 * camera)) > 1000, "{shape}");
+            // From inside, walls show only their backs, which are left out.
+            assert_eq!(share(&draw(3. * camera)), 0, "{shape}");
+        }
+    }
+
+    #[test]
+    fn kept_shadows_match_new_ones_at_any_pitch() {
+        let style = bridges(None);
+        let mut r = Renderer::new(&style.to_string(), camera_view([0.0, 0.0], 0.0)).unwrap();
+        let mut reused = 0;
+        for (lng, bearing, pitch) in
+            [(0., 0., 0.), (0., 0., 35.), (0.0001, 0., 35.), (0.0001, 25., 60.), (0.0001, 25., 0.), (0., 0., 0.)]
+        {
+            let view = camera_view([lng, 0.], bearing);
+            let before = r.shadow_strips.borrow().clone();
+            r.set_view(view);
+            r.set_pitch(pitch);
+            assert!(r.needs().is_empty());
+            assert!(r.render().unwrap() == tilted(&style, view, pitch), "{lng} {bearing} {pitch}");
+            reused += r.shadow_strips.borrow().shared(&before).1;
+        }
+        assert!(reused > 0);
+    }
+
+    #[test]
+    fn map_tiles_do_not_tilt() {
+        let style = bridges(None);
+        let view = View { tiled: true, ..camera_view([0., 0.], 0.) };
+        assert!(tilted(&style, view, 50.) == render_geojson(style.clone(), view));
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        assert!(!r.set_pitch(61.) && !r.set_pitch(-1.) && !r.set_pitch(f64::NAN));
     }
 
     #[test]
@@ -6983,6 +7270,72 @@ mod tests {
                 assert!((covered - area(&ring).abs()).abs() < 1e-3, "{shape:?}: {covered}");
             }
         }
+    }
+
+    #[test]
+    fn hipped_roofs_and_their_walls_are_cut_only_where_they_bend() {
+        // Two sides and both halves of two ends. The breaks of a mansard double them.
+        for (shape, parts) in [(RoofShape::Hipped, 6), (RoofShape::HalfHipped, 6), (RoofShape::Mansard, 12)] {
+            for ring in
+                [[[10., 20.], [90., 30.], [84., 78.], [4., 68.]], [[20., 10.], [30., 90.], [78., 84.], [68., 4.]]]
+            {
+                let frame = RoofFrame::compute(&ring, None);
+                let roof = perspective::Roof { shape, frame, radial: None, eaves: 5., rise: 20., m_per_px: 1. };
+                let creases = roof.creases();
+                let mut count = 0;
+                creases.split(&ring, &mut |_| count += 1);
+                assert_eq!(count, parts, "{shape:?}");
+                // Walls in every direction through the roof.
+                for i in 0..360 {
+                    let (sin, cos) = (f64::from(i) * 0.5_f64).to_radians().sin_cos();
+                    let off = f64::from(i * 7 % 50 - 25) * 0.7;
+                    let [a, b] = [-60., 60.].map(|t| [47. + t * cos - off * sin, 49. + t * sin + off * cos]);
+                    let at = |t: f64| roof.at(crate::render::roof::mix(a, b, t));
+                    let inside = |t: f64| (at(t).0 - roof.eaves).abs() > 0.1;
+                    let mut cuts = creases.cuts(a, b);
+                    cuts.sort_by(f64::total_cmp);
+                    // Only the center line, which also halves the ends, can cut where nothing bends.
+                    let even = |t: f64| inside(t) && at(t - 1e-6).1 == at(t + 1e-6).1;
+                    assert!(cuts.iter().filter(|&&t| even(t)).count() <= 1, "{shape:?}: wall {i}");
+                    for k in 1..1000 {
+                        let [s, t] = [k, k + 1].map(|k| f64::from(k) / 1001.);
+                        if inside(s) && inside(t) && at(s).1 != at(t).1 {
+                            assert!(cuts.iter().any(|c| (s..=t).contains(c)), "{shape:?}: a bend at {s} of wall {i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_of_one_color_match_those_that_store_normals() {
+        let shapes = ["gabled", "hipped", "mansard", "dome", "flat", "gambrel"];
+        let mut houses: Vec<_> = (0..36)
+            .map(|i| {
+                let [x, y] = [i % 6, i / 6].map(|v| f64::from(v) * 0.0008 + 0.0003);
+                let size = 0.0005 + f64::from(i % 5) * 0.0001;
+                let props = json!({"h": 10 + i * 7 % 40, "c": "#c86d51", "shape": shapes[i as usize % 6]});
+                rect_feature(x, y, x + size, y + size * 0.7, props)
+            })
+            .collect();
+        let draw = |houses: &[serde_json::Value], opacity: f64, ao: f64| {
+            let mut style = blocks(
+                houses.to_vec(),
+                json!({"fill-extrusion-opacity": opacity, "fill-extrusion-ambient-occlusion-ground-intensity": ao,
+                    "fill-extrusion-ambient-occlusion-ground-radius": 4}),
+            );
+            style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape": ["get", "shape"]});
+            render_geojson(style, View::tile(16, 32768, 32767, 512))
+        };
+        houses[1]["properties"]["h"] = json!(60);
+        let plain = [(1., 0.), (0.7, 0.), (1., 0.6)].map(|(opacity, ao)| draw(&houses, opacity, ao));
+        let colors: std::collections::HashSet<_> = plain[0].as_chunks::<4>().0.iter().collect();
+        assert!(colors.len() > 30, "{}", colors.len());
+        // Hidden in a taller house. A second color makes the tile keep the normals.
+        houses.insert(0, rect_feature(0.0013, 0.0004, 0.0014, 0.0005, json!({"h": 2, "c": "#00f", "shape": "flat"})));
+        let mixed = [(1., 0.), (0.7, 0.), (1., 0.6)].map(|(opacity, ao)| draw(&houses, opacity, ao));
+        assert!(plain == mixed);
     }
 
     #[test]

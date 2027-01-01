@@ -691,7 +691,7 @@ struct Globe {
     world_size: f64,
     center_my: f64,
     globeness: f64,
-    /// Only the WebGPU prototype tilts the camera. `horizon_z` is then compared with `Tilt::facing`.
+    /// `horizon_z` is then compared with `Tilt::facing`.
     tilt: Option<Tilt>,
 }
 

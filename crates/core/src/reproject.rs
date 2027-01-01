@@ -1452,6 +1452,12 @@ impl Warp {
         self.proj.tilt()
     }
 
+    /// The requested center, even when the tile cover is centered in another world.
+    #[cfg(feature = "cpu-extrusion")]
+    pub(crate) fn globe_center(&self) -> Option<[f64; 2]> {
+        self.is_globe().then(|| self.proj.center())
+    }
+
     /// Cache only the occupied runs. A new camera creates a new Warp.
     pub(crate) fn globe_coverage(&self) -> &[std::ops::Range<usize>] {
         debug_assert_eq!(self.globeness, 1.0);

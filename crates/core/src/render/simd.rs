@@ -766,4 +766,28 @@ mod tests {
             }
         }
     }
+
+    proptest::proptest! {
+        #![proptest_config(crate::proptests::cases(256))]
+
+        /// The same property for any color, and for runs with hidden pixels drawn several times.
+        #[test]
+        fn random_runs_blend_like_single_pixels(
+            pixels in proptest::collection::vec((proptest::prelude::any::<[u8; 4]>(), 0u8..4), 0..40),
+            hidden in proptest::prelude::any::<bool>(),
+            [r, g, b, a] in [0.0f32..=1.0, 0.0f32..=1.0, 0.0f32..=1.0, 0.0f32..=1.0],
+            count in 1usize..4,
+        ) {
+            let color = [r * a, g * a, b * a, a];
+            let (mut actual, depth): (Vec<_>, Vec<_>) = pixels.into_iter().unzip();
+            let mut expected = actual.clone();
+            for (p, _) in expected.iter_mut().zip(&depth).filter(|(_, d)| !hidden || **d <= 1) {
+                (0..count).for_each(|_| *p = super::super::raster::blend_pixel(*p, color));
+            }
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                blend_run(simd, &mut actual, hidden.then_some((&depth, 1)), color, count);
+            });
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
 }
