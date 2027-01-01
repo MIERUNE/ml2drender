@@ -70,3 +70,57 @@ These are changes in reachability. Internal references can keep code live. Real 
 - [ ] Exercise overlapping requests, missing modules, failed initialization, retry and disposal. Account for all memories under the host's memory limit. On Workers measure isolate memory and CPU time under concurrency with a real map.
 
 Decide per feature. Prefer a separate module when common workloads measurably improve at startup, output remains equivalent and first-use latency, warm frame cost and peak memory fit the target host. If the benefit only appears when a feature is never used, compare a build flag before adding a runtime loader.
+
+## Can every server-side feature run on Cloudflare Workers?
+
+Treat Workers support as a requirement for each non-GPU server feature. Keep a Wasm path for static maps, tiles, reprojection, image encoding and source export. Apply the same test to future server-side extensions such as SVG and GLB writers. A deployment can select the modules it needs. Each feature must work with a statically linked build or [precompiled Wasm modules](https://developers.cloudflare.com/workers/runtime-apis/webassembly/) supplied at deployment, without runtime compilation, native libraries or browser APIs such as the DOM.
+
+Extend the [offline Worker tests](../../examples/cloudflare-workers/README.md) to compare outputs from static and modular builds for each split. Exercise overlapping requests that use different extensions. On a deployed Worker, measure CPU time, startup and peak memory across the JS heap, caches, buffers and all Wasm instances. The [128 MB limit](https://developers.cloudflare.com/workers/platform/limits/#memory) applies to the entire isolate, including concurrent requests. Keep a static option if splitting a feature pushes it over budget.
+
+## What belongs in core?
+
+Keep core useful on its own. Leave small, common features linked in, especially when other code already pays for their dependencies. Start with PNG, Mercator, geographic coordinates and globe in core. Measure transverse Mercator as a built-in candidate for UTM and local grids as well as a benchmark for the optional path. Removing an export only estimates the savings. Count the loader, adapters and duplicated code before deciding to split.
+
+Keep a static build of each first-party extension from the same Rust sources. A native build with dynamic loading disabled should compile out the external dispatch path. Keep direct calls and SIMD for built-in methods in modular builds too. Reject a split that materially slows common workloads, even if it reduces download size. Measure the unused path separately, then compare median and p95 frame times with the extension active against the same feature linked statically.
+
+If point calls are expensive, try these boundaries before giving up on a split.
+
+- Move setup alone into the extension when it can produce coefficients for an existing core kernel.
+- Move the entire loop into the extension when it needs a new kernel. Preserve the [batched projection and latitude cache](../measurements/wasm-projection-rows.md). Measure short batches and scalar calls during adaptive subdivision too.
+- Compare independent memories with a coordinated layout for a single imported linear memory. The latter could pass slices in place, but requires compatible stack, data and allocator placement. Investigate splitting a single optimized Wasm binary after LTO for modules shipped together. Check which hot calls still cross the split and which inlined code stays in core.
+
+## Could an application supply a custom layer?
+
+Try a 2D wind barbs layer between a fill and its labels. This exercises a reason to load code even when the base download stays the same. An application can add its own drawing logic without maintaining a renderer fork.
+
+1. The application registers an implementation by name before use. The layer refers to that name, a source and options. A style cannot select an executable URL or library path. Resolve the registration in the host before synchronous drawing. Test a missing registration with a clear error and keep unrelated maps usable.
+2. Start with point features carrying wind speed and direction. Core supplies a batch of tile coordinates and the requested attribute columns from an existing source. The extension returns packed line segments as anchor points and offsets in CSS pixels. Define orientation relative to the screen for the first test. Geographic north under rotation and reprojection needs a separate test.
+3. Core projects the anchors, applies the offsets and draws the segments at the layer's position in style order. Reuse existing clipping and compositing. Compare with a statically linked implementation using the same commands. Avoid callbacks per point or pixel and a full-frame RGBA transfer. This experiment needs no WebGL context.
+4. Cache tile-local output while source data and layer options are unchanged. Verify reuse on pan, invalidation on edits, ordering under translucent layers, seams at tile boundaries and disposal during overlapping renders. Count calls, copied bytes and frame times. Keep picking and label collisions out of the first trial and document that limitation.
+
+Compare the command format with the [rendering backend experiments](rendering-backends.md). Keep Rust bucket layouts private. A layer that needs arbitrary pixel shading may need a different interface. Decide whether to expose a public plugin API after testing a second use case.
+
+## Could SVG and glTF be optional output backends?
+
+Try loading each exporter on its first request. Share registration and lifetime management with custom layers. A layer contributes drawing commands, while an exporter consumes batches at the [stage that fits its output](rendering-backends.md#where-to-separate-drawing-from-preparation).
+
+| Backend | Input from core | First check |
+| --- | --- | --- |
+| [SVG](rendering-backends.md#candidate-svg-export) | Projected paths, placed symbols, images and clips in style order for one settled view | Export a dashed road across two tiles. Check that the dash phase continues across the seam and that the road stays editable as a path. |
+| [glTF / GLB](rendering-backends.md#candidate-gltf-export) | Styled geometry in local meters for an area and reference zoom, before camera projection | Export a polygon spanning two tiles. Check its dimensions and ensure the mesh has no internal seam. Report screen-only layers such as the wind barbs as unsupported. |
+
+Run [tile joining](rendering-backends.md#join-tile-pieces-for-export) only for exports that need whole features. Keep the format writers in the optional modules. Compare output and peak memory with static builds. Verify that ordinary raster draws allocate no export buffers and record no extra commands.
+
+## Native packaging options
+
+Keep static linking available for Rust, CLI, Node, Python and Apple. Evaluate optional packages for Node and Python against a full static install. A Rust dynamic library per platform could expose a versioned C function table to both bindings. Compare loading that library directly with registering it through a Node addon or Python extension. Use the same operations and tests as Wasm, with a host-specific ABI.
+
+Resolve modules in the binding. Keep JS and Python callbacks out of the drawing loop, including work on Node worker threads and calls with the Python GIL released. Specify ownership of borrowed slices and opaque handles, destruction in the allocating module, panic handling and thread access. Keep the library loaded until all outstanding calls, cached handles and renderers release it. Include the extra platform packages and version compatibility tests in the cost of this option.
+
+## Could ml2drender itself be a plugin?
+
+Consider a document layout engine that places a map alongside charts and text. It could load ml2drender for the map, answer resource requests through the existing Sans-IO interface and composite the returned pixels. The same renderer could still use a custom layer or an optional exporter.
+
+Let the embedding application supply selected services, such as a projection implementation or image codec, when it already provides them to other components. Scope registrations to a host or renderer so two documents can use different providers in the same process. The host controls loading, initialization and disposal. Each renderer retains access to its providers until outstanding work finishes. Keep built-in defaults for standalone use.
+
+Try two maps sharing one codec. Dispose of one map while the other is encoding, then compare the surviving map's output with the same codec linked statically. Check that the host can release the provider after its last user finishes. For Wasm, evaluate whether a Component Model interface described in WIT fits this boundary. Measure transfers of image buffers before choosing a runtime.

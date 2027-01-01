@@ -3,6 +3,13 @@
     "max_diff_pixels": 0,
     "max_hyab_rmse": 0.005
   },
+  "upstream_bugs": {
+    "hillshade-latitude": {"summary": "GL JS interpolates the latitude across a tile, so slopes are too gentle at low zooms.", "links": []},
+    "line-metrics-dashes": {"summary": "GL JS stretches the dashes of a lineMetrics source with the length of the line.", "links": []},
+    "globe-circle-size": {"summary": "GL JS halves circles on a globe with each zoom level past that of their tile.", "links": []},
+    "extrusion-color-alpha": {"summary": "GL JS darkens buildings by the alpha of fill-extrusion-color.", "links": ["https://github.com/maplibre/maplibre-gl-js/issues/4954"]},
+    "receding-edge-antialiasing": {"summary": "GL JS loses the antialiasing of edges that run away from the camera.", "links": []}
+  },
   "overrides": {
     "projection/globe/terrain/circle-pitch-alignment/map-scale-map": {"max_diff_pixels": 2, "max_hyab_rmse": 0.004816},
     "projection/globe/terrain/circle-pitch-alignment/map-scale-viewport": {"max_diff_pixels": 2, "max_hyab_rmse": 0.005862},
@@ -46,8 +53,8 @@
     "combinations/background-translucent--hillshade-translucent": {"max_hyab_rmse": 0.010534},
     "combinations/circle-translucent--heatmap-translucent": {"max_hyab_rmse": 0.01759},
     "combinations/circle-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011253},
-    "combinations/color-relief--hillshade--color-relief--hillshade": {"max_diff_pixels": 561, "max_hyab_rmse": 0.02674, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."},
-    "combinations/color-relief--hillshade--vector-fill--color-relief--hillshade": {"max_diff_pixels": 581, "max_hyab_rmse": 0.027642, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."},
+    "combinations/color-relief--hillshade--color-relief--hillshade": {"max_diff_pixels": 561, "max_hyab_rmse": 0.02674, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002).", "upstream": "hillshade-latitude"},
+    "combinations/color-relief--hillshade--vector-fill--color-relief--hillshade": {"max_diff_pixels": 581, "max_hyab_rmse": 0.027642, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002).", "upstream": "hillshade-latitude"},
     "combinations/fill-extrusion--fill-opaque": {"max_hyab_rmse": 0.019192},
     "combinations/fill-extrusion-translucent--background-opaque": {"max_hyab_rmse": 0.010077},
     "combinations/fill-extrusion-translucent--fill-opaque": {"max_hyab_rmse": 0.019192},
@@ -366,241 +373,312 @@
     "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {
       "max_diff_pixels": 627,
       "max_hyab_rmse": 0.027372,
+      "kind": "upstream-bug",
+      "upstream": "hillshade-latitude",
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "combinations/symbol-translucent--fill-translucent": {
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.020341,
+      "kind": "reference",
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: the fill outline 0.025 px from a pixel border lands in the column to its left."
     },
     "fill-extrusion-color/no-alpha-no-multiply": {
       "max_diff_pixels": 38584,
       "max_hyab_rmse": 0.163375,
+      "kind": "upstream-bug",
+      "upstream": "extrusion-color-alpha",
       "reason": "The specification ignores the alpha of fill-extrusion-color. GL JS darkens the building by it before the light. We draw the specified color (ADR 0002)."
     },
     "fill-extrusion-opacity/function": {
       "max_diff_pixels": 47,
       "max_hyab_rmse": 0.0221,
+      "kind": "upstream-bug",
+      "upstream": "receding-edge-antialiasing",
       "reason": "GL JS loses the antialiasing of edges that run away from the camera, because its outline shader interpolates a screen position with perspective. Ours keep it."
     },
     "fill-extrusion-rounded-corner-distance/grid-snapping": {
       "max_diff_pixels": 776,
       "max_hyab_rmse": 0.049772,
+      "kind": "ours",
       "reason": "One wall edge is off by about a pixel. Upstream snaps rounded corners to the tile grid."
     },
     "fill-extrusion-rounded-corner-distance/smooth-shading": {
       "max_diff_pixels": 4706,
       "max_hyab_rmse": 0.011128,
+      "kind": "ours",
       "reason": "CPU walls have one normal per face. Upstream shades rounded corners smoothly."
     },
     "fill-extrusion-vertical-gradient/east-wall": {
       "max_diff_pixels": 2,
       "max_hyab_rmse": 0.009314,
+      "kind": "unexplained",
       "reason": "Two pixels on the edges of the building differ."
     },
     "fill-layer-opacity/pitched": {
       "max_diff_pixels": 32,
       "max_hyab_rmse": 0.033901,
+      "kind": "upstream-bug",
+      "upstream": "receding-edge-antialiasing",
       "reason": "GL JS loses the antialiasing of edges that run away from the camera, because its outline shader interpolates a screen position with perspective. Ours keep it."
     },
     "hillshade-low-zoom/basic": {
       "max_diff_pixels": 508,
       "max_hyab_rmse": 0.041986,
+      "kind": "upstream-bug",
+      "upstream": "hillshade-latitude",
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/combined": {
       "max_diff_pixels": 486,
       "max_hyab_rmse": 0.022759,
+      "kind": "upstream-bug",
+      "upstream": "hillshade-latitude",
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/default": {
       "max_diff_pixels": 502,
       "max_hyab_rmse": 0.022881,
+      "kind": "upstream-bug",
+      "upstream": "hillshade-latitude",
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/igor": {
       "max_diff_pixels": 270,
       "max_hyab_rmse": 0.017654,
+      "kind": "upstream-bug",
+      "upstream": "hillshade-latitude",
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/multidirectional": {
       "max_diff_pixels": 732,
       "max_hyab_rmse": 0.030589,
+      "kind": "upstream-bug",
+      "upstream": "hillshade-latitude",
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/standard": {
       "max_diff_pixels": 502,
       "max_hyab_rmse": 0.022881,
+      "kind": "upstream-bug",
+      "upstream": "hillshade-latitude",
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "icon-text-fit/image-in-text": {
       "max_diff_pixels": 1534,
       "max_hyab_rmse": 0.172991,
+      "kind": "ours",
       "reason": "Missing local text glyphs change the fitted icon."
     },
     "is-supported-script/filter": {
       "max_diff_pixels": 344,
       "max_hyab_rmse": 0.114873,
+      "kind": "ours",
       "reason": "Complex-script filtering and local glyph availability."
     },
     "is-supported-script/layout": {
       "max_diff_pixels": 624,
       "max_hyab_rmse": 0.145556,
+      "kind": "ours",
       "reason": "Complex-script layout and local glyph availability."
     },
     "line-gradient-dasharray/color-interpolation-hcl-lab": {
       "max_diff_pixels": 104188,
       "max_hyab_rmse": 0.252541,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/gradient-shared-source": {
       "max_diff_pixels": 661,
       "max_hyab_rmse": 0.150854,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/gradient-tile-boundaries": {
       "max_diff_pixels": 407,
       "max_hyab_rmse": 0.133886,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/gradient-with-dash": {
       "max_diff_pixels": 366,
       "max_hyab_rmse": 0.173187,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/property-function": {
       "max_diff_pixels": 339,
       "max_hyab_rmse": 0.098439,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/step-gradient": {
       "max_diff_pixels": 315,
       "max_hyab_rmse": 0.191512,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/translucent": {
       "max_diff_pixels": 586,
       "max_hyab_rmse": 0.161664,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-offset/sharp-corners-dasharray-gradient": {
       "max_diff_pixels": 570,
       "max_hyab_rmse": 0.07168,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "mlt/render-layers/render-building-extrusion": {
       "max_diff_pixels": 395,
       "max_hyab_rmse": 0.034485,
+      "kind": "unexplained",
       "reason": "Buildings at the far edge of the view differ."
     },
     "mlt/render-layers/render-building-extrusion-untessellated": {
       "max_diff_pixels": 395,
       "max_hyab_rmse": 0.034492,
+      "kind": "unexplained",
       "reason": "Buildings at the far edge of the view differ."
     },
     "projection/globe/antimeridian-overdraw/line-gradient-dasharray": {
       "max_diff_pixels": 2060,
       "max_hyab_rmse": 0.028227,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "projection/globe/background-pattern": {
       "max_diff_pixels": 80,
       "max_hyab_rmse": 0.010773,
+      "kind": "reference",
       "reason": "Metal and SwiftShader disagree on low-zoom globe pattern mesh projection."
     },
     "projection/globe/collision-icon-text-translate-map": {
       "max_diff_pixels": 21,
       "max_hyab_rmse": 0.005771,
+      "kind": "reference",
       "reason": "GL JS on Metal matches the renderer and differs at the same 21 pixels from the upstream collision debug image."
     },
     "projection/globe/collision-text-pitched-rotated": {
       "max_diff_pixels": 204,
       "max_hyab_rmse": 0.025616,
+      "kind": "ours",
       "reason": "The debug overlay leaves out the boxes of two hidden labels just behind the horizon."
     },
     "projection/globe/collision-text-point-pole-to-pole": {
       "max_diff_pixels": 18,
       "max_hyab_rmse": 0.00509,
+      "kind": "reference",
       "reason": "Debug box corners (14 px) and the globe edge (4 px) differ from the upstream image. Pixelmatch finds no differences against GL JS on Metal."
     },
     "projection/globe/fill-planet-pitched": {
       "max_diff_pixels": 80,
       "max_hyab_rmse": 0.014666,
+      "kind": "unexplained",
       "reason": "The edge of the tilted globe and far coasts differ."
     },
     "projection/globe/fill-seams/ocean": {
       "max_diff_pixels": 960,
       "max_hyab_rmse": 0.070691,
+      "kind": "ours",
       "reason": "GL JS draws its sky above a globe that is seen from close by. The sky is out of scope."
     },
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,
       "max_hyab_rmse": 0.008385,
+      "kind": "reference",
       "reason": "Viewport translation near icon sampling boundaries. GL JS on Metal matches the renderer and differs at the same 22 pixels from upstream."
     },
     "projection/globe/line-gradient-dasharray": {
       "max_diff_pixels": 784,
       "max_hyab_rmse": 0.035503,
+      "kind": "upstream-bug",
+      "upstream": "line-metrics-dashes",
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "projection/globe/vertical-perspective-circle-translate/around-the-world": {
       "max_diff_pixels": 2208,
       "max_hyab_rmse": 0.130032,
+      "kind": "upstream-bug",
+      "upstream": "globe-circle-size",
       "reason": "GL JS halves circles on a globe with each zoom level past that of their tile, so they are half the specified size. We draw the specified size (ADR 0002)."
     },
     "regressions/mapbox-gl-js#5740": {
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.052383,
+      "kind": "reference",
       "reason": "After zooming from 0 to 1.1 and waiting 1000 ms, GL JS on Metal and the renderer differ from upstream at the same four pixels on the left edge."
     },
     "regressions/mapbox-gl-js#5911": {
       "max_diff_pixels": 256,
       "max_hyab_rmse": 0.013463,
+      "kind": "reference",
       "reason": "The edge of the map is 0.0002 px above the centers of one row of pixels. GL JS rounds it to the other side."
     },
     "regressions/mapbox-gl-js#5911a": {
       "max_diff_pixels": 512,
       "max_hyab_rmse": 0.01364,
+      "kind": "reference",
       "reason": "The edge of the map is 0.0002 px above the centers of one row of pixels. GL JS rounds it to the other side."
     },
     "regressions/mapbox-gl-native#11729": {
       "max_diff_pixels": 606,
       "max_hyab_rmse": 0.064277,
+      "kind": "ours",
       "reason": "Line labels with Khmer text. Check shaping and fallback."
     },
     "symbol-placement/line-overscaled-debug": {
       "max_diff_pixels": 86,
       "max_hyab_rmse": 0.008783,
+      "kind": "reference",
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: debug box corners (top-right missing, bottom-left drawn twice). debug/collision and debug/collision-overscaled expect our corners."
     },
     "symbol-placement/point-polygon-high-zoom": {
       "max_diff_pixels": 67,
       "max_hyab_rmse": 0.017658,
+      "kind": "ours",
       "reason": "The style has no glyphs URL; GL JS draws the labels with a browser-side local font (see text-local-glyphs/no-glyphs, out of scope)."
     },
     "text-field/formatted-images": {
       "max_diff_pixels": 7,
       "max_hyab_rmse": 0.024376,
+      "kind": "reference",
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: NEAREST texel choice for scaled inline images, set by vertex snapping and texel ties."
     },
     "text-local-glyphs/complex-script": {
       "max_diff_pixels": 7510,
       "max_hyab_rmse": 0.12767,
+      "kind": "ours",
       "reason": "Local Devanagari glyphs and shaping unavailable."
     },
     "text-pitch-alignment/map-text-depthtest": {
       "max_diff_pixels": 40,
       "max_hyab_rmse": 0.016507,
+      "kind": "upstream-bug",
+      "upstream": "receding-edge-antialiasing",
       "reason": "GL JS loses the antialiasing of edges that run away from the camera, because its outline shader interpolates a screen position with perspective. Ours keep it."
     },
     "text-pitch-alignment/viewport-text-depthtest": {
       "max_diff_pixels": 41,
       "max_hyab_rmse": 0.016774,
+      "kind": "upstream-bug",
+      "upstream": "receding-edge-antialiasing",
       "reason": "GL JS loses the antialiasing of edges that run away from the camera, because its outline shader interpolates a screen position with perspective. Ours keep it."
     },
     "visibility/symbol/visible": {
       "max_diff_pixels": 352,
       "max_hyab_rmse": 0.029767,
+      "kind": "reference",
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: NEAREST icon sampling boundaries. The five upstream images also disagree with each other."
     }
   }

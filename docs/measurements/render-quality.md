@@ -58,6 +58,21 @@ The [conformance section](https://github.com/MIERUNE/ml2drender#conformance) giv
 | `text-local-ideographs/cjk-symbols` | 55 | 480 |
 | `text-local-ideographs/font-fallback` | 214 | 256 |
 
+## Track upstream bugs
+
+Each known failure has a `kind`:
+
+- `ours`: something we lack or get wrong.
+- `upstream-bug`: GL JS or Native is wrong and we do not copy it. `upstream` names the bug.
+- `reference`: the image depends on the machine that drew it, or is out of date.
+- `unexplained`: nobody has found the cause yet.
+
+`upstream_bugs` describes each named bug once and links its GitHub issues and pull requests. Search for a report before adding a bug. Leave `links` empty if there is none. An override can name a bug too.
+
+When the code copies a GL JS bug on purpose, put `GL JS quirk: <link>` in a comment there if the bug has an issue or pull request.
+
+[upstream-bugs.yml](https://github.com/MIERUNE/ml2drender/blob/main/.github/workflows/upstream-bugs.yml) looks up all these links every Monday and fails if an issue was closed or a pull request was merged or closed. An issue closed as not planned does not count. Then check whether a newer fixture commit removes the exception, or whether the code can stop copying the bug. Run `node scripts/check-upstream-bugs.ts` for the same report.
+
 ## Run the same checks on WASM
 
 After fetching the fixtures, run `rustup target add wasm32-wasip1` once and `pnpm test:render:wasm` with Node 26. The Rust fixture runner uses WASI for file access. Both targets replay the same camera, style, image and state operations. This includes cases outside the static styles compared by `scripts/compare-wasm.ts`. The WASM run also draws each final view twice.

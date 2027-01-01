@@ -104,6 +104,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat summary/summary.md > report.md 2>/dev/null || echo "The tests did not run. See the build / rust job." > report.md
+          cat summary/summary.md > report.md 2>/dev/null || echo "The tests did not run. See the build / rust jobs." > report.md
           echo "[Workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})" >> report.md
           sh scripts/pr-comment.sh ${{ github.event.pull_request.number }} test-report report.md
