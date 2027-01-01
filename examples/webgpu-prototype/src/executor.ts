@@ -28,6 +28,7 @@ interface Header {
   pixelRatio: number;
   /** sin(pitch), cos(pitch), focal length and near distance in device pixels. */
   drape: [number, number, number, number] | null;
+  projectedDrape?: boolean;
   /** The picture of the ground, in whose pixels its layers are, unless it is as large as the view. */
   map: GroundMap | null;
   clear: [number, number, number, number];
@@ -471,6 +472,7 @@ const opaque = ({ base }: Header['draws'][number]) => !base || base[3]! >= 1;
 const SURFACE = `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
+  /** terrain is 0 for buildings, 1 for a mesh, 2 for a grid and 3 for a mesh with a tilted ground picture. */
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
   origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
   lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
@@ -724,7 +726,13 @@ const DRAPE = TERRAIN + MAPS + `
   let center = view.size * 0.5;
   let w = select(view.camera.w / (1.0 - in.pos.z), 1.0 / in.pos.w, view.terrain == 2.0);
   let p = (in.pos.xy - center) * (w / view.camera.z);
-  let xy = center + vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
+  let ground = vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
+  var xy = center + ground;
+  if (view.terrain == 3.0) {
+    // Projected ground textures already have pitch, matching Drape::map_point.
+    let scale = view.camera.z / max(view.camera.z - ground.y * view.camera.x, view.camera.z / 64.0);
+    xy = center + vec2f(ground.x, ground.y * view.camera.y) * scale;
+  }
   return illuminate(covered(paintAt(xy), in.color), in.lighting);
 }
 `;
@@ -1643,7 +1651,7 @@ export class Executor {
 
   /** The uniforms of all draws for one picture of the ground, or for the view itself. */
   #place(data: Float32Array, region: Region, parts: Region[], ray: number[] | undefined) {
-    const { width, height, draws, drape, map, groups } = this.#shown!.header;
+    const { width, height, draws, drape, projectedDrape, map, groups } = this.#shown!.header;
     const pixelRatio = this.#shown!.header.pixelRatio * region.scale;
     const maps = parts.flatMap(({ x, y, scale }) => [x - (map?.margin[0] ?? 0), y - (map?.margin[1] ?? 0), scale, 1]);
     draws.forEach(({ kind, toScreen, repeat, label, picture, intensity, spanShift, grid, perspective, rotation, globe, air, onGround, tilt, globeLight, upright, lift }, i) => {
@@ -1652,7 +1660,7 @@ export class Executor {
       data.set(kind === 'background' ? [sx, sy, tx, ty] : air ? [sx, sy, tx, ty, ...air, width, height, ...tilt!] : lift ? [sx, sy, tx, ty, 0, 0, width, height, ...onGround!, 0, 0, pixelRatio] : kind === 'point' && !globe ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [...(globe ? toClip([sx, sy, tx, ty], width, height) : [sx, sy, tx, ty]), 2 * pixelRatio / width, -2 * pixelRatio / height, width, height, label.gamma / region.scale, +label.linear, +label.halo, +label.fill, pixelRatio] : [...toClip([sx, sy, tx, ty], width, height),
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
         ...(perspective ?? (rotation && [...this.#turnedWithin(rotation, region, width, height), ...(tilt ?? [])]) ?? (grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
-          : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
+          : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, projectedDrape ? 3 : 1]
           : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
           : globeLight ? [...globeLight.ambient, +globeLight.explicitAmbient]
           : picture ? [+picture.nearest, ...picture.place, Number(!!picture.direct), pixelRatio]

@@ -3550,7 +3550,7 @@ fn projected_output_retains_its_own_point_and_box_queries() {
 }
 
 #[test]
-fn projected_crs_uses_output_geometry_and_rejects_terrain() {
+fn projected_crs_uses_output_geometry_on_flat_and_raised_ground() {
     let styles = [
         json!({"id":"land","type":"fill","source":"s","paint":{"fill-color":"red"}}),
         json!({"id":"edge","type":"line","source":"s","paint":{"line-width":2}}),
@@ -3587,7 +3587,41 @@ fn projected_crs_uses_output_geometry_and_rejects_terrain() {
     gpu.apply(&r.gpu_frame().unwrap());
     r.set_projected_view(&crs).unwrap();
     r.set_gpu_terrain([-1., -1., 1., 1.], [2, 2], vec![1.; 4]).unwrap();
-    assert!(r.gpu_frame().is_err());
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    assert_eq!(gpu.header["skipped"], json!([]));
+    assert_eq!(gpu.header["projectedDrape"], true);
+    let idx = r.take_feature_index().unwrap();
+    assert!(idx.query_json(r#"{"bounds":[48,48,48,48]}"#).unwrap().contains("land"));
+}
+
+#[test]
+fn projected_style_dem_and_buildings_follow_the_output_camera() {
+    let view = View { center: [0., 0.], ..view() };
+    let mut r = round_hills(1., view);
+    let mut gpu = Gpu::default();
+    use ml2d_projection::test_crs::{WGS84, projected};
+    let mut crs = crate::reproject::ProjectedView::fit(
+        &projected("Equal Earth", WGS84, &[]),
+        [-4000., -4000., 4000., 4000.],
+        256,
+        1.,
+        0,
+    );
+    for (bearing, pitch) in [(0., 0.), (32., 55.), (0., 0.)] {
+        crs.bearing = bearing;
+        r.set_projected_view(&crs).unwrap();
+        climb(&mut r, &mut gpu, pitch);
+        assert_eq!(gpu.header["skipped"], json!([]));
+        assert_eq!(gpu.header["projectedDrape"], true);
+        let draws = gpu.header["draws"].as_array().unwrap();
+        for kind in ["terrain", "extrusion", "line", "fill"] {
+            assert!(draws.iter().any(|d| d["kind"] == kind && d["rotation"].is_null()), "{kind}");
+        }
+        assert!(r.gpu.extrusions.is_empty());
+        let idx = r.take_feature_index().unwrap();
+        let hits = idx.query_json(r#"{"bounds":[128,128,128,128]}"#).unwrap();
+        assert_ne!(hits, "[]");
+    }
 }
 
 #[test]

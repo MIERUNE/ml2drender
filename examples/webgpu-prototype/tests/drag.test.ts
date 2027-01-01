@@ -830,6 +830,41 @@ for (const layers of ['line', 'both'] as const) test(`stages of a change of line
 
 test('no errors were reported', () => assert.deepEqual(errors, []));
 
+test('projected layers respect absolute and ground heights on an Equal Earth style DEM', async () => {
+  for (const { lift, absolute, relative, underground, skipped } of await run('projectedHeights')) {
+    assert.deepEqual(skipped, []);
+    assert.deepEqual(relative, { red: true, hits: [2] });
+    assert.deepEqual(underground, { red: false, hits: [] });
+    assert.deepEqual(absolute, lift === 1 ? { red: true, hits: [1] } : { red: false, hits: [] });
+  }
+});
+
+test('projected layers share depth and hits across elevated lines, buildings and terrain', async t => {
+  const states = await run('drape', false, true);
+  for (const state of states) t.diagnostic(JSON.stringify(state));
+  for (const { stage, skipped, road, north, seam, tower, bridge, wall } of states) {
+    assert.deepEqual(skipped, []);
+    if (stage === 'flat' || stage === 'reset') continue;
+    if (stage === 'ridge') {
+      for (const p of [tower, road, bridge]) {
+        assert.deepEqual(p.hits, []);
+        assert.deepEqual(p.color, [202, 219, 184, 255]);
+      }
+      continue;
+    }
+    const street = stage === 'slope' || stage === 'still' ? north : road;
+    assert.deepEqual(street.hits, [2, 1]);
+    assert.deepEqual(street.color, [255, 0, ['paint', 'retina'].includes(stage) ? 255 : 0, 255]);
+    if (street === road) assert.deepEqual(seam, street);
+    assert.deepEqual(bridge.color, [0, 255, 255, 255]);
+    assert.equal(bridge.hits[0], 4);
+    for (const p of [tower, wall]) {
+      assert.equal(p.hits[0], 3);
+      assert.ok(p.color[2]! > p.color[0]!);
+    }
+  }
+});
+
 test('projected layers sample imagery and elevation across the globe transition and back to Mercator', async t => {
   const frames = await run('projectedPictures');
   for (const f of frames) t.diagnostic(JSON.stringify(f));

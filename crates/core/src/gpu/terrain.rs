@@ -311,7 +311,9 @@ impl Renderer {
 
     /// The source of the style's `terrain`, if the view of a GPU can show it.
     pub(crate) fn terrain_source(&self) -> Option<(&str, &Source)> {
-        let flat = !self.projection.is_active() && !self.tiled() && !self.transform.identity;
+        let flat = !matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }))
+            && !self.tiled()
+            && !self.transform.identity;
         self.elevations().filter(|_| self.gpu_view && (flat || self.globe().is_some()))
     }
 

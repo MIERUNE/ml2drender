@@ -293,6 +293,44 @@ const ANIMATIONS = {
 const geographic = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
 
 const tests = {
+  async projectedHeights() {
+    const crs = { type: 'ProjectedCRS', base_crs: geographic,
+      conversion: { method: { name: 'Equal Earth' }, parameters: [] } };
+    const line = (id: number, heightMode: string, side: number) => ({
+      type: 'geojson', heightMode, data: { type: 'Feature', id, properties: {}, geometry: {
+        type: 'LineString', coordinates: [[0.01 * side, 0, 1000], [0.04 * side, 0, 1000]],
+      } },
+    });
+    const camera: View = { ...view(), center: [0, 0], pitch: 45 };
+    const states = [];
+    for (const lift of [1, 3]) {
+      const core = new Core(wasm, { version: 8,
+        terrain: { source: 'hills', exaggeration: lift },
+        sources: { hills: source('hills', 'raster-dem', { tileSize: 256, encoding: 'mapbox' }),
+          absolute: line(1, 'absolute', -1), relative: line(2, 'ground', 1) },
+        layers: ['absolute', 'relative'].map(id => ({ id, type: 'line', source: id,
+          paint: { 'line-color': 'red', 'line-width': 10 } })),
+      }, camera);
+      core.setProjectedView(crs, [-5000, -5000, 5000, 5000], camera);
+      const e = await gpu();
+      // A flat Mapbox DEM at 500 meters. At 3x the absolute line is underground.
+      core.provide(() => ({ width: 8, height: 8, rgba: Uint8Array.from({ length: 256 },
+        (_, i) => [1, 154, 40, 255][i % 4]!) }));
+      e.prepare(core.gpuFrame());
+      e.present();
+      const data = await e.pixels();
+      const at = (x: number, y: number) => {
+        const i = (512 * y + x) * 4;
+        return { red: data[i] === 255 && data[i + 1] === 0, hits: e.hits(x + 0.5, y + 0.5) };
+      };
+      states.push({ lift, absolute: at(140, 237), relative: at(372, 218),
+        underground: at(140, 274), skipped: e.skipped });
+      core.free();
+      e.destroy();
+    }
+    return states;
+  },
+
   async projectedPictures() {
     const stats = [];
     for (const name of ['raster', 'image in perspective', 'hillshade', 'color relief'] as const) {
@@ -1507,7 +1545,7 @@ const tests = {
     return out;
   },
 
-  async drape(composite = false) {
+  async drape(composite = false, projected = false) {
     const area = (id: number, x: number, y: number, w: number, h: number) => ({
       type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[
         toLngLat(x,y), toLngLat(x+w,y), toLngLat(x+w,y+h), toLngLat(x,y+h), toLngLat(x,y)]] },
@@ -1518,12 +1556,18 @@ const tests = {
       road: source({ type: 'Feature', id: 2, properties: {}, geometry: {
         type: 'LineString', coordinates: [toLngLat(90,176), toLngLat(405,176)] } }),
       tower: source(area(3, 292, 168, 64, 68)),
+      ...(projected && { bridge: { type: 'geojson', heightMode: 'ground', data: {
+        type: 'Feature', id: 4, properties: {}, geometry: { type: 'LineString',
+          coordinates: [[...toLngLat(100, 256), 1000], [...toLngLat(240, 256), 1000]] },
+      } } }),
     }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
       { id: 'park', type: 'fill', source: 'park', paint: { 'fill-color': '#00ff00' } },
       { id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#ff0000', 'line-width': 14, 'line-layer-opacity': composite ? 0.5 : 1 } },
       { id: 'tower', type: 'fill-extrusion', source: 'tower',
         paint: { 'fill-extrusion-color': '#0000ff', 'fill-extrusion-height': 1000 } },
+      ...(projected ? [{ id: 'bridge', type: 'line', source: 'bridge',
+        paint: { 'line-color': '#00ffff', 'line-width': 10 } }] : []),
     ] }, view());
     const executor = await gpu();
     if (composite) executor.setSceneSamples(4);
@@ -1536,7 +1580,9 @@ const tests = {
         core.edit([{ type: 'paint', id: 'road', property: 'line-color', value: '#ff00ff' }]);
         executor.prepare(core.gpuFrame());
       }
-      if (stage === 'tilt' || stage === 'retina') core.setView({ ...view(), pitch: 45, pixelRatio: ratio });
+      if (projected && stage !== 'reset') {
+        core.setProjectedView(geographic, [w,s,e,n], { ...view(), pitch: stage === 'flat' ? 0 : 45, pixelRatio: ratio });
+      } else if (stage === 'tilt' || stage === 'retina') core.setView({ ...view(), pitch: 45, pixelRatio: ratio });
       if (stage === 'slope' || stage === 'ridge') {
         const h = stage === 'ridge' ? 5000 : 0;
         core.setTerrain({ columns: 2, rows: 5, bounds: [w,s,e,n],
@@ -1553,7 +1599,8 @@ const tests = {
         return { color: [...rgba.slice(pos, pos + 4)], hits: executor.hits(x + 0.5 / ratio, y + 0.5 / ratio) };
       };
       out.push({ stage, passes: executor.groundPasses, road: at(150, 203), north: at(150, 176), park: at(150, 221),
-        seam: at(256, 203), tower: at(320, 203), uploaded: executor.uploaded });
+        seam: at(256, 203), tower: at(320, 203), uploaded: executor.uploaded,
+        bridge: at(150, 217), wall: at(320, 226), skipped: executor.skipped });
     }
     executor.destroy();
     core.free();

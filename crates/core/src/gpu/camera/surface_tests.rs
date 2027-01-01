@@ -17,7 +17,7 @@ fn geographic() -> ProjectedView {
 }
 
 #[test]
-fn projected_gpu_pitch_keeps_the_terrain_and_software_guards() {
+fn projected_gpu_pitch_keeps_the_globe_grid_and_software_guards() {
     let view = View { zoom: 2., tiled: false, ..View::tile(0, 0, 0, 128) };
     let mut r =
         crate::Renderer::new(r#"{"version":8,"projection":{"type":"globe"},"sources":{},"layers":[]}"#, view).unwrap();
@@ -29,7 +29,11 @@ fn projected_gpu_pitch_keeps_the_terrain_and_software_guards() {
         r.gpu_frame_at_pitch(30.).unwrap();
         r.set_terrain([-2., -2., 2., 2.], [2, 2], vec![20.; 4]).unwrap();
         assert!(matches!(r.render_at_pitch(0.), Err(Error::Unsupported(_))));
-        assert!(matches!(r.gpu_frame(), Err(Error::Unsupported(_))));
+        if crs {
+            r.gpu_frame_at_pitch(30.).unwrap();
+        } else {
+            assert!(matches!(r.gpu_frame(), Err(Error::Unsupported(_))));
+        }
         r.set_terrain([0.; 4], [0, 0], vec![]).unwrap();
         r.gpu_frame().unwrap();
         r.render().unwrap();
@@ -132,6 +136,39 @@ fn slopes_do_not_depend_on_the_tiles_that_cover_the_view() {
         let ours = light(&t);
         assert_eq!(ours.len(), flat.len());
         ours.iter().zip(&flat).for_each(|(a, b)| assert!((a - b).abs() < 1e-4, "{a} != {b}"));
+    }
+}
+
+#[test]
+fn projected_line_stops_at_the_cut_from_either_direction() {
+    use ml2d_projection::test_crs::{WGS84, projected as crs};
+    let view = ProjectedView::fit(&crs("Equal Earth", WGS84, &[]), [-18e6, -9e6, 18e6, 9e6], 512, 1., 0);
+    let t = projected(Warp::new(&view).unwrap().0);
+    let camera = Camera::new(&t, 40., None, false);
+    let a = point(&t, 179., 0., 1000.);
+    let b = point(&t, 181., 0., 3000.);
+    let [start, end] = camera.line_segment([a, b], false).unwrap();
+    assert_eq!(camera.line_segment([b, a], false).unwrap(), [end, start]);
+    assert!(end[0] > start[0] && end[0] - start[0] < 2.);
+    assert!(end[1] < start[1]);
+    assert!(camera.line_segment([b, b], false).is_none());
+}
+
+#[test]
+fn projected_ground_queries_return_to_the_pitched_picture() {
+    for pitch in [0., 35., 60.] {
+        let t = projected(Warp::for_camera(&geographic(), None, pitch).unwrap().0);
+        let camera = Camera::new(&t, pitch, None, false);
+        for h in [-1000., 0., 4500.] {
+            let p = point(&t, 10.4, 60.25, h);
+            let [x, y, w] = camera.eye(p).unwrap();
+            let scale = camera.focal / w;
+            let pixel = [camera.center[0] + x * scale, camera.center[1] + y * scale];
+            let actual = camera.drape().map_point(camera.center, pixel, 1. - 0.01 * scale).unwrap();
+            let expected = t.world_to_screen([p[0], p[1]]);
+            close(actual[0], expected[0]);
+            close(actual[1], expected[1]);
+        }
     }
 }
 
