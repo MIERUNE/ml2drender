@@ -6983,6 +6983,44 @@ mod tests {
     }
 
     #[test]
+    fn queries_find_the_surface_that_a_tilt_shows() {
+        let low = rect_feature(-0.0003, 0.0001, 0.0003, 0.0004, json!({"h": 30, "c": "#00f"}));
+        let tall = rect_feature(-0.0001, -0.0003, 0.0002, -0.0001, json!({"h": 60, "c": "#f00"}));
+        for (pitch, deferred, shape) in
+            [(40., false, "flat"), (60., true, "flat"), (60., false, "gabled"), (50., true, "dome")]
+        {
+            let mut style = blocks(vec![tall.clone(), low.clone()], json!({}));
+            style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape": shape});
+            let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 20.)).unwrap();
+            assert!(r.set_pitch(pitch));
+            r.enable_feature_queries();
+            if deferred {
+                r.defer_feature_hits();
+            }
+            assert!(r.needs().is_empty());
+            let pixels = r.render().unwrap();
+            let mut index = r.take_feature_index().unwrap();
+            r.settle_hits();
+            index.complete();
+            let mut seen = [0; 3];
+            for (i, px) in pixels.as_chunks::<4>().0.iter().enumerate().step_by(7) {
+                let [x, y] = [i % 256, i / 256].map(|v| v as f64 + 0.5);
+                let hits = index.query_json(&json!({"bounds": [x, y, x, y]}).to_string()).unwrap();
+                let hits: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+                let (surface, expected) = match px {
+                    [r, _, b, _] if r > b => (0, vec![60.]),
+                    [r, _, b, _] if r < b => (1, vec![30.]),
+                    _ => (2, vec![]),
+                };
+                seen[surface] += 1;
+                let found: Vec<_> = hits.iter().map(|hit| hit["properties"]["h"].as_f64().unwrap()).collect();
+                assert_eq!(found, expected, "{x} {y} {pitch} {shape}");
+            }
+            assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
+        }
+    }
+
+    #[test]
     fn a_tilt_cuts_buildings_that_reach_the_camera() {
         // The camera is 384 pixels away, and at this pitch half as high.
         let m_per_px = super::EARTH_CIRCUMFERENCE_M / (512. * 16.5f64.exp2());

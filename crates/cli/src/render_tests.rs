@@ -1345,12 +1345,15 @@ mod tests {
     }
 
     #[test]
-    fn atmosphere_requires_an_unpitched_globe_without_other_sky_effects() {
+    fn atmosphere_requires_a_globe_without_other_sky_effects() {
         let rules = json!({"style_properties":{"sky":"sky","terrain":"terrain"}});
         let sky = json!({"projection":{"type":"globe"},"sky":{"atmosphere-blend":0.5}});
         assert_eq!(exclusion(&rules, &sky), None);
+        let mut tilted = sky.clone();
+        tilted["pitch"] = json!(60);
+        assert_eq!(exclusion(&rules, &tilted), None);
         for change in [
-            json!({"pitch":1}),
+            json!({"pitch":61}),
             json!({"terrain":{"source":"dem"}}),
             json!({"projection":{"type":"mercator"}}),
             json!({"sky":{"atmosphere-blend":0.5,"fog-color":"red"}}),
