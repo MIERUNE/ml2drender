@@ -97,6 +97,49 @@ As a rough attribution, repeat the default builds with `CARGO_PROFILE_WASM_STRIP
 
 On `3df5552`, changing the entire Wasm profile to `s` saved 334,490 gzip bytes. All 46 cases took longer in both runs. The unweighted median of the 46 reported paired percentage changes in main-thread CPU time was +21.9% and +22.85%. The first run overlapped other builds. The second ran after all builds finished. All first-render RGBA comparisons matched and peak Wasm memory was 18.4 MiB for both variants. This benchmark does not measure browser startup or download time.
 
+## Inlining limit
+
+Measured on 2026-12-29 on macOS arm64 with Node 26.13 on `b75810b8` (`ml-style-vm` 0.2.2), without other changes. LLVM's `-inline-threshold` is 250 by default at `opt-level` 3. Functions marked `#[inline]` keep their own limit of 325, so a lower threshold mostly affects larger and colder functions.
+
+| Build | Raw | gzip 9 | Brotli 11 |
+|---|---:|---:|---:|
+| Default | 5,093,721 | 1,882,379 | 1,353,388 |
+| Threshold 50 and four `#[inline]` hints | 4,348,588 | 1,683,864 | 1,239,188 |
+
+This saves 198,515 gzip bytes (10.5%). The hints mark small functions that the lower threshold left as calls in hot loops: `x4::blend`, `raster::unpremultiply`, `Ctx::eval_environment` and `LatitudeCache::mercator_sin_cos`. All 13,999 images of `scripts/compare-wasm.ts` matched.
+
+In `scripts/bench.ts`, most cases use 2–5% more CPU time. The table gives the time of the default build relative to the smaller one, as the median of paired ratios.
+
+| Case | Default relative to threshold 50 |
+|---|---:|
+| Bright z14–17, 340 XYZ tiles | −5.2% |
+| Bright z14–15, 20 XYZ tiles, new renderer each | −3.1% |
+| Bright z14, cold start | −4.4% |
+| Bright z15 | −2.2% |
+| Hillshade and color relief | −3.7% |
+| Raster | −3.0% |
+| Bright in LAEA Europe, z15 | −6.2% |
+| Translucent fills on a globe | −8.4% |
+| GeoJSON with 10,000 unique labels | −7.0% |
+
+Encoding a synthetic 512 px image took 0.89 → 0.99 ms as PNG, 1.13 → 1.26 ms as WebP and 1.95 → 2.05 ms as JPEG.
+
+Alternatives on `73af3c9a`, with gzip sizes from Python's `gzip` at level 9 relative to its default build of 1,861,127 bytes:
+
+| Build | gzip | Change |
+|---|---:|---:|
+| Threshold 100 | 1,708,315 | −8.2% |
+| Threshold 50 | 1,656,820 | −11.0% |
+| Threshold 25 | 1,639,593 | −11.9% |
+| `opt-level` 2 | 1,817,054 | −2.4% |
+| `s` for external crates | 1,764,198 | −5.2% |
+| `s` for the core crate only | 1,662,966 | −10.6% |
+| `s` for everything | 1,477,265 | −20.6% |
+
+With the core crate at `s`, hillshade and raster cases took 50–65% longer. Threshold 25 was up to 17% slower than the default build. With the hints, thresholds 75 and 100 were not clearly faster than 50.
+
+To reproduce, change `-inline-threshold` in `.cargo/config.toml` and build as [below](#reproduction). To find functions that need `#[inline]`, build both modules with `CARGO_PROFILE_WASM_STRIP=none` and without `--compress-relocations`, run `node --cpu-prof scripts/bench.ts` with a `--filter`, and look for functions that take time only in the smaller module.
+
 ## Reproduction
 
 Build each renderer revision with its lockfile and `.cargo/config.toml` for SIMD128. The default Wasm profile uses optimization level 3, LTO, one codegen unit, aborting panics and stripping. For the Pages variant add `--no-default-features`. For the size variant set `CARGO_PROFILE_WASM_OPT_LEVEL=s`. For the local comparison replace only the style dependency's Git source and revision in `crates/core/Cargo.toml` with paths to the two VM checkouts and adjust the corresponding lockfile source. Checkout paths can affect byte counts.

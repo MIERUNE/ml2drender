@@ -163,6 +163,16 @@ fn combined(causes: &[Cause], range: [i64; 2]) -> u64 {
 #[derive(Clone, Default)]
 pub(crate) struct Kept(Vec<KeptLayer>);
 
+impl Kept {
+    pub(crate) fn remove(&mut self, id: &str) {
+        self.0.retain(|k| k.id != id);
+    }
+
+    pub(crate) fn retain_ids(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.0.retain(|k| keep(&k.id));
+    }
+}
+
 /// Extrusion layers with kept strips.
 const MAX_LAYERS: usize = 4;
 
@@ -232,6 +242,9 @@ pub(super) fn field(
     let mut shapes = collect(layer, ctx, tiles, buildings, &grid, m_per_cell);
     let max_height = shapes.shapes.iter().fold(0f32, |v, s| v.max(s.height));
     if max_height <= 0. {
+        if !partial && let Some(store) = ctx.shadow_strips {
+            store.borrow_mut().remove(layer.id());
+        }
         return None;
     }
     let step = (f64::from(max_height) / STEPS).log2().ceil().exp2();
@@ -239,6 +252,12 @@ pub(super) fn field(
     let pad = (ao_cells.ceil() as usize).min(super::MAX_PAD_PX);
     // Occlusion from beyond the padding depends on where a strip starts.
     let store = ctx.shadow_strips.filter(|_| ctx.keep_buckets && ao_cells <= super::MAX_PAD_PX as f32);
+    if store.is_none()
+        && !partial
+        && let Some(s) = ctx.shadow_strips
+    {
+        s.borrow_mut().remove(layer.id());
+    }
 
     let mut key = FxHasher::default();
     for v in [grid.size, grid.turn_deg, light.tan_polar, m_per_cell, step, ao.radius_m] {
@@ -251,12 +270,15 @@ pub(super) fn field(
 
     let [lo, hi] = area(f64::from(max_height));
     let polygon = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]].map(|p| grid.at(p));
+    if !polygon.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+        return None;
+    }
     let shift = (4 * pad).next_power_of_two().trailing_zeros().clamp(6, 9);
     let width = f64::from(1u32 << shift);
     let across = polygon.map(|p| p[0]);
     let first = ((across.into_iter().fold(f64::INFINITY, f64::min) - 2.) / width).floor() as i64;
     let last = ((across.into_iter().fold(f64::NEG_INFINITY, f64::max) + 2.) / width).floor() as i64;
-    let count = (last - first + 1) as usize;
+    let count = usize::try_from(last.checked_sub(first)?.checked_add(1)?).ok()?;
 
     let reach = |h: f32| if casts { f64::from(h) / m_per_cell * light.tan_polar } else { 0. };
     let mut causes = vec![Vec::new(); count];
@@ -340,16 +362,24 @@ pub(super) fn field(
         let mut kept = KeptLayer { id: layer.id().to_string(), key, first, strips: field.strips.clone() };
         if let Some(old) = old.as_mut().filter(|_| partial) {
             // The next whole frame needs what this one did not look at.
-            let end = (last + 1).max(old.first + old.strips.len() as i64);
-            kept.first = first.min(old.first);
-            kept.strips = (kept.first..end)
-                .map(|s| {
-                    let in_ = |first: i64, strips: &[Option<Arc<Strip>>]| {
-                        usize::try_from(s - first).ok().and_then(|i| strips.get(i).cloned()).flatten()
-                    };
-                    in_(first, &field.strips).or_else(|| in_(old.first, &old.strips))
-                })
-                .collect();
+            let old_end = old.first.saturating_add(old.strips.len() as i64);
+            let end = last.saturating_add(1).max(old_end);
+            let merged_first = first.min(old.first);
+            let span = end.saturating_sub(merged_first);
+            if span <= (count + old.strips.len() + 16) as i64 {
+                kept.first = merged_first;
+                kept.strips = (kept.first..end)
+                    .map(|s| {
+                        let in_ = |first: i64, strips: &[Option<Arc<Strip>>]| {
+                            s.checked_sub(first)
+                                .and_then(|d| usize::try_from(d).ok())
+                                .and_then(|i| strips.get(i).cloned())
+                                .flatten()
+                        };
+                        in_(first, &field.strips).or_else(|| in_(old.first, &old.strips))
+                    })
+                    .collect();
+            }
         }
         let layers = &mut store.borrow_mut().0;
         layers.truncate(MAX_LAYERS - 1);
@@ -787,8 +817,9 @@ impl Field {
     /// The strip with a cell and the cell in it.
     #[inline(always)]
     fn cell(&self, x: i64, y: i64) -> Option<(&Strip, usize)> {
-        let strip = self.strips.get(usize::try_from((x >> self.shift) - self.first).ok()?)?.as_deref()?;
-        (y >= strip.y0 && y + 1 < strip.y1)
+        let idx = (x >> self.shift).checked_sub(self.first).and_then(|d| usize::try_from(d).ok())?;
+        let strip = self.strips.get(idx)?.as_deref()?;
+        (y >= strip.y0 && y < strip.y1.saturating_sub(1))
             .then(|| (strip, (y - strip.y0) as usize * strip.width + (x & ((1 << self.shift) - 1)) as usize))
     }
 
@@ -842,16 +873,21 @@ impl Field {
         max_iy: i64,
         params: &FlatRoofShadow,
     ) -> bool {
-        if params.always_sunlit {
+        if params.always_sunlit || self.strips.is_empty() || min_ix > max_ix || min_iy > max_iy {
             return true;
         }
         let s0 = min_ix >> self.shift;
         let s1 = max_ix >> self.shift;
+        let first = self.first;
+        let last = first.saturating_add(self.strips.len() as i64 - 1);
+        let lo_s = s0.max(first);
+        let hi_s = s1.min(last);
+        if lo_s > hi_s {
+            return true;
+        }
         let strip_mask = (1i64 << self.shift) - 1;
-        for s in s0..=s1 {
-            let Some(strip) =
-                usize::try_from(s - self.first).ok().and_then(|idx| self.strips.get(idx)).and_then(Option::as_deref)
-            else {
+        for s in lo_s..=hi_s {
+            let Some(strip) = self.strips[(s - first) as usize].as_deref() else {
                 continue;
             };
             if !strip.band.is_empty() {
@@ -861,7 +897,7 @@ impl Field {
                 continue;
             }
             let y_lo = min_iy.max(strip.y0);
-            let y_hi = (max_iy + 1).min(strip.y1 - 1);
+            let y_hi = max_iy.saturating_add(1).min(strip.y1.saturating_sub(1));
             if y_lo > y_hi {
                 continue;
             }
@@ -893,6 +929,9 @@ impl Field {
         params: &FlatRoofShadow,
         cache: &mut StripCache<'a>,
     ) -> f32 {
+        if !(x.is_finite() && y.is_finite()) {
+            return 0.;
+        }
         let (left, upper) = (x.floor(), y.floor());
         let (ix, iy) = (left as i64, upper as i64);
         let strip_id = ix >> self.shift;
@@ -901,8 +940,9 @@ impl Field {
         {
             s
         } else {
-            let found = usize::try_from(strip_id - self.first)
-                .ok()
+            let found = strip_id
+                .checked_sub(self.first)
+                .and_then(|d| usize::try_from(d).ok())
                 .and_then(|idx| self.strips.get(idx))
                 .and_then(Option::as_deref);
             cache.strip_id = strip_id;
@@ -910,7 +950,7 @@ impl Field {
             let Some(s) = found else { return 0. };
             s
         };
-        if iy < strip.y0 || iy + 1 >= strip.y1 {
+        if iy < strip.y0 || iy >= strip.y1.saturating_sub(1) {
             return 0.;
         }
         let ry = (iy - strip.y0) as usize;
@@ -936,6 +976,9 @@ impl Field {
     #[inline(always)]
     pub(super) fn shadow_cached<'a>(&'a self, grid: &Grid, p: Point, z: f32, cache: &mut StripCache<'a>) -> f32 {
         let [x, y] = grid.at(p).map(|v| v - 0.5);
+        if !(x.is_finite() && y.is_finite()) {
+            return 0.;
+        }
         let (left, upper) = (x.floor(), y.floor());
         let (ix, iy) = (left as i64, upper as i64);
         let strip_id = ix >> self.shift;
@@ -944,8 +987,9 @@ impl Field {
         {
             s
         } else {
-            let found = usize::try_from(strip_id - self.first)
-                .ok()
+            let found = strip_id
+                .checked_sub(self.first)
+                .and_then(|d| usize::try_from(d).ok())
                 .and_then(|idx| self.strips.get(idx))
                 .and_then(Option::as_deref);
             cache.strip_id = strip_id;
@@ -953,7 +997,7 @@ impl Field {
             let Some(s) = found else { return 0. };
             s
         };
-        if iy < strip.y0 || iy + 1 >= strip.y1 {
+        if iy < strip.y0 || iy >= strip.y1.saturating_sub(1) {
             return 0.;
         }
         let ry = (iy - strip.y0) as usize;
@@ -1269,6 +1313,10 @@ impl Kept {
         let (own, other) = (strips(self), strips(other));
         (own.len(), own.iter().filter(|a| other.iter().any(|b| Arc::ptr_eq(a, b))).count())
     }
+
+    pub(super) fn slot_count(&self) -> usize {
+        self.0.iter().map(|k| k.strips.len()).sum()
+    }
 }
 
 #[cfg(test)]
@@ -1383,5 +1431,48 @@ mod tests {
                 assert!(dark > 100 && lit > 100, "{dark} {lit}");
             }
         }
+    }
+
+    #[test]
+    fn box_sunlit_and_shadow_queries_handle_extreme_and_non_finite_coordinates() {
+        let strip = Strip {
+            y0: 10,
+            y1: 26,
+            width: 65,
+            solid: vec![0; 65 * 16],
+            dark: vec![100; 65 * 16],
+            block_max_dark: vec![100; 5],
+            block_w: 5,
+            max_dark: 100,
+            band: Vec::new(),
+            ground: vec![[0, 255]; 65 * 16],
+            causes: Vec::new(),
+        };
+        let field = Field {
+            shift: 6,
+            drop: 1.0,
+            step: 1.0,
+            step_inv: 1.0,
+            near_steps: 0.05,
+            drop_steps: 1.0,
+            drop_scale: 1.0,
+            max_dark: 100,
+            has_band: false,
+            first: 2,
+            strips: vec![Some(Arc::new(strip))],
+        };
+        let params = FlatRoofShadow { z_steps: 0.0, sunlit_max: 0, shaded_min: 10, always_sunlit: false };
+        // Full i64 range covers strip 2 and returns false without hanging or overflowing.
+        assert!(!field.box_sunlit(i64::MIN, i64::MIN, i64::MAX, i64::MAX, &params));
+        // Completely outside strip 2 returns true quickly.
+        assert!(field.box_sunlit(i64::MIN, 0, -1000, i64::MAX, &params));
+        assert!(field.box_sunlit(10_000, 0, i64::MAX, i64::MAX, &params));
+        // Extreme/non-finite cell queries return 0 without overflowing `iy + 1` or `strip_id - first`.
+        let mut cache = StripCache::default();
+        assert_eq!(field.shadow_flat(130.0, f64::INFINITY, &params, &mut cache), 0.0);
+        assert_eq!(field.shadow_flat(130.0, f64::NAN, &params, &mut cache), 0.0);
+        assert_eq!(field.shadow_flat(f64::NEG_INFINITY, 15.0, &params, &mut cache), 0.0);
+        assert!(field.cell(130, i64::MAX).is_none());
+        assert!(field.cell(i64::MIN, 15).is_none());
     }
 }

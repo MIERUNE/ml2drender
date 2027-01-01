@@ -1,7 +1,6 @@
 //! Prototype: hillshade and color relief for a GPU.
 use super::*;
-use crate::render::raster_layer::gpu::{Picture, Pixels};
-use std::rc::Rc;
+use crate::render::gpu::picture::{Picture, Pixels};
 
 impl Dem {
     /// The side, twice, and the encoded elevations.
@@ -11,7 +10,7 @@ impl Dem {
 }
 
 /// The two triangles of a tile.
-fn picture(
+pub(super) fn picture(
     ctx: &Ctx,
     tile: &RenderTile,
     pixels: Pixels,
@@ -45,58 +44,73 @@ fn picture(
     }
 }
 
-impl HillshadeParams {
-    /// In the order that the shader reads. Coarser tiles than those of `zoom` look as steep as these.
-    pub(crate) fn numbers(&self, zoom: Option<u8>) -> Vec<f32> {
-        let mut out = vec![
-            f32::from(self.method),
-            self.exaggeration,
-            self.azimuth,
-            self.base,
-            self.base_max,
-            self.lights.len() as f32,
-        ];
-        out.extend(self.accent);
-        for ((light, shadow), highlight) in self.lights.iter().zip(&self.shadows).zip(&self.highlights) {
-            out.extend([light, shadow, highlight].into_iter().flatten());
-        }
-        out.push(zoom.map_or(-1., f32::from));
-        out
-    }
-
-    pub(crate) fn picture(
+impl DemStyle<'_> {
+    /// Assemble only loaded tiles. They all use the same source encoding.
+    pub(crate) fn prepare(
         &self,
         ctx: &Ctx,
-        tile: &RenderTile,
-        dem: &Rc<DemTile>,
-        owner: Option<RenderTile>,
-    ) -> Picture {
-        let zoom = f64::from(tile.canonical.z);
-        let identity = ctx.transform.identity;
-        // The top of the tile and its height in the Mercator square, from which the latitude follows.
-        let height = 0.5f64.powi(tile.canonical.z.into());
-        let place = if identity { [0.; 2] } else { [(f64::from(tile.canonical.y) * height) as f32, height as f32] };
-        picture(ctx, tile, Pixels::Slopes(Rc::clone(dem), zoom, identity), self.filter, place, owner)
+        resolved: &[(RenderTile, TileId)],
+        dems: &[Option<Rc<DemTile>>],
+        zoom: Option<u8>,
+        owner: impl Fn(&RenderTile) -> Option<RenderTile>,
+    ) -> Option<(Vec<Picture>, Vec<f32>)> {
+        let mut tiles = resolved.iter().zip(dems).filter_map(|((t, _), d)| Some((t, d.as_ref()?))).peekable();
+        let (_, first) = *tiles.peek()?;
+        Some(match self {
+            Self::Hillshade(params) => {
+                let pictures = tiles.map(|(t, dem)| params.picture(ctx, t, dem, owner(t))).collect();
+                (pictures, params.numbers(zoom))
+            }
+            Self::ColorRelief(layer) => {
+                let ramp = ColorRamp::new(layer, ctx, first.elevations());
+                let pictures = tiles.map(|(t, dem)| ramp.picture(ctx, t, dem, owner(t))).collect();
+                (pictures, ramp.numbers(first.elevations()))
+            }
+        })
     }
 }
 
-impl ColorRamp {
-    /// In the order that the shader reads.
-    pub(crate) fn numbers(&self, dem: &Dem) -> Vec<f32> {
-        let mut out = dem.unpack.to_vec();
-        out.extend([self.opacity, self.elevations.len() as f32]);
-        out.extend(&self.elevations);
-        out.extend(self.colors.iter().flatten().map(|&c| f32::from(c) / 255.));
-        out
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub(crate) fn picture(
-        &self,
-        ctx: &Ctx,
-        tile: &RenderTile,
-        dem: &Rc<DemTile>,
-        owner: Option<RenderTile>,
-    ) -> Picture {
-        picture(ctx, tile, Pixels::Heights(Rc::clone(dem)), self.filter, [0.; 2], owner)
+    #[test]
+    fn dem_layers_share_loaded_tiles_but_use_distinct_textures() {
+        let style = serde_json::json!({
+            "version": 8,
+            "sources": {"d": {"type": "raster-dem", "tiles": ["{z}/{x}/{y}"], "encoding": "terrarium"}},
+            "layers": [
+                {"id":"shade","type":"hillshade","source":"d"},
+                {"id":"relief","type":"color-relief","source":"d","paint":{
+                    "color-relief-opacity":0.5,
+                    "color-relief-color":["interpolate",["linear"],["elevation"],0,"blue",300,"red"]
+                }}
+            ]
+        });
+        let r = crate::Renderer::new(&style.to_string(), crate::View::tile(0, 0, 0, 256)).unwrap();
+        let ctx = r.ctx();
+        let img = Image { w: 4, h: 4, data: [128, 0, 0, 255].repeat(16) };
+        let heights = Dem::new(&img, "terrarium", [0.; 4]).unwrap();
+        let dem = Rc::new(DemTile::new(Rc::new(SharedDem::new(heights)), vec![]));
+        let tile = crate::render::dummy_tile();
+        let missing = RenderTile { wrap: -1, ..tile };
+        let resolved = [(missing, missing.canonical), (tile, tile.canonical)];
+        let dems = [None, Some(Rc::clone(&dem))];
+        let prepare = |layer: &Layer| {
+            let paint = DemStyle::new(layer, &ctx, None).unwrap();
+            let (mut pictures, numbers) = paint.prepare(&ctx, &resolved, &dems, Some(2), |tile| Some(*tile)).unwrap();
+            assert_eq!(pictures.len(), 1);
+            let picture = pictures.pop().unwrap();
+            assert_eq!(picture.owner, Some(tile));
+            (picture.pixels, numbers)
+        };
+        let (slopes, shade) = prepare(&r.style.layers[0]);
+        assert_eq!(shade.last(), Some(&2.));
+        let (elevations, ramp) = prepare(&r.style.layers[1]);
+        assert!(matches!(&slopes, Pixels::Slopes(d, ..) if Rc::ptr_eq(d, &dem)));
+        assert!(matches!(&elevations, Pixels::Heights(d) if Rc::ptr_eq(d, &dem)));
+        assert!(!slopes.same(&elevations));
+        assert_eq!(&ramp[..4], &dem.elevations().unpack);
+        assert_eq!(&ramp[4..8], &[0.5, 2., 0., 300.]);
     }
 }

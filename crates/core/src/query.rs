@@ -91,7 +91,15 @@ impl Renderer {
 }
 
 pub(crate) type Bounds = [f64; 4];
-type Point = [f64; 2];
+pub(crate) type Point = [f64; 2];
+
+fn ccw(a: Point, b: Point, c: Point) -> bool {
+    (c[1] - a[1]) * (b[0] - a[0]) > (b[1] - a[1]) * (c[0] - a[0])
+}
+
+pub(crate) fn crosses(p: Point, q: Point, a: Point, b: Point) -> bool {
+    ccw(p, a, b) != ccw(q, a, b) && ccw(p, q, a) != ccw(p, q, b)
+}
 
 struct LayerInfo {
     id: String,

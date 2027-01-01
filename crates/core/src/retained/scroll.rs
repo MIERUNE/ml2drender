@@ -1,14 +1,13 @@
 //! Whole-pixel flat-Mercator scroll-blit eligibility and border-strip planning.
 
 use super::{DirtyFeatures, RetainedFrame, Scroll, coalesce_within_budget};
-use crate::{Data, LayerType, Rc, Renderer, SourceKind, TileId, Transform, expression, query, render};
+use crate::{Data, LayerType, Rc, Renderer, SourceKind, TileId, Transform, query, render};
 
 impl Renderer {
     /// How many layers can move with a whole-pixel pan. After the first
     /// symbol, only more symbols are allowed so a later opaque pass cannot
     /// bake pixels into the background. `direct` pans are anchored to a gesture.
     pub(crate) fn scrollable_layers(&self, zoom: f64, direct: bool) -> Option<usize> {
-        use expression::style::Paint;
         let vis_ctx = self.eval_context(zoom);
         let progressive = self.fades.is_some() || self.raster_fades.is_some();
         let mut stop = self.style.layers.len();
@@ -31,33 +30,11 @@ impl Renderer {
                 return None;
             }
             geometry |= layer.layer_type() != &LayerType::Background;
-            let props = layer.paint_properties();
             match layer.layer_type() {
-                LayerType::Background => {
-                    if props.is_set(Paint::BackgroundPattern) {
-                        return None;
-                    }
-                }
+                LayerType::Background if !render::background::has_pattern(layer) => {}
                 LayerType::Circle => {}
-                LayerType::Fill => {
-                    if (!direct && props.is_set(Paint::FillPattern)) || props.is_set(Paint::FillRoundedCornerDistance) {
-                        return None;
-                    }
-                    // Only direct pans anchor the outline tie break to the gesture.
-                    if progressive && !direct {
-                        let aa = layer.paint(Paint::FillAntialias);
-                        if !aa.is_constant() || aa.evaluate(&vis_ctx).is_truthy() {
-                            return None;
-                        }
-                    }
-                }
-                LayerType::Line => {
-                    // Direct pans compute stroke distances independently of clip edges.
-                    if (progressive && !direct) || props.is_set(Paint::LinePattern) || props.is_set(Paint::LineGradient)
-                    {
-                        return None;
-                    }
-                }
+                LayerType::Fill if render::fill::can_scroll(layer, &vis_ctx, direct, progressive) => {}
+                LayerType::Line if render::line::can_scroll(layer, direct, progressive) => {}
                 _ => return None,
             }
         }

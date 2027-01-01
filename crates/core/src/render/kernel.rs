@@ -16,7 +16,7 @@ impl LineParams {
         }
         Some(Self { c, pixel: raster::opaque_pixel(c), outset, inset, blur2 })
     }
-    /// The scalar shader of `draw_line` for this case.
+    /// The scalar shader of `line::draw` for this case.
     fn shade(&self, v: [f32; 2]) -> Rgba {
         let d = (v[0] * v[0] + v[1] * v[1]).sqrt() * self.outset;
         let alpha = ((d - (self.inset - self.blur2)).min(self.outset - d) / self.blur2).clamp(0.0, 1.0);
@@ -161,7 +161,7 @@ mod tests {
                 [b[0] - nb[0], b[1] - nb[1]],
             ];
             let v = [[0.0, 1.0], [0.0, -1.0], [(case % 5 == 0) as u8 as f32, 1.0], [0.0, -1.0]];
-            // The strip's triangles [1, 2, 0] and [1, 3, 2] (down, new, up as in `draw_line`).
+            // The strip's triangles [1, 2, 0] and [1, 3, 2] (down, new, up as in `line::draw`).
             let (ta, tb) = ([1, 2, 0], [1, 3, 2]);
             let Some(q) = raster::convex_quad(ta, tb, &p) else { continue };
             quads += 1;

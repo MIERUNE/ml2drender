@@ -1,7 +1,6 @@
 //! What a line layer's style says about drawing it: values every tile shares, and those of one feature.
 
 use super::atlas::DashEntry;
-use super::shared_line_dims;
 use super::tessellate::{overscaling, sharp_corner_offset};
 use crate::expression::{
     Value,
@@ -9,12 +8,99 @@ use crate::expression::{
 };
 pub(super) use crate::render::MIN_OPACITY;
 use crate::render::line_segment::{self, PathPainter, ThinLayout};
+use crate::render::paint_extent::{LayerPaintSpec, PaintExtentKind};
 use crate::render::raster::{Rgba, Target};
 use crate::render::{BucketFeature, Ctx, EXTENT, color, dummy_tile, num, pattern};
 use crate::sprite::StyleImage;
 use crate::style::Layer;
 use crate::tile::RenderTile;
 use std::rc::Rc;
+
+pub(in crate::render) const PAINT_SPEC: LayerPaintSpec = LayerPaintSpec {
+    kind: PaintExtentKind::Line,
+    translate_prefix: "line",
+    sort_key: Layout::LineSortKey,
+    size_paint_props: &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur],
+    size_layout_props: &[Layout::LineJoin, Layout::LineMiterLimit, Layout::LineRoundLimit],
+    query_extra_paint_props: &[],
+};
+
+pub(in crate::render) fn evaluate_pad_px(
+    dpr: f64,
+    mut paint: impl FnMut(Paint) -> Value,
+    mut layout: impl FnMut(Layout) -> Value,
+) -> Option<f64> {
+    let width = num(&paint(Paint::LineWidth));
+    let gap = num(&paint(Paint::LineGapWidth));
+    let offset = num(&paint(Paint::LineOffset));
+    let blur = num(&paint(Paint::LineBlur));
+    let join = layout(Layout::LineJoin);
+    let miter = num(&layout(Layout::LineMiterLimit));
+    let round = num(&layout(Layout::LineRoundLimit));
+    pad_px(width, gap, offset, blur, join.as_str(), miter, round, dpr)
+}
+
+/// Conservative physical-pixel padding for a line layer's painted output.
+///
+/// Separate from picking (`query::LayerIndex`), which clips to the buffered centerline and omits
+/// miter spikes, blur, and antialias outlines. Matches `line.rs` extrusion bounds:
+/// - `outset = gap/2 + width * (if gap > 0 { 1 } else { 0.5 }) + 0.5 / dpr`
+/// - join extrusion is bounded by `miter_limit.max(2.05)` (miter/bevel) or `round_limit.max(2.05)`
+///   (round), which also covers `i8` extrusion quantization (`128 / 63 ≈ 2.032`) and square caps (`√2`)
+/// - offset extrusion is bounded by `|offset| * 2.05` (`MAX_OFFSET_MITER_LENGTH = 2.0`)
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pad_px(
+    width: f64,
+    gap: f64,
+    offset: f64,
+    blur: f64,
+    join: Option<&str>,
+    miter_limit: f64,
+    round_limit: f64,
+    dpr: f64,
+) -> Option<f64> {
+    if ![width, gap, offset, blur, miter_limit, round_limit, dpr].iter().all(|v| v.is_finite())
+        || width < 0.0
+        || gap < 0.0
+        || blur < 0.0
+        || !(dpr > 0.0)
+    {
+        return None;
+    }
+    let half_stroke = if gap > 0.0 { gap * 0.5 + width } else { width * 0.5 };
+    let outset = half_stroke + 0.5 / dpr;
+    let join_scale = match join {
+        Some("miter") | Some("bevel") => miter_limit.max(2.05),
+        Some("round") => round_limit.max(2.05),
+        _ => miter_limit.max(round_limit).max(2.05),
+    };
+    let pad = (outset * join_scale + offset.abs() * 2.05 + blur) * dpr + 2.5;
+    pad.is_finite().then_some(pad)
+}
+
+/// Direct pans compute stroke distances independently of clip edges.
+pub(crate) fn can_scroll(layer: &Layer, direct: bool, progressive: bool) -> bool {
+    let props = layer.paint_properties();
+    (direct || !progressive) && !props.is_set(Paint::LinePattern) && !props.is_set(Paint::LineGradient)
+}
+
+pub(super) fn shared_line_dims(layer: &Layer, ctx: &Ctx) -> Option<LinePaint> {
+    (!ctx.has_paint_transition(layer.index)
+        && [Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset]
+            .iter()
+            .all(|&k| layer.paint(k).is_feature_constant()))
+    .then(|| {
+        let dummy = dummy_tile();
+        LinePaint {
+            opacity: 1.0,
+            width: num(&ctx.paint(layer, Paint::LineWidth, None, &dummy)),
+            gap: num(&ctx.paint(layer, Paint::LineGapWidth, None, &dummy)),
+            offset: num(&ctx.paint(layer, Paint::LineOffset, None, &dummy)),
+            blur: 0.0,
+            c: [0.0; 4],
+        }
+    })
+}
 
 /// Tile-unit to integer-zoom CSS-pixel ratio along a stroke for `line-dasharray` and `line-pattern`.
 #[inline]
@@ -103,13 +189,11 @@ pub(super) struct LineStyle<'a> {
 }
 
 impl<'a> LineStyle<'a> {
-    pub(super) fn new(
-        layer: &'a Layer,
-        ctx: &'a Ctx<'a>,
-        target: &Target,
-        has_gradient: bool,
-        has_pattern: bool,
-    ) -> Self {
+    pub(super) fn new(layer: &'a Layer, ctx: &'a Ctx<'a>, target: &Target) -> Self {
+        // The overdraw inspector counts fragments without a gradient or pattern.
+        let props = layer.paint_properties();
+        let has_gradient = !target.counting_fragments() && props.is_set(Paint::LineGradient);
+        let has_pattern = !target.counting_fragments() && props.is_set(Paint::LinePattern);
         let dpr = ctx.transform.pixel_ratio;
         let floor_zoom = ctx.transform.zoom.floor();
         let transitioning = ctx.has_paint_transition(layer.index);

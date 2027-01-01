@@ -3,12 +3,11 @@
 //! The full frame selects the projection, runs the opaque pass and orders
 //! composites. Region paints reuse placement and update picking separately.
 
-use super::{
-    FeatureIndex, FrameTiles, HashMap, LayerType, RasterFades, Renderer, Source, expression, render, reproject, style,
-    symbol,
-};
 #[cfg(feature = "scene-capture")]
-use super::{Scene, SceneItem, scene};
+use super::Scene;
+use super::{
+    FeatureIndex, FrameTiles, HashMap, LayerType, RasterFades, Renderer, Source, render, reproject, style, symbol,
+};
 use render::raster::{LayerBlend, Target};
 use render::raster_layer::RasterParams;
 
@@ -101,34 +100,10 @@ impl Renderer {
         let Some(input) = self.layer_input(layer, Some(placed)) else { return };
         match input {
             LayerInput::Background => {
+                let _drawn = opaque || render::background::draw(main, layer, lctx, render::Pass::All);
                 #[cfg(feature = "scene-capture")]
-                let mut scene = full.and_then(|f| f.scene.as_deref_mut());
-                #[cfg(feature = "scene-capture")]
-                if let Some(scene) = scene.as_deref_mut() {
-                    let tile = render::dummy_tile();
-                    let opacity = render::num(&lctx.paint(
-                        layer,
-                        crate::expression::style::Paint::BackgroundOpacity,
-                        None,
-                        &tile,
-                    ));
-                    if opacity > 0.0
-                        && !layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern)
-                    {
-                        let c = render::color(
-                            &lctx.paint(layer, crate::expression::style::Paint::BackgroundColor, None, &tile),
-                            opacity,
-                        );
-                        scene.push_background(scene::rgba8(c));
-                    }
-                }
-                let _drawn = opaque || render::draw_background(main, layer, lctx, render::Pass::All);
-                #[cfg(feature = "scene-capture")]
-                if _drawn
-                    && layer.paint_properties().is_set(crate::expression::style::Paint::BackgroundPattern)
-                    && let Some(scene) = scene.as_mut()
-                {
-                    scene.require_raster(i);
+                if let Some(scene) = full.and_then(|f| f.scene.as_deref_mut()) {
+                    render::background::capture(scene, i, layer, lctx, _drawn);
                 }
             }
             LayerInput::Symbols { placed, group } => {
@@ -154,41 +129,11 @@ impl Renderer {
             }
             LayerInput::Dem => {
                 if let Some(src) = layer.source().and_then(|s| self.sources.get(s)) {
-                    let drawn = if let Some(wp) = full.as_ref().and_then(|f| f.warp) {
-                        self.draw_direct_dem_layer(main, wp, layer, lctx, src)
-                    } else {
-                        self.draw_dem_layer(main, layer, lctx, src, lw, lh)
-                    };
-                    #[cfg(not(feature = "scene-capture"))]
-                    let _ = drawn;
+                    let warp = full.as_ref().and_then(|f| f.warp);
+                    let _drawn = self.draw_dem_layer(main, layer, lctx, src, (lw, lh), warp);
                     #[cfg(feature = "scene-capture")]
                     if let Some(scene) = full.and_then(|f| f.scene.as_deref_mut()) {
-                        let hillshade = layer.layer_type() == &LayerType::Hillshade;
-                        if hillshade
-                            && (main.w, main.h) == (scene.width, scene.height)
-                            && scene.items.iter().all(|item| {
-                                matches!(
-                                    item,
-                                    SceneItem::Background { .. }
-                                        | SceneItem::Fill { .. }
-                                        | SceneItem::FillTriangles { .. }
-                                )
-                            })
-                        {
-                            // Keep a single shaded base below vector strokes and labels.
-                            let pixels = main.px.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-                            scene.items.push(SceneItem::Terrain { pixels });
-                        } else if drawn
-                            && (hillshade
-                                || render::num(&lctx.paint(
-                                    layer,
-                                    crate::expression::style::Paint::ColorReliefOpacity,
-                                    None,
-                                    &render::dummy_tile(),
-                                )) > 0.0)
-                        {
-                            scene.require_raster(i);
-                        }
+                        render::dem::capture(scene, i, main, layer, lctx, _drawn);
                     }
                 }
             }
@@ -230,6 +175,8 @@ impl Renderer {
                         }
                     }
                     _ => {
+                        #[cfg(feature = "cpu-extrusion")]
+                        let partial = full.is_none();
                         #[cfg(feature = "scene-capture")]
                         let mut scene = None;
                         let (index, pad) = match full.as_mut() {
@@ -253,6 +200,8 @@ impl Renderer {
                             if opaque { render::Pass::Translucent } else { render::Pass::All },
                             index,
                             pad,
+                            #[cfg(feature = "cpu-extrusion")]
+                            partial,
                             #[cfg(feature = "scene-capture")]
                             scene,
                         );
@@ -290,11 +239,12 @@ impl Renderer {
         pass: render::Pass,
         index: Option<&mut FeatureIndex>,
         pad: Option<render::PaintPadHint<'_>>,
+        #[cfg(feature = "cpu-extrusion")] partial: bool,
         #[cfg(feature = "scene-capture")] scene: Option<&mut Scene>,
     ) {
         match layer.layer_type() {
             LayerType::Fill => {
-                render::draw_fill(
+                render::fill::draw(
                     target,
                     layer,
                     ctx,
@@ -307,25 +257,19 @@ impl Renderer {
             }
             #[cfg(feature = "cpu-extrusion")]
             LayerType::FillExtrusion => {
-                render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled(), index);
+                render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled(), partial, index);
             }
-            LayerType::Line => {
-                let paint = layer.paint_properties();
-                render::draw_line(
-                    target,
-                    layer,
-                    ctx,
-                    tiles,
-                    src.line_maxzoom().unwrap_or(22),
-                    self.max_zoom,
-                    paint.is_set(expression::style::Paint::LineGradient),
-                    paint.is_set(expression::style::Paint::LinePattern),
-                    index,
-                    pad,
-                    #[cfg(feature = "scene-capture")]
-                    scene,
-                );
-            }
+            LayerType::Line => render::line::draw(
+                target,
+                layer,
+                ctx,
+                tiles,
+                (src.line_maxzoom().unwrap_or(22), self.max_zoom),
+                index,
+                pad,
+                #[cfg(feature = "scene-capture")]
+                scene,
+            ),
             LayerType::Circle => render::circle::draw(
                 target,
                 layer,

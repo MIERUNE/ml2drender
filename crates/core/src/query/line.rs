@@ -1,4 +1,4 @@
-//! GL JS picks the buffered centerline. Dashes, cap and join styles only affect paint.
+//! Store projected paths in the shared feature index, splitting at projection breaks.
 use super::{Bounds, FeatureIndex, LayerIndex, Point, Shape, tile::overlaps};
 
 pub(super) struct Line {
@@ -89,37 +89,16 @@ impl Line {
             {
                 let [x, y] = plane.untilted([rect[0], rect[1]]);
                 let near = |pair: &[Point]| {
-                    intersects(plane.untilted(pair[0]), plane.untilted(pair[1]), self.radius, [x, y, x, y])
+                    crate::render::line::intersects(
+                        plane.untilted(pair[0]),
+                        plane.untilted(pair[1]),
+                        self.radius,
+                        [x, y, x, y],
+                    )
                 };
                 return points.windows(2).any(near);
             }
-            points.windows(2).any(|pair| intersects(pair[0], pair[1], self.radius, rect))
+            points.windows(2).any(|pair| crate::render::line::intersects(pair[0], pair[1], self.radius, rect))
         })
     }
-}
-
-fn intersects(a: Point, b: Point, radius: f64, [l, t, r, bottom]: Bounds) -> bool {
-    let [x, y] = a;
-    let dx = b[0] - x;
-    let dy = b[1] - y;
-    let len2 = dx * dx + dy * dy;
-    let radius2 = radius * radius;
-    let near = |[u, v]: Point| {
-        let k = if len2 == 0. { 0. } else { (((u - x) * dx + (v - y) * dy) / len2).clamp(0., 1.) };
-        (u - (x + dx * k)).powi(2) + (v - (y + dy * k)).powi(2) < radius2
-    };
-    if l == r && t == bottom {
-        return near([l, t]);
-    }
-    // A crossing can be far from every endpoint and corner. Test the box axes
-    // and the segment normal before measuring distances between disjoint shapes.
-    let corners = [[l, t], [r, t], [r, bottom], [l, bottom]];
-    if x.min(b[0]) <= r && x.max(b[0]) >= l && y.min(b[1]) <= bottom && y.max(b[1]) >= t {
-        let side = corners.map(|[u, v]| (v - y) * dx - (u - x) * dy);
-        if side.iter().any(|&d| d >= 0.) && side.iter().any(|&d| d <= 0.) {
-            return true;
-        }
-    }
-    let near_box = |[u, v]: Point| (u - u.clamp(l, r)).powi(2) + (v - v.clamp(t, bottom)).powi(2) < radius2;
-    near_box(a) || near_box(b) || corners.into_iter().any(near)
 }

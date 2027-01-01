@@ -13,13 +13,13 @@ use crate::{
     render::{
         self,
         circle::gpu::CircleRow,
+        gpu::picture::{Picture, Pixels},
         gpu::{
             Classes, Geometry, HeldShades, HeldTile, Outline, PaintInputs, Repeat, Replaced, Rule, Shade, Shades,
             Shared, TileShapes,
         },
         heatmap::gpu::{Heat, SpanCache, gpu_heatmap},
         raster::LayerBlend,
-        raster_layer::gpu::{Picture, Pixels},
     },
     reproject::Warp,
     retained::MAX_QUERY_DELTA,
@@ -180,7 +180,7 @@ enum Part {
     /// The color of a globe that does not fill the view.
     Globe([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
-    Sheets(Vec<render::Sheeted>),
+    Sheets(Vec<render::background::gpu::Sheeted>),
     /// The tile's cover and its number there, if it does not own a rectangle of pixels.
     Shapes(Option<[usize; 2]>, Box<TileShapes>),
     /// Circles that face the camera of a map with terrain, and whether they shrink with the distance.
@@ -1052,13 +1052,13 @@ impl Renderer {
                 match input {
                     LayerInput::Background => {
                         if globe.is_some_and(|globe| !globe.covers_view)
-                            && let Some(color) = render::background_paint(layer, &ctx)
+                            && let Some(color) = render::background::paint(layer, &ctx)
                         {
                             tiles.push(((layer.index, render::dummy_tile()), Part::Globe(color)));
                             return Ok(());
                         }
                         if i == 0
-                            && let Some(color) = render::background_clear(layer, &ctx, w, h)
+                            && let Some(color) = render::background::clear(layer, &ctx, w, h)
                         {
                             clear = color;
                             return Ok(());
@@ -1066,9 +1066,11 @@ impl Renderer {
                         if drape.is_some() {
                             return unsupported("draped scenes require a solid background");
                         }
-                        let part = match render::background_color(layer, &ctx, w, h) {
+                        let part = match render::background::solid_color(layer, &ctx, w, h) {
                             Some(color) => Part::Background(color),
-                            None => Part::Sheets(render::gpu_background(layer, &ctx, &self.transform, &shared)),
+                            None => {
+                                Part::Sheets(render::background::gpu::prepare(layer, &ctx, &self.transform, &shared))
+                            }
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
                     }
@@ -1163,7 +1165,7 @@ impl Renderer {
                             let all = tiles;
                             let tiles = once.as_deref().unwrap_or(tiles);
                             let shapes = match layer.layer_type() {
-                                LayerType::Fill => render::gpu_fills(layer, &ctx, tiles, clip, &shared, held)?,
+                                LayerType::Fill => render::fill::gpu::prepare(layer, &ctx, tiles, clip, &shared, held)?,
                                 LayerType::Circle => {
                                     use render::circle::gpu::{Prepared, on_ground, prepare};
                                     let flat = flat_ctx.as_ref().filter(|_| shrinks.is_some());
@@ -1195,7 +1197,7 @@ impl Renderer {
                                 }
                                 LayerType::Line => {
                                     let max_zooms = (src.line_maxzoom().unwrap_or(22), self.max_zoom);
-                                    render::gpu_lines(layer, &ctx, tiles, clip, &shared, held, max_zooms)?
+                                    render::line::gpu::prepare(layer, &ctx, tiles, clip, &shared, held, max_zooms)?
                                 }
                                 _ => return unsupported("this feature layer type"),
                             };
@@ -1434,7 +1436,7 @@ impl Renderer {
                     continue;
                 }
                 Part::Sheets(parts) => {
-                    for render::Sheeted { turn, to_screen, globe, fill } in parts {
+                    for render::background::gpu::Sheeted { turn, to_screen, globe, fill } in parts {
                         let (kind, color, repeat) = match fill {
                             Ok((image, offset, along)) => ("sheets", image, json!({"offset":offset,"along":along})),
                             Err(color) => ("world", color, J::Null),

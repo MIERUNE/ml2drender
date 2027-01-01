@@ -978,6 +978,10 @@ impl Renderer {
         self.fades = symbol_fades;
         self.paint_transitions = transitions;
         self.raster_fades = raster_fades;
+        #[cfg(feature = "cpu-extrusion")]
+        self.shadow_strips.get_mut().retain_ids(|id| {
+            compiled.style.layers.iter().any(|l| l.layer_type() == &LayerType::FillExtrusion && l.id() == id)
+        });
         #[cfg(feature = "gpu-prototype")]
         self.gpu.invalidate_extrusion_styles();
         self.style = compiled.style.clone();
@@ -1315,10 +1319,8 @@ impl Renderer {
                 }
             } else if paint_dirty
                 && *layer.layer_type() == LayerType::Fill
-                && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
-                && intersects(
-                    &layer.paint(crate::expression::style::Paint::FillRoundedCornerDistance).global_state_keys(),
-                )
+                && let Some(rounding) = render::fill::rounding(layer)
+                && intersects(&rounding.global_state_keys())
                 && let Some(source) = layer.source()
             {
                 invalidated_rounded.entry(source).or_default().insert(layer.bucket_id);
@@ -1641,9 +1643,7 @@ impl Renderer {
 
     fn draws_layer(&self, layer: &style::Layer) -> bool {
         layer_traits::traits(layer.layer_type()).drawn
-            && (*layer.layer_type() != LayerType::FillExtrusion
-                || (!self.active_warp().is_some_and(|w| w.is_globe())
-                    && !layer.paint_properties().is_set(expression::style::Paint::FillExtrusionPattern)))
+            && (*layer.layer_type() != LayerType::FillExtrusion || !self.active_warp().is_some_and(|w| w.is_globe()))
     }
 
     /// Sources referenced by layers visible at the current zoom.
@@ -1791,7 +1791,7 @@ impl Renderer {
             self.with_tiles(resolved, &ctx, src, layer, (w, h, target.clip), |tiles| {
                 match layer.layer_type() {
                     LayerType::Fill => {
-                        render::draw_fill(
+                        render::fill::draw(
                             &mut target,
                             layer,
                             &ctx,
@@ -1805,15 +1805,12 @@ impl Renderer {
                     LayerType::Line => {
                         let maxzoom =
                             src.line_maxzoom().ok_or_else(|| Error::Unsupported("overdraw line source".into()))?;
-                        render::draw_line(
+                        render::line::draw(
                             &mut target,
                             layer,
                             &ctx,
                             tiles,
-                            maxzoom,
-                            self.max_zoom,
-                            false,
-                            false,
+                            (maxzoom, self.max_zoom),
                             None,
                             None,
                             #[cfg(feature = "scene-capture")]

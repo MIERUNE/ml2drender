@@ -1,5 +1,5 @@
 //! Hit the collision geometry accepted by placement, including ignored-grid entries.
-use super::{Bounds, Ctx, FeatureIndex, Point, QueryBox, Rc, Shape, TileFeatures, fill::crosses, tile::overlaps};
+use super::{Bounds, Ctx, FeatureIndex, Point, QueryBox, Rc, Shape, TileFeatures, crosses, tile::overlaps};
 use crate::{
     RenderTile, mvt,
     render::raster::Mask,

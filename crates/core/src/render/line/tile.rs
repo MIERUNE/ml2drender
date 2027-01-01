@@ -14,7 +14,7 @@ use crate::render::line_segment::{self, DashPaint, PathPainter, ThinLayout, Tile
 use crate::render::raster::{Mask, Target};
 use crate::render::{
     BEND_PX, BucketFeature, EXTENT, PaintPadHint, PaintScan, SMOOTH_BUFFER, TileClipInv, TileFeatures, TileScreenQuad,
-    color, line_paint_pad_px, num,
+    color, num,
 };
 
 #[inline]
@@ -489,7 +489,7 @@ impl<'a> StrokeClip<'a> {
     fn observed_pad(&self, v: LinePaint) -> f64 {
         let (Some((join, miter, round)), Some(longest)) = (&self.layout, self.miter) else { return f64::INFINITY };
         let pad = self.pad(v, longest);
-        match line_paint_pad_px(v.width, v.gap, v.offset, v.blur, join.as_str(), *miter, *round, self.dpr) {
+        match super::style::pad_px(v.width, v.gap, v.offset, v.blur, join.as_str(), *miter, *round, self.dpr) {
             Some(exact) if pad.is_finite() => exact.max(pad),
             _ => f64::INFINITY,
         }

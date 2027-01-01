@@ -112,7 +112,7 @@ impl Renderer {
     pub(super) fn frame_clear(&self, visible: &[bool], ctx: &render::Ctx, [w, h]: [usize; 2]) -> Option<[u8; 4]> {
         let layer = self.style.layers.first()?;
         if visible[0] && layer.layer_type() == &LayerType::Background {
-            render::background_clear(layer, ctx, w, h)
+            render::background::clear(layer, ctx, w, h)
         } else {
             None
         }

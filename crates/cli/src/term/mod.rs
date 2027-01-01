@@ -167,19 +167,29 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
             "--center" => {
                 let v = next(&mut i, "--center")?;
                 let mut parts = v.splitn(2, ',');
-                let lng: f64 =
-                    parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("invalid --center: {v}"))?;
-                let lat: f64 =
-                    parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("invalid --center: {v}"))?;
+                let lng: f64 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n: &f64| n.is_finite())
+                    .ok_or_else(|| format!("invalid --center: {v}"))?;
+                let lat: f64 = parts
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|n: &f64| n.is_finite())
+                    .ok_or_else(|| format!("invalid --center: {v}"))?;
                 center = Some([lng, lat]);
             }
             "--zoom" => {
                 let v = next(&mut i, "--zoom")?;
-                zoom = Some(v.parse().map_err(|_| format!("invalid --zoom: {v}"))?);
+                let z: f64 =
+                    v.parse().ok().filter(|n: &f64| n.is_finite()).ok_or_else(|| format!("invalid --zoom: {v}"))?;
+                zoom = Some(z);
             }
             "--bearing" => {
                 let v = next(&mut i, "--bearing")?;
-                bearing = Some(v.parse().map_err(|_| format!("invalid --bearing: {v}"))?);
+                let b: f64 =
+                    v.parse().ok().filter(|n: &f64| n.is_finite()).ok_or_else(|| format!("invalid --bearing: {v}"))?;
+                bearing = Some(b);
             }
             "--size" => {
                 let v = next(&mut i, "--size")?;
@@ -195,7 +205,12 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
             }
             "--aspect" => {
                 let v = next(&mut i, "--aspect")?;
-                aspect = Some(v.parse().map_err(|_| format!("invalid --aspect: {v}"))?);
+                let a: f64 = v
+                    .parse()
+                    .ok()
+                    .filter(|&n: &f64| n.is_finite() && n > 0.0)
+                    .ok_or_else(|| format!("invalid --aspect: {v}"))?;
+                aspect = Some(a);
             }
             "--mode" => {
                 let v = next(&mut i, "--mode")?;
@@ -1864,5 +1879,26 @@ mod cell_tests {
         // Without capture the same renderer goes back to glyphs.
         r.set_scene_capture(false);
         assert!(!r.needs().is_empty());
+    }
+
+    #[cfg(not(target_os = "wasi"))]
+    #[test]
+    fn parse_args_rejects_non_finite_and_non_positive_values() {
+        let root = Path::new(".");
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["style.json".to_string()];
+            args.extend(extra.iter().map(|s| (*s).to_string()));
+            parse_args(root, &args)
+        };
+        assert!(parse(&["--center", "NaN,0"]).is_err());
+        assert!(parse(&["--center", "0,inf"]).is_err());
+        assert!(parse(&["--zoom", "NaN"]).is_err());
+        assert!(parse(&["--zoom", "-inf"]).is_err());
+        assert!(parse(&["--bearing", "inf"]).is_err());
+        assert!(parse(&["--aspect", "0"]).is_err());
+        assert!(parse(&["--aspect", "-0.5"]).is_err());
+        assert!(parse(&["--aspect", "NaN"]).is_err());
+        assert!(parse(&["--aspect", "inf"]).is_err());
+        assert!(parse(&["--center", "139.7,35.6", "--zoom", "10", "--bearing", "15", "--aspect", "0.5"]).is_ok());
     }
 }

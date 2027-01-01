@@ -4,8 +4,26 @@ use crate::Error;
 use crate::render::{
     changes::ChangeLog,
     globe::{Grid, POLE, cut_segment, cut_triangle},
-    gpu::{HeldTile, Mesh, Outline, Repeat, Shapes, Shared, TileShapes, tile_shapes},
+    gpu::{Channel, HeldTile, Keys, Mesh, Outline, Repeat, Shapes, Shared, TileShapes, tile_shapes},
 };
+
+/// Outline color and pattern are independent optional channels.
+pub(in crate::render) fn channels(layer: &Layer) -> &'static [Keys] {
+    use ex::style::Paint;
+    const FILL: &[Keys] = &[
+        (Channel::Color, &[Paint::FillOpacity, Paint::FillColor]),
+        (Channel::Color, &[Paint::FillOpacity, Paint::FillOutlineColor]),
+    ];
+    const FILL_PATTERN: &[Keys] = &[FILL[0], (Channel::Image, &[Paint::FillOpacity, Paint::FillPattern])];
+    const OUTLINED_PATTERN: &[Keys] = &[FILL[0], FILL[1], FILL_PATTERN[1]];
+    let paint = layer.paint_properties();
+    match (paint.is_set(Paint::FillPattern), paint.is_set(Paint::FillOutlineColor)) {
+        (true, true) => OUTLINED_PATTERN,
+        (true, false) => FILL_PATTERN,
+        (false, true) => FILL,
+        (false, false) => &FILL[..1],
+    }
+}
 
 /// Buffers for triangulation.
 #[derive(Default)]
@@ -155,7 +173,7 @@ impl Shapes for FillBucket {
 
 /// The fills of `layer` and how they differ from what is `held`, or why the prototype cannot
 /// reproduce them.
-pub(crate) fn gpu_fills<'a>(
+pub(crate) fn prepare<'a>(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],

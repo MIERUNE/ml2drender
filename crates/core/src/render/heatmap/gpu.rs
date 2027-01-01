@@ -4,11 +4,13 @@ use crate::Error;
 use crate::render::{
     bucket::BucketFeature,
     changes::Revision,
-    gpu::{HeldTile, Shared, TileShapes, tile_shapes},
+    gpu::{Channel, HeldTile, Keys, Shared, TileShapes, tile_shapes},
     point_bucket::{PointBucket, PointLayer, Points},
 };
 use crate::tile::RenderTile;
 use std::rc::Rc;
+
+pub(in crate::render) const CHANNELS: &[Keys] = &[(Channel::Kernel, &[Paint::HeatmapWeight, Paint::HeatmapRadius])];
 
 impl PointLayer for geometry::Mode {
     const KIND: &'static str = "kernel";

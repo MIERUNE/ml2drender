@@ -131,7 +131,7 @@ impl RadialFootprint {
 
 struct Canvas<'a> {
     target: &'a mut Target,
-    /// Of the nearest surface in the clip, with alpha 0 where there is none. Unused by opaque layers.
+    /// Premultiplied RGBA of the nearest surface. Empty for opaque solid layers.
     colors: Vec<[u8; 4]>,
 }
 
@@ -139,14 +139,21 @@ impl Canvas<'_> {
     /// `depth` is one over the distance to the camera.
     #[inline(always)]
     fn put(&mut self, x: usize, y: usize, depth: f32, rgb: impl FnOnce() -> [u8; 3]) {
+        self.put_rgba(x, y, depth, || {
+            let [r, g, b] = rgb();
+            [r, g, b, 255]
+        });
+    }
+
+    #[inline(always)]
+    fn put_rgba(&mut self, x: usize, y: usize, depth: f32, shade: impl FnOnce() -> [u8; 4]) {
         let i = y * self.target.w + x;
         let nearest = self.target.depth[i];
         if depth < nearest || !self.target.visible(i) {
             return;
         }
         if self.colors.is_empty() {
-            let [r, g, b] = rgb();
-            self.target.px[i] = [r, g, b, 255];
+            self.target.px[i] = shade();
         } else {
             let [x0, y0, x1, _] = self.target.clip;
             let color = &mut self.colors[(y - y0) * (x1 - x0) + x - x0];
@@ -154,8 +161,7 @@ impl Canvas<'_> {
             if depth == nearest && color[3] != 0 {
                 return;
             }
-            let [r, g, b] = rgb();
-            *color = [r, g, b, 255];
+            *color = shade();
         }
         self.target.depth[i] = depth;
     }
@@ -252,6 +258,10 @@ fn plane([a, b, c]: &[Corner; 3], k: usize) -> [f64; 3] {
     [dx, dy, a[k] - a[0] * dx - a[1] * dy]
 }
 
+fn pack(rgba: [f32; 4]) -> [u8; 4] {
+    rgba.map(|v| (v * 255. + 0.5) as u8)
+}
+
 fn round(rgb: [f32; 3]) -> [u8; 3] {
     // Colors are not negative, so this rounds like `round`, which Wasm has no instruction for.
     rgb.map(|c| (c * 255. + 0.5) as u8)
@@ -292,11 +302,12 @@ pub(super) fn draw(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
     let mut canvas = target.map(|target| {
         if target.depth.is_empty() {
             target.depth = vec![0.; target.w * target.h];
         }
-        let colors = if opacity < 1. { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
+        let colors = if patterned || opacity < 1. { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
         Canvas { target, colors }
     });
 
@@ -325,6 +336,7 @@ pub(super) fn draw(
             placed = Some((i, super::tile_to_screen(layer, ctx, tile)));
         }
         let Some((_, to_screen)) = &placed else { return };
+        let pattern = building.pattern.map(|image| super::Pattern::new(ctx, layer, tile, image));
         let distance = |z: f64| focal - z * px_per_m;
         let (top, bottom) = (distance(building.height), distance(building.base));
         if bottom <= near {
@@ -416,12 +428,17 @@ pub(super) fn draw(
                             for x in from..to {
                                 let cx = x as f64 + 0.5;
                                 let q = (depth[0] * cx + depth[1] * cy + depth[2]).clamp(range[0], range[1]);
-                                canvas.put(x, y, q as f32, || {
+                                canvas.put_rgba(x, y, q as f32, || {
                                     let p = ground([cx, cy], 1. / q);
                                     let (facing, lift) = plain.unwrap_or_else(|| slope(roof.at(p).1));
                                     let z = (focal - 1. / q) / px_per_m;
                                     let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, z as f32 + lift));
-                                    round(light.surface(building.roof, facing, 1., shadow))
+                                    if let Some(texture) = &pattern {
+                                        pack(texture.roof(p, light.pattern_light(facing, 1., shadow)))
+                                    } else {
+                                        let [r, g, b] = round(light.surface(building.roof, facing, 1., shadow));
+                                        [r, g, b, 255]
+                                    }
                                 });
                             }
                         });
@@ -429,6 +446,25 @@ pub(super) fn draw(
                 };
                 for triangle in triangles {
                     roof.facets(triangle.map(|i| screen[i as usize]), &creases, &mut facet);
+                }
+            } else if top > near
+                && building.is_area()
+                && let Some(texture) = &pattern
+                && let Some(canvas) = &mut canvas
+            {
+                for triangle in triangles {
+                    let Some(setup) = raster::Setup::new(clip, triangle.map(|i| top_pts[i as usize])) else {
+                        continue;
+                    };
+                    setup.runs(|y, from, to| {
+                        for x in from..to {
+                            canvas.put_rgba(x, y, inv_top_clamped as f32, || {
+                                let p = ground([x as f64 + 0.5, y as f64 + 0.5], top);
+                                let shadow = shadows.map_or(0., |(f, g)| f.shadow(g, p, building.height as f32));
+                                pack(texture.roof(p, light.pattern_light(up, 1., shadow)))
+                            });
+                        }
+                    });
                 }
             } else if top > near
                 && building.is_area()
@@ -446,21 +482,25 @@ pub(super) fn draw(
                     let outer = &screen[..footprint.ring_lens[0]];
                     let (mut gx0, mut gy0, mut gx1, mut gy1) =
                         (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    let mut all_finite = !outer.is_empty();
                     for &p in outer {
                         let gx = (g.x[0] * p[0] + g.x[1] * p[1]) + g.origin[0] - 0.5;
                         let gy = (g.y[0] * p[0] + g.y[1] * p[1]) + g.origin[1] - 0.5;
+                        all_finite &= gx.is_finite() && gy.is_finite();
                         gx0 = gx0.min(gx);
                         gy0 = gy0.min(gy);
                         gx1 = gx1.max(gx);
                         gy1 = gy1.max(gy);
                     }
-                    if f.box_sunlit(
-                        gx0.floor() as i64 - 1,
-                        gy0.floor() as i64 - 1,
-                        gx1.floor() as i64 + 1,
-                        gy1.floor() as i64 + 1,
-                        &params,
-                    ) {
+                    if all_finite
+                        && f.box_sunlit(
+                            (gx0.floor() as i64).saturating_sub(1),
+                            (gy0.floor() as i64).saturating_sub(1),
+                            (gx1.floor() as i64).saturating_add(1),
+                            (gy1.floor() as i64).saturating_add(1),
+                            &params,
+                        )
+                    {
                         return None;
                     }
                     Some((f, g, params))
@@ -487,13 +527,15 @@ pub(super) fn draw(
                             let gy_a = (g.y[0] * px0 + ry_y) + g.origin[1] - 0.5;
                             let gx_b = (g.x[0] * px1 + ry_x) + g.origin[0] - 0.5;
                             let gy_b = (g.y[0] * px1 + ry_y) + g.origin[1] - 0.5;
-                            if f.box_sunlit(
-                                gx_a.min(gx_b).floor() as i64,
-                                gy_a.min(gy_b).floor() as i64,
-                                gx_a.max(gx_b).floor() as i64,
-                                gy_a.max(gy_b).floor() as i64,
-                                &params,
-                            ) {
+                            if [gx_a, gy_a, gx_b, gy_b].iter().all(|v| v.is_finite())
+                                && f.box_sunlit(
+                                    gx_a.min(gx_b).floor() as i64,
+                                    gy_a.min(gy_b).floor() as i64,
+                                    gx_a.max(gx_b).floor() as i64,
+                                    gy_a.max(gy_b).floor() as i64,
+                                    &params,
+                                )
+                            {
                                 canvas.put_run(y, from, to, depth, sunlit);
                                 return;
                             }
@@ -567,7 +609,8 @@ pub(super) fn draw(
                 }
                 let turn = if building.is_area() && super::clockwise(ring) != (k == 0) { -1. } else { 1. };
                 // A line has no wall from its end to its start.
-                let walls = if building.is_area() { len } else { len - 1 };
+                let walls = if building.is_area() { len } else { len.saturating_sub(1) };
+                let mut distance_along: f64 = 0.;
                 for i in 0..walls {
                     let j = (i + 1) % len;
                     let clipped_wall = ![ring[i], ring[j]].as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v));
@@ -585,12 +628,26 @@ pub(super) fn draw(
                     if dx == 0. && dy == 0. || on_boundary([ring[i], ring[j]]) {
                         continue;
                     }
+                    // Count hidden walls too. GL JS stores the rounded distances
+                    // in signed 16-bit attributes with the next vertex first.
+                    let mut edge = [0.; 2];
+                    if pattern.is_some() {
+                        let len = (ring[j][0] - ring[i][0]).hypot(ring[j][1] - ring[i][1]);
+                        if distance_along + len > 32768. {
+                            distance_along = 0.;
+                        }
+                        edge = [(distance_along + len).round(), distance_along.round()];
+                        distance_along += len;
+                    }
                     // The camera sees only the front of a wall.
                     if (dy * (center[0] - a[0]) - dx * (center[1] - a[1])) * turn <= 0. {
                         continue;
                     }
                     // Not `hypot`, which is slow without a fused multiply-add as in Wasm.
                     let length = (dx * dx + dy * dy).sqrt();
+                    if length == 0. || !length.is_finite() {
+                        continue;
+                    }
                     let normal = [dy / length * turn, -dx / length * turn];
                     let facing = light.facing([normal[0] as f32, normal[1] as f32, 0.]);
                     // GL JS darkens no walls that run straight north, by their encoded normal.
@@ -599,7 +656,9 @@ pub(super) fn draw(
                     let [from, to] = [from, to].map(|v| light.surface(building.wall, facing, v, 0.));
                     let flat = (from == to).then(|| round(from));
                     // How much of the light remains with a shadow and near the ground.
-                    let shares = light.shares(building.wall.map(|v| f32::from(v) / 255.), facing);
+                    // Pattern lighting uses the midpoint luminance independently of the solid wall color.
+                    let base = if pattern.is_some() { [0.5; 3] } else { building.wall.map(|v| f32::from(v) / 255.) };
+                    let shares = light.shares(base, facing);
                     let inv_share_sum = [0, 1, 2].map(|c| 1. / (shares[0][c] + shares[1][c]).max(1e-6));
                     let darkest = [0, 1, 2].map(|c| light.darkest(c));
                     let shadows = shadows.filter(|_| facing > 0.);
@@ -639,7 +698,27 @@ pub(super) fn draw(
                             let no_cull = !canvas.target.cull;
                             let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
                             let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
-                            if plain && let Some(flat_rgb) = flat {
+                            if let Some(texture) = &pattern {
+                                let [lo, hi] = if gradient { [low, high] } else { [1.; 2] };
+                                setup.runs_dyn(&mut |y, left, right| {
+                                    for x in left..right {
+                                        let pixel = [x as f64 + 0.5, y as f64 + 0.5];
+                                        let q = side(depth, pixel).clamp(range[0], range[1]);
+                                        canvas.put_rgba(x, y, q as f32, || {
+                                            // Invert perspective at the actual depth, including
+                                            // clipped corners and the eaves of a shaped roof.
+                                            let p = ground(pixel, 1. / q);
+                                            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (length * length))
+                                                .clamp(0., 1.);
+                                            let along = edge[0] + t * (edge[1] - edge[0]);
+                                            let v = (side(rise, pixel) / q).clamp(0., 1.);
+                                            let z = building.base + h_span * v;
+                                            let shade = light.pattern_light(facing, lo + (hi - lo) * v as f32, 0.);
+                                            pack(texture.wall(along, z, dim(shade, p, z as f32)))
+                                        });
+                                    }
+                                });
+                            } else if plain && let Some(flat_rgb) = flat {
                                 let flat_px = [flat_rgb[0], flat_rgb[1], flat_rgb[2], 255];
                                 setup.runs_dyn(&mut |y, left, right| {
                                     let cy = y as f64 + 0.5;
@@ -844,6 +923,14 @@ pub(super) fn draw(
     let Some(Canvas { target, colors }) = canvas else { return };
     for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
         let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
+        if patterned {
+            for (px, &src) in pixels.iter_mut().zip(row) {
+                if src[3] != 0 {
+                    *px = raster::blend_pixel(*px, src.map(|v| f32::from(v) / 255. * opacity));
+                }
+            }
+            continue;
+        }
         // The four-pixel groups leave a tail.
         let tail = if cfg!(simd) { row.len() / 4 * 4 } else { 0 };
         #[cfg(simd)]

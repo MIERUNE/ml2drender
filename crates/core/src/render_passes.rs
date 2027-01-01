@@ -10,8 +10,8 @@ use crate::render::raster_layer::ParentFade;
 use crate::source::{Data, Source, TileData};
 use crate::tile::{RenderTile, TileId};
 use crate::{
-    ActiveProjection, FeatureIndex, FrameTiles, Renderer, expression, image_tile, image_warp, mvt, render, reproject,
-    source, style, symbol, tile,
+    ActiveProjection, FeatureIndex, FrameTiles, Renderer, expression, image_warp, mvt, render, reproject, source,
+    style, symbol, tile,
 };
 
 /// The last placement of labels, for frames that change none of its inputs, such as a new color.
@@ -112,8 +112,7 @@ impl Renderer {
             {
                 let entry = last.entry((src, layer.bucket_id)).or_default();
                 entry.0 = i;
-                entry.1 |= *layer.layer_type() == LayerType::Fill
-                    && layer.paint_properties().is_set(expression::style::Paint::FillRoundedCornerDistance);
+                entry.1 |= *layer.layer_type() == LayerType::Fill && render::fill::rounding(layer).is_some();
             }
         }
         last
@@ -467,7 +466,7 @@ impl Renderer {
                 }
                 target.layer = depth;
                 opaque_drawn[i] = match layer.layer_type() {
-                    LayerType::Background => render::draw_background(target, layer, ctx, render::Pass::Opaque),
+                    LayerType::Background => render::background::draw(target, layer, ctx, render::Pass::Opaque),
                     LayerType::Fill
                         if self.layer_opacity(layer).is_none_or(|o| o >= 1.0)
                             && self.layer_blend(layer) == render::raster::LayerBlend::Normal =>
@@ -477,7 +476,7 @@ impl Renderer {
                         };
                         let resolved = frame.get(self, name, src);
                         self.with_tiles(resolved, ctx, src, layer, (target.w, target.h, target.clip), |tiles| {
-                            render::draw_fill(
+                            render::fill::draw(
                                 target,
                                 layer,
                                 ctx,
@@ -526,34 +525,6 @@ impl Renderer {
         (resolved, fades)
     }
 
-    /// The copies of an image in each world that may be visible.
-    pub(crate) fn image_quads(
-        coordinates: &[[f64; 2]; 4],
-        ctx: &render::Ctx,
-        (w, h): (usize, usize),
-    ) -> Option<impl Iterator<Item = render::raster_layer::Quad> + use<>> {
-        let (id, corners) = image_tile(coordinates, ctx.transform.identity)?;
-        let warp = image_warp(&corners);
-        let parallelogram = warp == [0.0, 0.0, 1.0] && {
-            let [tl, tr, br, bl] = corners;
-            tl[0] + br[0] == tr[0] + bl[0] && tl[1] + br[1] == tr[1] + bl[1]
-        };
-        let wraps = if ctx.transform.identity {
-            0..=0
-        } else {
-            let corners_world = [[0.0, 0.0], [w as f64, 0.0], [0.0, h as f64], [w as f64, h as f64]]
-                .map(|p| ctx.transform.screen_to_world(p));
-            let ws = ctx.transform.world_size;
-            let (x0, x1) =
-                corners_world.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
-            (x0 / ws).floor() as i32 - 1..=(x1 / ws).floor() as i32 + 1
-        };
-        Some(wraps.map(move |wrap| {
-            let tile = RenderTile { overscaled_z: id.z, wrap, canonical: id };
-            render::raster_layer::Quad { tile, corners, warp, subdivided: warp[2] > 0.0 && !parallelogram }
-        }))
-    }
-
     /// Whether a quad was submitted, so an empty picture needs no warp.
     pub(crate) fn draw_raster(
         &self,
@@ -567,7 +538,7 @@ impl Renderer {
         use render::raster_layer::{Quad, draw_quad};
         let (w, h) = (target.w, target.h);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-            let Some(quads) = Self::image_quads(coordinates, ctx, (w, h)) else { return false };
+            let Some(quads) = render::raster_layer::image_quads(coordinates, ctx, (w, h)) else { return false };
             for q in quads {
                 draw_quad(target, ctx, &q, tex, params, None, None);
             }
@@ -708,80 +679,29 @@ impl Renderer {
         out
     }
 
-    pub(crate) fn draw_direct_dem_layer(
-        &self,
-        target: &mut render::raster::Target,
-        warp: &reproject::Warp,
-        layer: &style::Layer,
-        ctx: &render::Ctx,
-        src: &Source,
-    ) -> bool {
-        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
-            let Some(params) = render::dem::HillshadeParams::new_projected(layer, ctx, !warp.is_globe()) else {
-                return false;
-            };
-            Some(params)
-        } else {
-            None
-        };
-        let resolved = self.resolve(src).0;
-        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, true));
-        let tiles: Vec<_> = resolved
-            .iter()
-            .zip(dems.iter())
-            .filter_map(|((_, data_id), dem)| dem.as_ref().map(|d| (*data_id, d.as_ref())))
-            .collect();
-        if tiles.is_empty() {
-            return false;
-        }
-        if let Some(params) = &hillshade {
-            render::dem::draw_direct_hillshade(target, warp, &tiles, params)
-        } else if layer.layer_type() == &LayerType::ColorRelief {
-            let ramp = render::dem::ColorRamp::new(layer, ctx, tiles[0].1.elevations());
-            render::dem::draw_direct_color_relief(target, warp, &tiles, &ramp)
-        } else {
-            false
-        }
-    }
-
     pub(crate) fn draw_dem_layer(
         &self,
         target: &mut render::raster::Target,
         layer: &style::Layer,
         ctx: &render::Ctx,
         src: &Source,
-        w: usize,
-        h: usize,
+        size: (usize, usize),
+        warp: Option<&reproject::Warp>,
     ) -> bool {
-        let hillshade = if layer.layer_type() == &LayerType::Hillshade {
-            let Some(params) = render::dem::HillshadeParams::new(layer, ctx) else { return false };
-            Some(params)
-        } else {
-            None
-        };
+        let Some(paint) = render::dem::DemStyle::new(layer, ctx, warp) else { return false };
         let resolved = self.resolve(src).0;
-        // The resolved tiles of a source are fixed for one render, so the source id keys them.
-        let dems = ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, false));
-        // All tiles from a source share their DEM encoding.
-        let mut ramp = None;
-        let masks = ctx.raster_masks(&resolved, w, h);
-        let mut drawn = false;
-        for (i, (t, _)) in resolved.iter().enumerate() {
-            let Some(dem) = &dems[i] else { continue };
-            drawn = true;
-            let mask = masks.as_ref().map(|m| &m[i]);
-            if let Some(params) = &hillshade {
-                render::dem::draw_hillshade_tile(target, ctx, t, dem, params, mask);
-            } else if layer.layer_type() == &LayerType::ColorRelief {
-                let ramp = ramp.get_or_insert_with(|| render::dem::ColorRamp::new(layer, ctx, dem.elevations()));
-                render::dem::draw_color_relief_tile(target, ctx, t, dem.elevations(), ramp, mask);
-            }
+        let dems =
+            ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, warp.is_some()));
+        if let Some(warp) = warp {
+            let tiles: Vec<_> =
+                resolved.iter().zip(dems.iter()).filter_map(|((_, id), dem)| Some((*id, dem.as_deref()?))).collect();
+            paint.draw_direct(target, ctx, warp, &tiles)
+        } else {
+            paint.draw(target, ctx, &resolved, &dems, size)
         }
-        drawn
     }
 
-    /// The tiles or the image of a raster or elevation layer for a GPU, the numbers of its paint, and the
-    /// tiles that decide who owns a pixel. Shows new tiles at once, without a fade.
+    /// Pictures, shader uniforms and the tile cover for a raster or elevation layer.
     #[cfg(feature = "gpu-prototype")]
     pub(crate) fn gpu_pictures(
         &self,
@@ -791,15 +711,12 @@ impl Renderer {
         size: (usize, usize),
         layer_index: usize,
         animation: Option<(&mut RasterFades, f64)>,
-    ) -> Option<(Vec<render::raster_layer::gpu::Picture>, Vec<f32>, Vec<RenderTile>)> {
-        use render::{
-            dem::{ColorRamp, HillshadeParams},
-            raster_layer::{Quad, RasterParams},
-        };
+    ) -> Option<(Vec<render::gpu::picture::Picture>, Vec<f32>, Vec<RenderTile>)> {
+        use render::raster_layer::{Quad, RasterParams};
         let raster = *layer.layer_type() == LayerType::Raster;
         let params = if raster { Some(RasterParams::new(layer, ctx)?) } else { None };
         if let (Some(params), Data::Image { coordinates, texture: Some(Some(tex)), .. }) = (&params, &src.data) {
-            let mut quads = Self::image_quads(coordinates, ctx, size)?;
+            let mut quads = render::raster_layer::image_quads(coordinates, ctx, size)?;
             if let Some(globe) = ctx.globe {
                 let quad = quads.next()?;
                 let copies = globe.copies(&quad.tile, &self.transform);
@@ -827,29 +744,24 @@ impl Renderer {
         };
         let tiles: Vec<_> = resolved.iter().map(|(tile, _)| *tile).collect();
         let owner = |tile: &RenderTile| tiles.iter().any(|t| within(t, tile) || within(tile, t)).then_some(*tile);
-        let mut pictures = Vec::new();
-        let numbers = if let Some(params) = params {
+        let (mut pictures, numbers) = if let Some(params) = params {
+            let mut pictures = Vec::new();
             for (tile, id) in &resolved {
                 if let Some(Some(TileData::Raster(tex))) = src.tile(id) {
                     pictures.extend(params.pictures(ctx, &Quad::tile(*tile), tex, fades.get(id), owner(tile)));
                 }
             }
-            params.numbers()
+            (pictures, params.numbers())
         } else {
             let dems =
                 ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, false));
-            let tiles: Vec<_> =
-                resolved.iter().zip(dems.iter()).filter_map(|((t, _), d)| Some((t, d.as_ref()?))).collect();
-            let (_, first) = tiles.first()?;
-            if *layer.layer_type() == LayerType::Hillshade {
-                let params = HillshadeParams::new(layer, ctx)?;
-                pictures.extend(tiles.iter().map(|(t, dem)| params.picture(ctx, t, dem, owner(t))));
-                params.numbers(self.middle_zoom(src))
-            } else {
-                let ramp = ColorRamp::new(layer, ctx, first.elevations());
-                pictures.extend(tiles.iter().map(|(t, dem)| ramp.picture(ctx, t, dem, owner(t))));
-                ramp.numbers(first.elevations())
-            }
+            render::dem::DemStyle::new(layer, ctx, None)?.prepare(
+                ctx,
+                &resolved,
+                &dems,
+                self.middle_zoom(src),
+                owner,
+            )?
         };
         pictures.retain(|p| p.shows(size));
         Some((pictures, numbers, resolved.iter().map(|(tile, _)| *tile).collect()))

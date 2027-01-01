@@ -114,7 +114,7 @@ impl Sheet {
         if let Some(found) = self.dashes.get(&key) {
             return *found;
         }
-        let (bytes, full) = crate::render::dash_rows(&lengths, round);
+        let (bytes, full) = crate::render::line::gpu::dash_rows(&lengths, round);
         let rows = (bytes.len() / 256) as i32;
         let at = self.add(bytes.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)));
         let place = (at, if full { -rows } else { rows });

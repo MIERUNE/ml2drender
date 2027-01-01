@@ -1,0 +1,290 @@
+use super::cpu::copy_aligned;
+use super::*;
+
+#[test]
+fn aligned_copy_matches_raster_triangles_and_respects_clip() {
+    let level =
+        crate::image::Level { w: 32, h: 8, px: (0..=255u8).map(|v| [v, 255 - v, v.rotate_left(3), 255]).collect() };
+    let params = RasterParams::default_paint();
+    let uv = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
+    for [x, y] in [[0., 0.], [-9., -3.], [14., 5.], [-32., 1.]] {
+        let pts = [[x, y], [x + 32., y], [x, y + 8.], [x + 32., y + 8.]];
+        for clip in [[0, 0, 32, 8], [3, 1, 29, 7]] {
+            let blank = || {
+                let mut t = Target::cleared(32, 8, [1, 2, 3, 64]);
+                t.clip = clip;
+                t
+            };
+            let mut got = blank();
+            assert!(copy_aligned(&mut got, pts, &level));
+            for filter in [Filter::Nearest, Filter::Linear] {
+                let mut expected = blank();
+                for tri in [[1, 0, 2], [1, 2, 3]] {
+                    raster::triangle(&mut expected, None, tri.map(|i| pts[i]), tri.map(|i| uv[i]), &mut |t| {
+                        Some(params.shade(Texture::sample_level(&level, filter, t[0], t[1]), true))
+                    });
+                }
+                assert_eq!(got.px, expected.px);
+            }
+        }
+    }
+}
+
+#[test]
+fn aligned_copy_rejects_subpixel_and_transformed_quads() {
+    let level = crate::image::Level { w: 2, h: 2, px: vec![[255; 4]; 4] };
+    let mut dst = Target::cleared(4, 4, [0; 4]);
+    let pts = [[0., 0.], [2., 0.], [0., 2.], [2., 2.]];
+    for q in [
+        pts.map(|[x, y]| [x + 0.25, y]),
+        pts.map(|[x, y]| [2. - y, x]),
+        pts.map(|[x, y]| [x * 2., y]),
+        [pts[0], pts[1], pts[2], [2., 2.0f64.next_up()]],
+    ] {
+        assert!(!copy_aligned(&mut dst, q, &level));
+    }
+    assert_eq!(dst.px, [[0; 4]; 16]);
+}
+
+#[test]
+fn neutral_raster_preserves_shader_rounding() {
+    let mut p = RasterParams {
+        opacity: 1.0,
+        brightness_low: 0.0,
+        brightness_high: 1.0,
+        saturation: 0.0,
+        contrast: 1.0,
+        spin: [1.0, 0.0, 0.0],
+        mag: Filter::Linear,
+        fade_duration: 0.0,
+    };
+    assert!(p.neutral_color());
+    for opacity in [0.0, 0.37, 1.0] {
+        p.opacity = opacity;
+        for a in [0.0, 1.0 / 255.0, 0.37, 0.5, 254.0 / 255.0, 1.0] {
+            for i in 0..=1024 {
+                let v = i as f32 / 1024.0;
+                let texel = [a * v, a * v * 0.01, a * (1.0 - v), a];
+                assert_eq!(
+                    p.shade(texel, p.neutral_color()).map(f32::to_bits),
+                    p.shade(texel, false).map(f32::to_bits)
+                );
+            }
+        }
+    }
+    p.spin = [1.0, 0.01, 0.0];
+    assert!(!p.neutral_color());
+}
+
+#[test]
+fn direct_image_inverts_projective_and_bilinear_quads() {
+    // 2x2 texture: TL=red, TR=green, BL=blue, BR=white.
+    let img = crate::image::Image {
+        w: 2,
+        h: 2,
+        data: vec![
+            255, 0, 0, 255, 0, 255, 0, 255, // top row
+            0, 0, 255, 255, 255, 255, 255, 255, // bottom row
+        ],
+    };
+    let tex = Texture::new(&img, false);
+    let params = RasterParams {
+        opacity: 1.0,
+        brightness_low: 0.0,
+        brightness_high: 1.0,
+        saturation: 0.0,
+        contrast: 1.0,
+        spin: [1.0, 0.0, 0.0],
+        mag: Filter::Nearest,
+        fade_duration: 0.0,
+    };
+    let view = crate::View {
+        center: [0.0, 0.0],
+        zoom: -1.5,
+        bearing: 0.0,
+        width: 64,
+        height: 64,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.0);
+    // Non-parallelogram quad centered over [0, 0].
+    let coords = [[-60.0, 45.0], [55.0, 40.0], [65.0, -40.0], [-65.0, -30.0]];
+    let corners = coords.map(|c| [crate::tile::mercator_x(c[0]), crate::tile::mercator_y(c[1])]);
+    let [px, py, _] = crate::image_warp(&corners);
+    // Pure projective (blend = 0) and blended (blend = 0.5) both sample the 4 quadrants cleanly.
+    for blend in [0.0, 0.5] {
+        let mut dst = Target::new(64, 64);
+        assert!(draw_direct_image(&mut dst, &warp, corners, [px, py, blend], &tex, &params));
+        // Pixels near the 4 quadrants inside the quad have distinct quadrant colors.
+        assert_eq!(dst.px[24 * 64 + 24], [255, 0, 0, 255], "TL red (blend={blend})");
+        assert_eq!(dst.px[24 * 64 + 40], [0, 255, 0, 255], "TR green (blend={blend})");
+        assert_eq!(dst.px[40 * 64 + 24], [0, 0, 255, 255], "BL blue (blend={blend})");
+        assert_eq!(dst.px[40 * 64 + 40], [255, 255, 255, 255], "BR white (blend={blend})");
+        // Corners outside the globe remain transparent.
+        assert_eq!(dst.px[0], [0, 0, 0, 0]);
+    }
+}
+
+#[test]
+fn level_from_rho2_matches_level_from_lambda() {
+    let img = crate::image::Image { w: 256, h: 256, data: vec![128; 256 * 256 * 4] };
+    let tex = Texture::new(&img, true);
+    for mag in [Filter::Nearest, Filter::Linear] {
+        for rho2 in [
+            0.0f64, 0.25, 0.999999, 1.0, 1.000001, 1.5, 2.0, 2.0001, 7.999, 8.0, 8.001, 31.99, 32.0, 32.01, 127.9,
+            128.0, 128.1, 512.0, 2048.0, 8192.0, 32768.0, 1e9,
+        ] {
+            let lambda = if rho2 <= 1.0 {
+                0.0
+            } else if rho2 <= 2.0 {
+                0.25
+            } else {
+                0.5 * rho2.log2() as f32
+            };
+            let (l1, f1) = tex.level(mag, Filter::Linear, lambda);
+            let (l2, f2) = tex.level_from_rho2(mag, Filter::Linear, rho2);
+            assert!(std::ptr::eq(l1, l2) && f1 == f2, "mismatch at rho2={rho2}");
+        }
+    }
+}
+
+#[test]
+fn default_paint_matches_parsed_raster_layer() {
+    let style = crate::style::Style::parse(serde_json::json!({
+        "version": 8,
+        "sources": { "r": { "type": "raster", "tiles": ["https://example.invalid/{z}/{x}/{y}.png"] } },
+        "layers": [{ "id": "r", "type": "raster", "source": "r" }]
+    }));
+    let r = crate::Renderer::new(
+        r#"{"version":8,"sources":{"r":{"type":"raster","tiles":["https://example.invalid/{z}/{x}/{y}.png"]}},"layers":[{"id":"r","type":"raster","source":"r"}]}"#,
+        crate::View::tile(0, 0, 0, 256),
+    )
+    .unwrap();
+    let parsed = RasterParams::new(&style.layers[0], &r.ctx()).unwrap();
+    let default = RasterParams::default_paint();
+    assert_eq!(default.opacity, parsed.opacity);
+    assert_eq!(default.brightness_low, parsed.brightness_low);
+    assert_eq!(default.brightness_high, parsed.brightness_high);
+    assert_eq!(default.saturation, parsed.saturation);
+    assert_eq!(default.contrast, parsed.contrast);
+    assert_eq!(default.spin, parsed.spin);
+    assert!(matches!((default.mag, parsed.mag), (Filter::Linear, Filter::Linear)));
+    assert_eq!(default.fade_duration, parsed.fade_duration);
+    assert!(default.neutral_color());
+}
+
+#[cfg(simd)]
+#[test]
+fn interior_block_range_guarantees_in_bounds_bilinear_indices() {
+    let cases = [
+        // (dim, x0, n_blocks, row, gx, p0x)
+        (256usize, 0usize, 64usize, 0.0f64, 1.0 / 256.0, 0.0f64),
+        (256, 3, 60, 1.0, -1.0 / 256.0, 3.0),
+        (256, 10, 40, -0.05, 1.1 / 160.0, 10.0),
+        (256, 0, 64, 0.5, 0.0, 0.0),
+        (256, 0, 64, 0.001, 0.0, 0.0),
+        (4, 0, 16, 0.0, 0.25, 0.0),
+        (3, 0, 16, 0.5, 0.01, 0.0),
+        (256, 0, 0, 0.5, 0.01, 0.0),
+        (256, 3, 64, -1.0e25, 0.01, 0.0),
+        (256, 3, 64, 0.0, 1e-300, 0.0),
+        (256, 0, 64, f64::NAN, 0.01, 0.0),
+        (256, 0, 64, 0.5, f64::INFINITY, 0.0),
+    ];
+    for (dim, x0, n_blocks, row, gx, p0x) in cases {
+        let (b0, b1) = crate::render::x4::interior_block_range(row, gx, p0x, x0, n_blocks, dim as f64, dim);
+        assert!(b0 <= b1 && b1 <= n_blocks);
+        for b in b0..b1 {
+            for lane in 0..4 {
+                let x = x0 + b * 4 + lane;
+                let tx = ((row + gx * (x as f64 + 0.5 - p0x)) * dim as f64) as f32;
+                let xi = (tx - 0.5).floor() as i32;
+                assert!(
+                    xi >= 0 && xi < dim as i32 - 1,
+                    "out of bounds xi={xi} at dim={dim} x={x} tx={tx} range=({b0},{b1})"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(simd)]
+#[test]
+fn parent_fade_simd_matches_scalar() {
+    use crate::render::v128::*;
+    let mk_tex = |seed: u8| {
+        let mut px = Vec::with_capacity(8 * 8);
+        for y in 0..8u8 {
+            for x in 0..8u8 {
+                let a = 120u8.saturating_add((x.wrapping_mul(17) ^ y.wrapping_mul(31) ^ seed) % 136);
+                let r = ((x.wrapping_mul(29).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                let g = ((y.wrapping_mul(37).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                let b = (((x ^ y).wrapping_mul(41).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                px.push([r, g, b, a]);
+            }
+        }
+        Texture::from_premultiplied(8, 8, px, false)
+    };
+    let child_tex = mk_tex(13);
+    let parent_tex = std::rc::Rc::new(mk_tex(97));
+    let k = crate::render::x4::K::new();
+    let params_list = [
+        RasterParams::default_paint(),
+        RasterParams {
+            opacity: 0.72,
+            brightness_low: 0.1,
+            brightness_high: 0.85,
+            saturation: 0.35,
+            contrast: 1.25,
+            spin: [0.8, 0.15, 0.05],
+            mag: Filter::Linear,
+            fade_duration: 300.0,
+        },
+    ];
+    for params in &params_list {
+        let neutral = params.neutral_color();
+        let shade4 = simd::Shade::new(params, neutral);
+        for t in [0.0f32, 0.25, 0.63, 0.99] {
+            let fade = ParentFade { tex: std::rc::Rc::clone(&parent_tex), parent_id: TileId { z: 2, x: 1, y: 1 }, t };
+            let [scale, ox, oy] = fade.part(&TileId { z: 4, x: 5, y: 6 }).unwrap();
+            let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, t);
+            let us = [0.05f32, 0.31, 0.67, 0.94];
+            let vs = [0.12f32, 0.44, 0.78, 0.89];
+            let child_lvl = child_tex.level(params.mag, Filter::Linear, 0.0);
+            let parent_lvl = parent_tex.level(params.mag, Filter::Linear, 0.0);
+            let out = shade4.shade_fade_uv(
+                child_lvl,
+                parent_lvl,
+                f32x4(us[0], us[1], us[2], us[3]),
+                f32x4(vs[0], vs[1], vs[2], vs[3]),
+                &fade4,
+                &k,
+            );
+            let got: [[f32; 4]; 4] = std::array::from_fn(|c| {
+                [
+                    f32x4_extract_lane::<0>(out[c]),
+                    f32x4_extract_lane::<1>(out[c]),
+                    f32x4_extract_lane::<2>(out[c]),
+                    f32x4_extract_lane::<3>(out[c]),
+                ]
+            });
+            for lane in 0..4 {
+                let ct = Texture::sample_level(child_lvl.0, child_lvl.1, us[lane], vs[lane]);
+                let pu = (ox + us[lane] as f64 * scale) as f32;
+                let pv = (oy + vs[lane] as f64 * scale) as f32;
+                let pt = Texture::sample_level(parent_lvl.0, parent_lvl.1, pu, pv);
+                let expected = params.shade(fade.mix(pt, ct), neutral);
+                for c in 0..4 {
+                    assert!(
+                        (got[c][lane] - expected[c]).abs() < 1e-5,
+                        "neutral={neutral} t={t} lane={lane} c={c}: got={} expected={}",
+                        got[c][lane],
+                        expected[c]
+                    );
+                }
+            }
+        }
+    }
+}

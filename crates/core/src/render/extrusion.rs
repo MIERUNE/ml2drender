@@ -13,7 +13,10 @@ use crate::expression::style::{Light, Paint, RootProperties};
 use crate::tile::mercator_lat;
 
 mod field;
+mod pattern;
 mod perspective;
+
+use pattern::Pattern;
 
 pub(crate) use field::Kept;
 
@@ -628,19 +631,19 @@ pub(crate) fn query(
             None,
         );
     }
-    visit_roofs(layer, ctx, tiles, &buildings, clip.map(|v| v as f64), m_per_px, Some(index), |_, _, _| {});
+    visit_roofs(layer, ctx, tiles, &buildings, clip.map(|v| v as f64), m_per_px, Some(index), |_, _, _, _| {});
 }
 
 #[allow(clippy::too_many_arguments)]
-fn visit_roofs(
+fn visit_roofs<'a>(
     layer: &Layer,
-    ctx: &Ctx,
+    ctx: &Ctx<'a>,
     tiles: &[TileFeatures],
     buildings: &Buildings,
     [cull_min_x, cull_min_y, cull_max_x, cull_max_y]: [f64; 4],
     m_per_px: f64,
     mut index: Option<&mut crate::FeatureIndex>,
-    mut visit: impl FnMut(FeatureShape, &[[f64; 2]], &[[u32; 3]]),
+    mut visit: impl FnMut(FeatureShape, &[[f64; 2]], &[[u32; 3]], Option<Pattern<'a>>),
 ) {
     let mut screen = Vec::new();
     let mut clipped = Vec::new();
@@ -727,6 +730,7 @@ fn visit_roofs(
                 },
                 &screen,
                 triangles,
+                building.pattern.map(|image| Pattern::new(ctx, layer, tile, image)),
             );
         }
         if let Some(hits) = &mut index {
@@ -743,6 +747,7 @@ pub fn draw_fill_extrusion(
     ctx: &Ctx,
     tiles: &[TileFeatures],
     perspective: bool,
+    partial: bool,
     mut index: Option<&mut crate::FeatureIndex>,
 ) {
     if let Some(hits) = &mut index {
@@ -773,13 +778,13 @@ pub fn draw_fill_extrusion(
     }
     if perspective {
         let buildings = Buildings::new(layer, ctx, tiles);
-        let field = (ao_radius_px > 0.0 || light.shadow_intensity > 0.0).then(|| {
+        let casts_shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4;
+        let field = (ao_radius_px > 0.0 || casts_shadows).then(|| {
             let ao = field::Ao {
                 intensity: if ao_radius_px > 0.0 { ao_intensity * opacity } else { 0.0 },
                 radius_m: ao_radius_m,
             };
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
-            let partial = target.clip != [0, 0, target.w, target.h];
             field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
                 [[cx0 as f64 - l, cy0 as f64 - t], [cx1 as f64 + r, cy1 as f64 + b]]
@@ -787,9 +792,9 @@ pub fn draw_fill_extrusion(
         });
         let field = field.flatten();
         // Without a shadow, only the ground needs the field.
-        let seen = field.as_ref().filter(|_| light.shadow_intensity > 0.).map(|(f, g)| (f, g));
+        let seen = field.as_ref().filter(|_| casts_shadows).map(|(f, g)| (f, g));
         // Opaque buildings leave less ground to darken.
-        let opaque = opacity >= 1.0;
+        let opaque = opacity >= 1.0 && !layer.paint_properties().is_set(Paint::FillExtrusionPattern);
         if opaque {
             perspective::draw(
                 perspective::Output::Frame(target, index.take()),
@@ -873,6 +878,9 @@ pub fn draw_fill_extrusion(
     let cull_min_y = cy0 as f64 - cull_pad as f64;
     let cull_max_y = cy1 as f64 + cull_pad as f64;
 
+    // Each visible shape in a patterned layer has an image. Missing images
+    // were filtered out by Buildings before any roof got an owner ID.
+    let mut patterns = Vec::new();
     let mut shapes: Vec<FeatureShape> = Vec::new();
     let mut max_height_m: f32 = 0.0;
     let mut any_elevated = false;
@@ -885,12 +893,15 @@ pub fn draw_fill_extrusion(
         [cull_min_x, cull_min_y, cull_max_x, cull_max_y],
         m_per_px,
         index,
-        |mut shape, screen, triangles| {
+        |mut shape, screen, triangles, texture| {
             any_elevated |= shape.base > 0.01 && shape.height > shape.base;
             max_height_m = max_height_m.max(shape.height);
             let start = faces.len();
             append_faces(&mut faces, screen, triangles);
             shape.faces = start..faces.len();
+            if let Some(texture) = texture {
+                patterns.push(texture);
+            }
             shapes.push(shape);
         },
     );
@@ -939,7 +950,7 @@ pub fn draw_fill_extrusion(
     let n = bw * bh;
     let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
     let same_color = shapes.iter().all(|s| s.color == shapes[0].color);
-    let unlit = flat && !shadows && ao_radius_px <= 0.0;
+    let unlit = patterns.is_empty() && flat && !shadows && ao_radius_px <= 0.0;
     if unlit && same_color {
         // It does not matter which roof a pixel shows, only how much of it they cover.
         // Without shadows and occlusion there is no padding either.
@@ -1124,25 +1135,27 @@ pub fn draw_fill_extrusion(
         return;
     }
     #[cfg(simd)]
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => composite_rows(
-        simd,
-        target,
-        &light,
-        &paints,
-        same_color,
-        &coverage,
-        &roof_ids,
-        &normal_buf,
-        &shadow_buf,
-        &ao_buf,
-        bw,
-        pad_l,
-        pad_t,
-        window,
-        opacity,
-        flat,
-    ));
-    #[cfg(not(simd))]
+    if patterns.is_empty() {
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => composite_rows(
+            simd,
+            target,
+            &light,
+            &paints,
+            same_color,
+            &coverage,
+            &roof_ids,
+            &normal_buf,
+            &shadow_buf,
+            &ao_buf,
+            bw,
+            pad_l,
+            pad_t,
+            window,
+            opacity,
+            flat,
+        ));
+        return;
+    }
     composite_rows_scalar(
         target,
         &light,
@@ -1159,6 +1172,7 @@ pub fn draw_fill_extrusion(
         window,
         opacity,
         flat,
+        &patterns,
     );
 }
 
@@ -1268,14 +1282,29 @@ fn composite_rows<S: fearless_simd::Simd>(
             let wx = wx_off + dx;
             dx += 1;
             composite_one(
-                target, t_idx, b_idx, v_idx, wx, bw, window, light, paints, same_color, coverage, roof_ids, normal_buf,
-                shadow_buf, ao_buf, opacity, flat,
+                target,
+                t_idx,
+                b_idx,
+                v_idx,
+                wx,
+                bw,
+                window,
+                light,
+                paints,
+                same_color,
+                coverage,
+                roof_ids,
+                normal_buf,
+                shadow_buf,
+                ao_buf,
+                opacity,
+                flat,
+                &[],
             );
         }
     }
 }
 
-#[cfg(not(simd))]
 #[allow(clippy::too_many_arguments)]
 fn composite_rows_scalar(
     target: &mut Target,
@@ -1293,6 +1322,7 @@ fn composite_rows_scalar(
     window: RoofWindow,
     opacity: f32,
     flat: bool,
+    patterns: &[Pattern],
 ) {
     let [cx0, cy0, cx1, cy1] = target.clip;
     let w = target.w;
@@ -1313,7 +1343,7 @@ fn composite_rows_scalar(
             let wx = (pad_l - window.x0) + (x - cx0);
             composite_one(
                 target, t_idx, b_idx, v_idx, wx, bw, window, light, paints, same_color, coverage, roof_ids, normal_buf,
-                shadow_buf, ao_buf, opacity, flat,
+                shadow_buf, ao_buf, opacity, flat, patterns,
             );
         }
     }
@@ -1338,6 +1368,7 @@ fn composite_one(
     ao_buf: &[f32],
     opacity: f32,
     flat: bool,
+    patterns: &[Pattern],
 ) {
     let mask = coverage[v_idx];
     let center_roof = (mask & 0x10) != 0;
@@ -1368,6 +1399,14 @@ fn composite_one(
     if mask != 0 {
         let opacity = if mask == 0x1ff { opacity } else { opacity * (mask.count_ones() as f32 / 9.0) };
         let shadow = shadow_buf.get(lighting.0).copied().unwrap_or(0.0);
+        if !patterns.is_empty() {
+            let pattern = &patterns[roof_ids[v_idx] as usize];
+            let facing = if flat { light.up() } else { light.facing(normal_buf[lighting.1]) };
+            let p = [(t_idx % target.w) as f64 + 0.5, (t_idx / target.w) as f64 + 0.5];
+            let src = pattern.roof(p, light.pattern_light(facing, 1., shadow));
+            target.px[t_idx] = raster::blend_pixel(target.px[t_idx], src.map(|v| v * opacity));
+            return;
+        }
         let paint = if same_color { &paints[0] } else { &paints[roof_ids[v_idx] as usize] };
         let lit = if flat { paint.lit_flat(light, shadow) } else { paint.lit(light, normal_buf[lighting.1], shadow) };
         if opacity >= 1.0 {
@@ -1606,11 +1645,16 @@ impl AoEmitter {
         }
         if let Self::Indexed { palette, weak_rows, .. } = self {
             let code = (palette.partition_point(|&v| v < strength) + 1) as u8;
-            if code < palette.len() as u8 && !weak_rows.is_empty() {
-                let bx0 = ((bbox[0] - origin_x).floor() as isize - 1).max(ao_win.x0 as isize) as usize;
-                let bx1 = ((bbox[2] - origin_x).ceil() as isize + 1).clamp(0, ao_win.x1 as isize) as usize;
-                let by0 = ((bbox[1] - origin_y).floor() as isize - 1).max(ao_win.y0 as isize) as usize;
-                let by1 = ((bbox[3] - origin_y).ceil() as isize + 1).clamp(0, ao_win.y1 as isize) as usize;
+            if code < palette.len() as u8
+                && !weak_rows.is_empty()
+                && ao_win.x0 < ao_win.x1
+                && ao_win.y0 < ao_win.y1
+                && bbox.iter().all(|v| v.is_finite())
+            {
+                let bx0 = ((bbox[0] - origin_x).floor() - 1.0).clamp(ao_win.x0 as f64, ao_win.x1 as f64) as usize;
+                let bx1 = ((bbox[2] - origin_x).ceil() + 1.0).clamp(ao_win.x0 as f64, ao_win.x1 as f64) as usize;
+                let by0 = ((bbox[1] - origin_y).floor() - 1.0).clamp(ao_win.y0 as f64, ao_win.y1 as f64) as usize;
+                let by1 = ((bbox[3] - origin_y).ceil() + 1.0).clamp(ao_win.y0 as f64, ao_win.y1 as f64) as usize;
                 if bx0 < bx1 && by0 < by1 {
                     let lx0 = bx0 - ao_win.x0;
                     let lx1 = bx1 - ao_win.x0;
@@ -4632,8 +4676,8 @@ fn ray_step_bounds(start: isize, slope: f64, steps: usize, limit: isize) -> (usi
     let a = (-0.5 - start as f64) / slope;
     let b = (limit as f64 - 0.5 - start as f64) / slope;
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let s0 = (lo.floor() as isize - 1).max(0) as usize;
-    let s1 = ((hi.ceil() as isize + 2).min(steps as isize)).max(0) as usize;
+    let s0 = (lo.floor() - 1.0).clamp(0.0, steps as f64) as usize;
+    let s1 = (hi.ceil() + 2.0).clamp(0.0, steps as f64) as usize;
     (s0, s1)
 }
 
@@ -6121,6 +6165,95 @@ mod tests {
     }
 
     #[test]
+    fn extrusion_patterns_select_sprites_per_feature_and_follow_runtime_updates() {
+        let left = rect_feature(-0.0007, -0.0002, -0.0003, 0.0002, json!({"h":60,"image":"brick"}));
+        let right = rect_feature(0.0003, -0.0002, 0.0007, 0.0002, json!({"h":60,"image":"tile"}));
+        let style =
+            blocks(vec![left, right], json!({"fill-extrusion-pattern":["get","image"],"fill-extrusion-color":"blue"}));
+        for tiled in [false, true] {
+            let view = View { tiled, ..camera_view([0., 0.], 17.) };
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            let empty = r.render().unwrap();
+            assert!(empty.iter().all(|c| *c == 255));
+            r.add_image_rgba("brick", &[255, 0, 0, 255, 80, 0, 0, 255], [2, 1], "{}").unwrap();
+            let one = r.render().unwrap();
+            r.add_image_rgba("tile", &[0, 255, 0, 255], [1, 1], "{}").unwrap();
+            let both = r.render().unwrap();
+            let mut reds = std::collections::BTreeSet::new();
+            let mut greens = 0;
+            for &[red, green, blue, _] in both.as_chunks::<4>().0 {
+                if red > 0 && green == 0 && blue == 0 {
+                    reds.insert(red);
+                }
+                if red == 0 && green > 0 && blue == 0 {
+                    greens += 1;
+                }
+            }
+            assert!(reds.len() > 2 && greens > 100, "{tiled:?}, {reds:?}, {greens}");
+            r.remove_image("tile").unwrap();
+            assert!(r.render().unwrap() == one);
+            r.remove_image("brick").unwrap();
+            assert!(r.render().unwrap() == empty);
+        }
+    }
+
+    #[test]
+    fn extrusion_patterns_multiply_alpha_once_and_reach_the_walls() {
+        let feature = rect_feature(0.0003, -0.0002, 0.0005, 0.0002, json!({"h":150}));
+        let mut style = blocks(vec![feature], json!({"fill-extrusion-pattern":"brick","fill-extrusion-opacity":0.5}));
+        style["light"] = json!({"intensity":0});
+        let draw = |tiled, opacity| {
+            let mut doc = style.clone();
+            doc["layers"][1]["paint"]["fill-extrusion-opacity"] = json!(opacity);
+            let mut r = Renderer::new(&doc.to_string(), View { tiled, ..camera_view([0., 0.], 0.) }).unwrap();
+            r.add_image_rgba("brick", &[255, 0, 0, 128].repeat(16), [4, 4], "{}").unwrap();
+            r.render().unwrap()
+        };
+        let full = draw(false, 1.);
+        let half = draw(false, 0.5);
+        let tile = draw(true, 1.);
+        // At this zoom the wall runs from about x=168 to x=201. The roof
+        // continues past the orthographic footprint, which ends near x=194.
+        let green = |bytes: &[u8], x: usize| bytes[4 * (128 * 256 + x) + 1];
+        assert!(green(&full, 180) < 160 && green(&full, 219) < 160);
+        assert_eq!(green(&tile, 219), 255);
+        // Bilinear filtering can touch transparent corners of the atlas.
+        // Compare each pixel to the same sample at full layer opacity.
+        for (a, b) in full.as_chunks::<4>().0.iter().zip(half.as_chunks::<4>().0) {
+            assert!(a[1] >= 127 && a[1] == a[2]);
+            let expected = (255 + u16::from(a[1])) / 2;
+            assert!(expected.abs_diff(u16::from(b[1])) <= 1 && b[3] == 255);
+        }
+    }
+
+    #[test]
+    fn extrusion_patterns_move_with_the_building_and_respect_sprite_density() {
+        let feature = rect_feature(-0.0005, -0.0003, 0.0005, 0.0003, json!({"h":0}));
+        let draw = |dx: i32, ratio: i32| {
+            let style = blocks(
+                vec![feature.clone()],
+                json!({"fill-extrusion-pattern":"stripe","fill-extrusion-translate":[dx,0]}),
+            );
+            let mut view = camera_view([0., 0.], 0.);
+            view.zoom = 16.;
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            let row = [&[255u8, 0, 0, 255].repeat(4)[..], &[0, 0, 255, 255].repeat(4)[..]].concat();
+            r.add_image_rgba("stripe", &row.repeat(8), [8, 8], &json!({"pixelRatio":ratio}).to_string()).unwrap();
+            r.render().unwrap()
+        };
+        let normal = draw(0, 1);
+        let moved = draw(3, 1);
+        let dense = draw(0, 2);
+        let red = |bytes: &[u8], x: usize| bytes[4 * (128 * 256 + x)];
+        assert!(red(&normal, 128) > red(&normal, 132));
+        assert!(red(&dense, 128) > red(&dense, 130));
+        for x in 100..150 {
+            assert_eq!(red(&normal, x), red(&moved, x + 3));
+            assert_eq!(red(&dense, x), red(&dense, x + 4));
+        }
+    }
+
+    #[test]
     fn patterned_buildings_do_not_fall_back_to_solid_pickable_roofs() {
         let feature = rect_feature(-0.0004, -0.0004, 0.0004, 0.0004, json!({"h":30,"c":"#f00"}));
         let style = blocks(vec![feature], json!({"fill-extrusion-pattern":"hatch"}));
@@ -6612,5 +6745,90 @@ mod tests {
             reused += r.shadow_strips.borrow().shared(&before).1;
         }
         assert!(reused > 0);
+    }
+
+    #[test]
+    fn heatmap_margin_and_horizontal_jump_do_not_grow_shadow_strips_unboundedly() {
+        let mut style = bridges(None);
+        style["sources"]["pts"] = json!({
+            "type": "geojson",
+            "data": {"type": "FeatureCollection", "features": []}
+        });
+        style["layers"].as_array_mut().unwrap().push(json!({
+            "id": "heat",
+            "type": "heatmap",
+            "source": "pts"
+        }));
+        let base = View { margin: 16, ..camera_view([0.0, 0.0], 0.0) };
+        let mut r = Renderer::new(&style.to_string(), base).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        let initial_slots = r.shadow_strips.borrow().slot_count();
+        assert!(initial_slots > 0);
+
+        // Jump horizontally at the same zoom/latitude with a building at the destination:
+        // a full frame with margin must not be misclassified as a partial dirty-rect repaint.
+        let mut style2 = style.clone();
+        style2["sources"]["b"]["data"]["features"].as_array_mut().unwrap().push(rect_feature(
+            2.0,
+            0.0,
+            2.0005,
+            0.0005,
+            json!({"h": 25.0, "c": "#cba"}),
+        ));
+        let mut r2 = Renderer::new(&style2.to_string(), base).unwrap();
+        r2.render().unwrap();
+        r2.set_view(View { center: [2.00025, 0.00025], ..base });
+        r2.render().unwrap();
+        let after_jump_slots = r2.shadow_strips.borrow().slot_count();
+        assert!(after_jump_slots <= initial_slots * 2 + 4, "slots grew to {after_jump_slots} (was {initial_slots})");
+    }
+
+    #[test]
+    fn shadow_strips_are_cleared_on_empty_view_layer_removal_and_style_switch() {
+        let view = camera_view([0.0, 0.0], 0.0);
+        let style = bridges(None);
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+
+        // Panning to an empty ocean drops the layer's cached strips.
+        r.set_view(View { center: [10.0, 10.0], ..view });
+        r.render().unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+
+        // Repopulate, then remove the extrusion layer via style edit.
+        r.set_view(view);
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+        let ext_id = style["layers"][1]["id"].as_str().unwrap();
+        r.apply_layer_edits([crate::LayerEdit::remove_layer(ext_id)]).unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+
+        // Repopulate, then replace style with one that has no extrusion layers.
+        r.set_style(&style.to_string()).unwrap();
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+        let plain = r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"}]}"#;
+        r.set_style(plain).unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+    }
+
+    #[test]
+    fn ao_emitter_and_ray_bounds_do_not_overflow_on_huge_coordinates() {
+        let ao_win = super::RoofWindow { x0: 4, y0: 6, x1: 20, y1: 18 };
+        let mut emitter = super::AoEmitter::Indexed {
+            buf: vec![0; 16 * 12],
+            palette: vec![0.25, 0.75],
+            weak_rows: vec![(usize::MAX, 0); 12],
+        };
+        let code = emitter.code_for(0.25, [-1e15, -1e15, 1e15, 1e15], (0.0, 0.0), ao_win);
+        assert_eq!(code, 1);
+        let super::AoEmitter::Indexed { weak_rows, .. } = &emitter else { panic!("expected indexed emitter") };
+        assert!(weak_rows.iter().all(|&(lo, hi)| lo == 0 && hi == 16));
+
+        // Near-zero slope must not overflow 32-bit isize bounds.
+        assert_eq!(super::ray_step_bounds(0, 1e-8, 256, 1000), (0, 256));
+        assert_eq!(super::ray_step_bounds(0, -1e-8, 256, 1000), (0, 256));
     }
 }

@@ -114,6 +114,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Translucent fill scans and polygon bounds](translucent-fill-bounds.md)
 - [Drawing circles and heatmaps](point-layers.md)
 - [Translucent raster shading and RGBA output](translucent-raster.md)
+- [Raster textures on CPU and WebGPU](raster-textures.md)
 
 ## Labels, fonts and glyphs
 
