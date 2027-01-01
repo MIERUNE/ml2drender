@@ -6,7 +6,7 @@
 //! view reads the same cells.
 use super::{
     AoEmitter, AoStrengths, Casters, Column, Ctx, FeatureShape, Layer, LightParams, Raised, RoofFace, RoofFrame,
-    RoofWindow, ShadowColumns, TileFeatures, append_faces, compute_ground_ao_emitter, rasterize_roof, repeated,
+    RoofWindow, ShadowColumns, Slopes, TileFeatures, append_faces, compute_ground_ao_emitter, rasterize_roof, repeated,
 };
 use crate::hash::FxHasher;
 use crate::render::EXTENT;
@@ -595,7 +595,7 @@ fn build(
                 &mut solid,
                 columns.as_mut(),
                 &mut emitters,
-                &mut [],
+                &mut Slopes::Normals(&mut []),
                 &mut [],
                 &mut [],
                 id as u32,
@@ -619,7 +619,7 @@ fn build(
             &mut solid,
             columns.as_mut(),
             &mut emitters,
-            &mut [],
+            &mut Slopes::Normals(&mut []),
             &mut [],
             &mut [],
             id as u32,

@@ -170,6 +170,69 @@ pub(super) struct Roof {
 /// The strips of a curved profile from its ridge to the eaves.
 const STRIPS: usize = 8;
 
+/// Zero where `a * x + b * y + c` is.
+type Line = [f64; 3];
+
+/// The lines along which a roof bends, apart from radial faces.
+#[allow(clippy::large_enum_variant)] // One at a time, on the stack.
+pub(super) enum Creases {
+    /// Each bends the whole roof, or is a strip of a curve.
+    Across(Vec<Line>),
+    /// The long center line, which has a positive and a negative side. On each of these, a hip separates each
+    /// end, where it is positive, from the slope between them. The breaks of a mansard are per side and per end.
+    Hips { middle: Line, hips: [[Line; 2]; 2], breaks: Option<[[Line; 2]; 2]> },
+}
+
+impl Creases {
+    /// The side of a hipped roof at `p`, and the end if that is where it slopes to.
+    fn slope(middle: Line, hips: &[[Line; 2]; 2], p: Point) -> (usize, Option<usize>) {
+        let at = usize::from(side(middle, p) > 0.);
+        (at, (0..2).find(|&end| side(hips[at][end], p) > 0.))
+    }
+
+    pub(super) fn split(&self, polygon: &[Point], emit: &mut impl FnMut(&[Point])) {
+        let (middle, hips, breaks) = match self {
+            Self::Across(lines) => return Space::Screen.split(polygon, lines, emit),
+            Self::Hips { middle, hips, breaks } => (*middle, hips, breaks),
+        };
+        // Endless hips would also cut the slopes beyond the end of the ridge, where nothing bends.
+        Space::Screen.split(polygon, &[middle], &mut |half| {
+            let (at, _) = Self::slope(middle, hips, centroid(half));
+            Space::Screen.split(
+                half,
+                &hips[at],
+                &mut |part| match (breaks, Self::slope(middle, hips, centroid(part))) {
+                    (None, _) => emit(part),
+                    (Some([_, ends]), (_, Some(end))) => Space::Screen.split(part, &[ends[end]], emit),
+                    (Some([sides, _]), (at, None)) => Space::Screen.split(part, &[sides[at]], emit),
+                },
+            );
+        });
+    }
+
+    /// Where a wall from `a` to `b` crosses a bend, in any order.
+    pub(super) fn cuts(&self, a: Point, b: Point) -> Vec<f64> {
+        let (middle, hips, breaks) = match self {
+            Self::Across(lines) => return crossings(a, b, lines),
+            Self::Hips { middle, hips, breaks } => (*middle, hips, breaks),
+        };
+        let slope = |t: f64| Self::slope(middle, hips, mix(a, b, t));
+        let mut cuts = crossings(a, b, &[middle]);
+        for k in 0..2 {
+            cuts.extend(crossings(a, b, &hips[k]).into_iter().filter(|&t| slope(t).0 == k));
+            if let Some([sides, ends]) = breaks {
+                cuts.extend(crossings(a, b, &[sides[k]]).into_iter().filter(|&t| slope(t) == (k, None)));
+                cuts.extend(crossings(a, b, &[ends[k]]).into_iter().filter(|&t| slope(t).1 == Some(k)));
+            }
+        }
+        cuts
+    }
+}
+
+fn centroid(part: &[Point]) -> Point {
+    [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64)
+}
+
 impl Roof {
     pub(super) fn curved(&self) -> bool {
         matches!(self.shape, RoofShape::Round | RoofShape::Dome)
@@ -180,7 +243,7 @@ impl Roof {
     }
 
     /// Where the roof bends, apart from radial faces. Curves are cut into strips.
-    pub(super) fn creases(&self) -> Vec<[f64; 3]> {
+    pub(super) fn creases(&self) -> Creases {
         let RoofFrame { center, u, v, half_u, half_v } = self.frame;
         // Zero where `a * du + b * dv + c` is, in pixels from the center along the two axes.
         let line = |a: f64, b: f64, c: f64| {
@@ -205,14 +268,15 @@ impl Roof {
                 let (ridge, short_h) = ((half_v - half_u).abs(), half_u.min(half_v));
                 let lower = if self.shape == RoofShape::HalfHipped { RoofShape::HALF_HIP * short_h } else { 0. };
                 let line = |long: f64, short: f64, c| if along { line(short, long, c) } else { line(long, short, c) };
-                out.push(line(0., 1., 0.));
-                for s in [-1., 1.] {
-                    out.extend([-1., 1.].map(|t| line(s, t, -ridge - lower)));
-                    if self.shape == RoofShape::Mansard {
-                        out.push(line(0., 1., s * RoofShape::PITCH_BREAK * short_h));
-                        out.push(line(1., 0., s * (ridge + RoofShape::PITCH_BREAK * short_h)));
-                    }
-                }
+                let signs = [-1., 1.];
+                let out = |at: f64| at * RoofShape::PITCH_BREAK * short_h;
+                return Creases::Hips {
+                    middle: line(0., 1., 0.),
+                    hips: signs.map(|at| signs.map(|end| line(end, -at, -ridge - lower))),
+                    breaks: (self.shape == RoofShape::Mansard).then(|| {
+                        [signs.map(|at| line(0., 1., -out(at))), signs.map(|end| line(1., 0., -end * ridge - out(end)))]
+                    }),
+                };
             }
             RoofShape::Pyramidal | RoofShape::Dome if self.radial.is_none() => {
                 out.extend([-1., 1.].map(|s| line(1. / half_u, s / half_v, 0.)));
@@ -225,12 +289,12 @@ impl Roof {
             }
             RoofShape::Pyramidal | RoofShape::Dome => {}
         }
-        out
+        Creases::Across(out)
     }
 
     /// Cut a triangle of the footprint into convex parts that are flat, or nearly flat on a curve.
-    pub(super) fn facets(&self, triangle: [Point; 3], creases: &[[f64; 3]], emit: &mut impl FnMut(&[Point])) {
-        let Some(radial) = &self.radial else { return Space::Screen.split(&triangle, creases, emit) };
+    pub(super) fn facets(&self, triangle: [Point; 3], creases: &Creases, emit: &mut impl FnMut(&[Point])) {
+        let Some(radial) = &self.radial else { return creases.split(&triangle, emit) };
         radial.facets(triangle, self.shape, emit);
     }
 }
@@ -313,6 +377,38 @@ impl Canvas<'_> {
             *color = if rgba[3] == 0 { [1, 0, 0, 0] } else { rgba };
         }
         self.target.depth[i] = depth;
+    }
+
+    /// `put` for pixels from `from` to `to` of a plane with one color. Its depth is `start` at pixel 0 and grows
+    /// by `step` per pixel.
+    #[inline(always)]
+    fn put_plane(&mut self, y: usize, from: usize, to: usize, [step, start]: [f64; 2], range: [f64; 2], rgb: [u8; 3]) {
+        let depth = |x: usize| (step * (x as f64 + 0.5) + start).clamp(range[0], range[1]) as f32;
+        if self.target.cull {
+            return (from..to).for_each(|x| self.put(x, y, depth(x), || rgb));
+        }
+        let color = [rgb[0], rgb[1], rgb[2], self.alpha];
+        let row = y * self.target.w;
+        let depths = &mut self.target.depth[row + from..row + to];
+        if self.colors.is_empty() {
+            let pixels = &mut self.target.px[row + from..row + to];
+            for (k, (px, nearest)) in pixels.iter_mut().zip(depths).enumerate() {
+                let q = depth(from + k);
+                if q >= *nearest {
+                    (*px, *nearest) = (color, q);
+                }
+            }
+        } else {
+            let [x0, y0, x1, _] = self.target.clip;
+            let row = (y - y0) * (x1 - x0);
+            let pixels = &mut self.colors[row + from - x0..row + to - x0];
+            for (k, (px, nearest)) in pixels.iter_mut().zip(depths).enumerate() {
+                let q = depth(from + k);
+                if q > *nearest || q == *nearest && px[3] == 0 {
+                    (*px, *nearest) = (color, q);
+                }
+            }
+        }
     }
 
     /// `put` for pixels from `from` to `to` that share a depth and a color.
@@ -557,8 +653,10 @@ pub(super) fn draw(
                     Raised::new(building, ctx, tile, footprint.points[0]).over(outer, t.bearing_deg, m_per_px);
                 Roof { shape: building.shape, frame, radial, eaves, rise: building.height as f32 - eaves, m_per_px }
             });
-            let roof = roof.filter(|roof| roof.rise > 1e-4);
-            let creases = roof.as_ref().map(Roof::creases).unwrap_or_default();
+            let roof = roof.filter(|roof| roof.rise > 1e-4).map(|roof| {
+                let creases = roof.creases();
+                (roof, creases)
+            });
             if tilt.is_none()
                 && roof.is_none()
                 && top > near
@@ -572,9 +670,9 @@ pub(super) fn draw(
                     }));
                 }
             }
-            if let Some(roof) = roof.as_ref().filter(|_| tilt.is_some() || top > near) {
+            if let Some((roof, creases)) = roof.as_ref().filter(|_| tilt.is_some() || top > near) {
                 let mut facet = |part: &[Point]| {
-                    let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
+                    let middle = centroid(part);
                     // A slope is up to half a cell of rise away from the stored heights, which would dot it.
                     let cell_m = shadows.map_or(0., |(_, g)| m_per_px * g.scale) as f32;
                     let slope = |n: [f32; 3]| (light.facing(n), 0.5 * cell_m * n[0].hypot(n[1]) / n[2].max(0.1));
@@ -591,6 +689,13 @@ pub(super) fn draw(
                         let Some(canvas) = &mut canvas else { return };
                         let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { return };
                         let depth = plane(&tri, 2);
+                        if let Some(color) = lit.filter(|_| shadows.is_none() && pattern.is_none()) {
+                            setup.runs_dyn(&mut |y, from, to| {
+                                let start = depth[1] * (y as f64 + 0.5) + depth[2];
+                                canvas.put_plane(y, from, to, [depth[0], start], range, color);
+                            });
+                            return;
+                        }
                         setup.runs_dyn(&mut |y, from, to| {
                             let cy = y as f64 + 0.5;
                             for x in from..to {
@@ -648,7 +753,7 @@ pub(super) fn draw(
                     }
                 };
                 for triangle in triangles {
-                    roof.facets(triangle.map(|i| screen[i as usize]), &creases, &mut facet);
+                    roof.facets(triangle.map(|i| screen[i as usize]), creases, &mut facet);
                 }
             } else if tilt.is_none()
                 && top > near
@@ -995,41 +1100,9 @@ pub(super) fn draw(
                                     }
                                 });
                             } else if plain && let Some(flat_rgb) = flat {
-                                let flat_px = [flat_rgb[0], flat_rgb[1], flat_rgb[2], alpha];
                                 setup.runs_dyn(&mut |y, left, right| {
-                                    let cy = y as f64 + 0.5;
-                                    let d = depth[1] * cy + depth[2];
-                                    if no_cull && opaque {
-                                        let row = y * canvas.target.w;
-                                        let depths = &mut canvas.target.depth[row + left..row + right];
-                                        let pixels = &mut canvas.target.px[row + left..row + right];
-                                        for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
-                                            let q = (depth[0] * ((left + k) as f64 + 0.5) + d).clamp(range[0], range[1])
-                                                as f32;
-                                            if q >= *nearest {
-                                                *px = flat_px;
-                                                *nearest = q;
-                                            }
-                                        }
-                                    } else if no_cull {
-                                        let row = y * canvas.target.w;
-                                        let crow = (y - y0) * (x1 - x0);
-                                        let depths = &mut canvas.target.depth[row + left..row + right];
-                                        let pixels = &mut canvas.colors[crow + left - x0..crow + right - x0];
-                                        for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
-                                            let q = (depth[0] * ((left + k) as f64 + 0.5) + d).clamp(range[0], range[1])
-                                                as f32;
-                                            if q > *nearest || (q == *nearest && px[3] == 0) {
-                                                *px = flat_px;
-                                                *nearest = q;
-                                            }
-                                        }
-                                    } else {
-                                        for x in left..right {
-                                            let q = (depth[0] * (x as f64 + 0.5) + d).clamp(range[0], range[1]);
-                                            canvas.put(x, y, q as f32, || flat_rgb);
-                                        }
-                                    }
+                                    let start = depth[1] * (y as f64 + 0.5) + depth[2];
+                                    canvas.put_plane(y, left, right, [depth[0], start], range, flat_rgb);
                                 });
                             } else if plain {
                                 let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
@@ -1144,7 +1217,7 @@ pub(super) fn draw(
                         let foot = [building.base, 0.];
                         [corner(a, foot), corner(b, foot), corner(b, upper_b), corner(a, upper_a)]
                     };
-                    let Some(roof) = &roof else {
+                    let Some((roof, creases)) = &roof else {
                         if let Some(tilt) = tilt {
                             let quad = upright(a, b, [[building.height, 1.]; 2]);
                             tilt.polygon(&quad, &mut |seen| draw_panel_quad(seen, depth_range(seen)));
@@ -1185,7 +1258,7 @@ pub(super) fn draw(
                         draw_panel_quad(&quad, [inv_bottom, 1. / upper_a[0].min(upper_b[0])]);
                     };
                     // The wall ends at the roof, which can bend above it.
-                    let mut cuts = crossings(a, b, &creases);
+                    let mut cuts = creases.cuts(a, b);
                     // Around a courtyard, a radial roof can bend anywhere.
                     if roof.radial.is_some() && k != 0 {
                         cuts.extend((1..STRIPS).map(|i| i as f64 / STRIPS as f64));
