@@ -60,6 +60,9 @@ impl Renderer {
         }
         let direct =
             !projected && !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some());
+        if !direct && self.turns_screen() {
+            return Err(Error::Unsupported("roll with terrain, elevated lines or the perspective of a globe".into()));
+        }
         self.set_gpu_pitch(if projected || direct { pitch } else { 0. });
         // A preceding WebGPU frame may still have a much larger ground cover.
         self.forget_reach();

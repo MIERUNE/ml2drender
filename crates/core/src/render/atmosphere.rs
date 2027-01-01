@@ -34,6 +34,13 @@ pub(crate) struct Air {
     /// The sine and cosine of the angle from the axis of a tilted camera to the center of the globe. `sun`
     /// and `camera` are relative to the latter.
     pub(crate) tilt: Option<[f32; 2]>,
+    /// The sine and cosine of the roll, which comes before the tilt on the way from the screen.
+    roll: [f32; 2],
+}
+
+/// Undo the roll of a direction from the screen, whose y goes up.
+fn upright([x, y, z]: Vec3, [s, c]: [f32; 2]) -> Vec3 {
+    [x * c + y * s, y * c - x * s, z]
 }
 
 /// Turn around the x axis by an angle with this sine and cosine.
@@ -79,7 +86,7 @@ impl Atmosphere {
         value.cloned().unwrap_or_else(|| default.into())
     }
 
-    fn sun(&self, view: &View, pitch: Option<[f64; 2]>, env: &Environment<'_>, position: &Value) -> Vec3 {
+    fn sun(&self, view: &View, pitch: Option<[f64; 2]>, roll: f64, env: &Environment<'_>, position: &Value) -> Vec3 {
         // The normalized sun direction is independent of the light distance.
         let property = |k| self.light.as_ref()?.evaluate(k, env);
         let [_, azimuth, polar] = light_position(Some(position));
@@ -96,6 +103,8 @@ impl Atmosphere {
             if let Some([s, c]) = pitch {
                 (y, z) = (y * c + z * s, z * c - y * s);
             }
+            let (s, c) = roll.to_radians().sin_cos();
+            (x, y) = (x * c - y * s, x * s + y * c);
         }
         [x as f32, y as f32, z as f32]
     }
@@ -126,16 +135,18 @@ impl Atmosphere {
         }
         let position = transitions.evaluate_atmosphere(AtmosphereKey::Sun, &self.property(AtmosphereKey::Sun), &ctx);
         let tilt = warp.tilt();
-        let mut sun = self.sun(view, tilt.map(|t| t.0), env, &position);
+        let mut sun = self.sun(view, tilt.map(|t| t.0), warp.roll, env, &position);
         let mut camera = [0., 0., (radius + distance) as f32 * EARTH / radius as f32];
         let focal = (distance * view.pixel_ratio) as f32;
+        let roll = warp.roll.to_radians().sin_cos();
+        let roll = [roll.0 as f32, roll.1 as f32];
         let tilt = tilt.map(|(_, axis, far)| {
             let axis = axis.map(|v| v as f32);
-            sun = turn(sun, axis);
+            sun = turn(upright(sun, roll), axis);
             camera[2] = far as f32 * EARTH;
             axis
         });
-        Some(Air { camera, focal, sun, blend, tilt })
+        Some(Air { camera, focal, sun, blend, tilt, roll })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -149,7 +160,8 @@ impl Atmosphere {
         departing: bool,
         retain: bool,
     ) {
-        let Some(Air { camera, focal, sun, blend, tilt }) = self.air(view, warp, env, transitions, departing) else {
+        let Some(Air { camera, focal, sun, blend, tilt, roll }) = self.air(view, warp, env, transitions, departing)
+        else {
             if retain {
                 *self.rays.borrow_mut() = RayCache::default();
             }
@@ -161,7 +173,7 @@ impl Atmosphere {
             let middle = [w, target.h].map(|n| n as f32 * 0.5);
             for (y, x) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))) {
                 let ray = normalize([x as f32 + 0.5 - middle[0], middle[1] - y as f32 - 0.5, -focal]);
-                if let Some((rgba, _)) = integrate(camera, turn(ray, axis), sun, &[]) {
+                if let Some((rgba, _)) = integrate(camera, turn(upright(ray, roll), axis), sun, &[]) {
                     screen(&mut target.px[y * w + x], rgba.map(|v| v * blend));
                 }
             }
@@ -1436,7 +1448,8 @@ mod tests {
                 "light":{"anchor":anchor,"position":[1.5,90,90]}}))
             .atmosphere
             .unwrap();
-            let sun = sky.sun(&view, None, &env, &sky.property(AtmosphereKey::Sun).evaluate(&EvalContext::from(&env)));
+            let sun =
+                sky.sun(&view, None, 0., &env, &sky.property(AtmosphereKey::Sun).evaluate(&EvalContext::from(&env)));
             assert!(sun.into_iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{anchor} {sun:?}");
         }
     }

@@ -823,6 +823,9 @@ impl Renderer {
         if !(0.0..=60.).contains(&pitch) {
             return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
         }
+        if self.turns_screen() {
+            return unsupported("a roll");
+        }
         let margin = self.active_warp().map_or(self.view.margin != 0, |warp| warp.margin != 0);
         if margin {
             return unsupported("a margin");

@@ -74,7 +74,7 @@ impl HillshadeParams {
         pad(&mut highlights, n, [1.0; 4]);
         pad(&mut shadows, n, [0.0, 0.0, 0.0, 1.0]);
         let viewport = p(crate::expression::style::Paint::HillshadeIlluminationAnchor).as_str() != Some("map");
-        let bearing = -ctx.transform.bearing_rad;
+        let bearing = -ctx.transform.heading_rad();
         let local_viewport = allow_local_viewport && viewport;
         let azimuths: Vec<f32> = direction
             .iter()

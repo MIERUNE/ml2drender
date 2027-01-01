@@ -128,7 +128,9 @@ impl SceneLight {
     /// Light azimuth in screen space (radians clockwise from top of viewport).
     #[inline]
     pub(super) fn screen_azimuth_rad(&self, ctx: &Ctx) -> f64 {
-        let deg = if self.anchor_map { self.azimuth_deg - ctx.transform.bearing_deg } else { self.azimuth_deg };
+        // The light of the viewport turns with the bearing, but not with the roll.
+        let t = ctx.transform;
+        let deg = self.azimuth_deg - if self.anchor_map { t.bearing_deg } else { t.roll_deg };
         deg.to_radians()
     }
 
@@ -137,7 +139,7 @@ impl SceneLight {
     #[inline]
     pub(super) fn map_azimuth_rad(&self, ctx: &Ctx) -> f64 {
         let az = self.azimuth_deg.to_radians();
-        if self.anchor_map { az } else { az - ctx.transform.bearing_rad }
+        if self.anchor_map { az } else { az - ctx.transform.heading_rad() }
     }
 }
 
