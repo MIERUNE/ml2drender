@@ -261,7 +261,6 @@ impl Transform {
     }
 
     /// Leave out the tiles at `z` outside a convex shape in the world, whose corners go around it clockwise.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn retain_shown(&self, z: i32, corners: &[[f64; 2]], tiles: &mut Vec<(i32, i32, i32)>) {
         let count = 2f64.powi(z);
         let side = self.world_size / count;
@@ -300,6 +299,20 @@ impl Transform {
         let pixel_ratio = warp.pixel_ratio;
         let viewport_size = [width, height];
         Transform { width, height, viewport_size, pixel_ratio, reach: None, warp: Some(warp), ..self.clone() }
+    }
+
+    /// The view of a tilted flat map before it is tilted around its center, and the sine and cosine of the pitch.
+    #[cfg(feature = "cpu-extrusion")]
+    pub(crate) fn before_tilt(&self) -> Option<(Transform, [f64; 2])> {
+        let warp = self.warp.as_deref().filter(|w| w.globeness() == 0.)?;
+        let ([lng, lat], (pitch, ..)) = (warp.globe_center()?, warp.tilt()?);
+        let [w, h] = warp.size.map(|n| (n - 2 * warp.margin) as f64 / self.pixel_ratio);
+        let mut t = Transform::unconstrained([lng, lat], self.zoom, self.bearing_deg, w, h, self.pixel_ratio);
+        // In the world whose tiles this view has.
+        t.center[0] += ((self.center[0] - t.center[0]) / t.world_size).round() * t.world_size;
+        let margin = 2. * warp.margin as f64 / self.pixel_ratio;
+        (t.width, t.height) = (w + margin, h + margin);
+        Some((t, pitch))
     }
 
     /// Whether world positions map to a projected output (`reprojected`), where straight
@@ -419,7 +432,6 @@ impl Transform {
     }
 
     /// How far the corner of a tile that is lowest on the screen lies below a point of the world, in CSS pixels.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn lowest(&self, tile: TileId, wrap: i32, center: [f64; 2]) -> f64 {
         let side = self.world_size / 2f64.powi(tile.z.into());
         let (s, c) = self.rot[1];

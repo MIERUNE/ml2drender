@@ -201,7 +201,6 @@ impl Dem {
 
     /// Fill the border next to a tile of another zoom, whose corner lies `corner` texels from that of this one and
     /// whose texels are `scale` times as wide.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn backfill_scaled(&mut self, border: &Dem, [dx, dy]: [isize; 2], corner: [f64; 2], scale: f64) {
         let d = self.dim as isize;
         let range = |side: isize| [-2..0, 0..d, d..d + 2][(side + 1) as usize].clone();
@@ -254,7 +253,6 @@ impl SharedDem {
     }
 }
 
-#[cfg(feature = "gpu-prototype")]
 type Border = (Rc<SharedDem>, [isize; 2], [f64; 2], f64);
 
 /// A drawn tile's DEM, shared by its source's layers in one render.
@@ -263,7 +261,6 @@ pub struct DemTile {
     neighbors: Vec<(Rc<SharedDem>, isize, isize)>,
     /// Tiles of other zooms, on which side they are, where their corner is from that of this one, and how much wider
     /// they are, both in widths of this one.
-    #[cfg(feature = "gpu-prototype")]
     borders: Vec<Border>,
     /// Kept for layers that read elevations. While it is, its border does not change.
     filled: OnceCell<Rc<Dem>>,
@@ -273,17 +270,9 @@ pub struct DemTile {
 impl DemTile {
     /// `neighbors` with their `dx` and `dy` in -1..=1.
     pub fn new(raw: Rc<SharedDem>, neighbors: Vec<(Rc<SharedDem>, isize, isize)>) -> DemTile {
-        DemTile {
-            raw,
-            neighbors,
-            #[cfg(feature = "gpu-prototype")]
-            borders: Vec::new(),
-            filled: OnceCell::new(),
-            slopes: OnceCell::new(),
-        }
+        DemTile { raw, neighbors, borders: Vec::new(), filled: OnceCell::new(), slopes: OnceCell::new() }
     }
 
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn with_borders(self, borders: Vec<Border>) -> Self {
         Self { borders, ..self }
     }
@@ -291,7 +280,6 @@ impl DemTile {
     fn fill(&self) -> Rc<Dem> {
         // A world copy of this tile can be its own neighbor: read them all before writing.
         let neighbors: Vec<_> = self.neighbors.iter().map(|(n, dx, dy)| (Rc::clone(&n.0.borrow()), *dx, *dy)).collect();
-        #[cfg(feature = "gpu-prototype")]
         let borders: Vec<_> = self.borders.iter().map(|(n, ..)| Rc::clone(&n.0.borrow())).collect();
         let mut shared = self.raw.0.borrow_mut();
         // This copies the tile if another drawn tile keeps it with its own border.
@@ -300,7 +288,6 @@ impl DemTile {
         for (neighbor, dx, dy) in &neighbors {
             dem.backfill(neighbor, *dx, *dy);
         }
-        #[cfg(feature = "gpu-prototype")]
         for (border, (_, side, corner, scale)) in borders.iter().zip(&self.borders) {
             let texels = dem.dim as f64;
             dem.backfill_scaled(border, *side, corner.map(|v| v * texels), scale * texels / border.dim as f64);

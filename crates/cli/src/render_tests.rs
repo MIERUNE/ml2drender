@@ -734,6 +734,7 @@ fn new_renderer(
         if let Some(z) = t["maxZoom"].as_f64() {
             r.set_max_zoom(z);
         }
+        r.set_pitch(style["pitch"].as_f64().unwrap_or(0.));
     }
     if let Some(image) = image {
         image.provide(&mut r, &suite.assets, view.pixel_ratio)?;
@@ -1142,8 +1143,8 @@ fn percent_decode(s: &str) -> String {
 fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
     let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
     let nonzero = |v: &Value| v.as_f64().is_some_and(|x| x != 0.0);
-    if nonzero(&style["pitch"]) {
-        return Some("pitch != 0 (3D)".into());
+    if style["pitch"].as_f64().is_some_and(|pitch| !(0.0..=60.).contains(&pitch)) {
+        return Some("pitch beyond 60 (3D)".into());
     }
     if nonzero(&style["roll"]) {
         return Some("roll != 0 (3D)".into());

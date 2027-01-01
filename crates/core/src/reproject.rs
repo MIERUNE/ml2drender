@@ -1362,6 +1362,12 @@ impl Warp {
         self.proj.tilt()
     }
 
+    /// `Projection::globe_center`.
+    #[cfg(feature = "cpu-extrusion")]
+    pub(crate) fn globe_center(&self) -> Option<[f64; 2]> {
+        self.proj.globe_center()
+    }
+
     /// Cache only the occupied runs. A new camera creates a new Warp.
     pub(crate) fn globe_coverage(&self) -> &[std::ops::Range<usize>] {
         debug_assert_eq!(self.globeness, 1.0);

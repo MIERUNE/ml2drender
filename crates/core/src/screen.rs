@@ -39,7 +39,7 @@ impl Renderer {
             let t = &self.transform;
             view.center = [t.center[0] / t.world_size * 360. - 180., tile::mercator_lat(t.center[1] / t.world_size)];
         }
-        let pitch = if self.projection.is_active() { self.tilt() } else { 0. };
+        let pitch = if !view.tiled && self.projection.is_active() { self.pitch } else { 0. };
         Some(ScreenCamera { view, projection, pitch })
     }
 }
@@ -166,7 +166,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "gpu-prototype")]
     #[test]
     fn a_tilted_camera_finds_the_ground_again() {
         let view = View { center: [139.5, 35.5], zoom: 3.0, bearing: 37.0, ..View::tile(0, 0, 0, 512) };
@@ -174,13 +173,27 @@ mod tests {
             let style = format!(r#"{{"version":8,"projection":{{"type":"{projection}"}},"sources":{{}},"layers":[]}}"#);
             let mut r = Renderer::new(&style, View { tiled: false, ..view }).unwrap();
             let flat = r.screen_camera().unwrap().project([150., 45.]).unwrap();
-            r.set_gpu_pitch(50.);
+            assert!(r.set_pitch(50.));
             let camera = r.screen_camera().unwrap();
             assert_eq!(camera.projection == ScreenProjection::Mercator, projection == "mercator");
             close(camera.project(view.center).unwrap(), [256.; 2]);
             let tilted = camera.project([150., 45.]).unwrap();
             assert!((tilted[1] - flat[1]).abs() > 5., "{tilted:?} vs {flat:?}");
             close(camera.unproject(tilted).unwrap(), [150., 45.]);
+            #[cfg(feature = "gpu-prototype")]
+            {
+                assert!(r.set_gpu_pitch(30.));
+                assert!(r.set_gpu_pitch(50.));
+                close(r.screen_camera().unwrap().project([150., 45.]).unwrap(), tilted);
+            }
+            r.set_view(View { tiled: true, ..view });
+            let tile = r.screen_camera().unwrap();
+            assert_eq!(tile.pitch, 0.);
+            close(tile.project([150., 45.]).unwrap(), flat);
+            r.set_view(View { tiled: false, ..view });
+            close(r.screen_camera().unwrap().project([150., 45.]).unwrap(), tilted);
+            assert!(r.set_pitch(0.));
+            close(r.screen_camera().unwrap().project([150., 45.]).unwrap(), flat);
         }
     }
 

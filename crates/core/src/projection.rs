@@ -83,6 +83,13 @@ impl Projection {
         Some(([t.sin, t.cos], [t.sin / t.far, (t.near + t.cos) / t.far], t.far))
     }
 
+    /// The center of a globe's view in degrees.
+    #[cfg(feature = "cpu-extrusion")]
+    pub(crate) fn globe_center(&self) -> Option<[f64; 2]> {
+        let Method::Globe(g) = &self.0 else { return None };
+        Some([g.lon_0, g.lat_0])
+    }
+
     /// Degrees → CRS units.
     pub fn forward(&self, lng: f64, lat: f64) -> [f64; 2] {
         match &self.0 {
@@ -666,7 +673,7 @@ struct Globe {
     world_size: f64,
     center_my: f64,
     globeness: f64,
-    /// Only the WebGPU prototype tilts the camera. `horizon_z` is then compared with `Tilt::facing`.
+    /// `horizon_z` is then compared with `Tilt::facing`.
     tilt: Option<Tilt>,
 }
 
