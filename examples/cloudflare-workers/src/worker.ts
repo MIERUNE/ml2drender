@@ -4,7 +4,10 @@ import { type Documents, expiry, remember } from './documents.ts';
 import { HttpError, parse } from './request.ts';
 
 type Span = [name: string, offset: number, duration: number];
-export interface Metrics { record(name: string, start: number): void }
+export interface Metrics {
+  record(name: string, start: number, end?: number): void;
+  encodeStart?: number;
+}
 interface Local {
   origin: string;
   observe(renderer: MapRenderer): WebAssembly.Memory;
@@ -49,8 +52,8 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
     const trace: Span[] = [];
     const timing: string[] = [];
     const metrics: Metrics = {
-      record(name, since) {
-        const ms = performance.now() - since;
+      record(name, since, end = performance.now()) {
+        const ms = end - since;
         if (opts.trace && trace.length < 96) trace.push([name, +(since - start).toFixed(3), +ms.toFixed(3)]);
         if (local && ['init','render','encode'].includes(name)) timing.push(name + ';dur=' + ms.toFixed(2));
       },
@@ -124,7 +127,9 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
     const init = performance.now();
     renderer = await MapRenderer.init(style, {
       wasm, imageDecoder: 'wasm', overlapGlyphs: opts.overlap,
-      cache: { ttlMs: 0, shared, reuseStyle: isTile && !!shared, reuseSprites: isTile },
+      // Shared styles are keyed by the JSON we just fetched. A static
+      // request can still supply different sprite pixels at the same URL.
+      cache: { ttlMs: 0, shared, reuseSprites: isTile },
       loadResource(raw, signal) {
         const path = new URL(raw).pathname;
         const kind = tileJSON.has(raw) ? 'TileJSON' : path.includes('/fonts/') ? 'glyphs' : path.includes('/sprites/') ? 'sprite'
@@ -152,15 +157,17 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
     });
     metrics.record('init', init);
     const memory = local?.observe(renderer);
-    const draw = () => 'z' in opts.view ? renderer!.renderTile(opts.view, { signal: request.signal })
-      : renderer!.renderView(opts.view, { signal: request.signal });
+    // Only the finished file needs to cross the Wasm boundary.
+    const draw = () => renderer!.renderEncoded(opts.view, opts.webp ? 'webp' : 'png', { signal: request.signal });
     const render = performance.now();
-    const image = await (local ? local.current.run(metrics, draw) : draw());
-    metrics.record('render', render);
+    const output = await (local ? local.current.run(metrics, draw) : draw());
     request.signal.throwIfAborted();
-    const encode = performance.now();
-    const output = await (opts.webp ? image.toWebp() : image.toPng());
-    metrics.record('encode', encode);
+    if (metrics.encodeStart !== undefined) {
+      metrics.record('render', render, metrics.encodeStart);
+      metrics.record('encode', metrics.encodeStart);
+    } else {
+      metrics.record('render_encoded', render);
+    }
     if (documents) for (const [raw, entry] of pending) remember(documents, raw, entry);
     timing.push('upstream_sum;dur=' + io.toFixed(2), 'total;dur=' + (performance.now() - start).toFixed(2));
     const headers = new Headers({

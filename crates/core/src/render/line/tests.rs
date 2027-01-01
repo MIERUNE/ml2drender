@@ -199,6 +199,42 @@ fn degenerate_paths_do_not_poison_line_distances() {
 }
 
 #[test]
+fn walked_distances_match_the_tessellated_strip() {
+    let mut seed = 7u32;
+    let mut random = move |n: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) % n
+    };
+    let (mut restarts, mut extra) = (0, 0);
+    for round in 0..4000 {
+        let polygon = round % 3 == 0;
+        let size = [4, 40, 600, 4096, 40_000][round % 5];
+        let mut path: Vec<P> = (0..2 + random(9)).map(|_| [random(size) as f64, random(size) as f64]).collect();
+        if random(3) == 0 {
+            let p = path[1];
+            path.insert(1, p);
+        }
+        if polygon {
+            path.push(path[0]);
+        }
+        let overscaling = [1.0, 2.0, 16.0, 32.0][random(4) as usize];
+        let (join, cap) = (["miter", "bevel", "round"][random(3) as usize], ["butt", "round"][random(2) as usize]);
+        let mut b = Builder::default();
+        b.add_line(&path, polygon, join, cap, 2.0, 1.05, overscaling);
+        let slice = b.as_slice();
+        let mut expected: Vec<_> = (0..b.vertices.len()).map(|i| (b.vertices[i].pos, slice.linesofar(i))).collect();
+        expected.dedup();
+        let mut actual = Vec::new();
+        tessellate::walk_distances(&path, polygon, overscaling, |p, distance| actual.push((p, distance)));
+        actual.dedup();
+        assert_eq!(actual, expected, "{path:?} {polygon} {join} {cap} {overscaling}");
+        restarts += actual.windows(2).filter(|w| w[1].1 < w[0].1).count();
+        extra += usize::from(actual.len() > path.len());
+    }
+    assert!(restarts > 100 && extra > 100, "{restarts} {extra}");
+}
+
+#[test]
 fn large_line_metrics_linesofar_spills_to_exact_f64_table() {
     let mut b = Builder::default();
     // First path has small inline distances; second spills past the 29-bit inline half-distance.

@@ -46,19 +46,52 @@ test('pending views reuse cached parents and children, then converge without ext
   }
 });
 
-test('failed background loads reject the next view and allow retry', async () => {
-  const ready = Promise.withResolvers<void>();
-  let attempts = 0;
-  const r = await MapRenderer.init(style, {
-    wasm, onInvalidate: ready.resolve,
-    loadResource: async () => { if (!attempts++) throw new Error('offline'); return null; },
+for (const handled of [true, false]) {
+  test(`failed background loads are retried with growing delays ${handled ? 'after onError' : 'after rejecting a view'}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const turn = () => new Promise(resolve => setImmediate(resolve));
+    let time = 0, requests = 0, dirty = false, online = false;
+    const errors: unknown[] = [];
+    const r = await MapRenderer.init(style, {
+      wasm, cache: { clock: () => time }, onInvalidate: () => { dirty = true; },
+      onError: handled ? error => errors.push(error) : undefined,
+      loadResource: async () => { requests++; if (!online) throw new Error('offline'); return null; },
+    });
+    // A host that draws whenever it is told to, as a map does.
+    const settle = async () => {
+      for (let i = 0; i < 20; i++) {
+        await turn();
+        if (!dirty) continue;
+        dirty = false;
+        await r.renderView(view).catch(error => { assert.ok(!handled); errors.push(error); });
+      }
+      assert.equal(dirty, false, 'redraws must stop until the next retry');
+    };
+    const advance = async (ms: number) => { time += ms; t.mock.timers.tick(ms); await settle(); };
+    try {
+      await r.renderView(view);
+      await settle();
+      assert.equal(requests, 1);
+      // Nothing but the renderer asks for these redraws.
+      for (const [wait, total] of [[999, 1], [1, 2], [1999, 2], [1, 3], [3999, 3]]) {
+        await advance(wait);
+        assert.equal(requests, total, `at ${time}`);
+      }
+      assert.equal(errors.length, 3);
+      assert.match(String(errors[0]), /offline/);
+      assert.equal(r.isLoading, true);
+      online = true;
+      await advance(1);
+      // The tile is missing, so its parent is requested too.
+      assert.equal(requests, 5);
+      assert.equal(r.isLoading, false);
+      await advance(60_000);
+      assert.equal(requests, 5);
+    } finally {
+      r.dispose();
+    }
   });
-  await r.renderView(view);
-  await ready.promise;
-  await assert.rejects(r.renderView(view), /offline/);
-  await r.renderView(view);
-  assert.equal(attempts, 2);
-});
+}
 
 test('child raster tiles crossfade over cached parents independently of symbolFadeDuration', async t => {
   let now = 0;
