@@ -739,6 +739,26 @@ test('buildings that a pan or a zoom keeps look like new ones', async t => {
   }
 });
 
+test('patterned buildings match the CPU and level terrain, and edits send only what changed', async t => {
+  const states = await run('patternedBuildings');
+  for (const { images, ...state } of states) {
+    t.diagnostic(JSON.stringify(state));
+    const { name } = state;
+    assert.equal(state.skipped, '[]');
+    assert.equal(state.anew, 0, 'a new renderer shows something else');
+    assert.equal(state.wrong, 0, 'hits differ');
+    assert.ok(state.hit > 50);
+    assert.ok(state.onGround < 50, `${state.onGround} pixels differ on level terrain`);
+    if (name !== 'no pattern') assert.ok(state.textured > 50000, 'the pattern shows');
+    // At higher zooms, a building that reaches beyond the buffer of its tiles has the seams of other tiles than on the CPU.
+    // The gradient is that of plain buildings.
+    if (!['a whole zoom', 'dense pixels', 'a gradient'].includes(name)) assert.ok(state.cpu < 900, `${state.cpu} pixels differ from the CPU`);
+    if (['again', 'a pan', 'a translation', 'wall shade', 'walls in the dark', 'a gradient'].includes(name)) assert.equal(state.uploaded, 0);
+    if (['an image', 'a height'].includes(name)) assert.ok(state.uploaded < state.whole / 5, `${state.uploaded} of ${state.whole} bytes`);
+    if (['an image', 'a height', 'a missing image', 'an image again', 'a translation', 'an opacity', 'a pattern', 'walls in the dark', 'a gradient'].includes(name)) assert.ok(state.changed > 1000);
+  }
+});
+
 test('the building demo changes height and opacity', async () => {
   const demo = await browser.newPage();
   demo.on('pageerror', error => errors.push(String(error)));

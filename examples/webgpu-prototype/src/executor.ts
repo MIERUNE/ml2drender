@@ -57,6 +57,8 @@ interface Header {
     /** View-relative Mercator origin and sample offsets in device pixels. */
     /** The premultiplied color of a ground without paint, from the background of a style. */
     base?: number[] | null;
+    /** Of buildings: the mesh with a record for each face, and the numbers of PatternView in crates/core/src/render/fill/extrusion.rs. */
+    pattern?: { mesh: number; corner: number[]; along: number; rise: number };
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
     /** The cosine and the sine of the angle by which the tile is turned. */
     turn?: [number, number];
@@ -141,7 +143,7 @@ interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; 
 /** What repeats. That of a fill or a background has an offset, and that of a line the lengths in repeats.ts. */
 interface Repeat { along: number; offset?: [number, number, number, number]; outlined?: boolean;
   shift?: number; soft?: number; dash?: [number, number, number] | null; gradient?: [number, number, number] | null }
-interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind | 'faces', GPUBindGroup>>; indexFormat?: GPUIndexFormat; modes?: number[]; packed?: boolean[] }
+interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind | 'faces' | 'patterns', GPUBindGroup>>; texels?: GPUBuffer; indexFormat?: GPUIndexFormat; modes?: number[]; packed?: boolean[] }
 
 const SINES = `
 /** sin and sinh. Those of a GPU can lose most digits of a small angle, which moves what is in a tile by a pixel. */
@@ -573,7 +575,9 @@ const PLANE = TERRAIN + SHADE_SURFACE + DEPTH + `
   return surfacePosition(p, word);
 }
 `;
-const BUILDING = SURFACE + DEPTH + `
+/** With a pattern, the light alone multiplies the image, as on the CPU, and the color only gives the opacity. */
+const building = (patterned: boolean, onRoof = patterned ? ', imageOf(patterns[face]), onRoof(patterns[face], p.xy)' : '',
+  onWall = patterned ? ', imageOf(patterns[face]), onWall(patterns[face], i == 1u || i == 2u || i == 4u, bitcast<f32>(c.w) + p.z - bitcast<f32>(a.z))' : '') => SURFACE + DEPTH + (patterned ? repeats.onBuildings(3) : '') + `
 @group(1) @binding(0) var<storage> faces: array<array<vec4u, 3>>;
 @group(2) @binding(0) var casterHeight: texture_2d<f32>;
 struct BuildingOut {
@@ -582,7 +586,9 @@ struct BuildingOut {
   @location(1) @interpolate(flat) baseColor: vec4f,
   @location(2) @interpolate(flat) flatInfo: vec4f,
   @location(3) @interpolate(perspective) vary: vec4f,
-  @location(4) receiver: vec3f,
+  @location(4) receiver: vec3f,${patterned ? `
+  @location(5) @interpolate(flat) image: vec4f,
+  @location(6) place: vec2f,` : ''}
 }
 fn unpackS10(bits: u32) -> f32 { return (f32(bits & 1023u) - 511.0) / 511.0; }
 fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
@@ -630,7 +636,7 @@ fn buildingVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
     receiver = vec3f(xy + h * view.shadowRay.xy, h);
   }
   if (view.wallParams.z == 0.0) {
-    return BuildingOut(surf.pos, surf.color, vec4f(0.0), vec4f(0.0), vec4f(0.0), receiver);
+    return BuildingOut(surf.pos, surf.color, vec4f(0.0), vec4f(0.0), vec4f(0.0), receiver${onRoof});
   }
   let baseColor = unpack4x8unorm(a.w);
   if (isWall) {
@@ -639,12 +645,12 @@ fn buildingVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
     let wn = select(vec2f(0.0, 1.0), vec2f(d.y, -d.x) / len, len > 0.0);
     let above = p.z - bitcast<f32>(a.z);
     let wallH = bitcast<f32>(b.w);
-    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(wn, 0.0, 2.0), vec4f(above, wallH, 0.0, 0.0), receiver);
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(wn, 0.0, 2.0), vec4f(above, wallH, 0.0, 0.0), receiver${onWall});
   }
   let curved = (c.w >> 30u) != 0u;
   let n0 = unpackNormal(vec2f(unpackS10(b.w), unpackS10(b.w >> 10u)));
   if (!curved) {
-    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(n0, 0.0), vec4f(0.0), receiver);
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(n0, 0.0), vec4f(0.0), receiver${onRoof});
   }
   var vn = n0;
   if (i == 1u) {
@@ -652,7 +658,7 @@ fn buildingVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
   } else if (i >= 2u) {
     vn = unpackNormal(vec2f(unpackS10(c.w >> 8u), unpackS10(c.w >> 18u)));
   }
-  return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(0.0, 0.0, 0.0, 1.0), vec4f(vn, 0.0), receiver);
+  return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(0.0, 0.0, 0.0, 1.0), vec4f(vn, 0.0), receiver${onRoof});
 }
 @fragment fn fs(in: BuildingOut) -> @location(0) vec4f {
   var sun = 1.;
@@ -690,19 +696,26 @@ fn buildingVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
       ao = view.lightAmbient.w * max(1.0 - above / view.lightDirect.w, 0.0);
     }
   }
-  // Match CPU surface shading. AO dims the ambient contribution and a
-  // shadow attenuates only the direct component, after clamping incidence.
   let intensity = view.lightDir.w;
   let facing = clamp(dot(n, view.lightDir.xyz), 0., 1.);
+  let minimum = select(0.3 * (vec3f(1.) - view.lightDirect.xyz), vec3f(0.), view.wallParams.x > 0.);
+  ${patterned ? `
+  let lit = (1. - intensity) * (1. - ao) + (max(0.5 + intensity, 1.) - (1. - intensity)) * facing * sun;
+  let ink = cell(in.image, in.place);
+  return vec4f(ink.rgb * clamp(view.lightDirect.xyz * lit * grad, minimum, vec3f(1.)), ink.a) * in.baseColor.a;
+}` : `
+  // Match CPU surface shading. AO dims the ambient contribution and a
+  // shadow attenuates only the direct component, after clamping incidence.
   let luminance = dot(in.baseColor.rgb, vec3f(0.2126, 0.7152, 0.0722));
   let peak = max(1. - luminance + intensity, 1.);
   let direct = (peak - (1. - intensity)) * facing * sun;
   let light = view.lightAmbient.xyz * (1. - ao) + view.lightDirect.xyz * direct;
-  let minimum = select(0.3 * (vec3f(1.) - view.lightDirect.xyz), vec3f(0.), view.wallParams.x > 0.);
   let rgb = clamp((in.baseColor.rgb + vec3f(0.03)) * light * grad, minimum, vec3f(1.)) * in.baseColor.a;
   return vec4f(rgb, in.baseColor.a);
-}
+}`}
 `;
+const BUILDING = building(false);
+const PATTERNED_BUILDING = building(true);
 
 // GlobeCamera::raise and ExtrusionLight::uniforms, so that neither the camera nor the light changes a vertex.
 const GLOBE_BUILDING = `${PLACE}
@@ -1278,6 +1291,9 @@ export class Executor {
   #farSides?: GPUTexture;
   readonly #farSidesLayout: GPUBindGroupLayout;
   readonly #facesLayout: GPUBindGroupLayout;
+  readonly #patternsLayout: GPUBindGroupLayout;
+  readonly #patternedPipeline: (samples: 1 | 4) => GPURenderPipeline;
+  readonly #patterned: Partial<Record<1 | 4, GPURenderPipeline>> = {};
   readonly #farSidesPipeline: (globe: boolean) => GPURenderPipeline;
   readonly #farSidesPipelines: GPURenderPipeline[] = [];
   readonly #hidingPipeline: (kind: 'label' | 'point' | 'circle') => GPURenderPipeline;
@@ -1368,6 +1384,10 @@ export class Executor {
     this.#nearestSampler = device.createSampler({ minFilter: 'nearest', magFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#linearSampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.#noDarkness = device.createTexture({ size: [1, 1], format: 'r8unorm', usage: GPUTextureUsage.TEXTURE_BINDING }).createView();
+    const patterns = this.#patternsLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+    ] });
     const shadowLayout = device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
     ] });
@@ -1386,10 +1406,12 @@ export class Executor {
       ] }));
       if (storages) groups.push(layout(...storage));
       if (sheet) groups.push(layout(...Array.from({ length: sheet }, () => readOnly)));
-      const separateDepth = code === BUILDING || code === PLANE;
+      const flatBuilding = code === BUILDING || code === PATTERNED_BUILDING;
+      const separateDepth = flatBuilding || code === PLANE;
       const depthOnly = separateDepth && mode === 'depth';
-      if (code === BUILDING) groups.push(faces);
-      if (code === BUILDING && !depthOnly) groups.push(shadowLayout);
+      if (flatBuilding) groups.push(faces);
+      if (flatBuilding && !depthOnly) groups.push(shadowLayout);
+      if (code === PATTERNED_BUILDING) groups.push(patterns);
       if (distances) groups.push(device.createBindGroupLayout({ entries: [
         ...[0, 1].map(binding => ({ binding, visibility: GPUShaderStage.VERTEX, buffer: readOnly })),
         { binding: 2, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'depth', multisampled: distances === 4 } },
@@ -1413,7 +1435,7 @@ export class Executor {
           }] : [],
         },
         multisample: { count },
-        depthStencil: code === BUILDING || code === GLOBE_BUILDING || code === PLANE || code === DRAPE || code === GLOBE_TERRAIN ? {
+        depthStencil: flatBuilding || code === GLOBE_BUILDING || code === PLANE || code === DRAPE || code === GLOBE_TERRAIN ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
           depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal',
           stencilReadMask: stencilMask, stencilWriteMask: stencilMask, stencilFront: stencil, stencilBack: stencil,
@@ -1484,6 +1506,8 @@ export class Executor {
       return [pipeline(code, 0, vertex, {}, { mode: 'depth', count, stencilMask: 0 }),
         pipeline(code, 0, vertex, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 })];
     };
+    this.#patternedPipeline = count => this.#patterned[count] ??=
+      pipeline(PATTERNED_BUILDING, 0, [], { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 });
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
     const heat = (code: string, layouts: GPUBindGroupLayout[], arrayStride: number, attributes: GPUVertexAttribute[]) => {
@@ -1862,6 +1886,11 @@ export class Executor {
       if (kind === 'extrusion' && ray) {
         data.set(ray, at + 60);
         if (d.heights) data[at + 63] = 1 / d.heights[1];
+      }
+      if (d.pattern) {
+        data.set(d.pattern.corner, at + 16);
+        data[at + 20] = d.pattern.along;
+        data[at + 21] = d.pattern.rise;
       }
       if (d.ao) {
         data[at + 12] = d.shadow!;
@@ -2286,7 +2315,9 @@ export class Executor {
         const far = draws[j - 1]?.kind === 'terrain';
         if (d.bent) surfaceState.bind(2, bentBind ??= this.#device.createBindGroup({ layout: this.#bentPipeline(samples, 'opaque', false).getBindGroupLayout(2),
           entries: [{ binding: 0, resource: { buffer: this.#bent! } }] }));
-        const pipeline = d.bent ? this.#bentPipeline(samples, step === 0 ? 'depth' : opaque(d) ? 'opaque' : 'shade', far) : own ?? (this.#building[`${samples}/${!!d.globe}`] ??= this.#buildingPipelines(samples, !!d.globe))[step]!;
+        // The prepass is that of plain buildings.
+        const pattern = step === 0 ? undefined : d.pattern;
+        const pipeline = pattern ? this.#patternedPipeline(samples) : d.bent ? this.#bentPipeline(samples, step === 0 ? 'depth' : opaque(d) ? 'opaque' : 'shade', far) : own ?? (this.#building[`${samples}/${!!d.globe}`] ??= this.#buildingPipelines(samples, !!d.globe))[step]!;
         surfaceState.pipeline(pipeline);
         if (step !== 0 && !own && !d.globe && !d.bent) {
           shadowBind ??= this.#device.createBindGroup({ layout: pipeline.getBindGroupLayout(2),
@@ -2298,6 +2329,7 @@ export class Executor {
         this.#bindView(scene, views.bind, j);
         if (d.kind === 'extrusion' && !d.globe) {
           surfaceState.bind(1, this.#faces(mesh));
+          if (pattern) surfaceState.bind(3, this.#patterns(this.#meshes.get(pattern.mesh)!, d.sheet!));
           scene.draw(d.pieces[0]![1] * 2);
           return;
         }
@@ -2410,6 +2442,17 @@ export class Executor {
 
   #faces({ buffers, binds }: Mesh) {
     return binds.faces ??= this.#device.createBindGroup({ layout: this.#facesLayout, entries: [{ binding: 0, resource: { buffer: buffers.vertex! } }] });
+  }
+
+  /** The records of a tile, and the pixels of the sheet, whose buffer a larger one can replace. */
+  #patterns(mesh: Mesh, sheet: number) {
+    const texels = this.#meshes.get(sheet)!.buffers.texels!;
+    if (mesh.texels !== texels) {
+      mesh.texels = texels;
+      mesh.binds.patterns = this.#device.createBindGroup({ layout: this.#patternsLayout,
+        entries: [mesh.buffers.vertex!, texels].map((buffer, binding) => ({ binding, resource: { buffer } })) });
+    }
+    return mesh.binds.patterns!;
   }
 
   #buffer(size: number, usage: number) {

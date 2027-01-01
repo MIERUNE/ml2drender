@@ -21,7 +21,8 @@ use crate::render::light::Occlusion;
 use std::{ops::Range, sync::Arc};
 type Vertex = [f64; 3];
 
-use super::buildings::{clip_roof, clip_wall};
+use super::buildings::{clip_roof, clip_wall, on_boundary};
+use crate::render::gpu::Shared;
 
 fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
     if a[2] == b[2] && a[2] == c[2] {
@@ -39,10 +40,11 @@ fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
 
 // A tile revision fixes the feature inputs. Host state and paint transitions
 // can change on every frame, including frames on an unchanged camera.
+// The caller compares the images.
 fn reusable_styles(old: &ex::style::Layer, layer: &Layer, flat: bool) -> bool {
     use ex::analysis::Dependencies as D;
     let fixed = D::FEATURE_PROPERTIES | D::FEATURE_ID | D::GEOMETRY_TYPE | D::GEOMETRY | D::ZOOM;
-    let same = |a: &ex::PropertyValue, b: &ex::PropertyValue| {
+    let same = |a: &ex::PropertyValue, b: &ex::PropertyValue, fixed: D| {
         fixed.contains(a.dependencies())
             && (std::ptr::eq(a, b)
                 || a.as_literal().zip(b.as_literal()).is_some_and(|(x, y)| x.cache_eq(y))
@@ -55,12 +57,14 @@ fn reusable_styles(old: &ex::style::Layer, layer: &Layer, flat: bool) -> bool {
         Paint::FillExtrusionColor,
         Paint::FillExtrusionRoofColor,
         Paint::FillExtrusionRoofHeight,
+        Paint::FillExtrusionPattern,
     ]
     .into_iter()
     .all(|k| {
+        let fixed = if k == Paint::FillExtrusionPattern { fixed | D::AVAILABLE_IMAGES } else { fixed };
         (flat && k == Paint::FillExtrusionRoofHeight)
             || (old.paint_properties().is_set(k) == layer.paint_properties().is_set(k)
-                && same(old.paint(k), layer.paint(k)))
+                && same(old.paint(k), layer.paint(k), fixed))
     }) && {
         // A direction edit can recompile an unchanged shape expression.
         // All other layout edits invalidate the bucket (sync_affected_layers).
@@ -70,7 +74,7 @@ fn reusable_styles(old: &ex::style::Layer, layer: &Layer, flat: bool) -> bool {
         fixed.contains(layer.layout(shape).dependencies())
             && (flat
                 || (old.layout_properties().is_set(direction) == layer.layout_properties().is_set(direction)
-                    && same(old.layout(direction), layer.layout(direction))))
+                    && same(old.layout(direction), layer.layout(direction), fixed)))
     }
 }
 
@@ -138,6 +142,28 @@ struct Style {
     shape: RoofShape,
     direction: Option<f64>,
     rise: Option<f64>,
+    image: Option<Image>,
+}
+
+/// The pattern of a building: its place in the sheet, its width + 4096 * its height, and the bits of its pixel ratio.
+type Image = [u32; 3];
+
+/// How a tile places its patterns, for the shader.
+pub(crate) struct PatternView {
+    /// `TilePattern::corner`.
+    pub(crate) corner: [f32; 4],
+    /// Pattern pixels for each unit of the tile.
+    pub(crate) along: f64,
+    /// Units of the tile for each meter up a wall, as in `extrusion::Pattern`.
+    pub(crate) rise: f64,
+}
+
+impl PatternView {
+    fn new(ctx: &Ctx, tile: &RenderTile) -> Self {
+        let grid = pattern::TilePattern::new(ctx, tile);
+        let rise = -((1u64 << tile.canonical.z) as f64) / (512. * 8.);
+        Self { corner: grid.corner(), along: grid.tile_ratio, rise }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -167,10 +193,16 @@ struct Pick {
 pub(crate) struct ExtrusionMesh {
     inputs: Inputs,
     evaluated: Option<(ex::style::Layer, f64)>,
+    /// `Shared::places`, if the layer has a pattern.
+    places: std::cell::Cell<Option<[u64; 2]>>,
     picks: Vec<Pick>,
     query: Option<Arc<BuildingTile>>,
     pub(crate) rows: Surface,
     pub(crate) effects: Surface,
+    /// One record for each three rows of a layer with a pattern: its `Image`, and how far along the ring the two
+    /// ends of a wall are, in halves of a unit. Bits 24 and 25 of the size tell that the pattern of a wall goes
+    /// on from the tile to the left or above.
+    pub(crate) patterns: Surface,
     pub(crate) contacts: usize,
 }
 
@@ -181,10 +213,25 @@ impl ExtrusionMesh {
     }
 }
 
-type TileMesh = (RenderTile, Tilt, Rc<ExtrusionMesh>, [Option<SurfacePatch>; 2]);
+pub(crate) struct TileMesh {
+    pub(crate) tile: RenderTile,
+    pub(crate) tilt: Tilt,
+    pub(crate) mesh: Rc<ExtrusionMesh>,
+    /// What changed in the rows, the effects and the patterns.
+    pub(crate) patches: [Option<SurfacePatch>; 3],
+    pub(crate) pattern: Option<PatternView>,
+}
 
 /// `None` if the building does not show.
-fn style_of(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, bucket: &FillBucket, group: usize) -> Option<Style> {
+/// `shared` gives the images of a layer with a pattern.
+fn style_of(
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    bucket: &FillBucket,
+    group: usize,
+    shared: Option<&Shared>,
+) -> Option<Style> {
     let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
     let has_rise = layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight);
     let has_dir = layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection);
@@ -201,6 +248,19 @@ fn style_of(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, bucket: &FillBucket, gr
     if !height.is_finite() || opacity == 0. {
         return None;
     }
+    let image = match shared {
+        Some(shared) => {
+            let pattern = layer.paint(Paint::FillExtrusionPattern);
+            let name = ctx.eval_paint(layer, pattern, Some(feature), &tf.tile, ctx.transform.zoom.floor());
+            let [at, size, ratio, _] = shared.image(ctx, &name, 1., 0.);
+            // Like on the CPU, a building without its image is not there.
+            if size == 0. {
+                return None;
+            }
+            Some([at as u32, size as u32, ratio.abs().to_bits()])
+        }
+        None => None,
+    };
     let shape = layout(Layout::FillExtrusionRoofShape);
     let shape = RoofShape::parse(shape.as_str());
     let direction =
@@ -215,7 +275,7 @@ fn style_of(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, bucket: &FillBucket, gr
     };
     let wall = tint(&paint(Paint::FillExtrusionColor));
     let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
-    Some(Style { group, height, base, opacity, wall, roof, shape, direction, rise })
+    Some(Style { group, height, base, opacity, wall, roof, shape, direction, rise, image })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,6 +288,7 @@ pub(crate) fn gpu_extrusions(
     previous_ground: Option<&GroundChange>,
     light: &ExtrusionLight,
     reuse_styles: bool,
+    shared: Option<&Shared>,
     mut previous: impl FnMut(&RenderTile) -> Option<Rc<ExtrusionMesh>>,
     mut index: Option<&mut FeatureIndex>,
 ) -> Result<(Vec<TileMesh>, [f64; 2], [f64; 3]), Error> {
@@ -236,9 +297,12 @@ pub(crate) fn gpu_extrusions(
     if t.identity {
         return Err(unsupported("extrusions outside Mercator"));
     }
-    if layer.paint_properties().is_set(Paint::FillExtrusionPattern) {
+    let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
+    if patterned && (shared.is_none() || camera.tiled) {
         return Err(unsupported("extrusion pattern"));
     }
+    let shared = shared.filter(|_| patterned);
+    let places = shared.map(|shared| shared.places(ctx));
 
     let gradient = ctx.paint(layer, Paint::FillExtrusionVerticalGradient, None, &dummy_tile()).is_truthy();
     let walls = Occlusion::walls(layer, ctx);
@@ -252,16 +316,17 @@ pub(crate) fn gpu_extrusions(
     let contacts = ground.intensity > 0. && ground.radius > 0.;
     // The frame tracks zoom, bearing and state. A bucket revision covers feature
     // inputs, and the tile key includes the overscaled zoom used for layout.
-    let untracked = Dependencies::AVAILABLE_IMAGES
-        | Dependencies::SUPPORTED_SCRIPT
-        | Dependencies::DISTANCE_FROM_CAMERA
-        | Dependencies::PITCH;
+    let untracked = Dependencies::SUPPORTED_SCRIPT | Dependencies::DISTANCE_FROM_CAMERA | Dependencies::PITCH;
+    // `places` tracks the images of a pattern.
+    let pattern = layer.paint(Paint::FillExtrusionPattern);
+    let untracked_by =
+        |p| if std::ptr::eq(p, pattern) { untracked } else { untracked | Dependencies::AVAILABLE_IMAGES };
     let reuse_styles = reuse_styles
         && !layer
             .layout_properties()
             .values()
             .chain(layer.paint_properties().values())
-            .any(|p| p.dependencies().intersects(untracked));
+            .any(|p| p.dependencies().intersects(untracked_by(p)));
     let mut shaper = super::gpu::Shaper::default();
     let mut scenes = Vec::with_capacity(tiles.len());
     if let Some(idx) = &mut index {
@@ -272,7 +337,7 @@ pub(crate) fn gpu_extrusions(
     for tf in tiles {
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
         let mut old = previous(&tf.tile).filter(|mesh| !camera.tiled && mesh.query.is_some() == queries);
-        let dirty = old.as_ref().and_then(|mesh| {
+        let dirty = old.as_ref().filter(|mesh| mesh.places.get() == places).and_then(|mesh| {
             // State-dependent expressions can be reused across a pan, but
             // a new bucket revision requires checking their dependencies.
             if reuse_styles && mesh.inputs.tile.revision == bucket.edits.log.now() {
@@ -297,7 +362,11 @@ pub(crate) fn gpu_extrusions(
             };
             (styles, groups.as_slice())
         });
-        let styles = Styles::evaluate(bucket.groups.len(), prior, |group| style_of(layer, ctx, tf, &bucket, group));
+        let styles =
+            Styles::evaluate(bucket.groups.len(), prior, |group| style_of(layer, ctx, tf, &bucket, group, shared));
+        if shared.is_some_and(Shared::is_full) {
+            return Err(unsupported("too many patterns"));
+        }
         let rounded =
             rounding.filter(|_| styles.flat > 0).map(|radius| fill_bucket_for_tile(layer, ctx, tf, Some(radius)));
         let tile = TileInput {
@@ -309,7 +378,7 @@ pub(crate) fn gpu_extrusions(
         let inputs = Inputs { shadows, contacts, tile };
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
         let tilt = camera.tilt(&tf.tile, translate);
-        let mut patches = [None, None];
+        let mut patches = [None, None, None];
         let same_inputs = old.as_ref().is_some_and(|m| m.inputs == inputs);
         let dirty = match (same_inputs, previous_ground) {
             (true, None) => Some(Vec::new()),
@@ -353,10 +422,12 @@ pub(crate) fn gpu_extrusions(
             mesh.evaluated = settled.then(|| (layer.spec.clone(), t.zoom));
             Rc::new(mesh)
         };
+        mesh.places.set(places);
         if let (Some(idx), Some(query)) = (&mut index, &mesh.query) {
             idx.buildings(&mesh.rows, query, (!camera.tiled).then_some(tilt));
         }
-        scenes.push((tf.tile, tilt, mesh, patches));
+        let pattern = patterned.then(|| PatternView::new(ctx, &tf.tile));
+        scenes.push(TileMesh { tile: tf.tile, tilt, mesh, patches, pattern });
     }
     Ok((scenes, [ground.intensity, ground.radius], wall_style))
 }
@@ -413,7 +484,7 @@ fn patch_mesh(
     rounded: Option<&FillBucket>,
     mut dirty: Vec<usize>,
     build: &mut impl FnMut(Inputs) -> ExtrusionMesh,
-) -> Option<(ExtrusionMesh, [SurfacePatch; 2], Vec<usize>)> {
+) -> Option<(ExtrusionMesh, [SurfacePatch; 3], Vec<usize>)> {
     let prior = &old.inputs;
     if prior.shadows != inputs.shadows
         || prior.contacts != inputs.contacts
@@ -459,11 +530,18 @@ fn patch_mesh(
     let mut effects = old.effects.as_ref().clone();
     let mut faces = SurfacePatch::new(&old.rows);
     let mut mask = SurfacePatch::new(&old.effects);
+    let mut patterns = old.patterns.as_ref().clone();
+    let mut textures = SurfacePatch::new(&old.patterns);
     for (&slot, p) in slots.iter().zip(part.picks) {
         let dest = &mut picks[slot];
         dest.extent = p.extent;
         rows.replace(&dest.range, part.rows.section(&p.range));
         faces.ranges.push(dest.range.clone());
+        if !patterns.is_empty() {
+            let [to, from] = [&dest.range, &p.range].map(|r| r.start / 3..r.end / 3);
+            patterns.replace(&to, part.patterns.section(&from));
+            textures.ranges.push(to);
+        }
         for (to, from) in [(&dest.shadows, p.shadows), (&dest.contacts, p.contacts)] {
             effects.replace(to, part.effects.section(&from));
             mask.ranges.push(to.clone());
@@ -473,8 +551,9 @@ fn patch_mesh(
     part.picks = picks;
     part.rows = rows.finish();
     part.effects = effects.finish();
+    part.patterns = patterns.finish();
     part.contacts = old.contacts;
-    Some((part, [faces, mask], slots))
+    Some((part, [faces, mask, textures], slots))
 }
 
 fn pack_rgba(rgb: [f32; 3], alpha: f32) -> u32 {
@@ -512,8 +591,11 @@ fn build_mesh(
     let Inputs { shadows, contacts, .. } = inputs;
     let mut effects = Effects::default();
     let mut rows = Vec::new();
+    let mut patterns = Vec::new();
     let mut picks = Vec::new();
-    for &Style { group, height, base, opacity, wall, roof, shape, direction, rise } in inputs.tile.styles.rows.iter() {
+    for &Style { group, height, base, opacity, wall, roof, shape, direction, rise, image } in
+        inputs.tile.styles.rows.iter()
+    {
         let bucket = if shape == RoofShape::Flat { rounded.unwrap_or(bucket) } else { bucket };
         let (f, polys) = &bucket.groups[group];
         let alpha = opacity as f32;
@@ -636,6 +718,9 @@ fn build_mesh(
                     });
                 }
             }
+            if let Some([at, size, ratio]) = image {
+                patterns.resize(rows.len() / 3, [at, size, ratio, 0]);
+            }
             if foot == height {
                 continue;
             }
@@ -644,11 +729,33 @@ fn build_mesh(
             for &len in lens {
                 let ring = &points[offset..offset + len];
                 offset += len;
+                // As the tile counts it, and those to the left, above, and both.
+                let mut distances = [0_f64; 4];
                 for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
                     let [dx, dy] = [q[0] - p[0], q[1] - p[1]];
                     let len = dx.hypot(dy);
                     if len == 0. {
                         continue;
+                    }
+                    // Like on the CPU and in GL JS, a pattern goes around the ring in whole units, from the second
+                    // end of each wall to the first, and a tile leaves out walls along a cut. To have no seam, all
+                    // tiles with a part of a wall place its pattern as the first of them does.
+                    let first = usize::from(p[0].min(q[0]) < 0.) | usize::from(p[1].min(q[1]) < 0.) << 1;
+                    let mut reach = [0.; 2];
+                    if image.is_some() {
+                        for (k, distance) in distances.iter_mut().enumerate() {
+                            let there = |p: [f64; 2]| [p[0] + (k & 1) as f64 * EXTENT, p[1] + (k >> 1) as f64 * EXTENT];
+                            if on_boundary([there(p), there(q)]) {
+                                continue;
+                            }
+                            if *distance + len > 32768. {
+                                *distance = 0.;
+                            }
+                            if k == first {
+                                reach = [(*distance + len).round(), distance.round()];
+                            }
+                            *distance += len;
+                        }
                     }
                     if base == 0. && contacts {
                         effects.contact(p, q, len, opacity);
@@ -674,7 +781,19 @@ fn build_mesh(
                         let cz = ((anchor + c[2]) as f32).to_bits();
                         rows.push([ax, ay, az, wall_rgba]);
                         rows.push([dx, dy, dz, wall_h]);
-                        rows.push([WALL_TAG, cz, wall_rgba, 0]);
+                        let Some([at, size, ratio]) = image else {
+                            rows.push([WALL_TAG, cz, wall_rgba, 0]);
+                            return;
+                        };
+                        rows.push([WALL_TAG, cz, wall_rgba, (foot as f32).to_bits()]);
+                        let axis = usize::from((q[1] - p[1]).abs() > (q[0] - p[0]).abs());
+                        let [from, to] = [a, d].map(|v| {
+                            let t = ((v[axis] - p[axis]) / (q[axis] - p[axis])).clamp(0., 1.);
+                            let along = reach[0] + t * (reach[1] - reach[0]);
+                            (2. * along).round().min(65535.) as u32
+                        });
+                        let size = size | (first as u32) << 24;
+                        patterns.push([at, size, ratio, from | to << 16]);
                     });
                 }
             }
@@ -711,13 +830,16 @@ fn build_mesh(
     // They stay for as long as the tile shows, so keep no room to grow.
     rows.shrink_to_fit();
     mask.shrink_to_fit();
+    patterns.shrink_to_fit();
     ExtrusionMesh {
         inputs,
         evaluated: None,
+        places: Default::default(),
         query: None,
         picks,
         rows: Surface::new(rows.into()),
         effects: Surface::new(mask.into()),
+        patterns: Surface::new(patterns.into()),
         contacts,
     }
 }
