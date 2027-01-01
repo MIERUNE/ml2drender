@@ -1146,14 +1146,18 @@ fn walls_in_two_tiles_have_one_pattern() {
     }
 }
 
-/// A renderer of a globe with patterned buildings.
 fn patterned_globe(features: &[J], paint: J, view: View) -> Renderer {
+    patterned_view("vertical-perspective", features, paint, view)
+}
+
+/// A renderer with patterned buildings.
+fn patterned_view(projection: &str, features: &[J], paint: J, view: View) -> Renderer {
     let mut style: J = serde_json::from_str(&document(
         features,
         &[json!({"id":"b","type":"fill-extrusion","source":"s","paint":paint})],
     ))
     .unwrap();
-    style["projection"] = json!({"type":"vertical-perspective"});
+    style["projection"] = json!({"type":projection});
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
     for (name, w, h, sdf) in IMAGES {
         let pixels: Vec<u8> = (0..w * h).flat_map(|i| [(i * 7 % 200) as u8, 0, 40, 255]).collect();
@@ -1191,7 +1195,7 @@ fn patterns_on_a_globe_send_only_what_changed() {
 }
 
 #[test]
-fn the_software_globe_leaves_out_buildings_without_their_image() {
+fn software_views_leave_out_buildings_without_their_image() {
     // The left one has an image, and the right one does not.
     let block = |id, kind, x: f64| {
         let mut block = parcel(id, &[[x, 0.03], [x + 0.02, 0.03], [x + 0.02, 0.05], [x, 0.05]]);
@@ -1201,15 +1205,22 @@ fn the_software_globe_leaves_out_buildings_without_their_image() {
     let paint = json!({"fill-extrusion-height":200,"fill-extrusion-opacity":0.5,
         "fill-extrusion-pattern":["match", ["get", "kind"], 0, "cross", "missing"]});
     let view = View { center: [0.044, 0.04], ..view() };
-    let mut r = patterned_globe(&[block(1, 0, 0.014), block(2, 1, 0.054)], paint, view);
-    r.enable_feature_queries();
-    let pixels = r.render_at_pitch(30.).unwrap();
-    let index = r.take_feature_index().unwrap();
-    for (x, shows) in [(256 - 114, true), (256 + 114, false)] {
-        let at = (256 * 512 + x) * 4;
-        assert_eq!(pixels[at..at + 4] != pixels[..4], shows, "{x}");
-        let hits = index.query_json(&json!({"bounds":[x,256,x,256]}).to_string()).unwrap();
-        assert_eq!(hits != "[]", shows, "{hits}");
+    for flat in [false, true] {
+        let kind = if flat { "mercator" } else { "vertical-perspective" };
+        let mut r = patterned_view(kind, &[block(1, 0, 0.014), block(2, 1, 0.054)], paint.clone(), view);
+        if flat {
+            r.set_terrain([-1., -1., 1., 1.], [2, 2], vec![0.; 4]).unwrap();
+        }
+        r.enable_feature_queries();
+        let pixels = r.render_at_pitch(30.).unwrap();
+        let index = r.take_feature_index().unwrap();
+        let pixel = |x: usize| &pixels[(256 * 512 + x) * 4..][..4];
+        for (x, shows) in [(256 - 114, true), (256 + 114, false)] {
+            // There is only ground between the two.
+            assert_eq!(pixel(x) != pixel(256), shows, "{x}");
+            let hits = index.query_json(&json!({"bounds":[x,256,x,256]}).to_string()).unwrap();
+            assert_eq!(hits != "[]", shows, "{hits}");
+        }
     }
 }
 

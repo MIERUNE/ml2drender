@@ -532,7 +532,7 @@ Only a layer with a pattern has a second buffer, with 16 bytes for each face: wh
 
 On a globe, each triangle has such a record, and how far around the footprint a vertex is fits in two bytes that its 24 had to spare. The test of [buildings on a globe](#globe) compares patterns there with the flat map.
 
-An orthographic tile output and a PROJJSON view leave such a layer out. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
+An orthographic tile output and a PROJJSON view leave such a layer out. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint. It also compares both renderers on level and sloping terrain, where the picture of the ground of the CPU reaches: at most 10 pixels differ, and 3 of 1,024 hits.
 
 ### Opacity and blending of whole layers
 

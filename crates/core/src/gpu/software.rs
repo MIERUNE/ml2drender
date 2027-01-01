@@ -296,6 +296,7 @@ impl Renderer {
         let mut frame = FrameTiles::default();
         let mut buildings = Vec::new();
         let mut elevated = Vec::new();
+        let images = render::ImageList::default();
         let mut line_rows = super::elevated::GLOBE_ROWS;
         let mut mask = Vec::new();
         for layer in &self.style.layers {
@@ -326,12 +327,12 @@ impl Renderer {
                     None,
                     &light,
                     false,
-                    None,
+                    &images,
                     |_| None,
                     index.as_deref_mut(),
                 )
             })?;
-            for render::TileMesh { tilt, mesh, .. } in scenes {
+            for render::TileMesh { tile, tilt, mesh, pattern, .. } in scenes {
                 if !mesh.effects.is_empty() {
                     mask.resize(map.len(), 0u8);
                     let plane = draped.map(|d| {
@@ -341,7 +342,8 @@ impl Renderer {
                     });
                     ground_effects(picture, &mut mask, &mesh, tilt, &light, ao, plane);
                 }
-                buildings.push((tilt, mesh, wall));
+                let skin = pattern.map(|view| (render::pattern::TilePattern::new(&ctx, &tile), view.rise));
+                buildings.push((tilt, mesh, wall, skin));
             }
         }
         let clear = self
@@ -428,8 +430,12 @@ impl Renderer {
             for rows in elevated {
                 paint_lines([w, h], &mut depth, &mut surface, &rows);
             }
-            for (tilt, mesh, wall) in buildings {
-                if camera.screen_space() {
+            let images = images.0.into_inner();
+            for (tilt, mesh, wall, skin) in buildings {
+                if let Some((repeats, rise)) = skin {
+                    let skin = Skin { repeats, rise, images: &images };
+                    paint_patterned([w, h], &mut depth, &mut surface, &mesh, tilt, &light, wall, skin);
+                } else if camera.screen_space() {
                     for tri in mesh.rows.packed().as_chunks::<3>().0 {
                         let colors = tri.map(|row| row[3].to_le_bytes());
                         shade([w, h], &mut depth, &mut surface, tri.map(point), colors.map(|c| c.map(f64::from)));
@@ -656,9 +662,7 @@ impl GlobeRaster<'_> {
             let n = n.map(|v| v / length);
             if let Some((image, places)) = skin {
                 let at = [0, 1].map(|k| dot(w, places.map(|v| v[k])) as f32);
-                let [r, g, b, alpha] = render::pattern::sample_fill(image, at).map(|v| v * f32::from(a));
-                let [red, green, blue] = light.pattern(n, ao, grad);
-                self.surface[i] = [r * red, g * green, b * blue, alpha].map(|v| v.round() as u8);
+                self.surface[i] = textured(image, at, light.pattern(n, ao, grad), a);
                 return;
             }
             let [r, g, b] = light.surface(rgb, n, ao, grad).map(|v| (v * f32::from(a)).round() as u8);
@@ -950,6 +954,112 @@ fn ground_effects(
     }
 }
 
+/// The normal of a corner of a roof.
+fn roof_normal(face: &[[u32; 4]; 3], corner: usize) -> [f64; 3] {
+    let [lo, hi] = [face[1][3], face[2][3]];
+    let xy = match (hi >> 30 != 0, corner) {
+        (true, 1) => [lo >> 20, (lo >> 30) | (hi << 2)],
+        (true, 2) => [hi >> 8, hi >> 18],
+        _ => [lo, lo >> 10],
+    };
+    let [x, y] = xy.map(|v| f64::from(v & 1023) / 511. - 1.);
+    [x, y, (1. - x * x - y * y).max(0.).sqrt()]
+}
+
+fn wall_normal([a, b, _]: &[[u32; 4]; 3]) -> [f64; 3] {
+    let [x, y, _] = point(*a).map(f64::from);
+    let [u, v, _] = point(*b).map(f64::from);
+    let (dx, dy) = (u - x, v - y);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+    [dy / len, -dx / len, 0.]
+}
+
+/// The vertical gradient and the occlusion of a wall at a height above its foot.
+fn wall_shade(above: f64, height: f64, [ao, radius, gradient]: [f64; 3]) -> [f64; 2] {
+    let above = above.max(0.);
+    let grad = if gradient > 0. && height > 0. { 0.72 + 0.28 * (above / height).min(1.) } else { 1. };
+    [grad, if radius > 0. { ao * (1. - above / radius).max(0.) } else { 0. }]
+}
+
+/// How a tile places its patterns, as in `PatternView`.
+struct Skin<'a> {
+    repeats: render::pattern::TilePattern,
+    rise: f64,
+    images: &'a [std::rc::Rc<StyleImage>],
+}
+
+/// Like the shader, this lights each pixel, as an image has no light at its corners.
+#[allow(clippy::too_many_arguments)]
+fn paint_patterned(
+    size: [usize; 2],
+    depth: &mut [f32],
+    surface: &mut [Pixel],
+    mesh: &render::ExtrusionMesh,
+    tilt: Tilt,
+    light: &render::ExtrusionLight,
+    wall: [f64; 3],
+    skin: Skin,
+) {
+    let (rows, records) = (mesh.rows.packed(), mesh.patterns.packed());
+    for (face, record) in rows.as_chunks::<3>().0.iter().zip(records.iter()) {
+        let image = &*skin.images[record[0] as usize];
+        let shown = render::pattern::display_size(image);
+        let is_wall = face[2][0] == super::WALL_TAG;
+        let bottom = f64::from(point(face[0])[2]);
+        let height = f64::from(f32::from_bits(face[1][3]));
+        let alpha = face[0][3].to_le_bytes()[3];
+        for tri in extrusion_triangles(face) {
+            // The normal, the height above the foot of a wall, and the place in the repeats.
+            let corners: [[f64; 6]; 3] = std::array::from_fn(|i| {
+                let [x, y, z] = point(tri[i]).map(f64::from);
+                let (normal, above, at) = if is_wall {
+                    let first = [x, y] == [0, 1].map(|k| f64::from(point(face[0])[k]));
+                    let along = if first { record[3] & 0xffff } else { record[3] >> 16 };
+                    let before = [24, 25].map(|bit| f64::from(record[1] >> bit & 1) * render::EXTENT);
+                    let up = f64::from(f32::from_bits(face[2][3])) + z - bottom;
+                    let at = [f64::from(along) / 2. - before[0], up * skin.rise - before[1]];
+                    (wall_normal(face), z - bottom, at)
+                } else {
+                    (roof_normal(face, i), 0., [x, y])
+                };
+                let [u, v] = skin.repeats.pattern_pos(shown, at).map(f64::from);
+                let [nx, ny, nz] = normal;
+                [nx, ny, nz, above, u, v]
+            });
+            let mut points = [[0.; 3]; 3];
+            let mut varying = [[0.; 6]; 3];
+            let mut n = 0;
+            tilt.shaded(tri.map(point), |p, weights| {
+                points[n] = p;
+                varying[n] = std::array::from_fn(|k| dot(weights, corners.map(|c| c[k])));
+                n += 1;
+                if n < 3 {
+                    return;
+                }
+                n = 0;
+                // Recover near / w from the depth to interpolate in perspective.
+                let near = points.map(|p| (1. - f64::from(p[2])).max(1e-9));
+                rasterize(size, depth, points, |i, _, b| {
+                    let w: [f64; 3] = std::array::from_fn(|k| b[k] * near[k]);
+                    let sum = w.iter().sum::<f64>();
+                    let [nx, ny, nz, above, u, v] =
+                        std::array::from_fn(|k| dot(w, varying.map(|corner| corner[k])) / sum);
+                    let length = dot([nx, ny, nz], [nx, ny, nz]).sqrt().max(1e-12);
+                    let [grad, ao] = if is_wall { wall_shade(above, height, wall) } else { [1., 0.] };
+                    let light = light.pattern([nx, ny, nz].map(|v| v / length), ao, grad);
+                    surface[i] = textured(image, [u as f32, v as f32], light, alpha);
+                });
+            });
+        }
+    }
+}
+
+/// A pixel of an image with the light and the opacity of a building.
+fn textured(image: &StyleImage, at: [f32; 2], [red, green, blue]: [f32; 3], alpha: u8) -> Pixel {
+    let [r, g, b, a] = render::pattern::sample_fill(image, at).map(|v| v * f32::from(alpha));
+    [r * red, g * green, b * blue, a].map(|v| v.round() as u8)
+}
+
 fn paint_building(
     [w, h]: [usize; 2],
     depth: &mut [f32],
@@ -957,7 +1067,7 @@ fn paint_building(
     mesh: &render::ExtrusionMesh,
     tilt: Tilt,
     light: &render::ExtrusionLight,
-    [ao, radius, gradient]: [f64; 3],
+    wall: [f64; 3],
 ) {
     let rows = mesh.rows.packed();
     for face in rows.as_chunks::<3>().0 {
@@ -965,29 +1075,15 @@ fn paint_building(
         let base = a[3].to_le_bytes();
         let color = [0, 1, 2].map(|k| f32::from(base[k]) / 255.);
         // A wall has the same normal everywhere.
-        let wall = (c[0] == super::WALL_TAG).then(|| {
-            let ([x, y, z], [u, v, _]) = (point(a).map(f64::from), point(b).map(f64::from));
-            let (dx, dy) = (u - x, v - y);
-            let len = (dx * dx + dy * dy).sqrt().max(1e-9);
-            ([dy / len, -dx / len, 0.], z)
-        });
+        let upright = (c[0] == super::WALL_TAG).then(|| (wall_normal(face), f64::from(point(a)[2])));
         for tri in extrusion_triangles(face) {
             let rgb: [Pixel; 3] = std::array::from_fn(|i| {
-                let (normal, shade, grad) = if let Some((normal, z)) = wall {
-                    let above = (f64::from(point(tri[i])[2]) - z).max(0.);
-                    let h = f64::from(f32::from_bits(b[3]));
-                    let grad = if gradient > 0. && h > 0. { 0.72 + 0.28 * (above / h).min(1.) } else { 1. };
-                    let shade = if radius > 0. { ao * (1. - above / radius).max(0.) } else { 0. };
+                let (normal, shade, grad) = if let Some((normal, z)) = upright {
+                    let above = f64::from(point(tri[i])[2]) - z;
+                    let [grad, shade] = wall_shade(above, f64::from(f32::from_bits(b[3])), wall);
                     (normal, shade, grad)
                 } else {
-                    let [lo, hi] = [b[3], c[3]];
-                    let xy = match (hi >> 30 != 0, i) {
-                        (true, 1) => [lo >> 20, (lo >> 30) | (hi << 2)],
-                        (true, 2) => [hi >> 8, hi >> 18],
-                        _ => [lo, lo >> 10],
-                    };
-                    let [x, y] = xy.map(|v| f64::from(v & 1023) / 511. - 1.);
-                    ([x, y, (1. - x * x - y * y).max(0.).sqrt()], 0., 1.)
+                    (roof_normal(face, i), 0., 1.)
                 };
                 let rgb = light.surface(color, normal, shade, grad);
                 let mut rgba = base;

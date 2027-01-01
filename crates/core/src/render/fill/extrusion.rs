@@ -147,7 +147,7 @@ struct Style {
 }
 
 /// The pattern of a building: its place in the sheet, its width + 4096 * its height, and the bits of its pixel ratio.
-type Image = [u32; 3];
+pub(crate) type Image = [u32; 3];
 
 /// How a tile places its patterns, for the shader.
 pub(crate) struct PatternView {
@@ -288,15 +288,62 @@ fn image_of<'a>(
     (image.w > 0 && image.h > 0).then_some(image)
 }
 
+/// Takes the images of a layer with a pattern.
+pub(crate) trait PatternImages {
+    fn image(&self, image: &Rc<StyleImage>) -> Image;
+    /// Differs if an image from before may have another place.
+    fn places(&self, ctx: &Ctx) -> [u64; 2];
+    fn is_full(&self) -> bool;
+}
+
+impl PatternImages for Shared<'_> {
+    fn image(&self, image: &Rc<StyleImage>) -> Image {
+        let [at, size, ratio, _] = self.sprite(image, 1.);
+        [at as u32, size as u32, ratio.abs().to_bits()]
+    }
+
+    fn places(&self, ctx: &Ctx) -> [u64; 2] {
+        Shared::places(self, ctx)
+    }
+
+    fn is_full(&self) -> bool {
+        Shared::is_full(self)
+    }
+}
+
+/// The software renderer reads the images themselves. The place of one is its position here.
+#[derive(Default)]
+pub(crate) struct ImageList(pub(crate) std::cell::RefCell<Vec<Rc<StyleImage>>>);
+
+impl PatternImages for ImageList {
+    fn image(&self, image: &Rc<StyleImage>) -> Image {
+        let mut list = self.0.borrow_mut();
+        let at = list.iter().position(|other| Rc::ptr_eq(other, image)).unwrap_or_else(|| {
+            list.push(image.clone());
+            list.len() - 1
+        });
+        [at as u32, 0, 0]
+    }
+
+    /// The software renderer keeps no meshes.
+    fn places(&self, _: &Ctx) -> [u64; 2] {
+        [0; 2]
+    }
+
+    fn is_full(&self) -> bool {
+        false
+    }
+}
+
 /// `None` if the building does not show.
-/// `shared` takes the images of a layer with a pattern.
+/// `images` takes the images of a layer with a pattern.
 fn style_of(
     layer: &Layer,
     ctx: &Ctx,
     tf: &TileFeatures,
     bucket: &FillBucket,
     group: usize,
-    shared: Option<&Shared>,
+    images: Option<&dyn PatternImages>,
 ) -> Option<Style> {
     let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
     let has_rise = layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight);
@@ -314,12 +361,9 @@ fn style_of(
     if !height.is_finite() || opacity == 0. {
         return None;
     }
-    let image = match shared {
-        Some(shared) => {
-            // Like on the CPU, a building without its image is not there.
-            let [at, size, ratio, _] = shared.sprite(image_of(layer, ctx, tf, feature)?, 1.);
-            Some([at as u32, size as u32, ratio.abs().to_bits()])
-        }
+    let image = match images {
+        // Like on the CPU, a building without its image is not there.
+        Some(images) => Some(images.image(image_of(layer, ctx, tf, feature)?)),
         None => None,
     };
     let shape = layout(Layout::FillExtrusionRoofShape);
@@ -349,7 +393,7 @@ pub(crate) fn gpu_extrusions(
     previous_ground: Option<&GroundChange>,
     light: &ExtrusionLight,
     reuse_styles: bool,
-    shared: Option<&Shared>,
+    images: &dyn PatternImages,
     mut previous: impl FnMut(&RenderTile) -> Option<Rc<ExtrusionMesh>>,
     mut index: Option<&mut FeatureIndex>,
 ) -> Result<(Vec<TileMesh>, [f64; 2], [f64; 3]), Error> {
@@ -359,11 +403,11 @@ pub(crate) fn gpu_extrusions(
         return Err(unsupported("extrusions outside Mercator"));
     }
     let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
-    if patterned && (shared.is_none() || camera.screen_space()) {
+    if patterned && camera.screen_space() {
         return Err(unsupported("extrusion pattern"));
     }
-    let shared = shared.filter(|_| patterned);
-    let places = shared.map(|shared| shared.places(ctx));
+    let images = patterned.then_some(images);
+    let places = images.map(|images| images.places(ctx));
 
     let gradient = ctx.paint(layer, Paint::FillExtrusionVerticalGradient, None, &dummy_tile()).is_truthy();
     let walls = Occlusion::walls(layer, ctx);
@@ -427,8 +471,8 @@ pub(crate) fn gpu_extrusions(
             (styles, groups.as_slice())
         });
         let styles =
-            Styles::evaluate(bucket.groups.len(), prior, |group| style_of(layer, ctx, tf, &bucket, group, shared));
-        if shared.is_some_and(Shared::is_full) {
+            Styles::evaluate(bucket.groups.len(), prior, |group| style_of(layer, ctx, tf, &bucket, group, images));
+        if images.is_some_and(|images| images.is_full()) {
             return Err(unsupported("too many patterns"));
         }
         let rounded =

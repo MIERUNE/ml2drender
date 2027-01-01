@@ -17,7 +17,7 @@ pub mod extrusion;
 pub(crate) mod fill;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use fill::{
-    ExtrusionLight, ExtrusionMesh, GlobeBuildings, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
+    ExtrusionLight, ExtrusionMesh, GlobeBuildings, ImageList, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
 };
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod globe;
