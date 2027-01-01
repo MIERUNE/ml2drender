@@ -434,7 +434,7 @@ impl MeshBuilder {
             self.projected.iter().for_each(|&q| self.crs.push(q));
             return FillPolygon {
                 crs,
-                outline: OnceCell::from(outline),
+                outline: OnceCell::from(super::Outline::Stored(outline)),
                 rings: true,
                 ..self.polygon(start, ring_start)
             };
@@ -447,7 +447,7 @@ impl MeshBuilder {
                 && self.rings.outline(points, ring_lens, &mut self.outline)
             {
                 return FillPolygon {
-                    outline: OnceCell::from(first..self.outline.len()),
+                    outline: OnceCell::from(super::Outline::Stored(first..self.outline.len())),
                     ring_outline: true,
                     ..self.polygon(start, ring_start)
                 };
@@ -505,7 +505,7 @@ impl MeshBuilder {
             triangles: OnceCell::from(first..self.triangles.len()),
             edge,
             ring_outline: outline.is_some(),
-            outline: outline.map(OnceCell::from).unwrap_or_default(),
+            outline: outline.map(super::Outline::Stored).map(OnceCell::from).unwrap_or_default(),
             ..self.polygon(start, ring_start)
         }
     }
