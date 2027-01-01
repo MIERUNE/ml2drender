@@ -5,14 +5,37 @@ use std::rc::Rc;
 
 use crate::expression::style::LayerType;
 use crate::hash::HashMap;
+use crate::image::Texture;
 use crate::raster_fades::RasterFades;
-use crate::render::raster_layer::ParentFade;
+use crate::render::raster_layer::{ParentFade, Quad};
 use crate::source::{Data, Source, TileData};
 use crate::tile::{RenderTile, TileId};
 use crate::{
     ActiveProjection, FeatureIndex, FrameTiles, Renderer, expression, image_warp, mvt, render, reproject, source,
     style, symbol, tile,
 };
+
+pub(crate) struct RasterLayer<'a> {
+    src: &'a Source,
+    resolved: Vec<(RenderTile, TileId)>,
+    pub(crate) fades: HashMap<TileId, ParentFade>,
+}
+
+impl RasterLayer<'_> {
+    // Preserve the cover index for masks even when an earlier texture is missing.
+    fn tiles(&self) -> impl Iterator<Item = (usize, &RenderTile, &TileId, &Rc<Texture>)> {
+        self.resolved.iter().enumerate().filter_map(|(i, (tile, id))| Some((i, tile, id, self.src.raster_texture(id)?)))
+    }
+
+    /// Direct sampling uses the data tile even when several world copies show it.
+    pub(crate) fn textures(&self) -> impl Iterator<Item = (TileId, &Rc<Texture>)> {
+        self.tiles().map(|(_, _, id, tex)| (*id, tex))
+    }
+
+    fn quads(&self) -> impl Iterator<Item = (usize, Quad, &Rc<Texture>, Option<&ParentFade>)> {
+        self.tiles().map(|(i, tile, id, tex)| (i, Quad::tile(*tile), tex, self.fades.get(id)))
+    }
+}
 
 /// The last placement of labels, for frames that change none of its inputs, such as a new color.
 pub(crate) struct LastPlacement {
@@ -47,15 +70,9 @@ impl Renderer {
         use render::raster_layer::{draw_direct_image, draw_direct_tiled};
         match &src.data {
             Data::Tiled(_) => {
-                let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
-                let tiles: Vec<_> = resolved
-                    .iter()
-                    .filter_map(|(_, id)| match src.tile(id) {
-                        Some(Some(TileData::Raster(tex))) => Some((*id, tex.as_ref())),
-                        _ => None,
-                    })
-                    .collect();
-                target.draw_blended(blend, |dst| draw_direct_tiled(dst, warp, &tiles, params, &fades));
+                let input = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
+                let tiles: Vec<_> = input.textures().map(|(id, tex)| (id, tex.as_ref())).collect();
+                target.draw_blended(blend, |dst| draw_direct_tiled(dst, warp, &tiles, params, &input.fades));
             }
             Data::Image { coordinates, texture: Some(Some(tex)), .. } => {
                 let corners = coordinates.map(|c| [tile::mercator_x(c[0]), tile::mercator_y(c[1])]);
@@ -505,24 +522,24 @@ impl Renderer {
     pub(crate) fn has_raster(&self, src: &Source) -> bool {
         match &src.data {
             Data::Image { texture, .. } => matches!(texture, Some(Some(_))),
-            _ => self.resolve(src).0.iter().any(|(_, id)| matches!(src.tile(id), Some(Some(TileData::Raster(_))))),
+            _ => self.resolve(src).0.iter().any(|(_, id)| src.raster_texture(id).is_some()),
         }
     }
 
-    /// Both raster paths need the same visible and departing tiles for the current frame.
-    pub(crate) fn resolve_raster(
+    /// Visible and departing tiles for this frame, including any ancestor substitutions.
+    pub(crate) fn resolve_raster<'a>(
         &self,
-        src: &Source,
+        src: &'a Source,
         layer_index: usize,
         duration_ms: f64,
         raster_animation: Option<(&mut RasterFades, f64)>,
-    ) -> (Vec<(RenderTile, TileId)>, HashMap<TileId, ParentFade>) {
+    ) -> RasterLayer<'a> {
         let mut resolved = self.resolve(src).0;
         let fades = match raster_animation {
             Some((rf, now_ms)) => rf.resolve_fades(layer_index, &mut resolved, src, duration_ms, now_ms, self.clock),
             None => HashMap::default(),
         };
-        (resolved, fades)
+        RasterLayer { src, resolved, fades }
     }
 
     /// Whether a quad was submitted, so an empty picture needs no warp.
@@ -535,7 +552,7 @@ impl Renderer {
         layer_index: usize,
         raster_animation: Option<(&mut RasterFades, f64)>,
     ) -> bool {
-        use render::raster_layer::{Quad, draw_quad};
+        use render::raster_layer::draw_quad;
         let (w, h) = (target.w, target.h);
         if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
             let Some(quads) = render::raster_layer::image_quads(coordinates, ctx, (w, h)) else { return false };
@@ -544,15 +561,12 @@ impl Renderer {
             }
             return true;
         }
-        let (resolved, fades) = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
-        let masks = ctx.raster_masks(&resolved, w, h);
+        let input = self.resolve_raster(src, layer_index, params.fade_duration, raster_animation);
+        let masks = ctx.raster_masks(&input.resolved, w, h);
         let mut drawn = false;
-        for (i, (rt, data_id)) in resolved.iter().enumerate() {
-            if let Some(Some(TileData::Raster(tex))) = src.tile(data_id) {
-                drawn = true;
-                let fade = fades.get(data_id);
-                draw_quad(target, ctx, &Quad::tile(*rt), tex, params, masks.as_ref().map(|m| &m[i]), fade);
-            }
+        for (i, quad, tex, fade) in input.quads() {
+            drawn = true;
+            draw_quad(target, ctx, &quad, tex, params, masks.as_ref().map(|m| &m[i]), fade);
         }
         drawn
     }
@@ -703,7 +717,7 @@ impl Renderer {
         layer_index: usize,
         animation: Option<(&mut RasterFades, f64)>,
     ) -> Option<(Vec<render::gpu::picture::Picture>, Vec<f32>, Vec<RenderTile>)> {
-        use render::raster_layer::{Quad, RasterParams};
+        use render::raster_layer::RasterParams;
         let raster = *layer.layer_type() == LayerType::Raster;
         let params = if raster { Some(RasterParams::new(layer, ctx)?) } else { None };
         if let (Some(params), Data::Image { coordinates, texture: Some(Some(tex)), .. }) = (&params, &src.data) {
@@ -720,39 +734,36 @@ impl Renderer {
             }
             return Some((pictures, params.numbers(), Vec::new()));
         }
-        let (resolved, fades) = match &params {
+        let mut input = match &params {
             Some(params) => self.resolve_raster(src, layer_index, params.fade_duration, animation),
-            None => (self.resolve(src).0, HashMap::default()),
+            None => RasterLayer { src, resolved: self.resolve(src).0, fades: HashMap::default() },
         };
-        let mut resolved = resolved;
         if let Some(globe) = ctx.globe {
-            let mut tiles = resolved.iter().map(|(tile, _)| *tile).collect();
+            let mut tiles = input.resolved.iter().map(|(tile, _)| *tile).collect();
             globe.once(&mut tiles);
-            resolved.retain(|(tile, _)| tiles.contains(tile));
+            input.resolved.retain(|(tile, _)| tiles.contains(tile));
         }
         // Only tiles above each other need to know which pixels are theirs. Along their edges the owners and the
         // triangles can differ by a pixel.
         let within = |a: &RenderTile, b: &RenderTile| {
             a.wrap == b.wrap && a.canonical.z > b.canonical.z && a.canonical.parent_at(b.canonical.z) == b.canonical
         };
-        let tiles: Vec<_> = resolved.iter().map(|(tile, _)| *tile).collect();
+        let tiles: Vec<_> = input.resolved.iter().map(|(tile, _)| *tile).collect();
         let owner = |tile: &RenderTile| {
             (ctx.transform.is_projected() || tiles.iter().any(|t| within(t, tile) || within(tile, t))).then_some(*tile)
         };
         let (mut pictures, numbers) = if let Some(params) = params {
             let mut pictures = Vec::new();
-            for (tile, id) in &resolved {
-                if let Some(Some(TileData::Raster(tex))) = src.tile(id) {
-                    pictures.extend(params.pictures(ctx, &Quad::tile(*tile), tex, fades.get(id), owner(tile)));
-                }
+            for (_, quad, tex, fade) in input.quads() {
+                pictures.extend(params.pictures(ctx, &quad, tex, fade, owner(&quad.tile)));
             }
             (pictures, params.numbers())
         } else {
             let dems =
-                ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, false));
+                ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &input.resolved, false));
             render::dem::DemStyle::new(layer, ctx, None)?.prepare(
                 ctx,
-                &resolved,
+                &input.resolved,
                 &dems,
                 self.middle_zoom(src),
                 owner,
@@ -761,6 +772,6 @@ impl Renderer {
         if !ctx.transform.is_projected() {
             pictures.retain(|p| p.shows(size));
         }
-        Some((pictures, numbers, resolved.iter().map(|(tile, _)| *tile).collect()))
+        Some((pictures, numbers, tiles))
     }
 }

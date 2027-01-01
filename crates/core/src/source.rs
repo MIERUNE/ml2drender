@@ -559,6 +559,14 @@ impl Source {
         self.tiles().and_then(|tiles| tiles.get(id))
     }
 
+    /// Only a decoded raster can be drawn or participate in a crossfade.
+    pub(crate) fn raster_texture(&self, id: &TileId) -> Option<&Rc<image::Texture>> {
+        match self.tile(id)?.as_ref()? {
+            TileData::Raster(tex) => Some(tex),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub(crate) fn vector_cache(&self) -> Option<&VectorCache> {
         match &self.storage {

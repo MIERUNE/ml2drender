@@ -3,7 +3,7 @@
 use crate::hash::{self, HashMap};
 use crate::image;
 use crate::render::raster_layer::ParentFade;
-use crate::source::{Data, Source, TileData};
+use crate::source::{Data, Source};
 use crate::style;
 use crate::tile::{RenderTile, TileId};
 use std::rc::Rc;
@@ -65,7 +65,7 @@ impl RasterFades {
     ) {
         let held = |layer: usize, id: &TileId| {
             let source = style.layers.get(layer).and_then(|l| sources.get(l.source()?));
-            source.is_some_and(|s| matches!(s.tile(id), Some(Some(TileData::Raster(_)))))
+            source.is_some_and(|s| s.raster_texture(id).is_some())
         };
         self.rendered = std::mem::take(&mut self.rendered)
             .into_iter()
@@ -106,7 +106,7 @@ impl RasterFades {
         visible.reserve(resolved.len());
 
         for &(tile, data_id) in resolved.iter() {
-            if !matches!(src.tile(&data_id), Some(Some(TileData::Raster(_)))) {
+            if src.raster_texture(&data_id).is_none() {
                 continue;
             }
             visible.insert((data_id, tile.wrap));
@@ -140,10 +140,7 @@ impl RasterFades {
                 if !history.visible.contains(&(p, tile.wrap)) {
                     return None;
                 }
-                match src.tile(&p) {
-                    Some(Some(TileData::Raster(tex))) => Some((p, Rc::clone(tex))),
-                    _ => None,
-                }
+                Some((p, Rc::clone(src.raster_texture(&p)?)))
             }) {
                 // A reversal starts at the current mixture, even if a child
                 // comes back before it has finished fading out.
@@ -196,11 +193,11 @@ impl RasterFades {
                 || !visible.contains(&(d.parent, d.tile.wrap))
                 || visible.contains(&(child, d.tile.wrap))
                 || now_ms >= d.started_ms + duration_ms
-                || !matches!(src.tile(&child), Some(Some(TileData::Raster(_))))
+                || src.raster_texture(&child).is_none()
             {
                 return false;
             }
-            let Some(Some(TileData::Raster(tex))) = src.tile(&d.parent) else { return false };
+            let Some(tex) = src.raster_texture(&d.parent) else { return false };
             let weight = (1. - (now_ms - d.started_ms) / duration_ms).clamp(0., 1.);
             src.stamp_used(child, clock);
             resolved.push((d.tile, child));

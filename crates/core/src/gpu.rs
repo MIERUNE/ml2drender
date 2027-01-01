@@ -1494,22 +1494,12 @@ impl Renderer {
                                         params.projected_image(warp, coordinates, tex, &mut out.payload)
                                     }
                                     Data::Tiled(_) => {
-                                        let (resolved, fades) =
-                                            self.resolve_raster(src, i, params.fade_duration, animation);
-                                        let tiles: Vec<_> = resolved
-                                            .iter()
-                                            .filter_map(|(_, id)| {
-                                                let Some(Some(crate::source::TileData::Raster(tex))) = src.tile(id)
-                                                else {
-                                                    return None;
-                                                };
-                                                Some((*id, tex))
-                                            })
-                                            .collect();
+                                        let input = self.resolve_raster(src, i, params.fade_duration, animation);
+                                        let tiles: Vec<_> = input.textures().collect();
                                         if tiles.is_empty() {
                                             return Ok(());
                                         }
-                                        params.projected_tiles(warp, &tiles, &fades, &mut out.payload)
+                                        params.projected_tiles(warp, &tiles, &input.fades, &mut out.payload)
                                     }
                                     _ => return Ok(()),
                                 };

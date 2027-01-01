@@ -1057,6 +1057,38 @@ fn a_pattern_is_sent_once() {
 }
 
 #[test]
+fn raster_crossfade_continues_across_cpu_and_gpu_frames() {
+    let (style, red, blue, view) = crate::tests::raster_fade_fixture(Some(300.));
+    let mut r = Renderer::new(&style, view).unwrap();
+    let cpu = |r: &mut Renderer, now| {
+        let (pixels, _) = r.render_frame_ms(0, Some(now), 0.).unwrap();
+        pixels.as_chunks::<4>().0[64 * 128 + 64]
+    };
+    let mut gpu = Gpu::default();
+    let mut picture = |r: &mut Renderer, now| {
+        gpu.apply(&r.gpu_frame_ms(0., 0, Some(now), 0.).unwrap());
+        let [draw] = gpu.header["draws"].as_array().unwrap().as_slice() else { panic!("expected one tile") };
+        draw["picture"].clone()
+    };
+    assert_eq!(r.needs().len(), 1);
+    r.provide("/tile/0/0/0", Some(&red));
+    assert_eq!(cpu(&mut r, 0.), [255, 0, 0, 255]);
+    r.set_view(View { zoom: 1., ..view });
+    assert_eq!(r.needs().len(), 1);
+    let fallback = picture(&mut r, 500.);
+    assert!(fallback["under"].is_null());
+    r.provide("/tile/1/0/0", Some(&blue));
+    assert_eq!(cpu(&mut r, 500.), [255, 0, 0, 255]);
+    let fading = picture(&mut r, 575.);
+    assert_eq!(fading["under"]["image"], fallback["image"]);
+    assert_eq!(fading["under"]["place"], json!([0.5, 0., 0., 0.25]));
+    assert_eq!(cpu(&mut r, 650.), [128, 0, 128, 255]);
+    let done = picture(&mut r, 801.);
+    assert_eq!(done["image"], fading["image"]);
+    assert!(done["under"].is_null());
+}
+
+#[test]
 fn an_image_that_changes_is_sent_again() {
     let mut scene = Scene::with(vec![patterned("fill-pattern")]);
     let replace = |r: &mut Renderer, k: usize| {

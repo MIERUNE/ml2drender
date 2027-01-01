@@ -43,6 +43,8 @@ Visibility, compositing and the lifetime of deferred geometry queries still depe
 
 The `fill`, `line` and `circle` modules each expose `draw` for CPU rendering, `query` for deferred picking, and `gpu::prepare` for WebGPU. Each layer defines its GPU paint channels, paint bounds and hit tests. The frame passes order layers, select tiles and composite the results. The feature index stores polygon edges and line paths in shared buffers.
 
+`RasterLayer` keeps the same cover indices for CPU masks and GPU pixel ownership. Both backends pair each drawable quad with the fade for its data tile. Direct projected rendering uses the same textures and looks up fades as pixels cross tile boundaries.
+
 ### 3. Paint thresholds, dash scaling, circle disk parameters, and scene light
 
 - [`MIN_OPACITY`](../../crates/core/src/render/mod.rs) sets the same cutoff for fills and lines in both backends.
