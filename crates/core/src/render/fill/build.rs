@@ -177,8 +177,8 @@ impl<'a> MeshProjection<'a, ()> {
             solid_globe: pure_globe && solid && !top && !bottom,
             keep_crs,
             one_to_one: keep_crs && warp.one_to_one(),
-            north: top && globe.and_then(|w| w.north_pole()).is_some(),
-            south: bottom && globe.and_then(|w| w.south_pole()).is_some(),
+            north: top && globe.is_some_and(|w| w.has_pole(1.0)),
+            south: bottom && globe.is_some_and(|w| w.has_pole(-1.0)),
             capped: (globe.is_none() && (top || bottom)).then_some(warp),
         })
     }

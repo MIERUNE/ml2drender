@@ -5,8 +5,8 @@
  * Where an image is, its width + 4096 * its height, its pixel ratio (negative for an SDF) and its opacity. The sheet
  * has a transparent border around it, for which this reads the opposite edge instead.
  */
-const ink = (group: number) => `
-@group(${group}) @binding(0) var<storage, read> texels: array<u32>;
+const ink = (group: number, binding = 0) => `
+@group(${group}) @binding(${binding}) var<storage, read> texels: array<u32>;
 fn sizeOf(image: vec4f) -> vec2f { return vec2f(image.y % 4096, floor(image.y / 4096)); }
 fn wrapEdge(p: vec2i, size: vec2i) -> vec2i { return select(select(p, size, p == vec2i(0)), vec2i(1), p > size); }
 /** p is in pixels, with the border. */
@@ -40,19 +40,23 @@ fn alphaAt(at: u32, size: vec2i, p: vec2f) -> f32 {
   return mix(mix(a00, a10, f.x), mix(a01, a11, f.x), f.y) * (1.0 / 255.0);
 }`;
 
-/** Images that repeat over the ground. */
-const ground = (group: number) => `${ink(group)}
+/** Images that repeat. `corner` and `along` are those of TilePattern in the CPU's code. */
+const repeating = (group: number, binding = 0) => `${ink(group, binding)}
 fn gmod(x: vec2f, y: vec2f) -> vec2f { return x - y * floor(x / y); }
 /** The position in repeats. */
-fn repeats(image: vec4f, p: vec2f) -> vec2f {
+fn repeatsFrom(image: vec4f, p: vec2f, corner: vec4f, along: f32) -> vec2f {
   let size = sizeOf(image) / abs(image.z);
-  let offset = gmod(gmod(gmod(view.offset.xy, size) * 256, size) * 256 + view.offset.zw, size);
-  return (abs(view.along) * p + offset) / size;
+  let offset = gmod(gmod(gmod(corner.xy, size) * 256, size) * 256 + corner.zw, size);
+  return (along * p + offset) / size;
 }
 fn cell(image: vec4f, v: vec2f) -> vec4f {
   let size = sizeOf(image);
   return inkAt(u32(image.x), vec2i(size), 1.0 + fract(v) * size);
-}
+}`;
+
+/** Images that repeat over the ground. */
+const ground = (group: number) => `${repeating(group)}
+fn repeats(image: vec4f, p: vec2f) -> vec2f { return repeatsFrom(image, p, view.offset, abs(view.along)); }
 /** 'tint' has the opacity already. 'dx' and 'dy' are what v changes by to the next pixels. */
 fn shade(image: vec4f, tint: vec4f, v: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   let size = sizeOf(image);
@@ -65,6 +69,23 @@ fn shade(image: vec4f, tint: vec4f, v: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   let width = abs(ax - c.a) + abs(ay - c.a);
   let gamma = max(width * 0.5, 1.0 / 255 / 16);
   return tint * smoothstep(0.75 - gamma, 0.75 + gamma, c.a);
+}`;
+
+/**
+ * The patterns of buildings, with a record for each face as in ExtrusionMesh::patterns of the CPU's code. The fields of
+ * the view for a grid of terrain have `corner`, `along` and how many units of the tile a meter of a wall is.
+ */
+export const onBuildings = (group: number) => `
+@group(${group}) @binding(0) var<storage, read> patterns: array<vec4u>;
+${repeating(group, 1)}
+fn imageOf(record: vec4u) -> vec4f { return vec4f(f32(record.x), f32(record.y & 0xffffff), bitcast<f32>(record.z), 1); }
+fn onRoof(record: vec4u, p: vec2f) -> vec2f {
+  return repeatsFrom(imageOf(record), p, vec4f(view.origin, view.stepX), view.stepY.x);
+}
+fn onWall(record: vec4u, second: bool, height: f32) -> vec2f {
+  let along = f32(select(record.w & 0xffff, record.w >> 16, second)) / 2;
+  let before = vec2f(vec2u(record.y >> 24, record.y >> 25) & vec2u(1)) * 8192;
+  return onRoof(record, vec2f(along, height * view.stepY.y) - before);
 }`;
 
 const HIDDEN = 'vec4f(0, 0, 0, 1)';

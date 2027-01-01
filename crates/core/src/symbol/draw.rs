@@ -413,14 +413,15 @@ fn collect_pass_items(
 ) -> (Vec<Item>, bool) {
     let t = ctx.transform;
     let prefix = if is_text { "text" } else { "icon" };
-    let rotation_alignment = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
+    let rotation_alignment = if is_text { res.text_rotation_alignment } else { res.icon_rotation_alignment };
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let along_line = rotation_alignment != "viewport" && res.placement != "point";
+    let zoom_ctx = (!is_text || along_line).then(|| ctx.eval_context(t.zoom));
     let has_icon_text_fit = !is_text
         && layer
             .layout(crate::expression::style::Layout::IconTextFit)
-            .evaluate(&ctx.eval_context(t.zoom))
+            .evaluate(zoom_ctx.as_ref().expect("icon zoom context"))
             .as_str()
             .is_some_and(|s| s != "none");
     let has_variable = (is_text || has_icon_text_fit)
@@ -435,7 +436,7 @@ fn collect_pass_items(
     let keep_upright = along_line && {
         use crate::expression::style::Layout as K;
         let key = if is_text { K::TextKeepUpright } else { K::IconKeepUpright };
-        layer.layout(key).evaluate(&ctx.eval_context(t.zoom)).is_truthy()
+        layer.layout(key).evaluate(zoom_ctx.as_ref().expect("line zoom context")).is_truthy()
     };
     let has_sort_key = !layer.layout(crate::expression::style::Layout::SymbolSortKey).is_constant();
     let globe_warp = t.warp().filter(|w| w.is_globe());
@@ -860,7 +861,7 @@ fn draw_pass(
     #[cfg(feature = "scene-capture")] scene: Option<&mut crate::Scene>,
 ) {
     let t = ctx.transform;
-    let rotation_alignment = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
+    let rotation_alignment = if is_text { res.text_rotation_alignment } else { res.icon_rotation_alignment };
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
@@ -886,7 +887,7 @@ fn draw_pass(
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
-    let style = PassStyle::new(layer, ctx, is_text, pitch_with_map, pass.halo_const);
+    let style = PassStyle::new(layer, &env.context(), is_text, pitch_with_map, pass.halo_const);
 
     // GL projects CSS coordinates into the integer drawing buffer. At
     // fractional DPR the effective x and y scales can differ. Keep the
@@ -948,16 +949,23 @@ struct PassStyle {
 }
 
 impl PassStyle {
-    fn new(layer: &Layer, ctx: &Ctx, is_text: bool, pitch_with_map: bool, halo_const: Option<f64>) -> Self {
+    fn new(
+        layer: &Layer,
+        eval_ctx: &crate::expression::EvalContext,
+        is_text: bool,
+        pitch_with_map: bool,
+        halo_const: Option<f64>,
+    ) -> Self {
         use crate::expression::style::Layout as K;
         let constant = |n: K| {
             let value = layer.layout(n);
-            if value.is_feature_constant() { num(&value.evaluate(&ctx.eval_context(ctx.transform.zoom))) } else { 0.0 }
+            if value.is_feature_constant() { num(&value.evaluate(eval_ctx)) } else { 0.0 }
         };
         let letter_spacing = if is_text { constant(K::TextLetterSpacing) } else { 0.0 };
         let glyph_overlap = letter_spacing * ONE_EM < 0.0 || halo_const.unwrap_or(f64::INFINITY) > 1.0;
-        let tilted = ctx.pitch != 0.;
-        Self { is_text, pitch_with_map, tilted, halo_const, glyph_overlap, icon_size_const: constant(K::IconSize) }
+        let tilted = eval_ctx.globals().pitch != 0.;
+        let icon_size_const = if is_text { 0.0 } else { constant(K::IconSize) };
+        Self { is_text, pitch_with_map, tilted, halo_const, glyph_overlap, icon_size_const }
     }
 
     fn modes(&self, bucket: &SymbolBucket) -> impl Iterator<Item = Mode> + use<> {

@@ -342,6 +342,38 @@ impl RoofPaint {
     }
 }
 
+/// What a sloped roof leaves in each visible pixel.
+enum Slopes<'a> {
+    /// For shadows and patterns, which change the light later. Empty if all roofs are flat.
+    Normals(&'a mut [[f32; 3]]),
+    /// The color, for one paint without them. Most pixels repeat the last normal.
+    Colors { buf: &'a mut [[u8; 4]], light: &'a LightParams, paint: &'a RoofPaint, last: ([f32; 3], [u8; 4]) },
+}
+
+impl Slopes<'_> {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Normals(buf) if buf.is_empty())
+    }
+
+    #[inline(always)]
+    fn set(&mut self, i: usize, normal: [f32; 3]) {
+        match self {
+            Self::Normals(buf) => {
+                if !buf.is_empty() {
+                    buf[i] = normal;
+                }
+            }
+            Self::Colors { buf, light, paint, last } => {
+                if last.0 != normal {
+                    let [r, g, b] = paint.lit(light, normal, 0.);
+                    *last = (normal, [r, g, b, 255]);
+                }
+                buf[i] = last.1;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RoofFace {
     Triangle([[f64; 2]; 3]),
@@ -1059,13 +1091,23 @@ pub fn draw_fill_extrusion(
     } else {
         AoEmitter::F32(vec![0.0f32; ao_n])
     };
-    let mut normal_buf = if flat { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
+    // Without shadows and patterns, the color of a sloped roof only depends on its normal.
+    let colored = !flat && !shadows && patterns.is_empty() && same_paint;
+    let mut normal_buf = if flat || colored { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
+    // Transparent where no roof covers the center of the pixel.
+    let mut color_buf = if colored { vec![[0u8; 4]; visible] } else { Vec::new() };
     let mut roof_ids = vec![0u32; visible];
     let mut coverage = vec![0u16; visible];
     let paints: Vec<RoofPaint> = if same_paint {
         vec![RoofPaint::new(&light, shapes[0].color, shapes[0].opacity)]
     } else {
         shapes.iter().map(|s| RoofPaint::new(&light, s.color, s.opacity)).collect()
+    };
+
+    let mut slopes = if colored {
+        Slopes::Colors { buf: &mut color_buf, light: &light, paint: &paints[0], last: ([f32::NAN; 3], [0; 4]) }
+    } else {
+        Slopes::Normals(&mut normal_buf)
     };
 
     // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
@@ -1094,7 +1136,7 @@ pub fn draw_fill_extrusion(
                 &mut height_buf,
                 columns.as_mut(),
                 &mut ao_emitter,
-                &mut normal_buf,
+                &mut slopes,
                 &mut roof_ids,
                 &mut coverage,
                 id as u32,
@@ -1124,7 +1166,7 @@ pub fn draw_fill_extrusion(
             &mut height_buf,
             columns.as_mut(),
             &mut ao_emitter,
-            &mut normal_buf,
+            &mut slopes,
             &mut roof_ids,
             &mut coverage,
             id as u32,
@@ -1180,6 +1222,7 @@ pub fn draw_fill_extrusion(
             &coverage,
             &roof_ids,
             &normal_buf,
+            &color_buf,
             &shadow_buf,
             &ao_buf,
             bw,
@@ -1198,6 +1241,7 @@ pub fn draw_fill_extrusion(
         &coverage,
         &roof_ids,
         &normal_buf,
+        &color_buf,
         &shadow_buf,
         &ao_buf,
         bw,
@@ -1220,6 +1264,7 @@ fn composite_rows<S: fearless_simd::Simd>(
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
+    color_buf: &[[u8; 4]],
     shadow_buf: &[f32],
     ao_buf: &[f32],
     bw: usize,
@@ -1309,6 +1354,11 @@ fn composite_rows<S: fearless_simd::Simd>(
                 dx += 1;
                 continue;
             }
+            if mask == 0x1ff && !color_buf.is_empty() && paints[0].opacity >= 1. {
+                target.px[t_idx] = color_buf[row_v + dx];
+                dx += 1;
+                continue;
+            }
             let b_idx = row_b + dx;
             let v_idx = row_v + dx;
             let wx = wx_off + dx;
@@ -1327,6 +1377,7 @@ fn composite_rows<S: fearless_simd::Simd>(
                 coverage,
                 roof_ids,
                 normal_buf,
+                color_buf,
                 shadow_buf,
                 ao_buf,
                 flat,
@@ -1345,6 +1396,7 @@ fn composite_rows_scalar(
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
+    color_buf: &[[u8; 4]],
     shadow_buf: &[f32],
     ao_buf: &[f32],
     bw: usize,
@@ -1373,7 +1425,7 @@ fn composite_rows_scalar(
             let wx = (pad_l - window.x0) + (x - cx0);
             composite_one(
                 target, t_idx, b_idx, v_idx, wx, bw, window, light, paints, same_paint, coverage, roof_ids, normal_buf,
-                shadow_buf, ao_buf, flat, patterns,
+                color_buf, shadow_buf, ao_buf, flat, patterns,
             );
         }
     }
@@ -1394,6 +1446,7 @@ fn composite_one(
     coverage: &[u16],
     roof_ids: &[u32],
     normal_buf: &[[f32; 3]],
+    color_buf: &[[u8; 4]],
     shadow_buf: &[f32],
     ao_buf: &[f32],
     flat: bool,
@@ -1438,7 +1491,11 @@ fn composite_one(
             target.px[t_idx] = raster::blend_pixel(target.px[t_idx], src.map(|v| v * opacity));
             return;
         }
-        let lit = if flat { paint.lit_flat(light, shadow) } else { paint.lit(light, normal_buf[lighting.1], shadow) };
+        let lit = match color_buf.get(lighting.1) {
+            Some(&[r, g, b, 255]) => [r, g, b],
+            None if !flat => paint.lit(light, normal_buf[lighting.1], shadow),
+            _ => paint.lit_flat(light, shadow),
+        };
         if opacity >= 1.0 {
             target.px[t_idx] = [lit[0], lit[1], lit[2], 255];
         } else {
@@ -2047,7 +2104,7 @@ fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
     ao_emitter: &mut AoEmitter,
-    normal_buf: &mut [[f32; 3]],
+    slopes: &mut Slopes,
     roof_ids: &mut [u32],
     coverage: &mut [u16],
     id: u32,
@@ -2146,7 +2203,7 @@ fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
         height_buf,
         columns,
         ao_emitter,
-        normal_buf,
+        slopes,
         roof_ids,
         coverage,
         id,
@@ -2164,7 +2221,7 @@ fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
         height_buf,
         columns,
         ao_emitter,
-        normal_buf,
+        slopes,
         roof_ids,
         coverage,
         id,
@@ -2194,7 +2251,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
     ao_emitter: &mut AoEmitter,
-    normal_buf: &mut [[f32; 3]],
+    slopes: &mut Slopes,
     roof_ids: &mut [u32],
     coverage: &mut [u16],
     id: u32,
@@ -2326,7 +2383,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                 ao_emitter.write_run_simd(simd, ao_win.index(ax0, y), ax1 - ax0, ao_strength, ao_code);
             }
         }
-        if flat && normal_buf.is_empty() && visible_y && !columns.as_ref().is_some_and(|c| c.weighted.is_some()) {
+        if flat && slopes.is_empty() && visible_y && !columns.as_ref().is_some_and(|c| c.weighted.is_some()) {
             let win_lo = c_lo.max(window.x0);
             let win_hi = c_hi.min(window.x1);
             // A lower roof can still be the highest caster of the stronger opacity.
@@ -2451,9 +2508,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                 height_buf[idx] = z;
                 if visible_y && (window.x0..window.x1).contains(&x) {
                     let vi = window.index(x, y);
-                    if !normal_buf.is_empty() {
-                        normal_buf[vi] = normal;
-                    }
+                    slopes.set(vi, normal);
                     roof_ids[vi] = id;
                 }
             }
@@ -2479,7 +2534,7 @@ fn rasterize_roof_scalar(
     height_buf: &mut [f32],
     mut columns: Option<&mut ShadowColumns>,
     ao_emitter: &mut AoEmitter,
-    normal_buf: &mut [[f32; 3]],
+    slopes: &mut Slopes,
     roof_ids: &mut [u32],
     coverage: &mut [u16],
     id: u32,
@@ -2611,9 +2666,7 @@ fn rasterize_roof_scalar(
                 height_buf[idx] = z;
                 if visible_y && (window.x0..window.x1).contains(&x) {
                     let vi = window.index(x, y);
-                    if !normal_buf.is_empty() {
-                        normal_buf[vi] = normal;
-                    }
+                    slopes.set(vi, normal);
                     roof_ids[vi] = id;
                 }
             }
@@ -5371,7 +5424,7 @@ mod tests {
                     &mut heights,
                     Some(&mut columns),
                     &mut ao,
-                    &mut [],
+                    &mut super::Slopes::Normals(&mut []),
                     &mut ids,
                     &mut coverage,
                     1,
@@ -5390,7 +5443,7 @@ mod tests {
                 &mut heights,
                 Some(&mut columns),
                 &mut ao,
-                &mut [],
+                &mut super::Slopes::Normals(&mut []),
                 &mut ids,
                 &mut coverage,
                 1,
@@ -5478,7 +5531,7 @@ mod tests {
                     &mut heights,
                     None,
                     &mut no_ao,
-                    &mut [],
+                    &mut super::Slopes::Normals(&mut []),
                     &mut ids,
                     &mut masks,
                     i as u32,
@@ -5497,7 +5550,7 @@ mod tests {
                 &mut heights,
                 None,
                 &mut no_ao,
-                &mut [],
+                &mut super::Slopes::Normals(&mut []),
                 &mut ids,
                 &mut masks,
                 i as u32,
@@ -5554,7 +5607,7 @@ mod tests {
                     &mut heights,
                     None,
                     &mut emitters,
-                    normals,
+                    &mut super::Slopes::Normals(normals),
                     &mut ids,
                     &mut masks,
                     1,
@@ -5573,7 +5626,7 @@ mod tests {
                 &mut heights,
                 None,
                 &mut emitters,
-                normals,
+                &mut super::Slopes::Normals(normals),
                 &mut ids,
                 &mut masks,
                 1,
@@ -5644,7 +5697,7 @@ mod tests {
                     &mut heights,
                     Some(&mut columns),
                     &mut emitters,
-                    normals,
+                    &mut super::Slopes::Normals(normals),
                     &mut ids,
                     &mut masks,
                     id as u32,
@@ -6924,11 +6977,10 @@ mod tests {
         assert!(blue(&picture) < blue(&draw(vec![low])));
         let red: std::collections::HashSet<_> =
             picture.as_chunks::<4>().0.iter().filter(|p| p[0] > 40 && p[1] < 40 && p[2] < 40).collect();
-        // The wall runs straight north, so it has one shade.
-        assert_eq!(red.len(), 2, "a wall and a roof");
+        assert!(red.len() > 10, "a wall that runs north gets darker towards the ground");
         let turned = render_geojson(blocks(vec![tall], json!({})), camera_view([0.0004, -0.0004], 0.0));
         let shades: std::collections::HashSet<_> = turned.as_chunks::<4>().0.iter().collect();
-        assert!(shades.len() > 10, "a wall gets darker towards the ground");
+        assert!(shades.len() > 10, "so does one that runs east");
     }
 
     fn tilted(style: &serde_json::Value, view: View, pitch: f64) -> Vec<u8> {
@@ -7217,6 +7269,72 @@ mod tests {
                 assert!((covered - area(&ring).abs()).abs() < 1e-3, "{shape:?}: {covered}");
             }
         }
+    }
+
+    #[test]
+    fn hipped_roofs_and_their_walls_are_cut_only_where_they_bend() {
+        // Two sides and both halves of two ends. The breaks of a mansard double them.
+        for (shape, parts) in [(RoofShape::Hipped, 6), (RoofShape::HalfHipped, 6), (RoofShape::Mansard, 12)] {
+            for ring in
+                [[[10., 20.], [90., 30.], [84., 78.], [4., 68.]], [[20., 10.], [30., 90.], [78., 84.], [68., 4.]]]
+            {
+                let frame = RoofFrame::compute(&ring, None);
+                let roof = perspective::Roof { shape, frame, radial: None, eaves: 5., rise: 20., m_per_px: 1. };
+                let creases = roof.creases();
+                let mut count = 0;
+                creases.split(&ring, &mut |_| count += 1);
+                assert_eq!(count, parts, "{shape:?}");
+                // Walls in every direction through the roof.
+                for i in 0..360 {
+                    let (sin, cos) = (f64::from(i) * 0.5_f64).to_radians().sin_cos();
+                    let off = f64::from(i * 7 % 50 - 25) * 0.7;
+                    let [a, b] = [-60., 60.].map(|t| [47. + t * cos - off * sin, 49. + t * sin + off * cos]);
+                    let at = |t: f64| roof.at(crate::render::roof::mix(a, b, t));
+                    let inside = |t: f64| (at(t).0 - roof.eaves).abs() > 0.1;
+                    let mut cuts = creases.cuts(a, b);
+                    cuts.sort_by(f64::total_cmp);
+                    // Only the center line, which also halves the ends, can cut where nothing bends.
+                    let even = |t: f64| inside(t) && at(t - 1e-6).1 == at(t + 1e-6).1;
+                    assert!(cuts.iter().filter(|&&t| even(t)).count() <= 1, "{shape:?}: wall {i}");
+                    for k in 1..1000 {
+                        let [s, t] = [k, k + 1].map(|k| f64::from(k) / 1001.);
+                        if inside(s) && inside(t) && at(s).1 != at(t).1 {
+                            assert!(cuts.iter().any(|c| (s..=t).contains(c)), "{shape:?}: a bend at {s} of wall {i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiles_of_one_color_match_those_that_store_normals() {
+        let shapes = ["gabled", "hipped", "mansard", "dome", "flat", "gambrel"];
+        let mut houses: Vec<_> = (0..36)
+            .map(|i| {
+                let [x, y] = [i % 6, i / 6].map(|v| f64::from(v) * 0.0008 + 0.0003);
+                let size = 0.0005 + f64::from(i % 5) * 0.0001;
+                let props = json!({"h": 10 + i * 7 % 40, "c": "#c86d51", "shape": shapes[i as usize % 6]});
+                rect_feature(x, y, x + size, y + size * 0.7, props)
+            })
+            .collect();
+        let draw = |houses: &[serde_json::Value], opacity: f64, ao: f64| {
+            let mut style = blocks(
+                houses.to_vec(),
+                json!({"fill-extrusion-opacity": opacity, "fill-extrusion-ambient-occlusion-ground-intensity": ao,
+                    "fill-extrusion-ambient-occlusion-ground-radius": 4}),
+            );
+            style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape": ["get", "shape"]});
+            render_geojson(style, View::tile(16, 32768, 32767, 512))
+        };
+        houses[1]["properties"]["h"] = json!(60);
+        let plain = [(1., 0.), (0.7, 0.), (1., 0.6)].map(|(opacity, ao)| draw(&houses, opacity, ao));
+        let colors: std::collections::HashSet<_> = plain[0].as_chunks::<4>().0.iter().collect();
+        assert!(colors.len() > 30, "{}", colors.len());
+        // Hidden in a taller house. A second color makes the tile keep the normals.
+        houses.insert(0, rect_feature(0.0013, 0.0004, 0.0014, 0.0005, json!({"h": 2, "c": "#00f", "shape": "flat"})));
+        let mixed = [(1., 0.), (0.7, 0.), (1., 0.6)].map(|(opacity, ao)| draw(&houses, opacity, ao));
+        assert!(plain == mixed);
     }
 
     #[test]

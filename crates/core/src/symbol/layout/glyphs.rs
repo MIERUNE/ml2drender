@@ -204,11 +204,15 @@ fn value_to_template(v: &Value, text_tokens: bool, empty_str: &Arc<str>) -> Text
 
 impl LabelStyle {
     pub(super) fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
-        let text_prop = layer.layout(crate::expression::style::Layout::TextField);
-        let text_tokens = layer.layout_properties().resolves_tokens(crate::expression::style::Layout::TextField);
+        use crate::expression::style::Layout;
+        let text_prop = layer.layout(Layout::TextField);
+        let text_tokens = layer.layout_properties().resolves_tokens(Layout::TextField);
         let empty_str: Arc<str> = Arc::from("");
+        let names = ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let eval_ctx = ctx.eval_context(tile.overscaled_z as f64).with_image_lookup(&lookup);
         let text_field = if text_prop.is_constant() {
-            let v = ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile);
+            let v = text_prop.evaluate(&eval_ctx);
             let empty = match &v {
                 Value::String(s) => s.is_empty(),
                 Value::Formatted(t) => t.is_empty(),
@@ -220,22 +224,18 @@ impl LabelStyle {
             }
             Some(value_to_template(&v, text_tokens, &empty_str))
         } else if text_prop.is_feature_constant() {
-            let v = ctx.layout(layer, crate::expression::style::Layout::TextField, None, tile);
+            let v = text_prop.evaluate(&eval_ctx);
             Some(value_to_template(&v, text_tokens, &empty_str))
         } else {
             None
         };
-        let font_prop = layer.layout(crate::expression::style::Layout::TextFont);
-        let font = font_prop
-            .is_feature_constant()
-            .then(|| ctx.layout(layer, crate::expression::style::Layout::TextFont, None, tile));
+        let font_prop = layer.layout(Layout::TextFont);
+        let font = font_prop.is_feature_constant().then(|| font_prop.evaluate(&eval_ctx));
         if font_prop.is_constant() && matches!(&font, Some(Value::Array(a)) if a.is_empty()) {
             return Self::default();
         }
-        let transform = layer
-            .layout(crate::expression::style::Layout::TextTransform)
-            .is_feature_constant()
-            .then(|| ctx.layout(layer, crate::expression::style::Layout::TextTransform, None, tile));
+        let transform_prop = layer.layout(Layout::TextTransform);
+        let transform = transform_prop.is_feature_constant().then(|| transform_prop.evaluate(&eval_ctx));
         LabelStyle {
             has_text: true,
             text_field,
@@ -425,13 +425,21 @@ pub(super) enum IconInput<'a> {
 }
 
 impl<'a> IconInput<'a> {
+    #[cfg(test)]
     pub(super) fn new(layer: &'a Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
+        let names = ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let eval_ctx = ctx.eval_context(tile.overscaled_z as f64).with_image_lookup(&lookup);
+        Self::new_in(layer, ctx, &eval_ctx)
+    }
+
+    pub(super) fn new_in(layer: &'a Layer, ctx: &Ctx, eval_ctx: &crate::expression::EvalContext) -> Self {
         let key = crate::expression::style::Layout::IconImage;
         let prop = layer.layout(key);
         if !prop.is_feature_constant() {
             return Self::Dynamic(prop);
         }
-        let value = ctx.eval(prop, None, tile, tile.overscaled_z as f64);
+        let value = prop.evaluate(eval_ctx);
         if let Value::String(s) = &value
             && s.contains('{')
             && layer.layout_properties().resolves_tokens(key)
@@ -550,12 +558,16 @@ impl<'a> GlyphScan<'a> {
 
     fn needs_vertical_forms(&self, tile: &RenderTile) -> bool {
         use crate::expression::style::Layout;
-        let layout = |key: Layout| self.ctx.layout(self.layer, key, None, tile);
+        let names = self.ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let eval_ctx = self.ctx.eval_context(tile.overscaled_z as f64).with_image_lookup(&lookup);
+        let layout = |key: Layout| self.layer.layout(key).evaluate(&eval_ctx);
         if layout(Layout::SymbolPlacement).as_str() == Some("point") {
             // Point labels only need writing modes, independent of rotation and pitch.
             matches!(layout(Layout::TextWritingMode), Value::Array(a) if a.iter().any(|m| m.as_str() == Some("vertical")))
         } else {
-            layout(Layout::TextKeepUpright).is_truthy() && Resolved::new(self.layer, self.ctx, tile).text_along_line()
+            layout(Layout::TextKeepUpright).is_truthy()
+                && Resolved::eval_in(self.layer, self.ctx, &eval_ctx).text_along_line()
         }
     }
 }

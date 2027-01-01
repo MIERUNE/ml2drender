@@ -130,21 +130,23 @@ impl<'a> LineProjector<'a> {
         p
     }
 
-    /// Next vertex index in `[start, end)` moving in `direction` whose projected position differs from `from`.
+    /// Next vertex index in `[start, end)` moving in `direction` whose projected position differs from `from`,
+    /// which is at `from_tile` in the tile.
+    #[allow(clippy::too_many_arguments)]
     fn next_distinct_vertex(
         &self,
         index: isize,
         direction: isize,
         start: isize,
         end: isize,
-        from: P,
+        (from_tile, from): (P, P),
         cache: &mut Cache,
     ) -> Option<(usize, P)> {
         let mut i = index + direction;
         while i >= start && i < end {
             let p = self.vertex(i as usize, cache);
             if !(p[0].is_finite() && p[1].is_finite()) {
-                return None;
+                return Some((i as usize, self.towards_camera(from_tile, from, self.bucket.line_vertex(i as usize))?));
             }
             if mag(sub(p, from)) > 0.0 {
                 return Some((i as usize, p));
@@ -152,6 +154,26 @@ impl<'a> LineProjector<'a> {
             i += direction;
         }
         None
+    }
+
+    /// Where a segment from `from_tile`, which is drawn at `from`, goes on the screen if it ends at `to` behind a
+    /// tilted camera: another point of the same line, out of view (`projectTruncatedLineSegment`). `None` if `to`
+    /// is hidden otherwise.
+    #[cold]
+    fn towards_camera(&self, from_tile: P, from: P, to: P) -> Option<P> {
+        let warp = self.transform.warp()?;
+        let [x, y] = [to[0] + self.translation[0], to[1] + self.translation[1]];
+        let world = [self.origin[0] + x * self.scale, self.origin[1] + y * self.scale];
+        if !warp.behind_camera(world.map(|v| v / self.transform.world_size)) {
+            return None;
+        }
+        let along = sub(to, from_tile);
+        // One tile unit away from the camera. The line is straight on the screen, too.
+        let before = self.project([0, 1].map(|i| from_tile[i] - along[i] / mag(along)));
+        let back = sub(from, before);
+        let length = mag(back);
+        let far = 4.0 * (self.transform.width + self.transform.height);
+        (length > 0.0 && length.is_finite()).then(|| [0, 1].map(|i| from[i] + back[i] / length * far))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -171,8 +193,9 @@ impl<'a> LineProjector<'a> {
             return *p;
         }
         let offset_current = [current[0] + normal[0], current[1] + normal[1]];
+        let at = (self.bucket.line_vertex(index), current);
         let Some((next_index, next)) =
-            self.next_distinct_vertex(index as isize, direction, start as isize, end as isize, current, cache)
+            self.next_distinct_vertex(index as isize, direction, start as isize, end as isize, at, cache)
         else {
             cache.offsets.insert(index, offset_current);
             return offset_current;
@@ -213,8 +236,9 @@ impl<'a> LineProjector<'a> {
         current: P,
         cache: &mut Cache,
     ) -> bool {
+        let at = (self.bucket.line_vertex(index), current);
         let Some((prev_index, _)) =
-            self.next_distinct_vertex(index as isize, -direction, start as isize, end as isize, current, cache)
+            self.next_distinct_vertex(index as isize, -direction, start as isize, end as isize, at, cache)
         else {
             return false;
         };
@@ -260,9 +284,12 @@ impl<'a> LineProjector<'a> {
         let (mut distance, mut segment_distance) = (0.0, 0.0);
         let mut path = Vec::new();
         let mut segment_vec = [0.0, 0.0];
+        let mut current_tile = sym_anchor(sym);
         while distance + segment_distance <= abs_offset {
-            let (next_index, next) = self.next_distinct_vertex(index, direction, start, end, current, cache)?;
+            let (next_index, next) =
+                self.next_distinct_vertex(index, direction, start, end, (current_tile, current), cache)?;
             index = next_index as isize;
+            current_tile = self.bucket.line_vertex(next_index);
             distance += segment_distance;
             previous = current;
             offset_previous = offset_intersection;
@@ -332,8 +359,12 @@ impl<'a> LineProjector<'a> {
     /// first and last glyphs. A single glyph (`None`) follows its line segment.
     fn orientation_change(&self, sym: &PlacedSymbol, ends: Option<[P; 2]>) -> Option<Change> {
         let [a, b] = ends.unwrap_or_else(|| {
-            let next = sym.line_start + sym.segment.unwrap_or(0) + 1;
-            [self.project(sym_anchor(sym)), self.project(self.bucket.line_vertex(next))]
+            let next = self.bucket.line_vertex(sym.line_start + sym.segment.unwrap_or(0) + 1);
+            let (anchor, mut end) = (self.project(sym_anchor(sym)), self.project(next));
+            if !end[0].is_finite() {
+                end = self.towards_camera(sym_anchor(sym), anchor, next).unwrap_or(end);
+            }
+            [anchor, end]
         });
         let (a, b) = (self.screen_of(a), self.screen_of(b));
         if sym.writing_mode == WritingMode::Horizontal && (b[1] - a[1]).abs() > (b[0] - a[0]).abs() {

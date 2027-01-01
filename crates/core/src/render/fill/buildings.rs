@@ -140,6 +140,11 @@ pub(in crate::render) fn clip_roof(points: &[[f64; 3]; 3], sides: [bool; 4], mut
     }
 }
 
+/// GL JS leaves out walls where a tile cut the footprint.
+pub(in crate::render) fn on_boundary([a, b]: [[f64; 2]; 2]) -> bool {
+    (0..2).any(|k| a[k] == b[k] && !(0. ..=EXTENT).contains(&a[k]))
+}
+
 // Clip a vertical wall segment `c -> d` against the tile's `[0, EXTENT]` square.
 // Because the walls are vertical, the clip parameter depends only on `(x, y)` and
 // always yields at most one quad.

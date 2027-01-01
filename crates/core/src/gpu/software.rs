@@ -146,11 +146,12 @@ impl Renderer {
                         None,
                         &light,
                         false,
+                        None,
                         |_| None,
                         index.as_deref_mut(),
                     )
                 })?;
-            for (_, tilt, mesh, _) in scenes {
+            for render::TileMesh { tilt, mesh, .. } in scenes {
                 if !mesh.effects.is_empty() {
                     mask.resize(w * h, 0u8);
                     ground_effects([w, h], &mut mask, &mesh, tilt, &light, ao);

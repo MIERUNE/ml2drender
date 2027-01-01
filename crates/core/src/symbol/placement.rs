@@ -3,7 +3,7 @@
 //! where the settled state is "visible iff placed").
 
 use super::anchors::{self, P};
-use super::layout::{CollisionBox, PlacedSymbol, Resolved, SizeData, SymbolBucket, SymbolInstance, overlap_mode};
+use super::layout::{CollisionBox, PlacedSymbol, Resolved, SizeData, SymbolBucket, SymbolInstance, overlap_mode_in};
 use super::shaping::{self, WritingMode};
 use crate::render::{Ctx, EXTENT, num};
 use crate::style::Layer;
@@ -974,11 +974,32 @@ struct LayerInputs {
 
 impl Inputs {
     pub(crate) fn new(ctx: &Ctx, layers: &[LayerBuckets], tiled: bool) -> Self {
+        let borders = tiled.then(|| TileState::new(ctx.transform, viewport_padding(tiled)).borders);
         let layers = layers
             .iter()
             .map(|lb| {
-                let resolved = Resolved::for_view(lb.layer, ctx, &lb.buckets.first()?.tile);
-                let buckets = lb.buckets.iter().map(|b| (b.id, Settings::new(ctx, lb, &resolved, b, tiled))).collect();
+                let first_tile = &lb.buckets.first()?.tile;
+                let resolved = Resolved::for_view(lb.layer, ctx, first_tile);
+                // Paint translations depend only on the current camera zoom, not the tile.
+                let text_translate = ctx.translate(lb.layer, "text", first_tile);
+                let icon_translate = ctx.translate(lb.layer, "icon", first_tile);
+                let mut cached_zoom: Option<(u8, ZoomSettings)> = None;
+                let buckets = lb
+                    .buckets
+                    .iter()
+                    .map(|b| {
+                        let z = b.tile.overscaled_z;
+                        let zs = match &cached_zoom {
+                            Some((cz, zs)) if *cz == z => *zs,
+                            _ => {
+                                let zs = ZoomSettings::new(ctx, lb.layer, &resolved, z, tiled);
+                                cached_zoom = Some((z, zs));
+                                zs
+                            }
+                        };
+                        (b.id, Settings::new(ctx, lb, &resolved, b, &zs, text_translate, icon_translate, borders))
+                    })
+                    .collect();
                 Some(LayerInputs { resolved, buckets })
             })
             .collect();
@@ -988,6 +1009,46 @@ impl Inputs {
 
 fn viewport_padding(tiled: bool) -> f64 {
     if tiled { TILE_VIEWPORT_PADDING } else { VIEWPORT_PADDING }
+}
+
+/// Layout-zoom placement properties shared by all buckets of a layer at one `overscaled_z`.
+#[derive(Clone, Copy)]
+struct ZoomSettings {
+    text_optional: bool,
+    icon_optional: bool,
+    text_mode: Overlap,
+    icon_mode: Overlap,
+    has_icon_text_fit: bool,
+    text_ignore: bool,
+    icon_ignore: bool,
+    text_padding: f64,
+    keep_upright: bool,
+    avoid_edges: bool,
+}
+
+impl ZoomSettings {
+    fn new(ctx: &Ctx, layer: &Layer, res: &Resolved, overscaled_z: u8, tiled: bool) -> Self {
+        use crate::expression::style::Layout as K;
+        let names = ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let eval_ctx = ctx.eval_context(overscaled_z as f64).with_image_lookup(&lookup);
+        let lay = |key: K| layer.layout(key).evaluate(&eval_ctx);
+        // Not `line-center` (Native's `getAvoidEdges`): those are placed in the second pass and may
+        // be cut at the border.
+        let avoid_edges = tiled && (res.placement == "line" || lay(K::SymbolAvoidEdges).is_truthy());
+        Self {
+            text_optional: lay(K::TextOptional).is_truthy(),
+            icon_optional: lay(K::IconOptional).is_truthy(),
+            text_mode: Overlap::from(overlap_mode_in(layer, &eval_ctx, K::TextOverlap)),
+            icon_mode: Overlap::from(overlap_mode_in(layer, &eval_ctx, K::IconOverlap)),
+            has_icon_text_fit: lay(K::IconTextFit).as_str().is_some_and(|s| s != "none"),
+            text_ignore: lay(K::TextIgnorePlacement).is_truthy(),
+            icon_ignore: lay(K::IconIgnorePlacement).is_truthy(),
+            text_padding: num(&lay(K::TextPadding)),
+            keep_upright: lay(K::TextKeepUpright).is_truthy(),
+            avoid_edges,
+        }
+    }
 }
 
 /// A bucket's placement settings (`PlacementContext`).
@@ -1013,49 +1074,55 @@ struct Settings {
 }
 
 impl Settings {
-    fn new(ctx: &Ctx, lb: &LayerBuckets, res: &Resolved, bucket: &SymbolBucket, tiled: bool) -> Self {
-        let layer = lb.layer;
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ctx: &Ctx,
+        lb: &LayerBuckets,
+        res: &Resolved,
+        bucket: &SymbolBucket,
+        zs: &ZoomSettings,
+        text_translate: P,
+        icon_translate: P,
+        borders: Option<[f64; 4]>,
+    ) -> Self {
         let tile = bucket.tile;
-        let lay = |n: &str| ctx.layout(layer, n, None, &tile);
-        let text_optional = lay("text-optional").is_truthy();
-        let icon_optional = lay("icon-optional").is_truthy();
-        let text_mode = Overlap::from(overlap_mode(layer, ctx, &tile, "text"));
-        let icon_mode = Overlap::from(overlap_mode(layer, ctx, &tile, "icon"));
         let has_text_data = !bucket.text.is_empty();
         let has_icon_data = !bucket.icon.is_empty();
         let overscale = 2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32);
         let to_tile = EXTENT / ctx.tile_px(&tile);
-        let params = |side: &str, rotate_with_map: bool, pitch_with_map: bool| {
-            let translation = ctx.translate(layer, side, &tile);
-            BoxParams {
-                text_pixel_ratio: 512.0 * overscale / EXTENT,
-                rotate_with_map,
-                pitch_with_map,
-                translation: [translation[0] * to_tile, translation[1] * to_tile],
-            }
+        let text_pixel_ratio = 512.0 * overscale / EXTENT;
+        let params = |translation: P, rotate_with_map: bool, pitch_with_map: bool| BoxParams {
+            text_pixel_ratio,
+            rotate_with_map,
+            pitch_with_map,
+            translation: [translation[0] * to_tile, translation[1] * to_tile],
         };
-        // Not `line-center` (Native's `getAvoidEdges`): those are placed in the second pass and may
-        // be cut at the border.
-        let avoid_edges = (tiled && (res.placement == "line" || lay("symbol-avoid-edges").is_truthy()))
-            .then(|| TileState::new(ctx.transform, viewport_padding(tiled)).borders);
         Self {
-            text_optional,
-            icon_optional,
-            text_mode,
-            icon_mode,
-            always_show_text: text_mode == Overlap::Always
-                && (icon_mode == Overlap::Always || !has_icon_data || icon_optional),
-            always_show_icon: icon_mode == Overlap::Always
-                && (text_mode == Overlap::Always || !has_text_data || text_optional),
-            has_icon_text_fit: lay("icon-text-fit").as_str().is_some_and(|s| s != "none"),
-            text_ignore: lay("text-ignore-placement").is_truthy(),
-            icon_ignore: lay("icon-ignore-placement").is_truthy(),
+            text_optional: zs.text_optional,
+            icon_optional: zs.icon_optional,
+            text_mode: zs.text_mode,
+            icon_mode: zs.icon_mode,
+            always_show_text: zs.text_mode == Overlap::Always
+                && (zs.icon_mode == Overlap::Always || !has_icon_data || zs.icon_optional),
+            always_show_icon: zs.icon_mode == Overlap::Always
+                && (zs.text_mode == Overlap::Always || !has_text_data || zs.text_optional),
+            has_icon_text_fit: zs.has_icon_text_fit,
+            text_ignore: zs.text_ignore,
+            icon_ignore: zs.icon_ignore,
             group: lb.group,
-            text_padding: num(&lay("text-padding")),
-            keep_upright: lay("text-keep-upright").is_truthy(),
-            text_params: params("text", res.text_rotation_alignment == "map", res.text_pitch_alignment == "map"),
-            icon_params: params("icon", res.icon_rotation_alignment == "map", res.icon_pitch_alignment == "map"),
-            avoid_edges,
+            text_padding: zs.text_padding,
+            keep_upright: zs.keep_upright,
+            text_params: params(
+                text_translate,
+                res.text_rotation_alignment == "map",
+                res.text_pitch_alignment == "map",
+            ),
+            icon_params: params(
+                icon_translate,
+                res.icon_rotation_alignment == "map",
+                res.icon_pitch_alignment == "map",
+            ),
+            avoid_edges: zs.avoid_edges.then(|| borders.expect("tiled placement borders")),
             debug: lb.debug,
         }
     }
@@ -1891,7 +1958,17 @@ mod tests {
         let lb = LayerBuckets { layer: &style.layers[0], buckets: &buckets, group: 0, debug: false };
         let res = Resolved::for_view(lb.layer, &ctx, &tile);
         let owned = OwnedTiles::default();
-        let settings = Settings::new(&ctx, &lb, &res, &bucket, false);
+        let zs = ZoomSettings::new(&ctx, lb.layer, &res, tile.overscaled_z, false);
+        let settings = Settings::new(
+            &ctx,
+            &lb,
+            &res,
+            &bucket,
+            &zs,
+            ctx.translate(lb.layer, "text", &tile),
+            ctx.translate(lb.layer, "icon", &tile),
+            None,
+        );
         let placer = BucketPlacer::new(&ctx, &res, &bucket, &settings, &owned, false);
 
         // Find a point near the eastern limb on the equator (tile y = EXTENT is equator for z=1, y=0)
@@ -2037,7 +2114,17 @@ mod tests {
             let transform = Transform::new([0.0, 0.0], 0.0, bearing, 512.0, 512.0, 1.0);
             let ctx = Ctx::new(&transform, &images);
             let res = Resolved::for_view(layer, &ctx, &tile);
-            let settings = Settings::new(&ctx, &lb, &res, &bucket, false);
+            let zs = ZoomSettings::new(&ctx, layer, &res, tile.overscaled_z, false);
+            let settings = Settings::new(
+                &ctx,
+                &lb,
+                &res,
+                &bucket,
+                &zs,
+                ctx.translate(layer, "text", &tile),
+                ctx.translate(layer, "icon", &tile),
+                None,
+            );
             let placer = BucketPlacer::new(&ctx, &res, &bucket, &settings, &owned, false);
             let pt = placer.proj.project(cb.anchor_f64());
             let (aabb, occluded, _) = placer.project_box_with_status(&cb, &placer.settings.text_params, None);
@@ -2093,5 +2180,76 @@ mod tests {
         assert_eq!(std::mem::size_of::<CollisionBox>(), 12);
         #[cfg(not(feature = "scene-capture"))]
         assert!(std::mem::size_of::<InstancePlacement>() <= 32);
+    }
+
+    #[test]
+    fn inputs_caches_zoom_settings_per_overscaled_z_and_translates() {
+        let style = Style::parse(serde_json::json!({
+            "version": 8,
+            "sources": {},
+            "layers": [{
+                "id": "s",
+                "type": "symbol",
+                "source": "s",
+                "layout": {
+                    "text-padding": ["step", ["zoom"], 2, 5, 10],
+                    "symbol-avoid-edges": ["step", ["zoom"], false, 5, true],
+                    "text-overlap": ["step", ["zoom"], "never", 5, "always"]
+                },
+                "paint": {
+                    "text-translate": [4, -6],
+                    "text-translate-anchor": "map"
+                }
+            }]
+        }));
+        let layer = &style.layers[0];
+        let make_bucket = |id: u64, z: u8| {
+            let tile = RenderTile { overscaled_z: z, wrap: 0, canonical: TileId { z: z.min(4), x: 0, y: 0 } };
+            Rc::new(SymbolBucket {
+                id,
+                glyph_layer: None,
+                tile,
+                features: Vec::new(),
+                instances: Vec::new(),
+                text: Vec::new(),
+                icon: Vec::new(),
+                quads: Default::default(),
+                line_vertices: Vec::new(),
+                text_size: SizeData::Constant(16.0),
+                icon_size: SizeData::Constant(1.0),
+                sdf_icons: false,
+                icons_need_linear: false,
+                has_cursive_text: false,
+                icons_in_text: false,
+                demands: Vec::new(),
+                edits: Default::default(),
+                sort_key_ranges: Vec::new(),
+                tile_pixel_ratio: EXTENT / 512.0,
+                can_overlap: false,
+                viewport_order: Default::default(),
+                spots: Default::default(),
+                sort_features_by_y: false,
+                allow_vertical_placement: false,
+                writing_modes: &[],
+                #[cfg(feature = "scene-capture")]
+                fallback_labels: Vec::new(),
+            })
+        };
+        let buckets = [make_bucket(1, 4), make_bucket(2, 4), make_bucket(3, 5)];
+        let lb = [LayerBuckets { layer, buckets: &buckets, group: 0, debug: false }];
+        let images = crate::sprite::ImageMap::default();
+        let transform = Transform::new([0.0, 0.0], 5.0, 0.0, 512.0, 512.0, 1.0);
+        let ctx = Ctx::new(&transform, &images);
+        let inputs = Inputs::new(&ctx, &lb, true);
+        let li = inputs.layers[0].as_ref().expect("layer inputs");
+        assert_eq!(li.buckets[0].1.text_padding, 2.0);
+        assert_eq!(li.buckets[1].1.text_padding, 2.0);
+        assert_eq!(li.buckets[2].1.text_padding, 10.0);
+        assert_eq!(li.buckets[0].1.text_mode, Overlap::Never);
+        assert_eq!(li.buckets[2].1.text_mode, Overlap::Always);
+        assert!(li.buckets[0].1.avoid_edges.is_none());
+        assert!(li.buckets[2].1.avoid_edges.is_some());
+        assert_ne!(li.buckets[0].1.text_params.translation, [0.0, 0.0]);
+        assert_eq!(li.buckets[0].1.icon_params.translation, [0.0, 0.0]);
     }
 }
