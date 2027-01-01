@@ -933,11 +933,13 @@ fn clip_half_plane(
         if include_zero { s >= 0.0 } else { s > 0.0 }
     };
     let keep_left = dx < 0.0;
-    let (first, last) = (inside(rx0), inside(rx1 - 1));
-    if first && last {
+    // Most rows are wholly inside. Test the pixel with the smallest signed
+    // distance first and only test the opposite end if that one fails.
+    let (min_x, max_x) = if keep_left { (rx1 - 1, rx0) } else { (rx0, rx1 - 1) };
+    if inside(min_x) {
         return (rx0, rx1);
     }
-    if !first && !last {
+    if !inside(max_x) {
         return (rx0, rx0);
     }
     // Solve for the crossing, then step to the pixel where the test above changes, since
@@ -1247,46 +1249,62 @@ fn shade_body_span<const CULL: bool>(
         return;
     }
 
+    // On short rows the divisions and the rounded core endpoints cost
+    // more than stepping through the few pixels in the interior.
+    if row_px.len() < 24 || paint.inner_r <= 0.0 || p_step == 0.0 {
+        shade_body_fringe::<CULL>(row_px, row_occ, layer, perp, p_step, paint);
+    } else {
+        shade_long_body_span::<CULL>(row_px, row_occ, layer, perp, p_step, paint);
+    }
+}
+
+#[inline(never)]
+fn shade_long_body_span<const CULL: bool>(
+    row_px: &mut [[u8; 4]],
+    row_occ: &[u8],
+    layer: u8,
+    perp: f32,
+    p_step: f32,
+    paint: &SegPaint,
+) {
     let len = row_px.len();
     let inner_r = paint.inner_r;
-    if len >= 8 && inner_r > 0.0 && p_step != 0.0 {
-        let radius = f64::from(inner_r);
-        let p0 = f64::from(perp);
-        let ps = f64::from(p_step);
-        let t0 = (-radius - p0) / ps;
-        let t1 = (radius - p0) / ps;
-        let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-        let c0 = (lo.ceil() as usize).min(len);
-        let c1 = ((hi.floor() + 1.) as usize).clamp(c0, len);
-        if c1 - c0 >= 4 {
-            // The reference loop accumulates f32 steps. On long shallow lines its
-            // endpoints can differ from the analytical intersection. The steps
-            // are monotone, so checking both endpoints covers the entire run.
-            let first = shade_body_fringe::<CULL>(
-                &mut row_px[..c0],
-                if CULL { &row_occ[..c0] } else { &[] },
-                layer,
-                perp,
-                p_step,
-                paint,
-            );
-            let last = advance_perp(first, p_step, c1 - c0 - 1);
-            let (end, next) = if first.abs() <= inner_r && last.abs() <= inner_r {
-                fill_core_span::<CULL>(&mut row_px[c0..c1], if CULL { &row_occ[c0..c1] } else { &[] }, layer, paint);
-                (c1, last + p_step)
-            } else {
-                (c0, first)
-            };
-            shade_body_fringe::<CULL>(
-                &mut row_px[end..],
-                if CULL { &row_occ[end..] } else { &[] },
-                layer,
-                next,
-                p_step,
-                paint,
-            );
-            return;
-        }
+    let radius = f64::from(inner_r);
+    let p0 = f64::from(perp);
+    let ps = f64::from(p_step);
+    let t0 = (-radius - p0) / ps;
+    let t1 = (radius - p0) / ps;
+    let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    let c0 = (lo.ceil() as usize).min(len);
+    let c1 = ((hi.floor() + 1.) as usize).clamp(c0, len);
+    if c1 - c0 >= 4 {
+        // The reference loop accumulates f32 steps. On long shallow lines its
+        // endpoints can differ from the analytical intersection. The steps
+        // are monotone, so checking both endpoints covers the entire run.
+        let first = shade_body_fringe::<CULL>(
+            &mut row_px[..c0],
+            if CULL { &row_occ[..c0] } else { &[] },
+            layer,
+            perp,
+            p_step,
+            paint,
+        );
+        let last = advance_perp(first, p_step, c1 - c0 - 1);
+        let (end, next) = if first.abs() <= inner_r && last.abs() <= inner_r {
+            fill_core_span::<CULL>(&mut row_px[c0..c1], if CULL { &row_occ[c0..c1] } else { &[] }, layer, paint);
+            (c1, last + p_step)
+        } else {
+            (c0, first)
+        };
+        shade_body_fringe::<CULL>(
+            &mut row_px[end..],
+            if CULL { &row_occ[end..] } else { &[] },
+            layer,
+            next,
+            p_step,
+            paint,
+        );
+        return;
     }
     shade_body_fringe::<CULL>(row_px, row_occ, layer, perp, p_step, paint);
 }
@@ -1934,6 +1952,26 @@ mod tests {
                             assert_eq!(advance_perp(start, step, count), expected, "{start} {step} {count}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_and_long_body_spans_match_pixel_steps() {
+        let layout = ThinLayout { cap: Cap::Butt, join: Join::Miter, miter_limit: 2.0, round_limit: 1.05 };
+        let occ: Vec<_> = (0..64).map(|i| (i % 3) as u8).collect();
+        for color in [[0.2, 0.5, 0.8, 1.0], [0.1, 0.2, 0.3, 0.5]] {
+            let painter = PathPainter::new([0, 0, 64, 1], layout, color, 3.5, 1.0, Shift::default(), false);
+            let paint = &painter.paint;
+            for len in [1, 7, 8, 15, 16, 23, 24, 25, 64] {
+                for step in [-0.31, 0.17, 0.31] {
+                    let start = -step * len as f32 * 0.5;
+                    let mut actual = vec![[23, 37, 67, 128]; len];
+                    let mut expected = actual.clone();
+                    shade_body_fringe::<true>(&mut expected, &occ[..len], 1, start, step, paint);
+                    shade_body_span::<true>(&mut actual, &occ[..len], 1, None, 0, 0, start, step, paint);
+                    assert_eq!(actual, expected, "len={len}, step={step}, color={color:?}");
                 }
             }
         }
