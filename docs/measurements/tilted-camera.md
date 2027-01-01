@@ -8,7 +8,25 @@ status: draft
 
 The experiment starts at `6fa20529` with [CPU building patterns](https://github.com/MIERUNE/ml2drender/pull/818) and the [WebGPU globe, terrain and marks](https://github.com/MIERUNE/ml2drender/pull/819) on main. Revision `0795117e` makes the same tilted projection available on the CPU and projects roof and wall triangles for drawing and picking. Revision `9cbb7eeb` adds per-feature building opacity and weighted shadows from [the CPU pitch experiment](https://github.com/MIERUNE/ml2drender/pull/832) (`df450726` and `cf5e87ca`).
 
-## Integration boundary
+## Combined camera and projection changes
+
+Revision `bf887960` incorporates main through `39ba52f5`. It uses the per-feature opacity implementation from [#843](https://github.com/MIERUNE/ml2drender/pull/843), including its shared-opacity sweep and two-opacity tile optimization. The original standalone snapshot camera from #832 stays outside the renderer.
+
+| Change | Integration |
+| --- | --- |
+| [#830](https://github.com/MIERUNE/ml2drender/pull/830) and [#840](https://github.com/MIERUNE/ml2drender/pull/840) | Ordinary Mercator snapshots use the same pitched renderer and picking as `set_pitch`. The [experimental mesh pass](../issues/software-perspective.md) handles terrain and elevated lines. WebGPU can request globe building sources. |
+| [#831](https://github.com/MIERUNE/ml2drender/pull/831), [#833](https://github.com/MIERUNE/ml2drender/pull/833) and [#848](https://github.com/MIERUNE/ml2drender/pull/848) | The two backends share the projected image sampler from `3befc399`. The CPU can sample four pixels together. Explicit PROJJSON output still requires zero pitch and no terrain. |
+| [#845](https://github.com/MIERUNE/ml2drender/pull/845) and [#847](https://github.com/MIERUNE/ml2drender/pull/847) | The browser suite checks paint edits. The integration takes the building mesh cache, shadow texture and projected roof fixes from `620d27f9`. |
+| [#850](https://github.com/MIERUNE/ml2drender/pull/850) | The CPU building transform uses the requested camera longitude, like tile selection. Tests cover east and west bearings at 60 degrees and longitudes beyond a single world. |
+
+The three fixture filters below had the same pass, fail and skip counts at `bf887960` as at `9cbb7eeb`. The only changed image metric in the reports was `fill-extrusion-opacity/property-function-pattern`, which went from four differing pixels to five and from RMSE 0.00599117 to 0.00603416. It still passes the upstream threshold. The integrated CPU run passed 92 selected tests. The GPU prototype run passed 173 selected Rust tests. These sets overlap.
+
+```sh
+cargo test --offline --locked -p ml2drender --lib --features cpu-extrusion -- screen::tests render::extrusion:: tests::globe:: tilted_buildings_and_tile_selection extrusion_only_attribution
+cargo test --offline --locked -p ml2drender --lib --features gpu-prototype -- render::raster_layer:: software_perspective screen::tests gpu::camera::surface_tests tests::projected:: extrusion_only_attribution render::line::tests tilt globe opacity
+```
+
+## Original integration boundary at `9cbb7eeb`
 
 Following [ADR 0009](../decisions/0009-pitched-views.md), tilted Mercator uses the globe projection with zero curvature. The experiment exposes `Renderer::set_pitch` before `needs` so existing Rust `View` literals still work. Map tiles stay level. Both direct and deferred CPU queries use the same clipped surfaces. The CPU skips buildings on a globe and does not draw terrain. The fixture runner skips pitch outside 0 to 60 degrees.
 
@@ -16,7 +34,7 @@ The renderer keeps the existing perspective building code. It does not require t
 
 The CPU evaluates opacity alongside height and color. A fully transparent building takes no depth, receives no hit and contributes no ground occlusion or shadow. For a visible building the closest surface contributes its premultiplied sprite or color once. With mixed opacities each receiver uses the strongest shadow reaching it, including below an elevated span. A shared opacity still uses the existing height sweep. A full redraw with no buildings releases the layer's cached shadow strips.
 
-## Results
+## Original comparison
 
 The table uses upstream pixelmatch limits. The pattern filter overlaps the wider extrusion filter.
 
@@ -49,4 +67,4 @@ target/debug/ml2drender render-tests fill-extrusion-pattern
 target/debug/ml2drender render-tests projection/
 ```
 
-The CPU library suite passed 952 tests and ignored two release benchmarks. All 23 selected tests with the GPU prototype enabled passed. The two suites overlap. These checks do not measure actual GPU output or interactive frame time.
+The CPU library suite passed 952 tests and ignored two release benchmarks. All 23 selected tests with the GPU prototype enabled passed. The two suites overlap. The original comparison did not measure GPU output or interactive frame time.
