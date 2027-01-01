@@ -11,6 +11,7 @@ import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOpt
 import { checkCamera } from './camera.ts';
 import { checkDownloads } from './download-fuzz.ts';
 import { checkResourceErrors } from './resource-errors.ts';
+import { checkProjectedSession } from './projected-session.ts';
 import { checkSession } from './session.ts';
 import { checkTransitions } from './transitions.ts';
 import { symbolResources } from './symbol-resources.ts';
@@ -20,6 +21,7 @@ await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercator
 // The shared checks compare complete frames with those of the native package.
 const complete = (options?: InitOptions) => createMapSession({ ...options, progressive: false, wasm });
 await checkSession(complete);
+await checkProjectedSession(complete({ queryable: true }), style => MapRenderer.init(style, { wasm }));
 
 // During a pause, only the revision with a pending draw needs to be cancelled on resume.
 {
