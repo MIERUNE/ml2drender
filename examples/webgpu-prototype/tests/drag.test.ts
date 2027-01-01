@@ -615,8 +615,8 @@ test('buildings on a globe match the flat map close to the ground, and end at th
     assert.equal(state.skipped, '[]');
     assert.equal(state.wrong, 0, 'ordered hits differ');
     assert.equal(state.again, 0);
-    // An edge can take another pixel.
-    assert.ok(state.shown > 50000 && state.far < state.shown * 0.025, `${state.far} of ${state.shown} pixels differ`);
+    // Little differs beyond edges that take the next pixel.
+    assert.ok(state.shown > 50000 && state.far < state.shown * 0.005, `${state.far} of ${state.shown} pixels differ`);
   }
   low.forEach(({ image, ...state }, i) => {
     t.diagnostic(JSON.stringify(state));
