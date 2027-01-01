@@ -2074,6 +2074,109 @@ const tests = {
     return out;
   },
 
+  /** Buildings with patterns through edits and cameras, next to the CPU, a new core and the same view on level terrain. */
+  async patternedBuildings(show = false) {
+    const block = (id: number, x: number, y: number, w: number, h: number, properties: object, hole = false) => {
+      const ring = ([x, y, w, h]: number[]) => [[x!, y!], [x! + w!, y!], [x! + w!, y! + h!], [x!, y! + h!], [x!, y!]].map(([x, y]) => toLngLat(x!, y!));
+      return { type: 'Feature', id, properties, geometry: { type: 'Polygon',
+        coordinates: [ring([x, y, w, h]), ...(hole ? [ring([x + w / 4, y + h / 4, w / 2, h / 2]).reverse()] : [])] } };
+    };
+    // The tiles of this view meet in its middle.
+    const features = [
+      block(1, 60, 60, 110, 90, { image: 'dot', height: 900, base: 0 }), block(2, 330, 70, 100, 100, { image: 'dot', height: 1500, base: 500 }),
+      block(3, 190, 200, 140, 120, { image: 'dot', height: 700, base: 0 }, true), block(4, 70, 340, 110, 100, { image: 'dot', height: 800, base: 0, roof: 'gabled' }),
+      block(5, 340, 360, 100, 100, { image: 'dot', height: 900, base: 0, roof: 'dome' }), block(6, 220, 400, 60, 60, { image: 'nothing', height: 900, base: 0 }),
+      // Whole in the buffers of two tiles.
+      block(7, 245, 90, 21, 50, { image: 'dot', height: 1100, base: 0 }),
+    ];
+    const doc = { version: 8, light: { anchor: 'map', color: '#fff4e0', intensity: 0.4, position: [1.15, 210, 40] },
+      sources: { s: { type: 'geojson', data: { type: 'FeatureCollection', features } },
+        land: { type: 'geojson', data: block(0, -2000, -3000, 5000, 5000, {}) } },
+      layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#eee' } },
+        // The ground of a host has a color of its own.
+        { id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': '#eee', 'fill-antialias': false } },
+        { id: 'b', type: 'fill-extrusion', source: 's',
+          layout: { 'fill-extrusion-roof-shape': ['coalesce', ['get', 'roof'], 'flat'] } as Record<string, unknown>, paint: {
+          'fill-extrusion-pattern': ['get', 'image'], 'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-base': ['get', 'base'],
+          'fill-extrusion-color': '#00f', 'fill-extrusion-vertical-gradient': false } as Record<string, unknown> }] };
+    type Step = [string, { view?: Partial<View>; paint?: [string, unknown]; feature?: typeof features[0]; skip?: boolean; light?: object }];
+    const steps: Step[] = [
+      ['start', {}], ['again', {}], ['a pan', { view: { center: toLngLat(262, 250) } }],
+      ['a tilt', { view: { pitch: 50, bearing: 30 } }], ['a turn', { view: { pitch: 50, bearing: 200 } }],
+      ['a zoom', { view: { pitch: 50, bearing: 200, zoom: view().zoom + 0.4 } }], ['a whole zoom', { view: { pitch: 35, bearing: -40, zoom: view().zoom + 1.2 } }],
+      ['dense pixels', { view: { pitch: 35, bearing: -40, pixelRatio: 2 } }], ['back', { view: { pitch: 50, bearing: 30 } }],
+      ['an image', { feature: block(1, 60, 60, 110, 90, { image: 'mark', height: 900, base: 0 }) }],
+      ['a height', { feature: block(2, 330, 70, 100, 100, { image: 'dot', height: 1200, base: 500 }) }],
+      ['a missing image', { feature: block(1, 60, 60, 110, 90, { image: 'nothing', height: 900, base: 0 }) }],
+      ['an image again', { feature: block(1, 60, 60, 110, 90, { image: 'dot', height: 900, base: 0 }) }],
+      ['a translation', { paint: ['fill-extrusion-translate', [25, -15]] }], ['an opacity', { paint: ['fill-extrusion-opacity', 0.6] }],
+      ['no pattern', { paint: ['fill-extrusion-pattern', undefined] }], ['a pattern', { paint: ['fill-extrusion-pattern', 'dot'] }],
+      ['wall shade', { paint: ['fill-extrusion-ambient-occlusion-wall-intensity', 0.7] }], ['walls in the dark', { paint: ['fill-extrusion-ambient-occlusion-wall-radius', 400] }],
+      ['a gradient', { paint: ['fill-extrusion-vertical-gradient', true] }],
+    ];
+    const apart = (a: Uint8Array, b: Uint8Array, limit: number) => {
+      let n = 0;
+      for (let i = 0; i < a.length; i += 4) n += +[0, 1, 2].some(k => Math.abs(a[i + k]! - b[i + k]!) > limit);
+      return n;
+    };
+    let camera: View = view();
+    const core = new Core(wasm, doc, camera);
+    core.supply();
+    const [held, other, bare] = [await gpu(), await gpu(), await gpu()];
+    const out = [];
+    let last: Uint8Array | undefined;
+    const b = doc.layers[2]! as { paint: Record<string, unknown> };
+    for (const [name, step] of steps) {
+      held.change(core, () => {
+        if (step.view) core.setView(camera = { ...view(), ...step.view });
+        if (step.feature) {
+          features[features.findIndex(f => f.id === step.feature!.id)] = step.feature;
+          core.edit([{ type: 'update-geojson', id: 's', upsert: [step.feature], remove: [] }]);
+        }
+        if (step.paint) {
+          const [property, value] = step.paint;
+          b.paint[property] = value;
+          core.edit([{ type: 'paint', id: 'b', property, value }]);
+        }
+      });
+      const uploaded = held.uploaded, skipped = JSON.stringify(held.skipped);
+      const pixels = await held.pixels();
+      const width = camera.width * (camera.pixelRatio ?? 1);
+      const at = (i: number) => [(i % 32 + 0.5) * width / 32, (Math.floor(i / 32) + 0.5) * width / 32] as const;
+      const found = (hits: { at(x: number, y: number): unknown[] }) => Array.from({ length: 1024 }, (_, i) => hits.at(...at(i)).join());
+      const ids = found({ at: (x, y) => held.hits(x, y) });
+      other.reset();
+      bare.reset();
+      const fresh = new Core(wasm, doc, camera);
+      fresh.supply();
+      const cpu = fresh.render();
+      const right = found(cpu.hits);
+      cpu.hits.free();
+      const again = async () => {
+        other.change(fresh, () => {});
+        return other.pixels();
+      };
+      const anew = await again();
+      const whole = other.uploaded;
+      const plain = new Core(wasm, { ...doc, layers: [...doc.layers.slice(0, 2), { ...b, paint: { ...b.paint, 'fill-extrusion-pattern': undefined } }] }, camera);
+      bare.change(plain, () => {});
+      const without = await bare.pixels();
+      plain.free();
+      const edge = [toLngLat(-1900, 1900), toLngLat(2400, -2900)];
+      fresh.setTerrain({ bounds: [...edge[0]!, ...edge[1]!] as [number, number, number, number], columns: 2, rows: 2, elevations: new Float32Array(4) });
+      const ground = await again();
+      fresh.free();
+      out.push({ name, uploaded, whole, skipped, cpu: apart(pixels, cpu.bytes, 24), anew: apart(pixels, anew, 1), onGround: apart(pixels, ground, 24),
+        textured: apart(pixels, without, 24), changed: last?.length === pixels.length ? apart(pixels, last, 8) : 0,
+        wrong: ids.filter((id, i) => id !== right[i]).length, hit: ids.filter(id => /[1-9]/.test(id)).length,
+        images: show ? [url(pixels, width), url(cpu.bytes, width), url(ground, width)] : [] });
+      last = pixels;
+    }
+    for (const executor of [held, other, bare]) executor.destroy();
+    core.free();
+    return out;
+  },
+
   /** Move the view over held buildings, and compare each frame with that of a new core. */
   async heldBuildings() {
     const features = Array.from({ length: 900 }, (_, id) => {

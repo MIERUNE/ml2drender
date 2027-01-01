@@ -262,7 +262,10 @@ impl Gpu {
     /// What each draw shows, whatever the room between features.
     fn scene(&self) -> Vec<(J, J, Vec<Triangle>)> {
         let draws = self.header["draws"].as_array().unwrap();
-        let used = draws.iter().flat_map(|d| [&d["mesh"], &d["label"]["sheet"], &d["sheet"]]).filter_map(J::as_u64);
+        let used = draws
+            .iter()
+            .flat_map(|d| [&d["mesh"], &d["label"]["sheet"], &d["sheet"], &d["pattern"]["mesh"]])
+            .filter_map(J::as_u64);
         let held: BTreeSet<u64> = self.meshes.iter().filter(|(_, m)| !m.contains_key("quads")).map(|m| *m.0).collect();
         let used: BTreeSet<u64> = used.collect();
         assert!(used.is_superset(&held) && self.meshes.len() <= held.len() + 1, "no mesh leaks");
@@ -339,7 +342,19 @@ impl Gpu {
                 let used = pieces[0][1] * row;
                 assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
                 let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"], d["light"]]);
-                return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())]);
+                let mut shown = vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())];
+                let pattern = &d["pattern"];
+                if let Some(id) = pattern["mesh"].as_u64() {
+                    // A record for each face, with the pixels instead of where they are.
+                    shown.extend((0..pieces[0][1] / 3).map(|i| {
+                        let record =
+                            [0, 1, 2, 3].map(|k| u32::from_le_bytes(word(&self.meshes[&id]["vertex"], i * 4 + k)));
+                        let pixels = image(d, &[record[0].into(), (record[1] & 0xff_ffff).into()]);
+                        ([record[1..].to_vec(), vec![], vec![]], pixels)
+                    }));
+                }
+                let place = json!([camera, pattern["corner"], pattern["along"], pattern["rise"]]);
+                return (d["clip"].clone(), place, shown);
             }
             if d["kind"] == "point" || d["kind"] == "kernel" {
                 let circles = pieces.iter().flat_map(|&[first, count]| first..first + count);
@@ -961,6 +976,9 @@ fn a_layer_that_a_shader_cannot_draw_is_left_out() {
     let mut layers = both();
     layers.push(json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{"fill-extrusion-height":20}}));
     let mut scene = Scene::with(layers);
+    // A tile of an image has roofs in pixels, which have no place for a pattern.
+    scene.set_view(View { tiled: true, ..view() });
+    scene.show();
     let whole = scene.gpu.header["draws"].as_array().unwrap().len();
     for (value, skipped) in [(json!("hatch"), 1), (J::Null, 0), (json!("cross"), 1), (J::Null, 0)] {
         scene.set_paint("fill-extrusion-pattern", value);
@@ -1052,6 +1070,76 @@ fn an_image_that_changes_is_sent_again() {
         let mut expected = Gpu::default();
         expected.apply(&fresh.gpu_frame().unwrap());
         assert!(scene.gpu.scene() == expected.scene(), "the pixels differ");
+    }
+}
+
+#[test]
+fn patterns_of_buildings_send_only_what_changed() {
+    let by_kind = json!(["match", ["get", "kind"], 0, "hatch", 1, "missing", "cross"]);
+    let mut scene = Scene::with(vec![json!({"id":"houses","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":["coalesce", ["get", "height"], 200],"fill-extrusion-pattern":by_kind}})]);
+    let whole =
+        |scene: &Scene| scene.r.gpu.extrusions.values().map(|m| (m.rows.len() + m.patterns.len()) * 16).sum::<usize>();
+    assert_eq!(scene.show(), 0);
+    scene.set_view(View { center: [0.0441, 0.0439], ..view() });
+    assert_eq!(scene.show(), 0, "a pan");
+    scene.set_view(View { zoom: 12.3, bearing: 20., ..view() });
+    assert_eq!(scene.show(), 0, "a turn");
+    // The same number of faces, and another image, which is there already.
+    let id = (0..400).find(|i| scene.features[*i]["properties"]["kind"] == 0).unwrap();
+    let mut changed = scene.features[id].clone();
+    changed["properties"]["kind"] = json!(2);
+    scene.edit(changed.clone());
+    let n = scene.show();
+    assert!((1..500).contains(&n) && n < whole(&scene) / 20, "{n} bytes for an image");
+    changed["properties"]["height"] = json!(260);
+    scene.edit(changed);
+    let n = scene.show();
+    assert!((1..500).contains(&n), "{n} bytes for a height");
+    // Images that nobody shows leave the buildings as they are, and one that changes does not.
+    let pixels: Vec<u8> = (0..5 * 9 * 4).map(|i| if i % 4 == 3 { 255 } else { (i * 3 % 200) as u8 }).collect();
+    scene.r.add_image_rgba("other", &pixels, [5, 9], "{}").unwrap();
+    assert_eq!(scene.show(), 0);
+    scene.r.remove_image("cross").unwrap();
+    scene.r.add_image_rgba("cross", &pixels, [5, 9], "{}").unwrap();
+    scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+    let mut fresh = renderer(&scene.features, &scene.layers, scene.view);
+    fresh.remove_image("cross").unwrap();
+    fresh.add_image_rgba("cross", &pixels, [5, 9], "{}").unwrap();
+    let mut expected = Gpu::default();
+    expected.apply(&fresh.gpu_frame().unwrap());
+    assert!(scene.gpu.scene() == expected.scene(), "the pixels differ");
+}
+
+#[test]
+fn walls_in_two_tiles_have_one_pattern() {
+    // A parcel that lies whole in the buffers of both tiles.
+    let edge = 360. / 4096.;
+    let parcel = parcel(1, &[[edge - 0.006, 0.03], [edge + 0.006, 0.03], [edge + 0.006, 0.05], [edge - 0.006, 0.05]]);
+    let layer = json!({"id":"b","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":900,"fill-extrusion-pattern":"cross"}});
+    let mut r = renderer(&[parcel], &[layer], View { center: [edge, 0.04], ..view() });
+    r.gpu_frame().unwrap();
+    // How far along the pattern the walls across the edge are there, by tile.
+    let mut at = Vec::new();
+    for ((_, tile), mesh) in &r.gpu.extrusions {
+        let (rows, records) = (mesh.rows.packed(), mesh.patterns.packed());
+        for (face, record) in rows.as_chunks::<3>().0.iter().zip(records.iter()).filter(|(f, _)| f[2][0] == WALL_TAG) {
+            let [a, d] = [face[0], face[1]].map(|v| f32::from_bits(v[0]));
+            let side = if tile.canonical.x == 2048 { 8192. } else { 0. };
+            for (x, along) in [(a, record[3] & 0xffff), (d, record[3] >> 16)] {
+                if x == side && a != d {
+                    let first = tile.canonical.x - (record[1] >> 24 & 1);
+                    at.push((face[0][1], first, along, tile.canonical.x));
+                }
+            }
+        }
+    }
+    at.sort_unstable();
+    assert_eq!(at.len(), 4, "{at:?}");
+    for pair in at.as_chunks::<2>().0 {
+        assert_eq!((pair[0].0, pair[0].1, pair[0].2), (pair[1].0, pair[1].1, pair[1].2));
+        assert_ne!(pair[0].3, pair[1].3);
     }
 }
 
@@ -1680,8 +1768,11 @@ fn random_changes(mut scene: Scene, seed: u64) {
                 26.. if ty == "fill-extrusion" => {
                     let on = json!(["case", ["boolean", ["feature-state", "on"], false], 300, 20]);
                     let height = [json!(0), json!(100), json!(["get", "key"]), on][random(4)].clone();
-                    match random(3) {
+                    let by_kind = json!(["match", ["get", "kind"], 0, "missing", 1, "cross", "hatch"]);
+                    match random(4) {
                         0 => scene.set_paint("fill-extrusion-base", json!([0, 10][random(2)])),
+                        1 => scene
+                            .set_paint("fill-extrusion-pattern", [J::Null, json!("hatch"), by_kind][random(3)].clone()),
                         _ => scene.set_paint("fill-extrusion-height", height),
                     }
                 }

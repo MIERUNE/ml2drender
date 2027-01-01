@@ -148,7 +148,7 @@ Run `node measure-terrain.mjs --samples` after building Wasm. One local Chrome r
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use the presented frame’s camera and immutable height samples. The core intersects the pick ray with the grid one row at a time, testing the triangles of crossed cells for the nearest ground depth. It compares this depth to projected building triangles before applying layer filters. A frame with CPU-projected terrain keeps projected triangles for picking. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-Pitch and terrain require a Mercator viewport. The same Wasm instance can also render orthographic extrusions on the CPU on flat Mercator maps and tiles. Extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. The viewport stores building vertices and ground effects in units of their tile, with heights in meters. The shader moves, scales and rotates both, casts the shadows and applies perspective to buildings. No vertex depends on the camera, so a pan, a zoom, a tilt or a turn reuses the buffers. Viewport-anchored light changes the lighting uniforms on a turn. Orthographic tile output still uses CPU-projected roofs.
+Pitch and terrain require a Mercator viewport. The same Wasm instance can also render orthographic extrusions on the CPU on flat Mercator maps and tiles. Heights and bases below zero clamp to ground level. The viewport stores building vertices and ground effects in units of their tile, with heights in meters. The shader moves, scales and rotates both, casts the shadows and applies perspective to buildings. No vertex depends on the camera, so a pan, a zoom, a tilt or a turn reuses the buffers. Viewport-anchored light changes the lighting uniforms on a turn. Orthographic tile output still uses CPU-projected roofs.
 
 In a Mercator viewport, each visible building layer retains one mesh per tile. A pan uploads newly visible tiles and [reuses evaluated styles](../../docs/measurements/building-styles.md) when the tile revision, camera scale, bearing and tracked state are unchanged. Zooming can change the source tiles or the evaluated paint. With the same zoom and feature-only inputs, a local GeoJSON edit uses the bucket change log to evaluate only the affected groups. Changes to feature state or global state and active paint transitions can require a full evaluation. Rounded and plain footprints track edits independently.
 
@@ -411,7 +411,7 @@ Circles are points in tile units, 12 bytes each, with a slot for each feature. T
 
 Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another. Each visible point then supplies one 32-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
-Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Extrusion patterns and collision boxes remain unsupported. Terrain requires the layer order described above, and is left out on a globe that is seen from so far away that heights hardly show. The demo has no automatic CPU fallback.
+Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Patterns of buildings on a globe and collision boxes remain unsupported. Terrain requires the layer order described above, and is left out on a globe that is seen from so far away that heights hardly show. The demo has no automatic CPU fallback.
 
 
 ### Clipping, pictures and heatmaps
@@ -491,6 +491,14 @@ One picture has to hold all that shows. If the camera is so far away or so close
 ### Patterns, gradients and dashes by feature
 
 The sheet of the labels also holds the images of patterns, rows of dashes and the colors of gradients, so a layer needs one more buffer whatever its features choose. Each feature has a class that says where its image or dashes are. A change of `fill-pattern` to an image that is already there sends classes and no pixels. When most of the sheet is no longer used, a new one replaces it.
+
+### Patterns of buildings
+
+`fill-extrusion-pattern` repeats an image over roofs and around walls, at the same places as on the CPU. The image moves with a translated building, a building without its image does not show, and the light multiplies the image, while the color of the building has no effect. The vertical gradient and the occlusion near the ground are those of plain buildings.
+
+Only a layer with a pattern has a second buffer, with 16 bytes for each face: where its image is, its size and pixel ratio, and how far around the footprint the two ends of a wall are. Plain buildings keep their 48 bytes for each face and their shader. An edit sends the faces and the records of the buildings that it changes, and a pan, a turn or a translation sends none. A wall in two tiles takes its place in the pattern from the first of them, so that it has no seam, unless the building reaches beyond the buffer of a tile and is cut there.
+
+A globe and an orthographic tile output leave such a layer out. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
 
 ### Opacity and blending of whole layers
 

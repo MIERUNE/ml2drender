@@ -28,10 +28,12 @@ mod tile;
 
 use crate::hash::HashMap;
 #[cfg(feature = "cpu-extrusion")]
-pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall};
+pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall, on_boundary};
 pub(crate) use cpu::draw;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use extrusion::{ExtrusionLight, ExtrusionMesh, GlobeBuildings, globe_extrusions, gpu_extrusions};
+pub(crate) use extrusion::{
+    ExtrusionLight, ExtrusionMesh, GlobeBuildings, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
+};
 use interior::{BucketCaches, FillPainter, draw_polygon};
 use paint::{FillLayerPaint, FillPaint};
 pub(super) use paint::{PAD_PX, PAINT_SPEC};
