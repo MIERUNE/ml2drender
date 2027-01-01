@@ -1,6 +1,6 @@
 # Rendering maps in a Cloudflare Worker
 
-This example runs the workspace Wasm module in a real local Worker. Each draw owns its renderer and disposes it in a finally block. Renderers share a Wasm instance with `ttlMs: 0`. A bounded `createCache()` keeps compiled styles, decoded glyphs and sprites across tile requests. Static requests skip style and sprite reuse so a per-request overlay can have different pixels under the same image URL.
+This example runs the workspace Wasm module in a real local Worker. Each draw owns its renderer and disposes it in a finally block. Renderers share a Wasm instance with `ttlMs: 0`. A bounded `createCache()` keeps compiled styles and decoded glyphs across tile and static requests. Static requests fetch the style each time and reuse the compiled version only when the serialized style matches. Only tile requests reuse sprites, so a static overlay can have different pixels under the same image URL.
 
 ## Run locally
 

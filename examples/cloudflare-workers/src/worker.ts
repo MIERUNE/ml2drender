@@ -124,7 +124,9 @@ export async function serve(request: Request, controls: boolean, local?: Local, 
     const init = performance.now();
     renderer = await MapRenderer.init(style, {
       wasm, imageDecoder: 'wasm', overlapGlyphs: opts.overlap,
-      cache: { ttlMs: 0, shared, reuseStyle: isTile && !!shared, reuseSprites: isTile },
+      // Shared styles are keyed by the JSON we just fetched. A static
+      // request can still supply different sprite pixels at the same URL.
+      cache: { ttlMs: 0, shared, reuseSprites: isTile },
       loadResource(raw, signal) {
         const path = new URL(raw).pathname;
         const kind = tileJSON.has(raw) ? 'TileJSON' : path.includes('/fonts/') ? 'glyphs' : path.includes('/sprites/') ? 'sprite'
