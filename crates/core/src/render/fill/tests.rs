@@ -1,5 +1,6 @@
 use super::*;
 use crate::render::{BucketPaths, Mask, UNPROJECTED};
+use proptest::prelude::*;
 
 #[test]
 fn simple_world_cut_preserves_densified_vertices() {
@@ -633,4 +634,75 @@ fn lazy_outlines_share_only_matching_edges() {
         points.push(points[0]);
         check(&points, &[n + 1], n == 64);
     }
+}
+
+/// A star-shaped ring of small integers, in either direction.
+fn star(offset: i32, radius: std::ops::RangeInclusive<i32>) -> impl Strategy<Value = Vec<[f64; 2]>> {
+    let center = [-offset..=offset, -offset..=offset];
+    (center, prop::collection::vec(radius, 3..12), any::<bool>()).prop_map(|([x, y], radii, reverse)| {
+        let step = std::f64::consts::TAU / radii.len() as f64;
+        let corner = |(i, r): (usize, i32)| {
+            let (sin, cos) = (i as f64 * step).sin_cos();
+            [f64::from(x) + (f64::from(r) * cos).round(), f64::from(y) + (f64::from(r) * sin).round()]
+        };
+        let mut ring: Vec<_> = radii.into_iter().enumerate().map(corner).collect();
+        if reverse {
+            ring.reverse();
+        }
+        ring
+    })
+}
+
+/// Later rings may lie inside the first one, outside it, around it or in each other.
+fn rings() -> impl Strategy<Value = Vec<Vec<[f64; 2]>>> {
+    (star(5, 25..=60), prop::collection::vec(star(40, 3..=12), 0..4), any::<prop::sample::Index>()).prop_map(
+        |(outer, holes, at)| {
+            let mut rings = holes;
+            rings.insert(0, outer);
+            // Now and then a hole comes first.
+            let n = rings.len();
+            if at.index(8) == 0 {
+                rings.swap(0, n - 1);
+            }
+            rings
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(crate::proptests::cases(1024))]
+
+    /// The shortcut may give up, but must not disagree with the triangles that it replaces.
+    #[test]
+    fn accepted_rings_outline_the_triangulated_area(rings in rings()) {
+        let points = rings.concat();
+        let lens: Vec<usize> = rings.iter().map(Vec::len).collect();
+        let mut outline = Vec::new();
+        if RingCheck::default().outline(&points, &lens, &mut outline) {
+            let twice = |a: [f64; 2], b: [f64; 2]| a[0] * b[1] - a[1] * b[0];
+            let at = |i: u32| points[i as usize];
+            let wound: f64 = outline.iter().map(|&[i, j]| twice(at(i), at(j))).sum();
+            let (mut holes, mut indices) = (Vec::new(), Vec::new());
+            let triangles = FillPolygon::triangulate(&points, &lens, &mut None, &mut holes, &mut indices);
+            let area = |t: &[u32; 3]| (0..3).map(|k| twice(at(t[k]), at(t[(k + 1) % 3]))).sum::<f64>().abs();
+            let covered: f64 = triangles.as_chunks::<3>().0.iter().map(area).sum();
+            prop_assert_eq!(wound.abs(), covered);
+        }
+    }
+}
+
+/// The property above means nothing if the shortcut turns down every polygon with holes.
+#[test]
+fn random_rings_reach_both_answers() {
+    use proptest::{strategy::ValueTree, test_runner::TestRunner};
+    let mut runner = TestRunner::deterministic();
+    let mut found = [0; 2];
+    for _ in 0..1024 {
+        let rings = rings().new_tree(&mut runner).unwrap().current();
+        if rings.len() > 1 {
+            let lens: Vec<usize> = rings.iter().map(Vec::len).collect();
+            found[usize::from(RingCheck::default().outline(&rings.concat(), &lens, &mut Vec::new()))] += 1;
+        }
+    }
+    assert!(found.iter().all(|&n| n > 50), "{found:?}");
 }

@@ -1109,14 +1109,18 @@ const tests = {
         const right = await shot(flat!, plain, move(flat!));
         const got = await shot(round!, left, move(round!));
         const again = await shot(round!, left, () => {});
-        let shown = 0, far = 0;
+        let shown = 0, moved = 0, far = 0;
         for (let i = 0; i < got.pixels.length; i += 4) {
-          const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(got.pixels[i + k]! - right.pixels[i + k]!)));
+          const like = (at: number) => [0, 1, 2, 3].every(k => Math.abs(got.pixels[i + k]! - right.pixels[at + k]!) <= 6);
           if (Math.min(right.pixels[i]!, right.pixels[i + 1]!, right.pixels[i + 2]!) < 250) shown++;
-          if (d > 6) far++;
+          if (like(i)) continue;
+          moved++;
+          // GPUs round the sines of a globe differently, so an edge can take the next pixel.
+          const x = i / 4 % 512, y = Math.floor(i / 4 / 512);
+          if (![-1, 0, 1].some(v => [-1, 0, 1].some(u => x + u >= 0 && x + u < 512 && y + v >= 0 && y + v < 512 && like(((y + v) * 512 + x + u) * 4)))) far++;
         }
         const wrong = got.ids.filter((ids, i) => String(ids) !== String(right.ids[i])).length;
-        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
+        states.push({ name, camera: JSON.stringify(camera), shown, moved, far, wrong, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
       }
       left.destroy();
       plain.destroy();

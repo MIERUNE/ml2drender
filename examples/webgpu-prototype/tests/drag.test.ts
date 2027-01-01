@@ -591,6 +591,8 @@ test('buildings hide the labels and circles behind them if asked, and hits agree
     assert.ok(state.restored, 'the option leaves something behind');
     // The letters of labels that overlap can blend to the color of another one.
     if (state.kind === 'labels') assert.ok(state.unlike[1]! <= state.unlike[0]! && !state.unlike[2], `${state.unlike} hits differ`);
+    // GPUs round the sines of a globe differently, so a mark right at a wall can go either way.
+    else if (/globe/.test(state.name)) assert.ok(state.unlike.every((n: number) => n <= 1), `${state.unlike} hits differ`);
     else assert.deepEqual(state.unlike, [0, 0, 0], 'hits differ');
     // Buildings paint over what lies on terrain in any case.
     if (/terrain|hills/.test(state.name) && /flat|lying/.test(state.kind)) assert.equal(after, before);

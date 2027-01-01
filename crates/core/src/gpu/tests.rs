@@ -22,7 +22,7 @@ fn surface_uploads_batch_sparse_words_and_dense_runs() {
         out.update_surface(1, new.len(), &old, &rows, &rows);
         let creates = if stage == 0 { vec![json!({"mesh":1, "vertices":960*16})] } else { vec![] };
         let header = json!({"creates":creates, "writes":out.writes, "drops":[], "resizes":[], "grows":[]});
-        gpu.apply(&out.finish(&header.to_string()));
+        gpu.apply(&out.finish(&header));
         let writes = header["writes"].as_array().unwrap();
         assert_eq!(writes.len(), [20, 1, 2, 2][stage]);
         if stage == 1 {
@@ -44,16 +44,17 @@ fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
     out.surface(2, &rows, 2..3);
     // Images share the payload but have their own entries in the header.
     assert_eq!(out.len(), 36);
-    out.payload.extend_from_slice(&9_u32.to_le_bytes());
+    let tex = crate::image::Texture::from_premultiplied(1, 1, vec![9_u32.to_le_bytes()], false);
+    out.run(Run::Pixels(Pixels::Image(Rc::new(tex), 0).upload()));
     out.surface(3, &rows, 1..3);
     out.words(4, "index", 0, &[10]);
-    assert_eq!(out.payload.len(), 12);
-    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":16,"start":4,"length":16}));
-    assert_eq!(out.writes[2]["start"], 20);
-    assert_eq!(out.writes[3]["start"], 40);
-    assert_eq!(out.writes[4]["start"], 72);
+    assert_eq!(out.payload.len(), 8);
+    assert_eq!(json!(out.writes[1]), json!({"mesh":2,"buffer":"vertex","offset":16,"start":4,"length":16}));
+    assert_eq!(out.writes[2].start, 20);
+    assert_eq!(out.writes[3].start, 40);
+    assert_eq!(out.writes[4].start, 72);
 
-    let frame = out.finish("{}").to_bytes();
+    let frame = out.finish(&json!({})).to_bytes();
     assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
     let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
     assert_eq!(frame[8..], expected);
@@ -69,8 +70,8 @@ fn frame_parts_keep_grid_and_surface_allocations_and_order() {
     out.surface(1, &rows, 1..2);
     out.owned_words(2, "vertex", 12, grid.into_flattened());
     out.words(3, "index", 0, &[9]);
-    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":48,"start":16,"length":16}));
-    let frame = out.finish("{}");
+    assert_eq!(json!(out.writes[1]), json!({"mesh":2,"buffer":"vertex","offset":48,"start":16,"length":16}));
+    let frame = out.finish(&json!({}));
     drop(rows);
     let pointers: Vec<_> = frame
         .parts()
@@ -81,6 +82,72 @@ fn frame_parts_keep_grid_and_surface_allocations_and_order() {
         .collect();
     assert_eq!(pointers, [row_ptr, grid_ptr]);
     assert_eq!(&frame.to_bytes()[8..], (1_u32..=9).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+}
+
+#[test]
+fn frame_keeps_only_the_uploaded_mip_slopes_and_elevations() {
+    use crate::image::{Image, Texture};
+    use crate::render::dem::{Dem, DemTile, SharedDem};
+
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<GpuFrame>();
+
+    let img = Image { w: 8, h: 8, data: [128, 7, 15, 255].repeat(64) };
+    let tex = Rc::new(Texture::new(&img, true));
+    let dem = Dem::new(&img, "mapbox", [0.; 4]).unwrap();
+    let tile = Rc::new(DemTile::new(Rc::new(SharedDem::new(dem)), vec![]));
+    let pointers = [
+        tex.mip_level(1).px.as_flattened().as_ptr(),
+        tile.slopes(4., false).mip_level(0).px.as_flattened().as_ptr(),
+        tile.elevations().rows().2.as_flattened().as_ptr(),
+    ];
+    let mut out = Writer::default();
+    for pixels in [Pixels::Image(tex, 1), Pixels::Slopes(tile.clone(), 4., false), Pixels::Heights(tile)] {
+        out.run(Run::Pixels(pixels.upload()));
+    }
+    assert!(out.payload.is_empty());
+    assert_eq!(out.len(), (4 * 4 + 10 * 10 + 12 * 12) * 4);
+    let frame = out.finish(&json!({}));
+    let mut rows = frame.parts().skip(1).filter_map(|part| match part {
+        GpuFramePart::Bytes(bytes) if !bytes.is_empty() => Some(bytes),
+        _ => None,
+    });
+    for (ptr, side) in pointers.into_iter().zip([4, 10, 12]) {
+        let bytes = rows.next().unwrap();
+        assert_eq!(bytes.as_ptr(), ptr);
+        assert_eq!(bytes.len(), side * side * 4);
+    }
+    assert!(rows.next().is_none());
+}
+
+#[test]
+fn globe_transition_splits_marks_without_changing_the_original_placement() {
+    use crate::render::globe::GlobeCamera;
+    let view = View { center: [45., 0.], zoom: 2., ..view() };
+    let camera = GlobeCamera::new(&view, &Warp::new_globe(&view, 0.5).0);
+    let mut numbers = camera.numbers(&render::dummy_tile(), [0.; 2]);
+    let turn = [0., 1.];
+    let place = [1., 1., 0., 0.];
+    let mut draw = Draw::Label {
+        mesh: 1,
+        kind: "label",
+        pieces: [[0, 1]],
+        clip: [0, 0, 512, 512],
+        to_screen: place,
+        mark: 0,
+        upright: true,
+        globe: Some(Numbers::boxed(numbers)),
+        turn: Some(turn),
+        label: header::Label { sheet: None, gamma: 1., linear: true, halo: false, fill: true },
+    };
+    let other = draw.other_side(&camera).unwrap();
+    GlobeCamera::is_mark(&mut numbers);
+    assert_eq!(json!(draw)["globe"], json!(numbers.as_slice()));
+    assert_eq!(json!(draw)["toScreen"], json!(place));
+    let mut shifted = place;
+    assert!(camera.other_side(&mut numbers, turn, &mut shifted));
+    assert_eq!(json!(other)["globe"], json!(numbers.as_slice()));
+    assert_eq!(json!(other)["toScreen"], json!(shifted));
 }
 
 /// Stands in for the executor: buffers by mesh, and the last header.
@@ -2583,6 +2650,65 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
     r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![15.; 129 * 129]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(!Rc::ptr_eq(&held, &building(&r)));
+}
+
+#[test]
+fn static_mesh_keeps_paint_slots_and_rebuilds_when_a_filter_swaps_features() {
+    use crate::expression::{Object, Properties, Value};
+    use crate::mvt::{Feature, FeatureId, GeomType, Geometry, Layer, encode};
+
+    let features = (0..20)
+        .map(|i| {
+            let x = 100 + 180 * i;
+            let ring = vec![[x, 100], [x + 100, 100], [x + 100, 200], [x, 200], [x, 100]];
+            let mut props = Object::default();
+            props.insert("kind".into(), Value::Number((i % 3) as f64));
+            Feature {
+                id: Some(FeatureId::Mvt(i as u64)),
+                ty: GeomType::Polygon,
+                geometry: Geometry::from_paths(vec![ring]),
+                properties: Properties::Object(Arc::new(props)),
+            }
+        })
+        .collect();
+    let tile = encode(&[Layer { name: "l".into(), extent: 4096, features }]);
+    let render = |filter: J, color: J| {
+        let style = json!({"version":8, "sources":{"v":{"type":"vector","tiles":["https://example.test/{z}/{x}/{y}"]}},
+            "layers":[{"id":"f","type":"fill","source":"v","source-layer":"l","filter":filter,
+                "paint":{"fill-antialias":false,"fill-color":color}}]});
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+        for need in r.needs() {
+            r.provide(&need.url, Some(&tile));
+        }
+        r
+    };
+    let first = json!(["<", ["id"], 10]);
+    let second = json!([">=", ["id"], 10]);
+    let classes = json!(["match", ["get", "kind"], 0, "#f00", 1, "#0f0", "#00f"]);
+    // Keep the same attribute dependency so both paints use one slot per feature.
+    let mut r = render(first, json!(["rgb", ["*", ["get", "kind"], 100], 100, 150]));
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let (id, held) = r.gpu.live.values().next().unwrap();
+    assert!(!held.layout.editable());
+    assert_eq!(held.hashes.capacity(), 0);
+    assert_eq!(gpu.header["creates"][0]["class"], 40);
+    let id = u64::from(*id);
+    r.set_paint_property("f", "fill-color", classes.clone()).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.header["creates"], json!([]));
+    assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["buffer"] != "vertex" && w["buffer"] != "index"));
+    assert_eq!(gpu.meshes[&id]["class0"].len(), 40);
+    let before = gpu.scene();
+
+    r.set_filter("f", second.clone()).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_ne!(gpu.scene(), before);
+    let mut fresh = Gpu::default();
+    fresh.apply(&render(second, classes).gpu_frame().unwrap());
+    assert_eq!(gpu.scene(), fresh.scene());
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.written, 0);
 }
 
 #[test]

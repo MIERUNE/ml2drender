@@ -4,9 +4,6 @@ import { test } from 'node:test';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
 
-// CI machines have no GPU, except for Macs. Chrome's own software adapter runs the same shaders.
-const GPU_ARGS = ['--enable-unsafe-webgpu', ...(process.env.CI && process.platform === 'linux' ? ['--enable-features=Vulkan', '--use-webgpu-adapter=swiftshader'] : [])];
-
 function buildings() {
   // Stack floors on the same footprints so the upload is large but the source is small.
   const coordinates = Array.from({ length: 32 * 32 }, (_, i) => {
@@ -28,7 +25,7 @@ function buildings() {
 test('compare CPU and WebGPU frames, switch views and restore the renderer', async t => {
   const server = await preview({ root: import.meta.dirname, preview: { port: 0, host: '127.0.0.1' } });
   t.after(() => server.close());
-  const browser = await chromium.launch({ channel: 'chrome', args: GPU_ARGS });
+  const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-webgpu'] });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const base = server.resolvedUrls!.local[0];
@@ -61,22 +58,12 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
       throw e;
     }
   };
-  // The status is that of one pane, and a slow machine can take longer to show the picture.
-  const shows = async (side: string, color: number[]) => {
-    const read = () => page.locator('#pane-' + side + ' .maplibregl-canvas').evaluate(canvas => {
-      const picture = canvas.previousElementSibling as HTMLCanvasElement;
-      const ctx = document.createElement('canvas').getContext('2d')!;
-      ctx.drawImage(picture, -picture.width / 2, -picture.height / 2);
-      return [...ctx.getImageData(0, 0, 1, 1).data];
-    });
-    const end = performance.now() + 12000;
-    let found = await read();
-    while (String(found) !== String(color) && performance.now() < end) {
-      await page.waitForTimeout(50);
-      found = await read();
-    }
-    assert.deepEqual(found, color, `the center of pane ${side}`);
-  };
+  const center = (side: string) => page.locator('#pane-' + side + ' .maplibregl-canvas').evaluate(canvas => {
+    const picture = canvas.previousElementSibling as HTMLCanvasElement;
+    const ctx = document.createElement('canvas').getContext('2d')!;
+    ctx.drawImage(picture, -picture.width / 2, -picture.height / 2);
+    return [...ctx.getImageData(0, 0, 1, 1).data];
+  });
   await page.goto(base + '#map=4/0/0&layout=two-up&style=liberty&a=continuous&b=continuous');
   await ready();
   assert.equal(wasm.size, 1);
@@ -84,8 +71,8 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await ready();
   assert.equal(await select.inputValue(), 'webgpu');
   assert.equal(wasm.size, 2);
-  await shows('a', [255, 68, 0, 255]);
-  await shows('b', [255, 68, 0, 255]);
+  assert.deepEqual(await center('a'), [255, 68, 0, 255]);
+  assert.deepEqual(await center('b'), await center('a'));
   // Pan far enough to leave only the background at the center of both panes.
   await page.mouse.move(940, 380);
   await page.mouse.down();
@@ -107,23 +94,24 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await page.locator('#projection [data-value=flat]').click();
   await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('#top-b .engine')?.value === 'webgpu');
   await ready();
-  await shows('b', [255, 68, 0, 255]);
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
   await select.selectOption('continuous');
   await ready();
-  await shows('b', [255, 68, 0, 255]);
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
   await page.goto(base + '?projection#map=4/0/0&layout=single&style=liberty&view=EPSG:8857&b=webgpu');
   await ready();
   assert.equal(await select.inputValue(), 'continuous');
   assert.match(await page.locator('#top-b .stats').innerText(), /CPU for this projection/);
 
-  // Many buildings at once. A fallback can still produce the right pixels, so check the selected engine too.
+  // Many buildings at once.
+  // A fallback can still produce the right pixels, so check the selected engine too.
   const liberty = 'https://tiles.openfreemap.org/styles/liberty';
   await page.route(liberty, route => route.fulfill({ json: buildings() }));
   await page.goto(base + '?buildings#map=14/0/0&layout=single&style=liberty&b=webgpu');
   await ready();
   assert.equal(await select.inputValue(), 'webgpu', await page.locator('#top-b .stats').innerText());
   // Roofs are a little lighter than their color.
-  await shows('b', [255, 83, 8, 255]);
+  assert.deepEqual(await center('b'), [255, 83, 8, 255]);
   await page.unroute(liberty);
 
   // Simulate a failed download of the separate prototype module.
@@ -133,7 +121,7 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await ready();
   assert.equal(await select.inputValue(), 'continuous');
   assert.match(await page.locator('#top-b .stats').innerText(), /WebGPU unavailable/);
-  await shows('b', [255, 68, 0, 255]);
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
   await page.unroute(gpuUrl);
 
   // A shared URL still works in a browser without WebGPU.
@@ -142,14 +130,14 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await ready();
   assert.equal(await select.inputValue(), 'continuous');
   assert.match(await page.locator('#top-b .stats').innerText(), /WebGPU unavailable: This browser does not support it/);
-  await shows('b', [255, 68, 0, 255]);
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
   assert.deepEqual(errors, []);
 });
 
 test('failed downloads keep WebGPU, retry with delays and recover', async t => {
   const server = await preview({ root: import.meta.dirname, preview: { port: 0, host: '127.0.0.1' } });
   t.after(() => server.close());
-  const browser = await chromium.launch({ channel: 'chrome', args: GPU_ARGS });
+  const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-webgpu'] });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const base = server.resolvedUrls!.local[0];
@@ -200,7 +188,7 @@ test('failed downloads keep WebGPU, retry with delays and recover', async t => {
 test('a lost GPU device is replaced, and the CPU draws until WebGPU works again', async t => {
   const server = await preview({ root: import.meta.dirname, preview: { port: 0, host: '127.0.0.1' } });
   t.after(() => server.close());
-  const browser = await chromium.launch({ channel: 'chrome', args: GPU_ARGS });
+  const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-webgpu'] });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const base = server.resolvedUrls!.local[0];

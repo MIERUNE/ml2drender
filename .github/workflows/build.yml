@@ -160,9 +160,6 @@ jobs:
         run: for t in single-flight shared-instance projected-view; do deno run --allow-read tests/$t.ts; done
       - name: Bundle for browsers
         run: pnpm --filter demo-browser build
-      # In the runner's Chrome, whose software adapter stands in for a GPU.
-      - name: Test the built demo with WebGPU
-        run: pnpm --filter demo-browser test:gpu
       - name: Pack
         run: |
           mkdir -p "$RUNNER_TEMP/npm"
@@ -211,9 +208,10 @@ jobs:
           name: apple
           path: crates/apple/Ml2drenderFFI.xcframework.zip
 
-  # The WebGPU prototype against the CPU renderer on the GPU of a Mac. Linux runners have none.
+  # The WebGPU prototype against the CPU renderer on the GPU of a Mac. Linux runners have none. Releases do not
+  # contain the prototype and do not wait for this.
   webgpu:
-    if: inputs.runners != 'other'
+    if: inputs.runners == 'macos' || github.event_name == 'pull_request'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

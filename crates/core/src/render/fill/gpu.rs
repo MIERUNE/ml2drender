@@ -254,6 +254,12 @@ impl Shapes for FillBucket {
         self.groups.len()
     }
 
+    fn mesh_size(&self) -> [usize; 2] {
+        let points = self.points.len();
+        // A closed simple ring of n points (including its closing point) has n - 3 triangles.
+        [points, points.saturating_sub(3 * self.ring_lens.len()) * 3]
+    }
+
     fn feature(&self, slot: usize) -> &BucketFeature {
         &self.features[self.groups[slot].0]
     }
