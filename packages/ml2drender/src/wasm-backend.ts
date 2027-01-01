@@ -123,7 +123,7 @@ export class WasmBackend implements Backend {
   }
 
   /** Use the same tile, sprite and glyph pipeline for the browser demo's GPU command stream. */
-  async gpuFrame(view: CoreView, signal: AbortSignal) {
+  async gpuFrame(view: CoreView | CoreBox, signal: AbortSignal) {
     const draw = this.wasm.renderer_gpu_frame_ms;
     if (!draw) throw new Error('This Wasm build has no WebGPU prototype');
     let bytes = new Uint8Array();

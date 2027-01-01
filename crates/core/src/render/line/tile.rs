@@ -76,7 +76,9 @@ impl<'a> LineTile<'a> {
         let tr = ctx.translate(layer, "line", tile);
         // Resolve the index once for a feature-independent dash (including solid lines).
         let dash = style.shared_dash(dashes, tile);
-        let thin_warp = style.can_thin && projected.is_some() && tr == [0.0, 0.0];
+        // A tilted join can turn sharply even when the source angle is mild.
+        // Keep the tessellated join shared with the GPU in that case.
+        let thin_warp = style.can_thin && projected.is_some_and(|w| w.has_crs_pitch(0.)) && tr == [0.0, 0.0];
         let thin_layout =
             ((style.can_thin_flat || thin_warp) && style.shared_layout).then(|| style.thin_layout(None, tile));
         let painter = shared

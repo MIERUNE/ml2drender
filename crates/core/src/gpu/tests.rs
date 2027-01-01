@@ -3672,6 +3672,160 @@ fn software_perspective_shares_mesh_hits_and_restores_flat_frames() {
 }
 
 #[test]
+fn software_perspective_has_a_scratch_budget() {
+    let v = View { width: 4096, height: 4096, ..view() };
+    let mut r = renderer(&[], &[], v);
+    r.set_terrain([-1., -1., 1., 1.], [2, 2], vec![0.; 4]).unwrap();
+    assert!(matches!(r.render_at_pitch(45.), Err(Error::Unsupported(s)) if s.contains("32 MiB")));
+    r.set_view(view());
+    assert!(!r.set_gpu_pitch(0.));
+    r.gpu_frame_at_pitch(60.).unwrap();
+    assert_eq!(r.render_at_pitch(45.).unwrap().len(), 512 * 512 * 4);
+}
+
+#[test]
+fn software_globe_pitch_and_terrain_move_the_map_and_hits() {
+    let doc = json!({"version":8,"projection":{"type":"globe"},
+       "sources":{"s":{"type":"geojson","data":{"type":"Feature","id":7,"properties":{},
+       "geometry":{"type":"Point","coordinates":[0.,0.012]}}}},
+       "layers":[{"id":"dot","type":"circle","source":"s","paint":{"circle-radius":8,"circle-color":"red"}}]});
+    let mut r =
+        Renderer::new(&doc.to_string(), View { center: [0., 0.], width: 256, height: 256, zoom: 11.4, ..view() })
+            .unwrap();
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    for zoom in [11.4, 11.] {
+        r.set_view(View { center: [0., 0.], width: 256, height: 256, zoom, ..view() });
+        let mut positions = Vec::new();
+        for high in [false, true, false] {
+            if high {
+                r.set_terrain([-0.2, -0.024, 0.2, 0.024], [2, 5], vec![0., 0., 1200., 1200., 0., 0., 0., 0., 0., 0.])
+                    .unwrap();
+            } else {
+                r.set_terrain([0.; 4], [0, 0], vec![]).unwrap();
+            }
+            let pixels = r.render_at_pitch(45.).unwrap();
+            let rows: Vec<_> = (0..256).filter(|y| pixels[(y * 256 + 128) * 4 + 3] > 200).collect();
+            assert!(!rows.is_empty(), "{zoom} {high}");
+            let y = rows[rows.len() / 2];
+            positions.push(y);
+            let query = json!({"bounds":[128,y,128,y]}).to_string();
+            assert!(r.take_feature_index().unwrap().query_json(&query).unwrap().contains("dot"));
+            gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+            assert_eq!(gpu.header["skipped"], json!([]));
+            assert_eq!(gpu.header["bent"].is_array(), high);
+            assert!(r.take_feature_index().unwrap().query_json(&query).unwrap().contains("dot"));
+        }
+        assert!(positions[1] + 8 < positions[0], "{positions:?}");
+        assert_eq!(positions[0], positions[2]);
+    }
+}
+
+#[test]
+fn software_globe_buildings_follow_zoom_and_visibility() {
+    let layer = json!({"id":"tower","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-color":"red","fill-extrusion-height":160,"fill-extrusion-opacity":0.5}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(7, view().center, 0.003, 4)], &[layer])).unwrap();
+    let q = r#"{"bounds":[128,128,128,128]}"#;
+    for (projection, min, hidden) in [
+        ("globe", 0., false),
+        ("globe", 14., false),
+        ("vertical-perspective", 0., false),
+        ("vertical-perspective", 0., true),
+    ] {
+        doc["projection"] = json!({"type":projection});
+        doc["layers"][1]["minzoom"] = json!(min);
+        doc["layers"][1]["layout"] = json!({"visibility":if hidden { "none" } else { "visible" }});
+        let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+        r.enable_feature_queries();
+        let mut gpu = Gpu::default();
+        for zoom in [11., 11.5, 12., 14., 11.] {
+            r.set_view(View { width: 256, height: 256, zoom, bearing: 31., ..view() });
+            let visible = !hidden && zoom >= min;
+            let label = (projection, min, hidden, zoom);
+            assert_eq!(r.set_gpu_pitch(45.), !visible || (projection == "globe" && zoom >= 12.), "{label:?}");
+            let pixels = r.render_at_pitch(45.).unwrap();
+            let center = (128 * 256 + 128) * 4;
+            let pixel = &pixels[center..center + 4];
+            if visible {
+                assert!(pixel[0] > pixel[1] && (126..=140).contains(&pixel[1]), "{label:?} {pixel:?}");
+            } else {
+                assert_eq!(pixel, [255; 4], "{label:?}");
+            }
+            let hits = r.take_feature_index().unwrap().query_json(q).unwrap();
+            assert_eq!(hits.contains("tower"), visible, "{label:?} {hits}");
+            gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+            assert_eq!(gpu.header["skipped"], json!([]));
+            assert_eq!(r.take_feature_index().unwrap().query_json(q).unwrap(), hits, "{label:?}");
+        }
+    }
+}
+
+#[test]
+fn software_globe_buildings_stand_on_the_terrain_with_or_without_queries() {
+    let layer = json!({"id":"tower","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-color":"red","fill-extrusion-height":500}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(7, [0., 0.012], 0.003, 4)], &[layer])).unwrap();
+    doc["projection"] = json!({"type":"globe"});
+    let mut r =
+        Renderer::new(&doc.to_string(), View { center: [0., 0.], width: 256, height: 256, zoom: 11.4, ..view() })
+            .unwrap();
+    let mut positions = Vec::new();
+    for high in [false, true] {
+        if high {
+            r.set_terrain([-0.2, -0.024, 0.2, 0.024], [2, 5], vec![0., 0., 1200., 1200., 0., 0., 0., 0., 0., 0.])
+                .unwrap();
+        }
+        let pixels = r.render_at_pitch(45.).unwrap();
+        r.enable_feature_queries();
+        assert_eq!(r.render_at_pitch_ms(45., 0, 100., 0.).unwrap().0, pixels);
+        let rows: Vec<_> = (0..256).filter(|y| pixels[(y * 256 + 128) * 4 + 1] < 80).collect();
+        assert!(rows.len() > 12, "{high} {rows:?}");
+        let y = rows[rows.len() / 2];
+        positions.push(y);
+        let q = json!({"bounds":[128,y,128,y]}).to_string();
+        let hits = r.take_feature_index().unwrap().query_json(&q).unwrap();
+        assert!(hits.contains("tower"), "{high} {y} {hits}");
+        r.gpu_frame_at_pitch(45.).unwrap();
+        assert_eq!(r.take_feature_index().unwrap().query_json(&q).unwrap(), hits);
+    }
+    assert!(positions[1] + 8 < positions[0], "{positions:?}");
+}
+
+#[test]
+fn software_projected_buildings_use_the_output_extent() {
+    let layer = json!({"id":"tower","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-color":"red","fill-extrusion-height":2000}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.006, 4)], &[layer], view());
+    let mut crs = crate::reproject::ProjectedView::fit(
+        &ml2d_projection::test_crs::geographic(),
+        [0.004, 0.024, 0.084, 0.064],
+        256,
+        2.,
+        0,
+    );
+    crs.bearing = 19.;
+    r.set_projected_view(&crs).unwrap();
+    r.enable_feature_queries();
+    assert!(r.set_gpu_pitch(0.));
+    assert!(!r.set_gpu_pitch(40.));
+    for terrain in [false, true] {
+        if terrain {
+            r.set_terrain([-0.05, -0.05, 0.15, 0.15], [2, 2], vec![300.; 4]).unwrap();
+        }
+        let pixels = r.render_at_pitch(40.).unwrap();
+        assert_eq!(pixels.len(), 512 * 256 * 4);
+        let q = r#"{"bounds":[128,34,128,34]}"#;
+        let offset = (68 * 512 + 256) * 4;
+        assert!(pixels[offset] > pixels[offset + 1]);
+        let hits = r.take_feature_index().unwrap().query_json(q).unwrap();
+        assert!(hits.contains("tower"));
+        r.gpu_frame_at_pitch(40.).unwrap();
+        assert_eq!(r.take_feature_index().unwrap().query_json(q).unwrap(), hits);
+    }
+}
+
+#[test]
 fn software_perspective_uses_shared_patterned_buildings_and_restores_pitch() {
     let layers = [json!({"id":"tower","source":"s","type":"fill-extrusion",
         "paint":{"fill-extrusion-pattern":"hatch","fill-extrusion-height":1200,
@@ -3691,6 +3845,11 @@ fn software_perspective_uses_shared_patterned_buildings_and_restores_pitch() {
     assert!(r.set_pitch(55.));
     assert!(r.render().unwrap() == pixels);
     assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), hits);
+    // Prepare the same tile cover that render_at_pitch will draw.
+    r.set_pitch(0.);
+    r.prepare_perspective_at_pitch(55.).unwrap();
+    assert_eq!(r.screen_camera().unwrap().pitch, 55.);
+    assert!(r.render_at_pitch(55.).unwrap() == pixels);
 }
 
 #[test]
@@ -3720,6 +3879,7 @@ fn software_perspective_height_modes_and_camera_filters() {
         crate::CompiledStyle::validate(&doc.to_string()).unwrap();
         let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
         r.enable_feature_queries();
+        assert_eq!(r.set_gpu_pitch(45.), mode == "none");
         r.set_terrain([-0.02, -0.02, 0.1, 0.1], [2, 2], vec![500.; 4]).unwrap();
         let px = r.render_at_pitch(45.).unwrap();
         let y = (0..512).find(|&j| px[(j * 512 + 256) * 4 + 2] > 200).unwrap();
@@ -3795,7 +3955,7 @@ fn projected_output_retains_its_own_point_and_box_queries() {
 }
 
 #[test]
-fn projected_crs_uses_output_geometry_and_rejects_uncomposed_cameras() {
+fn projected_crs_uses_output_geometry_on_flat_and_raised_ground() {
     let styles = [
         json!({"id":"land","type":"fill","source":"s","paint":{"fill-color":"red"}}),
         json!({"id":"edge","type":"line","source":"s","paint":{"line-width":2}}),
@@ -3813,8 +3973,8 @@ fn projected_crs_uses_output_geometry_and_rejects_uncomposed_cameras() {
         tiled: false,
     };
     r.set_projected_view(&crs).unwrap();
-    assert!(r.gpu_frame_at_pitch(10.).is_err());
     let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(10.).unwrap());
     gpu.apply(&r.gpu_frame().unwrap());
     assert_eq!(gpu.header["skipped"], json!([]));
     for kind in ["fill", "line"] {
@@ -3832,5 +3992,99 @@ fn projected_crs_uses_output_geometry_and_rejects_uncomposed_cameras() {
     gpu.apply(&r.gpu_frame().unwrap());
     r.set_projected_view(&crs).unwrap();
     r.set_gpu_terrain([-1., -1., 1., 1.], [2, 2], vec![1.; 4]).unwrap();
-    assert!(r.gpu_frame().is_err());
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    assert_eq!(gpu.header["skipped"], json!([]));
+    assert_eq!(gpu.header["projectedDrape"], true);
+    let idx = r.take_feature_index().unwrap();
+    assert!(idx.query_json(r#"{"bounds":[48,48,48,48]}"#).unwrap().contains("land"));
+}
+
+#[test]
+fn projected_style_dem_and_buildings_follow_the_output_camera() {
+    let view = View { center: [0., 0.], ..view() };
+    let mut r = round_hills(1., view);
+    let mut gpu = Gpu::default();
+    use ml2d_projection::test_crs::{WGS84, projected};
+    let mut crs = crate::reproject::ProjectedView::fit(
+        &projected("Equal Earth", WGS84, &[]),
+        [-4000., -4000., 4000., 4000.],
+        256,
+        1.,
+        0,
+    );
+    for (bearing, pitch) in [(0., 0.), (32., 55.), (0., 0.)] {
+        crs.bearing = bearing;
+        r.set_projected_view(&crs).unwrap();
+        climb(&mut r, &mut gpu, pitch);
+        assert_eq!(gpu.header["skipped"], json!([]));
+        assert_eq!(gpu.header["projectedDrape"], true);
+        let draws = gpu.header["draws"].as_array().unwrap();
+        for kind in ["terrain", "extrusion", "line", "fill"] {
+            assert!(draws.iter().any(|d| d["kind"] == kind && d["rotation"].is_null()), "{kind}");
+        }
+        assert!(r.gpu.extrusions.is_empty());
+        let idx = r.take_feature_index().unwrap();
+        let hits = idx.query_json(r#"{"bounds":[128,128,128,128]}"#).unwrap();
+        assert_ne!(hits, "[]");
+    }
+}
+
+#[test]
+fn projected_pitch_expands_the_cover_and_updates_hits_before_drawing() {
+    // Only the tilted view crosses the equator into a new row of raster tiles.
+    let doc = json!({"version":8,"sources":{
+        "s":{"type":"geojson","data":{"type":"Point","coordinates":[0.,0.5]}},
+        "r":{"type":"raster","tiles":["/r/{z}/{x}/{y}"],"tileSize":512}},
+        "layers":[{"id":"photo","type":"raster","source":"r"},
+                  {"id":"north","type":"circle","source":"s","paint":{"circle-radius":5}}]});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    r.enable_feature_queries();
+    r.reuse_projected_views(true);
+    let mut crs = crate::reproject::ProjectedView {
+        projjson: ml2d_projection::test_crs::geographic(),
+        bbox: [-1., -2.5, 1., -0.5],
+        width: 256,
+        height: 256,
+        pixel_ratio: 2.,
+        margin: 0,
+        bearing: 0.,
+        tiled: false,
+    };
+    r.set_projected_view(&crs).unwrap();
+    let mut gpu = Gpu::default();
+    let flat = r.view.height;
+    for (step, pitch) in [0., 60., 0., 60.].into_iter().enumerate() {
+        assert!(r.set_gpu_pitch(pitch));
+        r.set_projected_view(&crs).unwrap();
+        let cover = r.view.height;
+        if pitch == 0. {
+            assert_eq!(cover, flat);
+        } else {
+            assert!(cover > 2 * flat);
+        }
+        if step == 1 {
+            assert!(!r.needs().is_empty());
+        }
+        loop {
+            let needs = r.needs();
+            if needs.is_empty() {
+                break;
+            }
+            for resource in needs {
+                r.provide(&resource.url, None);
+            }
+        }
+        gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+        assert_eq!(gpu.header["skipped"], json!([]));
+        // The point is one viewport height north of center. Derive its CSS
+        // location independently of Warp and compare the published hit index.
+        let y = 128. - 128. * 384. / (384. + 256. * 60f64.to_radians().sin());
+        let idx = r.take_feature_index().unwrap();
+        let hit = idx.query_json(&json!({"bounds":[128.,y,128.,y]}).to_string()).unwrap();
+        assert_eq!(hit.contains("north"), pitch == 60., "{pitch}: {hit}");
+    }
+    crs.tiled = true;
+    r.set_projected_view(&crs).unwrap();
+    assert!(!r.set_gpu_pitch(30.));
+    assert!(matches!(r.gpu_frame_at_pitch(30.), Err(Error::Unsupported(_))));
 }

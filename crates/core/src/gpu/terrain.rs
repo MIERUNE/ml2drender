@@ -31,6 +31,7 @@ const RELIEF: f64 = 0.5;
 /// A grid and what it was made of.
 pub(crate) struct Surface {
     source: String,
+    pub(super) host: Option<Arc<HeightField>>,
     /// Whether it is that of a globe.
     round: bool,
     lattice: Lattice,
@@ -302,7 +303,7 @@ impl Renderer {
                 return;
             }
             let held = self.gpu.surface.take();
-            self.gpu.surface = self.terrain_surface(held);
+            self.gpu.surface = self.terrain_surface(held, self.gpu.host_grid.as_ref());
             if let Some((view, warp)) = self.globe() {
                 let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
                 if self.globe_relief(&View { zoom, ..*view }, warp).1 == self.gpu.globe_relief {
@@ -328,8 +329,10 @@ impl Renderer {
 
     /// The source of the style's `terrain`, if the view of a GPU can show it.
     pub(crate) fn terrain_source(&self) -> Option<(&str, &Source)> {
-        let flat = !self.projection.is_active() && !self.tiled() && !self.transform.identity;
-        self.elevations().filter(|_| self.gpu_view && (flat || self.globe().is_some()))
+        let flat = !matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }))
+            && !self.tiled()
+            && !self.transform.identity;
+        self.elevations().filter(|_| self.gpu_view && self.gpu.host_grid.is_none() && (flat || self.globe().is_some()))
     }
 
     /// The view and the camera of a globe, or of a transition.
@@ -343,14 +346,15 @@ impl Renderer {
     /// The height in meters at which the camera of a globe looks, and how far the ground sinks below that and rises
     /// above it, as parts of the camera's height. The heights are those of the last grid.
     pub(crate) fn globe_relief(&self, view: &View, warp: &crate::reproject::Warp) -> (f64, [f64; 2]) {
-        let shows = self.gpu_view && self.gpu.host_grid.is_none() && self.elevations().is_some();
-        let Some(surface) = self.gpu.surface.as_ref().filter(|_| shows && warp.globeness() > 0.) else {
+        let (grid, far) = self.gpu.ground();
+        let shows = self.gpu_view && self.lifts_ground() && warp.globeness() > 0.;
+        let Some(grid) = grid.filter(|_| shows) else {
             return (0., [0.; 2]);
         };
         let lat = view.center[1].clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT);
-        let focus = surface.grid.sample([crate::tile::mercator_x(view.center[0]), crate::tile::mercator_y(lat)]);
+        let focus = grid.sample([crate::tile::mercator_x(view.center[0]), crate::tile::mercator_y(lat)]);
         let altitude = super::bent::Eye::new(view, warp).altitude();
-        let ranges = std::iter::once(surface.grid.range).chain(surface.far.iter().map(|(grid, _)| grid.range));
+        let ranges = std::iter::once(grid.range).chain(far.map(|(grid, _)| grid.range));
         let [down, up] =
             ranges.fold([0_f64; 2], |[down, up], [low, high]| [down.max(focus - low), up.max(high - focus)]);
         (focus, [relief_step(down / altitude), relief_step(up / altitude)])
@@ -414,15 +418,25 @@ impl Renderer {
     }
 
     /// The ground of the style's `terrain` for this view. `held` is that of the last frame, which often still fits.
-    pub(super) fn terrain_surface(&self, held: Option<Surface>) -> Option<Surface> {
-        let (name, source) = self.terrain_source()?;
-        let held = held.filter(|held| held.source == name);
-        let exaggeration = self.exaggeration();
+    pub(super) fn terrain_surface(&self, held: Option<Surface>, host: Option<&Arc<HeightField>>) -> Option<Surface> {
+        // A host grid can have just four corners. On a globe it must follow the
+        // same bounded lattice as a DEM, otherwise the chords cut through the sphere.
+        let round = self.globe();
+        let source = if host.is_some() {
+            round?;
+            None
+        } else {
+            Some(self.terrain_source()?)
+        };
+        let name = source.map_or("", |(name, _)| name);
+        let held = held.filter(|s| {
+            s.source == name && s.round == round.is_some() && s.host.as_ref().map(Arc::as_ptr) == host.map(Arc::as_ptr)
+        });
+        let exaggeration = if host.is_some() { 1. } else { self.exaggeration() };
         if !exaggeration.is_finite() {
             return None;
         }
         let old = [held.as_ref().map(|held| held.lattice), held.as_ref().and_then(|held| held.beyond)];
-        let round = self.globe();
         let (lattice, beyond) = if let Some((view, _)) = round {
             let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
             let [w, h] = [view.width, view.height].map(f64::from);
@@ -432,13 +446,16 @@ impl Renderer {
             let lattice = Lattice::around(&self.transform, old[0])?;
             (lattice, Lattice::beyond(&self.transform, lattice, old[1]))
         };
-        let resolved = self.resolve(source).0;
-        let mut tiles: Vec<_> = self
-            .backfilled_dems(source, &resolved, false)
-            .into_iter()
-            .zip(&resolved)
-            .filter_map(|(dem, (tile, _))| Some((*tile, dem?)))
-            .collect();
+        let mut tiles: Vec<_> = if let Some((_, source)) = source {
+            let resolved = self.resolve(source).0;
+            self.backfilled_dems(source, &resolved, false)
+                .into_iter()
+                .zip(&resolved)
+                .filter_map(|(dem, (tile, _))| Some((*tile, dem?)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(held) = held.as_ref().filter(|held| held.lattice == lattice && held.beyond == beyond) {
             let left = held.tiles.iter().filter(|(old, _)| tiles.iter().all(|(tile, _)| tile != old));
             tiles = left.cloned().chain(tiles.iter().cloned()).collect();
@@ -456,6 +473,20 @@ impl Renderer {
             return Some(held);
         }
         let sample = |lattice: &Lattice| {
+            if let Some(grid) = host {
+                let [cols, rows] = lattice.size();
+                let middle = (grid.point(0, 0)[0] + grid.point(grid.size[0] - 1, 0)[0]) * 0.5;
+                return Some(
+                    (0..cols * rows)
+                        .map(|i| {
+                            let mut m =
+                                [0, 1].map(|k| (lattice.start[k] + [i % cols, i / cols][k] as f64) / lattice.count);
+                            m[0] += (middle - m[0]).round();
+                            grid.sample(m) as f32
+                        })
+                        .collect(),
+                );
+            }
             let mut samples = lattice.sample(&tiles)?;
             samples.iter_mut().for_each(|h| *h *= exaggeration as f32);
             Some(samples)
@@ -480,6 +511,7 @@ impl Renderer {
         let grid = Arc::new(grid(&lattice, samples));
         Some(Surface {
             source: name.to_owned(),
+            host: host.cloned(),
             round: round.is_some(),
             lattice,
             beyond,

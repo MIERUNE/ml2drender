@@ -1,14 +1,17 @@
 //! Software consumer of the perspective camera, terrain and building meshes.
 //! The only input image is the flat map. Depth and lighting come from geometry.
 use super::{
+    bent::{Bent, Eye},
     camera::{Camera, Tilt},
     extrusion_triangles,
 };
 use crate::{
-    Error, FeatureIndex, LayerType, Renderer,
+    ActiveProjection, Error, FeatureIndex, LayerType, Renderer, View,
     render::{self, raster::for_each_pixel},
     tile_resolution::FrameTiles,
 };
+
+use std::sync::Arc;
 
 type Point = [f32; 3];
 type Pixel = [u8; 4];
@@ -27,15 +30,37 @@ impl Renderer {
         self.gpu.ground_lighting = if mix.is_finite() { mix.clamp(0., 1.) } else { 0. };
     }
 
-    /// Enable the style's terrain source before polling `needs`. The software
-    /// pass starts with a flat map, including after a tilted GPU frame.
+    /// Prepare a level software view before polling resources.
     pub fn prepare_perspective(&mut self) {
         self.set_gpu_pitch(0.);
     }
 
-    /// Render a perspective Web Mercator viewport to straight RGBA on the CPU.
-    /// For style terrain call `prepare_perspective` before asking for resources.
-    /// Pitch is in degrees from vertical. Uses the same grid as `gpu_frame_at_pitch`.
+    /// Set the output tilt before polling resources. Only the Mercator mesh
+    /// pass for terrain or elevated lines needs a level ground picture.
+    pub fn prepare_perspective_at_pitch(&mut self, pitch: f64) -> Result<(), Error> {
+        self.prepare_software_camera(pitch).map(|_| ())
+    }
+
+    /// Return whether ordinary Mercator can draw directly with the shared camera.
+    fn prepare_software_camera(&mut self, pitch: f64) -> Result<bool, Error> {
+        let projected = matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
+            || self.active_warp().is_some_and(|w| w.globeness() > 0.);
+        let margin = self.active_warp().map_or(self.view.margin != 0, |w| w.margin != 0);
+        if !(0.0..=60.).contains(&pitch) || self.tiled() || self.transform.identity || margin {
+            return Err(Error::Unsupported(
+                "perspective requires a map viewport without margins and pitch in 0..=60".into(),
+            ));
+        }
+        let direct =
+            !projected && !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some());
+        self.set_gpu_pitch(if projected || direct { pitch } else { 0. });
+        // A preceding WebGPU frame may still have a much larger ground cover.
+        self.forget_reach();
+        Ok(direct)
+    }
+
+    /// Render straight RGBA on the CPU. Call `prepare_perspective_at_pitch`
+    /// before asking for resources. Pitch is in degrees from vertical.
     pub fn render_at_pitch(&mut self, pitch: f64) -> Result<Vec<u8>, Error> {
         self.software_frame(pitch, None).map(|p| p.0)
     }
@@ -52,35 +77,47 @@ impl Renderer {
     }
 
     fn software_frame(&mut self, pitch: f64, clock: Option<(u64, f64, f64)>) -> Result<(Vec<u8>, bool), Error> {
-        if !(0.0..=60.).contains(&pitch)
-            || self.tiled()
-            || self.transform.identity
-            || matches!(self.projection.active(), Some(crate::ActiveProjection::Projected(..)))
-            || self.view.margin != 0
-        {
-            return Err(Error::Unsupported(
-                "perspective requires a Mercator viewport without margins and pitch in 0..=60".into(),
-            ));
-        }
-        // Ordinary Mercator views use the same projected geometry, patterned
-        // buildings, shadow field and hit tests as set_pitch + render.
-        // Only terrain and elevated lines need the software mesh pass.
-        if self.active_warp().is_some_and(|w| w.globeness() > 0.) {
-            return Err(Error::Unsupported("software perspective requires Mercator".into()));
-        }
-        if !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some()) {
-            let previous = self.pitch;
-            self.set_pitch(pitch);
+        let previous = self.pitch;
+        // Keep ordinary Mercator on the shared patterned building and shadow path.
+        if self.prepare_software_camera(pitch)? {
             let result = self.software_pixels(clock);
             self.set_pitch(previous);
             return result;
         }
-        self.prepare_perspective();
-        if self.active_warp().is_some() {
-            return Err(Error::Unsupported("software perspective requires Mercator".into()));
+        let globe = self.active_warp().is_some_and(|w| w.globeness() > 0.);
+        if globe {
+            self.settle_gpu_ground();
         }
         let held = self.gpu.surface.take();
-        self.gpu.surface = self.terrain_surface(held);
+        self.gpu.surface = self.terrain_surface(held, self.gpu.host_grid.as_ref());
+        let eval = self.eval_context(self.transform.zoom);
+        let mut raised = false;
+        for layer in &self.style.layers {
+            if layer.is_hidden(&eval) {
+                continue;
+            }
+            if self.line_height(layer).is_some() {
+                if globe {
+                    return Err(Error::Unsupported("software globe with elevated lines".into()));
+                }
+                raised = true;
+            }
+            raised |= *layer.layer_type() == LayerType::FillExtrusion;
+        }
+        if globe && self.gpu.host_grid.is_some() && self.gpu.surface.is_none() {
+            return Err(Error::Unsupported("globe grid exceeds terrain coverage".into()));
+        }
+        if self.active_warp().is_some() && !raised && self.gpu.ground().0.is_none() {
+            return self.software_pixels(clock);
+        }
+        let [width, height] = self.active_warp().map_or_else(|| self.transform.pixel_size(), |warp| warp.size);
+        // Bound additional full-frame buffers before drawing the texture.
+        // Color and depth take eight bytes per pixel, plus a possible mask
+        // and translucent surface for raised geometry.
+        let bytes = if raised && !globe { 13 } else { 8 };
+        if width.saturating_mul(height) > (32 << 20) / bytes {
+            return Err(Error::Unsupported("software perspective scratch buffers exceed 32 MiB".into()));
+        }
         // Neither the retained flat frame nor the drape is a valid base for
         // the other. Keep tile and symbol buckets across both kinds of frame.
         self.invalidate_frame();
@@ -90,7 +127,76 @@ impl Renderer {
         self.invalidate_frame();
         let (mut bytes, pending) = flat?;
         let mut index = self.take_feature_index();
-        let out = self.perspective(pitch, bytes.as_chunks_mut::<4>().0, index.as_deref_mut())?;
+        let map = bytes.as_chunks_mut::<4>().0;
+        if map.len() != width * height {
+            return Err(Error::Unsupported("software map size differs from the viewport".into()));
+        }
+        let out = if let Some(ActiveProjection::Globe { view, warp }) = self.projection.active() {
+            let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
+            let view = View { zoom, ..*view };
+            let (near, far) = self.gpu.ground();
+            let mut pixels = map.to_vec();
+            let mut depth = vec![f32::INFINITY; map.len()];
+            let mut globe = render::globe::GlobeCamera::new(&view, warp);
+            let ground = near
+                .map(|grid| Bent::with_picture(Eye::new(&view, warp), grid, far, true).expect("output-sized picture"));
+            if let Some(ground) = &ground {
+                globe.aim(ground.focus());
+            }
+            let camera = Camera::new(&globe.flat, pitch, near.map(Arc::as_ref), false)
+                .with_far(far.map(|(grid, cells)| (grid.as_ref(), *cells)));
+            if let Some(ground) = ground {
+                globe_terrain(&ground, [width, height], map, self.gpu.ground_lighting, &mut pixels, &mut depth);
+                if let Some(idx) = index.as_deref_mut() {
+                    idx.bent_terrain(Arc::new(ground), camera.drape());
+                }
+            }
+            if raised {
+                // The ground picture is no longer sampled. Reuse it for the nearest
+                // translucent face, including when a roof and wall overlap.
+                map.fill([0; 4]);
+                let eval = self.eval_context(self.transform.zoom);
+                let mut ctx = self.ctx_for(&globe.flat);
+                ctx.globe = Some(&globe);
+                let mut raster = GlobeRaster {
+                    size: [width, height],
+                    depth: &mut depth,
+                    surface: map,
+                    pick_rows: (8 << 20) / size_of::<[u32; 4]>(),
+                    light: render::ExtrusionLight::new(self.style.light.as_deref(), &ctx),
+                };
+                let clip = [0, 0, width, height];
+                let mut frame = FrameTiles::default();
+                for layer in &self.style.layers {
+                    if *layer.layer_type() != LayerType::FillExtrusion || layer.is_hidden(&eval) {
+                        continue;
+                    }
+                    let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                        continue;
+                    };
+                    let resolved = frame.get(self, name, src);
+                    self.with_tiles(resolved, &ctx, src, layer, (width, height, clip), |tiles| {
+                        let tiles = globe.shown_once(&resolved.tiles, tiles);
+                        render::globe_extrusions(
+                            layer,
+                            &ctx,
+                            &tiles,
+                            clip,
+                            &camera,
+                            index.as_deref_mut(),
+                            Some(&mut raster),
+                        )
+                    })?;
+                }
+                blend_surface(&mut pixels, map);
+            }
+            if let Some(idx) = index.as_deref_mut() {
+                idx.finish();
+            }
+            pixels
+        } else {
+            self.perspective(pitch, map, index.as_deref_mut())?
+        };
         self.feature_index = index;
         Ok((out.into_flattened(), pending))
     }
@@ -108,11 +214,16 @@ impl Renderer {
         map: &mut [Pixel],
         mut index: Option<&mut FeatureIndex>,
     ) -> Result<Vec<Pixel>, Error> {
-        let [w, h] = self.transform.pixel_size();
+        let projected = self.active_warp().map(|w| self.transform.reprojected(w.clone()));
+        let t = projected.as_ref().unwrap_or(&self.transform);
+        let [w, h] = t.pixel_size();
         let (grid, far) = self.gpu.ground();
-        let camera = Camera::new(&self.transform, pitch, grid.map(|g| g.as_ref()), false)
-            .with_far(far.map(|(g, cells)| (g.as_ref(), *cells)));
-        let ctx = self.ctx();
+        let camera =
+            Camera::new(t, pitch, grid.map(|g| g.as_ref()), false).with_far(far.map(|(g, cells)| (g.as_ref(), *cells)));
+        if camera.meter() == 0. {
+            return Err(Error::Unsupported("3D geometry without a valid projected center".into()));
+        }
+        let ctx = self.ctx_for(t);
         let eval = self.eval_context(self.transform.zoom);
         let light = render::ExtrusionLight::new(self.style.light.as_deref(), &ctx);
         let mut frame = FrameTiles::default();
@@ -186,20 +297,40 @@ impl Renderer {
                 over(pixel, [0, 0, 0, shade]);
             }
         }
-        let ground = camera.ground_mesh(true);
+        // The map already has the correct perspective without a grid.
+        let direct = projected.is_some() && grid.is_none();
         let drape = camera.drape();
+        let mut triangles = Vec::new();
+        let mut picks = None;
         if let Some(idx) = index {
             idx.finish();
             if let (Some(grid), Some(view)) = (grid, camera.grid_view()) {
                 idx.grid_terrain(vec![(grid.clone(), view)], Some(drape));
-            } else {
-                idx.terrain(&ground, Some(drape));
+            } else if !direct {
+                picks = Some(idx);
             }
         }
         let clear = if grid.is_some() && self.gpu.host_grid.is_none() { [0; 4] } else { clear };
-        let mut output = vec![clear; w * h];
+        let mut output = if direct { map.to_vec() } else { vec![clear; w * h] };
         let mut depth = vec![f32::INFINITY; w * h];
-        for tri in ground.as_chunks::<3>().0 {
+        let mut tri = [[0; 4]; 3];
+        let mut n = 0;
+        const MAX_PICK_TRIANGLES: usize = 1 << 18;
+        let mut overflow = false;
+        camera.ground_vertices(!direct, |vertex| {
+            tri[n] = vertex;
+            n += 1;
+            if n < 3 {
+                return;
+            }
+            n = 0;
+            if picks.is_some() {
+                if triangles.len() == MAX_PICK_TRIANGLES {
+                    overflow = true;
+                    return;
+                }
+                triangles.push(tri.map(point));
+            }
             let lighting = self.gpu.ground_lighting;
             let weights = tri.map(|v| f64::from(f32::from_bits(v[3])) * (1. - f64::from(f32::from_bits(v[2]))));
             rasterize([w, h], &mut depth, tri.map(point), |i, z, b| {
@@ -215,6 +346,12 @@ impl Renderer {
                     }
                 }
             });
+        });
+        if overflow {
+            return Err(Error::Unsupported("software terrain query mesh exceeds 9 MiB".into()));
+        }
+        if let Some(idx) = picks {
+            idx.projected_terrain(triangles, Some(drape));
         }
         // Blend exactly once against the ground, even if a farther translucent
         // roof was encountered first or two walls meet along the same edge.
@@ -227,16 +364,142 @@ impl Renderer {
                 }
             }
             for (tilt, mesh, wall) in buildings {
-                paint_building([w, h], &mut depth, &mut surface, &mesh, tilt, &light, wall);
-            }
-            for (dst, src) in output.iter_mut().zip(surface) {
-                if src[3] > 0 {
-                    over(dst, src);
+                if camera.screen_space() {
+                    for tri in mesh.rows.packed().as_chunks::<3>().0 {
+                        let colors = tri.map(|row| row[3].to_le_bytes());
+                        rasterize([w, h], &mut depth, tri.map(point), |i, _, b| {
+                            surface[i] = std::array::from_fn(|k| dot(b, colors.map(|c| f64::from(c[k]))).round() as u8);
+                        });
+                    }
+                } else {
+                    paint_building([w, h], &mut depth, &mut surface, &mesh, tilt, &light, wall);
                 }
             }
+            blend_surface(&mut output, &surface);
         }
         Ok(output)
     }
+}
+
+fn blend_surface(output: &mut [Pixel], surface: &[Pixel]) {
+    for (dst, &src) in output.iter_mut().zip(surface) {
+        if src[3] > 0 {
+            over(dst, src);
+        }
+    }
+}
+
+/// The software globe consumes faces immediately, without a WebGPU vertex buffer.
+pub(crate) struct GlobeRaster<'a> {
+    size: [usize; 2],
+    depth: &'a mut [f32],
+    surface: &'a mut [Pixel],
+    pub(crate) light: render::ExtrusionLight,
+    pick_rows: usize,
+}
+
+impl GlobeRaster<'_> {
+    /// Charge allocated capacity across all tiles and layers. Only picking
+    /// keeps any vertices past the end of a triangle.
+    pub(crate) fn reserve_triangle(&mut self, picks: &mut Vec<[u32; 4]>) -> bool {
+        if picks.len() + 3 <= picks.capacity() {
+            return true;
+        }
+        let extra = picks.capacity().max(12).min(self.pick_rows);
+        if extra < 3 {
+            return false;
+        }
+        picks.reserve_exact(extra);
+        self.pick_rows -= extra;
+        true
+    }
+
+    pub(crate) fn paint(
+        &mut self,
+        points: [Point; 3],
+        weights: [[f64; 3]; 3],
+        vertices: [[u32; 6]; 3],
+        sun: [[f64; 3]; 3],
+    ) {
+        let [r, g, b, a] = vertices[0][3].to_le_bytes();
+        let rgb = [r, g, b].map(|v| f32::from(v) / f32::from(a.max(1)));
+        let normals = vertices.map(|v| v[4].to_le_bytes().map(|n| f64::from(n as i8) / 127.));
+        let shade = vertices.map(|v| v[5].to_le_bytes().map(|s| f64::from(s) / 255.));
+        rasterize(self.size, self.depth, points, |i, _, b| {
+            let w: [f64; 3] = std::array::from_fn(|k| dot(b, weights.map(|v| v[k])));
+            let sum = w.iter().sum::<f64>();
+            let w = w.map(|v| v / sum);
+            // Normalize after interpolation, especially on curved roofs.
+            let n = std::array::from_fn(|k| dot(w, normals.map(|v| v[k])));
+            let length = dot(n, n).sqrt().max(1e-12);
+            let light = self.light.with_direction(std::array::from_fn(|k| dot(w, sun.map(|v| v[k]))));
+            let [grad, ao] = [0, 1].map(|k| dot(w, shade.map(|v| v[k])));
+            let [r, g, b] =
+                light.surface(rgb, n.map(|v| v / length), ao, grad).map(|v| (v * f32::from(a)).round() as u8);
+            self.surface[i] = [r, g, b, a];
+        });
+    }
+}
+
+#[test]
+fn software_globe_pick_budget_is_shared_across_tiles() {
+    let renderer = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 256)).unwrap();
+    let mut raster = GlobeRaster {
+        size: [0, 0],
+        surface: &mut [],
+        depth: &mut [],
+        light: render::ExtrusionLight::new(None, &renderer.ctx_for(&renderer.transform)),
+        pick_rows: 27,
+    };
+    let mut first = Vec::new();
+    for _ in 0..5 {
+        assert!(raster.reserve_triangle(&mut first));
+        first.extend([[0; 4]; 3]);
+    }
+    let mut second = Vec::new();
+    assert!(raster.reserve_triangle(&mut second));
+    second.extend([[0; 4]; 3]);
+    assert!(!raster.reserve_triangle(&mut second));
+    assert_eq!(first.capacity() + second.capacity(), 27);
+    // The first tile can still use its spare capacity.
+    assert!(raster.reserve_triangle(&mut first));
+}
+
+/// Keep the original sky and horizon wherever the grid does not reach.
+fn globe_terrain(
+    ground: &Bent,
+    [w, h]: [usize; 2],
+    map: &[Pixel],
+    lighting: f64,
+    output: &mut [Pixel],
+    depth: &mut [f32],
+) {
+    let mut points = [[0.; 3]; 3];
+    let mut varying = [[0.; 5]; 3];
+    let mut n = 0;
+    ground.triangles(|p, v| {
+        points[n] = p;
+        varying[n] = v;
+        n += 1;
+        if n == 3 {
+            rasterize([w, h], depth, points, |i, _, b| {
+                let at = |k: usize| dot(b, varying.map(|v| v[k]));
+                let q = at(2);
+                let xy = [w as f64 * 0.5 + at(0) / q, h as f64 * 0.5 + at(1) / q];
+                if q <= 0. || !(0. ..w as f64).contains(&xy[0]) || !(0. ..h as f64).contains(&xy[1]) {
+                    return;
+                }
+                output[i] = sample(map, [w, h], xy);
+                if lighting > 0. {
+                    let scale = 1. + (at(3) / at(4) - 1.) * lighting;
+                    for c in &mut output[i][..3] {
+                        *c = (f64::from(*c) * scale).round() as u8;
+                    }
+                }
+            });
+            n = 0;
+        }
+    });
 }
 
 fn point(v: [u32; 4]) -> Point {

@@ -27,10 +27,9 @@ test('a WebGPU comparison survives a visit to globe and projected views', () => 
   const state = { ...defaults(), a: 'continuous' as const, b: 'webgpu' as const };
   const restored = fromHash(toHash(state), ['demotiles']);
   assert.deepEqual(restored, state);
-  assert.equal(activeEngine(restored.b, false, false, false), 'continuous');
-  assert.equal(activeEngine(restored.b, true, false, true), 'continuous');
-  assert.equal(activeEngine(restored.b, false, true, true), 'continuous');
-  assert.equal(activeEngine(restored.b, false, false, true), 'webgpu');
-  assert.equal(activeEngine('tiles', true, false, true), 'continuous');
-  assert.equal(activeEngine('tiles', false, true, true), 'tiles');
+  assert.equal(activeEngine(restored.b, false, false), 'continuous');
+  assert.equal(activeEngine(restored.b, true, true), 'webgpu');
+  assert.equal(activeEngine(restored.b, false, true), 'webgpu');
+  assert.equal(activeEngine('tiles', true, true), 'continuous');
+  assert.equal(activeEngine('tiles', false, true), 'tiles');
 });

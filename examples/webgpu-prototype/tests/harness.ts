@@ -293,6 +293,132 @@ const ANIMATIONS = {
 const geographic = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
 
 const tests = {
+  async globeGrid(building = false) {
+    const camera = { ...view(), center: [0, 0] as Point, zoom: 11, width: 256, height: 256, pitch: 45 };
+    const core = new Core(wasm, { version: 8, projection: { type: 'globe' },
+      terrain: { source: 'hills', exaggeration: 1 },
+      sources: { hills: source('hills', 'raster-dem', { tileSize: 256, encoding: 'mapbox' }),
+        dot: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
+          geometry: building ? { type: 'Polygon', coordinates: [[[-0.003, 0.009], [0.003, 0.009],
+            [0.003, 0.015], [-0.003, 0.015], [-0.003, 0.009]]] } : { type: 'Point', coordinates: [0, 0.012] } } } },
+      layers: [building ? { id: 'tower', type: 'fill-extrusion', source: 'dot',
+        paint: { 'fill-extrusion-color': 'red', 'fill-extrusion-height': 500 } }
+      : { id: 'dot', type: 'circle', source: 'dot', paint: {
+        'circle-pitch-alignment': 'map', 'circle-radius': 8, 'circle-color': 'red' } }],
+    }, camera);
+    const e = await gpu();
+    const states = [];
+    for (const zoom of [11, 11.4]) {
+      core.setView({ ...camera, zoom });
+      for (const hill of [false, true, false]) {
+        core.setTerrain(hill ? { bounds: [-0.2, -0.024, 0.2, 0.024], columns: 2, rows: 5,
+          elevations: new Float32Array([0, 0, 1200, 1200, 0, 0, 0, 0, 0, 0]) } : undefined);
+        // Level sea floor when the host grid is removed.
+        core.provide(() => ({ width: 8, height: 8, rgba: Uint8Array.from({ length: 256 },
+          (_, i) => [1, 134, 160, 255][i % 4]!) }));
+        const cpu = hill ? core.renderAt(1000) : core.render();
+        e.prepare(core.gpuFrame());
+        e.present();
+        const middle = (pixels: Uint8Array) => {
+          const rows = [];
+          for (let y = 0; y < 256; y++) {
+            const i = (y * 256 + 128) * 4;
+            if (pixels[i]! > (building ? 60 : 220) && pixels[i + 1]! < 30 && pixels[i + 3]! > 200) rows.push(y);
+          }
+          return rows[Math.floor(rows.length / 2)] ?? -1;
+        };
+        const y = middle(cpu.bytes);
+        states.push({ zoom, hill, y, gpu: middle(await e.pixels()), skipped: e.skipped,
+          left: cpu.hits.at(128, y), right: e.hits(128, y) });
+        cpu.hits.free();
+      }
+    }
+    core.free();
+    e.destroy();
+    return states;
+  },
+
+  async projectedWithoutTerrain() {
+    const camera: View = { ...view(), center: [0, 0], pitch: 45 };
+    const crs = { type: 'ProjectedCRS', base_crs: geographic,
+      conversion: { method: { name: 'Equal Earth' }, parameters: [] } };
+    const out = [];
+    for (const kind of ['tower', 'bridge', 'loaded bridge']) {
+      const tower = kind === 'tower';
+      const geometry = tower
+        ? { type: 'Polygon', coordinates: [[[-0.005, -0.005], [0.005, -0.005], [0.005, 0.005],
+          [-0.005, 0.005], [-0.005, -0.005]]] }
+        : { type: 'LineString', coordinates: [[-0.02, 0, 1000], [0.02, 0, 1000]] };
+      const feature = { type: 'Feature', id: 42, properties: {}, geometry };
+      const core = new Core(wasm, { version: 8,
+        sources: { s: { type: 'geojson', ...(tower ? {} : { heightMode: 'absolute' }),
+          data: kind === 'loaded bridge' ? '/bridge.json' : feature } },
+        layers: [{ id: 'raised', source: 's', type: tower ? 'fill-extrusion' : 'line',
+          paint: tower ? { 'fill-extrusion-color': 'red', 'fill-extrusion-height': 1000 }
+            : { 'line-color': 'red', 'line-width': 10 } }],
+      }, camera);
+      core.setProjectedView(crs, [-5000, -5000, 5000, 5000], camera);
+      core.provide(() => ({ bytes: new TextEncoder().encode(JSON.stringify(feature)) }));
+      const gpuFrame = core.gpuFrame();
+      const at = (frame: Frame) => {
+        const hits = frame.hits.at(256.5, 218.5);
+        frame.hits.free();
+        return hits;
+      };
+      const gpuHits = at(gpuFrame);
+      for (const timed of [false, true]) {
+        const cpu = timed ? core.renderAt(1000) : core.render();
+        out.push({ kind, timed, gpuHits, hits: at(cpu), alpha: cpu.bytes[(218 * 512 + 256) * 4 + 3] });
+      }
+      core.free();
+    }
+    return out;
+  },
+
+  async projectedHeights() {
+    const crs = { type: 'ProjectedCRS', base_crs: geographic,
+      conversion: { method: { name: 'Equal Earth' }, parameters: [] } };
+    const line = (id: number, heightMode: string, side: number) => ({
+      type: 'geojson', heightMode, data: { type: 'Feature', id, properties: {}, geometry: {
+        type: 'LineString', coordinates: [[0.01 * side, 0, 1000], [0.04 * side, 0, 1000]],
+      } },
+    });
+    const camera: View = { ...view(), center: [0, 0], pitch: 45 };
+    const states = [];
+    for (const lift of [1, 3]) {
+      const core = new Core(wasm, { version: 8,
+        terrain: { source: 'hills', exaggeration: lift },
+        sources: { hills: source('hills', 'raster-dem', { tileSize: 256, encoding: 'mapbox' }),
+          absolute: line(1, 'absolute', -1), relative: line(2, 'ground', 1) },
+        layers: ['absolute', 'relative'].map(id => ({ id, type: 'line', source: id,
+          paint: { 'line-color': 'red', 'line-width': 10 } })),
+      }, camera);
+      core.setProjectedView(crs, [-5000, -5000, 5000, 5000], camera);
+      const e = await gpu();
+      // A flat Mapbox DEM at 500 meters. At 3x the absolute line is underground.
+      core.provide(() => ({ width: 8, height: 8, rgba: Uint8Array.from({ length: 256 },
+        (_, i) => [1, 154, 40, 255][i % 4]!) }));
+      const cpu = core.renderPerspective();
+      e.prepare(core.gpuFrame());
+      e.present();
+      const data = await e.pixels();
+      const at = (x: number, y: number) => {
+        const i = (512 * y + x) * 4;
+        const red = (p: Uint8Array) => p[i] === 255 && p[i + 1] === 0;
+        return [
+          { red: red(data), hits: e.hits(x + 0.5, y + 0.5) },
+          { red: red(cpu.bytes), hits: cpu.hits.at(x + 0.5, y + 0.5) },
+        ];
+      };
+      states.push({ lift, absolute: at(140, 237), relative: at(372, 218),
+        underground: at(140, 274), skipped: e.skipped });
+      cpu.hits.free();
+      core.free();
+      e.destroy();
+    }
+    return states;
+  },
+
   async projectedPictures() {
     const stats = [];
     for (const name of ['raster', 'image in perspective', 'hillshade', 'color relief'] as const) {
@@ -307,9 +433,9 @@ const tests = {
         ],
       }, view());
       const e = await gpu();
-      for (const stage of ['mercator', 'transition', 'geographic', 'return']) {
-        if (stage === 'geographic') {
-          core.setProjectedView(geographic, [...toLngLat(0, 512), ...toLngLat(512, 0)], { ...view(), bearing: 25 });
+      for (const stage of ['mercator', 'transition', 'geographic', 'pitched', 'return']) {
+        if (stage === 'geographic' || stage === 'pitched') {
+          core.setProjectedView(geographic, [...toLngLat(0, 512), ...toLngLat(512, 0)], { ...view(), bearing: 25, pitch: stage === 'pitched' ? 55 : 0 });
         } else core.setView({ ...view(), zoom: stage === 'transition' ? 11.6 : 12 });
         core.provide(answer(NONE));
         const cpu = core.render();
@@ -355,9 +481,11 @@ const tests = {
     const core = new Core(wasm, doc, camera);
     const e = await gpu();
     const stats = [];
-    for (const stage of ['globe', 'geographic', 'rotated', 'return']) {
-      const view = { ...camera, bearing: stage === 'rotated' ? 24 : 0, pixelRatio: stage === 'rotated' ? 2 : 1 };
-      if (stage === 'geographic' || stage === 'rotated') core.setProjectedView(geographic, [-60, 30, 60, 90], view);
+    for (const stage of ['globe', 'geographic', 'pitched', 'rotatedPitch', 'rotated', 'level', 'return']) {
+      const rotated = stage === 'rotated' || stage === 'rotatedPitch';
+      const view = { ...camera, bearing: rotated ? 24 : 0, pixelRatio: rotated ? 2 : 1,
+        pitch: stage === 'pitched' ? 60 : stage === 'rotatedPitch' ? 35 : 0 };
+      if (stage !== 'globe' && stage !== 'return') core.setProjectedView(geographic, [-60, 30, 60, 90], view);
       else core.setView(view);
       core.supply().provide(() => ({ width: 8, height: 8, rgba: new Uint8Array(256).fill(255) }));
       const cpu = core.render();
@@ -552,6 +680,9 @@ const tests = {
   async barelyTilted(name: keyof typeof GLOBES, show = false) {
     const [layers, data, steps] = GLOBES[name] as unknown as [{ paint?: object; layout?: object }[], object, Step[]];
     const own = layers.map(layer => ({ paint: {}, layout: {}, ...structuredClone(layer), id: 'layer', source: 'data' }));
+    // Unit-size viewport icons switch from nearest to linear at any nonzero pitch.
+    // Keep the sampler fixed here so the comparison measures only the change of camera.
+    if (name === 'label') Object.assign(own[0]!.layout, { 'icon-size': 1.25 });
     const doc = { version: 8, glyphs: '/{fontstack}/{range}', ...(name === 'town' && { light: { position: [1.5, 200, 40], 'shadow-intensity': 0.6 } }), sources: own.length ? { data } : {}, layers: [
       { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } }, ...own] };
     let camera: View = { ...view(), center: [10, 20], zoom: 2 };
@@ -902,10 +1033,12 @@ const tests = {
     const corners = (x: number, y: number, r: number) => [[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]].map(([x, y]) => toLngLat(x!, y!));
     const color = ['rgb', ['*', 5, ['%', ['id'], 50]], ['*', 5, ['floor', ['/', ['id'], 50]]], 255];
     const doc = (kind: string, projection: string, exaggeration: number) => {
+      // The color encodes the id. Leave enough solid pixels to read it
+      // even when perspective softens the edges of letters lying on the ground.
       const marks = labelStyle(spots.map(([id, x, y]) => label(id, x, y, 'I')));
       const circle = { type: 'circle', layout: kind === 'sorted' ? { 'circle-sort-key': ['*', 0, ['id']] } : {},
         paint: { 'circle-radius': 5, 'circle-color': color, ...(kind === 'flat dots' && { 'circle-pitch-alignment': 'map', 'circle-pitch-scale': 'map' }) } };
-      const text = { type: 'symbol', layout: { 'text-field': ['get', 'name'], 'text-font': ['Shapes'], 'text-size': 26, 'text-allow-overlap': true, 'text-pitch-alignment': kind === 'lying labels' ? 'map' : 'viewport' },
+      const text = { type: 'symbol', layout: { 'text-field': ['get', 'name'], 'text-font': ['Shapes'], 'text-size': kind === 'lying labels' ? 32 : 26, 'text-allow-overlap': true, 'text-pitch-alignment': kind === 'lying labels' ? 'map' : 'viewport' },
         paint: { 'text-color': color } };
       return { version: 8, glyphs: marks.glyphs, projection: { type: projection }, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
         sources: { points: marks.sources['points'], hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }),
@@ -1143,14 +1276,21 @@ const tests = {
         const right = await shot(flat!, plain, move(flat!));
         const got = await shot(round!, left, move(round!));
         const again = await shot(round!, left, () => {});
-        let shown = 0, far = 0;
+        const cpu = round!.render();
+        let shown = 0, far = 0, cpuFar = 0;
+        const cpuWrong = got.ids.filter((ids, i) => {
+          const x = (i & 63) * 8 + 4.5, y = (i >> 6) * 8 + 4.5;
+          return String(ids) !== String(cpu.hits.at(x, y));
+        }).length;
+        cpu.hits.free();
         for (let i = 0; i < got.pixels.length; i += 4) {
           const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(got.pixels[i + k]! - right.pixels[i + k]!)));
+          if ([0, 1, 2, 3].some(k => Math.abs(got.pixels[i + k]! - cpu.bytes[i + k]!) > 8)) cpuFar++;
           if (Math.min(right.pixels[i]!, right.pixels[i + 1]!, right.pixels[i + 2]!) < 250) shown++;
           if (d > 6) far++;
         }
         const wrong = got.ids.filter((ids, i) => String(ids) !== String(right.ids[i])).length;
-        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
+        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, cpuFar, cpuWrong, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
       }
       left.destroy();
       plain.destroy();
@@ -1163,14 +1303,18 @@ const tests = {
     const low = [];
     for (const camera of [{ pitch: 0 }, { pitch: 50 }, { center: [at[0] + 60, 10] }, { center: [at[0] - 75, 20], pitch: 40 }, { center: [at[0] + 180, -35] }] as { pitch?: number; center?: [number, number] }[]) {
       const got = await shot(core, executor, () => core.setView({ ...base, zoom: 2, ...camera }));
-      let shown = 0, wrong = 0;
+      const cpu = core.render();
+      let shown = 0, wrong = 0, cpuWrong = 0;
       got.ids.forEach((ids, i) => {
         const p = ((i >> 6) * 8 + 4) * 512 + (i & 63) * 8 + 4 << 2;
         const seen = Math.min(got.pixels[p]!, got.pixels[p + 1]!, got.pixels[p + 2]!) < 250 && got.pixels[p + 3]! > 0;
+        const cpuSeen = Math.min(cpu.bytes[p]!, cpu.bytes[p + 1]!, cpu.bytes[p + 2]!) < 250 && cpu.bytes[p + 3]! > 0;
+        cpuWrong += +(cpuSeen !== seen);
         shown += +seen;
         wrong += +(seen !== ids.length > 0);
       });
-      low.push({ camera: JSON.stringify(camera), shown, wrong, uploaded: got.uploaded, image: got.image });
+      cpu.hits.free();
+      low.push({ camera: JSON.stringify(camera), shown, wrong, cpuWrong, uploaded: got.uploaded, image: got.image });
     }
     // One building changes, which the others do not notice.
     const [height, value] = ['fill-extrusion-height', ['case', ['==', ['id'], 5], 900000, ['get', 'height']]] as const;
@@ -1592,7 +1736,7 @@ const tests = {
     return out;
   },
 
-  async drape(composite = false) {
+  async drape(composite = false, projected = false) {
     const area = (id: number, x: number, y: number, w: number, h: number) => ({
       type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[
         toLngLat(x,y), toLngLat(x+w,y), toLngLat(x+w,y+h), toLngLat(x,y+h), toLngLat(x,y)]] },
@@ -1603,12 +1747,18 @@ const tests = {
       road: source({ type: 'Feature', id: 2, properties: {}, geometry: {
         type: 'LineString', coordinates: [toLngLat(90,176), toLngLat(405,176)] } }),
       tower: source(area(3, 292, 168, 64, 68)),
+      ...(projected && { bridge: { type: 'geojson', heightMode: 'ground', data: {
+        type: 'Feature', id: 4, properties: {}, geometry: { type: 'LineString',
+          coordinates: [[...toLngLat(100, 256), 1000], [...toLngLat(240, 256), 1000]] },
+      } } }),
     }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
       { id: 'park', type: 'fill', source: 'park', paint: { 'fill-color': '#00ff00' } },
       { id: 'road', type: 'line', source: 'road', paint: { 'line-color': '#ff0000', 'line-width': 14, 'line-layer-opacity': composite ? 0.5 : 1 } },
       { id: 'tower', type: 'fill-extrusion', source: 'tower',
         paint: { 'fill-extrusion-color': '#0000ff', 'fill-extrusion-height': 1000 } },
+      ...(projected ? [{ id: 'bridge', type: 'line', source: 'bridge',
+        paint: { 'line-color': '#00ffff', 'line-width': 10 } }] : []),
     ] }, view());
     const executor = await gpu();
     if (composite) executor.setSceneSamples(4);
@@ -1621,7 +1771,9 @@ const tests = {
         core.edit([{ type: 'paint', id: 'road', property: 'line-color', value: '#ff00ff' }]);
         executor.prepare(core.gpuFrame());
       }
-      if (stage === 'tilt' || stage === 'retina') core.setView({ ...view(), pitch: 45, pixelRatio: ratio });
+      if (projected && stage !== 'reset') {
+        core.setProjectedView(geographic, [w,s,e,n], { ...view(), pitch: stage === 'flat' ? 0 : 45, pixelRatio: ratio });
+      } else if (stage === 'tilt' || stage === 'retina') core.setView({ ...view(), pitch: 45, pixelRatio: ratio });
       if (stage === 'slope' || stage === 'ridge') {
         const h = stage === 'ridge' ? 5000 : 0;
         core.setTerrain({ columns: 2, rows: 5, bounds: [w,s,e,n],
@@ -1638,7 +1790,8 @@ const tests = {
         return { color: [...rgba.slice(pos, pos + 4)], hits: executor.hits(x + 0.5 / ratio, y + 0.5 / ratio) };
       };
       out.push({ stage, passes: executor.groundPasses, road: at(150, 203), north: at(150, 176), park: at(150, 221),
-        seam: at(256, 203), tower: at(320, 203), uploaded: executor.uploaded });
+        seam: at(256, 203), tower: at(320, 203), uploaded: executor.uploaded,
+        bridge: at(150, 217), wall: at(320, 226), skipped: executor.skipped });
     }
     executor.destroy();
     core.free();

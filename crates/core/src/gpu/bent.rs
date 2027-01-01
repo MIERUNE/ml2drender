@@ -277,6 +277,8 @@ pub(crate) struct Bent {
     margin: [f64; 2],
     heights: [f64; 2],
     pub(super) reach: Reach,
+    /// Software drapes the output-sized, already pitched picture.
+    pitched_picture: bool,
 }
 
 impl std::fmt::Debug for Bent {
@@ -291,13 +293,23 @@ impl Bent {
     /// `None` if one picture cannot have all that the camera shows, which is only so far above a tilted globe that
     /// heights are hardly to be seen.
     pub(super) fn new(eye: Eye, near: &Arc<HeightField>, far: Option<&Far>) -> Option<Self> {
+        Self::with_picture(eye, near, far, false)
+    }
+
+    pub(super) fn with_picture(
+        eye: Eye,
+        near: &Arc<HeightField>,
+        far: Option<&Far>,
+        pitched_picture: bool,
+    ) -> Option<Self> {
         let focus = near.sample(eye.center);
         let ranges = std::iter::once(near.range).chain(far.map(|(grid, _)| grid.range));
         let heights = ranges.fold([0_f64; 2], |[low, high], [lo, hi]| [low.min(lo), high.max(hi)]);
-        let reach = eye.reach(heights, focus)?;
+        let reach =
+            if pitched_picture { Reach { margin: [0.; 2], corners: Vec::new() } } else { eye.reach(heights, focus)? };
         let above = 3. * (eye.half[1] + reach.margin[1]);
         let (near, far, margin) = (Arc::clone(near), far.cloned(), reach.margin);
-        Some(Self { eye, near, far, focus, above, margin, heights, reach })
+        Some(Self { eye, near, far, focus, above, margin, heights, reach, pitched_picture })
     }
 
     /// Whether `new` makes the same of these.
@@ -444,9 +456,41 @@ impl Bent {
 
     /// The pixel in the picture of the ground.
     pub(crate) fn in_picture(&self, m: [f64; 2]) -> [f64; 2] {
+        if self.pitched_picture {
+            return self.eye.project(self.eye.at(m, 0.), 0.).0;
+        }
         let [x, y, z] = self.eye.at(m, 0.);
         let s = self.above / (self.above - z);
         [self.eye.half[0] + self.margin[0] + x * s, self.eye.half[1] + self.margin[1] - y * s]
+    }
+
+    /// Stream clipped vertices to the software rasterizer. The source picture
+    /// has the same pitch at sea level. Carry its homogeneous coordinates
+    /// through clipping and perspective interpolation, including at transitions.
+    pub(super) fn triangles(&self, mut emit: impl FnMut([f32; 3], [f64; 5])) {
+        let eye = &self.eye;
+        let [sin, cos] = eye.pitch;
+        let camera = |[x, y, z]: V, focus: f64| {
+            let z = z - focus;
+            [x, -y * cos - z * sin, eye.distance + y * sin - z * cos]
+        };
+        let grids = std::iter::once((&self.near, None)).chain(self.far.as_ref().map(|(g, skip)| (g, Some(*skip))));
+        for (grid, skip) in grids {
+            let point = |x, y| {
+                let mut m = grid.point(x, y);
+                m[0] = m[0].clamp(eye.center[0] - 0.5, eye.center[0] + 0.5);
+                let [u, v, w] = camera(eye.at(m, grid.z(x, y)), self.lift());
+                let [a, b, c] = camera(eye.at(m, 0.), 0.);
+                let span = EARTH * TAU / ((0.5 - m[1]) * TAU).cosh();
+                let [dx, dy] = grid.cells().map(|step| step * span);
+                [u, v, w, a, b, c, grid.light(x, y, dx, dy)]
+            };
+            grid.triangles(skip, point, |tri| {
+                super::camera::project(tri, eye.half, eye.distance, false, |pos, [_, _, w, u, v, q, light]| {
+                    emit(pos, [u * eye.distance / w, v * eye.distance / w, q / w, light / w, 1. / w]);
+                });
+            });
+        }
     }
 
     /// Runs of the indices of the blocks that may show.
@@ -637,7 +681,7 @@ mod tests {
             for m in around(&bent.eye) {
                 let p = [(m[0] * count - x) * EXTENT, (m[1] * count - y) * EXTENT];
                 let height = bent.grid(m).sample(m);
-                let Some([u, v, _, w, ..]) = camera.raise(&place, p, height) else { continue };
+                let Some(([u, v, _, w, ..], _)) = camera.raise(&place, p, height) else { continue };
                 let there = bent.screen(m);
                 assert!(near([u / w, v / w], there, 0.05), "{of:?}: {:?} and {there:?}", [u / w, v / w]);
                 assert!((1. / w - bent.size(m)).abs() < 1e-4);

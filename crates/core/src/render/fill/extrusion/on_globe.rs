@@ -1,5 +1,6 @@
 //! Buildings on a globe. The shader bends the ground and lights the surfaces.
 use super::*;
+use crate::gpu::GlobeRaster;
 use crate::render::globe::{self, Grid, Place};
 
 /// The buildings of a tile on a globe. Each vertex has its place in tile units, its height in meters, its color
@@ -38,9 +39,10 @@ pub(crate) fn globe_extrusions(
     bounds: [usize; 4],
     camera: &Camera,
     mut index: Option<&mut FeatureIndex>,
+    mut raster: Option<&mut GlobeRaster>,
 ) -> Result<Vec<GlobeBuildings>, Error> {
     if layer.paint_properties().is_set(Paint::FillExtrusionPattern) {
-        return Err(Error::Unsupported(format!("GPU prototype: extrusion pattern in {}", layer.id())));
+        return Err(Error::Unsupported(format!("globe extrusion pattern in {}", layer.id())));
     }
     let globe = ctx.globe.expect("a globe");
     let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
@@ -71,6 +73,8 @@ pub(crate) fn globe_extrusions(
         let meter = tile_meter(&tf.tile);
         let mut rows = Vec::new();
         let mut picks = Vec::new();
+        let mut overflow = false;
+        let sun = raster.as_ref().map(|r| globe.in_tile(&tf.tile, r.light.direction()));
         let mut records = index.is_some().then(Vec::new);
         for Style { group, height, base, opacity, wall, roof, shape, direction, rise, .. } in
             styles.rows.iter().copied()
@@ -110,15 +114,7 @@ pub(crate) fn globe_extrusions(
                     let color = u32::from_le_bytes([r, g, b, byte(opacity)]);
                     let mut emit = |tri: [Vertex; 3]| {
                         cut(tri, grid, &mut buffers, |tri| {
-                            if records.is_some() {
-                                for place in std::iter::once(&place).chain(&other) {
-                                    let corners = tri.map(|[x, y, h]| globe.raise(place, [x, y], anchor + h));
-                                    if let [Some(a), Some(b), Some(c)] = corners {
-                                        pick(place, [a, b, c], &mut picks);
-                                    }
-                                }
-                            }
-                            rows.extend(tri.map(|[x, y, h]| {
+                            let vertices = tri.map(|[x, y, h]| {
                                 let n = normal.unwrap_or_else(|| profile.smooth_normal([x, y], meter));
                                 let [e, s, u] = n.map(|v| (v * 127.).round() as i8 as u8);
                                 let (grad, ao) = shade(h);
@@ -130,7 +126,32 @@ pub(crate) fn globe_extrusions(
                                     u32::from_le_bytes([e, s, u, 0]),
                                     u32::from_le_bytes([byte(grad), byte(ao), byte(normal.is_none().into()), 0]),
                                 ]
-                            }));
+                            });
+                            if records.is_some() || raster.is_some() {
+                                for place in std::iter::once(&place).chain(&other) {
+                                    let corners = tri.map(|[x, y, h]| globe.raise(place, [x, y], anchor + h));
+                                    let [Some(a), Some(b), Some(c)] = corners else { continue };
+                                    visible(place, [a.0, b.0, c.0], |points, weights| {
+                                        if let (Some(r), Some(sun)) = (raster.as_deref_mut(), sun) {
+                                            let light =
+                                                [a.1, b.1, c.1].map(|up| r.light.on_globe(sun, up, globe.globeness));
+                                            r.paint(points, weights, vertices, light);
+                                            if records.is_some() && !r.reserve_triangle(&mut picks) {
+                                                overflow = true;
+                                                return;
+                                            }
+                                        }
+                                        if records.is_some() {
+                                            picks.extend(
+                                                points.map(|[x, y, z]| [x.to_bits(), y.to_bits(), z.to_bits(), 0]),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                            if raster.is_none() {
+                                rows.extend(vertices);
+                            }
                         });
                     };
                     if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
@@ -208,6 +229,9 @@ pub(crate) fn globe_extrusions(
                     }
                 }
             }
+            if overflow {
+                return Err(Error::Unsupported("software globe building query mesh exceeds 8 MiB".into()));
+            }
             if let Some(records) = &mut records
                 && start != picks.len()
             {
@@ -232,17 +256,25 @@ pub(crate) fn globe_extrusions(
     Ok(found)
 }
 
-/// Add what shows of a triangle, from `GlobeCamera::raise`, to those of a feature.
-fn pick(place: &Place, corners: [[f64; 6]; 3], out: &mut Vec<[u32; 4]>) {
+/// Clip once for both CPU pixels and hit testing. Each edge contributes at
+/// most one intersection, so a clipped triangle has at most four corners.
+fn visible(place: &Place, corners: [[f64; 6]; 3], mut emit: impl FnMut([[f32; 3]; 3], [Vertex; 3])) {
     let shown = corners.map(|p| place.shows(&p));
     if shown == [false; 3] {
         return;
     }
-    let mut points: Vec<[f64; 6]> = Vec::with_capacity(6);
+    // Carry the original barycentric weights through clipping and perspective division.
+    let weights = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let mut points = [([0.; 3], [0.; 3]); 4];
+    let mut count = 0;
+    let mut push = |[x, y, z, w, ..]: [f64; 6], weight: Vertex| {
+        points[count] = ([x, y, z].map(|v| (v / w) as f32), weight.map(|v| v / w));
+        count += 1;
+    };
     for i in 0..3 {
         let j = (i + 1) % 3;
         if shown[i] {
-            points.push(corners[i]);
+            push(corners[i], weights[i]);
         }
         if shown[i] != shown[j] {
             let (inside, outside) = if shown[i] { (corners[i], corners[j]) } else { (corners[j], corners[i]) };
@@ -253,11 +285,12 @@ fn pick(place: &Place, corners: [[f64; 6]; 3], out: &mut Vec<[u32; 4]>) {
                 let middle = (low + high) / 2.;
                 *(if place.shows(&at(middle)) { &mut low } else { &mut high }) = middle;
             }
-            points.push(at(low));
+            let t = if shown[i] { low } else { 1. - low };
+            push(at(low), std::array::from_fn(|k| weights[i][k] + (weights[j][k] - weights[i][k]) * t));
         }
     }
-    let points: Vec<_> = points.iter().map(|&[x, y, z, w, ..]| [x, y, z].map(|v| ((v / w) as f32).to_bits())).collect();
-    for i in 2..points.len() {
-        out.extend([points[0], points[i - 1], points[i]].map(|[x, y, z]| [x, y, z, 0]));
+    for i in 2..count {
+        let tri = [points[0], points[i - 1], points[i]];
+        emit(tri.map(|p| p.0), tri.map(|p| p.1));
     }
 }

@@ -147,8 +147,8 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     }
     let result: TileImage;
     if (gpu) {
-      if (request.kind !== 'view' || request.crs) throw new Error('WebGPU requires a Web Mercator view');
-      const frame = await gpu.render(active, request.view, signal);
+      if (request.kind !== 'view') throw new Error('WebGPU requires a continuous view');
+      const frame = await gpu.render(active, request.view, signal, request.crs);
       result = { ...frame, renderMs: performance.now() - started };
     } else {
       const target = request.crs ? projection(active, request.crs) : active;

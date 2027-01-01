@@ -298,7 +298,7 @@ pub(crate) fn gpu_extrusions(
         return Err(unsupported("extrusions outside Mercator"));
     }
     let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
-    if patterned && (shared.is_none() || camera.tiled) {
+    if patterned && (shared.is_none() || camera.screen_space()) {
         return Err(unsupported("extrusion pattern"));
     }
     let shared = shared.filter(|_| patterned);
@@ -314,6 +314,9 @@ pub(crate) fn gpu_extrusions(
     let shadows = light.shadow > 0.;
     let wall_style = [walls.intensity, walls.radius, f64::from(gradient)];
     let contacts = ground.intensity > 0. && ground.radius > 0.;
+    if t.is_projected() && (shadows || contacts) {
+        return Err(unsupported("projected extrusion shadows or ground occlusion"));
+    }
     // The frame tracks zoom, bearing and state. A bucket revision covers feature
     // inputs, and the tile key includes the overscaled zoom used for layout.
     let untracked = Dependencies::SUPPORTED_SCRIPT | Dependencies::DISTANCE_FROM_CAMERA | Dependencies::PITCH;
@@ -336,7 +339,7 @@ pub(crate) fn gpu_extrusions(
     let settled = !ctx.has_paint_transition(layer.index);
     for tf in tiles {
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
-        let mut old = previous(&tf.tile).filter(|mesh| !camera.tiled && mesh.query.is_some() == queries);
+        let mut old = previous(&tf.tile).filter(|mesh| !camera.screen_space() && mesh.query.is_some() == queries);
         let dirty = old.as_ref().filter(|mesh| mesh.places.get() == places).and_then(|mesh| {
             // State-dependent expressions can be reused across a pan, but
             // a new bucket revision requires checking their dependencies.
@@ -397,7 +400,7 @@ pub(crate) fn gpu_extrusions(
                     let [x, y] = to_world(p);
                     [x + translate[0], y + translate[1]]
                 };
-                build_mesh(inputs, light, (&bucket, rounded.as_ref()), camera, world, &mut shaper)
+                build_mesh(inputs, (light, wall_style), (&bucket, rounded.as_ref()), camera, world, &mut shaper)
             };
             let wire_id = layer.source_layer().is_some();
             let record =
@@ -424,7 +427,7 @@ pub(crate) fn gpu_extrusions(
         };
         mesh.places.set(places);
         if let (Some(idx), Some(query)) = (&mut index, &mesh.query) {
-            idx.buildings(&mesh.rows, query, (!camera.tiled).then_some(tilt));
+            idx.buildings(&mesh.rows, query, (!camera.screen_space()).then_some(tilt));
         }
         let pattern = patterned.then(|| PatternView::new(ctx, &tf.tile));
         scenes.push(TileMesh { tile: tf.tile, tilt, mesh, patches, pattern });
@@ -580,12 +583,15 @@ fn pack_curved_normals([n0, n1, n2]: [Vertex; 3]) -> (u32, u32) {
 
 fn build_mesh(
     inputs: Inputs,
-    light: &ExtrusionLight,
+    (light, wall_style): (&ExtrusionLight, [f64; 3]),
     (bucket, rounded): (&Rc<FillBucket>, Option<&Rc<FillBucket>>),
     camera: &Camera,
     to_world: impl Fn([f64; 2]) -> [f64; 2],
     shaper: &mut super::gpu::Shaper,
 ) -> ExtrusionMesh {
+    let screen_vertex = |[x, y, z]: [f32; 3], rgb: [f32; 3], alpha: f32| {
+        [x.to_bits(), y.to_bits(), z.to_bits(), pack_rgba(rgb.map(|v| v * alpha), alpha)]
+    };
     let tile = &inputs.tile.tile;
     let meter = tile_meter(tile);
     let Inputs { shadows, contacts, .. } = inputs;
@@ -623,13 +629,8 @@ fn build_mesh(
                             effects.cast(tri, opacity);
                         }
                         let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
-                        if camera.tiled {
-                            let mut write = |[x, y, z]: [f32; 3], cos: f64| {
-                                let [r, g, b] = light.roof(roof, cos);
-                                let rgba = [r * alpha, g * alpha, b * alpha, alpha]
-                                    .map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
-                                rows.push([x.to_bits(), y.to_bits(), z.to_bits(), u32::from_le_bytes(rgba)]);
-                            };
+                        if camera.screen_space() {
+                            let mut write = |pos, cos| rows.push(screen_vertex(pos, light.roof(roof, cos), alpha));
                             let world = |v: Vertex| {
                                 let [x, y] = to_world([v[0], v[1]]);
                                 [x, y, v[2]]
@@ -684,7 +685,7 @@ fn build_mesh(
             // A flat, uncut roof shares one color and height across the
             // entire triangulation, including the rounded corners.
             if shape == RoofShape::Flat
-                && !camera.tiled
+                && !camera.screen_space()
                 && points.as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v))
             {
                 let (lo, hi) = pack_planar_normal([0., 0., 1.]);
@@ -770,6 +771,26 @@ fn build_mesh(
                             effects.cast([a, d, c], opacity);
                         }
                         if camera.tiled {
+                            return;
+                        }
+                        if camera.screen_space() {
+                            let [ao, radius, gradient] = wall_style;
+                            let normal = [dy / len, -dx / len, 0.];
+                            let vertex = |[x, y, h]: Vertex| {
+                                let [u, v] = to_world([x, y]);
+                                ([u, v, anchor + h], h - foot)
+                            };
+                            for tri in [[a, b, d], [a, d, c]] {
+                                camera.clip_triangle(tri.map(vertex), |pos, above| {
+                                    let shade = if radius > 0. { ao * (1. - above / radius).max(0.) } else { 0. };
+                                    let grad = if gradient > 0. && height > foot {
+                                        0.72 + 0.28 * (above / (height - foot)).clamp(0., 1.)
+                                    } else {
+                                        1.
+                                    };
+                                    rows.push(screen_vertex(pos, light.surface(wall, normal, shade, grad), alpha));
+                                });
+                            }
                             return;
                         }
                         let ax = (a[0] as f32).to_bits();

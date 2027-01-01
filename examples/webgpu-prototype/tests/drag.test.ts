@@ -626,11 +626,14 @@ test('buildings on a globe match the flat map close to the ground, and end at th
     assert.equal(state.again, 0);
     // A few pixels at edges can differ.
     assert.ok(state.shown > 50000 && state.far < state.shown * 0.0005, `${state.far} of ${state.shown} pixels differ`);
+    assert.equal(state.cpuWrong, 0, 'CPU and WebGPU hits differ');
+    assert.ok(state.cpuFar < state.shown * 0.0005, `${state.cpuFar} pixels differ on the CPU`);
   }
   low.forEach(({ image, ...state }, i) => {
     t.diagnostic(JSON.stringify(state));
     assert.equal(state.wrong, 0, 'what shows is what is hit');
     assert.equal(state.shown > 0, i < 4, 'the far side of the globe is hidden');
+    assert.equal(state.cpuWrong, 0, 'CPU and WebGPU disagree at the horizon');
     if (i) assert.equal(state.uploaded, 0, 'a camera moves without geometry');
   });
   t.diagnostic(JSON.stringify(edit));
@@ -886,6 +889,65 @@ for (const layers of ['line', 'both'] as const) test(`stages of a change of line
 
 test('no errors were reported', () => assert.deepEqual(errors, []));
 
+for (const building of [false, true]) test(`pitched globe terrain moves ${building ? 'buildings' : 'circles'} and hits together on CPU and WebGPU`, async t => {
+  const states = await run('globeGrid', building);
+  for (const state of states) t.diagnostic(JSON.stringify(state));
+  for (const { y, gpu, left, right, skipped } of states) {
+    assert.deepEqual(skipped, []);
+    assert.ok(y > 0 && Math.abs(y - gpu) <= 2);
+    assert.deepEqual(left, [7]);
+    assert.deepEqual(right, left);
+  }
+  for (const zoom of [11, 11.4]) {
+    const [level, peak, restored] = states.filter(s => s.zoom === zoom);
+    assert.ok(peak!.y + 8 < level!.y);
+    assert.deepEqual(restored, level);
+  }
+});
+
+test('projected layers without terrain keep heights in both CPU frame methods', async () => {
+  for (const state of await run('projectedWithoutTerrain')) {
+    assert.deepEqual(state.gpuHits, [42], JSON.stringify(state));
+    assert.deepEqual(state.hits, state.gpuHits, JSON.stringify(state));
+    assert.equal(state.alpha, 255, JSON.stringify(state));
+  }
+});
+
+test('projected layers respect absolute and ground heights on an Equal Earth style DEM', async () => {
+  for (const { lift, absolute, relative, underground, skipped } of await run('projectedHeights')) {
+    assert.deepEqual(skipped, []);
+    for (const p of relative) assert.deepEqual(p, { red: true, hits: [2] });
+    for (const p of underground) assert.deepEqual(p, { red: false, hits: [] });
+    for (const p of absolute) assert.deepEqual(p, lift === 1 ? { red: true, hits: [1] } : { red: false, hits: [] });
+  }
+});
+
+test('projected layers share depth and hits across elevated lines, buildings and terrain', async t => {
+  const states = await run('drape', false, true);
+  for (const state of states) t.diagnostic(JSON.stringify(state));
+  for (const { stage, skipped, road, north, seam, tower, bridge, wall } of states) {
+    assert.deepEqual(skipped, []);
+    if (stage === 'flat' || stage === 'reset') continue;
+    if (stage === 'ridge') {
+      for (const p of [tower, road, bridge]) {
+        assert.deepEqual(p.hits, []);
+        assert.deepEqual(p.color, [202, 219, 184, 255]);
+      }
+      continue;
+    }
+    const street = stage === 'slope' || stage === 'still' ? north : road;
+    assert.deepEqual(street.hits, [2, 1]);
+    assert.deepEqual(street.color, [255, 0, ['paint', 'retina'].includes(stage) ? 255 : 0, 255]);
+    if (street === road) assert.deepEqual(seam, street);
+    assert.deepEqual(bridge.color, [0, 255, 255, 255]);
+    assert.equal(bridge.hits[0], 4);
+    for (const p of [tower, wall]) {
+      assert.equal(p.hits[0], 3);
+      assert.ok(p.color[2]! > p.color[0]!);
+    }
+  }
+});
+
 test('projected layers sample imagery and elevation across the globe transition and back to Mercator', async t => {
   const frames = await run('projectedPictures');
   for (const f of frames) t.diagnostic(JSON.stringify(f));
@@ -902,7 +964,7 @@ test('projected layers keep their widths, label placement and hits across camera
   for (const frame of results) t.diagnostic(JSON.stringify(frame));
   for (const f of results) {
     assert.deepEqual(f.skipped, []);
-    const scale = f.stage === 'rotated' ? 4 : 1;
+    const scale = f.stage === 'rotated' || f.stage === 'rotatedPitch' ? 4 : 1;
     assert.equal(f.length, 384 * 192 * 4 * scale);
     // Globe cells approximate curved edges. Require the same accuracy again
     // after leaving the explicit CRS, and keep the tighter planar budget.
@@ -912,5 +974,11 @@ test('projected layers keep their widths, label placement and hits across camera
     assert.ok(f.circle > 240 * scale && f.circle < 330 * scale);
     assert.ok(f.road > 400 && f.fill > 1000 && f.text > 10);
     for (const [cpu, gpu] of f.hits) assert.deepEqual(gpu, cpu);
+    // The road at latitude 54 moves from y=115 to y=106 at 60 degrees.
+    if (f.stage === 'pitched') {
+      assert.deepEqual(f.hits[1]![1], [3, 2]);
+      assert.deepEqual(f.hits[4]![1], []);
+    }
+    if (f.stage === 'geographic' || f.stage === 'level') assert.deepEqual(f.hits[4]![1], [2]);
   }
 });

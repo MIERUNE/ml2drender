@@ -353,14 +353,20 @@ impl Texture {
     /// Select the mip level and filter directly from squared Jacobian norm `rho2` without `log2`.
     #[inline(always)]
     pub(crate) fn level_from_rho2(&self, mag: Filter, min: Filter, rho2: f64) -> (&Level, Filter) {
+        let (level, filter) = self.level_index_from_rho2(mag, min, rho2);
+        (self.mip_level(level), filter)
+    }
+
+    /// The GPU needs the same thresholds without materializing each level.
+    #[inline(always)]
+    pub(crate) fn level_index_from_rho2(&self, mag: Filter, min: Filter, rho2: f64) -> (usize, Filter) {
         if rho2 <= 1.0 {
-            (&self.base, mag)
+            (0, mag)
         } else if rho2 <= 2.0 || self.max_mip == 0 {
-            (&self.base, min)
+            (0, min)
         } else {
             let exp = (((rho2.to_bits() - 1) >> 52) as i32) - 1022;
-            let level = (exp >> 1) as usize;
-            (self.mip_level(level), min)
+            ((exp >> 1).min(self.max_mip as i32) as usize, min)
         }
     }
 

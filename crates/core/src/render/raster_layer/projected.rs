@@ -1,5 +1,5 @@
 //! Sample tiled and image sources directly in the output projection.
-use super::sampling::{globe_pixel_rho2, globe_texture_run};
+use super::sampling::{globe_pixel_rho2, globe_texture_run, row_shrinks, sample_anisotropic, wants_anisotropy};
 use super::*;
 
 /// Sample tiled raster textures directly at each output pixel of a projected or globe `warp`,
@@ -19,14 +19,19 @@ pub(crate) fn draw_direct_tiled<'a>(
     };
     let grid = DirectTiles::build(tiles, |&tex| tex);
     let globe = warp.is_globe();
+    let tilted = wants_anisotropy(warp);
     let neutral = params.neutral_color();
     let all_opaque = neutral && tiles.iter().all(|(_, tex)| tex.is_opaque());
     if fades.is_empty()
+        && !tilted
         && let Some(mesh) = warp.globe_screen_mesh()
     {
         super::globe::draw_globe_mesh_tiled(dst, mesh, m, inner_w, inner_h, &grid, params, neutral, all_opaque);
         return true;
     }
+    // The most texels along the whole world.
+    let texels = |&(id, tex): &(TileId, &Texture)| tex.size().0.max(tex.size().1) as f64 * (1u64 << id.z) as f64;
+    let texels = tiles.iter().map(texels).fold(0.0, f64::max);
     let mut prev: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut next: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
@@ -48,10 +53,11 @@ pub(crate) fn draw_direct_tiled<'a>(
         } else {
             next.clear();
         }
+        let anisotropic = tilted && row_shrinks(&curr, if has_next { &next } else { &prev }, texels);
         let row_base = y * dst.w + m;
         let mut col = 0usize;
         #[cfg(simd)]
-        if fades.is_empty() {
+        if fades.is_empty() && !anisotropic {
             use crate::render::v128::*;
             let interior_row = row > 0 && has_next;
             while col + 4 <= inner_w {
@@ -127,7 +133,7 @@ pub(crate) fn draw_direct_tiled<'a>(
             }
         }
         #[cfg(not(simd))]
-        if fades.is_empty() && row > 0 && has_next {
+        if fades.is_empty() && !anisotropic && row > 0 && has_next {
             while col + 4 <= inner_w {
                 if let Some((z, tx, ty, (tex, _))) = cursor.last()
                     && grid.single_zoom == Some(z)
@@ -162,18 +168,29 @@ pub(crate) fn draw_direct_tiled<'a>(
                 && let Some(hit) = cursor.resolve(&grid, mx, my, load)
             {
                 let (tex, fade) = hit.value;
-                let rho2 = globe_pixel_rho2(row, col, inner_w, p, &prev, &curr, &next, has_next, hit.scale, tex);
+                // Sample `tex`, which covers the world `1 / scale` wide, at `(u, v)`.
+                let sample = |tex: &Texture, scale: f64, u: f32, v: f32| {
+                    if anisotropic {
+                        let (dx, dy) = finite_diff_xy(row, col, inner_w, p, &prev, &curr, &next, has_next);
+                        return sample_anisotropic(
+                            tex,
+                            params.mag,
+                            [u, v],
+                            dx.map(|d| d * scale),
+                            dy.map(|d| d * scale),
+                        );
+                    }
+                    let rho2 = globe_pixel_rho2(row, col, inner_w, p, &prev, &curr, &next, has_next, scale, tex);
+                    let (level, filter) = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
+                    Texture::sample_level(level, filter, u, v)
+                };
                 let (u, v) = hit.uv();
-                let (level, filter) = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
-                let mut texel = Texture::sample_level(level, filter, u, v);
+                let mut texel = sample(tex, hit.scale, u, v);
                 if let Some(fade) = fade {
                     let p_scale = (1u32 << fade.parent_id.z) as f64;
                     let pu = (mx * p_scale - fade.parent_id.x as f64).clamp(0.0, 1.0) as f32;
                     let pv = (my * p_scale - fade.parent_id.y as f64).clamp(0.0, 1.0) as f32;
-                    let p_rho2 =
-                        globe_pixel_rho2(row, col, inner_w, p, &prev, &curr, &next, has_next, p_scale, &fade.tex);
-                    let (level, filter) = fade.tex.level_from_rho2(params.mag, Filter::Linear, p_rho2);
-                    let parent_texel = Texture::sample_level(level, filter, pu, pv);
+                    let parent_texel = sample(&fade.tex, p_scale, pu, pv);
                     texel = fade.mix(parent_texel, texel);
                 }
                 dst.blend(row_base + col, params.shade(texel, neutral));

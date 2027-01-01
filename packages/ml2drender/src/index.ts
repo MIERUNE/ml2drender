@@ -1,8 +1,8 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  BaseMapRenderer, cacheClock, cacheTiles, cacheTtl, coreView, fetchResource,
+  BaseMapRenderer, cacheClock, cacheTiles, cacheTtl, coreBox, coreView, fetchResource, projectedGrid,
   type InitOptions as CommonInitOptions, renderedImage, sourceFiltersJson, prepareStyle, glJsLineBreaks,
-  type View, warnFailure,
+  type Crs, type View, warnFailure,
 } from './api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { canDrawIdeographs, defaultLang, loadIdeographs } from './ideographs.ts';
@@ -209,8 +209,10 @@ export class MapRenderer extends BaseMapRenderer {
   get isLoading(): boolean { return this.backend.isLoading; }
 
   /** @internal Private command stream for the WebGPU demo, requiring a prototype Wasm build. */
-  [renderGpuFrame](view: View, signal: AbortSignal) {
-    return this.backend.gpuFrame(coreView(view, false), signal);
+  [renderGpuFrame](view: View, signal: AbortSignal, crs?: Crs) {
+    if (!crs) return this.backend.gpuFrame(coreView(view, false), signal);
+    const { projjson, cameraBox } = projectedGrid(this.backend, crs);
+    return this.backend.gpuFrame(coreBox(projjson, cameraBox(view)), signal);
   }
 
   /** @internal Browser experiment. Use the logical view for unsupported cameras or older Wasm builds. */

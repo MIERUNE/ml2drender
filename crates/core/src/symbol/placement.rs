@@ -1424,7 +1424,7 @@ impl<'a> BucketPlacer<'a> {
             && self.settings.avoid_edges.is_none_or(|e| inside_tile(bx, e))
             && index.inside_grid(bx)
             && (mode == Overlap::Always || !index.grid.hit_test(bx, mode, self.settings.group));
-        (bx, placeable, occluded || persp_ratio < PERSPECTIVE_RATIO_CUTOFF)
+        (bx, placeable, occluded)
     }
 
     /// Places a text box. In character cells it snaps to them first, so that collisions, feature
@@ -1748,17 +1748,18 @@ impl<'a> BucketPlacer<'a> {
                 WritingMode::Horizontal | WritingMode::HorizontalOnly => inst.text.iter().any(Option::is_some),
             });
         }
-        // A globe has no world copies in GL JS, so it shows none of their boxes.
+        // A globe has no world copies in GL JS, so it shows none of their boxes. A tilted flat map has them.
         if let Some(slot) = debug_out
-            && !(is_globe && bucket.tile.wrap != 0)
+            && !(self.ctx.transform.warp().is_some_and(|w| w.globeness() != 0.) && bucket.tile.wrap != 0)
         {
             let pad = index.padding;
             let screen = |b: [f64; 4]| [b[0] - pad, b[1] - pad, b[2] - pad, b[3] - pad];
             let mut d = CollisionDebug { text_placed: out.text, icon_placed: out.icon, ..Default::default() };
             if !text_occluded && let Some(text_box) = &inst.text_box {
-                // With no box tried, GL JS shows the unshifted box (`placedFakeGlyphBox`).
-                let b =
-                    placed_text.map_or_else(|| self.project_box(text_box, &self.settings.text_params, None), |p| p.0);
+                // Where no variable anchor fits, GL JS shows the unshifted box (`placedFakeGlyphBox`).
+                let b = placed_text
+                    .filter(|p| p.1 || inst.anchor_offsets.is_empty())
+                    .map_or_else(|| self.project_box(text_box, &self.settings.text_params, None), |p| p.0);
                 let unused = self.has_variable_anchors && !inst.anchor_offsets.is_empty() && out.variable.is_none();
                 d.text = Some((screen(b), unused));
             }
