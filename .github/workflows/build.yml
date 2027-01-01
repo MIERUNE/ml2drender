@@ -160,6 +160,9 @@ jobs:
         run: for t in single-flight shared-instance projected-view; do deno run --allow-read tests/$t.ts; done
       - name: Bundle for browsers
         run: pnpm --filter demo-browser build
+      # In the runner's Chrome, whose software adapter stands in for a GPU.
+      - name: Test the built demo with WebGPU
+        run: pnpm --filter demo-browser test:gpu
       - name: Pack
         run: |
           mkdir -p "$RUNNER_TEMP/npm"

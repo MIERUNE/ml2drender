@@ -4,6 +4,9 @@ import { test } from 'node:test';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
 
+// CI machines have no GPU. Chrome's own software adapter runs the same shaders.
+const GPU_ARGS = ['--enable-unsafe-webgpu', ...(process.env.CI ? ['--enable-features=Vulkan', '--use-webgpu-adapter=swiftshader'] : [])];
+
 function buildings() {
   // Stack floors on the same footprints so the upload is large but the source is small.
   const coordinates = Array.from({ length: 32 * 32 }, (_, i) => {
@@ -25,7 +28,7 @@ function buildings() {
 test('compare CPU and WebGPU frames, switch views and restore the renderer', async t => {
   const server = await preview({ root: import.meta.dirname, preview: { port: 0, host: '127.0.0.1' } });
   t.after(() => server.close());
-  const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-webgpu'] });
+  const browser = await chromium.launch({ channel: 'chrome', args: GPU_ARGS });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const base = server.resolvedUrls!.local[0];
@@ -103,8 +106,7 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   assert.equal(await select.inputValue(), 'continuous');
   assert.match(await page.locator('#top-b .stats').innerText(), /CPU for this projection/);
 
-  // The initial upload alone needs more Wasm memory than the 128 MiB CPU default.
-  // A fallback can still produce the right pixels, so check the selected engine too.
+  // Many buildings at once. A fallback can still produce the right pixels, so check the selected engine too.
   const liberty = 'https://tiles.openfreemap.org/styles/liberty';
   await page.route(liberty, route => route.fulfill({ json: buildings() }));
   await page.goto(base + '?buildings#map=14/0/0&layout=single&style=liberty&b=webgpu');
@@ -137,7 +139,7 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
 test('failed downloads keep WebGPU, retry with delays and recover', async t => {
   const server = await preview({ root: import.meta.dirname, preview: { port: 0, host: '127.0.0.1' } });
   t.after(() => server.close());
-  const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-webgpu'] });
+  const browser = await chromium.launch({ channel: 'chrome', args: GPU_ARGS });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const base = server.resolvedUrls!.local[0];
@@ -188,7 +190,7 @@ test('failed downloads keep WebGPU, retry with delays and recover', async t => {
 test('a lost GPU device is replaced, and the CPU draws until WebGPU works again', async t => {
   const server = await preview({ root: import.meta.dirname, preview: { port: 0, host: '127.0.0.1' } });
   t.after(() => server.close());
-  const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-webgpu'] });
+  const browser = await chromium.launch({ channel: 'chrome', args: GPU_ARGS });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
   const base = server.resolvedUrls!.local[0];
