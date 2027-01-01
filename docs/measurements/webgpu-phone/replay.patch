@@ -1,0 +1,198 @@
+--- a/docs/measurements/gl-js-experience/run.ts
++++ b/docs/measurements/gl-js-experience/run.ts
+@@ -4,2 +4 @@
+-import { execFileSync, fork, type ChildProcess } from 'node:child_process';
+-import { createHash } from 'node:crypto';
++import { fork, type ChildProcess } from 'node:child_process';
+@@ -9 +7,0 @@
+-import { get } from 'node:https';
+@@ -13 +11 @@
+-import { join, resolve } from 'node:path';
++import { join } from 'node:path';
+@@ -16 +13,0 @@
+-import { gunzipSync } from 'node:zlib';
+@@ -21 +18,2 @@
+-  runs: { type: 'string', default: '5' }, filter: { type: 'string', default: '' }, engines: { type: 'string', default: 'ml2drender,maplibre' },
++  repeat: { type: 'boolean' }, check: { type: 'boolean' }, end: { type: 'string', default: '13' },
++  runs: { type: 'string', default: '3' }, filter: { type: 'string', default: 'phone' }, engines: { type: 'string', default: 'gpu,gpu-latest,maplibre' },
+@@ -25 +22,0 @@
+-mkdirSync(recorded, { recursive: true });
+@@ -34,0 +32 @@
++if (opts.check && ENGINES.some(name => !name.startsWith('gpu'))) throw new Error('Checks require GPU engines');
+@@ -36 +34 @@
+-const root = resolve(import.meta.dirname, '../../..');
++const root = process.cwd();
+@@ -42 +40 @@
+-  resolve: { alias: { '@src': join(root, 'packages/ml2drender/src') } },
++  resolve: { alias: { '@src': join(root, 'packages/ml2drender/src'), '@gpu': join(root, 'examples/webgpu-prototype/src') } },
+@@ -45 +42,0 @@
+-const entry = output.find(file => file.isEntry)!.fileName;
+@@ -48,15 +44,0 @@
+-// The same files as ../map-experience.ts. What a map asks for beyond them is downloaded once.
+-const name = (url: string) => join(recorded, createHash('sha256').update(url).digest('hex').slice(0, 24));
+-const download = (url: string) => new Promise<void>((done, reject) => {
+-  get(new URL(url), { headers: { 'accept-encoding': 'gzip' } }, async response => {
+-    try {
+-      const body = Buffer.concat(await response.toArray()), status = response.statusCode;
+-      if (status !== 200 && status !== 404) throw new Error(`HTTP ${status} for ${url}`);
+-      if (status === 200) writeFileSync(name(url), response.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body);
+-      writeFileSync(name(url) + '.json', JSON.stringify({ url, status, wire: body.length }));
+-      done();
+-    } catch (error) {
+-      reject(error);
+-    }
+-  }).on('error', reject);
+-});
+@@ -68 +50 @@
+-  for (const file of readdirSync(recorded).filter(file => file.endsWith('.json'))) {
++  for (const file of readdirSync(recorded).filter(file => /^[a-f0-9]{24}\.json$/.test(file))) {
+@@ -69,0 +52 @@
++    if (new URL(url).origin !== 'https://tiles.openfreemap.org') continue;
+@@ -84,0 +68 @@
++    const entry = output.find(file => file.isEntry)!.fileName;
+@@ -88 +72,2 @@
+-  } else if (pathname === '/bundle') response.end(bundle ??= bundled());
++  } else if (pathname === '/prototype.wasm') response.end(readFileSync(join(root, 'examples/webgpu-prototype/public/ml2drender_wasm.wasm')));
++  else if (pathname === '/bundle') response.end(bundle ??= bundled());
+@@ -90,11 +75,2 @@
+-    const url = searchParams.get('url')!;
+-    try {
+-      await download(url);
+-      bundle = undefined;
+-      const { status, wire } = JSON.parse(readFileSync(name(url) + '.json', 'utf8'));
+-      response.writeHead(status === 200 ? 200 : 204, { 'x-wire': wire });
+-      response.end(status === 200 ? readFileSync(name(url)) : undefined);
+-    } catch (error) {
+-      console.error(error);
+-      response.writeHead(502).end();
+-    }
++    console.error('Recording incomplete', searchParams.get('url')?.split('?')[0]);
++    response.writeHead(502).end();
+@@ -130,0 +107 @@
++    if (opts.check) query.set('check', '1');
+@@ -180,0 +158 @@
++      if (opts.check) console.log(engine, lng, mode, by, JSON.stringify(await page.evaluate(() => window.api.compare())));
+@@ -183,4 +161,4 @@
+-    const drag = await move('drag'), zoomIn = await move('zoom', 1.5), zoomOut = await move('zoom', -2.5);
+-    const rss = execFileSync('ps', ['-o', 'rss=', '-p', (await processes()).filter(p => p.type === 'renderer' || p.type === 'GPU').map(p => p.id).join(',')], { encoding: 'utf8' });
+-    const memory = rss.trim().split(/\s+/).reduce((sum, kb) => sum + Number(kb) / 1024, 0);
+-    return { cold, drag, zoomIn, zoomOut, memory: { mib: memory }, unrecorded: await page.evaluate(() => window.api.unrecorded()), renderer };
++    const drag = await move('drag'), zoomIn = await move('zoom', 1.5), zoomOut = await move('zoom', Number(opts.end) - 15.5);
++    const repeat = opts.repeat ? { returnZoom: await move('zoom', 15.5 - Number(opts.end)),
++      secondOut: await move('zoom', Number(opts.end) - 15.5) } : {};
++    return { cold, drag, zoomIn, zoomOut, ...repeat, unrecorded: await page.evaluate(() => window.api.unrecorded()), renderer };
+@@ -202 +179,0 @@
+-    const labels = new Map<string, Numbers>();
+@@ -204 +181 @@
+-    // The first run records resources and fills the shader cache.
++    // The untimed replay checks resource coverage and warms up the shader cache.
+@@ -206,2 +183,3 @@
+-      await replay(device, center, engine, false, opts.pictures && join(opts.pictures, `${device}-${city}-${engine}.png`));
+-      labels.set(engine, (await replay(device, center, engine, true)).labels!);
++      console.log('warm', device, city, engine);
++      const warm = await replay(device, center, engine, false, opts.pictures && join(opts.pictures, `${device}-${city}-${engine}.png`));
++      if (warm.unrecorded?.length) throw new Error('Incomplete recording');
+@@ -208,0 +187 @@
++    if (opts.check) continue;
+@@ -210,0 +190 @@
++      console.log('measure', device, city, engine, run);
+@@ -223 +203 @@
+-      const result = { device, city, engine, webgl: renderer, chrome: browser.version(), load, ...summary, labels: labels.get(engine) };
++      const result = { device, city, engine, webgl: renderer, chrome: browser.version(), load, ...summary };
+@@ -228 +208 @@
+-      console.log('  labels  ', JSON.stringify(labels.get(engine)));
++
+--- a/docs/measurements/gl-js-experience/page.ts
++++ b/docs/measurements/gl-js-experience/page.ts
+@@ -68,0 +69,74 @@
++let compare: () => Promise<unknown>;
++const stages: Record<string, number>[] = [];
++function prototype(frame: (seen: Seen) => void): Engine {
++  const latest = engineName === 'gpu-latest';
++  const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
++  const canvas = container.appendChild(document.createElement('canvas'));
++  canvas.style.cssText = 'display:block;width:100%;height:100%';
++  const presenter = canvas.getContext('bitmaprenderer')!;
++  const fences = new Map<number, (done: number) => void>();
++  let ready = Promise.resolve(), initialized = false, drawing = false, pending = false, complete = false;
++  let x = lng, zoom = ZOOM, animation = 0, dragStart = 0, origin = 0;
++  let ticket = 0, shown = 0;
++  function schedule() {
++    cancelAnimationFrame(animation);
++    pending = true;
++    if (!initialized || (drawing && !latest)) return;
++    drawing = true;
++    pending = false;
++    worker.postMessage({ camera: { lng: x, lat, zoom, width, height, pixelRatio: devicePixelRatio,
++      at: performance.timeOrigin + performance.now(), ticket: ++ticket } });
++  }
++  worker.onerror = event => fail(event.message);
++  let comparison: ReturnType<typeof Promise.withResolvers<unknown>>;
++  compare = () => {
++    comparison = Promise.withResolvers();
++    worker.postMessage({ check: true });
++    return comparison.promise;
++  };
++  worker.onmessage = ({ data: d }) => {
++    if (d.check) { comparison.resolve(d.check); return; }
++    if (d.error) comparison?.reject(new Error(d.error));
++    if (d.error) return fail(new Error(d.error));
++    if (d.initialized) { initialized = true; schedule(); return; }
++    if (d.url) {
++      load(d.url).then(bytes => worker.postMessage({ id: d.id, bytes }, bytes ? [bytes.buffer] : []), fail);
++      return;
++    }
++    if (d.invalidate) return schedule();
++    if (d.done) {
++      fences.get(d.id)!(d.done);
++      fences.delete(d.id);
++      return;
++    }
++    if (canvas.width !== d.bitmap.width) canvas.width = d.bitmap.width;
++    if (canvas.height !== d.bitmap.height) canvas.height = d.bitmap.height;
++    presenter.transferFromImageBitmap(d.bitmap);
++    d.bitmap.close();
++    const received = performance.timeOrigin + performance.now();
++    const samples = { queue: d.start - d.camera.at, build: d.built - d.start, submit: d.submitted - d.built,
++      transfer: received - d.submitted, idle: 0, bytes: d.bytes };
++    stages.push(samples);
++    ready = new Promise<number>(resolve => fences.set(d.id, resolve)).then(done => { samples.idle = done - d.submitted; });
++    shown = d.camera.ticket;
++    complete = !d.loading && !d.fading;
++    drawing = false;
++    frame({ lng: d.camera.lng, zoom: d.camera.zoom });
++    if (pending) schedule();
++    else if (shown === ticket && d.fading) animation = requestAnimationFrame(schedule);
++  };
++  worker.postMessage({ style, latest, verify: query.has('check') });
++  canvas.onpointerdown = event => {
++    canvas.setPointerCapture(event.pointerId);
++    dragStart = event.clientX;
++    origin = x;
++  };
++  canvas.onpointermove = event => {
++    if (!(event.buttons & 1)) return;
++    x = origin + (dragStart - event.clientX) * 360 / (512 * 2 ** zoom);
++    schedule();
++  };
++  return { canvas, loaded: () => initialized && complete && shown === ticket && !pending && !fences.size,
++    zoomTo(value) { zoom = value; schedule(); }, labels: async () => [], drawn: () => ready };
++}
++
+@@ -69,0 +144 @@
++  if (engineName.startsWith('gpu')) return { start: prototype };
+@@ -207,0 +283 @@
++let startRequests = 0;
+@@ -221,0 +298 @@
++  compare: () => compare(),
+@@ -251 +328 @@
+-    frames = []; inputs = [];
++    startRequests = network.requests; stages.length = 0; frames = []; inputs = [];
+@@ -257 +334 @@
+-    const pace = blocked, moving = frames.length;
++    const pace = blocked, moving = frames.length, timed = stages.slice();
+@@ -279 +356,3 @@
+-      p50: percentile(response, 0.5), p95: percentile(response, 0.95), inputs: inputs.length, positions: positions.size, frames: moving,
++      ...timed.length ? Object.fromEntries(Object.keys(timed[0]).map(k => [k, k === 'bytes'
++        ? timed.reduce((sum, v) => sum + v[k], 0) : percentile(timed.map(v => v[k]), 0.95)])) : {},
++      requests: network.requests - startRequests, p50: percentile(response, 0.5), p95: percentile(response, 0.95), inputs: inputs.length, positions: positions.size, frames: moving,

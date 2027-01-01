@@ -33,6 +33,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Wave 2 CPU and WebGPU results, phone zoom response and next priorities](wave24/README.md)
 - [Zoom response in Tokyo and Berlin after the projection and cache fixes](zoom-response.md)
 - [Retained frames and partial redraws](vector-draw.md)
+- [WebGPU and GL JS zoom response with a simulated phone](webgpu-phone/README.md)
 - [Reactive map updates and React and Svelte bindings](reactive-map/README.md)
 - [Style updates at the TypeScript session boundary](structural-edits/session.md)
 - [Inline GeoJSON submissions and frame timings](structural-edits/geojson-submit.md)
