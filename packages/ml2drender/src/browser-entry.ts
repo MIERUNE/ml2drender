@@ -2,6 +2,7 @@ import type { View } from './api.ts';
 import { attachMapCanvas, type MapCanvasController, type MapCanvasOptions, type MapCanvasSession, type ViewportSize } from './browser.ts';
 import { defaultLang } from './ideographs.ts';
 import { createMapSession, type GlyphLoader, type SessionOptions } from './index.ts';
+import { BROWSER_MEMORY_LIMIT, supportsMemoryLimit } from './wasm-memory.ts';
 import type { WorkerReady, WorkerStart } from './map-worker.ts';
 import type { MapSession, MapSnapshot, SubmitOutcome } from './session.ts';
 import { createWorkerSession, type WorkerMapSession } from './worker-session.ts';
@@ -60,7 +61,10 @@ function serveGlyphs(loadGlyphs: GlyphLoader): { port: MessagePort; close: () =>
 /** A session for one page. Coordinates are available at once in either case. `await` feature queries. */
 export type BrowserSession = MapSession | WorkerMapSession;
 
-export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer'> & {
+export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer' | 'memoryLimit'> & {
+  /** Maximum linear memory per Wasm instance, in bytes. Defaults to 512 MiB, as large HiDPI screens can
+   * need more than the 128 MiB of other renderers. Memory grows on demand. */
+  memoryLimit?: number;
   /** Where the map is drawn. `'worker'` (default) starts a worker of its own and keeps the page responsive.
    * `'main'` draws on the calling thread, such as where workers are not allowed. Never chosen automatically. */
   execution?: 'worker' | 'main';
@@ -72,6 +76,9 @@ export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer'> & {
  * If the worker cannot start, `onError` receives the error and the session is disposed.
  */
 export function createBrowserSession({ execution = 'worker', ...options }: BrowserSessionOptions = {}): BrowserSession {
+  if (options.memoryLimit === undefined && supportsMemoryLimit(options.wasm)) {
+    options.memoryLimit = BROWSER_MEMORY_LIMIT;
+  }
   if (execution === 'main') return createMapSession(options);
   if (execution !== 'worker') throw new TypeError("execution must be 'worker' or 'main'");
   const { loadResource, loadGlyphs, onError, onResourceError, immutable, ...rest } = options;

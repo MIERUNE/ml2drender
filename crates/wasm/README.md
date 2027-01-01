@@ -8,7 +8,7 @@ Set `memoryLimit` when initializing a renderer or session. The same compiled mod
 const renderer = await MapRenderer.init(style, { wasm, memoryLimit: 96 * 1024 * 1024 });
 ```
 
-The default is 128 MiB per instance. The JS binding accepts an integer byte count from 8 MiB through 2 GiB and rounds down to whole 64 KiB pages. The limit stays fixed for the life of the instance. Zero-TTL renderers share an instance only when both the module and the effective limit match. Older modules with internal memory still work when the option is omitted. Specifying a limit for such a module raises an error.
+`MapRenderer.init` and `createMapSession` default to 128 MiB per instance. `createBrowserMap` and `createBrowserSession` default to 512 MiB, in a worker or on the main thread. Memory starts at the same size with either limit and grows on demand. The JS binding accepts an integer byte count from 8 MiB through 2 GiB and rounds down to whole 64 KiB pages. The limit stays fixed for the life of the instance. Zero-TTL renderers share an instance only when both the module and the effective limit match. Older modules with internal memory still work when the option is omitted. Specifying a limit for such a module raises an error.
 
 Static data, the stack, renderer state, input buffers and outputs count toward the limit. The host also needs memory for other instances, downloads, JavaScript and copies of the results. For zero-TTL rendering, reuse a small set of limits. Each distinct limit keeps a separate instance cached for the lifetime of the module.
 
