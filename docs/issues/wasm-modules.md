@@ -110,3 +110,11 @@ Run [tile joining](rendering-backends.md#join-tile-pieces-for-export) only for e
 Keep static linking available for Rust, CLI, Node, Python and Apple. Evaluate optional packages for Node and Python against a full static install. A Rust dynamic library per platform could expose a versioned C function table to both bindings. Compare loading that library directly with registering it through a Node addon or Python extension. Use the same operations and tests as Wasm, with a host-specific ABI.
 
 Resolve modules in the binding. Keep JS and Python callbacks out of the drawing loop, including work on Node worker threads and calls with the Python GIL released. Specify ownership of borrowed slices and opaque handles, destruction in the allocating module, panic handling and thread access. Keep the library loaded until all outstanding calls, cached handles and renderers release it. Include the extra platform packages and version compatibility tests in the cost of this option.
+
+## Could ml2drender itself be a plugin?
+
+Consider a document layout engine that places a map alongside charts and text. It could load ml2drender for the map, answer resource requests through the existing Sans-IO interface and composite the returned pixels. The same renderer could still use a custom layer or an optional exporter.
+
+Let the embedding application supply selected services, such as a projection implementation or image codec, when it already provides them to other components. Scope registrations to a host or renderer so two documents can use different providers in the same process. The host controls loading, initialization and disposal. Each renderer retains access to its providers until outstanding work finishes. Keep built-in defaults for standalone use.
+
+Try two maps sharing one codec. Dispose of one map while the other is encoding, then compare the surviving map's output with the same codec linked statically. Check that the host can release the provider after its last user finishes. For Wasm, evaluate whether a Component Model interface described in WIT fits this boundary. Measure transfers of image buffers before choosing a runtime.
