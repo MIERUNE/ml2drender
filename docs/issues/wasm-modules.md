@@ -71,6 +71,12 @@ These are changes in reachability. Internal references can keep code live. Real 
 
 Decide per feature. Prefer a separate module when common workloads measurably improve at startup, output remains equivalent and first-use latency, warm frame cost and peak memory fit the target host. If the benefit only appears when a feature is never used, compare a build flag before adding a runtime loader.
 
+## Can every server-side feature run on Cloudflare Workers?
+
+Treat Workers support as a requirement for each non-GPU server feature. Keep a Wasm path for static maps, tiles, reprojection, image encoding and source export. Apply the same test to future server-side extensions such as SVG and GLB writers. A deployment can select the modules it needs. Each feature must work with a statically linked build or [precompiled Wasm modules](https://developers.cloudflare.com/workers/runtime-apis/webassembly/) supplied at deployment, without runtime compilation, native libraries or browser APIs such as the DOM.
+
+Extend the [offline Worker tests](../../examples/cloudflare-workers/README.md) to compare outputs from static and modular builds for each split. Exercise overlapping requests that use different extensions. On a deployed Worker, measure CPU time, startup and peak memory across the JS heap, caches, buffers and all Wasm instances. The [128 MB limit](https://developers.cloudflare.com/workers/platform/limits/#memory) applies to the entire isolate, including concurrent requests. Keep a static option if splitting a feature pushes it over budget.
+
 ## What belongs in core?
 
 Keep core useful on its own. Leave small, common features linked in, especially when other code already pays for their dependencies. Start with PNG, Mercator, geographic coordinates and globe in core. Measure transverse Mercator as a built-in candidate for UTM and local grids as well as a benchmark for the optional path. Removing an export only estimates the savings. Count the loader, adapters and duplicated code before deciding to split.
