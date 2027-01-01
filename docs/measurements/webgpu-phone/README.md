@@ -55,6 +55,8 @@ The repeat still needed resources in every run. On the page schedule, the median
 
 **Next experiment.** In Tokyo, trace requests by tile and distinguish decoding, bucket construction and payload generation when z13 first appears. Check which resources are requested again and why. Log Wasm capacity, retained tile bytes and ordered hits alongside p95 before changing eviction limits. Separate GPU execution from delays in running the completion callback.
 
+The [Tokyo tile cache follow-up](tile-cache/README.md) traces both zoom-outs. Keeping more source tiles removed the repeat requests, while the first zoom-out still produced several large uploads before the first z13 decode.
+
 ## Visual and query checks
 
 In a separate replay with queries enabled, each WebGPU schedule redrew the settled view after the drag, zoom in and zoom out. The check compared it with an independent renderer and executor at that exact camera. All 12 readbacks at 780 × 1,688 matched byte for byte. Ordered feature IDs agreed at all 2,520 probes (10 × 21 CSS points per image), including 1,642 nonempty lists. Neither schedule reported skipped layers. These checks cover settled WebGPU output. They do not compare transitional frames or GL JS rendering.
