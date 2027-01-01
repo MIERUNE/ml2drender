@@ -34,7 +34,7 @@ Both backends already optimize the inner rasterization loops (`raster.rs`, `x4.r
 
 | ID | Backend | Focus | Location | Status |
 | --- | --- | --- | --- | --- |
-| B1 | CPU | Vectorize thin-line `shade_horizontal_span`/`shade_body_span` core splitting and preserve `body_only` fast path during panning (`paint.stable`) | [`crates/core/src/render/line_segment.rs`](../../crates/core/src/render/line_segment.rs) | Planned |
+| B1 | CPU | Vectorize thin-line `shade_horizontal_span`/`shade_body_span` core splitting and preserve `body_only` fast path during panning (`paint.stable`) | [`crates/core/src/render/line_segment.rs`](../../crates/core/src/render/line_segment.rs) | Done (this PR) |
 | B2 | CPU | Enable `StageBuf`/`pixels_staged` and dual-accumulator `up()` in `ml2d-png` on `x86_64` and `wasm32`, and hoist `Level::new()` out of the scanline loop | [`crates/png/src/lib.rs`](../../crates/png/src/lib.rs), [`crates/png/src/simd.rs`](../../crates/png/src/simd.rs) | Done (#803) |
 | B3 | CPU | Enable SIMD YUV-to-RGBA on `wasm32` in `ml2d-webp`, use `pairwise_dot_product` SSD in `Border::costs`, and hoist `dispatch!` out of VP8 macroblock/downsample loops | [`crates/webp/src/vp8/color.rs`](../../crates/webp/src/vp8/color.rs), [`crates/webp/src/vp8/predict.rs`](../../crates/webp/src/vp8/predict.rs), [`crates/webp/src/vp8/encode.rs`](../../crates/webp/src/vp8/encode.rs) | Done (#803) |
 | B4 | CPU | Add 4-wide SIMD strips for `line-pattern`, `line-gradient`, and round-cap `DashStrip` triangles with hoisted pattern levels | [`crates/core/src/render/line/strip.rs`](../../crates/core/src/render/line/strip.rs), [`crates/core/src/render/pattern.rs`](../../crates/core/src/render/pattern.rs) | Planned |
