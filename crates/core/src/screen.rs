@@ -174,7 +174,7 @@ mod tests {
         let view = View { tiled: false, ..View::tile(0, 0, 0, 256) };
         let mut r = Renderer::new(style, view).unwrap();
         r.add_image_rgba("dot", &[255, 0, 0, 255].repeat(64), [8, 8], "{}").unwrap();
-        let painted = |r: &mut Renderer| r.render().unwrap().chunks_exact(4).any(|p| p[3] != 0);
+        let painted = |r: &mut Renderer| r.render().unwrap().as_chunks::<4>().0.iter().any(|p| p[3] != 0);
         assert!(!painted(&mut r));
         assert!(r.set_pitch(45.));
         assert!(painted(&mut r));

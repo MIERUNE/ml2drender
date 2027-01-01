@@ -29,7 +29,7 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 
 Both renderers use cached `FillBucket` footprints and parse roof names with [`RoofShape`](../../crates/core/src/render/fill/buildings.rs). [Roof geometry](../../crates/core/src/render/roof.rs) splits footprint triangles at creases and finds the matching intersections along the walls. The CPU processes corners in screen order. WebGPU starts with the closing edge so that its triangle fans retain their diagonals.
 
-The profile still determines the creases and heights. WebGPU models the extra changes of pitch on gambrel, half-hipped and mansard roofs. The CPU approximates those shapes with its gabled and hipped profiles. The two renderers also infer different rises when the style omits the roof height.
+Both renderers model the changes of pitch on gambrel, half-hipped and mansard roofs. They use `RoofShape::default_rise` when the style omits the roof height. Each renderer still computes the creases and heights in its own coordinate system.
 
 Both renderers evaluate `fill-extrusion-opacity` per feature and use the strongest overlapping shadow within a layer. On the CPU, a zero-opacity building contributes no depth, hits, ground AO or shadow. A layer with uniform opacity scales the light once. For mixed opacities the CPU tracks how much light each caster blocks, so a short, dark building can cast a stronger shadow near its base while a taller, translucent one casts a lighter shadow farther away. For grounded flat roofs with two opacities, the SIMD tile path keeps a second height buffer for the more opaque group.
 
@@ -60,6 +60,14 @@ The `fill`, `line` and `circle` modules each expose `draw` for CPU rendering, `q
 
 `examples/webgpu-prototype/src/executor.ts` and `pictures.ts` re-implement CPU shading formulas in WGSL: 1 px outline pixel selection (`line_solid`), line gap/blur/dash coverage, circle smoothstep, SDF halo/gamma, all five hillshade methods, color-relief stop binary search, raster brightness/contrast/saturation/hue-rotate, and heatmap kernels. Because Rust and WGSL cannot share source directly, treat these as guarded by automated CPU-vs-GPU image and picking parity tests rather than attempting shader code generation.
 
-## Next checks
+## Browser coverage
 
-1. Confirm CPU-vs-GPU parity tests cover the newly added WGSL paths in `pictures.ts` (all five hillshade methods, color-relief stops, raster color adjustments, and heatmap kernels) as well as rotated views and symbol gamma.
+The [Chrome tests](../../examples/webgpu-prototype/tests/drag.test.ts) compare each WebGPU frame and its ordered hits with a fresh CPU render. For the following [paint edits](../../examples/webgpu-prototype/tests/harness.ts), they also compare consecutive WebGPU images at the same camera. This catches an edit that both renderers ignore.
+
+- Hillshade switches among all five methods and changes the light anchor and altitudes on a rotated map.
+- Color relief switches from four stops to two stops that coincide at DEM precision, then to five unevenly spaced stops with a translucent color.
+- Raster edits cover hue, saturation, contrast, both brightness limits and resampling at fractional zoom.
+- Heatmap edits vary intensity, feature weights, radii, opacity and the density ramp.
+- Label edits change halo width and blur. The tests exercise SDF smoothing at different text sizes, bearings and pixel ratios.
+
+The browser suite needs Chrome with WebGPU. From the repository root, `pnpm --filter demo-webgpu-prototype build:wasm` builds the module and `pnpm --filter demo-webgpu-prototype test` runs the suite.
