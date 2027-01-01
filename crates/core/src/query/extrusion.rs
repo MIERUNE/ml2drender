@@ -9,7 +9,7 @@ use crate::gpu::{
 use crate::hash::HashMap;
 use std::{ops::Range, sync::Arc};
 
-type Triangle = [[f32; 3]; 3];
+use super::surface::{Triangle, depth};
 type Extent = [[f32; 3]; 2];
 
 /// Immutable records in draw order. A frame can outlive the mesh and
@@ -239,14 +239,6 @@ fn is_far_side([a, b, c]: Triangle) -> bool {
     (b[0] - a[0]) * (c[1] - a[1]) < (b[1] - a[1]) * (c[0] - a[0])
 }
 
-fn depth(tri: Triangle, x: f64, y: f64) -> Option<f64> {
-    let [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = tri.map(|p| p.map(f64::from));
-    let det = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-    let b = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / det;
-    let c = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / det;
-    (b >= 0. && c >= 0. && b + c <= 1.).then_some(az + (bz - az) * b + (cz - az) * c)
-}
-
 impl Placement {
     fn any_candidate(&self, bounds: Bounds, mut test: impl FnMut(usize) -> bool) -> bool {
         let overlaps = |extent: Extent| {
@@ -312,22 +304,8 @@ impl Placement {
         Ok(())
     }
 
-    fn intersects(&self, id: usize, [x, y, r, b]: Bounds) -> bool {
-        // Separating axes of the box and of each triangle.
-        self.triangles(id).any(|tri| {
-            let p = tri.map(|[x, y, _]| [f64::from(x), f64::from(y)]);
-            let edge = |i: usize| {
-                let [x, y] = p[i];
-                let [u, v] = p[(i + 1) % 3];
-                [y - v, u - x]
-            };
-            [[1., 0.], [0., 1.], edge(0), edge(1), edge(2)].into_iter().all(|[u, v]| {
-                let m = (x + r) * 0.5 * u + (y + b) * 0.5 * v;
-                let radius = (r - x) * 0.5 * u.abs() + (b - y) * 0.5 * v.abs();
-                let proj = p.map(|[x, y]| x * u + y * v - m);
-                proj.iter().any(|&f| f <= radius) && proj.iter().any(|&f| f >= -radius)
-            })
-        })
+    fn intersects(&self, id: usize, bounds: Bounds) -> bool {
+        self.triangles(id).any(|tri| super::surface::intersects(tri, bounds))
     }
 }
 

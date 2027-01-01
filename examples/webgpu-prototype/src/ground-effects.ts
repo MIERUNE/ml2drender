@@ -32,6 +32,9 @@ interface MaskDraw {
 // overlap, so regular alpha blending would multiply the same shadow many times.
 export class GroundEffects {
   readonly #mask: GPURenderPipeline;
+  readonly #caster: GPURenderPipeline;
+  #heights?: { texture: GPUTexture; view: GPUTextureView };
+  get heights() { return this.#heights?.view; }
   readonly #contact: GPURenderPipeline;
   readonly #composite: GPURenderPipeline;
   /** One for each picture of the ground. */
@@ -60,6 +63,10 @@ export class GroundEffects {
       }
       // A corner, its height in meters and the opacity.
       @vertex fn vs(@location(0) p: vec4f) -> Pixel { return project(vec3f(p.xy + p.z * view.sun, p.w * view.shadow)); }
+      // The highest point on each light ray can cast onto a lower roof.
+      @vertex fn caster(@location(0) p: vec4f) -> Pixel {
+        return project(vec3f(p.xy + p.z * view.sun, select(0., p.z, p.w > 0.)));
+      }
       // A contact instance stores two endpoints, a unit perpendicular
       // and the feature opacity. Expand the two strips and a cap at the first
       // endpoint. Every vertex of the closed ring starts exactly one edge.
@@ -97,6 +104,12 @@ export class GroundEffects {
         { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] },
       ] },
     });
+    this.#caster = device.createRenderPipeline({ layout,
+      vertex: { module: mask, entryPoint: 'caster', buffers: [
+        { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] },
+      ] },
+      fragment: { module: mask, targets: [{ format: 'r16float', blend: { color: max, alpha: max } }] },
+    });
     this.#contact = device.createRenderPipeline({ layout, fragment,
       vertex: { module: mask, entryPoint: 'contact', buffers: [
         { arrayStride: 32, stepMode: 'instance', attributes: [
@@ -127,6 +140,8 @@ export class GroundEffects {
       picture.base?.texture.destroy();
     }
     this.#pictures = [];
+    this.#heights?.texture.destroy();
+    this.#heights = undefined;
   }
 
   // Apply every upload, even if a later frame overtakes this one.
@@ -161,7 +176,7 @@ export class GroundEffects {
   }
 
   renderMask(encoder: GPUCommandEncoder, width: number, height: number,
-             views: GPUBindGroup, layers: Layer[], part = 0): GPUTextureView {
+             views: GPUBindGroup, layers: Layer[], receivers: boolean, part = 0): GPUTextureView {
     const size = { width, height };
     let target = this.#pictures[part];
     if (target?.texture.width !== width || target.texture.height !== height) {
@@ -189,6 +204,30 @@ export class GroundEffects {
       if (bands) (old?.contacts === bands ? fixed : changed).push({ layer, contact: true, signature: bands });
       // Removing just one stream from a surviving mesh also changes the result.
       if (old && ((!shadows && old.shadows !== '') || (!bands && old.contacts !== ''))) removed = true;
+    }
+    // Ground AO does not occlude the sun. Keep the height field separate
+    // and reuse it across contact-only changes and unchanged frames.
+    if (!receivers) {
+      this.#heights?.texture.destroy();
+      this.#heights = undefined;
+    } else if (!this.#heights || removed || changed.some(d => !d.contact)) {
+      if (!this.#heights) {
+        const texture = this.device.createTexture({ size, format: 'r16float',
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+        this.#heights = { texture, view: texture.createView() };
+      }
+      const pass = encoder.beginRenderPass({ label: 'building shadow heights', colorAttachments: [
+        { view: this.#heights.view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' },
+      ] });
+      pass.setPipeline(this.#caster);
+      for (const { offset, vertices, rows, contacts, shadow } of layers) {
+        const count = rows - contacts * 2;
+        if (!count || !shadow) continue;
+        pass.setBindGroup(0, views, [offset]);
+        pass.setVertexBuffer(0, vertices);
+        pass.draw(count);
+      }
+      pass.end();
     }
     if (!changed.length && !removed) return target.view;
 
@@ -219,8 +258,8 @@ export class GroundEffects {
   }
 
   draw(encoder: GPUCommandEncoder, target: GPUTextureView, width: number, height: number,
-       views: GPUBindGroup, layers: Layer[]) {
-    this.renderMask(encoder, width, height, views, layers);
+       views: GPUBindGroup, layers: Layer[], receivers: boolean) {
+    this.renderMask(encoder, width, height, views, layers, receivers);
     const overlay = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }] });
     overlay.setPipeline(this.#composite);
     overlay.setBindGroup(0, this.#pictures[0]!.bind);

@@ -79,34 +79,90 @@ pub struct Layer {
     pub features: Vec<Feature>,
 }
 
-impl Layer {
-    /// Approximate heap bytes retained by this decoded MVT layer.
+/// Shared by the tile cache, its overzoom children and query snapshots.
+/// Count fixed storage once. Packed geometry can grow after the first draw.
+#[derive(Clone, Default)]
+pub(crate) struct CachedLayers {
+    layers: Vec<Layer>,
+    usage: OnceLock<(usize, Vec<Arc<LayerCommands>>)>,
+}
+
+impl From<Vec<Layer>> for CachedLayers {
+    fn from(layers: Vec<Layer>) -> Self {
+        Self { layers, usage: OnceLock::new() }
+    }
+}
+
+impl std::ops::Deref for CachedLayers {
+    type Target = [Layer];
+    fn deref(&self) -> &[Layer] {
+        &self.layers
+    }
+}
+
+impl CachedLayers {
+    pub(crate) fn first_mut(&mut self) -> Option<&mut Layer> {
+        self.usage.take();
+        self.layers.first_mut()
+    }
+
     pub(crate) fn bytes(&self) -> usize {
-        let mut total = crate::vec_bytes(&self.features);
-        let mut packed_layer: Option<*const LayerCommands> = None;
-        for f in &self.features {
-            match &f.geometry {
-                Geometry::Point(_) => {}
-                Geometry::Ready(paths) => total += paths.bytes(),
-                Geometry::Packed(packed) => {
-                    let ptr = Arc::as_ptr(&packed.layer);
-                    if packed_layer != Some(ptr) {
-                        packed_layer = Some(ptr);
-                        total += packed.layer.bytes.len();
-                        if let Some(bounds) = packed.layer.bounds.get() {
-                            total += size_of_val(&**bounds);
-                        }
-                        if let Some(cache) = packed.layer.cache.get() {
-                            total += size_of_val(&**cache);
-                        }
+        let (base, packed) = self.usage.get_or_init(|| {
+            let mut total = crate::vec_bytes(&self.layers);
+            let mut packed = Vec::new();
+            for layer in &self.layers {
+                total += layer.owned_bytes();
+                // A decoded MVT layer shares a single dictionary and command
+                // buffer. GeoJSON properties belong to the source index.
+                if let Some(Feature { properties: Properties::Tags(tags), .. }) = layer.features.first() {
+                    let table = tags.table();
+                    total += size_of::<TagTable>()
+                        + table.keys().len() * size_of::<Arc<str>>()
+                        + table.values().len() * size_of::<TagValue>()
+                        + table.keys().map(str::len).sum::<usize>()
+                        + table.values().filter_map(|v| v.as_str().map(str::len)).sum::<usize>();
+                }
+                let mut commands = None;
+                for f in &layer.features {
+                    if let Properties::Tags(tags) = &f.properties {
+                        total += tags.pairs().len() * size_of::<[u32; 2]>();
                     }
-                    if let Some(decoded) = packed.cached() {
-                        total += decoded.paths.bytes();
+                    if let Geometry::Packed(g) = &f.geometry {
+                        commands = Some(&g.layer);
                     }
                 }
+                if let Some(c) = commands {
+                    packed.push(Arc::clone(c));
+                }
             }
-        }
-        total
+            (total, packed)
+        });
+        *base
+            + packed
+                .iter()
+                .map(|c| {
+                    c.bytes.len()
+                        + c.decoded_bytes.load(Ordering::Relaxed)
+                        + c.bounds.get().map_or(0, |b| size_of_val(&**b))
+                        + c.cache.get().map_or(0, |b| size_of_val(&**b))
+                })
+                .sum::<usize>()
+    }
+}
+
+impl Layer {
+    /// Storage private to a layer, excluding dictionaries shared with its parent.
+    pub(crate) fn owned_bytes(&self) -> usize {
+        self.name.capacity()
+            + crate::vec_bytes(&self.features)
+            + self
+                .features
+                .iter()
+                .map(|f| match &f.geometry {
+                    Geometry::Ready(paths) => paths.bytes(),
+                    _ => 0,
+                })
+                .sum::<usize>()
     }
 }
 
@@ -160,6 +216,7 @@ fn unpack_bounds(word: u64) -> Option<([i32; 2], [i32; 2])> {
 // only slice or only stream into buckets never pay for unused cache slots.
 #[derive(Debug)]
 struct LayerCommands {
+    decoded_bytes: std::sync::atomic::AtomicUsize,
     bytes: Box<[u8]>,
     slots: usize,
     cache: OnceLock<Box<[OnceLock<DecodedPaths>]>>,
@@ -200,13 +257,17 @@ impl PackedGeometry {
 
     fn decoded(&self) -> &DecodedPaths {
         let cache = self.layer.cache.get_or_init(|| (0..self.layer.slots).map(|_| OnceLock::new()).collect());
-        cache[self.slot as usize].get_or_init(|| match self.raw().decode_compact() {
-            Ok(decoded) => DecodedPaths {
-                paths: FlatPaths { points: decoded.points, offsets: decoded.offsets, line_length: 0.0 },
-                min: decoded.min,
-                max: decoded.max,
-            },
-            Err(_) => DecodedPaths { paths: FlatPaths::default(), min: [i32::MAX; 2], max: [i32::MIN; 2] },
+        cache[self.slot as usize].get_or_init(|| {
+            let decoded = match self.raw().decode_compact() {
+                Ok(decoded) => DecodedPaths {
+                    paths: FlatPaths { points: decoded.points, offsets: decoded.offsets, line_length: 0.0 },
+                    min: decoded.min,
+                    max: decoded.max,
+                },
+                Err(_) => DecodedPaths { paths: FlatPaths::default(), min: [i32::MAX; 2], max: [i32::MIN; 2] },
+            };
+            self.layer.decoded_bytes.fetch_add(decoded.paths.bytes(), Ordering::Relaxed);
+            decoded
         })
     }
 }
@@ -535,6 +596,7 @@ fn decode_layer<'a>(
         Some(Arc::new(LayerCommands {
             bytes: commands.into_boxed_slice(),
             slots: packed_count as usize,
+            decoded_bytes: Default::default(),
             cache: OnceLock::new(),
             bounds: OnceLock::new(),
         }))

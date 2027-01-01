@@ -949,6 +949,11 @@ impl Warp {
         }
     }
 
+    /// A smooth projection can still fold buffered labels onto another world.
+    pub(crate) fn within_branch(&self, x: f64) -> bool {
+        self.central_x.is_none_or(|c| (x - c).abs() <= 0.5)
+    }
+
     /// Whether a Mercator point (world = 1) is on the map: within 180° of the central meridian
     /// (not a world copy past the antimeridian) and projectable.
     pub fn in_domain(&self, p: [f64; 2]) -> bool {
@@ -957,7 +962,7 @@ impl Warp {
 
     /// `world_to_screen` of a Mercator point that is `in_domain`.
     pub fn on_map(&self, p: [f64; 2]) -> Option<[f64; 2]> {
-        if self.central_x.is_some_and(|c| (p[0] - c).abs() > 0.5) {
+        if !self.within_branch(p[0]) {
             return None;
         }
         Some(self.world_to_screen(p)).filter(|s| s[0].is_finite())
@@ -989,6 +994,7 @@ impl Warp {
     }
 
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
@@ -1004,6 +1010,7 @@ impl Warp {
     }
 
     /// Metres of an output pixel at the center of the view, on the sphere of Web Mercator. `None` off the map.
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn meters_per_pixel(&self) -> Option<f64> {
         const STEP: f64 = 1e-6;
         let b = self.bbox;

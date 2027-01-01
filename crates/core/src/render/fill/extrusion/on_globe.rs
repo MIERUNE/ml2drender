@@ -135,7 +135,7 @@ pub(crate) fn globe_extrusions(
                     if tri.iter().all(|&[x, y, _]| (0.0..=EXTENT).contains(&x) && (0.0..=EXTENT).contains(&y)) {
                         emit(tri);
                     } else {
-                        clip(&tri, emit);
+                        clip_roof(&tri, [true; 4], emit);
                     }
                 };
                 let mut storage = bucket.triangles.borrow_mut();

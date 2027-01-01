@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { MapOverlay, OverlayRegistration } from '@ml2drender/wasm';
   import { untrack } from 'svelte';
-  import { getMapContext, trackReactive, type OverlayProps } from './context.svelte.ts';
+  import { getMapContext, createChangeDetector, type OverlayProps } from './context.svelte.ts';
 
   const NO_SOURCES: MapOverlay['style']['sources'] = {};
 
@@ -37,25 +37,12 @@
   let registration: OverlayRegistration | undefined;
 
   // Update before registering: the first effect tracks props and is a no-op on mount, the second registers once.
+  const changed = createChangeDetector();
   $effect.pre(() => {
-    void scope;
-    void layerSlot;
-    void beforeId;
-    void order;
-    for (const id of Object.keys(sources)) {
-      if (sourceVersions && Object.prototype.hasOwnProperty.call(sourceVersions, id)) {
-        void sourceVersions[id];
-      } else {
-        trackReactive(sources[id]);
-      }
+    const next = buildOverlay();
+    if (changed(next.style, sourceVersions, scope, layerSlot, beforeId, order, baseSources, globalState, featureState)) {
+      registration?.set(next, { order });
     }
-    trackReactive(layers);
-    trackReactive(styleState);
-    trackReactive(baseSources);
-    trackReactive(globalState);
-    trackReactive(featureState);
-    if (sourceVersions) trackReactive(sourceVersions);
-    registration?.set(buildOverlay(), { order });
   });
 
   // Register once on mount and dispose on unmount so updates keep drawing order.

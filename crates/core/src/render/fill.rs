@@ -8,8 +8,10 @@ use super::{
 };
 
 mod build;
+#[cfg(feature = "cpu-extrusion")]
 mod buildings;
-pub(super) use buildings::{Building, Buildings, RoofShape};
+#[cfg(feature = "cpu-extrusion")]
+pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall};
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
 #[cfg(feature = "gpu-prototype")]

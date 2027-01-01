@@ -57,6 +57,19 @@ test('mount creates one session and unmounting disposes it cleanly', async () =>
   assert.deepEqual(errors, []);
 });
 
+test('equivalent inline map and overlay declarations do not resubmit', async () => {
+  await set({ overlays: [{ id: 'red' }] });
+  await color('#ff0000', ...AREA);
+  await settle();
+  const start = await stats();
+  await set({ overlays: [{ id: 'red' }] });
+  await settle();
+  assert.equal((await stats()).submitted.length, start.submitted.length);
+  assert.equal((await stats()).outcomes.length, start.outcomes.length);
+  await set({ overlays: [{ id: 'red', color: 'blue' }] });
+  await color('#0000ff', ...AREA);
+});
+
 test('one Svelte flush makes one submission', async () => {
   const start = (await stats()).submitted.length;
   await set({ base: 'black', overlays: [{ id: 'red' }, { id: 'blue' }, { id: 'green' }] });

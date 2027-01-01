@@ -47,6 +47,8 @@ pub(crate) struct Inputs {
     /// Draw positions of the missing layers.
     layers: Vec<usize>,
     transform: Transform,
+    #[cfg(feature = "cpu-extrusion")]
+    tiled: bool,
     size: (usize, usize),
     /// The layers that face the camera of a map with terrain, that camera and the size of its view.
     #[cfg(feature = "gpu-prototype")]
@@ -137,6 +139,8 @@ impl Renderer {
             hits,
             layers,
             transform: transform.clone(),
+            #[cfg(feature = "cpu-extrusion")]
+            tiled: self.tiled(),
             size,
             #[cfg(feature = "gpu-prototype")]
             lifted: None,
@@ -217,6 +221,12 @@ impl Renderer {
         size: (usize, usize),
     ) -> Vec<(usize, Arc<LayerIndex>)> {
         let ctx = self.ctx_for(transform);
+        #[cfg(feature = "cpu-extrusion")]
+        let ctx = {
+            let mut ctx = ctx;
+            ctx.tiled = inputs.tiled;
+            ctx
+        };
         let mut index = FeatureIndex::default();
         #[cfg(feature = "gpu-prototype")]
         {

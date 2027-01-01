@@ -19,6 +19,7 @@ pub(crate) struct LastPlacement {
     inputs: symbol::placement::Inputs,
     placements: Rc<Vec<Vec<Vec<symbol::placement::InstancePlacement>>>>,
     queries: Option<Rc<Vec<Vec<symbol::placement::QueryBoxes>>>>,
+    #[cfg(feature = "gpu-prototype")]
     shown: Rc<Vec<symbol::placement::Shown>>,
 }
 
@@ -276,8 +277,9 @@ impl Renderer {
         {
             #[cfg(test)]
             crate::cache_profile::record(|c| c.reused_placements += 1);
-            let (placements, queries, shown) =
-                (Rc::clone(&last.placements), last.queries.clone(), Rc::clone(&last.shown));
+            let (placements, queries) = (Rc::clone(&last.placements), last.queries.clone());
+            #[cfg(feature = "gpu-prototype")]
+            let shown = Rc::clone(&last.shown);
             if remember {
                 self.last_placement.replace(Some(last));
             }
@@ -287,6 +289,7 @@ impl Renderer {
                 placements,
                 debug: Vec::new(),
                 queries,
+                #[cfg(feature = "gpu-prototype")]
                 shown,
             };
         }
@@ -295,7 +298,12 @@ impl Renderer {
         } else {
             Vec::new()
         };
-        let symbol::placement::Outcome { placements, debug, shown } = symbol::placement::place(
+        let symbol::placement::Outcome {
+            placements,
+            debug,
+            #[cfg(feature = "gpu-prototype")]
+            shown,
+        } = symbol::placement::place(
             ctx,
             &placement_input,
             &inputs,
@@ -310,8 +318,11 @@ impl Renderer {
             let mut all: Vec<_> = queries.iter().map(|b| vec![Vec::new(); b.len()]).collect();
             let complete = symbol::placement::place(ctx, &placement_input, &inputs, &mut None, &mut all, false);
             crate::cache_profile::WORK.set(work);
-            assert!(complete.placements == placements && complete.shown == shown && all == queries);
+            assert!(complete.placements == placements && all == queries);
+            #[cfg(feature = "gpu-prototype")]
+            assert_eq!(complete.shown, shown);
         }
+        #[cfg(feature = "gpu-prototype")]
         let shown = Rc::new(shown);
         #[cfg(feature = "label-reports")]
         self.report_labels(ctx, frame, &symbol_layers, &leaders, &placements);
@@ -323,10 +334,24 @@ impl Renderer {
         let queries = self.queries_enabled.then(|| Rc::new(queries));
         let placements = Rc::new(placements);
         if remember && plain && self.keep_buckets {
-            let (placements, queries, shown) = (Rc::clone(&placements), queries.clone(), Rc::clone(&shown));
-            self.last_placement.replace(Some(LastPlacement { inputs, placements, queries, shown }));
+            let (placements, queries) = (Rc::clone(&placements), queries.clone());
+            self.last_placement.replace(Some(LastPlacement {
+                inputs,
+                placements,
+                queries,
+                #[cfg(feature = "gpu-prototype")]
+                shown: Rc::clone(&shown),
+            }));
         }
-        symbol::fade::Placed { layers: symbol_layers, leaders, placements, debug, queries, shown }
+        symbol::fade::Placed {
+            layers: symbol_layers,
+            leaders,
+            placements,
+            debug,
+            queries,
+            #[cfg(feature = "gpu-prototype")]
+            shown,
+        }
     }
 
     /// Whether the glyphs of all labels were looked up since the last change of their text.
@@ -603,10 +628,13 @@ impl Renderer {
                     }
                 }
                 let cache_key = (t.canonical, t.wrap);
-                #[cfg_attr(not(feature = "gpu-prototype"), allow(unused_mut))]
-                let mut ids = neighbors.map(|entry| [entry.map(|(_, id, _, _)| id), None]);
+                let ids = neighbors.map(|entry| [entry.map(|(_, id, _, _)| id), None]);
                 #[cfg(feature = "gpu-prototype")]
-                let others = if mixed { Self::other_neighbors(resolved, t, &raw, &mut ids) } else { Vec::new() };
+                let (ids, others) = {
+                    let mut ids = ids;
+                    let others = if mixed { Self::other_neighbors(resolved, t, &raw, &mut ids) } else { Vec::new() };
+                    (ids, others)
+                };
                 let dem_key: source::DemTileKey = (*data_id, ids, identity, direct);
                 if self.keep_buckets
                     && let Some(dem_tiles) = src.dem_tiles()

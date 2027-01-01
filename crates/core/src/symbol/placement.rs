@@ -462,7 +462,7 @@ impl TileProjection {
             && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
             && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[1])
         {
-            return true;
+            return self.transform.warp().is_none_or(|w| w.within_branch(self.world(p)[0] / self.transform.world_size));
         }
         self.transform.in_domain(self.world(p))
     }
@@ -649,10 +649,12 @@ pub(crate) struct Outcome {
     pub(crate) placements: Vec<Vec<Vec<InstancePlacement>>>,
     /// Of each instance, when any layer enables `debug`.
     pub(crate) debug: Vec<Vec<Vec<Option<CollisionDebug>>>>,
+    #[cfg(feature = "gpu-prototype")]
     pub(crate) shown: Vec<Shown>,
 }
 
 /// By bucket, the instances that show their text or icon, in ascending order.
+#[cfg(feature = "gpu-prototype")]
 pub(crate) type Shown = Vec<Vec<u32>>;
 
 /// Place all symbol layers (top-most first). `near_only` leaves out labels that are too far from the
@@ -675,6 +677,7 @@ pub(crate) fn place(
         .iter()
         .map(|l| l.buckets.iter().map(|b| vec![InstancePlacement::default(); b.instances.len()]).collect())
         .collect();
+    #[cfg(feature = "gpu-prototype")]
     let mut shown: Vec<Shown> = layers.iter().map(|l| vec![Vec::new(); l.buckets.len()]).collect();
     let mut debug_out: Vec<Vec<Vec<Option<CollisionDebug>>>> =
         if layers.iter().any(|l| l.debug) {
@@ -829,6 +832,7 @@ pub(crate) fn place(
                 continue;
             }
             done[li][bi][i] = true;
+            #[cfg(feature = "gpu-prototype")]
             if placed {
                 shown[li][bi].push(i as u32);
             }
@@ -849,9 +853,13 @@ pub(crate) fn place(
                     let query = queries.get_mut(li).map(|b| &mut b[bi]);
                     #[cfg(feature = "label-reports")]
                     index.begin((li, bi, i));
-                    if p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, tile.as_ref()) {
+                    let placed = p.place_symbol(i, &mut index, &mut out[li][bi][i], debug_slot, query, tile.as_ref());
+                    #[cfg(feature = "gpu-prototype")]
+                    if placed {
                         shown[li][bi].push(i as u32);
                     }
+                    #[cfg(not(feature = "gpu-prototype"))]
+                    let _ = placed;
                 }
             }
         }
@@ -859,11 +867,18 @@ pub(crate) fn place(
     for (li, bi, i) in hidden {
         let placed = &mut out[li][bi][i];
         (placed.text, placed.icon) = (false, false);
+        #[cfg(feature = "gpu-prototype")]
         shown[li][bi].retain(|&s| s as usize != i);
     }
+    #[cfg(feature = "gpu-prototype")]
     shown.iter_mut().flatten().for_each(|s| s.sort_unstable());
     *scratch = Some(index);
-    Outcome { placements: out, debug: debug_out, shown }
+    Outcome {
+        placements: out,
+        debug: debug_out,
+        #[cfg(feature = "gpu-prototype")]
+        shown,
+    }
 }
 
 /// A point label in a tile view, in the order of the second pass.

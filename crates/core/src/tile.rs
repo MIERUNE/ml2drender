@@ -230,6 +230,7 @@ impl Transform {
     }
 
     /// Without the margin that extends the coverage.
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn viewport_height_px(&self) -> f64 {
         (self.viewport_size[1] * self.pixel_ratio).round()
     }
