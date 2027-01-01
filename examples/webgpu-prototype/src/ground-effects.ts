@@ -42,7 +42,10 @@ export class GroundEffects {
   passes = 0;
   cachedPasses = 0;
 
-  constructor(private readonly device: GPUDevice, viewLayout: GPUBindGroupLayout) {
+  private readonly device: GPUDevice;
+
+  constructor(device: GPUDevice, viewLayout: GPUBindGroupLayout) {
+    this.device = device;
     const mask = device.createShaderModule({ code: `
       struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f, shadow: f32, ao: f32, radius: f32, sun: vec2f, tilt: vec4f }
       @group(0) @binding(0) var<uniform> view: View;
@@ -192,11 +195,12 @@ export class GroundEffects {
     const fixed: MaskDraw[] = [], changed: MaskDraw[] = [];
     const { previous } = target;
     target.previous = new Map();
-    let removed = previous.size !== layers.length;
+    let removed = false, matched = 0;
     for (const layer of layers) {
       const { mesh, transform, rows, contacts, ao, sun, shadow, place } = layer;
       const split = (rows - contacts * 2) * 16;
       const old = previous.get(mesh);
+      if (old) matched++;
       const shadows = split ? JSON.stringify(['shadow', mesh, transform, place, split, shadow, sun]) : '';
       const bands = contacts ? JSON.stringify(['contact', mesh, transform, place, split, contacts, ao]) : '';
       target.previous.set(mesh, { split, shadows, contacts: bands });
@@ -205,12 +209,15 @@ export class GroundEffects {
       // Removing just one stream from a surviving mesh also changes the result.
       if (old && ((!shadows && old.shadows !== '') || (!bands && old.contacts !== ''))) removed = true;
     }
+    // Unmatched meshes disappeared, even if new contact-only meshes replaced them.
+    removed ||= matched < previous.size;
     // Ground AO does not occlude the sun. Keep the height field separate
     // and reuse it across contact-only changes and unchanged frames.
-    if (!receivers) {
+    if (!receivers || this.#heights?.texture.width !== width || this.#heights.texture.height !== height) {
       this.#heights?.texture.destroy();
       this.#heights = undefined;
-    } else if (!this.#heights || removed || changed.some(d => !d.contact)) {
+    }
+    if (receivers && (!this.#heights || removed || changed.some(d => !d.contact))) {
       if (!this.#heights) {
         const texture = this.device.createTexture({ size, format: 'r16float',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });

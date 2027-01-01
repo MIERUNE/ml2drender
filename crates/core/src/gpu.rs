@@ -1140,7 +1140,17 @@ impl Renderer {
                                         previous_ground.as_ref(),
                                         scene_light(),
                                         reuse_styles,
-                                        |tile| meshes.extrusions.remove(&(layer.index, *tile)),
+                                        |tile| {
+                                            let key = (layer.index, *tile);
+                                            // Keep the last successful frame intact while later layers can fail.
+                                            // gpu_extrusions validates before calling us, so the final layer
+                                            // can still reuse exclusive style and picking buffers in place.
+                                            if i + 1 == self.style.layers.len() {
+                                                meshes.extrusions.remove(&key)
+                                            } else {
+                                                meshes.extrusions.get(&key).cloned()
+                                            }
+                                        },
                                         index.as_deref_mut(),
                                     )
                                 })?;
