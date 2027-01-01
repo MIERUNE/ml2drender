@@ -680,12 +680,15 @@ fn globe_terrain(
         varying[n] = v;
         n += 1;
         if n == 3 {
-            rasterize([w, h], depth, points, |i, _, b| {
+            rasterize_with_discard([w, h], depth, points, |i, _, b| {
                 let at = |k: usize| dot(b, varying.map(|v| v[k]));
                 let q = at(2);
+                if q <= 0. {
+                    return false;
+                }
                 let xy = [w as f64 * 0.5 + at(0) / q, h as f64 * 0.5 + at(1) / q];
-                if q <= 0. || !(0. ..w as f64).contains(&xy[0]) || !(0. ..h as f64).contains(&xy[1]) {
-                    return;
+                if !(0. ..w as f64).contains(&xy[0]) || !(0. ..h as f64).contains(&xy[1]) {
+                    return false;
                 }
                 output[i] = sample(map, [w, h], xy);
                 if lighting > 0. {
@@ -694,10 +697,28 @@ fn globe_terrain(
                         *c = (f64::from(*c) * scale).round() as u8;
                     }
                 }
+                true
             });
             n = 0;
         }
     });
+}
+
+#[test]
+fn globe_terrain_leaves_depth_untouched_without_a_picture_sample() {
+    use super::camera::HeightField;
+    let view = View { zoom: 11., tiled: false, ..View::tile(0, 0, 0, 128) };
+    let (warp, _) = crate::reproject::Warp::new_tilted_globe(&view, 1., 45.);
+    let hill = HeightField::new([-0.1, -0.1, 0.1, 0.1], [2, 3], vec![0., 0., 1500., 1500., 0., 0.]).unwrap();
+    let bent = Bent::with_picture(Eye::new(&view, &warp), &Arc::new(hill), None, true).unwrap();
+    let map = vec![[255; 4]; 128 * 128];
+    let mut output = vec![[0; 4]; map.len()];
+    let mut depth = vec![f32::INFINITY; map.len()];
+    globe_terrain(&bent, [128, 128], &map, 0., &mut output, &mut depth);
+    assert!(output.contains(&[255; 4]));
+    assert!(output.contains(&[0; 4]));
+    // The source is opaque, so exactly the pixels with a sample must have depth.
+    assert!(depth.iter().zip(&output).all(|(z, rgba)| z.is_finite() == (rgba[3] != 0)));
 }
 
 fn point(v: [u32; 4]) -> Point {
@@ -737,13 +758,25 @@ fn shade(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], p: [Point; 
     });
 }
 
-fn rasterize([w, h]: [usize; 2], depth: &mut [f32], p: [Point; 3], mut paint: impl FnMut(usize, f64, [f64; 3])) {
+fn rasterize(size: [usize; 2], depth: &mut [f32], p: [Point; 3], mut paint: impl FnMut(usize, f64, [f64; 3])) {
+    rasterize_with_discard(size, depth, p, |i, z, b| {
+        paint(i, z, b);
+        true
+    });
+}
+
+// A discarded sample must leave both the color and the previous depth intact.
+fn rasterize_with_discard(
+    [w, h]: [usize; 2],
+    depth: &mut [f32],
+    p: [Point; 3],
+    mut paint: impl FnMut(usize, f64, [f64; 3]) -> bool,
+) {
     for_each_pixel(w, h, p.map(|[x, y, _]| [x as f64, y as f64]), |x, y, b| {
         let i = y * w + x;
         let z = dot(b, p.map(|v| v[2] as f64));
-        if (z as f32) < depth[i] {
+        if (z as f32) < depth[i] && paint(i, z, b) {
             depth[i] = z as f32;
-            paint(i, z, b);
         }
     });
 }
