@@ -530,7 +530,7 @@ fn projected_thin_dashes_fall_back_before_blending_any_path() {
     let images = crate::sprite::ImageMap::default();
     let ctx = Ctx::new(&transform, &images);
     let mut target = Target::new(512, 512);
-    let style = LineStyle::new(&style.layers[0], &ctx, &target);
+    let style = LineStyle::new(&style.layers[0], &ctx, target.counting_fragments());
     let mask = raster::Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
     let tf = TileFeatures { tile, layer: &roads, mask: &mask, buckets: None };
     let paint = style.paint(None, &tile).unwrap();

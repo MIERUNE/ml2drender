@@ -924,6 +924,31 @@ fn assert_written<const N: usize>(scene: &mut Scene, expected: [(&str, u64); N])
 }
 
 #[test]
+fn a_thin_cpu_line_and_its_hits_survive_gpu_tessellation() {
+    let features = [path(regular(1, view().center, 0.01, 4))];
+    let mut layer = line();
+    layer["paint"]["line-width"] = json!(1);
+    let layers = [layer];
+    let mut r = renderer(&features, &layers, view());
+    r.enable_feature_queries();
+    let before = r.render().unwrap();
+    // The rightmost vertex is about 58 pixels east of the centre at z12.
+    let query = r#"{"bounds":[312,254,316,258]}"#;
+    let expected = r.take_feature_index().unwrap().query_json(query).unwrap();
+    assert_ne!(expected, "[]");
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let mut fresh = renderer(&features, &layers, view());
+    let mut reference = Gpu::default();
+    reference.apply(&fresh.gpu_frame().unwrap());
+    let scene = gpu.scene();
+    assert!(scene.iter().any(|(_, _, triangles)| !triangles.is_empty()));
+    assert!(scene == reference.scene());
+    assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), expected);
+    assert!(r.render().unwrap() == before);
+}
+
+#[test]
 fn the_color_and_the_width_of_a_line_change_apart() {
     let mut scene = Scene::with(vec![line()]);
     scene.set_paint("line-width", json!(6));

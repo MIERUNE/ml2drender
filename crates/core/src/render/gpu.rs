@@ -1077,20 +1077,19 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     for tf in tiles {
         let grid = ctx.globe.map_or(Grid { cells: 1, ..Grid::default() }, |globe| globe.grid(&tf.tile));
         S::set_grid(&mut scratch, grid);
-        let rectangle = if S::CLIPPED { tf.mask.rectangle_clip(clip) } else { Some(clip) };
-        // Masks are those of the flat map.
-        let owned = rectangle.is_none() || ctx.globe.is_some();
-        let clip = match rectangle {
-            _ if ctx.globe.is_some() => clip,
-            Some(clip) => clip,
-            None => tf.mask.bounding_clip(clip),
+        // Tile masks describe the flat map. Globe draws use the whole clip and test ownership.
+        let (clip, owned) = if S::CLIPPED && ctx.globe.is_none() {
+            let Some((clip, mask)) = tf.mask.draw_clip(clip) else { continue };
+            if mask.is_some_and(|m| !m.has_pixel_inside(clip)) {
+                continue;
+            }
+            (clip, mask.is_some())
+        } else {
+            if clip[0] >= clip[2] || clip[1] >= clip[3] {
+                continue;
+            }
+            (clip, ctx.globe.is_some())
         };
-        if owned && ctx.globe.is_none() && !tf.mask.has_pixel_inside(clip) {
-            continue;
-        }
-        if clip[0] >= clip[2] || clip[1] >= clip[3] {
-            continue;
-        }
         let Some(shapes) = bucket(tf) else { continue };
         let projected = ctx.transform.is_projected();
         let editable = !projected && shared.editable.get();

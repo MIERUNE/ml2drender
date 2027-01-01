@@ -313,11 +313,15 @@ pub(crate) fn draw(
         None
     };
     for tf in tiles {
-        let rect = tf.mask.rectangle_clip(target.clip);
-        let clip = if capturing { target.clip } else { rect.unwrap_or_else(|| tf.mask.bounding_clip(target.clip)) };
-        if !capturing && (clip[0] >= clip[2] || clip[1] >= clip[3] || target.clip_hidden(clip, hide_self)) {
-            continue;
-        }
+        let (clip, rect) = if capturing {
+            (target.clip, tf.mask.rectangle_clip(target.clip))
+        } else {
+            let Some((clip, mask)) = tf.mask.draw_clip(target.clip) else { continue };
+            if target.clip_hidden(clip, hide_self) {
+                continue;
+            }
+            (clip, mask.is_none().then_some(clip))
+        };
         let tr = ctx.translate(layer, "fill", &tf.tile);
         let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
         let build = |area: Option<[f32; 4]>| {

@@ -41,48 +41,21 @@ pub(crate) fn draw(
     if let Some(index) = &mut queries {
         index.begin_layer(layer, target.clip);
     }
-    let style = LineStyle::new(layer, ctx, target);
+    let style = LineStyle::new(layer, ctx, target.counting_fragments());
     let env = ctx.eval_environment(ctx.transform.zoom);
     let mut scan = None;
     let mut dashes = Vec::new();
     let mut scratch = LineScratch::default();
     for tf in tiles {
-        let (clip, mask) = match tf.mask.rectangle_clip(target.clip) {
-            Some(clip) => (clip, None),
-            None => (tf.mask.bounding_clip(target.clip), Some(tf.mask)),
-        };
-        if clip[0] >= clip[2] || clip[1] >= clip[3] {
-            continue;
-        }
-        // An empty layout stays empty until its bucket is invalidated. Skip
-        // translation, paint, dash textures and thin-line setup on that tile.
-        let cached = cached_lines(layer, ctx, tf);
-        if cached.as_deref().is_some_and(LineBucket::is_empty) {
-            continue;
-        }
-        // The group's filter pass may already show that no feature matches. Do not start one here:
-        // a transparent layer below never needs it.
-        if cached.is_none() && ctx.known_empty(layer, tf.tile) {
-            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::empty(&tf.tile));
-            continue;
-        }
+        let Some(clip_mask) = tf.mask.draw_clip(target.clip) else { continue };
+        let Some(lookup) = LineLookup::new(layer, ctx, tf) else { continue };
         let shared = if style.shared_paint { style.paint(None, &tf.tile) } else { None };
         let transparent = style.shared_paint && shared.is_none();
         if transparent && queries.is_none() {
             continue;
         }
-        let tile = LineTile::new(&style, tf, (clip, mask), shared, &mut dashes);
-        let bucket = match cached {
-            Some(bucket) => bucket,
-            None => {
-                let bucket = LineBucket::new(layer, ctx, tf, tile.prefers_raw(&style));
-                let bucket = tf.store_geometry(layer, ctx, 0.0, false, bucket);
-                if bucket.is_empty() {
-                    continue;
-                }
-                bucket
-            }
-        };
+        let tile = LineTile::new(&style, tf, clip_mask, shared, &mut dashes);
+        let Some(bucket) = lookup.bucket(|| tile.prefers_raw(&style)) else { continue };
         if let Some(index) = &mut queries {
             bucket.capture(index, layer, ctx, tf, tile.tr, shared.or(style.shared_dims), None);
         }
@@ -97,7 +70,7 @@ pub(crate) fn draw(
             if style.has_pattern || style.has_gradient || tile.dash != Some(None) {
                 scene.require_raster(layer.index);
             } else {
-                bucket.capture_scene(scene, layer, ctx, tf, tile.tr, shared, clip);
+                bucket.capture_scene(scene, layer, ctx, tf, tile.tr, shared, tile.clip);
             }
         }
         if transparent {
