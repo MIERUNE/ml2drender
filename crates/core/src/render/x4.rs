@@ -121,7 +121,7 @@ pub fn triangle<const N: usize>(
     setup.runs(|y, x0, x1| {
         let dy = y as f64 + 0.5 - p0y;
         let plane = raster::RowPlane { row: std::array::from_fn(|k| v[0][k] as f64 + gy[k] * dy), gx, p0x };
-        row(t, mask, &k, y, x0, x1, x0, plane, plane, shade, shade4);
+        row_pub(t, mask, &k, y, x0, x1, x0, plane, plane, shade, shade4);
     });
 }
 
@@ -140,7 +140,7 @@ pub fn quad<const N: usize>(
     let k = K::new();
     quad.setup.runs(|y, x0, x1| {
         let (cut, l, r) = quad.row(y, x0, x1);
-        row(t, mask, &k, y, x0, x1, cut, l, r, shade, shade4);
+        row_pub(t, mask, &k, y, x0, x1, cut, l, r, shade, shade4);
     });
 }
 
@@ -201,13 +201,22 @@ pub(super) fn row_pub<const N: usize>(
     shade: &mut impl FnMut(&[f32; N]) -> Option<Rgba>,
     shade4: &mut impl FnMut(&[v128; N], &K) -> Shaded,
 ) {
-    row(t, mask, k, y, x0, x1, cut, l, r, shade, shade4);
+    row_with(t, mask, k, y, x0, x1, cut, l, r, shade, |t, i, vary, keep| {
+        let s = shade4(vary, k);
+        let draw = v128_and(s.draw, keep);
+        match s.uniform {
+            Some(px) if u32x4_all_true(draw) => t.px[i..i + 4].fill(px),
+            _ if v128_any_true(draw) => blend(t, i, s.c, draw),
+            _ => {}
+        }
+    });
 }
 
-/// Pixels `x0..x1` of row `y`, with the varyings of `l` before `cut` and of `r` from it on.
+/// Interpolate `l` before `cut` and `r` from it on. The writer receives the visibility
+/// mask including clipped tail lanes and must preserve every masked-out destination.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn row<const N: usize>(
+pub(super) fn row_with<const N: usize>(
     t: &mut Target,
     mask: Option<&Mask>,
     k: &K,
@@ -218,7 +227,7 @@ fn row<const N: usize>(
     l: raster::RowPlane<N>,
     r: raster::RowPlane<N>,
     shade: &mut impl FnMut(&[f32; N]) -> Option<Rgba>,
-    shade4: &mut impl FnMut(&[v128; N], &K) -> Shaded,
+    mut write4: impl FnMut(&mut Target, usize, &[v128; N], v128),
 ) {
     let w = t.w;
     // Clip a contiguous mask once per scanline. Only masks with holes need per-lane checks.
@@ -263,13 +272,7 @@ fn row<const N: usize>(
                 }
                 None => cur.load(),
             };
-            let s = shade4(&vary, k);
-            let draw = v128_and(s.draw, keep);
-            match s.uniform {
-                Some(px) if u32x4_all_true(draw) => t.px[i..i + 4].fill(px),
-                _ if v128_any_true(draw) => blend(t, i, s.c, draw),
-                _ => {}
-            }
+            write4(t, i, &vary, keep);
         }
         cur.advance();
         x += 4;
@@ -1101,6 +1104,24 @@ fn sample_linear_texels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: 
     }))
 }
 
+/// Nearest texels in their original packed RGBA8 format, with coordinates in texel units.
+#[inline(always)]
+pub(super) fn gather_nearest(px: &[[u8; 4]], w: usize, h: usize, tx: v128, ty: v128, k: &K) -> v128 {
+    let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
+    let wi = i32x4_splat(w as i32);
+    let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
+    let cxi = cl(i32x4_trunc_sat_f32x4(f32x4_floor(tx)), wmax);
+    let ryi = i32x4_mul(cl(i32x4_trunc_sat_f32x4(f32x4_floor(ty)), hmax), wi);
+    let idx = i32x4_add(ryi, cxi);
+    let at = |i: u32| u32::from_ne_bytes(px[i as usize]);
+    u32x4(
+        at(u32x4_extract_lane::<0>(idx)),
+        at(u32x4_extract_lane::<1>(idx)),
+        at(u32x4_extract_lane::<2>(idx)),
+        at(u32x4_extract_lane::<3>(idx)),
+    )
+}
+
 #[inline]
 fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO: bool>(
     (px, w, h, filter): (&[[u8; 4]], usize, usize, crate::image::Filter),
@@ -1114,19 +1135,7 @@ fn sample_texels_channels<const C: usize, const NORMALIZE: bool, const SKIP_ZERO
                 let raw = k.channels_raw::<C>(pixel);
                 if NORMALIZE { raw.map(|c| f32x4_div(c, k.f255)) } else { raw }
             };
-            let (wmax, hmax) = (i32x4_splat(w as i32 - 1), i32x4_splat(h as i32 - 1));
-            let wi = i32x4_splat(w as i32);
-            let cl = |i: v128, max: v128| i32x4_max(i32x4_min(i, max), k.zero);
-            let cxi = cl(i32x4_trunc_sat_f32x4(f32x4_floor(tx)), wmax);
-            let ryi = i32x4_mul(cl(i32x4_trunc_sat_f32x4(f32x4_floor(ty)), hmax), wi);
-            let idx = i32x4_add(ryi, cxi);
-            let at = |i: u32| u32::from_ne_bytes(px[i as usize]);
-            let g = u32x4(
-                at(u32x4_extract_lane::<0>(idx)),
-                at(u32x4_extract_lane::<1>(idx)),
-                at(u32x4_extract_lane::<2>(idx)),
-                at(u32x4_extract_lane::<3>(idx)),
-            );
+            let g = gather_nearest(px, w, h, tx, ty, k);
             if SKIP_ZERO && !v128_any_true(g) {
                 return None;
             }

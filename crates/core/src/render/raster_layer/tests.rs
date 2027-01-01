@@ -288,3 +288,90 @@ fn parent_fade_simd_matches_scalar() {
         }
     }
 }
+
+#[cfg(simd)]
+#[test]
+fn neutral_scanlines_match_generic_quad_with_masks_and_occlusion() {
+    use crate::render::{dummy_tile, x4};
+    let masks = Mask::from_owners(31, 31, 2, (0..31 * 31).map(|i| u32::from(i % 5 == 2)));
+    let images = Default::default();
+    for bearing in [0., 27.] {
+        let transform = crate::tile::Transform::new([0., 0.], (31.0_f64 / 512.).log2(), bearing, 31., 31., 1.);
+        let ctx = Ctx::new(&transform, &images);
+        let quad = Quad::tile(dummy_tile());
+        let (_, verts) = quad.vertices(&ctx);
+        let pts = [0, 1, 2, 3].map(|i| verts[i].0);
+        let uv = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
+        let (a, b) = ([1, 0, 2], [1, 2, 3]);
+        let q = raster::convex_quad(a, b, &pts).unwrap();
+        let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv[i]));
+        for opaque in [true, false] {
+            let data = (0..117u8)
+                .flat_map(|v| [v, 255 - v, v.rotate_left(3), if opaque { 255 } else { v.wrapping_mul(11) }])
+                .collect();
+            let tex = Texture::new(&crate::image::Image { w: 13, h: 9, data }, false);
+            for (mag, opacity) in [(Filter::Nearest, 1.), (Filter::Nearest, 0.5), (Filter::Linear, 0.63)] {
+                let params = RasterParams { mag, opacity, ..RasterParams::default_paint() };
+                let level = (tex.mip_level(0), mag);
+                let shade = simd::Shade::new(&params, true);
+                for mask in [None, Some(&masks[0])] {
+                    let blank = || {
+                        let mut t = Target::cleared(31, 31, [19, 46, 73, 128]);
+                        if mask.is_some() {
+                            t.occ = (0..31 * 31).map(|i| u8::from(i % 7 == 1)).collect();
+                            t.cull = true;
+                        }
+                        t
+                    };
+                    let mut expected = blank();
+                    x4::quad(
+                        &mut expected,
+                        mask,
+                        q,
+                        tri(a),
+                        tri(b),
+                        &mut |v| Some(params.shade(Texture::sample_level(level.0, mag, v[0], v[1]), true)),
+                        &mut |&[u, v], k| {
+                            let c = if opaque {
+                                shade.shade_uv_opaque(level, u, v, k)
+                            } else {
+                                shade.shade_uv(level, u, v, k)
+                            };
+                            x4::Shaded { draw: k.all_ones, c, uniform: None }
+                        },
+                    );
+                    let mut got = blank();
+                    draw_quad(&mut got, &ctx, &quad, &tex, &params, mask, None);
+                    assert_ne!(expected.px[15 * 31 + 15], [19, 46, 73, 128]);
+                    assert_eq!(got.px, expected.px);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_image_matches_scalar_sampling_across_odd_rows() {
+    let view =
+        crate::View { zoom: 2., width: 35, height: 33, bearing: 13., tiled: false, ..crate::View::tile(0, 0, 0, 35) };
+    let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+    let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+    let data = (0..143u8).flat_map(|v| [v, 255 - v, v.rotate_left(3), v.wrapping_mul(11)]).collect();
+    let tex = Texture::new(&crate::image::Image { w: 13, h: 11, data }, false);
+    for mag in [Filter::Nearest, Filter::Linear] {
+        let params = RasterParams { mag, opacity: 0.65, contrast: 1.2, ..RasterParams::default_paint() };
+        let mut got = Target::cleared(35, 33, [17, 38, 49, 93]);
+        let mut expected = Target::cleared(35, 33, [17, 38, 49, 93]);
+        assert!(draw_direct_image(&mut got, &warp, corners, [0., 0., 1.], &tex, &params));
+        // Unit-square homography and magnification throughout the center of the globe.
+        let mut row = Vec::new();
+        for y in 0..33 {
+            warp.fill_inner_world_row(y, &mut row);
+            for (x, &[u, v]) in row.iter().enumerate() {
+                let texel = tex.sample(u as f32, v as f32, mag, Filter::Linear, 0.);
+                expected.blend(y * 35 + x, params.shade(texel, false));
+            }
+        }
+        assert_eq!(got.px, expected.px);
+    }
+}

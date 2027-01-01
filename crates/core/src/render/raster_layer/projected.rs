@@ -343,6 +343,8 @@ pub(crate) fn draw_direct_image(
     let smaller = |a: [f64; 2], b: [f64; 2]| {
         if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
     };
+    #[cfg(simd)]
+    let (shade4, k) = (simd::Shade::new(params, neutral), crate::render::x4::K::new());
     let mut drawn = false;
     for row in 0..inner_h {
         let y = m + row;
@@ -353,17 +355,17 @@ pub(crate) fn draw_direct_image(
             next.clear();
         }
         let row_base = y * dst.w + m;
-        for col in 0..inner_w {
-            let p = curr[col];
+        let sample = |col: usize| {
+            let p = *curr.get(col)?;
             if !(p[0].is_finite() && p[1].is_finite()) {
-                continue;
+                return None;
             }
             if !globe && !(0.0..=1.0).contains(&p[1]) {
-                continue;
+                return None;
             }
             let my = p[1];
             if my < min_y || my > max_y {
-                continue;
+                return None;
             }
             let k_min = (min_x - p[0]).ceil() as i32;
             let k_max = (max_x - p[0]).floor() as i32;
@@ -374,7 +376,7 @@ pub(crate) fn draw_direct_image(
                     break;
                 }
             }
-            let Some((u, v)) = hit else { continue };
+            let (u, v) = hit?;
             let lambda = if my <= 1e-9 || my >= 1.0 - 1e-8 {
                 0.0
             } else {
@@ -412,9 +414,34 @@ pub(crate) fn draw_direct_image(
                     }
                 }
             };
-            let texel = tex.sample(u as f32, v as f32, params.mag, Filter::Linear, lambda);
-            dst.blend(row_base + col, params.shade(texel, neutral));
-            drawn = true;
+            Some((tex.level_index(params.mag, Filter::Linear, lambda), u as f32, v as f32))
+        };
+        const LANES: usize = if cfg!(simd) { 4 } else { 1 };
+        for col in (0..inner_w).step_by(LANES) {
+            let samples: [_; LANES] = std::array::from_fn(|j| sample(col + j));
+            #[cfg(simd)]
+            if let [Some((level, u0, v0)), Some((l1, u1, v1)), Some((l2, u2, v2)), Some((l3, u3, v3))] = samples
+                && level == l1
+                && level == l2
+                && level == l3
+            {
+                use crate::render::{v128::f32x4, x4};
+                let (u, v) = (f32x4(u0, u1, u2, u3), f32x4(v0, v1, v2, v3));
+                let level = (tex.mip_level(level.0), level.1);
+                // The original image path normalizes each texel before interpolation.
+                if let Some(texel) = x4::sample_icon(level, u, v, &k) {
+                    x4::blend(dst, row_base + col, shade4.shade_texel(texel, &k), k.all_ones);
+                }
+                drawn = true;
+                continue;
+            }
+            for (j, hit) in samples.into_iter().enumerate() {
+                if let Some(((index, filter), u, v)) = hit {
+                    let texel = Texture::sample_level(tex.mip_level(index), filter, u, v);
+                    dst.blend(row_base + col + j, params.shade(texel, neutral));
+                    drawn = true;
+                }
+            }
         }
         std::mem::swap(&mut prev, &mut curr);
         std::mem::swap(&mut curr, &mut next);
