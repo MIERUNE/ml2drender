@@ -46,9 +46,9 @@ Only the CLI enables the core's `render-tests` support in these runs. The inspec
 
 On the road scene, counting at full precision left 539 differing pixels. Snapping vertices to 1/16 px reduced that to 22, all near viewport edges. Clipping against the viewport **before** snapping preserved the slopes of edges that cross it and brought the difference to zero. This experiment does not establish that snapping would improve ordinary rendering.
 
-## Permanent exclusions
+## Host behavior outside the comparison
 
-Pixel comparisons that require a GL JS host feature are permanently out of scope when that feature has no equivalent in the CPU renderer. The runner still reports the skips. At the pinned revision, 363 of the 373 skips with `font-faces` have a 3D-related first exclusion reason. These ten account for the rest.
+At the time of this measurement, 363 of the 373 skips with `font-faces` had a 3D-related first exclusion reason. These ten accounted for the rest. Native CI now runs the five local font cases with [pinned fallback fonts](render-quality.md#local-ideographs). Browser-specific font selection remains outside the comparison.
 
 | Required host behavior | Cases | Fixture group |
 | --- | ---: | --- |

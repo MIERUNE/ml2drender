@@ -922,6 +922,13 @@ projection/globe/pole-cap
 projection/globe/raster-planet
 projection/globe/raster-pole
 projection/globe/raster-warped
+projection/globe/terrain/circle-pitch-alignment/map-scale-map
+projection/globe/terrain/circle-pitch-alignment/map-scale-viewport
+projection/globe/terrain/circle-pitch-alignment/viewport-scale-map
+projection/globe/terrain/circle-pitch-alignment/viewport-scale-viewport
+projection/globe/terrain/circle-planet
+projection/globe/terrain/hillshade
+projection/globe/terrain/hillshade-sky
 projection/globe/text-always-overlap-occluded/line
 projection/globe/text-always-overlap-occluded/point
 projection/globe/text-always-overlap-occluded/point-icon
@@ -1364,6 +1371,11 @@ symbol-z-order/disabled
 symbol-z-order/icon-with-text
 symbol-z-order/pitched
 symbol-z-order/viewport-y
+terrain/image-wrap-eq-zl
+terrain/image-wrap-higher-zl
+terrain/image-wrap-lower-zl
+terrain/tile-transparency-overlap-fill
+terrain/tile-transparency-overlap-line
 text-anchor/bottom
 text-anchor/bottom-left
 text-anchor/bottom-right
