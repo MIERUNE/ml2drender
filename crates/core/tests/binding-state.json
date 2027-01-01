@@ -1,0 +1,77 @@
+{
+  "style": {
+    "version": 8,
+    "state": {
+      "bg": {
+        "default": "#000000"
+      }
+    },
+    "sources": {
+      "g": {
+        "type": "geojson",
+        "data": {
+          "type": "Feature",
+          "id": 1,
+          "properties": {},
+          "geometry": {
+            "type": "Point",
+            "coordinates": [
+              0,
+              0
+            ]
+          }
+        }
+      }
+    },
+    "layers": [
+      {
+        "id": "bg",
+        "type": "background",
+        "paint": {
+          "background-color": [
+            "global-state",
+            "bg"
+          ]
+        }
+      },
+      {
+        "id": "pt",
+        "type": "circle",
+        "source": "g",
+        "paint": {
+          "circle-radius": 5,
+          "circle-color": [
+            "coalesce",
+            [
+              "feature-state",
+              "color"
+            ],
+            "#ffffff"
+          ]
+        }
+      }
+    ]
+  },
+  "view": {
+    "center": [
+      0,
+      0
+    ],
+    "zoom": 0,
+    "width": 16,
+    "height": 16
+  },
+  "globalState": {
+    "bg": "#112233"
+  },
+  "featureState": [
+    {
+      "source": "g",
+      "id": 1,
+      "state": {
+        "color": "#ff0000"
+      }
+    }
+  ],
+  "rgba": "ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/OBwr/34SHP9+Ehz/OBwr/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8TIjP/ywcL//8AAP//AAD//wAA//8AAP/LBwv/EyIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ywcL//8AAP//AAD//wAA//8AAP//AAD//wAA/8sHC/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/OBwr//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD/OBwr/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/34SHP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA/34SHP8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/9+Ehz//wAA//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP9+Ehz/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/OBwr//8AAP//AAD//wAA//8AAP//AAD//wAA//8AAP//AAD/OBwr/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM//LBwv//wAA//8AAP//AAD//wAA//8AAP//AAD/ywcL/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/EyIz/8sHC///AAD//wAA//8AAP//AAD/ywcL/xMiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/OBwr/34SHP9+Ehz/OBwr/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/xEiM/8RIjP/ESIz/w=="
+}
