@@ -37,11 +37,13 @@ test('unchanged bindings and scissor are skipped only within their pass', () => 
   const first = pass();
   apply(first);
   apply(first);
+  first.afterComposite();
+  apply(first);
   first.bind(2, bind);
   first.bind(1, {} as GPUBindGroup);
   first.stencil(0);
   first.scissor(1, 0, 64, 64);
   apply(pass());
   const initial = ['pipeline', 'vertex', 'bind1', 'mark1', 'clip'];
-  assert.deepEqual(calls, [...initial, 'bind2', 'bind1', 'mark0', 'clip', ...initial]);
+  assert.deepEqual(calls, [...initial, 'pipeline', 'clip', 'bind2', 'bind1', 'mark0', 'clip', ...initial]);
 });

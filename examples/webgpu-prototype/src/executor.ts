@@ -2278,6 +2278,7 @@ export class Executor {
         painted = true;
         if (draws[i]!.kind === 'effects') {
           this.#effects!.composite(pass);
+          state?.afterComposite();
           i = effectEnd;
           continue;
         } else {

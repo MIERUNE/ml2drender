@@ -28,6 +28,12 @@ jobs:
             runs: 50000
           - target: webp
             runs: 100000
+          - target: projection
+            runs: 500000
+          - target: font
+            runs: 5000
+          - target: edits
+            runs: 10000
           - target: style
             runs: 200000
     steps:
@@ -40,12 +46,12 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       # The seeds.
-      - if: matrix.target != 'webp'
+      - if: matrix.target == 'style' || matrix.target == 'resource' || matrix.target == 'font'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fixtures
           key: fixtures-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}
-      - if: matrix.target != 'webp'
+      - if: matrix.target == 'style' || matrix.target == 'resource' || matrix.target == 'font'
         run: test -d fixtures/render || sh scripts/fetch-fixtures.sh
       - name: Install the libFuzzer runtime
         run: |

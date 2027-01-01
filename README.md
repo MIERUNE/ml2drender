@@ -1238,7 +1238,17 @@ The pnpm render commands prepare MLT tiles automatically. Before running the CLI
 directly, run
 `node scripts/prepare-mlt.mjs` after installing dependencies and fetching fixtures.
 
-With `font-faces`, 373 cases are skipped, including 363 for 3D-related reasons.
+The CLI includes 12 static terrain fixtures where the surface stays level. Nine set
+terrain exaggeration to zero and three use a zoom below the elevation source's
+minimum. These cases cover circles, hillshading, image wrapping and tile clipping.
+
+To reproduce the native CI run with the five extra local glyph comparisons, prepare
+the pinned fonts once after fetching fixtures. The download uses `curl` and `ar`.
+
+```sh
+uv run scripts/prepare-ideograph-fonts.py --download
+ML2D_IDEOGRAPHS=1 ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
+```
 
 Known gaps include the following.
 
@@ -1309,7 +1319,7 @@ Set `--jobs 2` to use less memory, and `--filter 'real-world/|redraw/'` to
 narrow the run.
 The GL JS reference images are checked separately by `pnpm test:render`.
 
-CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
+CI sets `ML2D_VERIFY_REUSE=1` for both native runs. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
 including for cases with a known difference from GL JS. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.

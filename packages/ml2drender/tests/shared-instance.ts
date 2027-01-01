@@ -93,6 +93,7 @@ let encodeTrap = false;
 let directEncodes = 0;
 let creationTrap = false;
 let instances = 0;
+const oldestTickets: number[] = [];
 try {
   WebAssembly.instantiate = (async (m: WebAssembly.Module, imports?: WebAssembly.Imports) => {
     const { exports } = await instantiate(m, imports);
@@ -116,6 +117,7 @@ try {
       },
       renderer_render(...args: number[]) {
         if (trap) throw new WebAssembly.RuntimeError('simulated render trap');
+        oldestTickets.push(args[1]!);
         return api.renderer_render(...args);
       },
       encode_png(...args: number[]) {
@@ -250,6 +252,39 @@ try {
   assert.notEqual(memory(fresh), memory(other));
   assert.deepEqual((await fresh.renderView(small)).data, image.data);
   assert.equal(instances, 7);
+
+  {
+    // A slow draw protects the other tiles of its core. When the TTL replaces
+    // that core, its pending ticket must not pin the next core's cache.
+    let now = 0;
+    const started = Promise.withResolvers<void>();
+    const delayed = Promise.withResolvers<null>();
+    const map = await MapRenderer.init({
+      version: 8, sources: { v: { type: 'vector', tiles: ['tile/{z}/{x}/{y}'] } },
+      layers: [{ id: 'f', type: 'fill', source: 'v', 'source-layer': 'a' }],
+    }, {
+      wasm: module, cache: { ttlMs: 100, clock: () => now },
+      loadResource: async url => {
+        if (url === 'tile/2/0/1') {
+          started.resolve();
+          return delayed.promise;
+        }
+        return null;
+      },
+    });
+    const tile = (x: number) => map.renderTile({ z: 2, x, y: 1, tileSize: 512 });
+    oldestTickets.length = 0;
+    const slow = tile(0);
+    await started.promise;
+    await tile(1);
+    now = 101;
+    await tile(2);
+    await tile(3);
+    delayed.resolve(null);
+    await slow;
+    map.dispose();
+    assert.deepEqual(oldestTickets, [1, 3, 4, 1]);
+  }
 } finally {
   WebAssembly.instantiate = instantiate;
 }
