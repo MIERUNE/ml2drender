@@ -370,6 +370,7 @@ struct Out {
 
 // The same formulas as the CPU's strips (crates/core/src/render/line/strip.rs).
 const LINE = `${COLOR_VIEW}
+${repeats.lineEdge}
 @group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
 /** How far a line reaches from its center, how far its gap does, its soft edge, and its offset. */
 @group(1) @binding(3) var<storage, read> strokes: array<vec4f>;
@@ -382,8 +383,8 @@ fn pickStroke(slot: u32) -> u32 {
 struct Out {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) color: vec4f,
-  @location(1) @interpolate(flat) stroke: vec3f,
-  @location(2) @interpolate(linear) side: vec2f,
+  @location(1) stroke: vec3f,
+  @location(2) side: vec2f,
 }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) flags: u32) -> Out {
   let slot = flags & 0x3fffffff;
@@ -398,8 +399,8 @@ struct Out {
   let width = select(2 * stroke.x - stroke.z, stroke.x - stroke.y, stroke.y > 0);
   let faint = select(1.0, clamp(width / soft, 0, 1), view.smaller > 1);
   let reach = stroke.x + grown;
-  let shift = stroke.w * side.y * extrude.zw + reach * extrude.xy;
-  return Out(moved(p, shift), color * faint, vec3f(reach, stroke.y - grown, soft), side);
+  let edge = lineEdge(p, stroke.w * side.y * extrude.zw, reach * extrude.xy);
+  return Out(edge.position, color * faint, vec3f(reach, stroke.y - grown, soft * edge.squeeze), side);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
