@@ -325,7 +325,8 @@ await update({ style, view, globalState: { selectedId } });
   A resource that arrives but cannot be read goes to `onResourceError` (`console.warn` by default) and is not requested again until it expires.
 - If the renderer crashes in Wasm, for example because it reached `memoryLimit`, the session starts a new one and draws
   the same revision again. `onError` receives the crash. Tiles are loaded again and fades restart. Each revision gets
-  one such attempt. If that crashes too, `render` rejects until you submit another view or style.
+  one such attempt. If that crashes too, `render` rejects until you submit another view or style. A map canvas reports
+  that once. The view may then need a larger `memoryLimit`.
   A `MapRenderer` does not restart. Create a new one.
 - When resources reach `cache.ttlMs`, a Wasm session keeps drawing them, downloads those in view again and notifies
   subscribers as each one arrives. Transitions and fades continue. If a download fails, the old content stays.
