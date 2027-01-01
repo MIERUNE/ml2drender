@@ -3458,3 +3458,79 @@ fn elevated_line_clips_at_the_near_plane() {
     assert_eq!(b[2], 0.);
     assert!(b[1] < 0.);
 }
+
+#[test]
+fn projected_output_retains_its_own_point_and_box_queries() {
+    let doc = json!({"version":8,"sources":{"s":{"type":"geojson","data":{
+        "type":"Point","coordinates":[1.02,1.02]}}},
+        "layers":[{"id":"point","type":"circle","source":"s","paint":{"circle-radius":8}}]});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    r.enable_feature_queries();
+    r.defer_feature_hits();
+    let projected = crate::reproject::ProjectedView {
+        projjson: ml2d_projection::test_crs::geographic(),
+        bbox: [1., 1., 1.04, 1.04],
+        width: 96,
+        height: 96,
+        pixel_ratio: 2.,
+        margin: 0,
+        bearing: 25.,
+        tiled: false,
+    };
+    r.set_projected_view(&projected).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.header["width"], 192);
+    assert!(gpu.header["output"]["coordinates"].is_null());
+    assert_eq!(gpu.header["draws"][0]["kind"], "circle");
+    let mut idx = r.take_feature_index().unwrap();
+    r.set_view(view());
+    r.settle_hits();
+    idx.complete();
+    let at = |x| idx.query_json(&json!({"bounds":[x,48,x,48]}).to_string()).unwrap();
+    assert!(idx.query_json(r#"{"bounds":[39,39,57,57]}"#).unwrap().contains("point"));
+    assert_eq!(idx.query_json(r#"{"bounds":[0,0,6,6]}"#).unwrap(), "[]");
+    assert!(at(48).contains("point"));
+    assert_eq!(at(2), "[]");
+}
+
+#[test]
+fn projected_crs_uses_output_geometry_and_rejects_uncomposed_cameras() {
+    let styles = [
+        json!({"id":"land","type":"fill","source":"s","paint":{"fill-color":"red"}}),
+        json!({"id":"edge","type":"line","source":"s","paint":{"line-width":2}}),
+    ];
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &styles, view());
+    r.enable_feature_queries();
+    let crs = crate::reproject::ProjectedView {
+        projjson: ml2d_projection::test_crs::geographic(),
+        bbox: [0.024, 0.024, 0.064, 0.064],
+        width: 96,
+        height: 96,
+        pixel_ratio: 1.,
+        margin: 0,
+        bearing: 17.,
+        tiled: false,
+    };
+    r.set_projected_view(&crs).unwrap();
+    assert!(r.gpu_frame_at_pitch(10.).is_err());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.header["skipped"], json!([]));
+    for kind in ["fill", "line"] {
+        assert!(
+            gpu.header["draws"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["kind"] == kind && d["toScreen"] == json!([1., 1., 0., 0.]))
+        );
+    }
+    let idx = r.take_feature_index().unwrap();
+    assert!(idx.query_json(r#"{"bounds":[48,48,48,48]}"#).unwrap().contains("land"));
+    r.set_view(view());
+    gpu.apply(&r.gpu_frame().unwrap());
+    r.set_projected_view(&crs).unwrap();
+    r.set_gpu_terrain([-1., -1., 1., 1.], [2, 2], vec![1.; 4]).unwrap();
+    assert!(r.gpu_frame().is_err());
+}

@@ -10,6 +10,8 @@ mod coordinates;
 pub mod dem;
 mod densify;
 mod direct;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use direct::gpu_samples;
 pub mod extrusion;
 mod fill;
 #[cfg(feature = "gpu-prototype")]

@@ -779,7 +779,9 @@ impl Renderer {
                 return Some((pictures, params.numbers(), Vec::new()));
             }
             let mut pictures: Vec<_> = quads.flat_map(|quad| params.pictures(ctx, &quad, tex, None, None)).collect();
-            pictures.retain(|p| p.shows(size));
+            if !ctx.transform.is_projected() {
+                pictures.retain(|p| p.shows(size));
+            }
             return Some((pictures, params.numbers(), Vec::new()));
         }
         let (resolved, fades) = match &params {
@@ -798,7 +800,9 @@ impl Renderer {
             a.wrap == b.wrap && a.canonical.z > b.canonical.z && a.canonical.parent_at(b.canonical.z) == b.canonical
         };
         let tiles: Vec<_> = resolved.iter().map(|(tile, _)| *tile).collect();
-        let owner = |tile: &RenderTile| tiles.iter().any(|t| within(t, tile) || within(tile, t)).then_some(*tile);
+        let owner = |tile: &RenderTile| {
+            (ctx.transform.is_projected() || tiles.iter().any(|t| within(t, tile) || within(tile, t))).then_some(*tile)
+        };
         let mut pictures = Vec::new();
         let numbers = if let Some(params) = params {
             for (tile, id) in &resolved {
@@ -823,7 +827,9 @@ impl Renderer {
                 ramp.numbers(first.elevations())
             }
         };
-        pictures.retain(|p| p.shows(size));
+        if !ctx.transform.is_projected() {
+            pictures.retain(|p| p.shows(size));
+        }
         Some((pictures, numbers, resolved.iter().map(|(tile, _)| *tile).collect()))
     }
 }

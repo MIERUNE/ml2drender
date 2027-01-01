@@ -78,6 +78,20 @@ pub(crate) fn gpu_background(
         if image[1] == 0. {
             return Vec::new();
         }
+        if let Some(warp) = t.warp() {
+            let [w, h] = warp.size.map(|n| n as f64 / EXTENT);
+            let (origin, angle) = warp.pixel_grid();
+            let (sin, cos) = angle.unwrap_or((0., 1.));
+            let period = [image[1] % 4096., (image[1] / 4096.).floor()].map(|x| (x / image[2].abs()) as f64);
+            let [x, y] = [0, 1].map(|k| (origin[k] / t.pixel_ratio).rem_euclid(period[k]) as f32);
+            let offset = [cos as f32, sin as f32, x, y];
+            return vec![Sheeted {
+                turn: [1., 0.],
+                globe: None,
+                to_screen: [w, h, 0., 0.],
+                fill: Ok((image, offset, -1. / t.pixel_ratio)),
+            }];
+        }
         // On a globe, larger tiles would end on this side of it, where the pattern does not go on.
         let z = t.zoom.floor().max(if ctx.globe.is_some() { 2. } else { 0. }) as u8;
         let tile = |(x, y, wrap): (i32, i32, i32)| {
@@ -98,6 +112,10 @@ pub(crate) fn gpu_background(
     }
     // The world has an end in the north and in the south only.
     let color = color(&ctx.paint(layer, Paint::BackgroundColor, None, &dummy_tile()), opacity);
+    if let Some(warp) = t.warp() {
+        let [w, h] = warp.size.map(|n| n as f64 / EXTENT);
+        return vec![Sheeted { turn: [1., 0.], to_screen: [w, h, 0., 0.], globe: None, fill: Err(color) }];
+    }
     let (a, b) = (t.world_to_screen([0., 0.]), t.world_to_screen([t.world_size, 0.]));
     let side = [b[0] - a[0], b[1] - a[1]];
     let length = side[0].hypot(side[1]);

@@ -485,55 +485,13 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         b: LineSlice<'_>,
         warped: Option<(&mut impl FnMut() -> std::rc::Rc<RotationGrid>, Option<impl Iterator<Item = P>>)>,
     ) {
-        let LineStyle { ctx, dpr, .. } = *self.style;
+        let dpr = self.style.dpr;
         let Some(texture) = self.texture(f, paint.width, dash) else { return };
         let stroke = Stroke::new(&paint, dpr);
         if !stroke.fits_f32() {
             return;
         }
-        let projected = warped.is_some();
-        let all_near = projected && self.tile.smooth && b.vertices.iter().all(|v| near_tile(v.pos));
-        match (warped, self.globe) {
-            (Some((rotations, crs)), _) => {
-                self.project_warped(&stroke, b, rotations, crs, texture.scale_x != 0.0, all_near, scratch)
-            }
-            (None, Some(warp)) => self.project_globe(&stroke, b, warp, scratch),
-            (None, None) => self.project_flat(&stroke, b, scratch),
-        }
-        // In Mercator the extruded, translated vertices bound the whole strip.
-        // Keep the existing smooth-tile restriction for projected views.
-        if (!ctx.transform.is_projected() || all_near)
-            && outside_clip_padded(&scratch.screen, self.tile.clip, 1.0 + stroke.blur as f32 as f64)
-        {
-            return;
-        }
-        let VertexScratch { points, starts, broken, along, along_anchors, dash_shift, .. } = scratch;
-        // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
-        let has_along = projected && texture.scale_x != 0.0;
-        if has_along {
-            let scale = texture.scale_x / self.tileratio / dpr / self.style.zoom_scale;
-            edge_anchored_into(points, starts, scale, along, along_anchors);
-        }
-        // Dashes are measured along the offset line, longer or shorter than the line at its turns
-        // (`a_offset_distance`): the dash texture x to subtract per vertex. `offset / u_ratio` is the
-        // offset in tile units; projected, it is the offset in pixels of the integer zoom.
-        let has_dash_shift = texture.dash.is_some() && stroke.offset != 0.0;
-        if has_dash_shift {
-            let k = if has_along {
-                stroke.offset / self.tileratio / self.style.zoom_scale * texture.scale_x
-            } else {
-                // GL JS scales tileSize by the overscale factor, so u_ratio
-                // uses the canonical tile width in screen pixels.
-                stroke.offset * EXTENT / ctx.tile_px(&self.tile.tf.tile) * texture.scale_x
-            };
-            offset_distances_into(b, !has_along, k, dash_shift);
-        }
-        // Projected: segments across a singularity of the projection are left out (see `bent`).
-        broken.clear();
-        if projected && !all_near {
-            let to_screen = |q| ctx.transform.world_to_screen((self.to_world)(q));
-            broken.extend(points.windows(2).map(|w| bent(to_screen, w[0].0, w[1].0, w[0].1, w[1].1, BENT_MIN)));
-        }
+        let Some((has_along, has_dash_shift)) = self.prepare(scratch, &stroke, b, warped, &texture) else { return };
         let scratch = &*scratch;
         // A part far along a `lineMetrics` line leaves too few bits of f32 for the position in a repeat.
         let repeats = if b.vertices.is_empty() { 0.0 } else { (b.linesofar(0) * texture.scale_x).floor() };
@@ -553,6 +511,119 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             },
             scratch,
         );
+    }
+
+    // Both backends need the same extruded vertices, discontinuities and dash phase.
+    fn prepare(
+        &self,
+        scratch: &mut VertexScratch,
+        stroke: &Stroke,
+        b: LineSlice<'_>,
+        warped: Option<(&mut impl FnMut() -> std::rc::Rc<RotationGrid>, Option<impl Iterator<Item = P>>)>,
+        texture: &Texture,
+    ) -> Option<(bool, bool)> {
+        let LineStyle { ctx, dpr, .. } = *self.style;
+        let projected = warped.is_some();
+        let all_near = projected && self.tile.smooth && b.vertices.iter().all(|v| near_tile(v.pos));
+        match (warped, self.globe) {
+            (Some((rotations, crs)), _) => {
+                self.project_warped(stroke, b, rotations, crs, texture.scale_x != 0.0, all_near, scratch)
+            }
+            (None, Some(warp)) => self.project_globe(stroke, b, warp, scratch),
+            (None, None) => self.project_flat(stroke, b, scratch),
+        }
+        // In Mercator the extruded, translated vertices bound the whole strip.
+        // Keep the existing smooth-tile restriction for projected views.
+        if (!ctx.transform.is_projected() || all_near)
+            && outside_clip_padded(&scratch.screen, self.tile.clip, 1.0 + stroke.blur as f32 as f64)
+        {
+            return None;
+        }
+        let VertexScratch { points, starts, broken, along, along_anchors, dash_shift, .. } = scratch;
+        // Projected: the distance on the output, in pixels of the integer zoom like `linesofar * tileratio`.
+        let has_along = projected && texture.scale_x != 0.0;
+        let zoom_scale = || self.style.zoom_scale;
+        if has_along {
+            let scale = texture.scale_x / self.tileratio / dpr / zoom_scale();
+            edge_anchored_into(points, starts, scale, along, along_anchors);
+        }
+        // Dashes are measured along the offset line, longer or shorter than the line at its turns
+        // (`a_offset_distance`): the dash texture x to subtract per vertex. `offset / u_ratio` is the
+        // offset in tile units; projected, it is the offset in pixels of the integer zoom.
+        let has_dash_shift = texture.dash.is_some() && stroke.offset != 0.0;
+        if has_dash_shift {
+            let k = if has_along {
+                stroke.offset / self.tileratio / zoom_scale() * texture.scale_x
+            } else {
+                // GL JS scales tileSize by the overscale factor, so u_ratio
+                // uses the canonical tile width in screen pixels.
+                stroke.offset * EXTENT / ctx.tile_px(&self.tile.tf.tile) * texture.scale_x
+            };
+            offset_distances_into(b, !has_along, k, dash_shift);
+        }
+        // Projected: segments across a singularity of the projection are left out (see `bent`).
+        broken.clear();
+        if projected && !all_near {
+            let to_screen = |q| ctx.transform.world_to_screen((self.to_world)(q));
+            broken.extend(points.windows(2).map(|w| bent(to_screen, w[0].0, w[1].0, w[0].1, w[1].1, BENT_MIN)));
+        }
+        Some((has_along, has_dash_shift))
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project_gpu(
+        &self,
+        scratch: &mut VertexScratch,
+        f: &BucketFeature,
+        dash: Option<&Dash>,
+        b: LineSlice<'_>,
+        rotations: &mut impl FnMut() -> std::rc::Rc<RotationGrid>,
+        base: u32,
+        vertices: &mut [u32],
+        stride: usize,
+        indices: &mut [u32],
+    ) -> Option<()> {
+        let paint = self.style.paint(Some(f), &self.tile.tf.tile)?;
+        let texture = self.texture(f, paint.width, dash)?;
+        let stroke = Stroke::new(&paint, self.style.dpr);
+        if !stroke.fits_f32() || paint.width <= 0. {
+            return None;
+        }
+        let warped = self.globe.is_none().then_some((rotations, None::<std::iter::Empty<P>>));
+        let (along, shift) = self.prepare(scratch, &stroke, b, warped, &texture)?;
+        let repeats = if b.vertices.is_empty() { 0. } else { (b.linesofar(0) * texture.scale_x).floor() };
+        for (i, row) in vertices.chunks_exact_mut(stride).enumerate() {
+            row[..2].copy_from_slice(&scratch.screen[i].map(|v| (v as f32).to_bits()));
+            row[2] = 0; // The width and offset have already been applied before projection.
+            if stride > 4 {
+                let x = if along {
+                    scratch.along[scratch.point_of[i] as usize]
+                } else {
+                    b.linesofar(i) * texture.scale_x - repeats
+                };
+                row[3] = ((x - if shift { scratch.dash_shift[i] } else { 0. }) as f32).to_bits();
+                row[4] = 0;
+            }
+        }
+        for tri in indices.as_chunks_mut::<3>().0 {
+            let t = [0, 1, 2].map(|i| (tri[i] - base) as usize);
+            let broken = if scratch.broken.is_empty() {
+                false
+            } else {
+                let k = t.map(|i| scratch.point_of[i] as usize);
+                let lo = *k.iter().min().unwrap();
+                k.iter().any(|i| *i != lo) && scratch.broken[lo]
+            };
+            let outside = self.world_x.is_some_and(|[lo, hi]| {
+                let x = t.map(|i| scratch.extruded_x[i]);
+                x.iter().all(|v| *v < lo) || x.iter().all(|v| *v > hi)
+            });
+            if broken || outside || !t.iter().all(|&i| scratch.screen[i].iter().all(|v| v.is_finite())) {
+                tri.fill(base);
+            }
+        }
+        Some(())
     }
 
     /// `None` if the image of the feature's pattern is missing, or if its dashes have no length.

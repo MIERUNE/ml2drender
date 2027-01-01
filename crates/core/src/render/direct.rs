@@ -175,3 +175,57 @@ impl<V: Copy> TileCursor<V> {
         }
     }
 }
+
+/// Each output pixel selects one tile and a normalized coordinate within it.
+/// Use local coordinates to retain precision even at high zoom.
+#[cfg(feature = "gpu-prototype")]
+pub(crate) fn gpu_samples(
+    warp: &crate::reproject::Warp,
+    tiles: &[crate::tile::RenderTile],
+    bytes: &mut Vec<u8>,
+) -> Vec<[usize; 4]> {
+    let [w, h] = warp.size;
+    let mut clips = vec![[w, h, 0, 0]; tiles.len()];
+    let ids: Vec<_> = tiles.iter().enumerate().map(|(i, t)| (t.canonical, i)).collect();
+    let grid = DirectTiles::build(&ids, |i| *i);
+    let mut cursor = TileCursor::new();
+    let globe = warp.is_globe();
+    let mut samples = GpuSamples::new(bytes, warp);
+    for (i, p) in warp.pixel_world().enumerate() {
+        if let Some(hit) = world_unit(p, globe).and_then(|(x, y)| cursor.resolve(&grid, x, y, |_, v| v)) {
+            samples.set(i, hit.value, hit.uv(), &mut clips[hit.value]);
+        }
+    }
+    clips
+}
+
+/// Each texel stores a one-based picture index (zero for uncovered pixels) and packed UV.
+#[cfg(feature = "gpu-prototype")]
+pub(super) struct GpuSamples<'a> {
+    bytes: &'a mut [u8],
+    width: usize,
+}
+
+#[cfg(feature = "gpu-prototype")]
+impl<'a> GpuSamples<'a> {
+    pub(super) fn new(bytes: &'a mut Vec<u8>, warp: &crate::reproject::Warp) -> Self {
+        let [width, height] = warp.size;
+        let start = bytes.len();
+        bytes.resize(start + width * height * 8, 0);
+        Self { bytes: &mut bytes[start..], width }
+    }
+
+    pub(super) fn set(&mut self, i: usize, owner: usize, (u, v): (f32, f32), clip: &mut [usize; 4]) {
+        let (x, y) = (i % self.width, i / self.width);
+        let [l, t, r, b] = clip;
+        *l = (*l).min(x);
+        *t = (*t).min(y);
+        *r = (*r).max(x + 1);
+        *b = (*b).max(y + 1);
+        let pixel = &mut self.bytes[i * 8..][..8];
+        pixel[..4].copy_from_slice(&(owner as u32 + 1).to_le_bytes());
+        for (dst, c) in pixel[4..].as_chunks_mut::<2>().0.iter_mut().zip([u, v]) {
+            dst.copy_from_slice(&((c * 65535.).round() as u16).to_le_bytes());
+        }
+    }
+}

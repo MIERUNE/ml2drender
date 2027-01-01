@@ -257,7 +257,100 @@ const ANIMATIONS = {
   background: [[{ id: 'layer', type: 'background', paint: { 'background-color': '#f00' } }], {}, after(1000, { paint: ['background-color', '#00f'] })],
 } satisfies Record<string, [object[], object, (Step & { at: number; late?: boolean })[]]>;
 
+const geographic = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
+
 const tests = {
+  async projectedPictures() {
+    const stats = [];
+    for (const name of ['raster', 'image in perspective', 'hillshade', 'color relief'] as const) {
+      const [layer, data] = CASES[name];
+      const core = new Core(wasm, {
+        version: 8, projection: { type: 'globe' },
+        sources: { picture: data, parcel: { type: 'geojson', data: middle() } },
+        layers: [
+          { id: 'paper', type: 'background', paint: { 'background-color': '#202020' } },
+          { ...layer, id: 'picture', source: 'picture' },
+          { id: 'parcel', type: 'fill', source: 'parcel', paint: { 'fill-color': '#00ff00' } },
+        ],
+      }, view());
+      const e = await gpu();
+      for (const stage of ['mercator', 'transition', 'geographic', 'return']) {
+        if (stage === 'geographic') {
+          core.setProjectedView(geographic, [...toLngLat(0, 512), ...toLngLat(512, 0)], { ...view(), bearing: 25 });
+        } else core.setView({ ...view(), zoom: stage === 'transition' ? 11.6 : 12 });
+        core.provide(answer(NONE));
+        const cpu = core.render();
+        e.prepare(core.gpuFrame());
+        e.present();
+        const actual = await e.pixels();
+        // Count visible texture pixels away from the green parcel and plain background.
+        let shown = 0;
+        for (let i = 0; i < actual.length; i += 4) {
+          if (actual[i] !== 32 && actual[i] !== 0) shown++;
+        }
+        stats.push({ name, stage, shown, ...difference(actual, e, cpu), skipped: e.skipped });
+      }
+      core.free();
+      e.destroy();
+    }
+    return stats;
+  },
+
+  async projectedLayers() {
+    const camera: View = { center: [0, 60], zoom: 1, width: 384, height: 192 };
+    const feature = (id: number, type: string, coordinates: unknown) =>
+      ({ type: 'geojson', data: { type: 'Feature', id, properties: {}, geometry: { type, coordinates } } });
+    const doc = {
+      version: 8, projection: { type: 'globe' }, glyphs: '/{fontstack}/{range}',
+      sources: {
+        area: feature(1, 'Polygon', [[[-51, 43], [-8, 43], [-8, 75], [-51, 75], [-51, 43]]]),
+        path: feature(2, 'LineString', [[-58, 54], [40, 54], [40, 76]]),
+        spot: feature(3, 'Point', [0, 60]), title: feature(4, 'Point', [24, 69]),
+        picture: { type: 'raster', tiles: ['/photo/{z}/{x}/{y}'], maxzoom: 0 },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#102030' } },
+        { id: 'area', type: 'fill', source: 'area', paint: { 'fill-color': 'blue' } },
+        { id: 'image', type: 'raster', source: 'picture', paint: { 'raster-opacity': 0.25 } },
+        { id: 'road', type: 'line', source: 'path', paint: { 'line-color': 'lime', 'line-width': 5 } },
+        { id: 'spot', type: 'circle', source: 'spot', paint: { 'circle-color': 'red', 'circle-radius': 10, 'circle-pitch-scale': 'viewport' } },
+        { id: 'title', type: 'symbol', source: 'title', layout: { 'text-field': 'North', 'text-font': ['Shapes'],
+          'text-size': 13, 'icon-image': 'dot', 'icon-pitch-alignment': 'map', 'text-offset': [0, 1] },
+          paint: { 'text-color': 'white' } },
+      ],
+    };
+    const core = new Core(wasm, doc, camera);
+    const e = await gpu();
+    const stats = [];
+    for (const stage of ['globe', 'geographic', 'rotated', 'return']) {
+      const view = { ...camera, bearing: stage === 'rotated' ? 24 : 0, pixelRatio: stage === 'rotated' ? 2 : 1 };
+      if (stage === 'geographic' || stage === 'rotated') core.setProjectedView(geographic, [-60, 30, 60, 90], view);
+      else core.setView(view);
+      core.supply().provide(() => ({ width: 8, height: 8, rgba: new Uint8Array(256).fill(255) }));
+      const cpu = core.render();
+      e.prepare(core.gpuFrame());
+      e.present();
+      const data = await e.pixels();
+      let changed = 0, circle = 0, fill = 0, road = 0, text = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const [r, g, b] = [data[i]!, data[i + 1]!, data[i + 2]!];
+        if (r > 230 && g < 10) circle++;
+        if (b > 230 && r < 100) fill++;
+        if (g > 230 && r < 20) road++;
+        if (r > 200 && g > 200 && b > 200) text++;
+        const alpha = cpu.bytes[i + 3]! / 255;
+        if ([0, 1, 2, 3].some(k => Math.abs(data[i + k]! - cpu.bytes[i + k]! * (k === 3 ? 1 : alpha)) > 6)) changed++;
+      }
+      const probes = [[192, 96], [192, 104], [192, 109], [112, 96], [192, 115]];
+      const hits = probes.map(([x, y]) => [cpu.hits.at(x!, y!), e.hits(x!, y!)]);
+      stats.push({ stage, changed, circle, fill, road, text, hits, skipped: e.skipped, length: data.length });
+      cpu.hits.free();
+    }
+    core.free();
+    e.destroy();
+    return stats;
+  },
+
   /** Check reuse against a new renderer, including a write only received in a skipped frame. */
   async heatCache() {
     const line = (id: number, x: number) => ({ type: 'Feature', id, properties: {},

@@ -1275,6 +1275,21 @@ pub fn draw_direct_image(
     tex: &Texture,
     params: &RasterParams,
 ) -> bool {
+    let neutral = params.neutral_color();
+    image_samples(warp, corners, warp_params, tex, |i, u, v, lambda| {
+        let texel = tex.sample(u, v, params.mag, Filter::Linear, lambda);
+        dst.blend(i, params.shade(texel, neutral));
+    })
+}
+
+/// Both backends invert the same quad and choose the mip level from its local scale.
+fn image_samples(
+    warp: &crate::reproject::Warp,
+    corners: [P; 4],
+    warp_params: [f64; 3],
+    tex: &Texture,
+    mut sample: impl FnMut(usize, f32, f32, f32),
+) -> bool {
     let [tl, tr, br, bl] = corners;
     let [wx, wy, blend] = warp_params;
     let min_x = corners.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
@@ -1403,7 +1418,6 @@ pub fn draw_direct_image(
         }
     };
     let globe = warp.is_globe();
-    let neutral = params.neutral_color();
     let (tw, th) = tex.size();
     let (tw_f, th_f) = (tw as f64, th as f64);
     let mut prev: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
@@ -1431,7 +1445,7 @@ pub fn draw_direct_image(
         } else {
             next.clear();
         }
-        let row_base = y * dst.w + m;
+        let row_base = y * w + m;
         for col in 0..inner_w {
             let p = curr[col];
             if !(p[0].is_finite() && p[1].is_finite()) {
@@ -1491,8 +1505,7 @@ pub fn draw_direct_image(
                     }
                 }
             };
-            let texel = tex.sample(u as f32, v as f32, params.mag, Filter::Linear, lambda);
-            dst.blend(row_base + col, params.shade(texel, neutral));
+            sample(row_base + col, u as f32, v as f32, lambda);
             drawn = true;
         }
         std::mem::swap(&mut prev, &mut curr);

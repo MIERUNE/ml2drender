@@ -334,6 +334,26 @@ pub(crate) trait Shapes {
     /// Whether nothing shows outside the tile.
     const CLIPPED: bool = true;
     type Scratch: Default;
+    /// A projected camera changes the geometry itself, including clipping at the horizon.
+    fn project(self: &Rc<Self>, _layer: &Layer, ctx: &Ctx, tf: &TileFeatures, _clip: [usize; 4], out: &mut Projected) {
+        // Point instances (heatmap kernels). Circles use the sorted screen-space path.
+        debug_assert!(!Self::INDEXED && Self::STRIDE == 3);
+        let mut scratch = Self::Scratch::default();
+        let world = ctx.tile_to_world(&tf.tile);
+        for slot in 0..self.slots() {
+            let (base, mesh) = out.start();
+            let at = mesh.vertices.len();
+            self.add(slot, base, mesh, &mut scratch);
+            for row in mesh.vertices[at..].as_chunks_mut::<3>().0 {
+                let p = world([row[0], row[1]].map(|v| f32::from_bits(v) as f64));
+                if let Some(screen) = ctx.transform.on_map(p) {
+                    row[..2].copy_from_slice(&screen.map(|v| (v as f32).to_bits()));
+                } else {
+                    row[2] = 0;
+                }
+            }
+        }
+    }
     fn slots(&self) -> usize;
     fn feature(&self, slot: usize) -> &BucketFeature;
     fn log(&self) -> &ChangeLog<usize>;
@@ -341,6 +361,21 @@ pub(crate) trait Shapes {
     fn set_grid(_: &mut Self::Scratch, _: Grid) {}
     /// Append the triangles of `slot`, whose first vertex gets the index `base`.
     fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, scratch: &mut Self::Scratch);
+}
+
+/// A complete tile in device pixels. Slot ordering and paint channels stay the same.
+pub(crate) struct Projected {
+    mesh: Mesh,
+    starts: Vec<[u32; 2]>,
+    stride: usize,
+}
+
+impl Projected {
+    pub(crate) fn start(&mut self) -> (u32, &mut Mesh) {
+        let base = (self.mesh.vertices.len() / self.stride) as u32;
+        self.starts.push([base, self.mesh.indices.len() as u32]);
+        (base, &mut self.mesh)
+    }
 }
 
 /// The slots of the features with the given `feature-state` keys.
@@ -429,6 +464,7 @@ impl Layout {
 /// What the consumer holds of one tile. The geometry itself stays with the GPU.
 #[derive(Clone)]
 pub(crate) struct HeldTile {
+    pub(crate) projected: bool,
     pub(crate) kind: &'static str,
     pub(crate) grid: Grid,
     pub(crate) revision: Revision,
@@ -954,8 +990,10 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             continue;
         }
         let Some(shapes) = bucket(tf) else { continue };
-        let shapes = &*shapes;
-        let held = held(tf.tile);
+        let projected = ctx.transform.is_projected();
+        let held = held(tf.tile).filter(|h| !projected && !h.projected);
+        let source = shapes;
+        let shapes = &*source;
         let changed = match held.map(|h| shapes.log().since(h.revision)) {
             Some(Changes::Unchanged) => Some(Vec::new()),
             Some(Changes::Updated(slots)) => Some(slots),
@@ -976,8 +1014,24 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             None => replaced(shapes, &mut scratch, held, 0..count)
                 .filter(|new| matches!(new, Geometry::Slots(slots, _) if slots.len() <= count / 4)),
         });
-        let editable = shared.editable.get();
-        let geometry = slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable, editable));
+        let editable = !projected && shared.editable.get();
+        let stride = if projected && S::KIND == "fill" && layer.paint_properties().is_set(Paint::FillPattern) {
+            5
+        } else {
+            S::STRIDE
+        };
+        let geometry = if projected {
+            let mut out = Projected { mesh: Mesh::default(), starts: Vec::with_capacity(count + 1), stride };
+            source.project(layer, ctx, tf, clip, &mut out);
+            out.start();
+            debug_assert_eq!(out.starts.len(), count + 1);
+            if out.mesh.vertices.is_empty() {
+                continue;
+            }
+            Geometry::All(out.mesh, vec![0; count], Layout::new(out.starts, S::INDEXED, false))
+        } else {
+            slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable, editable))
+        };
         let known = comparable.zip(changed.as_deref());
         let mut shades = Vec::with_capacity(painters.len());
         let mut hits = changed.clone();
@@ -994,12 +1048,12 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             shades.push((inputs, new, painter.channel.is_color()));
         }
         let shift = ctx.translate(layer, S::LAYER, &tf.tile);
-        let (turn, to_screen) = placement(ctx, &tf.tile, shift);
+        let (turn, to_screen) = if projected { ([1., 0.], [1., 1., 0., 0.]) } else { placement(ctx, &tf.tile, shift) };
         out.push(TileShapes {
             kind: S::KIND,
             grid,
             globe: ctx.globe.map(|globe| globe.numbers(&tf.tile, shift)),
-            stride: S::STRIDE,
+            stride,
             indexed: S::INDEXED,
             editable,
             tile: tf.tile,

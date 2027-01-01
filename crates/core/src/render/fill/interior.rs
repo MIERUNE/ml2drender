@@ -364,7 +364,17 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
         let size = painter.fill.paint.pattern_size();
         update_vary(&mut scratch.vary, tile.pattern.as_ref(), size, screen, screen);
         let shape = FillShape { edge: true, ..shape };
-        draw_triangles(painter, tile, &shape, screen, Some(triangles), &mut caches.triangles, scratch);
+        draw_triangles(
+            painter.is_projected,
+            size.is_some(),
+            tile,
+            &shape,
+            screen,
+            Some(triangles),
+            &mut caches.triangles,
+            scratch,
+            |p, v| painter.triangle(p, v),
+        );
     } else {
         let active_screen = if globe_outline.is_some() {
             extend_screen(screen, ctx.transform, &points[ring_count..], &tile.to_world, |p| tile.to_screen(p));
@@ -376,10 +386,22 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
         let varying = if edge { active_screen } else { points };
         let size = painter.fill.paint.pattern_size();
         update_vary(&mut scratch.vary, tile.pattern.as_ref(), size, varying, active_screen);
-        draw_triangles(painter, tile, &shape, active_screen, edge_tris, &mut caches.triangles, scratch);
+        draw_triangles(
+            painter.is_projected,
+            size.is_some(),
+            tile,
+            &shape,
+            active_screen,
+            edge_tris,
+            &mut caches.triangles,
+            scratch,
+            |p, v| painter.triangle(p, v),
+        );
     }
     if let Some(warp) = ctx.transform.warp().filter(|w| w.is_globe()) {
-        draw_globe_poles(painter, warp, tile, &shape, &caches.triangles, scratch);
+        draw_globe_poles(painter.fill.paint.pattern_size(), warp, tile, &shape, &caches.triangles, scratch, |p, v| {
+            painter.triangle(p, v)
+        });
     }
 }
 
@@ -428,18 +450,19 @@ fn fill_opaque_run(
 
 /// Draw an interior triangle by triangle.
 #[allow(clippy::too_many_arguments)]
-fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
-    painter: &mut FillPainter,
+pub(super) fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
+    is_projected: bool,
+    patterned: bool,
     tile: &FillTile<F>,
     shape: &FillShape,
     active_screen: &[[f64; 2]],
     edge_tris: Option<&[u32]>,
     triangles_buf: &mut Vec<u32>,
     scratch: &mut FillScratch,
+    mut triangle: impl FnMut([[f64; 2]; 3], [[f32; 2]; 3]),
 ) {
     let FillShape { polygon, points, ring_lens, smooth, edge } = *shape;
     let (rings, projection) = (shape.rings(), &tile.projection);
-    let patterned = matches!(painter.fill.paint, FillPaint::Pattern { .. });
     let to_screen = |p| tile.to_screen(p);
     // The rings' own triangles serve every camera of the CRS.
     let ring_crs: Vec<[f64; 2]> = if rings && polygon.triangles.get().is_none() {
@@ -459,11 +482,8 @@ fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
         ),
     };
     let clip_z0 = projection.clip_tris.filter(|_| !edge && !rings);
-    let check_bent = painter.is_projected
-        && !edge
-        && !rings
-        && !smooth
-        && (!projection.pure_globe_untranslated || clip_z0.is_some());
+    let check_bent =
+        is_projected && !edge && !rings && !smooth && (!projection.pure_globe_untranslated || clip_z0.is_some());
     if check_bent {
         scratch.checked.reset(triangles.len());
     }
@@ -492,7 +512,7 @@ fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
                         if (0..3).any(|i| bent(to_screen, ct[i], ct[(i + 1) % 3], cp[i], cp[(i + 1) % 3], BENT_MIN)) {
                             continue;
                         }
-                        painter.triangle(cp, [clipped[0].1, clipped[k].1, clipped[k + 1].1]);
+                        triangle(cp, [clipped[0].1, clipped[k].1, clipped[k + 1].1]);
                     }
                 }
                 continue;
@@ -506,19 +526,20 @@ fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
                 continue;
             }
         }
-        painter.triangle(p, v);
+        triangle(p, v);
     }
 }
 
 /// On a globe, extend fill polygons bordering Mercator's north/south edge to the pole
 /// (mirroring MapLibre GL JS's `Subdivider::_fillPoles`).
-fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
-    painter: &mut FillPainter,
+pub(super) fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
+    pattern_size: Option<[f32; 2]>,
     warp: &Warp,
     tile: &FillTile<F>,
     shape: &FillShape,
     triangles_buf: &[u32],
     scratch: &mut FillScratch,
+    mut triangle: impl FnMut([[f64; 2]; 3], [[f32; 2]; 3]),
 ) {
     let (FillShape { polygon, points, .. }, canonical) = (*shape, tile.tf.tile.canonical);
     let north = (canonical.y == 0).then(|| warp.north_pole()).flatten();
@@ -526,7 +547,7 @@ fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
     if north.is_none() && south.is_none() {
         return;
     }
-    let pattern = tile.pattern.as_ref().zip(painter.fill.paint.pattern_size());
+    let pattern = tile.pattern.as_ref().zip(pattern_size);
     let tile_tris = &triangles_buf[polygon.triangles.get().cloned().unwrap_or(0..0)];
     // Triangles around a vertex share it, so project each vertex once.
     scratch.pole_screen.clear();
@@ -568,7 +589,7 @@ fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
                         Some((tp, sz)) => [tp.pos(sz, a, sa), tp.pos(sz, b, sb), tp.pos(sz, a, pole)],
                         None => [[0.0; 2]; 3],
                     };
-                    painter.triangle(p, v);
+                    triangle(p, v);
                 }
             }
         }
