@@ -43,6 +43,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Layer edit render coverage](layer-edits.md)
 - [Live layer, source and image render tests](live-layer-edits.md)
 - [Inline style replacement](set-style.md)
+- [Static map CPU time through PNG encoding](static-request.md)
 - [Memory budgets for compiled Wasm styles](style-cache.md)
 - [Overlapping glyph requests with slow tiles](glyph-waterfall.md)
 - [Caches for short-lived renderers on random city tiles](short-lived-caches.md)
