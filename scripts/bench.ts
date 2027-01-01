@@ -202,6 +202,30 @@ const styles: Record<string, object> = {
     sources: {data: {...geojson([{type: 'Feature', properties: {}, geometry: {type: 'Polygon', coordinates: [comb]}}]), tolerance: 0}},
     layers: [{id: 'comb', type: 'fill', source: 'data', paint: {'fill-antialias': false, 'fill-color': '#557799'}}],
   },
+  // Keep the turns and force tessellation even at DPR 1.
+  wideLines: {
+    version: 8,
+    sources: {data: {...geojson(Array.from({length: 600}, (_, i) => {
+      const [x, y] = point(i, 32, 0.0012);
+      const coordinates = Array.from({length: 24}, (_, j) => [x + j * 0.00004, y + 0.00007 * Math.sin(1.7 * j)]);
+      return {type: 'Feature', properties: {}, geometry: {type: 'LineString', coordinates}};
+    })), tolerance: 0}},
+    layers: [{id: 'wide', type: 'line', source: 'data', paint: {'line-width': 10, 'line-color': '#335577'}}],
+  },
+  // Concave hexagons exercise ring intersection checks instead of the convex shortcut.
+  smallRings: {
+    version: 8,
+    sources: {data: {...geojson(Array.from({length: 3000}, (_, i) => {
+      const [x, y] = point(i, 64, 0.00062);
+      const ring = Array.from({length: 6}, (_, j) => {
+        const a = j * Math.PI / 3, r = j % 2 ? 0.00009 : 0.00026;
+        return [x + Math.cos(a) * r, y + Math.sin(a) * r * 0.6];
+      });
+      ring.push(ring[0]);
+      return {type: 'Feature', properties: {}, geometry: {type: 'Polygon', coordinates: [ring]}};
+    })), tolerance: 0}},
+    layers: [{id: 'rings', type: 'fill', source: 'data', paint: {'fill-color': '#335577', 'fill-antialias': false}}],
+  },
   lines: lines(8),
   lines32: lines(32),
   // Several anchors per path. Keep every vertex so the cost of retaining a road
@@ -369,6 +393,8 @@ const cases: Case[] = tileGrids ? [
   {name: 'raster Conus Albers, margin 128', style: 'satellite', crs: crs('EPSG:5070'), view: {center: tile(12, 758.5, 1608.5), zoom: 11.4, width: 128, height: 128, pixelRatio: 2, margin: 128}},
   {name: 'raster', style: 'satellite', view: {center: terrain, zoom: 13.5, bearing: 17, width: 512, height: 512, pixelRatio: 2}},
   {name: 'bright fills z14, half covered', style: 'halfCovered', view: {center: berlin, zoom: 14, width: 1024, height: 1024}},
+  {name: 'GeoJSON wide lines', style: 'wideLines', view: {center: berlin, zoom: 14, width: 512, height: 512}},
+  {name: 'GeoJSON small concave rings', style: 'smallRings', view: {center: berlin, zoom: 14, width: 512, height: 512}},
   {name: 'GeoJSON comb fill', style: 'comb', view: {center: [0, 0], zoom: 1, width: 1024, height: 1024}},
   {name: 'GeoJSON lines, 8 layers', style: 'lines', view: {center: berlin, zoom: 14, width: 512, height: 512, pixelRatio: 2}},
   {name: 'GeoJSON repeated line labels', style: 'lineLabels', view: {center: [0, 0], zoom: 0, width: 512, height: 512}},
