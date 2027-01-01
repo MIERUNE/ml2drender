@@ -91,6 +91,11 @@ pub(in crate::render::dem) fn draw_direct<'a>(
     let mut cursor = TileCursor::<&'a Dem>::new();
     #[cfg(simd)]
     let k_simd = crate::render::x4::K::new();
+    #[cfg(simd)]
+    let (bias_cr, mask255_cr, layer_v_cr) = {
+        use crate::render::v128::*;
+        (f32x4_splat(hoist(0.5_f32.next_down())), i32x4_splat(hoist(255)), u32x4_splat(dst.layer as u32))
+    };
     for row in 0..inner_h {
         let y = m + row;
         warp.fill_inner_world_row(y, &mut row_world);
@@ -116,10 +121,16 @@ pub(in crate::render::dem) fn draw_direct<'a>(
             let f = f32x4_splat;
             let mut last = 0usize;
             while col + 4 <= inner_w {
+                let i = row_base + col;
+                let keep = if dst.cull { u32x4_le(x4::occlusion4(dst, i), layer_v_cr) } else { k_simd.all_ones };
+                if !v128_any_true(keep) {
+                    col += 4;
+                    continue;
+                }
                 let mut ok = true;
                 let mut shared: Option<(TileId, &Dem)> = None;
-                let mut su = [0.0f32; 4];
-                let mut sv = [0.0f32; 4];
+                let mut tx = [0.0f32; 4];
+                let mut ty = [0.0f32; 4];
                 for j in 0..4 {
                     let Some((mx, my)) = world_unit(row_world[col + j], globe) else {
                         ok = false;
@@ -139,30 +150,31 @@ pub(in crate::render::dem) fn draw_direct<'a>(
                         shared = Some((hit.id, dem));
                     }
                     let (u, v) = hit.uv();
-                    let inv_stride = 1.0 / dem.stride as f32;
                     let dim = dem.dim as f32;
-                    su[j] = (u * dim + 2.0) * inv_stride;
-                    sv[j] = (v * dim + 2.0) * inv_stride;
+                    tx[j] = u * dim + 2.0;
+                    ty[j] = v * dim + 2.0;
                 }
                 if ok && let Some((_, dem)) = shared {
-                    let px = x4::sample_pixels_raw::<3>(
+                    let px = x4::sample_texels_raw::<3>(
                         (&dem.data, dem.stride, dem.stride, ramp.filter),
-                        f32x4(su[0], su[1], su[2], su[3]),
-                        f32x4(sv[0], sv[1], sv[2], sv[3]),
+                        f32x4(tx[0], tx[1], tx[2], tx[3]),
+                        f32x4(ty[0], ty[1], ty[2], ty[3]),
                         &k_simd,
                     );
                     let u = dem.unpack;
                     let part = |i: usize| f32x4_mul(px[i], f(u[i]));
                     let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
-                    let s = ramp.shade_el4::<false>(el, &mut last, &k_simd);
-                    let i = row_base + col;
-                    if let Some(px) = s.uniform
-                        && (!dst.cull
-                            || u32x4_all_true(u32x4_le(x4::occlusion4(dst, i), u32x4_splat(dst.layer as u32))))
-                    {
-                        dst.px[i..i + 4].fill(px);
+                    if ramp.simd.all_opaque && (!dst.cull || u32x4_all_true(keep)) {
+                        ramp.store_opaque_el4(dst, i, el, &mut last, bias_cr, &k_simd);
                     } else {
-                        x4::blend_row4(dst, i, s.c);
+                        let s = ramp.shade_el4::<false>(el, &mut last, &k_simd);
+                        if let Some(px) = s.uniform
+                            && (!dst.cull || u32x4_all_true(keep))
+                        {
+                            dst.px[i..i + 4].fill(px);
+                        } else {
+                            x4::blend_unit4(dst, i, s.c, keep, k_simd.one, k_simd.f255, bias_cr, mask255_cr);
+                        }
                     }
                     col += 4;
                     continue;

@@ -121,14 +121,21 @@ pub(in crate::render::dem) fn draw_direct<'a>(
     // No DEM covers a polar cap. Stretching the slopes of Mercator's last row over it would turn the
     // cliff where the data ends into a dark disc.
     let flat = params.shade([0.0; 2]);
-    let mut cursor = TileCursor::<(&'a Texture, f32, f32)>::new();
-    let load_slope = |id: TileId, dem: &'a DemTile| -> (&'a Texture, f32, f32) {
+    type SlopeTile<'t> = (&'t Texture, &'t crate::image::Level, crate::image::Filter, f32, f32);
+    let mut cursor = TileCursor::<SlopeTile<'a>>::new();
+    let load_slope = |id: TileId, dem: &'a DemTile| -> SlopeTile<'a> {
         let tex = dem.slopes(id.z as f64, false);
+        let (lvl, filter) = tex.level(params.filter, params.filter, 0.0);
         let sw = (dem.dim() + 2) as f32;
-        (tex, (sw - 2.0) / sw, 1.0 / sw)
+        (tex, lvl, filter, (sw - 2.0) / sw, 1.0 / sw)
     };
     #[cfg(simd)]
     let simd_std = Some((simd::Standard::new(params, None, 1.0, 1.0), crate::render::x4::K::new()));
+    #[cfg(simd)]
+    let (bias_h, mask255_h, layer_v_h) = {
+        use crate::render::v128::*;
+        (f32x4_splat(hoist(0.5_f32.next_down())), i32x4_splat(hoist(255)), u32x4_splat(dst.layer as u32))
+    };
     let local_turn = |row: usize,
                       col: usize,
                       p: [f64; 2],
@@ -178,7 +185,7 @@ pub(in crate::render::dem) fn draw_direct<'a>(
         }
         let row_base = y * dst.w + m;
         let mut col = 0usize;
-        let blend_scalar = |dst: &mut Target, cursor: &mut TileCursor<(&'a Texture, f32, f32)>, c_idx: usize| {
+        let blend_scalar = |dst: &mut Target, cursor: &mut TileCursor<SlopeTile<'a>>, c_idx: usize| {
             if !dst.visible(row_base + c_idx) {
                 return;
             }
@@ -189,7 +196,7 @@ pub(in crate::render::dem) fn draw_direct<'a>(
                 dst.blend(row_base + c_idx, flat);
                 return;
             }
-            let (tex, a, b) = hit.value;
+            let (tex, _, _, a, b) = hit.value;
             let (u, v) = hit.uv();
             let px = tex.sample(u * a + b, v * a + b, params.filter, params.filter, 0.0);
             let inv_scale = 8.0 / mercator_cos_lat_with(cos_lut, my);
@@ -204,10 +211,17 @@ pub(in crate::render::dem) fn draw_direct<'a>(
         if let Some((ref s4, ref k)) = simd_std {
             use crate::render::v128::*;
             while col + 4 <= inner_w {
+                let i = row_base + col;
+                let keep =
+                    if dst.cull { u32x4_le(crate::render::x4::occlusion4(dst, i), layer_v_h) } else { k.all_ones };
+                if !v128_any_true(keep) {
+                    col += 4;
+                    continue;
+                }
                 let mut ok = true;
-                let mut shared: Option<(TileId, &'a Texture)> = None;
-                let mut tp0 = [0.0f32; 4];
-                let mut tp1 = [0.0f32; 4];
+                let mut shared: Option<(TileId, &'a crate::image::Level, crate::image::Filter)> = None;
+                let mut tx = [0.0f32; 4];
+                let mut ty = [0.0f32; 4];
                 let mut inv = [0.0f32; 4];
                 for j in 0..4 {
                     let p = curr[col + j];
@@ -219,21 +233,23 @@ pub(in crate::render::dem) fn draw_direct<'a>(
                         ok = false;
                         break;
                     };
-                    let (tex, a, b) = hit.value;
-                    if let Some((id, _)) = shared {
+                    let (_, lvl, filter, a, b) = hit.value;
+                    if let Some((id, _, _)) = shared {
                         if id != hit.id {
                             ok = false;
                             break;
                         }
                     } else {
-                        shared = Some((hit.id, tex));
+                        shared = Some((hit.id, lvl, filter));
                     }
                     let (u, v) = hit.uv();
-                    tp0[j] = u * a + b;
-                    tp1[j] = v * a + b;
+                    let w = lvl.w as f32;
+                    let h = lvl.h as f32;
+                    tx[j] = (u * a + b) * w;
+                    ty[j] = (v * a + b) * h;
                     inv[j] = 8.0 / mercator_cos_lat_with(cos_lut, my);
                 }
-                if ok && let Some((_, tex)) = shared {
+                if ok && let Some((_, lvl, filter)) = shared {
                     let rot = local_vp.then(|| {
                         let mut ct = [0.0f32; 4];
                         let mut st = [0.0f32; 4];
@@ -244,15 +260,20 @@ pub(in crate::render::dem) fn draw_direct<'a>(
                         }
                         (f32x4(ct[0], ct[1], ct[2], ct[3]), f32x4(st[0], st[1], st[2], st[3]))
                     });
-                    let c = s4.shade_direct(
-                        tex,
-                        f32x4(tp0[0], tp0[1], tp0[2], tp0[3]),
-                        f32x4(tp1[0], tp1[1], tp1[2], tp1[3]),
+                    s4.blend_direct(
+                        lvl,
+                        filter,
+                        f32x4(tx[0], tx[1], tx[2], tx[3]),
+                        f32x4(ty[0], ty[1], ty[2], ty[3]),
                         f32x4(inv[0], inv[1], inv[2], inv[3]),
                         rot,
+                        dst,
+                        i,
+                        keep,
+                        bias_h,
+                        mask255_h,
                         k,
                     );
-                    crate::render::x4::blend_row4(dst, row_base + col, c);
                     col += 4;
                     continue;
                 }

@@ -109,11 +109,13 @@ The standard build skips `fill-extrusion` layers. Unknown layer types are skippe
 
 Errors are `Ml2drenderError`: a `style` that is not a JSON object with a `layers` array, and invalid or out-of-range arguments, throw `.invalidArgument(message)` (the JavaScript packages' `TypeError` and `RangeError`); rendering errors throw `.renderFailed(message)`; the default loader throws `.httpStatus(status, url:)`. A panic of the core becomes `.renderFailed` instead of ending the app. The C ABI under the package (`Ml2drenderFFI`, `include/ml2drender.h`) is not a public API.
 
-In a projected CRS, vector layers are drawn with projected vertices; raster, hillshade and color-relief are rendered in Web Mercator and warped:
+`Crs.epsg(_:tileMatrixSet:)` takes an integer and returns a CRS named e.g. `EPSG:32654`. `Crs.epsgCodes` lists the available codes. A missing code throws `Ml2drenderError.invalidArgument`. The offline catalog uses the [EPSG Geodetic Parameter Dataset](https://epsg.org/terms-of-use.html) v13.108, © IOGP. The renderer uses east, north coordinates without datum transformations.
+
+In a projected CRS, the renderer projects vector vertices directly and warps raster, hillshade and color-relief layers from Web Mercator.
 
 ```swift
-// utm54n: PROJJSON of EPSG:32654, as Data
-let utm = try renderer.projected(Crs(projjson: utm54n, tileMatrixSet: .quad(originX: -2_000_000, originY: 6_000_000, extentAtZoom0: 4_000_000)))
+let grid = TileMatrixSet.quad(originX: -2_000_000, originY: 6_000_000, extentAtZoom0: 4_000_000)
+let utm = try renderer.projected(.epsg(32654, tileMatrixSet: grid))
 
 // a box in CRS units
 var image = try await utm.render(ProjectedBox(minX: 300_000, minY: 3_900_000, maxX: 500_000, maxY: 4_100_000, size: 512))

@@ -11,6 +11,8 @@ mod build;
 #[cfg(feature = "cpu-extrusion")]
 mod buildings;
 mod cpu;
+#[cfg(all(test, feature = "cpu-extrusion"))]
+pub(super) use buildings::ROOF_HEIGHTS;
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
 #[cfg(feature = "gpu-prototype")]

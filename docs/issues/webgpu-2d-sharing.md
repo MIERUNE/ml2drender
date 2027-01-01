@@ -27,9 +27,11 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 
 ### 1. `fill-extrusion` roofs, lighting, and property evaluation
 
-Both renderers use cached `FillBucket` footprints and parse roof names with [`RoofShape`](../../crates/core/src/render/fill/buildings.rs). WebGPU retains the enum in its building styles, avoiding an owned string for every pitched roof. Its mesh builder preserves changes of pitch for gambrel, half-hipped and mansard roofs. The CPU renderer uses its gabled and hipped profiles for those styles.
+Both renderers use cached `FillBucket` footprints and parse roof names with [`RoofShape`](../../crates/core/src/render/fill/buildings.rs). [Roof geometry](../../crates/core/src/render/roof.rs) splits footprint triangles at creases and finds the matching intersections along the walls. The CPU processes corners in screen order. WebGPU starts with the closing edge so that its triangle fans retain their diagonals.
 
-A typical map runs one backend. Keep projected geometry, culling and invalidation local to that backend. For example, the CPU needs heights and normals for orthographic shading while WebGPU can retain wall instances across pans. Measure each path separately. The comparison demo is useful for checking style interpretation, but does not justify a second runtime cache.
+The profile still determines the creases and heights. WebGPU models the extra changes of pitch on gambrel, half-hipped and mansard roofs. The CPU approximates those shapes with its gabled and hipped profiles. The two renderers also infer different rises when the style omits the roof height.
+
+[Lighting](../../crates/core/src/render/light.rs) converts azimuth and polar angle to a light vector and evaluates the wall and ground occlusion settings in metres. CPU shadow sweeps limit the polar angle to 88 degrees. WebGPU uses the full angle and disables shadows at or below the horizon. Each backend retains its projection, shading and cache policy. A CPU frame needs projected heights and normals, while WebGPU can keep wall instances across pans. Sharing the geometry calculations requires no second runtime cache.
 
 ### 2. Frame-level layer dispatch and feature-index wiring
 

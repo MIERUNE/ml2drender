@@ -20,6 +20,20 @@ pub fn projected(method: &str, ellipsoid: &str, params: &[(&str, f64)]) -> Strin
     )
 }
 
+/// Guam 1963 / Guam SPCS (EPSG:3993), without a datum shift.
+pub fn guam() -> String {
+    projected(
+        "Guam Projection",
+        r#""semi_major_axis":6378206.4,"semi_minor_axis":6356583.8"#,
+        &[
+            ("Latitude of natural origin", 13.4724663527778),
+            ("Longitude of natural origin", 144.748750705556),
+            ("False easting", 50000.),
+            ("False northing", 50000.),
+        ],
+    )
+}
+
 /// Himawari's full disk.
 pub fn himawari() -> String {
     projected(

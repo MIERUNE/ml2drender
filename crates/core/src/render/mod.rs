@@ -32,6 +32,8 @@ mod pattern;
 mod point_bucket;
 pub mod raster;
 pub mod raster_layer;
+#[cfg(feature = "cpu-extrusion")]
+mod roof;
 mod rounded;
 #[cfg(simd)]
 mod simd;
@@ -1166,8 +1168,7 @@ mod tests {
                 input.into_iter(),
                 Split::Even(PROJECTED_SEGMENT),
                 tol,
-                (0., 0.),
-                Some(&bound),
+                densify::DensifyBounds { ortho: Some(&bound), ..Default::default() },
                 project,
             );
             assert_eq!(path, input);
@@ -1183,8 +1184,7 @@ mod tests {
                 input.into_iter(),
                 Split::Even(PROJECTED_SEGMENT),
                 tol,
-                (0., 0.),
-                Some(&bound),
+                densify::DensifyBounds { ortho: Some(&bound), ..Default::default() },
                 project,
             );
             assert_eq!(path, expected);
@@ -1225,8 +1225,7 @@ mod tests {
                 input.into_iter(),
                 Split::Even(PROJECTED_SEGMENT),
                 tol,
-                (0., 0.),
-                Some(&bound),
+                densify::DensifyBounds { ortho: Some(&bound), ..Default::default() },
                 project,
             );
             assert_eq!(path, expected);
@@ -1320,8 +1319,7 @@ mod tests {
                         input.into_iter(),
                         Split::Even(PROJECTED_SEGMENT),
                         tol,
-                        (0., 0.),
-                        Some(&bound),
+                        densify::DensifyBounds { ortho: Some(&bound), ..Default::default() },
                         project,
                     );
                     assert_eq!(path, expected, "{lon} {lat} z{z} row {j}");
@@ -1619,9 +1617,35 @@ mod tests {
     fn projected_paths_append_without_joining_at_the_map_edge() {
         let project = |p: [f64; 2]| if p[0] > 1.0 { [f64::NAN; 2] } else { p };
         let mut out = vec![[-5.0, 0.0]];
-        densify_into(&mut out, std::iter::empty(), Split::Even(2.0), 0.1, (0.0, 0.0), None, project);
-        densify_into(&mut out, [[0.0, 0.0], [2.0, 0.0]].into_iter(), Split::Even(2.0), 0.1, (0.0, 0.0), None, project);
+        densify_into(&mut out, std::iter::empty(), Split::Even(2.0), 0.1, Default::default(), project);
+        densify_into(
+            &mut out,
+            [[0.0, 0.0], [2.0, 0.0]].into_iter(),
+            Split::Even(2.0),
+            0.1,
+            Default::default(),
+            project,
+        );
         assert_eq!(out, [[-5.0, 0.0], [0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+    }
+
+    #[test]
+    fn densify_grid_bounded_visible_y_skips_hidden_hemisphere_work() {
+        let calls = std::cell::Cell::new(0usize);
+        let project = |p: [f64; 2]| {
+            calls.set(calls.get() + 1);
+            if p[1] > 400.0 { [f64::NAN; 2] } else { p }
+        };
+        let hidden = [[0.0, 500.0], [1000.0, 800.0], [2000.0, 600.0]];
+        let out = densify_grid_bounded(&hidden, 64.0, 1.0, (0.0, 0.0), Some([f64::NEG_INFINITY, 400.0]), project);
+        assert_eq!(out, hidden);
+        assert_eq!(calls.get(), 0);
+
+        let crossing = [[0.0, 100.0], [256.0, 600.0], [512.0, 700.0], [768.0, 200.0]];
+        let reference = densify_grid_bounded(&crossing, 64.0, 1.0, (0.0, 0.0), None, project);
+        let fast = densify_grid_bounded(&crossing, 64.0, 1.0, (0.0, 0.0), Some([f64::NEG_INFINITY, 400.0]), project);
+        let visible_pts = |pts: &[[f64; 2]]| pts.iter().copied().filter(|p| p[1] <= 400.0).collect::<Vec<_>>();
+        assert_eq!(visible_pts(&fast), visible_pts(&reference));
     }
 
     #[test]

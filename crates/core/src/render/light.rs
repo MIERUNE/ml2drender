@@ -1,9 +1,9 @@
 //! Style values before choosing a coordinate system or shading a surface.
 use super::Value;
 #[cfg(feature = "cpu-extrusion")]
-use super::{Ctx, num, opaque_rgb};
+use super::{Ctx, Layer, dummy_tile, num, opaque_rgb};
 #[cfg(feature = "cpu-extrusion")]
-use crate::expression::style::{Light, RootProperties};
+use crate::expression::style::{Light, Paint, RootProperties};
 
 /// Radius, clockwise azimuth from north or viewport up, and polar angle from vertical. Both angles are in degrees.
 pub(super) const DEFAULT_POSITION: [f64; 3] = [1.15, 210., 30.];
@@ -13,6 +13,61 @@ pub(super) fn position(value: Option<&Value>) -> [f64; 3] {
         Some(Value::NumberArray(p)) if p.len() == 3 => [p[0], p[1], p[2]],
         Some(Value::Array(p)) if p.len() == 3 => std::array::from_fn(|i| p[i].as_f64().unwrap_or(DEFAULT_POSITION[i])),
         _ => DEFAULT_POSITION,
+    }
+}
+
+/// Unit horizontal bearing towards the light and the polar angle from vertical.
+/// Both screen and map coordinates have positive Y pointing down.
+#[cfg(feature = "cpu-extrusion")]
+pub(super) struct SunDirection {
+    pub(super) towards: [f64; 2],
+    polar: f64,
+}
+
+#[cfg(feature = "cpu-extrusion")]
+impl SunDirection {
+    pub(super) fn new(azimuth: f64, polar: f64) -> Self {
+        let (sin, cos) = azimuth.sin_cos();
+        Self { towards: [sin, -cos], polar }
+    }
+
+    pub(super) fn vector(&self, radius: f64) -> [f64; 3] {
+        let (sin, cos) = self.polar.sin_cos();
+        let [x, y] = self.towards;
+        [radius * x * sin, radius * y * sin, radius * cos]
+    }
+}
+
+/// Layer-wide occlusion settings. Keep the radius in metres until projection.
+#[cfg(feature = "cpu-extrusion")]
+pub(super) struct Occlusion {
+    pub(super) intensity: f64,
+    pub(super) radius: f64,
+}
+
+#[cfg(feature = "cpu-extrusion")]
+impl Occlusion {
+    fn eval(layer: &Layer, ctx: &Ctx, intensity: Paint, radius: Paint) -> Self {
+        let value = |key| num(&ctx.paint(layer, key, None, &dummy_tile()));
+        Self { intensity: value(intensity).clamp(0., 1.), radius: value(radius).max(0.) }
+    }
+
+    pub(super) fn ground(layer: &Layer, ctx: &Ctx) -> Self {
+        Self::eval(
+            layer,
+            ctx,
+            Paint::FillExtrusionAmbientOcclusionGroundIntensity,
+            Paint::FillExtrusionAmbientOcclusionGroundRadius,
+        )
+    }
+
+    pub(super) fn walls(layer: &Layer, ctx: &Ctx) -> Self {
+        Self::eval(
+            layer,
+            ctx,
+            Paint::FillExtrusionAmbientOcclusionWallIntensity,
+            Paint::FillExtrusionAmbientOcclusionWallRadius,
+        )
     }
 }
 
@@ -92,6 +147,37 @@ mod tests {
     use crate::style::Style;
     use crate::tile::Transform;
     use serde_json::json;
+
+    #[test]
+    fn light_bearing_is_clockwise_and_radius_scales_all_components() {
+        let vertical = SunDirection::new(0., 0.);
+        assert_eq!(vertical.towards, [0., -1.]);
+        assert_eq!(vertical.vector(2.), [0., 0., 2.]);
+        let east = SunDirection::new(90_f64.to_radians(), 30_f64.to_radians());
+        let [x, y, z] = east.vector(2.);
+        assert!((x - 1.).abs() < 1e-12 && y.abs() < 1e-12 && (z - 3_f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn walls_and_ground_keep_separate_occlusion_settings() {
+        let style = Style::parse(json!({
+            "version": 8, "sources": {"s":{"type":"vector","tiles":["tiles/{z}/{x}/{y}"]}},
+            "layers": [{"id":"homes","type":"fill-extrusion","source":"s","source-layer":"homes",
+                "paint":{
+                    "fill-extrusion-ambient-occlusion-wall-intensity":0.75,
+                    "fill-extrusion-ambient-occlusion-wall-radius":24,
+                    "fill-extrusion-ambient-occlusion-ground-intensity":0.25,
+                    "fill-extrusion-ambient-occlusion-ground-radius":6
+                }}]
+        }));
+        let images = crate::sprite::ImageMap::default();
+        let tr = Transform::new([0., 0.], 14., 0., 256., 256., 2.);
+        let ctx = Ctx::new(&tr, &images);
+        let wall = Occlusion::walls(&style.layers[0], &ctx);
+        let ground = Occlusion::ground(&style.layers[0], &ctx);
+        assert_eq!([wall.intensity, wall.radius], [0.75, 24.]);
+        assert_eq!([ground.intensity, ground.radius], [0.25, 6.]);
+    }
 
     #[test]
     fn explicit_zero_ambient_is_distinct_from_an_unset_property() {

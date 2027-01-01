@@ -174,12 +174,31 @@ fn hillshade_simd_matches_scalar_across_all_methods() {
                 false,
             );
             let k = crate::render::x4::K::new();
+            let (lvl, filter) = tex.level(params.filter, params.filter, 0.);
+            let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+            let mask255 = i32x4_splat(hoist(255));
             for u in [0.251, 0.36, 0.475, 0.632] {
                 let v = 0.433;
                 let p = tex.sample(u, v, params.filter, params.filter, 0.);
                 let expected = params.shade([p[0], p[1]].map(|c| (c - 128. / 255.) * 9.5));
-                let got = s4.shade_direct(&tex, f32x4_splat(u), f32x4_splat(v), f32x4_splat(9.5), None, &k);
-                assert_eq!(got.map(f32x4_extract_lane::<0>), expected);
+                let mut ref_dst = Target::new(4, 1);
+                ref_dst.blend(0, expected);
+                let mut got_dst = Target::new(4, 1);
+                s4.blend_direct(
+                    lvl,
+                    filter,
+                    f32x4_splat(u * lvl.w as f32),
+                    f32x4_splat(v * lvl.h as f32),
+                    f32x4_splat(9.5),
+                    None,
+                    &mut got_dst,
+                    0,
+                    k.all_ones,
+                    bias,
+                    mask255,
+                    &k,
+                );
+                assert_eq!(got_dst.px[0], ref_dst.px[0]);
             }
         }
         for chunk in slopes.as_chunks::<4>().0 {
@@ -212,4 +231,41 @@ fn hillshade_simd_matches_scalar_across_all_methods() {
             }
         }
     }
+}
+
+#[cfg(simd)]
+#[test]
+fn direct_default_hillshade_matches_standard_shading() {
+    use crate::render::{v128::*, x4};
+    let style = serde_json::json!({
+        "version":8, "sources":{"d":{"type":"raster-dem","tiles":[]}},
+        "layers":[{"id":"h","type":"hillshade","source":"d"}],
+    });
+    let r = crate::Renderer::new(&style.to_string(), crate::View::tile(0, 0, 0, 256)).unwrap();
+    let params = HillshadeParams::new(&r.style.layers[0], &r.ctx(), false).unwrap();
+    let s = simd::Standard::new(&params, None, 1., 1.);
+    let tex = Texture::from_premultiplied(2, 2, vec![[148, 132, 0, 255]; 4], false);
+    let (lvl, filter) = tex.level(params.filter, params.filter, 0.);
+    let k = x4::K::new();
+    let mut target = Target::new(4, 1);
+    target.px.fill([255; 4]);
+    let mut reference = Target::new(4, 1);
+    reference.px.fill([255; 4]);
+    let d = [20., 4.].map(|x| f32x4_splat(x * (9.5 / 255.)));
+    x4::blend(&mut reference, 0, s.shade_deriv(d), k.all_ones);
+    s.blend_direct(
+        lvl,
+        filter,
+        k.one,
+        k.one,
+        f32x4_splat(9.5),
+        None,
+        &mut target,
+        0,
+        k.all_ones,
+        f32x4_splat(0.5_f32.next_down()),
+        i32x4_splat(255),
+        &k,
+    );
+    assert_eq!(target.px, reference.px);
 }

@@ -17,6 +17,7 @@ import {
   fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, prepareStyle, type StyleSnapshot, throwIfAborted, glJsLineBreaks,
   type FeatureIndex, type FrameOptions, type ImageFormat, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
+import { projectedCamera } from '../../ml2drender/src/camera.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
 import { syncImages, type ImageSet } from '../../ml2drender/src/images.ts';
@@ -137,6 +138,18 @@ interface Core {
   readonly pending: Map<string, PendingFetch>;
 }
 
+const coordinates = {
+  forward(projjson: string, lng: number, lat: number): [x: number, y: number] {
+    const [x, y] = binding.project(projjson, lng, lat);
+    return [x, y];
+  },
+
+  inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null {
+    const result = binding.unproject(projjson, x, y);
+    return result ? [result[0], result[1]] : null;
+  },
+};
+
 /** The core in the addon. Overlapping renders fetch concurrently and share one core's cache. */
 class NativeBackend implements Backend {
   readonly concurrentDraws = true;
@@ -183,7 +196,7 @@ class NativeBackend implements Backend {
     let index: FeatureIndex | undefined;
     const bytes = await this.#startRender(
       view, null, state ?? { globalState: null, featureState: null }, signal, async (native, oldest) => {
-        if (frame) camera = native.screenCamera() ?? undefined;
+        if (frame) camera = 'projjson' in view ? projectedCamera(view, coordinates) : native.screenCamera() ?? undefined;
         const pixels = await native.render(oldest);
         const raw = native.attributions();
         attributions = raw === '[]' ? [] : JSON.parse(raw);
@@ -217,16 +230,14 @@ class NativeBackend implements Backend {
     return { bbox: [minX, minY, maxX, maxY] as CoreBox['bbox'], aspect, unit };
   }
 
-  forward(projjson: string, lng: number, lat: number): [x: number, y: number] {
+  forward(projjson: string, lng: number, lat: number) {
     this.#assertUsable();
-    const [x, y] = binding.project(projjson, lng, lat);
-    return [x, y];
+    return coordinates.forward(projjson, lng, lat);
   }
 
-  inverse(projjson: string, x: number, y: number): [lng: number, lat: number] | null {
+  inverse(projjson: string, x: number, y: number) {
     this.#assertUsable();
-    const result = binding.unproject(projjson, x, y);
-    return result ? [result[0], result[1]] : null;
+    return coordinates.inverse(projjson, x, y);
   }
 
   enqueueWrite(write: () => void): Promise<void> {

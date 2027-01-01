@@ -90,6 +90,9 @@ pub(super) struct FillProjection<'a> {
     /// `padded_world_range`.
     pub(super) clip_tris: Option<[f64; 2]>,
     pub(super) pure_globe_untranslated: bool,
+    /// Tile-unit `y` range `[min_y, max_y]` outside which every vertex is behind a pure globe's
+    /// horizon after `fill-translate`.
+    globe_visible_y: Option<[f64; 2]>,
     /// `fill-translate` in tile units.
     shift: [f64; 2],
 }
@@ -115,6 +118,13 @@ impl<'a> FillProjection<'a> {
         } else {
             1.0
         };
+        let globe_visible_y = globe.and_then(Warp::globe_visible_y_range).map(|[min_y, max_y]| {
+            let n = (1u64 << tile.canonical.z) as f64;
+            let y0 = tile.canonical.y as f64;
+            let dy = tr[1] / transform.world_size;
+            let to_tile = |wy: f64| if wy.is_finite() { ((wy - dy) * n - y0) * EXTENT } else { wy };
+            [to_tile(min_y), to_tile(max_y)]
+        });
         Self {
             transform,
             smoothness,
@@ -124,6 +134,7 @@ impl<'a> FillProjection<'a> {
             clip_tris: padded_world_range(ctx, tile),
             shift,
             pure_globe_untranslated: untranslated && globe.is_some_and(|w| w.globeness() >= 0.9999),
+            globe_visible_y,
         }
     }
 
@@ -152,6 +163,11 @@ impl<'a> FillProjection<'a> {
     ) -> bool {
         if !self.transform.is_projected() {
             return polygon.off_screen(to_screen, clip, self.transform.bearing_rad == 0.);
+        }
+        if let Some([min_y, max_y]) = self.globe_visible_y
+            && (f64::from(polygon.bounds[1]) > max_y || f64::from(polygon.bounds[3]) < min_y)
+        {
+            return true;
         }
         if !smooth || self.smoothness != TileSmooth::Flat {
             return false;

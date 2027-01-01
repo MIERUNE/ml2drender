@@ -49,7 +49,6 @@ struct LightSimd {
 pub struct Standard {
     method: u8,
     skip_flat: bool,
-    filter: Filter,
     sw: v128,
     sw2: v128,
     inv_sw: v128,
@@ -131,7 +130,6 @@ impl Standard {
         Standard {
             method: p.method,
             skip_flat: matches!(p.method, 0..=2),
-            filter: p.filter,
             sw: f(sw),
             sw2: f(sw - 2.0),
             inv_sw: f(1.0 / sw),
@@ -498,26 +496,56 @@ impl Standard {
         }
     }
 
-    /// Direct projected sampling for four pixels in one tile: pre-scaled `tp0`/`tp1` texture
-    /// coordinates, `inv_scale = 8.0 / cos(lat)`, and optional local-viewport rotation `(cos, sin)`.
+    /// Direct projected sampling and blending for four pixels in one tile: pre-scaled texel
+    /// coordinates `(tx, ty)`, `inv_scale = 8.0 / cos(lat)`, and optional local-viewport
+    /// rotation `(cos, sin)`.
+    #[allow(clippy::too_many_arguments)]
     #[inline]
-    pub fn shade_direct(
+    pub fn blend_direct(
         &self,
-        tex: &Texture,
-        tp0: v128,
-        tp1: v128,
+        lvl: &crate::image::Level,
+        filter: crate::image::Filter,
+        tx: v128,
+        ty: v128,
         inv_scale: v128,
         rot: Option<(v128, v128)>,
+        dst: &mut Target,
+        i: usize,
+        keep: v128,
+        bias: v128,
+        mask255: v128,
         k: &x4::K,
-    ) -> [v128; 4] {
-        let (lvl, filter) = tex.level(self.filter, self.filter, 0.0);
+    ) {
         let mut d = if self.method == 4 {
-            x4::sample_slopes(lvl, filter, tp0, tp1, k)
+            x4::sample_slopes_texels(lvl, filter, tx, ty, k)
                 .map(|p| f32x4_mul(f32x4_sub(p, f32x4_splat(128.0 / 255.0)), inv_scale))
         } else {
-            let px = x4::sample_pixels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tp0, tp1, k);
+            let px = x4::sample_texels_raw::<2>((&lvl.px, lvl.w, lvl.h, filter), tx, ty, k);
+            let r0 = f32x4_sub(px[0], self.mid255);
+            let r1 = f32x4_sub(px[1], self.mid255);
+            if self.skip_flat && u32x4_all_true(v128_and(f32x4_eq(r0, self.zero), f32x4_eq(r1, self.zero))) {
+                return;
+            }
             let scale = f32x4_mul(inv_scale, self.inv255);
-            px.map(|p| f32x4_mul(f32x4_sub(p, self.mid255), scale))
+            let d = [f32x4_mul(r0, scale), f32x4_mul(r1, scale)];
+            if self.default_gray && rot.is_none() {
+                // Keep the standard method's 0.625 slope factor and rounding order.
+                let len2 = f32x4_add(f32x4_mul(d[0], d[0]), f32x4_mul(d[1], d[1]));
+                let t2 = f32x4_mul(self.q2, len2);
+                let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, t2)));
+                let ks = f32x4_mul(f32x4_sqrt(t2), inv);
+                let sh_half = self.shade_half(d[0], d[1]);
+                let src_rgb255 = f32x4_mul(f32x4_mul(f32x4_mul(sh_half, self.two), ks), k.f255);
+                let a = f32x4_add(f32x4_mul(f32x4_sub(self.one, inv), f32x4_sub(self.one, ks)), ks);
+                let inv_a = f32x4_sub(self.one, a);
+                if !dst.cull {
+                    x4::blend_gray_unit4::<true>(dst, i, src_rgb255, inv_a, k.all_ones, bias, k);
+                } else {
+                    x4::blend_gray_unit4::<false>(dst, i, src_rgb255, inv_a, keep, bias, k);
+                }
+                return;
+            }
+            d
         };
         if let Some((cos_t, sin_t)) = rot {
             let (gx, gy) = (d[0], d[1]);
@@ -526,7 +554,8 @@ impl Standard {
                 f32x4_sub(f32x4_mul(gy, cos_t), f32x4_mul(gx, sin_t)),
             ];
         }
-        self.shade_deriv(d)
+        let c = self.shade_deriv(d);
+        x4::blend_unit4(dst, i, c, keep, self.one, k.f255, bias, mask255);
     }
 
     #[inline]

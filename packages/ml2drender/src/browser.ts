@@ -1,6 +1,6 @@
 import type { ReadonlyView, RenderedImage, View } from './api.ts';
 import {
-  transformGlobeView, transformMercatorView, worldSize, type GlobeProjection, type MercatorTransform,
+  displayedPlane, transformGlobeView, transformMercatorView, transformProjectedView, worldSize, type GlobeProjection, type MercatorTransform,
 } from './camera.ts';
 import { getFrameUpdate } from './frame-update.ts';
 import { createCameraMotion, type MercatorAnimation, type MercatorMotion, type MercatorMotionOptions } from './motion.ts';
@@ -68,12 +68,12 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   presenter?: P;
   /** Camera projection used for gestures and motion helpers (`'mercator'`, `'globe'`, or
    * `'vertical-perspective'`). Pass a callback when switching projections dynamically without
-   * detaching the canvas. Defaults to `'mercator'`. */
+   * detaching the canvas. Defaults to `'mercator'`. A displayed explicit CRS takes precedence. */
   projection?: MapCanvasProjection | (() => MapCanvasProjection);
   /** Current application-owned view, used as the starting camera for gestures and animations.
    * Defaults to the last presented frame's view. */
   getView?: () => ReadonlyView | undefined;
-  /** Called when a user gesture or active motion proposes a new flat Web Mercator view.
+  /** Called when a user gesture or active motion proposes a new view.
    * Omit to disable built-in navigation gestures while keeping draw scheduling and resize tracking. */
   onViewChange?: (view: View) => void;
   /** Called whenever the canvas CSS size or pixel ratio changes. */
@@ -116,7 +116,7 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
 
 /** Active browser host controller returned by {@link attachMapCanvas}. */
 export interface MapCanvasController<P extends DisplayPresenter = CanvasPresenter> {
-  /** Interruptible Web Mercator motion helper tied to this controller's animation loop. */
+  /** Interruptible camera motion helper tied to this controller's animation loop. */
   readonly motion: MercatorMotion;
   /** Active frame presenter. */
   readonly presenter: P;
@@ -294,7 +294,7 @@ const MOTION_PAUSE = 150;
  * Connect a {@link MapCanvasSession} ({@link MapSession}, {@link DisplaySession}, or
  * {@link WorkerMapSession}) to a browser `<canvas>` with framework-neutral draw scheduling,
  * frame presentation (defaulting to dirty-rect 2D canvas upload, or a custom {@link DisplayPresenter}),
- * `ResizeObserver` viewport tracking, and optional controlled Mercator or globe navigation
+ * `ResizeObserver` viewport tracking, and optional controlled navigation
  * (pointer drag + inertia, pinch zoom/rotate, wheel, double-click, keyboard).
  *
  * The application remains the sole owner of `MapSnapshot`, `session.dispose()`, and any custom `presenter`.
@@ -322,12 +322,12 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   const ownsPresenter = options.presenter === undefined;
   const presenter = options.presenter ?? createCanvasPresenter(canvas);
   const projOption = options.projection;
-  const readProjection: () => MapCanvasProjection = typeof projOption === 'function'
-    ? projOption
-    : () => projOption ?? 'mercator';
+  const readProjection = () => displayedPlane(session.presented?.getSnapshot())
+    ?? (typeof projOption === 'function' ? projOption() : projOption ?? 'mercator');
   const motion = createCameraMotion(readProjection);
-  const transformView = (view: ReadonlyView, change: MercatorTransform): View => {
+  const transformView = (view: ReadonlyView, change: MercatorTransform): View | undefined => {
     const proj = readProjection();
+    if (typeof proj === 'object') return transformProjectedView(proj, view, change);
     return proj === 'mercator'
       ? transformMercatorView(view, change)
       : transformGlobeView(view, { ...change, projection: proj });
@@ -429,8 +429,8 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     motion.cancel();
   }
 
-  function propose(view: View) {
-    if (!disposed) onViewChange?.(view);
+  function propose(view: View | undefined) {
+    if (!disposed && view) onViewChange?.(view);
   }
 
   function animate(animation: MercatorAnimation) {
@@ -701,7 +701,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     samples.push({ t, x: point[0], y: point[1] });
     const cutoff = t - INERTIA_WINDOW_MS;
     while (samples.length > 2 && samples[0].t < cutoff) samples.shift();
-    if (pixelPan) panOrigin = dragOrigin;
+    if (pixelPan && readProjection() === 'mercator') panOrigin = dragOrigin;
     propose(transformView(dragStartView, { from: dragStartPoint, to: point }));
   }
 
@@ -777,6 +777,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     stopMotion();
     const point = pointerPoint(event.clientX, event.clientY, true);
     const target = transformView(view, { from: point, zoom: view.zoom + (event.shiftKey ? -1 : 1) });
+    if (!target) return;
     if (isReducedMotion()) {
       propose(target);
     } else {
