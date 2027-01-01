@@ -305,8 +305,9 @@ impl Renderer {
                     scene,
                 );
             }
+            #[cfg(feature = "cpu-extrusion")]
             LayerType::FillExtrusion => {
-                render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled());
+                render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled(), index);
             }
             LayerType::Line => {
                 let paint = layer.paint_properties();

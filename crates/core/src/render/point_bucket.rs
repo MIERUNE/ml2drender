@@ -6,19 +6,25 @@ use super::{
     gpu::{Mesh, Shapes},
     patch::replace,
 };
-use std::{marker::PhantomData, ops::Range};
+use std::ops::Range;
 
-/// Each layer supplies its shader, translation prefix and optional feature ordering.
-/// The tile cache stores the points directly, without an extra wrapper for heatmaps.
-pub(super) trait PointLayer: 'static {
+/// What a layer makes of the points. A GPU keeps what it was sent until the bucket changes, so only a
+/// layout property, whose edits rebuild the bucket, may decide what is drawn.
+pub(super) trait PointLayer {
     const KIND: &'static str;
     const LAYER: &'static str;
-    const SORT_KEY: Option<&'static str>;
+
+    /// Whether the points of `feature` are drawn.
+    fn draws(&self, _feature: &BucketFeature) -> bool {
+        true
+    }
 }
 
+/// The points of a tile as `L` draws them.
+pub(super) struct Points<L>(pub(super) Rc<PointBucket>, pub(super) L);
+
 /// The points that a tile owns. Only the GPU keeps them: the CPU draws few enough to read them again.
-pub(super) struct PointBucket<L> {
-    layer: PhantomData<L>,
+pub(super) struct PointBucket {
     /// In drawing order. A feature whose points all lie in the buffer stays, as it may be dragged in.
     features: Vec<BucketFeature>,
     /// Of each feature, in `points`.
@@ -30,17 +36,17 @@ pub(super) struct PointBucket<L> {
 /// Marks a point. Spare room has none.
 const POINT: u32 = 1 << 31;
 
-impl<L: PointLayer> PointBucket<L> {
-    fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Self {
-        let features = ctx.bucket_features(layer, tf, L::SORT_KEY);
+impl PointBucket {
+    fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, sort_key: Option<&'static str>) -> Self {
+        let features = ctx.bucket_features(layer, tf, sort_key);
         let (mut points, mut ranges) = (Vec::with_capacity(features.len()), Vec::with_capacity(features.len()));
         for f in &features {
             let start = points.len();
             points.extend(tf.points_in_tile(f.index).map(|p| p.map(|v| v as f32)));
             ranges.push(start..points.len());
         }
-        let patchable = L::SORT_KEY.is_none_or(|key| layer.layout(key).is_constant());
-        Self { layer: PhantomData, features, ranges, points, edits: Edits::new(patchable) }
+        let patchable = sort_key.is_none_or(|key| layer.layout(key).is_constant());
+        Self { features, ranges, points, edits: Edits::new(patchable) }
     }
 
     /// Read the stale features again. `None` if the bucket must be rebuilt.
@@ -70,7 +76,7 @@ impl<L: PointLayer> PointBucket<L> {
     }
 
     /// The points of a tile, with the edits since they were last used.
-    fn of(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Rc<Self> {
+    pub(super) fn of(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, sort_key: Option<&'static str>) -> Rc<Self> {
         let key = BucketKey::geometry(layer, ctx);
         if let Some(bucket) = tf.cached_bucket::<Self>(key) {
             if !bucket.edits.is_stale() {
@@ -81,11 +87,15 @@ impl<L: PointLayer> PointBucket<L> {
                 return tf.return_bucket(key, bucket);
             }
         }
-        tf.bucket_keyed(key, || Self::new(layer, ctx, tf))
+        tf.bucket_keyed(key, || Self::new(layer, ctx, tf, sort_key))
     }
 
-    pub(super) fn with_points(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Rc<Self>> {
-        Some(Self::of(layer, ctx, tf)).filter(|bucket| !bucket.points.is_empty())
+    pub(super) fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    pub(super) fn features(&self) -> &[BucketFeature] {
+        &self.features
     }
 
     pub(super) fn cache_bytes(&self) -> usize {
@@ -94,7 +104,7 @@ impl<L: PointLayer> PointBucket<L> {
     }
 }
 
-impl<L: PointLayer> Shapes for PointBucket<L> {
+impl<L: PointLayer> Shapes for Points<L> {
     const KIND: &'static str = L::KIND;
     const LAYER: &'static str = L::LAYER;
     /// The center, and the slot with a flag. The shader makes the corners.
@@ -105,20 +115,23 @@ impl<L: PointLayer> Shapes for PointBucket<L> {
     type Scratch = ();
 
     fn slots(&self) -> usize {
-        self.features.len()
+        self.0.features.len()
     }
 
     fn feature(&self, slot: usize) -> &BucketFeature {
-        &self.features[slot]
+        &self.0.features[slot]
     }
 
     fn log(&self) -> &ChangeLog<usize> {
-        &self.edits.log
+        &self.0.edits.log
     }
 
     fn add(&self, slot: usize, _: u32, mesh: &mut Mesh, _: &mut ()) {
         assert!((slot as u32) < POINT >> 1, "too many points in a tile");
-        let points = &self.points[self.ranges[slot].clone()];
+        if !self.1.draws(self.feature(slot)) {
+            return;
+        }
+        let points = &self.0.points[self.0.ranges[slot].clone()];
         mesh.vertices.extend(points.iter().flat_map(|p| [p[0].to_bits(), p[1].to_bits(), slot as u32 | POINT]));
     }
 }

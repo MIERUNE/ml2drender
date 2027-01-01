@@ -102,10 +102,49 @@ impl RingCheck {
             start += len;
         }
         let ok = if self.edges.len() <= 32 { !any_pair(&self.edges, Edge::conflicts) } else { self.separate() };
+        let ok = ok && self.holes_inside(ring_lens, points);
         if !ok {
             out.truncate(begin);
         }
         ok
+    }
+
+    // Non-crossing rings can still be disjoint, inverted or nested. Test an edge
+    // midpoint (shared corners are legal) against the other rings. Bound the
+    // work for polygons with many holes and fall back to triangulation.
+    fn holes_inside(&self, lens: &[usize], points: &[[f64; 2]]) -> bool {
+        if lens.len() <= 1 {
+            return true;
+        }
+        if lens.len() > 64 {
+            return false;
+        }
+        let mut start = lens[0];
+        for &len in &lens[1..] {
+            let a = points[start];
+            let Some(&b) = points[start..start + len].iter().find(|&&p| p != a) else { return false };
+            let p = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            let mut other = 0;
+            for &n in lens {
+                if other != start {
+                    let ring = &points[other..other + n];
+                    let mut inside = false;
+                    let mut prev = ring[n - 1];
+                    for &q in ring {
+                        if (prev[1] > p[1]) != (q[1] > p[1]) && (side(prev, q, p) > 0.) == (q[1] > prev[1]) {
+                            inside = !inside;
+                        }
+                        prev = q;
+                    }
+                    if inside != (other == 0) {
+                        return false;
+                    }
+                }
+                other += n;
+            }
+            start += len;
+        }
+        true
     }
 
     /// Whether no two edges conflict, comparing those that share a cell of a grid. Gives up if that
@@ -189,6 +228,10 @@ mod tests {
         assert!(!check(&[&[[0., 0.], [20., 0.], [10., 10.], [0., 20.]], &[[10., 10.], [15., 9.], [5., 9.]]]));
         assert!(!check(&[&square, &[[5., 0.], [9., 5.], [5., 9.]]]));
         assert!(!check(&[&square, &[[0., 0.], [9., 0.], [5., 9.]]]));
+        let inner = [[5., 5.], [15., 5.], [15., 15.], [5., 15.]];
+        assert!(!check(&[&inner, &square]));
+        assert!(!check(&[&square, &[[21., 1.], [22., 2.], [21., 3.]]]));
+        assert!(!check(&[&square, &inner, &[[6., 6.], [7., 6.], [6., 7.]]]));
         // No area.
         assert!(!check(&[&square, &[[5., 5.], [9., 9.], [5., 5.]]]));
     }

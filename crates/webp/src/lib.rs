@@ -106,29 +106,97 @@ fn length(len: usize) -> (usize, Bits) {
     (prefix, Bits::new((x & ((1 << extra) - 1)) as u64, extra))
 }
 
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+))]
+#[inline(always)]
+fn diff_mask_64_simd<S: fearless_simd::Simd>(simd: S, block: &[Pixel; 64], before: &[Pixel; 64]) -> u64 {
+    use fearless_simd::{i32x4, prelude::*, u8x16};
+    let a = block.as_flattened().as_chunks::<16>().0;
+    let b = before.as_flattened().as_chunks::<16>().0;
+    let mut mask = 0u64;
+    for i in 0..4 {
+        let v = [0, 1, 2, 3].map(|j| {
+            let diff = u8x16::from_slice(simd, &a[4 * i + j]) ^ u8x16::from_slice(simd, &b[4 * i + j]);
+            i32x4::from_bytes(diff.to_bytes())
+        });
+        // Any nonzero 32-bit XOR remains nonzero after saturating narrow to i8.
+        let bytes = v[0].saturating_narrow(v[1]).saturating_narrow(v[2].saturating_narrow(v[3]));
+        mask |= u64::from(bytes.simd_ne(0).to_bitmask() as u16) << (16 * i);
+    }
+    mask
+}
+
+#[cfg(not(all(
+    feature = "simd",
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
+)))]
+#[inline(always)]
+fn diff_mask_64_scalar(block: &[Pixel; 64], before: &[Pixel; 64]) -> u64 {
+    let mut mask = 0u64;
+    for start in (0..64).step_by(16) {
+        let mut group = 0u32;
+        for i in 0..16 {
+            let curr = u32::from_le_bytes(block[i + start]);
+            let prev = u32::from_le_bytes(before[i + start]);
+            group |= u32::from(curr != prev) << i;
+        }
+        mask |= (group as u64) << start;
+    }
+    mask
+}
+
 /// Each run is one color followed by zero or more copies at distance one.
 /// Repeated insertions of that color into the cache leave it unchanged.
 /// Compare original pixels since the subtract-green transform is reversible.
 #[inline]
 fn runs(pixels: &[Pixel], mut emit: impl FnMut(Pixel, usize)) {
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        runs_with(pixels, |block, before| diff_mask_64_simd(simd, block, before), &mut emit);
+    });
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    )))]
+    runs_with(pixels, diff_mask_64_scalar, &mut emit);
+}
+
+#[inline(always)]
+fn runs_with(
+    pixels: &[Pixel],
+    mut diff_mask: impl FnMut(&[Pixel; 64], &[Pixel; 64]) -> u64,
+    emit: &mut impl FnMut(Pixel, usize),
+) {
     let mut last = 0;
     let mut pos = 1;
-    // Group comparisons so the compiler can vectorize them. Carry the start
-    // across blocks and rows, even for solid images longer than MAX_COPY.
+    // Group comparisons into 64-pixel masks. Carry the start across blocks and
+    // rows, even for solid images longer than MAX_COPY.
     const BLOCK: usize = 64;
     let (blocks, _) = pixels[1..].as_chunks::<BLOCK>();
     let (previous, _) = pixels.as_chunks::<BLOCK>();
     for (block, before) in blocks.iter().zip(previous) {
-        let mut mask = 0u64;
-        for start in (0..BLOCK).step_by(16) {
-            let mut group = 0u32;
-            for i in 0..16 {
-                let curr = u32::from_le_bytes(block[i + start]);
-                let prev = u32::from_le_bytes(before[i + start]);
-                group |= u32::from(curr != prev) << i;
-            }
-            mask |= (group as u64) << start;
-        }
+        let mut mask = diff_mask(block, before);
         if mask == u64::MAX {
             emit(pixels[last], pos - last - 1);
             for &pixel in &block[..BLOCK - 1] {

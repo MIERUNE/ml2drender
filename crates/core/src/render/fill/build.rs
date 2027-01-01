@@ -11,6 +11,10 @@ use crate::reproject::Warp;
 use std::cell::OnceCell;
 use std::ops::Range;
 
+pub(super) fn rounding(tf: &TileFeatures, meters: f64) -> Option<Rounding> {
+    (meters > 0.).then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() })
+}
+
 impl FillBucket {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
         Self::build(layer, ctx, tf, meters, None)
@@ -19,8 +23,7 @@ impl FillBucket {
     /// When building for one frame, reject disjoint polygons against the same
     /// padded Mercator bounds as FillTile::shape. Classify holes before culling.
     pub(super) fn build(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64, area: Option<[f32; 4]>) -> Self {
-        let mut rounding = (meters > 0.)
-            .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
+        let mut rounding = rounding(tf, meters);
         let unsorted = layer.layer_type() != &crate::LayerType::Fill || layer.layout("fill-sort-key").is_constant();
         let selection = ctx.geometry_selection(layer, tf, "fill-sort-key");
         let per_feature = selection.per_feature();
@@ -84,7 +87,7 @@ impl FillBucket {
             outline: RefCell::new(outline),
             edge_cache: Default::default(),
             unused_mesh: 0,
-            edits: Edits::new(per_feature && meters <= 0. && ctx.transform.warp().is_none() && unsorted),
+            edits: Edits::new(per_feature && ctx.transform.warp().is_none() && unsorted),
         }
     }
 }

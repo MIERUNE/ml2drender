@@ -24,14 +24,27 @@ fn color4(i: u32) -> vec4f { return vec4f(numbers[i], numbers[i + 1], numbers[i 
 export const raster = (view: string) => `${picture(view)}
 /** What shows below a tile that is new: \`view.offset\` has the scale and the corner of its part, and how much of the tile shows. */
 @group(1) @binding(2) var parent: texture_2d<f32>;
+fn bilinear(tex: texture_2d<f32>, uv: vec2f) -> vec4f {
+  let size = vec2i(textureDimensions(tex));
+  let p = clamp(uv * vec2f(size) - 0.5, vec2f(0), vec2f(size - 1));
+  let a = vec2i(p);
+  let b = min(a + 1, size - 1);
+  let f = fract(p);
+  let top = mix(textureLoad(tex, a, 0), textureLoad(tex, vec2i(b.x, a.y), 0), f.x);
+  let bottom = mix(textureLoad(tex, vec2i(a.x, b.y), 0), textureLoad(tex, b, 0), f.x);
+  return mix(top, bottom, f.y);
+}
 fn belowAt(uv: vec2f) -> vec4f {
   if (view.color.x != 0) { return textureSampleLevel(parent, nearestSampler, uv, 0.0); }
+  if (view.color.y != 0) { return bilinear(parent, uv); }
   return textureSampleLevel(parent, linearSampler, uv, 0.0);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
   let uv = in.uvq.xy / in.uvq.z;
-  var t = sampled(uv);
+  var t: vec4f;
+  if (view.color.y != 0 && view.dash.x == 0) { t = bilinear(image, uv); }
+  else { t = sampled(uv); }
   if (view.offset.w < 1) {
     t = mix(belowAt(view.offset.yz + uv * view.offset.x), t, view.offset.w);
   }
@@ -143,6 +156,42 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linea
   return Out(vec4f(place(center) + turned(p * kernel.y) * view.pixel, 0, 1), p, peak);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f { return vec4f(in.peak * exp(-4.5 * dot(in.p, in.p)), 0, 0, 0); }`;
+
+/** The Gaussian integrated over a line segment or one strip of a polygon.
+ * Inputs are device pixels. Match render/heatmap/geometry.rs. */
+export const heatSpans = (view: string) => `${view}
+struct Span {
+  @builtin(position) position: vec4f,
+  @location(0) @interpolate(flat) frame: vec4f,
+  @location(1) @interpolate(flat) data: vec4f,
+}
+@vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) frame: vec4f, @location(1) data: vec4f) -> Span {
+  let corner = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1;
+  let p = corner * (data.xy + 4 * data.z);
+  let shifted = vec4f(frame.xy + view.dash.xy, frame.zw);
+  let screen = shifted.xy + p.x * frame.zw + p.y * vec2f(-frame.w, frame.z);
+  return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, data);
+}
+fn cdf(x: f32) -> f32 {
+  let t = 1 / (1 + 0.2316419 * abs(x));
+  let p = ((((1.3302745 * t - 1.821256) * t + 1.7814779) * t - 0.35656378) * t + 0.31938154) * t;
+  let tail = 0.3989423 * exp(-0.5 * x * x) * p;
+  return select(1 - tail, tail, x < 0);
+}
+fn integral(x: f32, h: f32) -> f32 {
+  if (abs(x) < h - 5) { return 1; }
+  return max(cdf(h - abs(x)) - cdf(-h - abs(x)), 0);
+}
+@fragment fn fragment(in: Span) -> @location(0) vec4f {
+  // Evaluate at the texel center. Interpolation from snapped corners shifts
+  // a narrow Gaussian across an entire long segment.
+  let d = in.position.xy * (view.size / floor(view.size / 4)) - in.frame.xy;
+  let along = dot(d, in.frame.zw) / in.data.z;
+  let across = dot(d, vec2f(-in.frame.w, in.frame.z)) / in.data.z;
+  var row = exp(-0.5 * across * across);
+  if (in.data.y > 0) { row = integral(across, in.data.y / in.data.z); }
+  return vec4f(quantizeToF16(in.data.w * integral(along, in.data.x / in.data.z) * row), 0, 0, 0);
+}`;
 
 export const heatmap = (view: string) => `${view}
 @group(1) @binding(0) var<storage, read> numbers: array<f32>;

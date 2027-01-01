@@ -142,6 +142,9 @@ impl CompiledStyle {
         let mut consumers = HashMap::default();
         for layer in &mut style.layers {
             let spec = &layer.spec;
+            if !crate::layer_traits::traits(spec.layer_type()).drawn {
+                continue;
+            }
             if let (Some(id), Some(name)) = (spec.source(), spec.source_layer())
                 && let Some(src) = sources.get(id)
                 && src.kind == SourceKind::Vector

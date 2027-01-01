@@ -34,6 +34,40 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     let mut coded = 0;
     let mut above = filled(cols, Context::default()).ok_or(Error::TooLarge)?;
     let mut mb = Macroblock::new();
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        for y in 0..rows {
+            let mut left = Context::default();
+            for (x, top) in above.iter_mut().enumerate() {
+                mb.encode_simd(simd, &mut frame, x, y, &q);
+                let skip = mb.nonzero_mask == 0;
+                modes.push((mb.y as u8, mb.uv as u8, skip));
+                if skip {
+                    left.nonzero.fill(0);
+                    top.nonzero.fill(0);
+                } else {
+                    store.push_and_count(&mut counts, &mb.levels, mb.nonzero_mask, top, &mut left)?;
+                    coded += 1;
+                }
+            }
+        }
+        Ok::<(), Error>(())
+    })?;
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    )))]
     for y in 0..rows {
         let mut left = Context::default();
         for (x, top) in above.iter_mut().enumerate() {
@@ -387,6 +421,94 @@ impl Macroblock {
         Self { y: 0, uv: 0, nonzero_mask: 0, levels: [[0; 16]; 25] }
     }
 
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    ))]
+    #[inline(always)]
+    fn encode_simd<S: fearless_simd::Simd>(
+        &mut self,
+        simd: S,
+        frame: &mut [Plane; 3],
+        x: usize,
+        y: usize,
+        q: &[[Divisor; 2]; 3],
+    ) {
+        let sizes = [16, 8, 8];
+        let edges: [Border; 3] = std::array::from_fn(|i| Border::new(&frame[i], x * sizes[i], y * sizes[i], sizes[i]));
+        let cost = |i: usize| edges[i].costs_simd(simd, &frame[i], x * sizes[i], y * sizes[i], sizes[i]);
+        let (yc, uc, vc) = (cost(0), cost(1), cost(2));
+        let ymode = (0..4).min_by_key(|&i| yc[i]).unwrap();
+        let uv = (0..4).min_by_key(|&i| uc[i] + vc[i]).unwrap();
+        self.y = ymode;
+        self.uv = uv;
+        self.nonzero_mask = 0;
+        let errors = [yc[ymode], uc[uv], vc[uv]];
+        let mut pred = [[0u8; 16]; 16];
+        for (i, p) in frame.iter_mut().enumerate() {
+            // A perfect predictor already matches every sample in this plane.
+            if errors[i] == 0 {
+                continue;
+            }
+            let n = sizes[i];
+            let side = n / 4;
+            let (px, py) = (x * n, y * n);
+            let base = [1, 17, 21][i];
+            let mode = if i == 0 { ymode } else { uv };
+            edges[i].fill_large_simd(simd, mode, n, &mut pred);
+            // Later macroblocks read only the bottom row and right column of blocks.
+            let mut borders = BorderBlocks::new();
+            let q_pair = q[if i == 0 { 0 } else { 2 }];
+            self.encode_plane_blocks_simd(simd, p, &pred, (px, py), (side, i == 0, base), q_pair, &mut borders);
+            if i == 0 {
+                let y2_c = forward_walsh(borders.dc);
+                let (y2_recon, y2_nz, _) = quantize(y2_c, q[1], &mut self.levels[0]);
+                if y2_nz {
+                    self.nonzero_mask |= 1;
+                    let y2_dc = inverse(y2_recon, true);
+                    for k in 0..borders.len {
+                        let (rx, ry, j) = borders.pos[k];
+                        let d = y2_dc[j];
+                        if borders.has_ac[k] {
+                            borders.recon[k][0] = d;
+                            p.add_ac_simd(simd, rx, ry, borders.recon[k]);
+                        } else if d != 0 {
+                            p.add_dc(rx, ry, d);
+                        }
+                    }
+                } else {
+                    for k in 0..borders.len {
+                        if borders.has_ac[k] {
+                            let (rx, ry, _) = borders.pos[k];
+                            p.add_ac_simd(simd, rx, ry, borders.recon[k]);
+                        }
+                    }
+                }
+            } else {
+                for k in 0..borders.len {
+                    let (rx, ry, _) = borders.pos[k];
+                    if borders.has_ac[k] {
+                        p.add_ac_simd(simd, rx, ry, borders.recon[k]);
+                    } else if borders.recon[k][0] != 0 {
+                        p.add_dc(rx, ry, borders.recon[k][0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(all(
+        feature = "simd",
+        any(
+            all(target_arch = "wasm32", target_feature = "simd128"),
+            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+            target_arch = "x86_64"
+        )
+    )))]
     fn encode(&mut self, frame: &mut [Plane; 3], x: usize, y: usize, q: &[[Divisor; 2]; 3]) {
         let sizes = [16, 8, 8];
         let edges: [Border; 3] = std::array::from_fn(|i| Border::new(&frame[i], x * sizes[i], y * sizes[i], sizes[i]));
@@ -459,8 +581,11 @@ impl Macroblock {
             target_arch = "x86_64"
         )
     ))]
-    fn encode_plane_blocks(
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn encode_plane_blocks_simd<S: fearless_simd::Simd>(
         &mut self,
+        simd: S,
         p: &mut Plane,
         pred: &[[u8; 16]; 16],
         (px, py): (usize, usize),
@@ -469,121 +594,109 @@ impl Macroblock {
         borders: &mut BorderBlocks,
     ) {
         use fearless_simd::{i16x8, i32x4, prelude::*, u8x16, u32x4};
-        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            let ac_bias = i32x4::splat(simd, ac_q.bias);
-            let ac_mult = i32x4::splat(simd, ac_q.multiplier);
-            let ac_step = i32x4::splat(simd, ac_q.step);
-            let ac_shift = ac_q.shift;
-            let no_dc_mask = i32x4::from_slice(simd, &[0, -1, -1, -1]);
+        let ac_bias = i32x4::splat(simd, ac_q.bias);
+        let ac_mult = i32x4::splat(simd, ac_q.multiplier);
+        let ac_step = i32x4::splat(simd, ac_q.step);
+        let ac_shift = ac_q.shift;
+        let no_dc_mask = i32x4::from_slice(simd, &[0, -1, -1, -1]);
 
-            let round_ac = |v: i32x4<_>| -> i32x4<_> {
-                let sign = v >> 31;
-                let abs_v = (v ^ sign) - sign;
-                let n = ((abs_v + ac_bias) * ac_mult) >> ac_shift;
-                (n ^ sign) - sign
+        let round_ac = |v: i32x4<_>| -> i32x4<_> {
+            let sign = v >> 31;
+            let abs_v = (v ^ sign) - sign;
+            let n = ((abs_v + ac_bias) * ac_mult) >> ac_shift;
+            (n ^ sign) - sign
+        };
+
+        let stride = p.stride;
+        for j in 0..side * side {
+            let (bx_i, by_i) = (j % side, j / side);
+            let is_border = bx_i + 1 == side || by_i + 1 == side;
+            let (bx, by) = (4 * bx_i, 4 * by_i);
+            let p0 = *pred[by][bx..].first_chunk::<4>().unwrap();
+            let p1 = *pred[by + 1][bx..].first_chunk::<4>().unwrap();
+            let p2 = *pred[by + 2][bx..].first_chunk::<4>().unwrap();
+            let p3 = *pred[by + 3][bx..].first_chunk::<4>().unwrap();
+            let base_idx = (py + by) * stride + px + bx;
+            let (s0, s1, s2, s3) = if is_border {
+                let s0 = std::mem::replace(p.data[base_idx..].first_chunk_mut::<4>().unwrap(), p0);
+                let s1 = std::mem::replace(p.data[base_idx + stride..].first_chunk_mut::<4>().unwrap(), p1);
+                let s2 = std::mem::replace(p.data[base_idx + 2 * stride..].first_chunk_mut::<4>().unwrap(), p2);
+                let s3 = std::mem::replace(p.data[base_idx + 3 * stride..].first_chunk_mut::<4>().unwrap(), p3);
+                (s0, s1, s2, s3)
+            } else {
+                let s0 = *p.data[base_idx..].first_chunk::<4>().unwrap();
+                let s1 = *p.data[base_idx + stride..].first_chunk::<4>().unwrap();
+                let s2 = *p.data[base_idx + 2 * stride..].first_chunk::<4>().unwrap();
+                let s3 = *p.data[base_idx + 3 * stride..].first_chunk::<4>().unwrap();
+                (s0, s1, s2, s3)
             };
+            let sw = [u32::from_le_bytes(s0), u32::from_le_bytes(s1), u32::from_le_bytes(s2), u32::from_le_bytes(s3)];
+            let pw = [u32::from_le_bytes(p0), u32::from_le_bytes(p1), u32::from_le_bytes(p2), u32::from_le_bytes(p3)];
+            let s16 = u8x16::from_bytes(u32x4::from_slice(simd, &sw).to_bytes());
+            let p16 = u8x16::from_bytes(u32x4::from_slice(simd, &pw).to_bytes());
+            let (s_lo, s_hi) = s16.widen();
+            let (p_lo, p_hi) = p16.widen();
+            let d_lo = i16x8::from_bytes(s_lo.to_bytes()) - i16x8::from_bytes(p_lo.to_bytes());
+            let d_hi = i16x8::from_bytes(s_hi.to_bytes()) - i16x8::from_bytes(p_hi.to_bytes());
+            let (r0, r1) = d_lo.widen();
+            let (r2, r3) = d_hi.widen();
 
-            let stride = p.stride;
-            for j in 0..side * side {
-                let (bx_i, by_i) = (j % side, j / side);
-                let is_border = bx_i + 1 == side || by_i + 1 == side;
-                let (bx, by) = (4 * bx_i, 4 * by_i);
-                let p0 = *pred[by][bx..].first_chunk::<4>().unwrap();
-                let p1 = *pred[by + 1][bx..].first_chunk::<4>().unwrap();
-                let p2 = *pred[by + 2][bx..].first_chunk::<4>().unwrap();
-                let p3 = *pred[by + 3][bx..].first_chunk::<4>().unwrap();
-                let base_idx = (py + by) * stride + px + bx;
-                let (s0, s1, s2, s3) = if is_border {
-                    let s0 = std::mem::replace(p.data[base_idx..].first_chunk_mut::<4>().unwrap(), p0);
-                    let s1 = std::mem::replace(p.data[base_idx + stride..].first_chunk_mut::<4>().unwrap(), p1);
-                    let s2 = std::mem::replace(p.data[base_idx + 2 * stride..].first_chunk_mut::<4>().unwrap(), p2);
-                    let s3 = std::mem::replace(p.data[base_idx + 3 * stride..].first_chunk_mut::<4>().unwrap(), p3);
-                    (s0, s1, s2, s3)
-                } else {
-                    let s0 = *p.data[base_idx..].first_chunk::<4>().unwrap();
-                    let s1 = *p.data[base_idx + stride..].first_chunk::<4>().unwrap();
-                    let s2 = *p.data[base_idx + 2 * stride..].first_chunk::<4>().unwrap();
-                    let s3 = *p.data[base_idx + 3 * stride..].first_chunk::<4>().unwrap();
-                    (s0, s1, s2, s3)
-                };
-                let sw = [
-                    u32::from_le_bytes(s0),
-                    u32::from_le_bytes(s1),
-                    u32::from_le_bytes(s2),
-                    u32::from_le_bytes(s3),
-                ];
-                let pw = [
-                    u32::from_le_bytes(p0),
-                    u32::from_le_bytes(p1),
-                    u32::from_le_bytes(p2),
-                    u32::from_le_bytes(p3),
-                ];
-                let s16 = u8x16::from_bytes(u32x4::from_slice(simd, &sw).to_bytes());
-                let p16 = u8x16::from_bytes(u32x4::from_slice(simd, &pw).to_bytes());
-                let (s_lo, s_hi) = s16.widen();
-                let (p_lo, p_hi) = p16.widen();
-                let d_lo = i16x8::from_bytes(s_lo.to_bytes()) - i16x8::from_bytes(p_lo.to_bytes());
-                let d_hi = i16x8::from_bytes(s_hi.to_bytes()) - i16x8::from_bytes(p_hi.to_bytes());
-                let (r0, r1) = d_lo.widen();
-                let (r2, r3) = d_hi.widen();
+            let (o0, o1, o2, o3) = forward_dct_simd(simd, r0, r1, r2, r3);
+            let c0 = o0[0];
+            let first = if is_luma {
+                borders.dc[j] = c0;
+                0
+            } else {
+                dc_q.round(c0)
+            };
+            let q0 = round_ac(o0);
+            let q1 = round_ac(o1);
+            let q2 = round_ac(o2);
+            let q3 = round_ac(o3);
 
-                let (o0, o1, o2, o3) = forward_dct_simd(simd, r0, r1, r2, r3);
-                let c0 = o0[0];
-                let first = if is_luma {
-                    borders.dc[j] = c0;
-                    0
-                } else {
-                    dc_q.round(c0)
-                };
-                let q0 = round_ac(o0);
-                let q1 = round_ac(o1);
-                let q2 = round_ac(o2);
-                let q3 = round_ac(o3);
+            let dst_levels = &mut self.levels[base + j];
+            let q0a = q0.to_array();
+            let q1a = q1.to_array();
+            let q2a = q2.to_array();
+            let q3a = q3.to_array();
+            dst_levels[0] = first as i16;
+            dst_levels[1] = q0a[1] as i16;
+            dst_levels[2] = q0a[2] as i16;
+            dst_levels[3] = q0a[3] as i16;
+            dst_levels[4] = q1a[0] as i16;
+            dst_levels[5] = q1a[1] as i16;
+            dst_levels[6] = q1a[2] as i16;
+            dst_levels[7] = q1a[3] as i16;
+            dst_levels[8] = q2a[0] as i16;
+            dst_levels[9] = q2a[1] as i16;
+            dst_levels[10] = q2a[2] as i16;
+            dst_levels[11] = q2a[3] as i16;
+            dst_levels[12] = q3a[0] as i16;
+            dst_levels[13] = q3a[1] as i16;
+            dst_levels[14] = q3a[2] as i16;
+            dst_levels[15] = q3a[3] as i16;
 
-                let dst_levels = &mut self.levels[base + j];
-                let q0a = q0.to_array();
-                let q1a = q1.to_array();
-                let q2a = q2.to_array();
-                let q3a = q3.to_array();
-                dst_levels[0] = first as i16;
-                dst_levels[1] = q0a[1] as i16;
-                dst_levels[2] = q0a[2] as i16;
-                dst_levels[3] = q0a[3] as i16;
-                dst_levels[4] = q1a[0] as i16;
-                dst_levels[5] = q1a[1] as i16;
-                dst_levels[6] = q1a[2] as i16;
-                dst_levels[7] = q1a[3] as i16;
-                dst_levels[8] = q2a[0] as i16;
-                dst_levels[9] = q2a[1] as i16;
-                dst_levels[10] = q2a[2] as i16;
-                dst_levels[11] = q2a[3] as i16;
-                dst_levels[12] = q3a[0] as i16;
-                dst_levels[13] = q3a[1] as i16;
-                dst_levels[14] = q3a[2] as i16;
-                dst_levels[15] = q3a[3] as i16;
-
-                let any_ac_v = (q0 & no_dc_mask) | q1 | q2 | q3;
-                let any_ac_a = any_ac_v.to_array();
-                let any_ac = (any_ac_a[0] | any_ac_a[1] | any_ac_a[2] | any_ac_a[3]) != 0;
-                if any_ac || first != 0 {
-                    self.nonzero_mask |= 1u32 << (base + j);
-                }
-                if is_border {
-                    let b = borders.len;
-                    let recon = &mut borders.recon[b];
-                    if any_ac {
-                        recon[0..4].copy_from_slice(&(q0 * ac_step).to_array());
-                        recon[4..8].copy_from_slice(&(q1 * ac_step).to_array());
-                        recon[8..12].copy_from_slice(&(q2 * ac_step).to_array());
-                        recon[12..16].copy_from_slice(&(q3 * ac_step).to_array());
-                    }
-                    recon[0] = first * dc_q.step;
-                    borders.has_ac[b] = any_ac;
-                    borders.pos[b] = (px + bx, py + by, j);
-                    borders.len = b + 1;
-                }
+            let any_ac_v = (q0 & no_dc_mask) | q1 | q2 | q3;
+            let any_ac_a = any_ac_v.to_array();
+            let any_ac = (any_ac_a[0] | any_ac_a[1] | any_ac_a[2] | any_ac_a[3]) != 0;
+            if any_ac || first != 0 {
+                self.nonzero_mask |= 1u32 << (base + j);
             }
-        });
+            if is_border {
+                let b = borders.len;
+                let recon = &mut borders.recon[b];
+                if any_ac {
+                    recon[0..4].copy_from_slice(&(q0 * ac_step).to_array());
+                    recon[4..8].copy_from_slice(&(q1 * ac_step).to_array());
+                    recon[8..12].copy_from_slice(&(q2 * ac_step).to_array());
+                    recon[12..16].copy_from_slice(&(q3 * ac_step).to_array());
+                }
+                recon[0] = first * dc_q.step;
+                borders.has_ac[b] = any_ac;
+                borders.pos[b] = (px + bx, py + by, j);
+                borders.len = b + 1;
+            }
+        }
     }
 
     #[cfg(not(all(

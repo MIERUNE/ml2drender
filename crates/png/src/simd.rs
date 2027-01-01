@@ -41,7 +41,8 @@ pub(super) fn row<const CH: usize>(
     }
     #[cfg(target_arch = "x86_64")]
     {
-        fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+        let level = scratch.level;
+        fearless_simd::dispatch!(level, simd => {
             row_with::<_, CH>(simd, sink, row, above, scratch, adler, previous_size)
         })
     }
@@ -69,11 +70,9 @@ fn row_with<S: Simd, const CH: usize>(
     }
     // Sum every byte on dense rows, only the changed pixels on sparse ones.
     let dense = previous_size >= row.len() / 8;
-    #[cfg(target_arch = "aarch64")]
     let use_staged = previous_size >= row.len() / 4;
     let mut seen = 0;
     for ((part, x), y) in scratch.line.chunks_mut(PART).zip(row.chunks(PART)).zip(above.chunks(PART)) {
-        #[cfg(target_arch = "aarch64")]
         if use_staged {
             if !up::<_, CH, true, true>(simd, part, x, y, &mut scratch.masks, adler) {
                 return false;
@@ -138,7 +137,6 @@ fn up<S: Simd, const CH: usize, const SUM: bool, const ALPHA: bool>(
         let (y, yt) = y.as_chunks::<256>();
         let mut lo = u16x8::splat(simd, 0);
         let mut hi = u16x8::splat(simd, 0);
-        #[cfg(target_arch = "aarch64")]
         let (mut lo1, mut hi1, mut s1_0, mut s1_1) =
             (u16x8::splat(simd, 0), u16x8::splat(simd, 0), u16x8::splat(simd, 0), u16x8::splat(simd, 0));
         let mut prefix = u32x4::splat(simd, 0);
@@ -156,29 +154,19 @@ fn up<S: Simd, const CH: usize, const SUM: bool, const ALPHA: bool>(
                         g_or |= z;
                     }
                     if SUM {
-                        #[cfg(target_arch = "aarch64")]
-                        {
-                            // Two independent accumulator chains (7 live vectors, zero spills):
-                            // cuts uadalp/uaddw latency in half and halves prefix updates.
-                            if j & 1 == 0 {
-                                prefix += (s1_0 + s1_1).pairwise_widening_add();
-                                s1_0 += z.pairwise_widening_add();
-                                let (l, h) = z.widen();
-                                lo += l;
-                                hi += h;
-                            } else {
-                                s1_1 += z.pairwise_widening_add();
-                                let (l, h) = z.widen();
-                                lo1 += l;
-                                hi1 += h;
-                            }
-                        }
-                        #[cfg(not(target_arch = "aarch64"))]
-                        {
-                            prefix += (lo + hi).pairwise_widening_add();
+                        // Two independent accumulator chains (7 live vectors, zero spills):
+                        // cuts widening-add latency in half and halves prefix updates.
+                        if j & 1 == 0 {
+                            prefix += (s1_0 + s1_1).pairwise_widening_add();
+                            s1_0 += z.pairwise_widening_add();
                             let (l, h) = z.widen();
                             lo += l;
                             hi += h;
+                        } else {
+                            s1_1 += z.pairwise_widening_add();
+                            let (l, h) = z.widen();
+                            lo1 += l;
+                            hi1 += h;
                         }
                     }
                     i32x4::from_bytes(z)
@@ -203,27 +191,13 @@ fn up<S: Simd, const CH: usize, const SUM: bool, const ALPHA: bool>(
             };
             let first = i16x8::from_slice(simd, &first);
             let last = i16x8::from_slice(simd, &last);
-            #[cfg(target_arch = "aarch64")]
-            let (weighted, total_a) = {
-                let off = (4 * CH) as i16;
-                let weights = i16x8::from_bytes(lo.to_bytes()).pairwise_dot_product(first + off)
-                    + i16x8::from_bytes(hi.to_bytes()).pairwise_dot_product(last + off)
-                    + i16x8::from_bytes(lo1.to_bytes()).pairwise_dot_product(first)
-                    + i16x8::from_bytes(hi1.to_bytes()).pairwise_dot_product(last);
-                (
-                    prefix * (8 * CH) as u32 + u32x4::from_bytes(weights.to_bytes()),
-                    (s1_0 + s1_1).pairwise_widening_add().reduce_sum() as u64,
-                )
-            };
-            #[cfg(not(target_arch = "aarch64"))]
-            let (weighted, total_a) = {
-                let weights = i16x8::from_bytes(lo.to_bytes()).pairwise_dot_product(first)
-                    + i16x8::from_bytes(hi.to_bytes()).pairwise_dot_product(last);
-                (
-                    prefix * (4 * CH) as u32 + u32x4::from_bytes(weights.to_bytes()),
-                    (lo + hi).pairwise_widening_add().reduce_sum() as u64,
-                )
-            };
+            let off = (4 * CH) as i16;
+            let weights = i16x8::from_bytes(lo.to_bytes()).pairwise_dot_product(first + off)
+                + i16x8::from_bytes(hi.to_bytes()).pairwise_dot_product(last + off)
+                + i16x8::from_bytes(lo1.to_bytes()).pairwise_dot_product(first)
+                + i16x8::from_bytes(hi1.to_bytes()).pairwise_dot_product(last);
+            let weighted = prefix * (8 * CH) as u32 + u32x4::from_bytes(weights.to_bytes());
+            let total_a = (s1_0 + s1_1).pairwise_widening_add().reduce_sum() as u64;
             b += a * (d.len() * 64 * CH) as u64 + weighted.reduce_sum() as u64;
             a += total_a;
         }
@@ -277,8 +251,9 @@ mod tests {
         let mut scratch = Scratch {
             line: vec![0; row.len()],
             masks: [0; PART / 256],
-            #[cfg(target_arch = "aarch64")]
             stage: [0; crate::STAGE_MASK + 1 + 16],
+            #[cfg(target_arch = "x86_64")]
+            level: fearless_simd::Level::new(),
         };
         let mut actual = vec![0; row.len() * 2 + 32];
         let mut expected = actual.clone();
@@ -301,13 +276,13 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn paired_codes_match_literals_at_every_bit_offset() {
         paired_codes::<3>();
         paired_codes::<4>();
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     fn paired_codes<const CH: usize>() {
         // With long codes and a preceding run, a single write may leave
         // too few bits for the carry. Exercise both sides of that boundary.

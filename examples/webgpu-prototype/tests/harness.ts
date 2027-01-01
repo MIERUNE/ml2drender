@@ -98,6 +98,15 @@ const CASES = {
     { paint: ['heatmap-intensity', 0.5] }, { paint: ['heatmap-weight', by(0, 1.5)] }, { paint: ['heatmap-radius', by(8, 40)] },
     { paint: ['heatmap-opacity', 0.7] }, { paint: ['heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, '#ffd', 0.4, '#f80', 1, '#400']] },
     { view: { zoom: 12.4, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, ...turns]],
+  'heatmap geometry': [{ type: 'heatmap', layout: { 'heatmap-geometry-mode': 'line' },
+    paint: { 'heatmap-radius': 25, 'heatmap-weight': 0.45 } }, { type: 'geojson', data: { type: 'FeatureCollection',
+    features: [middle(), ...wires(), ...points(5)].map((feature, id) => ({ ...feature, id })) } }, [
+    { name: 'one line', paint: ['heatmap-weight', ['case', ['==', ['id'], 1], 0.45, 0]] },
+    { name: 'one outline', paint: ['heatmap-weight', ['case', ['==', ['id'], 0], 0.45, 0]] },
+    { paint: ['heatmap-weight', 0.45] },
+    { layout: ['heatmap-geometry-mode', 'polygon'] }, ...turns,
+    { paint: ['heatmap-radius', byId(10, 20, 30)] }, { view: { pixelRatio: 2 } },
+    { name: 'vertices', layout: ['heatmap-geometry-mode', 'point'] }, { layout: ['heatmap-geometry-mode', 'line'] }]],
   fill: [{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]), 'fill-opacity': 0.5 } }, source('squares', 'vector'), [
     ...turns, { paint: ['fill-opacity', 1] }, { paint: ['fill-outline-color', '#000'] }, ...turns, ...mixed,
     { paint: ['fill-rounded-corner-distance', 40] }, { view: { bearing: 30, zoom: 12.4 } }]],
@@ -158,6 +167,68 @@ const ANIMATIONS = {
 } satisfies Record<string, [object[], object, (Step & { at: number; late?: boolean })[]]>;
 
 const tests = {
+  /** Check reuse against a new renderer, including a write only received in a skipped frame. */
+  async heatCache() {
+    const line = (id: number, x: number) => ({ type: 'Feature', id, properties: {},
+      geometry: { type: 'LineString', coordinates: [toLngLat(x, 130), toLngLat(x, 370)] } });
+    const data = { type: 'FeatureCollection', features: [middle(), line(3, 545), line(4, 100)] };
+    const doc = { version: 8, sources: { s: { type: 'geojson', data } },
+      layers: ['polygon', 'point'].map(mode => ({
+        id: mode, type: 'heatmap', source: 's', layout: { 'heatmap-geometry-mode': mode },
+        paint: { 'heatmap-radius': 18, 'heatmap-opacity': 0.7 } as Record<string, unknown>,
+      })) };
+    let camera = view();
+    const core = new Core(wasm, doc, camera);
+    const executor = await gpu(), reference = await gpu();
+    const states: { name: string; passes: number; uploaded: number; max: number }[] = [];
+    const edit = (id: string, property: string, value: unknown) => {
+      doc.layers.find(l => l.id === id)!.paint[property] = value;
+      core.edit([{ type: 'paint', id, property, value }]);
+    };
+    const capture = async (name: string) => {
+      const before = executor.densityPasses;
+      executor.prepare(core.gpuFrame());
+      executor.present();
+      executor.redraw();
+      const actual = await executor.pixels();
+      reference.reset();
+      const fresh = new Core(wasm, doc, camera);
+      reference.prepare(fresh.gpuFrame());
+      reference.present();
+      const expected = await reference.pixels();
+      let max = 0;
+      for (let i = 0; i < actual.length; i++) max = Math.max(max, Math.abs(actual[i]! - expected[i]!));
+      states.push({ name, passes: executor.densityPasses - before, uploaded: executor.uploaded, max });
+      fresh.free();
+    };
+    await capture('first');
+    edit('polygon', 'heatmap-opacity', 0.5);
+    edit('point', 'heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, 'transparent', 1, '#f00']);
+    await capture('color');
+    edit('polygon', 'heatmap-radius', 20);
+    executor.prepare(core.gpuFrame());
+    await capture('skipped span write');
+    edit('point', 'heatmap-weight', 0.4);
+    executor.prepare(core.gpuFrame());
+    await capture('skipped point write');
+    edit('point', 'heatmap-intensity', 2);
+    await capture('uniform');
+    for (const dx of [2, 30, -20, 48, 49]) {
+      core.setView(camera = view(dx));
+      await capture('pan ' + dx);
+    }
+    data.features[0] = middle(368, 345);
+    core.edit([{ type: 'update-geojson', id: 's', upsert: [data.features[0]], remove: [] }]);
+    await capture('geometry');
+    core.setView(camera = { ...camera, width: 513 });
+    await capture('resize');
+    await capture('still');
+    executor.destroy();
+    reference.destroy();
+    core.free();
+    return states;
+  },
+
   /** Change a layer between two others, and compare each state with the CPU. */
   async layer(name: keyof typeof CASES, count?: number) {
     const [layer, data, steps] = CASES[name] as unknown as [{ paint?: Record<string, unknown>; layout?: Record<string, unknown> }, object | null, Step[]];
@@ -626,6 +697,99 @@ const tests = {
     return out;
   },
 
+  async skippedWallColors(ao: boolean) {
+    const property = ao ? 'fill-extrusion-ambient-occlusion-wall-intensity' : 'fill-extrusion-color';
+    const before = ao ? 0.2 : '#cc8844', after = ao ? 0.9 : '#44cc88';
+    const camera = { ...view(), pitch: 48 };
+    const features = Array.from({ length: 64 }, (_, id) => {
+      const x = 16 + id % 8 * 29, y = 16 + Math.floor(id / 8) * 29;
+      const ring = [toLngLat(x, y), toLngLat(x + 18, y), toLngLat(x + 18, y + 16), toLngLat(x, y + 16)];
+      return { type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [[...ring, ring[0]]] } };
+    });
+    const scene = (value: number | string) => ({
+      version: 8,
+      sources: { city: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      layers: [{ id: 'blocks', type: 'fill-extrusion', source: 'city', paint: {
+        // Leave the six roof rows between consecutive walls unchanged
+        // so the uploader keeps separate ranges for the scatter pass.
+        'fill-extrusion-height': 360, 'fill-extrusion-color': '#cc8844', 'fill-extrusion-roof-color': '#cc8844',
+        'fill-extrusion-ambient-occlusion-wall-radius': 180, [property]: value,
+      } }],
+    });
+    const live = await gpu(), fresh = await gpu();
+    const core = new Core(wasm, scene(before), camera), reference = new Core(wasm, scene(after), camera);
+    live.prepare(core.gpuFrame());
+    live.present();
+    const initial = await live.pixels();
+    core.edit([{ type: 'paint', id: 'blocks', property, value: after }]);
+    const frame = core.gpuFrame();
+    const length = new DataView(frame.bytes.buffer, frame.bytes.byteOffset).getUint32(0, true);
+    const { writes } = JSON.parse(new TextDecoder().decode(frame.bytes.subarray(4, 4 + length)));
+    live.prepare(frame);
+    live.prepare(core.gpuFrame());
+    live.present();
+    fresh.prepare(reference.gpuFrame());
+    fresh.present();
+    const [actual, expected] = await Promise.all([live.pixels(), fresh.pixels()]);
+    const changed = actual.some((v, i) => v !== initial[i]);
+    const equal = actual.every((v, i) => v === expected[i]);
+    core.free();
+    reference.free();
+    live.destroy();
+    fresh.destroy();
+    return { changed, equal, uploaded: writes.length > 0, scattered: writes.some((w: { scatterEnd?: number }) => w.scatterEnd !== undefined) };
+  },
+
+  async effectEdits() {
+    const tower = (id: number, x: number, height: number) => ({
+      type: 'Feature', id, properties: { height }, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(x, 112), toLngLat(x + 54, 112), toLngLat(x + 54, 184), toLngLat(x, 184), toLngLat(x, 112),
+      ]] },
+    });
+    const features = [tower(1, 96, 600), tower(2, 182, 500)];
+    const style = {
+      version: 8, light: { position: [1, 270, 55], 'shadow-intensity': 0.75 },
+      sources: { city: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      layers: [
+        { id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
+        { id: 'homes', type: 'fill-extrusion', source: 'city', paint: {
+          'fill-extrusion-color': '#456', 'fill-extrusion-height': ['get', 'height'],
+          'fill-extrusion-ambient-occlusion-ground-radius': 400,
+          'fill-extrusion-ambient-occlusion-ground-intensity': 0.6,
+        } },
+      ],
+    };
+    const live = await gpu(), fresh = await gpu();
+    const core = new Core(wasm, style, view());
+    const states = [];
+    for (const [stage, x, height, pitch, bearing] of [
+      ['first', 96, 600, 32, 0], ['grow', 96, 900, 32, 0], ['shrink', 96, 240, 32, 0],
+      ['tilt', 96, 240, 45, 0], ['skip', 108, 650, 45, 0], ['turn', 108, 650, 45, 24],
+      ['flat', 108, 650, 0, 24], ['zero', 108, 0, 0, 24], ['back', 96, 600, 32, 0],
+    ] as const) {
+      const camera = { ...view(), pitch, bearing };
+      core.setView(camera);
+      features[0] = tower(1, x, height);
+      core.edit([{ type: 'update-geojson', id: 'city', upsert: [features[0]], remove: [] }]);
+      if (stage === 'skip') live.prepare(core.gpuFrame());
+      live.prepare(core.gpuFrame());
+      live.present();
+      const reference = new Core(wasm, style, camera);
+      fresh.reset();
+      fresh.prepare(reference.gpuFrame());
+      fresh.present();
+      const [a, b] = await Promise.all([live.pixels(), fresh.pixels()]);
+      const equal = a.every((v, i) => v === b[i]);
+      const hits = [120, 160, 210].every(x => live.hits(x, 140).join() === fresh.hits(x, 140).join());
+      states.push({ stage, equal, hits, passes: live.effectPasses, restores: live.effectRestores });
+      reference.free();
+    }
+    core.free();
+    live.destroy();
+    fresh.destroy();
+    return states;
+  },
+
   async buildingPan(ao = false) {
     const style = { version: 8, sources: { city: { type: 'geojson', data: polygon() } }, layers: [
       { id: 'tower', type: 'fill-extrusion', source: 'city',
@@ -732,10 +896,46 @@ const tests = {
     return frames;
   },
 
+  async roofShadows() {
+    const block = (id: number, left: number, right: number, h: number) => ({
+      type: 'Feature', id, properties: { h }, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(left, 120), toLngLat(right, 120), toLngLat(right, 200),
+        toLngLat(left, 200), toLngLat(left, 120),
+      ]] },
+    });
+    const core = new Core(wasm, { version: 8, state: { darkness: { default: 0 } },
+      light: { position: [1, 270, 45], 'shadow-intensity': ['global-state', 'darkness'],
+        intensity: 0.7, 'ambient-intensity': 0.3 },
+      sources: { s: { type: 'geojson', data: { type: 'FeatureCollection',
+        features: [block(1, 90, 150, 1000), block(2, 160, 242, 100)] } } },
+      layers: [{ type: 'fill-extrusion', id: 'b', source: 's', paint: {
+        'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-color': '#eeeeee',
+      } }],
+    }, view());
+    const executor = await gpu();
+    const out = [];
+    for (const [darkness, height] of [[0], [1], [1], [1, 100], [1, 1000], [0]] as const) {
+      executor.change(core, () => {
+        core.setGlobalState({ darkness });
+        if (height) core.edit([{ type: 'update-geojson', id: 's', upsert: [block(1, 90, 150, height)], remove: [] }]);
+      });
+      const rgba = await executor.pixels();
+      const cpu = core.render();
+      const colors = (bytes: Uint8Array | Uint8ClampedArray) =>
+        [120, 175, 226].map(x => bytes[(160 * 512 + x) * 4]!);
+      out.push({ gpu: colors(rgba), cpu: colors(cpu.bytes), hits: executor.hits(175, 160) });
+      cpu.hits.free();
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async roofStyles() {
     // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
+    // A square has a zero-length hip ridge, identical to a pyramid.
     const polygon = { type: 'Polygon', coordinates: [[toLngLat(90, 110), toLngLat(190, 110),
-      toLngLat(190, 210), toLngLat(90, 210), toLngLat(90, 110)]] };
+      toLngLat(190, 220), toLngLat(90, 220), toLngLat(90, 110)]] };
     const core = new Core(wasm, { version: 8,
       state: { darkness: { default: 0 }, sunPosition: { default: [1, 270, 45] },
         skyTint: { default: '#ffffff' }, ambient: { default: 0.5 }, direct: { default: 0.5 } },
@@ -834,7 +1034,8 @@ const tests = {
         'fill-extrusion-ambient-occlusion-wall-radius': 20,
         'fill-extrusion-ambient-occlusion-wall-intensity': id === 'high' ? 0.6 : 0 },
     });
-    const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
+    // Use white ambient light to isolate one blend of the lit red roof over white.
+    const core = new Core(wasm, { version: 8, light: { intensity: 0 }, sources: { s: { type: 'geojson', data } }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },
       { id: 'land', type: 'fill', source: 's', filter: ['==', ['id'], 2], paint: { 'fill-color': '#fff' } },
       layer('high', 100, '#f00'),
@@ -906,12 +1107,13 @@ const tests = {
         return { color: [...rgba.slice(offset, offset + 4)], hits: executor.hits(x + 0.5, y + 0.5) };
       };
       // The same Wasm instance can switch back to orthographic rendering
-      // between GPU frames. Lighting differs, but roof order must survive edits.
+      // between GPU frames. Check roof lighting and order after each edit.
       const cpu = core.render();
       const offset = (512 * 250 + 140) * 4;
       const cpuRoof = [...cpu.bytes.slice(offset, offset + 3)];
+      const cpuHits = [140, 385, 352, 410].map(x => cpu.hits.at(x + 0.5, 250.5));
       cpu.hits.free();
-      out.push({ stage, cpuRoof, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
+      out.push({ stage, cpuRoof, cpuHits, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
         hole: at(410, 250), seam: at(385, 256), outer: at(470, 250) });
     }
     executor.destroy();
@@ -1190,6 +1392,29 @@ const tests = {
     executor.destroy();
     const [prepare, idle] = sums.map(v => +(v / repeats).toFixed(2));
     return { edit: +(edited / repeats).toFixed(2), prepare, gpu: idle, uploaded: Math.round(uploaded / repeats), most, first };
+  },
+
+  async failedUpload() {
+    const core = new Core(wasm, style(features(500)), view());
+    const executor = await gpu();
+    try {
+      executor.change(core, () => {});
+      const bad = core.gpuFrame();
+      const waiting = core.gpuFrame();
+      executor.prepare({ ...bad, bytes: new Uint8Array(0) });
+      executor.prepare(waiting);
+      let failed = false;
+      try { executor.present(); } catch { failed = true; }
+      const released = [bad, waiting].map(({ hits }) => {
+        try { hits.at(0, 0); } catch (error) { return String(error).includes('given up'); }
+        return false;
+      });
+      executor.change(core, () => {});
+      return { failed, released, hits: executor.hits(330, 300) };
+    } finally {
+      executor.destroy();
+      core.free();
+    }
   },
 
   /** Give up the hits on screen before each change. */

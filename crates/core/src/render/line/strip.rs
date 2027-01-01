@@ -34,9 +34,9 @@ pub(super) struct VertexScratch {
 /// The rotation (sin, cos) from tile to screen of a line at each of its `points` (tile and projected
 /// position). It follows the line itself: a projection that is not conformal turns every direction
 /// differently, and a line widened along the turned tile normal would be too thin.
-fn line_rotations(points: &[(P, P, f64)], fallback: &RotationGrid, out: &mut Vec<(f64, f64)>) {
+pub(super) fn line_rotations<T>(points: &[(P, P, T)], fallback: &RotationGrid, out: &mut Vec<(f64, f64)>) {
     // The directions of the segment from `a` to `b` in both spaces.
-    let step = |a: &(P, P, f64), b: &(P, P, f64)| {
+    let step = |a: &(P, P, T), b: &(P, P, T)| {
         let unit = |a: P, b: P| {
             let d = [b[0] - a[0], b[1] - a[1]];
             let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
@@ -69,6 +69,22 @@ fn line_rotations(points: &[(P, P, f64)], fallback: &RotationGrid, out: &mut Vec
         });
         before = after;
     }
+}
+
+/// A translation turns with the map, independently of the line's direction.
+#[inline]
+pub(super) fn screen_translation(tr: P, grid: &RotationGrid, pos: P) -> P {
+    if tr == [0., 0.] {
+        return tr;
+    }
+    let (sin, cos) = grid.at(pos);
+    [tr[0] * cos - tr[1] * sin, tr[0] * sin + tr[1] * cos]
+}
+
+/// Rotate the offset with the projected line, then apply both shifts in output pixels.
+#[inline]
+pub(super) fn shifted_point(c: P, [ox, oy]: P, (sin, cos): (f64, f64), [tx, ty]: P, dpr: f64) -> P {
+    [c[0] + (ox * cos - oy * sin + tx) * dpr, c[1] + (ox * sin + oy * cos + ty) * dpr]
 }
 
 /// The stroke of a feature, in pixels from its centre line.
@@ -714,22 +730,16 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             let mut shift = None;
             for (v, &i) in path.iter().zip(&point_of[screen.len()..]) {
                 let (pos, c, _) = points[i as usize];
-                let (sin, cos) = turns[i as usize - start];
-                let [ox, oy] = stroke.extrude(v);
-                let [tx, ty] = match shift {
+                let turn = turns[i as usize - start];
+                let translation = match shift {
                     Some((at, t)) if at == i => t,
                     _ => {
-                        let t = if tr == [0.0, 0.0] {
-                            tr
-                        } else {
-                            let (sin, cos) = rotations.at(pos);
-                            [tr[0] * cos - tr[1] * sin, tr[0] * sin + tr[1] * cos]
-                        };
+                        let t = screen_translation(tr, rotations, pos);
                         shift = Some((i, t));
                         t
                     }
                 };
-                screen.push([c[0] + (ox * cos - oy * sin + tx) * dpr, c[1] + (ox * sin + oy * cos + ty) * dpr]);
+                screen.push(shifted_point(c, stroke.extrude(v), turn, translation, dpr));
             }
         }
     }
