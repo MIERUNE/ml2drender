@@ -202,7 +202,13 @@ impl PackedGeometry {
         let cache = self.layer.cache.get_or_init(|| (0..self.layer.slots).map(|_| OnceLock::new()).collect());
         cache[self.slot as usize].get_or_init(|| match self.raw().decode_compact() {
             Ok(decoded) => DecodedPaths {
-                paths: FlatPaths { points: decoded.points, offsets: decoded.offsets, line_length: 0.0 },
+                paths: FlatPaths {
+                    points: decoded.points,
+                    offsets: decoded.offsets,
+                    #[cfg(feature = "gpu-prototype")]
+                    z: Default::default(),
+                    line_length: 0.0,
+                },
                 min: decoded.min,
                 max: decoded.max,
             },
@@ -221,6 +227,8 @@ pub struct DecodedPaths {
 
 #[derive(Debug, Default, Clone)]
 pub struct FlatPaths {
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) z: Box<[f32]>,
     points: Box<[[i32; 2]]>,
     offsets: Box<[u32]>,
     /// Tile units of the whole line that a `lineMetrics` part was cut from, or 0 if unknown.
@@ -278,7 +286,13 @@ impl PathBuilder {
     }
 
     pub(crate) fn finish(self) -> FlatPaths {
-        FlatPaths { points: self.points.into_boxed_slice(), offsets: self.offsets.into_boxed_slice(), line_length: 0.0 }
+        FlatPaths {
+            points: self.points.into_boxed_slice(),
+            offsets: self.offsets.into_boxed_slice(),
+            #[cfg(feature = "gpu-prototype")]
+            z: Default::default(),
+            line_length: 0.0,
+        }
     }
 }
 
@@ -792,7 +806,13 @@ pub fn slice_layer(
             } else {
                 let points: Box<[[i32; 2]]> = src_pts.iter().map(to_child_i).collect();
                 let offsets: Box<[u32]> = if src_offsets.len() <= 2 { Box::default() } else { src_offsets.into() };
-                Geometry::Ready(FlatPaths { points, offsets, line_length: 0.0 })
+                Geometry::Ready(FlatPaths {
+                    points,
+                    offsets,
+                    #[cfg(feature = "gpu-prototype")]
+                    z: Default::default(),
+                    line_length: 0.0,
+                })
             };
             features.push(Feature { id: f.id.clone(), ty: f.ty, properties: f.properties.clone(), geometry });
             continue;
@@ -845,6 +865,8 @@ pub fn slice_layer(
             coords => Geometry::Ready(FlatPaths {
                 points: coords.into(),
                 offsets: out.offsets.as_slice().into(),
+                #[cfg(feature = "gpu-prototype")]
+                z: Default::default(),
                 line_length: 0.0,
             }),
         };

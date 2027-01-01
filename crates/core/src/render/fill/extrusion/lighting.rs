@@ -42,7 +42,7 @@ impl ExtrusionLight {
         ([self.direction, self.ambient, self.direct], self.default_light)
     }
 
-    pub(super) fn factor(&self, normal: Vertex, ao: f64) -> [f32; 3] {
+    pub(crate) fn factor(&self, normal: Vertex, ao: f64) -> [f32; 3] {
         // Preserve the prototype's unmodified top color and wall contrast
         // when the style has no explicit light.
         if self.default_light {

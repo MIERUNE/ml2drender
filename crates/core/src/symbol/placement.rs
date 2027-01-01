@@ -732,7 +732,9 @@ pub(crate) fn place(
     let mut placers: crate::hash::HashMap<(usize, usize), BucketPlacer> = Default::default();
     let placer = |li: usize, bi: usize| -> BucketPlacer {
         let LayerInputs { resolved, buckets } = inputs.layers[li].as_ref().expect("a layer with buckets");
-        BucketPlacer::new(ctx, resolved, &layers[li].buckets[bi], &buckets[bi].1, &owned[li], tiled)
+        let mut p = BucketPlacer::new(ctx, resolved, &layers[li].buckets[bi], &buckets[bi].1, &owned[li], tiled);
+        p.filter = layers[li].layer.placement_filter();
+        p
     };
     let mut tile = tiled.then(|| TileState::new(t, padding));
     let mut hidden = Vec::new();
@@ -937,6 +939,7 @@ fn skip_far(
 /// global options of the renderer. Equal inputs place labels equally.
 #[derive(PartialEq)]
 pub(crate) struct Inputs {
+    pitch: f64,
     camera: Transform,
     tiled: bool,
     layers: Vec<Option<LayerInputs>>,
@@ -959,7 +962,7 @@ impl Inputs {
                 Some(LayerInputs { resolved, buckets })
             })
             .collect();
-        Self { camera: ctx.transform.clone(), tiled, layers }
+        Self { pitch: ctx.pitch, camera: ctx.transform.clone(), tiled, layers }
     }
 }
 
@@ -1039,6 +1042,7 @@ impl Settings {
 }
 
 struct BucketPlacer<'a> {
+    filter: Option<&'a crate::expression::Expression>,
     ctx: &'a Ctx<'a>,
     bucket: &'a SymbolBucket,
     settings: &'a Settings,
@@ -1060,6 +1064,7 @@ impl<'a> BucketPlacer<'a> {
         tiled: bool,
     ) -> Self {
         BucketPlacer {
+            filter: None,
             ctx,
             bucket,
             settings,
@@ -1438,6 +1443,27 @@ impl<'a> BucketPlacer<'a> {
         // A world copy past a projection's antimeridian (also drawn on the map's other side).
         if (!is_globe && !self.proj.in_domain(inst.anchor)) || self.skipped(i) {
             return false;
+        }
+        if let Some(filter) = self.filter {
+            let f = &bucket.features[inst.feature].f;
+            let env = self.ctx.eval_environment(bucket.tile.overscaled_z as f64);
+            let env = if let Some((ratio, ..)) = self.proj.globe_perspective(inst.anchor) {
+                env.with_distance_from_camera(ratio.recip())
+            } else {
+                let t = self.ctx.transform;
+                let y = t.world_to_screen(self.proj.world(inst.anchor))[1] - t.pixel_size()[1] as f64 * 0.5;
+                let focal = 1.5 * t.viewport_size[1] * t.pixel_ratio;
+                env.with_distance_from_camera(1. - y * self.ctx.pitch.to_radians().sin() / focal)
+            };
+            let input = env.context().with_feature(&f.feature);
+            let value = match &f.spatial {
+                Some(shape) => filter
+                    .evaluate_spatial(&input, &crate::expression::spatial::SpatialRow::new(f.index, &shape.input())),
+                None => filter.evaluate(&input),
+            };
+            if !value.is_truthy() {
+                return false;
+            }
         }
         let (text_mode, icon_mode) = (self.settings.text_mode, self.settings.icon_mode);
         let mut placed_text: Option<([f64; 4], bool, bool)> = None;

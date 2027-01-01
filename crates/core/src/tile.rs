@@ -491,6 +491,10 @@ impl Transform {
 
 /// Fill a tile URL template.
 pub fn tile_url(templates: &[String], id: TileId, scheme_tms: bool, hidpi: bool) -> String {
+    tile_url_in(templates, id, scheme_tms, hidpi, false)
+}
+
+pub(crate) fn tile_url_in(templates: &[String], id: TileId, scheme_tms: bool, hidpi: bool, identity: bool) -> String {
     let t = &templates[((id.x + id.y) as usize) % templates.len().max(1)];
     let y = if scheme_tms { (1u32 << id.z) - 1 - id.y } else { id.y };
     let mut quadkey = String::new();
@@ -504,13 +508,23 @@ pub fn tile_url(templates: &[String], id: TileId, scheme_tms: bool, hidpi: bool)
         let max_y = PI * 6378137.0 - id.y as f64 * size;
         format!("{},{},{},{}", min_x, max_y - size, min_x + size, max_y)
     };
+    // The requested tile grid defines the units. An output warp still
+    // fetches Mercator tiles. Identity uses the square [-90, 90] on each axis.
+    let local = if identity && t.contains("{bbox}") {
+        let size = 180. / (1u64 << id.z) as f64;
+        let x = f64::from(id.x) * size - 90.;
+        let y = 90. - f64::from(id.y) * size;
+        Some(format!("{},{},{},{}", x, y - size, x + size, y))
+    } else {
+        None
+    };
     t.replace("{prefix}", &format!("{:x}{:x}", id.x % 16, id.y % 16))
         .replace("{z}", &id.z.to_string())
         .replace("{x}", &id.x.to_string())
         .replace("{y}", &y.to_string())
         .replace("{quadkey}", &quadkey)
         .replace("{bbox-epsg-3857}", &bbox)
-        .replace("{bbox}", &bbox)
+        .replace("{bbox}", local.as_ref().unwrap_or(&bbox))
         .replace("{ratio}", if hidpi { "@2x" } else { "" })
 }
 
@@ -552,6 +566,7 @@ mod tests {
     #[test]
     fn urls() {
         let id = TileId { z: 3, x: 1, y: 2 };
+        assert_eq!(tile_url_in(&["{bbox}".into()], id, true, false, true), "-67.5,22.5,-45,45");
         assert_eq!(tile_url(&["t/{z}/{x}/{y}.pbf".into()], id, false, false), "t/3/1/2.pbf");
         assert_eq!(tile_url(&["{z}-{x}-{y}".into()], id, true, false), "3-1-5");
         assert_eq!(tile_url(&["{quadkey}".into()], id, false, false), "021");

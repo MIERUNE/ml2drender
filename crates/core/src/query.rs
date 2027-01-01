@@ -590,7 +590,7 @@ impl FeatureIndex {
         // What stands on the terrain shows above all that is in the picture of the ground.
         #[cfg(feature = "gpu-prototype")]
         let on_ground = |layer: &LayerIndex| {
-            self.drape.is_some() && !layer.upright && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol")
+            self.drape.is_some() && layer.buildings.is_empty() && !layer.upright && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol")
         };
         #[cfg(feature = "gpu-prototype")]
         let order = order.clone().filter(|(_, l)| !on_ground(l)).chain(order.filter(|(_, l)| on_ground(l)));
@@ -644,7 +644,7 @@ impl FeatureIndex {
                 .map_err(json_error)
             };
             #[cfg(feature = "gpu-prototype")]
-            if layer.info.kind == "fill-extrusion" {
+            if !layer.buildings.is_empty() {
                 if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
                     if let Some((_, record)) = nearest.filter(|&(i, _)| i == _i) {
                         emit_record(&layer.info, record)?;

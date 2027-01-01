@@ -13,6 +13,7 @@ render-tests = []
 scene-capture = []
 # Private experiment: fills as buffers and draws for a WebGPU executor.
 gpu-prototype = []
+perspective = ["gpu-prototype"]
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
 font-faces = [

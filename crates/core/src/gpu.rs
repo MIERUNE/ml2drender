@@ -60,6 +60,8 @@ struct Ground {
 }
 
 // The same vertices back both the GPU upload and a frame's surface hits.
+mod elevated;
+mod software;
 mod surface;
 pub(crate) use surface::{Surface, SurfaceRows};
 
@@ -104,6 +106,8 @@ struct ExtrusionFrame {
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
 pub(crate) struct Meshes {
+    pub(crate) ground_pitch: Option<f64>,
+    ground_lighting: f64,
     /// The ground of the last frame.
     grid: Option<Arc<camera::HeightField>>,
     // The ground behind the last frame and its building foundations. Several
@@ -1055,6 +1059,21 @@ impl Renderer {
                     }
                     LayerInput::Features { name, src } => {
                         let resolved = frame.get(self, name, src);
+                        if let Some(mode) = self.line_height(layer) {
+                            if camera.tiled || globe.is_some_and(|g| g.globeness > 0.) || transform.identity {
+                                return unsupported("elevated lines outside a Mercator viewport");
+                            }
+                            let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                elevated::lines(layer, mode, &ctx, tiles, &camera, index.as_deref_mut())
+                            });
+                            if !rows.is_empty() {
+                                tiles.push((
+                                    (layer.index, render::dummy_tile()),
+                                    Part::Buildings(rows, None, None, [0.; 3], None),
+                                ));
+                            }
+                            return Ok(());
+                        }
                         if *layer.layer_type() == LayerType::FillExtrusion {
                             // A tilted flat map has the same camera as one with terrain, and can keep the same meshes.
                             if let Some(globe) = globe.filter(|globe| globe.globeness > 0.) {

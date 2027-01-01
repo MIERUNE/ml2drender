@@ -1674,6 +1674,10 @@ impl Renderer {
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
+        #[cfg(feature = "gpu-prototype")]
+        {
+            ctx.pitch = self.gpu.ground_pitch.unwrap_or_else(|| self.tilt());
+        }
         #[cfg(feature = "label-reports")]
         {
             ctx.keep_label_text = self.label_reports;
@@ -2177,6 +2181,12 @@ impl Renderer {
         }
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> = self.style.layers.iter().map(|l| !l.is_hidden(&visible_ctx)).collect();
+        #[cfg(feature = "gpu-prototype")]
+        if self.gpu.ground_pitch.is_some() {
+            for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
+                *show &= *layer.layer_type() != LayerType::FillExtrusion && self.line_height(layer).is_none();
+            }
+        }
         let candidates = self.take_frame_candidates();
         let view = draw_view::DrawView::new(self, &visible);
         let [w, h] = view.size;

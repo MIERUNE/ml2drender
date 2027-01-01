@@ -1,0 +1,216 @@
+//! Elevated GeoJSON lines. Clip the centerline to its owner tile before
+//! projecting. Interpolate altitude across tile edges and terrain samples.
+use super::{FeatureIndex, Layer, Renderer, Surface, camera::Camera};
+use crate::{
+    geojson::HeightMode,
+    mvt::Geometry,
+    render::{self, Ctx, EXTENT, TileFeatures},
+    source::Data,
+};
+use std::sync::Arc;
+
+impl Renderer {
+    pub(crate) fn line_height(&self, layer: &Layer) -> Option<HeightMode> {
+        if layer.layer_type() != &crate::LayerType::Line {
+            return None;
+        }
+        let Data::GeoJson { index, .. } = &self.sources.get(layer.source()?)?.data else { return None };
+        let mode = index.height_mode();
+        (mode != HeightMode::None).then_some(mode)
+    }
+}
+
+type Vertex = [f64; 3];
+fn interpolate(a: Vertex, b: Vertex, t: f64) -> Vertex {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
+}
+
+fn owned(a: Vertex, b: Vertex) -> Option<[Vertex; 2]> {
+    let (mut lo, mut hi) = (0f64, 1f64);
+    for k in 0..2 {
+        let d = b[k] - a[k];
+        if d == 0. {
+            if !(0.0..EXTENT).contains(&a[k]) {
+                return None;
+            }
+        } else {
+            let (u, v) = (-a[k] / d, (EXTENT - a[k]) / d);
+            lo = lo.max(u.min(v));
+            hi = hi.min(u.max(v));
+        }
+    }
+    (hi > lo).then(|| [interpolate(a, b, lo), interpolate(a, b, hi)])
+}
+
+/// Extrude in device pixels after projection so a vertical segment has a
+/// well-defined width. All triangles are also used for visibility queries.
+struct Stroke<'a> {
+    radius: f64,
+    join: &'a str,
+    cap: &'a str,
+    miter: f64,
+    color: u32,
+}
+
+impl Stroke<'_> {
+    fn draw(&self, points: &[Vertex], rows: &mut Vec<[u32; 4]>) {
+        if points.len() < 2 {
+            return;
+        }
+        let r = self.radius;
+        let mut triangle = |tri: [Vertex; 3]| {
+            rows.extend(
+                tri.map(|[x, y, z]| [(x as f32).to_bits(), (y as f32).to_bits(), (z as f32).to_bits(), self.color]),
+            )
+        };
+        let offset = |p: Vertex, [x, y]: [f64; 2]| [p[0] + r * x, p[1] + r * y, p[2]];
+        let disk = |p, triangle: &mut dyn FnMut([Vertex; 3])| {
+            let n = (std::f64::consts::PI * r.sqrt()).ceil().clamp(8., 48.) as usize;
+            let mut last = offset(p, [1., 0.]);
+            for i in 1..=n {
+                let (s, c) = (std::f64::consts::TAU * i as f64 / n as f64).sin_cos();
+                let next = offset(p, [c, s]);
+                triangle([p, last, next]);
+                last = next;
+            }
+        };
+        let closed = points.first() == points.last();
+        let normal = |a: Vertex, b: Vertex| {
+            let (x, y) = (a[1] - b[1], b[0] - a[0]);
+            let len = x.hypot(y);
+            (len > 1e-8).then(|| [x / len, y / len])
+        };
+        let mut previous = if closed { normal(points[points.len() - 2], points[0]) } else { None };
+        for (i, pair) in points.windows(2).enumerate() {
+            let (mut a, mut b) = (pair[0], pair[1]);
+            let Some(n) = normal(a, b) else { continue };
+            if let Some(m) = previous {
+                let cross = m[0] * n[1] - m[1] * n[0];
+                let dot = m[0] * n[0] + m[1] * n[1];
+                if self.join == "round" && dot < 0.99999 {
+                    disk(a, &mut triangle);
+                } else if cross.abs() > 1e-8 {
+                    let sign = -cross.signum();
+                    let left = offset(a, m.map(|v| sign * v));
+                    let right = offset(a, n.map(|v| sign * v));
+                    triangle([a, left, right]);
+                    if self.join == "miter" && 2. <= self.miter * self.miter * (1. + dot) {
+                        let corner = offset(a, std::array::from_fn(|k| sign * (m[k] + n[k]) / (1. + dot)));
+                        triangle([left, corner, right]);
+                    }
+                }
+            } else if self.cap == "round" {
+                disk(a, &mut triangle);
+            } else if self.cap == "square" {
+                a = offset(a, [-n[1], n[0]]);
+            }
+            if !closed && i + 2 == points.len() {
+                if self.cap == "round" {
+                    disk(b, &mut triangle);
+                } else if self.cap == "square" {
+                    b = offset(b, [n[1], -n[0]]);
+                }
+            }
+            let neg = n.map(|v| -v);
+            let [l, r, u, v] = [offset(a, n), offset(a, neg), offset(b, n), offset(b, neg)];
+            triangle([l, r, u]);
+            triangle([u, r, v]);
+            previous = Some(n);
+        }
+    }
+}
+
+pub(super) fn lines(
+    layer: &Layer,
+    mode: HeightMode,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    camera: &Camera,
+    mut index: Option<&mut FeatureIndex>,
+) -> Surface {
+    let [w, h] = ctx.transform.pixel_size();
+    if let Some(idx) = &mut index {
+        idx.begin_layer(layer, [0, 0, w, h]);
+    }
+    let mut rows = Vec::new();
+    let mut picks = Vec::new();
+    let mut points = Vec::new();
+    for (tile_i, tf) in tiles.iter().enumerate() {
+        let world = ctx.tile_to_world(&tf.tile);
+        let tr = ctx.translate(layer, "line", &tf.tile);
+        for f in ctx.bucket_features(layer, tf, Some("line-sort-key")) {
+            let Geometry::Ready(g) = &tf.layer.features[f.index].geometry else { continue };
+            let paint = |key: &str| ctx.paint(layer, key, Some(&f), &tf.tile);
+            let width = render::num(&paint("line-width")) * ctx.transform.pixel_ratio;
+            let color = render::color(&paint("line-color"), render::num(&paint("line-opacity")));
+            if !width.is_finite() || width <= 0. || color[3] <= 0. {
+                continue;
+            }
+            let rgba = u32::from_le_bytes(color.map(|c| (c * 255.).round() as u8));
+            use crate::expression::style::Layout;
+            let layout = |k| ctx.layout(layer, k, Some(&f), &tf.tile);
+            let join = layout(Layout::LineJoin);
+            let cap = layout(Layout::LineCap);
+            let stroke = Stroke {
+                radius: width * 0.5,
+                join: join.as_str().unwrap_or("miter"),
+                cap: cap.as_str().unwrap_or("butt"),
+                miter: render::num(&layout(Layout::LineMiterLimit)),
+                color: rgba,
+            };
+            let start = rows.len();
+            let mut heights = g.z.iter();
+            for path in g.iter() {
+                let mut previous = None;
+                for &[x, y] in path {
+                    let p = [x as f64, y as f64, heights.next().copied().unwrap_or(0.) as f64];
+                    let Some(a) = previous.replace(p) else { continue };
+                    let Some([a, b]) = owned(a, p) else { continue };
+                    let [a, b] = [a, b].map(|[x, y, z]| {
+                        let [u, v] = world([x, y]);
+                        [u + tr[0], v + tr[1], z]
+                    });
+                    let relative = mode == HeightMode::Ground;
+                    let steps = if relative { camera.ground_steps(a, b) } else { 1 };
+                    let mut last = a;
+                    for j in 1..=steps {
+                        let next = if j == steps { b } else { interpolate(a, b, j as f64 / steps as f64) };
+                        if let Some([a, b]) = camera.line_segment([last, next], relative) {
+                            if points.last() != Some(&a) {
+                                stroke.draw(&points, &mut rows);
+                                points.clear();
+                                points.push(a);
+                            }
+                            if a != b {
+                                points.push(b);
+                            }
+                        }
+                        last = next;
+                    }
+                }
+                stroke.draw(&points, &mut rows);
+                points.clear();
+            }
+            if index.is_some() && start < rows.len() {
+                picks.push((tile_i, f, start..rows.len()));
+            }
+        }
+    }
+    let rows: Surface = Arc::new(rows.into());
+    if let Some(idx) = index {
+        for (i, f, range) in picks {
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for v in rows.section(&range) {
+                for k in 0..3 {
+                    let value = f32::from_bits(v[k]);
+                    lo[k] = lo[k].min(value);
+                    hi[k] = hi[k].max(value);
+                }
+            }
+            let tile = crate::query::BuildingTile::new(&tiles[i], false, std::iter::once((&f, range, [lo, hi])));
+            idx.buildings(&rows, &Arc::new(tile), None);
+        }
+    }
+    rows
+}

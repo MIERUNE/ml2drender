@@ -202,6 +202,7 @@ pub type WordBreaker = fn(&str) -> Vec<usize>;
 type TileCache<K, T> = RefCell<HashMap<K, HashMap<Vec<RenderTile>, Rc<Vec<T>>>>>;
 
 pub struct Ctx<'a> {
+    pub(crate) pitch: f64,
     pub transform: &'a Transform,
     pub text_quality: TextQuality,
     pub line_breaking: LineBreaking,
@@ -257,6 +258,7 @@ impl<'a> Ctx<'a> {
     pub fn new(transform: &'a Transform, images: &'a crate::sprite::ImageMap) -> Self {
         Self {
             transform,
+            pitch: 0.,
             text_quality: TextQuality::GlJs,
             line_breaking: LineBreaking::default(),
             #[cfg(feature = "label-reports")]
@@ -344,7 +346,10 @@ impl<'a> Ctx<'a> {
         let check = self.script_check;
         #[cfg(not(feature = "font-faces"))]
         let check = &crate::symbol::is_supported_script;
-        let env = ex::Environment::at_zoom(zoom).with_bearing(self.transform.bearing_deg).with_supported_script(check);
+        let env = ex::Environment::at_zoom(zoom)
+            .with_pitch(self.pitch)
+            .with_bearing(self.transform.bearing_deg)
+            .with_supported_script(check);
         match self.global_state {
             Some(state) => env.with_global_state(state.clone()),
             None => env,
@@ -401,9 +406,13 @@ impl<'a> Ctx<'a> {
     /// Whether a filter pass already run for the layer's group selected no feature of the tile.
     /// Never runs the pass itself.
     pub(crate) fn known_empty(&self, layer: &Layer, tile: RenderTile) -> bool {
-        layer.filter_batch.as_ref().is_some_and(|batch| {
-            self.filter_matches.borrow().get(&(layer.filter_id, tile)).is_some_and(|m| m.features_for(batch).is_empty())
-        })
+        layer.placement_filter().is_none()
+            && layer.filter_batch.as_ref().is_some_and(|batch| {
+                self.filter_matches
+                    .borrow()
+                    .get(&(layer.filter_id, tile))
+                    .is_some_and(|m| m.features_for(batch).is_empty())
+            })
     }
 
     // Edits can inspect both the old and new value at the same index. Only bucket scans
@@ -415,6 +424,9 @@ impl<'a> Ctx<'a> {
                 .evaluate_spatial(&self.source_environment(zoom).context().with_feature(feature), row)
                 .is_truthy()
         }) && layer.filter().is_none_or(|filter| {
+            if layer.placement_filter().is_some() {
+                return true;
+            }
             filter.evaluate_spatial(&self.eval_context(zoom).with_feature(feature), row).is_truthy()
         })
     }
@@ -476,6 +488,9 @@ impl<'a> Ctx<'a> {
 
     /// Borrow the tile-order row numbers selected by a shared filter pass.
     fn filter_indices(&self, layer: &Layer, tf: &TileFeatures) -> Option<std::cell::Ref<'_, [usize]>> {
+        if layer.placement_filter().is_some() {
+            return None;
+        }
         let batch = layer.filter_batch.as_ref()?;
         let key = (layer.filter_id, tf.tile);
         self.filter_matches.borrow_mut().entry(key).or_insert_with(|| {
@@ -507,7 +522,7 @@ impl<'a> Ctx<'a> {
         let zoom = tf.tile.overscaled_z as f64;
         let canonical = Self::canonical(&tf.tile);
         let mut out = Vec::new();
-        let filter = layer.filter().map(AsRef::as_ref);
+        let filter = layer.filter().map(AsRef::as_ref).filter(|_| layer.placement_filter().is_none());
         let sort_prop = sort_key_prop.map(|p| layer.layout(p)).filter(|p| !p.is_constant());
         let scale = EXTENT / tf.layer.extent as f64;
         let needs_geometry = self
