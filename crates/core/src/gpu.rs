@@ -1905,7 +1905,7 @@ impl Renderer {
                         out.words(id, "index", indices, &mesh.indices);
                         held.hashes[slot] = hash;
                     }
-                    let slots = held.hashes.len();
+                    let slots = held.layout.slots;
                     for (k, (held, (inputs, new, _packed))) in held.channels.iter_mut().zip(shapes.channels).enumerate()
                     {
                         update(&mut out, &mut resizes, (id, k), held, new, slots);
@@ -1927,7 +1927,7 @@ impl Renderer {
                     meshes.next += 1;
                     let id = meshes.next;
                     let [vertices, indices] = layout.capacity;
-                    let index16 = shapes.indexed && !shapes.editable && vertices <= 65535 && indices > 0;
+                    let index16 = shapes.indexed && !layout.editable() && vertices <= 65535 && indices > 0;
                     let index_bytes = if index16 { (indices as usize).div_ceil(2) * 4 } else { indices as usize * 4 };
                     let modes: Vec<u32> = channels.iter().map(|c| class_mode(&c.classes)).collect();
                     let sizes: Vec<_> =
@@ -1937,7 +1937,7 @@ impl Renderer {
                         vertex: vertices as usize * shapes.stride * 4,
                         index: index_bytes,
                         index16,
-                        class: hashes.len() * 4,
+                        class: layout.slots * 4,
                         modes: Some(modes),
                         packed: Some(channels.iter().map(|c| c.packed).collect()),
                         shades: sizes,

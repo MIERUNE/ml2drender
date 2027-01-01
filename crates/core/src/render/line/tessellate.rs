@@ -621,17 +621,21 @@ pub(in crate::render) fn offset_near_join(normal: P, offset_normal: P) -> P {
 }
 
 /// `addOffsetDistances`: per vertex, how much longer the `line-offset` line is than the line up to
-/// it, per unit of offset (times the line's `linesofar` per distance if `scaled`), scaled by `k`
-/// into `out`. Between two vertices of a segment, the offset line is longer by the change in how
+/// it, per unit of offset (times the line's `linesofar` per distance if `scaled`), scaled by `k`.
+/// Between two vertices of a segment, the offset line is longer by the change in how
 /// far their offset vectors reach along it; the vertices of a join share a position and add nothing.
-pub(super) fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out: &mut Vec<f64>) {
-    out.clear();
-    out.reserve(b.vertices.len());
-    for (idx, path) in b.paths().enumerate() {
+pub(super) fn for_each_offset_vertex(
+    b: LineSlice<'_>,
+    scaled: bool,
+    k: f64,
+    mut emit: impl FnMut(usize, &Vertex, f64),
+) {
+    for (idx, range) in b.path_ranges().enumerate() {
         let scale = if scaled { b.line_scales[idx] } else { 1.0 };
         let mut d = 0.0;
         let mut prev: Option<(P, P)> = None;
-        for v in path {
+        for i in range {
+            let v = &b.vertices[i];
             let side = if v.up() { -1.0 } else { 1.0 };
             let o = v.offset.map(|o| side * o as f64 / EXTRUDE_SCALE);
             if let Some((p, po)) = prev {
@@ -640,10 +644,16 @@ pub(super) fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out:
                     d += ((o[0] - po[0]) * dx + (o[1] - po[1]) * dy) / (dx * dx + dy * dy).sqrt();
                 }
             }
-            out.push(d * scale * k);
+            emit(i, v, d * scale * k);
             prev = Some((v.pos, o));
         }
     }
+}
+
+pub(super) fn offset_distances_into(b: LineSlice<'_>, scaled: bool, k: f64, out: &mut Vec<f64>) {
+    out.clear();
+    out.reserve(b.vertices.len());
+    for_each_offset_vertex(b, scaled, k, |_, _, distance| out.push(distance));
 }
 
 #[cfg(test)]
