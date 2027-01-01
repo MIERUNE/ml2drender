@@ -1099,12 +1099,14 @@ mod simd {
                     return;
                 }
                 let scale = f32x4_mul(inv_scale, self.inv255);
+                let d = [f32x4_mul(r0, scale), f32x4_mul(r1, scale)];
                 if self.default_gray && rot.is_none() {
-                    let r2 = f32x4_add(f32x4_mul(r0, r0), f32x4_mul(r1, r1));
-                    let t2 = f32x4_mul(r2, f32x4_mul(scale, scale));
+                    // Keep the standard method's 0.625 slope factor and rounding order.
+                    let len2 = f32x4_add(f32x4_mul(d[0], d[0]), f32x4_mul(d[1], d[1]));
+                    let t2 = f32x4_mul(self.q2, len2);
                     let inv = f32x4_div(self.one, f32x4_sqrt(f32x4_add(self.one, t2)));
                     let ks = f32x4_mul(f32x4_sqrt(t2), inv);
-                    let sh_half = self.shade_half(r0, r1);
+                    let sh_half = self.shade_half(d[0], d[1]);
                     let src_rgb255 = f32x4_mul(f32x4_mul(f32x4_mul(sh_half, self.two), ks), k.f255);
                     let a = f32x4_add(f32x4_mul(f32x4_sub(self.one, inv), f32x4_sub(self.one, ks)), ks);
                     let inv_a = f32x4_sub(self.one, a);
@@ -1115,7 +1117,7 @@ mod simd {
                     }
                     return;
                 }
-                [f32x4_mul(r0, scale), f32x4_mul(r1, scale)]
+                d
             };
             if let Some((cos_t, sin_t)) = rot {
                 let (gx, gy) = (d[0], d[1]);
@@ -2232,6 +2234,43 @@ mod tests {
                 assert_eq!(target.px, els.map(|el| raster::opaque_pixel(ramp.interpolate(el)).unwrap()));
             }
         }
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn direct_default_hillshade_matches_standard_shading() {
+        use crate::render::{v128::*, x4};
+        let style = serde_json::json!({
+            "version":8, "sources":{"d":{"type":"raster-dem","tiles":[]}},
+            "layers":[{"id":"h","type":"hillshade","source":"d"}],
+        });
+        let r = crate::Renderer::new(&style.to_string(), crate::View::tile(0, 0, 0, 256)).unwrap();
+        let params = HillshadeParams::new(&r.style.layers[0], &r.ctx()).unwrap();
+        let s = simd::Standard::new(&params, None, 1., 1.);
+        let tex = Texture::from_premultiplied(2, 2, vec![[148, 132, 0, 255]; 4], false);
+        let (lvl, filter) = tex.level(params.filter, params.filter, 0.);
+        let k = x4::K::new();
+        let mut target = Target::new(4, 1);
+        target.px.fill([255; 4]);
+        let mut reference = Target::new(4, 1);
+        reference.px.fill([255; 4]);
+        let d = [20., 4.].map(|x| f32x4_splat(x * (9.5 / 255.)));
+        x4::blend(&mut reference, 0, s.shade_deriv(d), k.all_ones);
+        s.blend_direct(
+            lvl,
+            filter,
+            k.one,
+            k.one,
+            f32x4_splat(9.5),
+            None,
+            &mut target,
+            0,
+            k.all_ones,
+            f32x4_splat(0.5_f32.next_down()),
+            i32x4_splat(255),
+            &k,
+        );
+        assert_eq!(target.px, reference.px);
     }
 
     #[test]
