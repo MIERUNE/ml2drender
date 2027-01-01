@@ -1837,7 +1837,8 @@ export class Executor {
         data.set(toScreen, at);
         continue;
       }
-      const area = upright || kind === 'terrain' || kind === 'extrusion' ? FULL_VIEW : region;
+      // The rotation of effects already leads into the picture of the region.
+      const area = upright || kind === 'terrain' || kind === 'extrusion' || (kind === 'effects' && rotation) ? FULL_VIEW : region;
       const sx = toScreen[0] * area.scale, sy = toScreen[1] * area.scale;
       const tx = (toScreen[2] - area.x) * area.scale, ty = (toScreen[3] - area.y) * area.scale;
       const point = kind === 'point' && !globe;
