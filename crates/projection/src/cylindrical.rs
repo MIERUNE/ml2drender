@@ -2,7 +2,7 @@ use super::{Ellipsoid, Error, Meridian, RowCells, cached_row_in, row_latitude, u
 use crate::trig::FastSinCos;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
-/// Mercator (variant A with `k_0`, B with `lat_ts`).
+/// Mercator (variant A with `k_0`, B and C with `lat_ts`).
 #[derive(Debug)]
 pub(super) struct Merc {
     el: Ellipsoid,

@@ -34,6 +34,12 @@ const METHODS: &[MethodDef] = &[
     ),
     (9805, "Mercator (variant B)", "merc", &[(8823, "lat_ts"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
     (
+        1044,
+        "Mercator (variant C)",
+        "merc +variant_c",
+        &[(8823, "lat_ts"), (8821, "lat_0"), (8822, "lon_0"), (8826, "x_0"), (8827, "y_0")],
+    ),
+    (
         1024,
         "Popular Visualisation Pseudo Mercator",
         "webmerc",
@@ -108,6 +114,7 @@ const METHODS: &[MethodDef] = &[
     (1028, "Equidistant Cylindrical", "eqc", CYLINDRICAL),
     (1029, "Equidistant Cylindrical (Spherical)", "eqc +R_A", CYLINDRICAL),
     (1125, "Azimuthal Equidistant", "aeqd", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
+    (9831, "Guam Projection", "aeqd +guam", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
     (9840, "Orthographic", "ortho", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),
     (1041, "Krovak (North Orientated)", "krovak", KROVAK),
     (9806, "Cassini-Soldner", "cass", &[(8801, "lat_0"), (8802, "lon_0"), (8806, "x_0"), (8807, "y_0")]),

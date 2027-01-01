@@ -3,7 +3,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::densify::{Granularity, OrthoChords, PathSink, SMOOTH_BUFFER, Split, UNPROJECTED, densify_into};
+use super::densify::{
+    DensifyBounds, Granularity, OrthoChords, PathSink, SMOOTH_BUFFER, Split, UNPROJECTED, densify_into,
+};
 use super::fill::FillBucket;
 use super::line::LineBucket;
 #[cfg(feature = "gpu-prototype")]
@@ -125,6 +127,7 @@ pub(super) struct TilePathLoader<P> {
     projection: Option<(P, f64, Split)>,
     keep_crs: bool,
     safe_disk: (f64, f64),
+    visible_y: Option<[f64; 2]>,
     flat_max2: f64,
     flat_ok: bool,
     ortho: Option<OrthoChords>,
@@ -172,7 +175,23 @@ impl BucketPaths {
             }
             OrthoChords::new(&tf.tile, radius, center, *tol)
         });
-        TilePathLoader { scale, projection, keep_crs, safe_disk, flat_max2: flat_max * flat_max, flat_ok, ortho }
+        let visible_y =
+            ctx.transform.warp().and_then(crate::reproject::Warp::globe_visible_y_range).map(|[min_y, max_y]| {
+                let n = (1u64 << tf.tile.canonical.z) as f64;
+                let y0 = tf.tile.canonical.y as f64;
+                let to_tile = |wy: f64| if wy.is_finite() { (wy * n - y0) * EXTENT } else { wy };
+                [to_tile(min_y), to_tile(max_y)]
+            });
+        TilePathLoader {
+            scale,
+            projection,
+            keep_crs,
+            safe_disk,
+            visible_y,
+            flat_max2: flat_max * flat_max,
+            flat_ok,
+            ortho,
+        }
     }
 
     #[cfg(test)]
@@ -241,8 +260,12 @@ impl BucketPaths {
                     r.output.iter().copied(),
                     loader.projection.as_ref(),
                     loader.keep_crs,
-                    loader.safe_disk,
-                    loader.ortho.as_ref(),
+                    DensifyBounds {
+                        safe_disk: loader.safe_disk,
+                        ortho: loader.ortho.as_ref(),
+                        visible_y: loader.visible_y,
+                        skip_hidden_split: false,
+                    },
                 );
             } else if loader.flat_ok {
                 let start = self.points.len();
@@ -263,8 +286,12 @@ impl BucketPaths {
                         line.iter().map(|p| scale_point(p, scale)),
                         loader.projection.as_ref(),
                         loader.keep_crs,
-                        loader.safe_disk,
-                        loader.ortho.as_ref(),
+                        DensifyBounds {
+                            safe_disk: loader.safe_disk,
+                            ortho: loader.ortho.as_ref(),
+                            visible_y: loader.visible_y,
+                            skip_hidden_split: false,
+                        },
                     );
                 }
             } else {
@@ -272,8 +299,12 @@ impl BucketPaths {
                     scaled,
                     loader.projection.as_ref(),
                     loader.keep_crs,
-                    loader.safe_disk,
-                    loader.ortho.as_ref(),
+                    DensifyBounds {
+                        safe_disk: loader.safe_disk,
+                        ortho: loader.ortho.as_ref(),
+                        visible_y: loader.visible_y,
+                        skip_hidden_split: false,
+                    },
                 );
             }
             if loader.keep_crs {
@@ -288,14 +319,13 @@ impl BucketPaths {
         path: impl Iterator<Item = [f64; 2]>,
         projection: Option<&(impl Fn([f64; 2]) -> [f64; 2], f64, Split)>,
         keep_crs: bool,
-        safe_disk: (f64, f64),
-        ortho: Option<&OrthoChords>,
+        bounds: DensifyBounds<'_>,
     ) {
         if let Some((project, tol, split)) = projection {
             if keep_crs {
-                densify_into(&mut (&mut self.points, &mut self.crs), path, *split, *tol, safe_disk, ortho, project);
+                densify_into(&mut (&mut self.points, &mut self.crs), path, *split, *tol, bounds, project);
             } else {
-                densify_into(&mut self.points, path, *split, *tol, safe_disk, ortho, project);
+                densify_into(&mut self.points, path, *split, *tol, bounds, project);
             }
         } else {
             self.points.extend(path);

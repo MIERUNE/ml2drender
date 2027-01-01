@@ -2,6 +2,7 @@
 //! the triangulated footprint preserves cutouts and concave boundaries.
 use super::{RoofShape, Vertex};
 use crate::render::extrusion::RadialFootprint;
+use crate::render::roof::{Space, crossings, mix, side};
 
 type Point = [f64; 2];
 
@@ -23,14 +24,6 @@ pub(super) struct Roof {
     rise: f64,
     axes: [Vertex; 2],
     cuts: Vec<Vertex>,
-}
-
-fn dot([a, b, c]: Vertex, [x, y]: Point) -> f64 {
-    a * x + b * y + c
-}
-
-fn lerp(a: Point, b: Point, t: f64) -> Point {
-    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
 impl Roof {
@@ -59,7 +52,7 @@ impl Roof {
         for (axis, width) in axes.iter_mut().zip(&mut half) {
             let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
             for &p in ring {
-                let d = dot(*axis, p);
+                let d = side(*axis, p);
                 lo = lo.min(d);
                 hi = hi.max(d);
             }
@@ -74,7 +67,8 @@ impl Roof {
             height.unwrap_or_else(|| RoofShape::default_rise(half[0].min(half[1]) * meters)).clamp(0., top - base);
         // As in the CPU profile, hips run along the longer axis even
         // when the style direction makes u longer than v.
-        if shape == RoofShape::Hipped && half[0] > half[1] {
+        let hipped = matches!(shape, RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Mansard);
+        if hipped && half[0] > half[1] {
             axes.swap(0, 1);
             half.swap(0, 1);
         }
@@ -94,18 +88,14 @@ impl Roof {
                 Profile::Gable(ridge)
             }
             RoofShape::Gambrel => {
-                for k in [-0.65, 0., 0.65] {
+                for k in [-RoofShape::PITCH_BREAK, 0., RoofShape::PITCH_BREAK] {
                     cut(1., 0., k);
                 }
                 Profile::Gambrel
             }
             RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Pyramidal | RoofShape::Mansard => {
-                let aspect = match shape {
-                    RoofShape::Pyramidal => 1.,
-                    RoofShape::Hipped => half[1] / half[0],
-                    _ => (half[1] / half[0]).clamp(1.2, 100.),
-                };
-                let end = if shape == RoofShape::HalfHipped { 0.5 } else { 0. };
+                let aspect = if hipped { half[1] / half[0] } else { 1. };
+                let end = if shape == RoofShape::HalfHipped { RoofShape::HALF_HIP } else { 0. };
                 let mansard = shape == RoofShape::Mansard;
                 cut(1., 0., 0.);
                 for sign in [-1., 1.] {
@@ -113,8 +103,8 @@ impl Roof {
                         cut(sign, -aspect * side, aspect + end - 1.);
                     }
                     if mansard {
-                        cut(1., 0., sign * 0.65);
-                        cut(0., aspect, sign * (aspect - 0.35));
+                        cut(1., 0., sign * RoofShape::PITCH_BREAK);
+                        cut(0., aspect, sign * (aspect - 1. + RoofShape::PITCH_BREAK));
                     }
                 }
                 Profile::Hip { aspect, end, mansard }
@@ -132,7 +122,7 @@ impl Roof {
                     // rectangle, taper smoothly all the way to its four edges
                     // instead of cutting a circle through a coarse mesh.
                     let rectangular = ring.iter().any(|&p| {
-                        let [u, v] = axes.map(|a| dot(a, p));
+                        let [u, v] = axes.map(|a| side(a, p));
                         u * u + v * v > 1.05
                     });
                     Profile::Dome { rectangular }
@@ -146,7 +136,7 @@ impl Roof {
     }
 
     fn uv(&self, p: Point) -> Point {
-        self.axes.map(|a| dot(a, p).clamp(-1., 1.))
+        self.axes.map(|a| side(a, p).clamp(-1., 1.))
     }
 
     pub(super) fn curved(&self) -> bool {
@@ -190,7 +180,7 @@ impl Roof {
             let h = if self.curved() { (1. - t * t).max(0.).sqrt() } else { 1. - t };
             return [p[0], p[1], self.top - self.rise * (1. - h)];
         }
-        let broken = |r: f64| if r < 0.65 { 1. - 0.3 * r / 0.65 } else { 2. * (1. - r) };
+        let broken = |r| RoofShape::two_pitches(r).0;
         let h = match self.profile {
             Profile::Flat => 1.,
             Profile::Skillion => (1. - u) * 0.5,
@@ -222,40 +212,11 @@ impl Roof {
                 }
             });
         }
-        self.split(&tri, &self.cuts, &mut emit)
-    }
-
-    fn split(&self, polygon: &[Point], mut cuts: &[Vertex], emit: &mut impl FnMut([Vertex; 3])) {
-        while let Some((&plane, rest)) = cuts.split_first() {
-            cuts = rest;
-            if !polygon.iter().any(|&p| dot(plane, p) > 1e-9) || !polygon.iter().any(|&p| dot(plane, p) < -1e-9) {
-                continue;
+        Space::Tile.split(&tri, &self.cuts, &mut |polygon| {
+            for edge in polygon[1..].windows(2) {
+                emit([polygon[0], edge[0], edge[1]].map(|p| self.vertex(p)));
             }
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            let mut prev = polygon[polygon.len() - 1];
-            let mut a = dot(plane, prev);
-            for &p in polygon {
-                let b = dot(plane, p);
-                if a * b < 0. {
-                    let q = lerp(prev, p, a / (a - b));
-                    left.push(q);
-                    right.push(q);
-                }
-                if b <= 0. {
-                    left.push(p);
-                }
-                if b >= 0. {
-                    right.push(p);
-                }
-                (prev, a) = (p, b);
-            }
-            self.split(&left, cuts, emit);
-            self.split(&right, cuts, emit);
-            return;
-        }
-        for edge in polygon[1..].windows(2) {
-            emit([polygon[0], edge[0], edge[1]].map(|p| self.vertex(p)));
-        }
+        });
     }
 
     // Split walls at exactly the roof's creases. Gable ends use the wall paint.
@@ -264,18 +225,12 @@ impl Roof {
             emit([a[0], a[1], self.top], [b[0], b[1], self.top]);
             return;
         }
-        let mut ts = Vec::new();
-        for &plane in &self.cuts {
-            let (u, v) = (dot(plane, a), dot(plane, b));
-            if u * v < 0. {
-                ts.push(u / (u - v));
-            }
-        }
+        let mut ts = crossings(a, b, &self.cuts);
         ts.sort_unstable_by(f64::total_cmp);
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-10);
         let mut start = self.vertex(a);
         for t in ts {
-            let end = self.vertex(lerp(a, b, t));
+            let end = self.vertex(mix(a, b, t));
             emit(start, end);
             start = end;
         }
@@ -287,6 +242,16 @@ impl Roof {
 mod tests {
     use super::*;
     const RING: [Point; 4] = [[-2., -4.], [2., -4.], [2., 4.], [-2., 4.]];
+
+    #[test]
+    fn roofs_have_the_heights_of_the_cpu() {
+        let ring = [[-20., -40.], [20., -40.], [20., 40.], [-20., 40.]];
+        for (shape, p, expected) in crate::render::fill::ROOF_HEIGHTS {
+            let roof = Roof::new(shape, &ring, None, Some(10.), 15., 0., 1.);
+            let height = (roof.vertex(p)[2] - 5.) / 10.;
+            assert!((height - expected).abs() < 1e-9, "{shape:?} at {p:?}: {height}");
+        }
+    }
 
     #[test]
     fn curved_normals_follow_the_surface_in_metric_space() {

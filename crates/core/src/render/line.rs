@@ -214,6 +214,7 @@ impl TessellatedLines {
             linesofar_f64: if self.linesofar_f64.is_empty() { &[] } else { &self.linesofar_f64[range] },
             line_starts: &self.line_starts[fl.lines_start as usize..fl.lines_end as usize],
             line_scales: &self.line_scales[fl.lines_start as usize..fl.lines_end as usize],
+            bounds: fl.bounds,
         }
     }
 }

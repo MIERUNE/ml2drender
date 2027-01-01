@@ -1,8 +1,9 @@
 import {
-  type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ImageEncoder,
+  type Attribution, type Backend, type CoreState, type CoreView, type CoreBox, type Crs, type FeatureState, type ImageEncoder,
   type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type ScreenCamera, type StyleSpecification, type View,
-  coreState, coreView, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, prepareStyle, validateState,
+  coreBox, coreState, coreView, projectedGrid, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, prepareStyle, validateState,
 } from './api.ts';
+import { rememberPlane } from './camera.ts';
 import { capture, captureStyle, planEdits, sameValue } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import {
@@ -32,6 +33,10 @@ export interface MapSnapshot {
    * over a same-name sprite. Omitting it restores the sprite. */
   images?: Readonly<Record<string, MapImage>>;
   view: View;
+  /** Draw in this CRS, overriding the style projection. Requires a tileMatrixSet.
+   * The center is longitude/latitude and the zoom belongs to the grid.
+   * submitView keeps this CRS. Omit it in a full submission to restore the style projection. */
+  crs?: Crs;
   globalState?: Record<string, unknown>;
   featureState?: readonly FeatureState[];
 }
@@ -233,14 +238,15 @@ function readView(next: View): { view: View; pitchUnsupported: boolean } {
 
 /** Build a snapshot from captured parts, or return `base` if every part is the same. */
 function ownSnapshot(base: MapSnapshot | undefined, parts: MapSnapshot): MapSnapshot {
-  const { style, slots, overlays, view, globalState, featureState } = parts;
-  if (base && style === base.style && slots === base.slots && overlays === base.overlays && view === base.view
+  const { style, slots, overlays, view, crs, globalState, featureState } = parts;
+  if (base && style === base.style && slots === base.slots && overlays === base.overlays && view === base.view && crs === base.crs
     && globalState === base.globalState && featureState === base.featureState) return base;
   return Object.assign(Object.create(null), {
     style,
     ...(slots !== undefined ? { slots } : {}),
     ...(overlays !== undefined ? { overlays } : {}),
     view,
+    ...(crs !== undefined ? { crs } : {}),
     ...(globalState !== undefined ? { globalState } : {}),
     ...(featureState !== undefined ? { featureState } : {}),
   });
@@ -343,6 +349,7 @@ interface Pending {
   images?: ImageSet;
   versions: SourceVersions;
   view: CoreView;
+  box?: CoreBox;
   promise: Promise<SubmitOutcome>;
   resolve: (outcome: SubmitOutcome) => void;
   /** The previous submission, still unvalidated. It takes over if this one is rejected. */
@@ -366,6 +373,13 @@ function prepare(request: Pending, backend: Backend, previous?: Applied) {
   return { composed, versions, failed: failures, outcome: Object.freeze([...remapped, ...diagnostics]) };
 }
 
+function projectedBox(grid: ReturnType<typeof projectedGrid>, view: View): CoreBox {
+  const box = coreBox(grid.projjson, grid.cameraBox(view));
+  const [west, south, east, north] = box.bbox;
+  if (!(west < east && south < north)) throw new RangeError('Empty projected view');
+  return box;
+}
+
 interface Applied extends Composition {
   /** The latest accepted submission. Differs from `input` while an invalid overlay is replaced or omitted. */
   declared: MapSnapshot;
@@ -376,6 +390,8 @@ interface Applied extends Composition {
   backend: Backend;
   revision: number;
   view: CoreView;
+  grid?: ReturnType<typeof projectedGrid>;
+  box?: CoreBox;
   controller?: AbortController;
   draws?: Set<(frame: MapFrame | undefined) => void>;
   loading: boolean;
@@ -589,11 +605,16 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         // Capture as a snapshot field so that reordered overlays are matched by scope.
         capturedOverlays = (capture({ overlays: rawOverlays }, base?.input, immutable) as Partial<MapSnapshot>).overlays;
       }
+      path = 'crs';
+      const crs = capture(next.crs, base?.input.crs, immutable) as Crs | undefined;
+      if (crs !== undefined && !crs?.tileMatrixSet) throw new TypeError('crs.tileMatrixSet is required for cameras');
+      path = 'view';
       const capturedView = capture(view, base?.input.view, immutable) as View;
+      path = 'state';
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
       const capturedFeatureState = capture(featureState, base?.input.featureState, immutable) as readonly FeatureState[] | undefined;
       const input = ownSnapshot(base?.input, {
-        style: capturedStyle, slots: capturedSlots, overlays: capturedOverlays, view: capturedView,
+        style: capturedStyle, slots: capturedSlots, overlays: capturedOverlays, view: capturedView, crs,
         globalState: capturedGlobalState, featureState: capturedFeatureState,
       });
       const versions: SourceVersions = { base: baseVersions, overlays: overlayVersions };
@@ -631,7 +652,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         && sameValue(input.slots, queued.slots) && sameValue(input.overlays, queued.overlays);
       const sameImages = equalImages(images, pending?.images);
       if (pending && sameImages && sameStyle && pending.pitchUnsupported === pitchUnsupported
-        && sameValue(input.view, queued.view)
+        && sameValue(input.view, queued.view) && sameValue(input.crs, queued.crs)
         && sameValue(input.globalState, queued.globalState)
         && sameValue(input.featureState, queued.featureState)) {
         pending.versions = versions;
@@ -659,14 +680,16 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const composed = defer ? undefined : compose(input, pitchUnsupported, current);
       let resolve!: Pending['resolve'];
       const promise = new Promise<SubmitOutcome>(settle => { resolve = settle; });
-      // Only the style and images can still fail. Keep an unvalidated B as a fallback for C,
-      // unless both would pass or fail together. A long wait then holds one entry per style.
+      // Validate a pan on the current grid now, so a burst only holds one valid
+      // view. A new grid needs the backend in publish and can still reject its center.
+      path = 'view';
+      const box = current?.grid && input.crs === current.input.crs ? projectedBox(current.grid, input.view) : undefined;
       let fallback = pending;
-      if (fallback && sameImages && sameStyle) {
+      if (fallback && sameImages && sameStyle && (!input.crs || box)) {
         fallback.resolve({ status: 'superseded' });
         fallback = fallback.fallback;
       }
-      pending = { input, pitchUnsupported, composed, images, versions, view: camera, promise, resolve, fallback };
+      pending = { input, pitchUnsupported, composed, images, versions, view: camera, box, promise, resolve, fallback };
       schedule();
       return promise;
     } catch (error) {
@@ -733,7 +756,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const { input, style: next, state, styleDiagnostics, diagnostics, pitchUnsupported } = composed;
       if (!request.composed && previous && input.overlays === previous.input.overlays && input.style === previous.input.style
         && input.slots === previous.input.slots
-        && input.view === previous.input.view && input.globalState === previous.input.globalState
+        && input.view === previous.input.view && input.crs === previous.input.crs
+        && input.globalState === previous.input.globalState
         && input.featureState === previous.input.featureState && images === previous.images
         && pitchUnsupported === previous.pitchUnsupported) {
         staged?.dispose();
@@ -745,6 +769,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         settle(request.fallback, 'superseded');
         return;
       }
+      // Resolve the entire projected camera before changing the live style.
+      path = 'crs';
+      const grid = !input.crs ? undefined
+        : !staged && previous?.input.crs === input.crs ? previous.grid : projectedGrid(backend, input.crs);
+      const box = request.box ?? (grid && projectedBox(grid, input.view));
+      path = 'style';
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
       const edits = changesEscaping(editInput, input) ? null
@@ -794,7 +824,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       retireBefore(Infinity);
       current = {
         declared: request.input, input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
-        backend, revision,
+        backend, revision, grid, box,
         loading: !staged && !!previous?.loading,
       };
       pending = undefined;
@@ -857,11 +887,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     const ticket = ++sequence;
     try {
       const projection = active.style.projection;
-      const panOrigin = !projection || projection.type === 'mercator' ? hints?.panOrigin : undefined;
+      const panOrigin = !active.box && (!projection || projection.type === 'mercator') ? hints?.panOrigin : undefined;
       // A paused presentation loop can skip many revisions. Only draws need cancellation.
       const controller = active.controller ??= new AbortController();
       // Let the new draw join downloads before cancelling older draws.
-      const drawing = active.backend.render(view, active.state, controller.signal, {
+      const target = active.box ? { ...active.box, pixelRatio: view.pixelRatio } : view;
+      const drawing = active.backend.render(target, active.state, controller.signal, {
         nowMs, panOrigin, interrupt: hints?.[interruptFlag],
       });
       if (active === current) abortSuperseded();
@@ -872,7 +903,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       }
       if (!result.camera) {
         result.index?.dispose();
-        throw new Error('Expected a style camera');
+        throw new Error('Expected a frame camera');
       }
       const composed = !!active.input.overlays?.length;
       if (composed) {
@@ -916,6 +947,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       shownQuery?.dispose();
       shownQuery = captured.query;
       displayed = presentation(frame, captured.camera, shownQuery);
+      rememberPlane(displayed, captured.camera);
       notifyAll(observers);
       return true;
     } finally {

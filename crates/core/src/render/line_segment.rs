@@ -1143,7 +1143,7 @@ fn shade_stable_body_span<const CULL: bool>(
             let t1 = (safe_r - perp_base) / nx;
             let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
             let c0 = (lo.ceil() as i64).clamp(0, len as i64) as usize;
-            let c1 = (hi.floor() as i64 + 1).clamp(c0 as i64, len as i64) as usize;
+            let c1 = ((hi.floor() + 1.) as usize).clamp(c0, len);
             if c1 - c0 >= 4 {
                 shade_range(&mut row_px[..c0], if CULL { &row_occ[..c0] } else { &[] }, 0);
                 fill_core_span::<CULL>(&mut row_px[c0..c1], if CULL { &row_occ[c0..c1] } else { &[] }, layer, paint);
@@ -1202,7 +1202,7 @@ fn shade_body_span<const CULL: bool>(
     px_mask: Option<&Mask>,
     rx0: usize,
     yu: usize,
-    mut perp: f32,
+    perp: f32,
     p_step: f32,
     paint: &SegPaint,
 ) {
@@ -1211,25 +1211,30 @@ fn shade_body_span<const CULL: bool>(
         return;
     }
 
-    let outset_f = paint.outset_f;
-    let inner_r = paint.inner_r;
-    let inv_blur = paint.inv_blur;
-    let blender = &paint.blender;
     let len = row_px.len();
-
-    // Wide shallow spans (`|p_step|` small, `len >= 8`): split out the constant-alpha
-    // interior core `[c0, c1)` so it fills/blends in bulk instead of per-pixel branches.
+    let inner_r = paint.inner_r;
     if len >= 8 && inner_r > 0.0 && p_step != 0.0 {
-        let safe_r = f64::from(inner_r) - f64::from(p_step.abs()) * len as f64 * 1e-6 - 1e-4;
-        if safe_r > 0.0 {
-            let p0 = f64::from(perp);
-            let ps = f64::from(p_step);
-            let t0 = (-safe_r - p0) / ps;
-            let t1 = (safe_r - p0) / ps;
-            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
-            let c0 = (lo.ceil() as i64).clamp(0, len as i64) as usize;
-            let c1 = (hi.floor() as i64 + 1).clamp(c0 as i64, len as i64) as usize;
-            if c1 - c0 >= 4 {
+        let radius = f64::from(inner_r);
+        let p0 = f64::from(perp);
+        let ps = f64::from(p_step);
+        let t0 = (-radius - p0) / ps;
+        let t1 = (radius - p0) / ps;
+        let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        let c0 = (lo.ceil() as usize).min(len);
+        let c1 = ((hi.floor() + 1.) as usize).clamp(c0, len);
+        if c1 - c0 >= 4 {
+            // The reference loop accumulates f32 steps. On long shallow lines its
+            // endpoints can differ from the analytical intersection. The steps
+            // are monotone, so checking both endpoints covers the entire run.
+            let mut first = perp;
+            for _ in 0..c0 {
+                first += p_step;
+            }
+            let mut last = first;
+            for _ in c0 + 1..c1 {
+                last += p_step;
+            }
+            if first.abs() <= inner_r && last.abs() <= inner_r {
                 shade_body_fringe::<CULL>(
                     &mut row_px[..c0],
                     if CULL { &row_occ[..c0] } else { &[] },
@@ -1239,15 +1244,11 @@ fn shade_body_span<const CULL: bool>(
                     paint,
                 );
                 fill_core_span::<CULL>(&mut row_px[c0..c1], if CULL { &row_occ[c0..c1] } else { &[] }, layer, paint);
-                let mut p_after = perp;
-                for _ in 0..c1 {
-                    p_after += p_step;
-                }
                 shade_body_fringe::<CULL>(
                     &mut row_px[c1..],
                     if CULL { &row_occ[c1..] } else { &[] },
                     layer,
-                    p_after,
+                    last + p_step,
                     p_step,
                     paint,
                 );
@@ -1255,54 +1256,7 @@ fn shade_body_span<const CULL: bool>(
             }
         }
     }
-
-    if let Some(solid) = paint.opaque_px {
-        if !CULL {
-            for px in row_px.iter_mut() {
-                let dist = perp.abs();
-                perp += p_step;
-                if dist < outset_f {
-                    if dist <= inner_r {
-                        *px = solid;
-                    } else {
-                        let alpha = ((outset_f - dist) * inv_blur).min(1.0);
-                        *px = blender.blend(*px, alpha);
-                    }
-                }
-            }
-        } else {
-            for (px, &occ) in row_px.iter_mut().zip(row_occ) {
-                let dist = perp.abs();
-                perp += p_step;
-                if dist < outset_f && occ <= layer {
-                    if dist <= inner_r {
-                        *px = solid;
-                    } else {
-                        let alpha = ((outset_f - dist) * inv_blur).min(1.0);
-                        *px = blender.blend(*px, alpha);
-                    }
-                }
-            }
-        }
-    } else if !CULL {
-        for px in row_px.iter_mut() {
-            let dist = perp.abs();
-            perp += p_step;
-            if dist < outset_f {
-                let alpha = if dist <= inner_r { 1.0 } else { ((outset_f - dist) * inv_blur).min(1.0) };
-                *px = blender.blend(*px, alpha);
-            }
-        }
-    } else {
-        for (px, &occ) in row_px.iter_mut().zip(row_occ) {
-            let dist = perp.abs();
-            perp += p_step;
-            if dist < outset_f && occ <= layer {
-                let alpha = if dist <= inner_r { 1.0 } else { ((outset_f - dist) * inv_blur).min(1.0) };
-                *px = blender.blend(*px, alpha);
-            }
-        }
-    }
+    shade_body_fringe::<CULL>(row_px, row_occ, layer, perp, p_step, paint);
 }
 
 #[inline(always)]
@@ -1931,6 +1885,22 @@ mod tests {
                         assert_eq!(full[span.clone()], clipped[span], "c={c:?} path={path:?} clip at {x}, row {y}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn shallow_core_matches_repeated_scalar_steps() {
+        let layout = ThinLayout { cap: Cap::Round, join: Join::Round, miter_limit: 2.0, round_limit: 1.05 };
+        let painter = PathPainter::new([0, 0, 8192, 1], layout, [1.; 4], 13.5, 1., Shift::default(), false);
+        // Repeated f32 addition can cross the edge before the analytical intersection.
+        for (start, step) in [(10.86168, 0.0002), (-10.86168, -0.0002), (0., 1e-25)] {
+            let mut actual = vec![[0; 4]; 8192];
+            let mut expected = actual.clone();
+            shade_body_fringe::<false>(&mut expected, &[], 0, start, step, &painter.paint);
+            shade_body_span::<false>(&mut actual, &[], 0, None, 0, 0, start, step, &painter.paint);
+            for (x, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "x={x}, step={step}");
             }
         }
     }
