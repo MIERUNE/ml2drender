@@ -184,3 +184,59 @@ test('failed downloads keep WebGPU, retry with delays and recover', async t => {
     assert.ok([...tiles.values()].every(n => n <= 3), JSON.stringify([...tiles]));
   }
 });
+
+test('a lost GPU device is replaced, and the CPU draws until WebGPU works again', async t => {
+  const server = await preview({ root: import.meta.dirname, preview: { port: 0, host: '127.0.0.1' } });
+  t.after(() => server.close());
+  const browser = await chromium.launch({ channel: 'chrome', args: ['--enable-unsafe-webgpu'] });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  const base = server.resolvedUrls!.local[0];
+  await page.route('**/*', route => {
+    const url = route.request().url();
+    if (url.startsWith(base)) return route.continue();
+    if (url !== 'https://tiles.openfreemap.org/styles/liberty') return route.abort();
+    return route.fulfill({ json: { version: 8, sources: {}, layers: [{ id: 'paper', type: 'background', paint: { 'background-color': '#112233' } }] } });
+  });
+  const select = page.locator('#top-b .engine');
+  const shows = (engine: string, text: string) => page.waitForFunction(([engine, text]) =>
+    document.querySelector<HTMLSelectElement>('#top-b .engine')?.value === engine &&
+    document.querySelector('#top-b .stats')?.textContent?.includes(text), [engine, text], { timeout: 12000 });
+  await page.goto(base + '#map=4/0/0&layout=single&style=liberty&b=continuous');
+  await shows('continuous', 'Loaded in');
+  // Report a loss without waiting for a real one. The renderer ignores devices it destroyed itself.
+  type Fake = { devices: number; broken: boolean; lose: () => void };
+  const workers = page.workers();
+  for (const worker of workers) await worker.evaluate(() => {
+    const fake = (self as unknown as { fake: Fake }).fake = { devices: 0, broken: false, lose() {} };
+    const { requestDevice } = GPUAdapter.prototype;
+    GPUAdapter.prototype.requestDevice = async function (...args) {
+      if (fake.broken) throw new Error('No device');
+      const device = await requestDevice.apply(this, args);
+      fake.devices++;
+      Object.defineProperty(device, 'lost', { value: new Promise(resolve => {
+        fake.lose = () => resolve({ reason: 'unknown', message: 'Simulated' });
+      }) });
+      return device;
+    };
+  });
+  await select.selectOption('webgpu');
+  await shows('webgpu', 'Loaded in');
+  const counts = await Promise.all(workers.map(w => w.evaluate(() => (self as unknown as { fake: Fake }).fake.devices)));
+  const worker = workers[counts.indexOf(1)];
+  await worker.evaluate(() => (self as unknown as { fake: Fake }).fake.lose());
+  while (await worker.evaluate(() => (self as unknown as { fake: Fake }).fake.devices) < 2) await page.waitForTimeout(50);
+  await shows('webgpu', 'Loaded in');
+
+  await worker.evaluate(() => {
+    const { fake } = self as unknown as { fake: Fake };
+    fake.broken = true;
+    fake.lose();
+  });
+  await shows('continuous', 'Loaded in');
+  assert.match(await page.locator('#top-b .stats').innerText(), /WebGPU unavailable: No device|WebGPU unavailable: The GPU device was lost/);
+  assert.match(page.url(), /b=webgpu/, 'a reload tries WebGPU again');
+  await worker.evaluate(() => { (self as unknown as { fake: Fake }).fake.broken = false; });
+  await shows('webgpu', 'Loaded in');
+  assert.doesNotMatch(await page.locator('#top-b .stats').innerText(), /unavailable/);
+});
