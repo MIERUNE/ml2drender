@@ -5,10 +5,35 @@
 use super::arabic;
 use super::bidi;
 use super::glyphs::{BORDER, FontStack, Glyph, Glyphs, Metrics};
-use super::unicode;
+use super::layout::TextContent;
+use super::{line_breaks, unicode};
 use crate::expression::value::Formatted;
 use crate::sprite::StyleImage;
+use crate::{LineBreaking, WordBreaker};
+use std::mem::MaybeUninit;
 use std::rc::Rc;
+
+/// Input to text shaping: either a single unstyled string or a full [`Formatted`] sequence.
+#[derive(Clone, Copy)]
+pub enum TextInput<'a> {
+    Plain(&'a str),
+    Formatted(&'a Formatted),
+}
+
+impl<'a> From<&'a Formatted> for TextInput<'a> {
+    fn from(value: &'a Formatted) -> Self {
+        Self::Formatted(value)
+    }
+}
+
+impl<'a> From<&'a TextContent> for TextInput<'a> {
+    fn from(value: &'a TextContent) -> Self {
+        match value {
+            TextContent::Plain(s) => Self::Plain(s),
+            TextContent::Formatted(f) => Self::Formatted(f),
+        }
+    }
+}
 
 pub const ONE_EM: f64 = 24.0;
 pub const SHAPING_DEFAULT_OFFSET: f64 = -17.0;
@@ -107,6 +132,7 @@ pub(super) struct ShapeKey<S> {
     pub numbers: [u64; 5],
     pub vertical: bool,
     pub allow_vertical: bool,
+    pub line_breaking: LineBreaking,
 }
 
 impl Shaping {
@@ -118,15 +144,15 @@ impl Shaping {
 
 impl ShapeKey<&str> {
     fn to_owned(&self) -> ShapeKey<Box<str>> {
-        let Self { numbers, vertical, allow_vertical, .. } = *self;
+        let Self { numbers, vertical, allow_vertical, line_breaking, .. } = *self;
         let [font, anchor, justify] = [self.font, self.anchor, self.justify].map(Box::from);
-        ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical }
+        ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical, line_breaking }
     }
 
     fn matches(&self, k: &ShapeKey<Box<str>>) -> bool {
-        let ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical } = k;
-        let (numbers, vertical, allow_vertical) = (*numbers, *vertical, *allow_vertical);
-        *self == ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical }
+        let ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical, line_breaking } = k;
+        let (numbers, vertical, allow_vertical, line_breaking) = (*numbers, *vertical, *allow_vertical, *line_breaking);
+        *self == ShapeKey { font, anchor, justify, numbers, vertical, allow_vertical, line_breaking }
     }
 }
 
@@ -220,6 +246,22 @@ impl Shaped {
     pub(super) fn stats(&self) -> (usize, usize, usize) {
         let c = self.0.borrow();
         (c.styles.len(), c.styles.values().map(|(_, t)| t.len()).sum(), c.bytes)
+    }
+}
+
+/// Intern a MapLibre `text-anchor` value to its static name.
+#[inline]
+pub(in crate::symbol) fn canonical_anchor(anchor: &str) -> &'static str {
+    match anchor {
+        "left" => "left",
+        "right" => "right",
+        "top" => "top",
+        "bottom" => "bottom",
+        "top-left" => "top-left",
+        "top-right" => "top-right",
+        "bottom-left" => "bottom-left",
+        "bottom-right" => "bottom-right",
+        _ => "center",
     }
 }
 
@@ -327,7 +369,10 @@ impl Section<'_> {
     /// Glyph advance.
     fn advance(&self, c: char, spacing: f64, layout_text_size: f64) -> f64 {
         match self.kind {
-            SectionKind::Text { .. } => self.glyph(c, false).map_or(0.0, |g| g.metrics.advance * self.scale + spacing),
+            SectionKind::Text { .. } => {
+                let spacing = if unicode::joins_previous(c) { 0.0 } else { spacing };
+                self.glyph(c, false).map_or(0.0, |g| g.metrics.advance * self.scale + spacing)
+            }
             SectionKind::Image { image } => {
                 image.map_or(0.0, |img| display_size(img)[0] * self.scale * ONE_EM / layout_text_size + spacing)
             }
@@ -422,19 +467,12 @@ impl Ctx<'_> {
         // Keep the first scalar for bidi. A group can cross format sections, so
         // carry the original section for paint instead of using private-use tokens.
         let groups = clusters(text);
-        let starts: Vec<usize> = if input.chars.iter().copied().any(unspaced) {
-            icu_segmenter::WordSegmenter::new_dictionary(Default::default()).segment_str(text).collect()
-        } else {
-            Vec::new()
-        };
         let (mut i, mut offset, mut len) = (0, 0, 0);
-        let mut words = Vec::new();
+        let mut offsets = Vec::with_capacity(groups.len());
         for group in groups {
             let end = i + group.chars().count();
             let c = input.chars[i];
-            if len > 0 && unspaced(c) && unspaced(input.chars[len - 1]) && starts.binary_search(&offset).is_ok() {
-                words.push(len);
-            }
+            offsets.push(offset);
             let single = end == i + 1;
             let contains_image = !single
                 && input.section[i..end].iter().any(|&n| matches!(self.sections[n].kind, SectionKind::Image { .. }));
@@ -456,13 +494,15 @@ impl Ctx<'_> {
                     };
                     len += 1;
                 }
+                // Never break inside the group.
+                offsets.resize(len, usize::MAX);
             }
             i = end;
             offset += group.len();
         }
         input.chars.truncate(len);
         input.section.truncate(len);
-        words
+        offsets
     }
 
     fn total_width(&self, t: &Tagged, spacing: f64, layout_text_size: f64) -> f64 {
@@ -476,12 +516,19 @@ impl Ctx<'_> {
         spacing: f64,
         max_width: f64,
         layout_text_size: f64,
-        words: &[usize],
+        words: impl FnOnce() -> Vec<usize>,
+        mode: LineBreaking,
     ) -> Vec<usize> {
+        let is_image = |i: usize| matches!(self.sections[t.section[i]].kind, SectionKind::Image { .. });
+        let is_mandatory = |c| match mode {
+            LineBreaking::GlJs => c == '\n' || c == '\r',
+            LineBreaking::Unicode => line_breaks::is_mandatory(c),
+        };
         let total = self.total_width(t, spacing, layout_text_size);
-        if spacing >= 0.0 && total > 0.0 && total <= max_width && !t.chars.iter().any(|&c| c == '\n' || c == '\r') {
+        if spacing >= 0.0 && total > 0.0 && total <= max_width && !t.chars.iter().any(|&c| is_mandatory(c)) {
             return vec![t.chars.len()];
         }
+        let words = words();
         struct Break {
             index: usize,
             x: f64,
@@ -511,51 +558,64 @@ impl Ctx<'_> {
             }
             Break { index, x, prior: best, badness: best_badness }
         };
+        let gl_js_penalty = |i: usize| {
+            let c = t.chars[i];
+            let prev = t.chars[i - 1];
+            let ideographic = unicode::allows_ideographic_breaking(prev);
+            let breakable = matches!(
+                prev as u32,
+                0x0a | 0x0d | 0x20 | 0x26 | 0x29 | 0x2b | 0x2d | 0x2f | 0xad | 0xb7 | 0x200b | 0x2010 | 0x2013 | 0x2027
+            );
+            let image_before = is_image(i - 1);
+            if words.binary_search(&i).is_ok()
+                || breakable
+                || ideographic
+                || image_before
+                || (i + 1 < t.chars.len() && c == '(')
+            {
+                let mut penalty = 0.0;
+                if prev == '\n' || prev == '\r' {
+                    penalty -= 10000.0;
+                }
+                if ideographic && has_zwsp {
+                    penalty += 150.0;
+                }
+                if prev == '(' || prev == '\u{ff08}' {
+                    penalty += 50.0;
+                }
+                if c == ')' || c == '\u{ff09}' {
+                    penalty += 50.0;
+                }
+                return Some(penalty);
+            }
+            None
+        };
+        let mut allowed = match mode {
+            LineBreaking::GlJs => Vec::new(),
+            LineBreaking::Unicode => line_breaks::opportunities(&t.chars, is_image),
+        }
+        .into_iter()
+        .peekable();
         let mut x = 0.0;
         for i in 0..t.chars.len() {
             let c = t.chars[i];
-            if i > 0 {
-                let prev = t.chars[i - 1];
-                let ideographic = unicode::allows_ideographic_breaking(prev);
-                let breakable = matches!(
-                    prev as u32,
-                    0x0a | 0x0d
-                        | 0x20
-                        | 0x26
-                        | 0x29
-                        | 0x2b
-                        | 0x2d
-                        | 0x2f
-                        | 0xad
-                        | 0xb7
-                        | 0x200b
-                        | 0x2010
-                        | 0x2013
-                        | 0x2027
-                );
-                let image_before = matches!(self.sections[t.section[i - 1]].kind, SectionKind::Image { .. });
-                if words.binary_search(&i).is_ok()
-                    || breakable
-                    || ideographic
-                    || image_before
-                    || (i + 1 < t.chars.len() && c == '(')
-                {
-                    let mut penalty = 0.0;
-                    if prev == '\n' || prev == '\r' {
-                        penalty -= 10000.0;
+            let penalty = match (mode, i) {
+                (_, 0) => None,
+                (LineBreaking::GlJs, _) => gl_js_penalty(i),
+                (LineBreaking::Unicode, _) => match allowed.next_if(|o| o.index == i) {
+                    Some(o) if o.mandatory => Some(-10000.0),
+                    found if found.is_some() || words.binary_search(&i).is_ok() => {
+                        // Zero width spaces mark the preferred breaks.
+                        let prev = t.chars[i - 1];
+                        let preferred = !has_zwsp || prev == '\u{200b}' || unicode::is_whitespace(prev);
+                        Some(if preferred { 0.0 } else { 150.0 })
                     }
-                    if ideographic && has_zwsp {
-                        penalty += 150.0;
-                    }
-                    if prev == '(' || prev == '\u{ff08}' {
-                        penalty += 50.0;
-                    }
-                    if c == ')' || c == '\u{ff09}' {
-                        penalty += 50.0;
-                    }
-                    let b = evaluate(&breaks, i, x, penalty, false);
-                    breaks.push(b);
-                }
+                    _ => None,
+                },
+            };
+            if let Some(penalty) = penalty {
+                let b = evaluate(&breaks, i, x, penalty, false);
+                breaks.push(b);
             }
             if !unicode::is_whitespace(c) {
                 x += self.sections[t.section[i]].advance(c, spacing, layout_text_size);
@@ -593,6 +653,114 @@ fn justify_line(positioned: &mut PositionedLine, base: Option<usize>, justify: f
     }
 }
 
+pub(super) const DIRECT_LINE_LIMIT: usize = 32;
+
+/// Compact metrics returned by [`single_line_direct`]; the glyph references are written
+/// into a caller-owned scratch buffer to avoid copying 32 slots by value on every label.
+pub(super) struct DirectMetrics {
+    pub(super) len: usize,
+    pub(super) indent: f64,
+    pub(super) shift_x: f64,
+    pub(super) bounds: [f64; 4],
+    pub(super) reserved: bool,
+}
+
+#[inline(always)]
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || (b'\t'..=b'\r').contains(&b)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn single_line_direct<'a>(
+    raw: &str,
+    glyphs: &'a Glyphs,
+    font: &'a FontStack,
+    font_stack: &str,
+    max_width: f64,
+    justify: f64,
+    h_align: f64,
+    top: f64,
+    bottom: f64,
+    spacing: f64,
+    translate_x: f64,
+    buf: &mut [MaybeUninit<&'a Rc<Glyph>>; DIRECT_LINE_LIMIT],
+) -> Option<DirectMetrics> {
+    if spacing < 0.0 || raw.is_empty() {
+        return None;
+    }
+    #[cfg(feature = "font-faces")]
+    if let Some(faces) = glyphs.faces.as_deref()
+        && (faces.declares(font_stack, raw) || faces.may_use_local(font_stack, raw, Some(font)))
+    {
+        return None;
+    }
+    #[cfg(not(feature = "font-faces"))]
+    let _ = (glyphs, font_stack);
+    let mut len = 0;
+    let mut width = 0.0;
+    let mut last_x = 0.0;
+    let mut last_adv = 0.0;
+    let mut reserved = false;
+    if raw.is_ascii() {
+        let bytes = raw.as_bytes();
+        if bytes.len() > DIRECT_LINE_LIMIT * 4 || is_ascii_ws(bytes[0]) || is_ascii_ws(bytes[bytes.len() - 1]) {
+            return None;
+        }
+        for &b in bytes {
+            if b == b'\r' || b == b'\n' {
+                return None;
+            }
+            let Some(g) = font.get_ascii(b) else { continue };
+            last_x = width;
+            last_adv = g.metrics.advance;
+            width += last_adv + spacing;
+            if width > max_width || len >= DIRECT_LINE_LIMIT {
+                return None;
+            }
+            buf[len].write(g);
+            reserved |= g.reserved;
+            len += 1;
+        }
+    } else {
+        if raw.len() > DIRECT_LINE_LIMIT * 4
+            || raw.starts_with(unicode::is_whitespace)
+            || raw.ends_with(unicode::is_whitespace)
+        {
+            return None;
+        }
+        for c in raw.chars() {
+            if matches!(c, '\r' | '\n')
+                || (!c.is_ascii()
+                    && (bidi::is_rtl(c)
+                        || arabic::is_bare_mark(c)
+                        || arabic::unshaped(c).is_some()
+                        || (spacing != 0.0 && unicode::joins_previous(c))))
+            {
+                return None;
+            }
+            let Some(g) = font.get(c) else { continue };
+            last_x = width;
+            last_adv = g.metrics.advance;
+            width += last_adv + spacing;
+            if width > max_width || len >= DIRECT_LINE_LIMIT {
+                return None;
+            }
+            buf[len].write(g);
+            reserved |= g.reserved;
+            len += 1;
+        }
+    }
+    if !(width > 0.0 && width <= max_width) {
+        return None;
+    }
+    let line_width = (width - spacing).max(0.0);
+    let indent = if justify != 0.0 { (last_x + last_adv) * justify } else { 0.0 };
+    let shift_x = (justify - h_align) * line_width;
+    let left = translate_x + -h_align * line_width;
+    let right = left + line_width;
+    Some(DirectMetrics { len, indent, shift_x, bounds: [left, top, right, bottom], reserved })
+}
+
 // Keep only references while measuring. If the text wraps, no positioned
 // glyphs have been allocated or cloned. Longer runs use general shaping.
 fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Option<(PositionedLine, f64)> {
@@ -600,21 +768,25 @@ fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Op
     if text.len() > LIMIT * 4 || text.starts_with(unicode::is_whitespace) || text.ends_with(unicode::is_whitespace) {
         return None;
     }
-    let mut run = [None; LIMIT];
+    let mut run: [MaybeUninit<&Rc<Glyph>>; LIMIT] = [const { MaybeUninit::uninit() }; LIMIT];
     let mut len = 0;
     let mut width = 0.0;
     for c in text.chars() {
         if matches!(c, '\r' | '\n')
-            || (!c.is_ascii() && (bidi::is_rtl(c) || arabic::is_bare_mark(c) || arabic::unshaped(c).is_some()))
+            || (!c.is_ascii()
+                && (bidi::is_rtl(c)
+                    || arabic::is_bare_mark(c)
+                    || arabic::unshaped(c).is_some()
+                    || (spacing != 0.0 && unicode::joins_previous(c))))
         {
             return None;
         }
         let Some(g) = font.get(c) else { continue };
         width += g.metrics.advance + spacing;
-        if width > max_width {
+        if width > max_width || len >= LIMIT {
             return None;
         }
-        *run.get_mut(len)? = Some(g);
+        run[len].write(g);
         len += 1;
     }
     if !(width > 0.0 && width <= max_width) {
@@ -622,7 +794,9 @@ fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Op
     }
     let mut glyphs = Vec::with_capacity(len);
     let mut x = 0.0;
-    for &g in run[..len].iter().flatten() {
+    for slot in &run[..len] {
+        // SAFETY: `run[0..len]` were all initialized in the loop above.
+        let g = unsafe { slot.assume_init() };
         glyphs.push(PositionedGlyph {
             x,
             y: SHAPING_DEFAULT_OFFSET,
@@ -637,32 +811,62 @@ fn single_line(text: &str, font: &FontStack, spacing: f64, max_width: f64) -> Op
     Some((PositionedLine { glyphs, line_offset: 0.0 }, (width - spacing).max(0.0)))
 }
 
-/// Scripts written without spaces. Declared faces add dictionary word breaks for them.
-#[cfg(feature = "font-faces")]
+/// Scripts written without spaces: Thai, Lao, Burmese and Khmer.
 fn unspaced(c: char) -> bool {
     matches!(c as u32, 0xe00..=0xeff | 0x1000..=0x109f | 0x1780..=0x17ff)
 }
 
+fn has_unspaced_run(chars: &[char]) -> bool {
+    chars.windows(2).any(|w| unspaced(w[0]) && unspaced(w[1]))
+}
+
+/// Indices of `chars` where `breaker` starts a word of `text` inside a script without spaces.
+/// `offsets` are the places of `chars` in `text`.
+fn word_starts(breaker: WordBreaker, text: &str, chars: &[char], offsets: impl Iterator<Item = usize>) -> Vec<usize> {
+    let starts = breaker(text);
+    let pairs = chars.windows(2).zip(offsets.skip(1)).enumerate();
+    pairs
+        .filter(|(_, (w, offset))| {
+            unspaced(w[0])
+                && unspaced(w[1])
+                && starts.binary_search(offset).is_ok()
+                && text.split_at_checked(*offset).is_some_and(|(a, b)| !unicode::splits_syllable(a, b))
+        })
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+/// The [`WordBreaker`] of the `word-breaks` feature.
+#[cfg(feature = "word-breaks")]
+pub(super) fn dictionary_words(text: &str) -> Vec<usize> {
+    // The word segmenter splits these scripts alike, but its dictionary for Chinese and Japanese adds 1.5 MB.
+    icu_segmenter::LineSegmenter::new_dictionary(Default::default()).segment_str(text).collect()
+}
+
 /// The declared faces, if they can affect this text. Other labels keep the PBF fast path.
 #[cfg(feature = "font-faces")]
-fn faces_for<'a>(text: &Formatted, glyphs: &'a Glyphs, default_font_stack: &str) -> Option<&'a super::opentype::Faces> {
+fn faces_for<'a>(
+    text: TextInput<'_>,
+    glyphs: &'a Glyphs,
+    default_font_stack: &str,
+) -> Option<&'a super::opentype::Faces> {
     let faces = glyphs.faces.as_deref()?;
-    text.sections
-        .iter()
-        .filter(|s| s.image.is_none())
-        .any(|s| {
-            let stack = s.font_stack.as_deref().unwrap_or(default_font_stack);
-            (faces.has_declarations() && s.text.chars().any(unspaced))
-                || faces.declares(stack, &s.text)
-                || faces.may_use_local(stack, &s.text, glyphs.stack(stack))
-        })
-        .then_some(faces)
+    let needs = |stack: &str, s: &str| faces.declares(stack, s) || faces.may_use_local(stack, s, glyphs.stack(stack));
+    let affected = match text {
+        TextInput::Plain(s) => needs(default_font_stack, s),
+        TextInput::Formatted(fmt) => fmt
+            .sections
+            .iter()
+            .filter(|s| s.image.is_none())
+            .any(|s| needs(s.font_stack.as_deref().unwrap_or(default_font_stack), &s.text)),
+    };
+    affected.then_some(faces)
 }
 
 /// `shapeText`. `None` when nothing could be placed (no glyphs available).
 #[allow(clippy::too_many_arguments)]
-pub fn shape_text(
-    text: &Formatted,
+pub fn shape_text<'a>(
+    text: impl Into<TextInput<'a>>,
     glyphs: &Glyphs,
     images: &crate::sprite::ImageMap,
     default_font_stack: &str,
@@ -676,8 +880,16 @@ pub fn shape_text(
     allow_vertical_placement: bool,
     layout_text_size: f64,
     layout_text_size_this_zoom: f64,
+    line_breaking: LineBreaking,
 ) -> Option<Shaping> {
-    if text.sections.is_empty() || matches!(text.sections.as_slice(), [s] if s.image.is_none() && s.text.is_empty()) {
+    let text = text.into();
+    let empty = match text {
+        TextInput::Plain(s) => s.is_empty(),
+        TextInput::Formatted(f) => {
+            f.sections.is_empty() || matches!(f.sections.as_slice(), [s] if s.image.is_none() && s.text.is_empty())
+        }
+    };
+    if empty {
         return None;
     }
     // Reuse glyph lookups for a single unstyled LTR line.
@@ -688,20 +900,25 @@ pub fn shape_text(
     let faces: Option<()> = None;
     // A single text section without an OpenType face or a loaded PBF
     // stack cannot produce a glyph, even after wrapping or bidi reordering.
-    let plain = if faces.is_none()
-        && let [s] = text.sections.as_slice()
-        && s.image.is_none()
-    {
-        let font = glyphs.stack(s.font_stack.as_deref().unwrap_or(default_font_stack))?;
-        Some((s, font))
+    let plain = if faces.is_none() {
+        match text {
+            TextInput::Plain(s) => Some((s, glyphs.stack(default_font_stack)?)),
+            TextInput::Formatted(f) => match f.sections.as_slice() {
+                [s] if s.image.is_none() => {
+                    let font = glyphs.stack(s.font_stack.as_deref().unwrap_or(default_font_stack))?;
+                    s.scale.is_none_or(|v| v == 1.0).then_some((s.text.as_str(), font))
+                }
+                _ => None,
+            },
+        }
     } else {
         None
     };
     if writing_mode == WritingMode::Horizontal
         && spacing >= 0.0
-        && let Some((s, font)) = plain
-        && s.scale.is_none_or(|v| v == 1.0)
-        && let Some((mut line, width)) = single_line(&s.text, font, spacing, max_width)
+        && let Some((raw, font)) = plain
+        && (line_breaking == LineBreaking::GlJs || !raw.contains(line_breaks::is_mandatory))
+        && let Some((mut line, width)) = single_line(raw, font, spacing, max_width)
     {
         let justify = justification(text_justify);
         justify_line(&mut line, None, justify);
@@ -711,91 +928,121 @@ pub fn shape_text(
             bottom: translate[1],
             left: translate[0],
             right: translate[0],
-            text: s.text.clone(),
+            text: raw.to_owned(),
             icons_in_text: false,
             verticalizable: false,
         };
         align(&mut shaping, text_anchor, justify, line_height, width, line_height.max(0.0), line_height);
         return Some(shaping);
     }
+    let section_count = match text {
+        TextInput::Plain(_) => 1,
+        TextInput::Formatted(f) => f.sections.len(),
+    };
     let mut ctx = Ctx {
-        sections: Vec::with_capacity(text.sections.len()),
+        sections: Vec::with_capacity(section_count),
         #[cfg(feature = "font-faces")]
         has_pbf: glyphs.url.is_some(),
     };
     let mut input = Tagged { chars: Vec::new(), section: Vec::new() };
-    let mut image_cp = 0xE000u32;
-    for s in &text.sections {
-        let valign = match s.vertical_align.as_deref() {
-            Some("top") => 0.0,
-            Some("center") => 0.5,
-            _ => 1.0,
-        };
-        let kind = match &s.image {
-            Some(img) if !img.name.is_empty() => {
-                // Each image takes a private-use code point.
-                let c = char::from_u32(image_cp).unwrap_or('\u{e000}');
-                image_cp += 1;
-                input.chars.push(c);
-                SectionKind::Image { image: images.get(&img.name) }
+    let push_text_chars = |raw: &str, stack: &str, font: Option<&FontStack>, chars: &mut Vec<char>| {
+        chars.reserve(raw.len());
+        // The alef of a lam-alef ligature the font lacks, held back until the marks of the lam
+        // (the bare ones after the ligature) are out.
+        let mut alef = None;
+        for c in raw.chars() {
+            if !arabic::is_bare_mark(c) {
+                chars.extend(alef.take());
             }
-            Some(_) => continue,
-            None => {
-                let stack = s.font_stack.as_deref().unwrap_or(default_font_stack);
-                let font = glyphs.stack(stack);
-                let chars = &mut input.chars;
-                chars.reserve(s.text.len());
-                // The alef of a lam-alef ligature the font lacks, held back until the marks of the lam
-                // (the bare ones after the ligature) are out.
-                let mut alef = None;
-                for c in s.text.chars() {
-                    if !arabic::is_bare_mark(c) {
-                        chars.extend(alef.take());
-                    }
-                    // A font without this presentation form (Cairo has no mark forms, Lateef none at all)
-                    // gets the unjoined letter, where GL JS draws nothing.
-                    match arabic::unshaped(c).filter(|_| {
-                        #[cfg(feature = "font-faces")]
-                        if faces.is_some_and(|f| f.covers(stack, c)) {
-                            return false;
-                        }
-                        font.and_then(|f| f.get(c)).is_none()
-                    }) {
-                        Some((a, b)) => {
-                            chars.push(a);
-                            alef = b;
-                        }
-                        None => chars.push(c),
-                    }
+            // A font without this presentation form (Cairo has no mark forms, Lateef none at all)
+            // gets the unjoined letter, where GL JS draws nothing.
+            match arabic::unshaped(c).filter(|_| {
+                #[cfg(feature = "font-faces")]
+                if faces.is_some_and(|f| f.covers(stack, c)) {
+                    return false;
                 }
-                chars.extend(alef);
-                SectionKind::Text { font }
+                #[cfg(not(feature = "font-faces"))]
+                let _ = stack;
+                font.and_then(|f| f.get(c)).is_none()
+            }) {
+                Some((a, b)) => {
+                    chars.push(a);
+                    alef = b;
+                }
+                None => chars.push(c),
             }
-        };
-        let scale =
-            if matches!(kind, SectionKind::Image { .. }) { 1.0 } else { s.scale.filter(|&v| v != 0.0).unwrap_or(1.0) };
-        ctx.sections.push(Section {
-            scale,
-            valign,
-            kind,
-            #[cfg(feature = "scene-capture")]
-            cell: None,
-            #[cfg(feature = "font-faces")]
-            stack: s.font_stack.as_deref().unwrap_or(default_font_stack),
-            #[cfg(feature = "font-faces")]
-            local: None,
-        });
-        input.section.resize(input.chars.len(), ctx.sections.len() - 1);
+        }
+        chars.extend(alef);
+    };
+    match text {
+        TextInput::Plain(raw) => {
+            let font = glyphs.stack(default_font_stack);
+            push_text_chars(raw, default_font_stack, font, &mut input.chars);
+            ctx.sections.push(Section {
+                scale: 1.0,
+                valign: 1.0,
+                kind: SectionKind::Text { font },
+                #[cfg(feature = "scene-capture")]
+                cell: None,
+                #[cfg(feature = "font-faces")]
+                stack: default_font_stack,
+                #[cfg(feature = "font-faces")]
+                local: None,
+            });
+            input.section.resize(input.chars.len(), 0);
+        }
+        TextInput::Formatted(fmt) => {
+            let mut image_cp = 0xE000u32;
+            for s in &fmt.sections {
+                let valign = match s.vertical_align.as_deref() {
+                    Some("top") => 0.0,
+                    Some("center") => 0.5,
+                    _ => 1.0,
+                };
+                let kind = match &s.image {
+                    Some(img) if !img.name.is_empty() => {
+                        // Each image takes a private-use code point.
+                        let c = char::from_u32(image_cp).unwrap_or('\u{e000}');
+                        image_cp += 1;
+                        input.chars.push(c);
+                        SectionKind::Image { image: images.get(&img.name) }
+                    }
+                    Some(_) => continue,
+                    None => {
+                        let stack = s.font_stack.as_deref().unwrap_or(default_font_stack);
+                        let font = glyphs.stack(stack);
+                        push_text_chars(&s.text, stack, font, &mut input.chars);
+                        SectionKind::Text { font }
+                    }
+                };
+                let scale = if matches!(kind, SectionKind::Image { .. }) {
+                    1.0
+                } else {
+                    s.scale.filter(|&v| v != 0.0).unwrap_or(1.0)
+                };
+                ctx.sections.push(Section {
+                    scale,
+                    valign,
+                    kind,
+                    #[cfg(feature = "scene-capture")]
+                    cell: None,
+                    #[cfg(feature = "font-faces")]
+                    stack: s.font_stack.as_deref().unwrap_or(default_font_stack),
+                    #[cfg(feature = "font-faces")]
+                    local: None,
+                });
+                input.section.resize(input.chars.len(), ctx.sections.len() - 1);
+            }
+        }
     }
-    input.trim();
-    if input.chars.is_empty() {
+    if input.chars.iter().all(|&c| unicode::is_whitespace(c)) {
         return None;
     }
     #[cfg(feature = "font-faces")]
     let local = faces.map(|faces| {
         let original = input.chars.iter().collect::<String>();
-        let words = ctx.local_glyphs(&mut input, &original, faces, writing_mode == WritingMode::Vertical);
-        (original, words)
+        let offsets = ctx.local_glyphs(&mut input, &original, faces, writing_mode == WritingMode::Vertical);
+        (original, offsets)
     });
     if writing_mode == WritingMode::Vertical {
         let replacements = unicode::verticalize_punctuation(&input.chars);
@@ -810,11 +1057,27 @@ pub fn shape_text(
         }
     }
     #[cfg(feature = "font-faces")]
-    let (original, words) = local.unzip();
+    let (original, offsets) = local.unzip();
     #[cfg(not(feature = "font-faces"))]
-    let (original, words) = (None, None::<Vec<usize>>);
+    let (original, offsets) = (None::<String>, None::<Vec<usize>>);
     // Keep the PBF string allocation out of the line breaker's temporary storage.
-    let breaks = ctx.line_breaks(&input, spacing, max_width, layout_text_size, words.as_deref().unwrap_or_default());
+    let breaks = ctx.line_breaks(
+        &input,
+        spacing,
+        max_width,
+        layout_text_size,
+        || match glyphs.word_breaker() {
+            Some(breaker) if has_unspaced_run(&input.chars) => match (&original, offsets) {
+                (Some(text), Some(offsets)) => word_starts(breaker, text, &input.chars, offsets.into_iter()),
+                _ => {
+                    let text: String = input.chars.iter().collect();
+                    word_starts(breaker, &text, &input.chars, text.char_indices().map(|(i, _)| i))
+                }
+            },
+            _ => Vec::new(),
+        },
+        line_breaking,
+    );
     let text = original.unwrap_or_else(|| input.chars.iter().collect());
     let mut lines = Vec::with_capacity(breaks.len());
     if bidi::contains_rtl(&input.chars) {
@@ -866,14 +1129,16 @@ pub fn shape_text(
 /// `shape_text` in character cells: the same line breaking and alignment, with the output's column
 /// counts for advances. Rows are one em high. Text keeps its logical order, as terminals reorder it.
 #[cfg(feature = "scene-capture")]
-pub fn shape_cells(
-    text: &Formatted,
+pub fn shape_cells<'a>(
+    text: impl Into<TextInput<'a>>,
     cells: &crate::scene::TextCells,
     max_width: f64,
     text_anchor: &str,
     text_justify: &str,
     translate: [f64; 2],
+    line_breaking: LineBreaking,
 ) -> Option<(Shaping, crate::scene::CellText)> {
+    let text = text.into();
     let column = ONE_EM * cells.size[0] / cells.size[1];
     // One section for each column count.
     let sections = (0..=2)
@@ -900,14 +1165,21 @@ pub fn shape_cells(
         #[cfg(feature = "font-faces")]
         has_pbf: false,
     };
-    let mut parts: Vec<(&str, char, usize)> = Vec::new();
-    for s in text.sections.iter().filter(|s| s.image.is_none()) {
-        let mut rest = s.text.as_str();
+    let mut parts: Vec<(&'a str, char, usize)> = Vec::new();
+    let mut push_parts = |mut rest: &'a str| {
         for (len, columns) in (cells.measure)(rest) {
             let (part, tail) = rest.split_at(len);
             rest = tail;
             if let Some(c) = part.chars().next() {
                 parts.push((part, c, usize::from(columns.min(2))));
+            }
+        }
+    };
+    match text {
+        TextInput::Plain(raw) => push_parts(raw),
+        TextInput::Formatted(fmt) => {
+            for s in fmt.sections.iter().filter(|s| s.image.is_none()) {
+                push_parts(s.text.as_str());
             }
         }
     }
@@ -927,7 +1199,7 @@ pub fn shape_cells(
     let mut lines = Vec::new();
     let mut out = crate::scene::CellText::default();
     let mut start = 0;
-    for end in ctx.line_breaks(&tagged(parts), 0.0, max_width, ONE_EM, &[]) {
+    for end in ctx.line_breaks(&tagged(parts), 0.0, max_width, ONE_EM, Vec::new, line_breaking) {
         let line = &parts[start..end];
         start = end;
         let line = &line[trim(line)];
@@ -1048,6 +1320,10 @@ fn shape_lines(
                     tex,
                 });
                 continue;
+            }
+            // Letter spacing goes between letters, not between a letter and its marks.
+            if base.is_some() && !vertical && !is_image && unicode::joins_previous(c) {
+                x -= spacing;
             }
             base = Some(positioned.glyphs.len());
             positioned.glyphs.push(PositionedGlyph {
@@ -1286,6 +1562,7 @@ mod tests {
             numbers: [n; 5],
             vertical: false,
             allow_vertical: false,
+            line_breaking: LineBreaking::GlJs,
         };
         let mut most = 0;
         for i in 0..10_000 {
@@ -1340,6 +1617,7 @@ mod tests {
                     false,
                     12.,
                     12.,
+                    LineBreaking::GlJs,
                 )
                 .unwrap()
             };
@@ -1376,6 +1654,7 @@ mod tests {
             false,
             size,
             size,
+            LineBreaking::GlJs,
         )
         .unwrap()
     }
@@ -1403,6 +1682,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         let line = &shaping.lines[0].glyphs;
@@ -1478,6 +1758,7 @@ mod tests {
                 false,
                 24.0,
                 24.0,
+                LineBreaking::GlJs,
             )
         };
         assert!(run(&Formatted::new(vec![])).is_none());
@@ -1489,6 +1770,105 @@ mod tests {
         // Empty or unresolved image section yields None.
         assert!(run(&Formatted::new(vec![img_sec("", false, None)])).is_none());
         assert!(run(&Formatted::new(vec![img_sec("missing", false, None)])).is_none());
+    }
+
+    #[test]
+    fn unicode_line_breaking_picks_even_lines_without_forbidden_starts() {
+        let mut g = Glyphs::default();
+        let texts = ["ロボット", "江東区3丁目", "AB\u{200b}CD EF", "A\u{2028}B"];
+        for c in texts.iter().flat_map(|t| t.chars()) {
+            g.insert("f", c, Metrics { advance: 24.0, ..Metrics::default() });
+        }
+        let images = crate::sprite::ImageMap::default();
+        let lines = |text: &str, max_width: f64, mode| {
+            let text = Formatted::from(text.to_owned());
+            let shaping = shape_text(
+                &text,
+                &g,
+                &images,
+                "f",
+                max_width,
+                28.8,
+                "center",
+                "center",
+                0.0,
+                [0.0; 2],
+                WritingMode::Horizontal,
+                false,
+                24.0,
+                24.0,
+                mode,
+            );
+            line_glyph_counts(&shaping.unwrap())
+        };
+        use LineBreaking::{GlJs, Unicode};
+        // ロボ|ット starts a line with a small kana. ロ|ボッ|ト does not.
+        assert_eq!(lines(texts[0], 48.0, GlJs), [2, 2]);
+        assert_eq!(lines(texts[0], 48.0, Unicode), [1, 2, 1]);
+        // The number stays with 丁目.
+        assert_eq!(lines(texts[1], 72.0, Unicode), [3, 3]);
+        // Zero width spaces are preferred to other breaks between words.
+        assert_eq!(lines(texts[2], 96.0, Unicode), [3, 5]);
+        // The separator breaks a line that would fit.
+        assert_eq!(lines(texts[3], 240.0, GlJs).len(), 1);
+        assert_eq!(lines(texts[3], 240.0, Unicode).len(), 2);
+    }
+
+    #[test]
+    fn word_starts_ignores_invalid_cluster_offsets() {
+        let text = "กขค";
+        let starts = word_starts(|_| vec![1, usize::MAX], text, &['ก', 'ข', 'ค'], [0, 1, usize::MAX].into_iter());
+        assert!(starts.is_empty());
+    }
+
+    #[test]
+    fn word_breaker_wraps_scripts_without_spaces() {
+        // The words of "โรงพยาบาล รามาธิบดี" and "😀โรงเรียนABC", with one break inside the Latin run.
+        fn words(text: &str) -> Vec<usize> {
+            let found = ["พยาบาล", "ธิบดี", "เรียน", "BC"].iter().filter_map(|w| text.find(w));
+            found.collect()
+        }
+        let texts = ["โรงพยาบาลรามาธิบดี", "😀โรงเรียนABC", "ABCABC"];
+        let mut g = Glyphs::default();
+        for c in texts.iter().flat_map(|t| t.chars()) {
+            g.insert("f", c, Metrics { advance: 24.0, ..Metrics::default() });
+        }
+        let images = crate::sprite::ImageMap::default();
+        for mode in [LineBreaking::GlJs, LineBreaking::Unicode] {
+            let mut lines = |text: &str, max_width: f64, breaker| {
+                g.set_word_breaker(breaker);
+                let (center, horizontal) = ("center", WritingMode::Horizontal);
+                let shaping = shape_text(
+                    TextInput::Plain(text),
+                    &g,
+                    &images,
+                    "f",
+                    max_width,
+                    28.8,
+                    center,
+                    center,
+                    0.0,
+                    [0.0; 2],
+                    horizontal,
+                    false,
+                    24.0,
+                    24.0,
+                    mode,
+                );
+                line_glyph_counts(&shaping.unwrap())
+            };
+            let default = if cfg!(feature = "word-breaks") { vec![3, 6, 9] } else { vec![18] };
+            assert_eq!(lines(texts[0], 192.0, None), default);
+            assert_eq!(lines(texts[0], 192.0, Some(words)), [3, 10, 5]);
+            // Never before a vowel sign.
+            let everywhere: fn(&str) -> Vec<usize> = |text| (0..text.len()).collect();
+            assert_eq!(lines("โรพิรง", 96.0, Some(everywhere)), [4, 2]);
+            // Only the breaks inside such a script count, after a character of two UTF-16 units too.
+            assert_eq!(lines(texts[1], 120.0, Some(words)), [4, 8]);
+            assert_eq!(lines(texts[2], 72.0, Some(words)), [6]);
+            // A label that fits is not split, nor does it ask.
+            assert_eq!(lines(texts[0], 480.0, Some(|_| panic!("asked"))), [18]);
+        }
     }
 
     #[test]
@@ -1511,6 +1891,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert_eq!(line_glyph_counts(&s), vec![5, 7]);
@@ -1531,6 +1912,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert_eq!(line_glyph_counts(&trailing), vec![6]);
@@ -1551,6 +1933,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert_eq!(line_glyph_counts(&paren), vec![5, 5]);
@@ -1577,6 +1960,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert_eq!(line_glyph_counts(&plain), vec![4, 4]);
@@ -1597,6 +1981,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert_eq!(line_glyph_counts(&zwsp), vec![3, 5]);
@@ -1617,6 +2002,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert_eq!(line_glyph_counts(&latin), vec![5, 6]);
@@ -1631,11 +2017,45 @@ mod tests {
     }
 
     #[test]
+    fn letter_spacing_keeps_marks_with_their_letter() {
+        // Thai: a letter, a tone mark with no advance, sara am and the letter again.
+        let mut g = Glyphs::new(None);
+        for (c, advance) in [('น', 10.0), ('\u{e49}', 0.0), ('\u{e33}', 8.0)] {
+            g.insert("f", c, Metrics { width: 10.0, height: 10.0, left: 0.0, top: 0.0, advance });
+        }
+        let images = crate::sprite::ImageMap::default();
+        for breaking in [LineBreaking::GlJs, LineBreaking::Unicode] {
+            let shaping = shape_text(
+                &Formatted::from("น\u{e49}\u{e33}น".to_owned()),
+                &g,
+                &images,
+                "f",
+                34.0,
+                ONE_EM,
+                "top-left",
+                "left",
+                3.0,
+                [0.0, 0.0],
+                WritingMode::Horizontal,
+                false,
+                24.0,
+                24.0,
+                breaking,
+            )
+            .unwrap();
+            assert_eq!(shaping.lines.len(), 1);
+            let x: Vec<f64> = shaping.lines[0].glyphs.iter().map(|g| g.x).collect();
+            assert_eq!(x, [0.0, 10.0, 10.0, 21.0]);
+            assert_eq!(shaping.right - shaping.left, 31.0);
+        }
+    }
+
+    #[test]
     fn shape_text_linebreak_and_newlines_in_middle() {
         let g = latin_cjk_glyphs();
         let images = crate::sprite::ImageMap::default();
         let lh = ONE_EM * 1.2;
-        let run = |text: &str, max_width: f64, anchor: &str, justify: &str| {
+        let shape = |text: &str, max_width: f64, anchor: &str, justify: &str, breaking: LineBreaking| {
             shape_text(
                 &Formatted::from(text.to_owned()),
                 &g,
@@ -1651,8 +2071,12 @@ mod tests {
                 false,
                 24.0,
                 24.0,
+                breaking,
             )
             .unwrap()
+        };
+        let run = |text: &str, max_width: f64, anchor: &str, justify: &str| {
+            shape(text, max_width, anchor, justify, LineBreaking::GlJs)
         };
 
         // Explicit newline forces a break even with infinite max_width.
@@ -1670,12 +2094,13 @@ mod tests {
         let middle_ws = run("foo\n  \nbar", f64::INFINITY, "center", "center");
         assert_eq!(line_glyph_counts(&middle_ws), vec![3, 0, 3]);
 
-        // Leading/trailing newlines and spaces are trimmed before breaking (no spurious empty lines).
-        let outer = run("\n  foo  \n\n", 40.0, "top-left", "left");
-        assert_eq!(line_glyph_counts(&outer), vec![3]);
-        assert_eq!(outer.text, "foo");
-        assert!((outer.bottom - outer.top - lh).abs() < 1e-9);
-        assert!((outer.left - 0.0).abs() < 1e-9 && (outer.right - 30.0).abs() < 1e-9);
+        // Outer blank lines take up space, as with `\n` between a missing and a present name.
+        for breaking in [LineBreaking::GlJs, LineBreaking::Unicode] {
+            let outer = shape("\n  foo  \n\n", 40.0, "top-left", "left", breaking);
+            assert_eq!(line_glyph_counts(&outer), vec![0, 3, 0]);
+            assert!((outer.bottom - outer.top - 3.0 * lh).abs() < 1e-9);
+            assert!((outer.left - 0.0).abs() < 1e-9 && (outer.right - 30.0).abs() < 1e-9);
+        }
 
         // Hyphen and slash break opportunities wrap cleanly.
         let hyphen = run("north-south", 70.0, "center", "center");
@@ -1710,6 +2135,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert!(horiz.icons_in_text);
@@ -1741,6 +2167,7 @@ mod tests {
             false,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert_eq!(line_glyph_counts(&wrapped), vec![2, 1]);
@@ -1761,6 +2188,7 @@ mod tests {
             true,
             24.0,
             24.0,
+            LineBreaking::GlJs,
         )
         .unwrap();
         assert!(vert.icons_in_text);

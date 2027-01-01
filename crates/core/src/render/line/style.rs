@@ -7,14 +7,40 @@ use crate::expression::{
     Value,
     style::{Layout, Paint},
 };
+pub(super) use crate::render::MIN_OPACITY;
 use crate::render::line_segment::{self, PathPainter, ThinLayout};
 use crate::render::raster::{Rgba, Target};
 use crate::render::{BucketFeature, Ctx, EXTENT, color, dummy_tile, num, pattern};
+use crate::sprite::StyleImage;
 use crate::style::Layer;
 use crate::tile::RenderTile;
 use std::rc::Rc;
 
-pub(super) const MIN_OPACITY: f64 = 0.01;
+/// Tile-unit to integer-zoom CSS-pixel ratio along a stroke for `line-dasharray` and `line-pattern`.
+#[inline]
+pub(super) fn dash_along_scale(zoom: f64, tile: &RenderTile) -> f64 {
+    512.0 * 2f64.powf(zoom.floor().max(0.0) - f64::from(tile.canonical.z)) / EXTENT
+}
+
+/// Evaluate `line-dasharray` at the integer camera zoom.
+#[inline]
+pub(super) fn eval_dasharray(
+    layer: &Layer,
+    ctx: &Ctx,
+    f: Option<&BucketFeature>,
+    tile: &RenderTile,
+    floor_zoom: f64,
+) -> Value {
+    ctx.eval_paint(layer, layer.paint(Paint::LineDasharray), f, tile, floor_zoom)
+}
+
+/// Whether `line-cap` makes a dash pattern round. A non-data-driven dasharray uses the layer's cap
+/// only when `line-cap` is feature-constant too.
+#[inline]
+pub(in crate::render) fn dash_is_round(layer: &Layer, ctx: &Ctx, f: Option<&BucketFeature>, tile: &RenderTile) -> bool {
+    (f.is_some() || layer.layout(Layout::LineCap).is_feature_constant())
+        && ctx.layout(layer, Layout::LineCap, f, tile).as_str() == Some("round")
+}
 
 /// The properties of a `LinePaint`, in the order of `Layer::line_plan`.
 pub(super) const PAINT_KEYS: [Paint; 6] =
@@ -56,11 +82,13 @@ pub(super) struct LineStyle<'a> {
     pub(super) layer: &'a Layer,
     pub(super) ctx: &'a Ctx<'a>,
     pub(super) dpr: f64,
-    pub(super) floor_zoom: f64,
+    floor_zoom: f64,
+    /// Screen pixels per integer-zoom pixel before applying the pixel ratio.
+    pub(super) zoom_scale: f64,
     pub(super) has_gradient: bool,
     pub(super) has_pattern: bool,
     /// The image of a `line-pattern` that is the same for every feature.
-    pub(super) const_pattern: Option<Option<&'a Rc<crate::sprite::StyleImage>>>,
+    pub(super) const_pattern: Option<Option<&'a Rc<StyleImage>>>,
     pub(super) transitioning: bool,
     /// Whether every feature has the same `LinePaint`.
     pub(super) shared_paint: bool,
@@ -99,15 +127,16 @@ impl<'a> LineStyle<'a> {
             ctx,
             dpr,
             floor_zoom,
+            zoom_scale: 2f64.powf(ctx.transform.zoom - floor_zoom.max(0.0)),
             has_gradient,
             has_pattern,
             const_pattern,
             transitioning,
             shared_paint: !transitioning && PAINT_KEYS.iter().all(|&key| layer.paint(key).is_feature_constant()),
             shared_dims: shared_line_dims(layer, ctx),
-            shared_layout: ["line-join", "line-cap", "line-miter-limit", "line-round-limit"]
+            shared_layout: [Layout::LineJoin, Layout::LineCap, Layout::LineMiterLimit, Layout::LineRoundLimit]
                 .iter()
-                .all(|&name| layer.layout(name).is_feature_constant()),
+                .all(|&key| layer.layout(key).is_feature_constant()),
             shared_dash: layer.paint(Paint::LineDasharray).is_feature_constant(),
             const_floor_width,
             can_thin,
@@ -117,6 +146,16 @@ impl<'a> LineStyle<'a> {
 
     pub(super) fn paint(&self, f: Option<&BucketFeature>, tile: &RenderTile) -> Option<LinePaint> {
         LinePaint::new(self.layer, self.ctx, f, tile)
+    }
+
+    /// The image of a feature's `line-pattern`, unless it is missing.
+    pub(super) fn pattern(&self, f: &BucketFeature, tile: &RenderTile) -> Option<&'a StyleImage> {
+        let Self { layer, ctx, .. } = *self;
+        let img = self.const_pattern.unwrap_or_else(|| {
+            let v = ctx.eval_paint(layer, layer.paint(Paint::LinePattern), Some(f), tile, tile.overscaled_z as f64);
+            pattern::image_name(&v).and_then(|n| ctx.images.get(n))
+        });
+        img.map(|img| &**img)
     }
 
     /// The dash of all features in the tile, or `None` if it depends on the feature. Patterns take
@@ -134,15 +173,13 @@ impl<'a> LineStyle<'a> {
         tile: &RenderTile,
     ) -> Option<usize> {
         let Self { layer, ctx, .. } = *self;
-        let Value::Array(a) = ctx.eval_paint(layer, layer.paint(Paint::LineDasharray), f, tile, self.floor_zoom) else {
+        let Value::Array(a) = eval_dasharray(layer, ctx, f, tile, self.floor_zoom) else {
             return None;
         };
         if a.is_empty() {
             return None;
         }
-        // A non-data-driven dasharray uses the layer's cap only if that is constant too.
-        let round = (!self.shared_dash || layer.layout(Layout::LineCap).is_feature_constant())
-            && ctx.layout(layer, Layout::LineCap, f, tile).as_str() == Some("round");
+        let round = dash_is_round(layer, ctx, f, tile);
         let found = dashes.iter().position(|d| {
             d.round == round && d.lengths.len() == a.len() && d.lengths.iter().copied().eq(a.iter().map(num))
         });
@@ -173,6 +210,20 @@ impl<'a> LineStyle<'a> {
             miter_limit: num(&l(Layout::LineMiterLimit)),
             round_limit: num(&l(Layout::LineRoundLimit)),
         }
+    }
+
+    /// Thin projected strokes measure distance on screen. A full atlas row may draw as a solid line.
+    pub(super) fn projected_dash<'d>(
+        &self,
+        texture: &'d super::Dash,
+        width: f64,
+    ) -> Option<line_segment::DashPaint<'d>> {
+        let gamma = (1.0 / self.dpr / texture.length) as f32;
+        (!texture.is_solid(gamma, width as f32)).then(|| line_segment::DashPaint {
+            texture,
+            gamma: gamma / width as f32,
+            scale: 1.0 / (texture.length * width * self.dpr * self.zoom_scale),
+        })
     }
 
     /// The painter of a stroke thin enough to draw from its centre line.
@@ -211,5 +262,20 @@ impl<'a> LineStyle<'a> {
             corner: sharp_corner_offset(overscaling(tile)) * ctx.tile_px(tile) * dpr / EXTENT,
         };
         Some(PathPainter::new(clip, layout, values.c, outset_px, blur_px, shift, ctx.transform.pan.is_some()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dash_scale_uses_the_integer_camera_zoom_and_canonical_tile() {
+        let mut tile = dummy_tile();
+        assert_eq!(dash_along_scale(-0.5, &tile), 512. / EXTENT);
+        tile.canonical.z = 12;
+        tile.overscaled_z = 15;
+        assert_eq!(dash_along_scale(15.75, &tile), 4096. / EXTENT);
+        assert_eq!(dash_along_scale(16., &tile), 8192. / EXTENT);
     }
 }

@@ -1,10 +1,12 @@
 //! Collision boxes, variable anchor offsets, glyph quads and nine-patch icon quads.
 
 use super::super::anchors::{self, Anchor, P};
-use super::super::glyphs::BORDER;
+use super::super::glyphs::{BORDER, Glyph};
 use super::super::shaping::{self, IMAGE_PADDING, ONE_EM, PositionedIcon, SHAPING_DEFAULT_OFFSET, Shaping, Tex};
-use super::bucket::{CollisionBox, IconPatch, Quad, QuadArena, QuadSlice, int16};
+use super::bucket::{CollisionBox, IconPatch, Quad, QuadArena, QuadSlice, to_i16};
 use crate::render::EXTENT;
+use std::mem::MaybeUninit;
+use std::rc::Rc;
 
 pub(super) const BASELINE_OFFSET: f64 = 7.0;
 
@@ -60,6 +62,7 @@ pub fn evaluate_variable_offset(anchor: &str, offset: P) -> P {
 
 pub(super) enum CollisionShape<'a> {
     Text(&'a Shaping),
+    TextBounds([f64; 4]),
     Icon(&'a PositionedIcon),
 }
 
@@ -75,6 +78,7 @@ pub(super) fn collision_box(
 ) -> Option<CollisionBox> {
     let (mut b, collision_padding) = match shape {
         CollisionShape::Text(s) => ([s.left, s.top, s.right, s.bottom], None),
+        CollisionShape::TextBounds(bounds) => (bounds, None),
         CollisionShape::Icon(i) => {
             let b = if i.image.content.is_some()
                 && (i.image.text_fit_width.is_some() || i.image.text_fit_height.is_some())
@@ -119,12 +123,20 @@ pub(super) fn collision_box(
         ];
     }
     Some(CollisionBox {
-        anchor: [int16(anchor.x), int16(anchor.y)],
-        x1: int16(b[0]),
-        y1: int16(b[1]),
-        x2: int16(b[2]),
-        y2: int16(b[3]),
+        anchor: [to_i16(anchor.x), to_i16(anchor.y)],
+        x1: to_i16(b[0]),
+        y1: to_i16(b[1]),
+        x2: to_i16(b[2]),
+        y2: to_i16(b[3]),
     })
+}
+
+#[inline(always)]
+fn rotate_quad_sincos(corners: &mut [P; 4], s: f64, c: f64) {
+    // `_matMult([cos, -sin, sin, cos])`
+    for p in corners.iter_mut() {
+        *p = [c * p[0] - s * p[1], s * p[0] + c * p[1]];
+    }
 }
 
 fn rotate_quad(corners: &mut [P; 4], radians: f64) {
@@ -132,10 +144,51 @@ fn rotate_quad(corners: &mut [P; 4], radians: f64) {
         return;
     }
     let (s, c) = radians.sin_cos();
-    // `_matMult([cos, -sin, sin, cos])`
-    for p in corners.iter_mut() {
-        *p = [c * p[0] - s * p[1], s * p[0] + c * p[1]];
-    }
+    rotate_quad_sincos(corners, s, c);
+}
+
+/// Direct `glyph_quads` for a single horizontal LTR point line from a caller-owned scratch
+/// buffer and [`shaping::DirectMetrics`], bit-identical to `single_line` + `glyph_quads`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn direct_point_glyph_quads(
+    arena: &mut QuadArena,
+    buf: &[MaybeUninit<&Rc<Glyph>>],
+    metrics: &shaping::DirectMetrics,
+    shift_y: f64,
+    spacing: f64,
+    text_offset: P,
+    rotated: bool,
+    sin: f64,
+    cos: f64,
+) -> QuadSlice {
+    let rect_buffer = BORDER as f64 + 1.0;
+    let built_in_y = (SHAPING_DEFAULT_OFFSET + shift_y) + text_offset[1];
+    arena.push_from(metrics.len, |quads, _| {
+        let mut x_raw = 0.0;
+        for slot in &buf[..metrics.len] {
+            // SAFETY: `buf[..metrics.len]` were initialized by `single_line_direct`.
+            let g = unsafe { slot.assume_init() };
+            let pixel_ratio = if g.double { 2.0 } else { 1.0 };
+            let gx = (x_raw - metrics.indent) + metrics.shift_x;
+            let half_advance = g.metrics.advance / 2.0;
+            let built_in_x = gx + half_advance + text_offset[0];
+            let rw = (g.bw + 2) as f64;
+            let rh = (g.bh + 2) as f64;
+            let x1 = (g.metrics.left - rect_buffer) - half_advance + built_in_x;
+            let y1 = (-g.metrics.top - rect_buffer) + built_in_y;
+            let x2 = x1 + rw / pixel_ratio;
+            let y2 = y1 + rh / pixel_ratio;
+            let quad = if !rotated {
+                Quad::pack_axis_aligned(x1, y1, x2, y2, Tex::Glyph(Rc::clone(g)), [0.0, 0.0], 0)
+            } else {
+                let mut corners = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]];
+                rotate_quad_sincos(&mut corners, sin, cos);
+                Quad::pack(corners, Tex::Glyph(Rc::clone(g)), [0.0, 0.0], 0)
+            };
+            quads.push(quad);
+            x_raw += g.metrics.advance + spacing;
+        }
+    })
 }
 
 /// `getGlyphQuads`: vertical glyphs are pre-rotated -90° (the label is turned at render).
@@ -148,6 +201,8 @@ pub(super) fn glyph_quads(
     allow_vertical_placement: bool,
 ) -> QuadSlice {
     let rotate = text_rotate_deg * std::f64::consts::PI / 180.0;
+    let rotated = rotate != 0.0;
+    let (sin, cos) = if rotated { rotate.sin_cos() } else { (0.0, 1.0) };
     let count: usize = shaping.lines.iter().map(|l| l.glyphs.len()).sum();
     arena.push_from(count, |quads, _| {
         for line in &shaping.lines {
@@ -185,6 +240,10 @@ pub(super) fn glyph_quads(
                 let y1 = (-g.metrics.top - rect_buffer) * g.scale + built_in[1];
                 let x2 = x1 + rw * g.scale / pixel_ratio;
                 let y2 = y1 + rh * g.scale / pixel_ratio;
+                if !rotate_vertical && !rotated {
+                    quads.push(Quad::pack_axis_aligned(x1, y1, x2, y2, g.tex.clone(), glyph_offset, g.section));
+                    continue;
+                }
                 let mut corners = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]];
                 if rotate_vertical {
                     let center = [-half_advance, half_advance - SHAPING_DEFAULT_OFFSET];
@@ -201,7 +260,9 @@ pub(super) fn glyph_quads(
                         ];
                     }
                 }
-                rotate_quad(&mut corners, rotate);
+                if rotated {
+                    rotate_quad_sincos(&mut corners, sin, cos);
+                }
                 quads.push(Quad::pack(corners, g.tex.clone(), glyph_offset, g.section));
             }
         }

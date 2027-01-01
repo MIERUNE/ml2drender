@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { MapRenderer } from '../src/index.ts';
+import { createMapSession, MapRenderer } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 const style = {
@@ -52,4 +52,27 @@ test('large GeoJSON reaches the parser in one copy', async t => {
   assert.equal(large.parts, 0);
   assert.equal(large.whole, 1);
   assert.deepEqual(large.image, small.image);
+});
+
+test('a trailing null geometry keeps a large inline collection within the session budget', async () => {
+  // A full JSON tree of these features exceeds the budget even before indexing.
+  const features = Array.from({ length: 20_000 }, (_, id) => ({
+    type: 'Feature' as const, id, properties: {},
+    geometry: id === 19_999 ? null : { type: 'Point' as const, coordinates: [id === 0 ? 0 : 90, 0] },
+  }));
+  const data = { type: 'FeatureCollection' as const, features };
+  const session = createMapSession({ wasm, immutable: true, progressive: false, memoryLimit: 16 << 20 });
+  try {
+    const result = await session.submit({
+      style: { ...style, sources: { a: { type: 'geojson', data } } },
+      view: { center: [0, 0], zoom: 10, width: 32, height: 32 },
+    });
+    assert.notEqual(result.status, 'rejected');
+    const frame = await session.render(0);
+    assert.ok(frame);
+    const center = (16 * 32 + 16) * 4;
+    assert.deepEqual(Array.from(frame.image.data.subarray(center, center + 4)), [255, 0, 0, 255]);
+  } finally {
+    session.dispose();
+  }
 });

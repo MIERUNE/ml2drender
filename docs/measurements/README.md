@@ -29,6 +29,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 ## Map sessions and runtime changes
 
 - [Map experience baseline](map-experience.md)
+- [Loading and moving a map compared with MapLibre GL JS](gl-js-experience.md)
 - [Retained frames and partial redraws](vector-draw.md)
 - [Reactive map updates and React and Svelte bindings](reactive-map/README.md)
 - [Style updates at the TypeScript session boundary](structural-edits/session.md)
@@ -37,6 +38,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Session validation and compilation costs](map-session/validation.md)
 - [Feature state transfers in MapSession](map-session/feature-state.md)
 - [Unchanged feature state](feature-state-resend.md)
+- [Building style evaluation on WebGPU pans](building-styles.md)
 - [Querying a displayed frame](feature-queries.md)
 - [Layer edit render coverage](layer-edits.md)
 - [Live layer, source and image render tests](live-layer-edits.md)
@@ -59,6 +61,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Pixel reuse and feature counts during a pan](pan-regions.md)
 - [Spatial candidates and moving a point](spatial-candidates.md)
 - [Editing one point of a large collection](edit-in-place.md)
+- [Replacing one polygon in a fill bucket](fill-bucket-patches.md)
 - [Continuous symbol fades](continuous-fades.md)
 - [Stationary symbol fades](stationary-fades.md)
 - [Coverage during symbol transitions](icon-crossfade.md)
@@ -76,6 +79,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Sampling tiled rasters on the Globe](globe-raster-runs.md)
 - [Globe fill redraw optimization](globe-redraw.md)
 - [Globe fill and line subdivision](globe-subdivision.md)
+- [Globe tiles in view](globe-tiles-in-view.md)
 - [Projected path refinement](adaptive-edges.md)
 - [Empty cells in projected tile masks](empty-projection-cells.md)
 - [Projected fill pruning and edge reuse](projected-fill-pruning.md)
@@ -85,6 +89,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 - [Wasm function sizes and symbol sorting](wasm-functions.md)
 - [Cache replay](cache-replay.md)
+- [Reading inline GeoJSON collections](inline-geojson.md)
 - [GeoJSON tiling and clustering](geojson-tiling.md)
 - [Output-sized Mercator framebuffers](mercator-margin.md)
 - [Projected MVT export](mvt-export.md)
@@ -92,6 +97,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Memory retained by symbol and fill buckets](retained-buckets.md)
 - [Keeping tiles across zoom changes](retained-tiles.md)
 - [Reserving output for a grid of cached tiles](tile-output.md)
+- [Drawing several XYZ tiles as one image](metatiles.md)
 
 ## Lines, fills, points and rasters
 

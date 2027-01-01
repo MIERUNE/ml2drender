@@ -9,15 +9,18 @@ mod scan;
 
 use std::ops::Range;
 
-#[cfg(test)]
+#[cfg(any(test, not(simd)))]
 pub use blend::round;
+#[cfg(any(test, simd))]
 pub(super) use blend::unpremultiply;
+#[cfg(simd)]
+pub(super) use blend::unpremultiply_pixel;
 use blend::unpremultiply_slice;
 pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
 pub use mask::{BitSet, Mask};
 #[cfg(test)]
 pub use scan::for_each_run;
-pub(super) use scan::{QuadSetup, RowPlane, Setup, line_solid, triangle_setup};
+pub(super) use scan::{QuadSetup, RowPlane, Setup, solid_ring, triangle_setup};
 pub use scan::{Scan, convex_quad, for_each_pixel, line, smoothstep, triangle, varying_gradients};
 pub(crate) use scan::{edge_cut, triangle_with_blend};
 
@@ -35,6 +38,8 @@ pub struct Target {
     /// When non-empty, the topmost opaque-pass layer (`layer` value, 0 = none) of each pixel,
     /// standing in for the depth buffer: layers below it skip the pixel, which it overwrites.
     pub occ: Vec<u8>,
+    /// One over the distance from the camera to the nearest extrusion. Empty until a layer needs it.
+    pub depth: Vec<f32>,
     /// Depth of this layer, shared by layers with the same opaque occluders.
     pub layer: u8,
     /// Whether `occ` can hide anything from the layers being drawn.
@@ -48,6 +53,29 @@ pub struct Target {
 
 /// Premultiplied color in 0..1.
 pub type Rgba = [f32; 4];
+
+/// Short, unmasked spans are frequent in polygon interiors. Cover them with
+/// two fixed-size stores from the ends. Only a replacement can safely write
+/// overlapping pixels twice. Leave long spans to the regular fill loop.
+#[inline]
+fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+    #[inline]
+    fn ends<const N: usize>(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+        let last = pixels.len() - N;
+        pixels[..N].copy_from_slice(&[px; N]);
+        pixels[last..].copy_from_slice(&[px; N]);
+    }
+
+    match pixels.len() {
+        0 => {}
+        1 => pixels[0] = px,
+        2..=3 => ends::<2>(pixels, px),
+        4..=7 => ends::<4>(pixels, px),
+        8..=15 => ends::<8>(pixels, px),
+        16..=31 => ends::<16>(pixels, px),
+        _ => pixels.fill(px),
+    }
+}
 
 impl Target {
     pub fn new(w: usize, h: usize) -> Target {
@@ -69,6 +97,7 @@ impl Target {
             px,
             opaque: BitSet::default(),
             occ: Vec::new(),
+            depth: Vec::new(),
             layer: 0,
             cull: false,
             clip: [0, 0, w, h],
@@ -163,6 +192,33 @@ impl Target {
         !self.cull || self.occ[i] <= self.layer
     }
 
+    /// Can a nonempty tile clip be discarded before preparing its geometry?
+    /// An opaque fill's implicit outline also fails at its own depth. The
+    /// topmost such layer may have culling disabled, but still hides itself.
+    pub(super) fn clip_hidden(&self, [l, t, r, b]: [usize; 4], hide_self: bool) -> bool {
+        // With culling off only equal depths may be rejected. For the
+        // top layer (255) this is equivalent to rejecting depths above 254.
+        if !(self.cull || hide_self && self.layer == u8::MAX) || self.occ.is_empty() {
+            return false;
+        }
+        let threshold = self.layer.saturating_sub(u8::from(hide_self));
+        // Most tiles have a visible corner. Only scan the rectangle if all
+        // four fail the depth test, including every pixel of irregular masks.
+        for y in [t, b - 1] {
+            if self.occ[y * self.w + l] <= threshold || self.occ[y * self.w + r - 1] <= threshold {
+                return false;
+            }
+        }
+        (t..b).all(|y| {
+            let row = &self.occ[y * self.w + l..y * self.w + r];
+            cfg_select! {
+                simd => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    super::simd::hidden_run(simd, row, threshold)),
+                _ => row.iter().all(|&d| d > threshold),
+            }
+        })
+    }
+
     /// Opaque pass: draw `c` (alpha 1, so it replaces whatever is below) and record the
     /// current layer as the pixel's occluder, unless a layer above already covers it.
     pub fn cover(&mut self, i: usize, c: Rgba) {
@@ -205,11 +261,7 @@ impl Target {
                 return;
             }
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
                     if xs.len() >= 4 {
                         let pixels = &mut self.px[start..end];
                         let occ = self.cull.then(|| (&self.occ[start..end], self.layer));
@@ -238,11 +290,7 @@ impl Target {
         if self.cull {
             let depth = &self.occ[range];
             cfg_select! {
-                any(
-                    all(target_arch = "wasm32", target_feature = "simd128"),
-                    target_arch = "x86_64",
-                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                ) => {
+                simd => {
                     if pixels.len() >= 16 {
                         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                             super::simd::replace_run(simd, pixels, depth, self.layer, px));
@@ -257,7 +305,7 @@ impl Target {
                 }
             }
         } else {
-            pixels.fill(px);
+            fill_solid(pixels, px);
         }
     }
 
@@ -266,7 +314,7 @@ impl Target {
         let layer = self.layer;
         let pixels = &mut self.px[range.clone()];
         if !self.cull {
-            pixels.fill(px);
+            fill_solid(pixels, px);
             if !self.occ.is_empty() {
                 self.occ[range.clone()].fill(layer);
             }
@@ -278,11 +326,7 @@ impl Target {
 
         let depth = &mut self.occ[range.clone()];
         cfg_select! {
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                target_arch = "x86_64",
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-            ) => {
+            simd => {
                 if pixels.len() >= 16 && self.opaque.is_empty() {
                     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                         super::simd::cover_run(simd, pixels, depth, layer, px));
@@ -367,6 +411,115 @@ mod tests {
     }
 
     #[test]
+    fn translated_grid_scan_matches_triangle_coverage_near_centers() {
+        let (w, h) = (32, 24);
+        let outline = [[0, 1], [1, 2], [2, 3], [3, 0]];
+        let mut scan = Scan::default();
+        let unit = 1.0 / (1u64 << 32) as f64;
+        for dx in [-unit, 0.0, unit] {
+            for dy in [-8.0 * unit, 0.0, 8.0 * unit] {
+                // A horizontal edge and a diagonal through pixel centers. Snapping
+                // the common offset to zero would change which pixels are covered.
+                let points = [[2.5, 2.5], [28.5625, 2.5], [20.5, 20.5], [-1.5, 15.25]].map(|[x, y]| [x + dx, y + dy]);
+                let [a, b, c, d] = points;
+                let left = reference_pixels(w, h, [a, b, c]);
+                let right = reference_pixels(w, h, [a, c, d]);
+                let expected: Vec<_> =
+                    left.iter().zip(right).map(|(l, r)| l.is_some() as usize + r.is_some() as usize).collect();
+                let mut actual = vec![0; w * h];
+                assert!(scan.runs([0, 0, w, h], &points, &outline, |y, x0, x1, count| {
+                    actual[y * w + x0..y * w + x1].fill(count);
+                }));
+                assert_eq!(actual, expected, "{dx}, {dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn near_center_scan_falls_back_before_drawing_when_products_are_uncertain() {
+        let unit = 1.0 / (1u64 << 32) as f64;
+        let mut scan = Scan::default();
+        for [x, y] in [[4.53125, 5.5], [4.5, 5.5 + unit / 2.0], [512.5, 513.5], [f64::NAN, 3.5]] {
+            let points = [[0.5, 0.5 + unit], [4.5, 0.5 + unit], [x, y + unit]];
+            assert!(!scan.runs([0, 0, 8, 8], &points, &[[0, 1], [1, 2], [2, 0]], |_, _, _, _| panic!()));
+        }
+    }
+
+    #[test]
+    fn quad_chains_match_the_general_scan_across_clips_and_ties() {
+        let mut scan = Scan::default();
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        let clip = [1, 1, 8, 8];
+        // All vertical orderings, including horizontal edges and switches on
+        // clipped rows. The x coordinates allow the chains to cross.
+        let ys = [-1., 0.5, 1.5, 2., 4.5, 6., 7.5, 9.];
+        for code in 0..8usize.pow(4) {
+            let points = std::array::from_fn::<_, 4, _>(|i| [[2.5, 9., 5.5, 0.][i], ys[(code >> (3 * i)) & 7]]);
+            for mut edges in [[[0, 1], [1, 2], [2, 3], [3, 0]], [[1, 0], [2, 1], [3, 2], [0, 3]]] {
+                actual.clear();
+                expected.clear();
+                assert!(scan.runs(clip, &points, &edges, |y, l, r, n| actual.push((y, l, r, n))));
+                // Keep the same directed edges but bypass the ordered-quad path.
+                edges.swap(1, 2);
+                assert!(scan.runs(clip, &points, &edges, |y, l, r, n| expected.push((y, l, r, n))));
+                assert_eq!(actual, expected, "{points:?} {edges:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_groups_coincident_cuts_by_column_before_changing_coverage() {
+        // Two adjacent rectangles and one overlapping both. The opposite
+        // edges at x=6 cancel. Clipping merges the other cuts at each end.
+        let mut points = Vec::new();
+        let mut outline = Vec::new();
+        for (left, right) in [(0., 6.), (6., 12.), (2., 10.)] {
+            let i = points.len() as u32;
+            points.extend([[left, 0.], [right, 0.], [right, 1.], [left, 1.]]);
+            outline.extend([[i, i + 1], [i + 1, i + 2], [i + 2, i + 3], [i + 3, i]]);
+        }
+        let mut runs = Vec::new();
+        assert!(Scan::default().runs([3, 0, 9, 1], &points, &outline, |y, left, right, count| {
+            runs.push((y, left, right, count));
+        }));
+        assert_eq!(runs, [(0, 3, 9, 2)]);
+    }
+
+    #[test]
+    fn scan_batches_track_crossings_expirations_and_gaps() {
+        // Two strips cross while all four edges stay active. A third starts
+        // as the first ends, then the last rectangle follows a gap.
+        let strips = [(0, 6, 0, 1), (0, 7, 6, -1), (6, 8, 7, 0), (10, 12, 3, 0)];
+        let mut points = Vec::new();
+        let mut outline = Vec::new();
+        for (top, bottom, x, slope) in strips {
+            let x1 = (x + slope * (bottom - top)) as f64;
+            let (x, top, bottom) = (x as f64, top as f64, bottom as f64);
+            let i = points.len() as u32;
+            points.extend([[x, top], [x + 3., top], [x1 + 3., bottom], [x1, bottom]]);
+            outline.extend([[i, i + 1], [i + 1, i + 2], [i + 2, i + 3], [i + 3, i]]);
+        }
+        let mut pixels = [[0; 10]; 12];
+        assert!(Scan::default().runs([0, 0, 10, 12], &points, &outline, |y, left, right, count| {
+            pixels[y][left..right].fill(count);
+        }));
+        for (y, row) in pixels.iter().enumerate() {
+            let y = y as i32;
+            for (x, &count) in row.iter().enumerate() {
+                let expected = strips
+                    .iter()
+                    .filter(|&&(top, bottom, start, slope)| {
+                        let left = start + slope * (y - top) + slope.min(0);
+                        (top..bottom).contains(&y) && (left..left + 3).contains(&(x as i32))
+                    })
+                    .count();
+                assert_eq!(count, expected, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
     fn gl_line_respects_target_clip() {
         let clip = [4, 5, 12, 11];
         let segments = [
@@ -396,6 +549,62 @@ mod tests {
     }
 
     #[test]
+    fn solid_outline_coverage_matches_gl_lines_near_clip_edges() {
+        let clip = [2, 2, 10, 10];
+        let color = [1.0, 0.0, 1.0, 1.0];
+        let outline = super::super::line_segment::Blender::new(color);
+        for x_major in [true, false] {
+            let xy = |i, j| if x_major { [i, j] } else { [j, i] };
+            for minor in [0.0, 2.0, 2.0f64.next_up(), 2.125, 2.5, 3.0, 9.5, 9.75, 10.0, 10.0f64.next_up(), 11.0] {
+                for scroll in [[0, 0], [8, 8], [-8, -8], [37, -19]] {
+                    let a = xy(-2.0, minor);
+                    let b = xy(14.0, minor);
+                    let mut t = Target::new(12, 12);
+                    let mut reference = Target::new(12, 12);
+                    reference.clip = clip;
+                    super::scan::line_solid(&mut t, clip, &|_, _, _, _| true, a, b, scroll, &outline);
+                    line(&mut reference, &|_, _| true, a, b, scroll, &mut |dist, _| {
+                        let alpha = 1.0 - smoothstep(0.0, 1.0, dist as f32);
+                        Some(color.map(|c| c * alpha))
+                    });
+                    assert_eq!(t.px, reference.px, "segment {a:?} to {b:?}, scroll {scroll:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn solid_ring_closes_once_and_checks_visibility_on_every_edge() {
+        let color = [1., 0., 1., 1.];
+        let blender = super::super::line_segment::Blender::new(color);
+        let ring = [[1., 1.], [9., 5.], [5., 9.], [1., 1.]];
+        let clip = [0, 0, 10, 10];
+        let accepted = |x: usize, y: usize| x != 4 && y != 6;
+        for scroll in [[0, 0], [-5, 7]] {
+            let make_target = || {
+                let mut t = Target::new(10, 10);
+                t.occ = (0..100).map(|i| u8::from(i % 3 == 0)).collect();
+                t.cull = true;
+                t
+            };
+            let mut reference = make_target();
+            for &[a, b] in ring.array_windows::<2>() {
+                line(&mut reference, &accepted, a, b, scroll, &mut |dist, _| {
+                    let alpha = 1.0 - smoothstep(0.0, 1.0, dist as f32);
+                    Some(color.map(|c| c * alpha))
+                });
+            }
+            for (points, open) in [(&ring[..3], true), (&ring[..], false)] {
+                let mut actual = make_target();
+                solid_ring(&mut actual, clip, points, open, scroll, &blender, |t, i, x, y| {
+                    t.visible(i) && accepted(x, y)
+                });
+                assert_eq!(actual.px, reference.px, "open {open}, scroll {scroll:?}");
+            }
+        }
+    }
+
+    #[test]
     fn pan_keeps_outline_ties_on_the_same_side() {
         // At x=49.5 the minor coordinate advances by exactly 27. Rounding
         // after translation can turn y=31 into 31.000000000000004.
@@ -407,7 +616,7 @@ mod tests {
                 let scroll = [0, dy];
                 if solid {
                     let blender = super::super::line_segment::Blender::new([1.; 4]);
-                    line_solid(&mut t, [0, 0, 80, 112], None, &|_| true, a, b, scroll, &blender);
+                    super::scan::line_solid(&mut t, [0, 0, 80, 112], &|_, _, _, _| true, a, b, scroll, &blender);
                 } else {
                     line(&mut t, &|_, _| true, a, b, scroll, &mut |_, _| Some([1.; 4]));
                 }
@@ -432,6 +641,36 @@ mod tests {
         for y in 1..7 {
             assert_eq!(t.px[y * 8 + 3], [255, 255, 255, 255], "row {y} col 3");
             assert_eq!(t.px[y * 8 + 4], [0, 0, 0, 0], "row {y} col 4");
+        }
+    }
+
+    #[test]
+    fn composite_respects_clip_and_occlusion() {
+        use LayerBlend::*;
+        let backdrop = [41, 72, 94, 120];
+        let mut layer = Target::new(9, 4);
+        for (i, pixel) in layer.px.iter_mut().enumerate() {
+            *pixel = [3 * i as u8, 80, 20, 128];
+        }
+        let modes = [Normal, PlusLighter, Screen, Multiply, Overlay, HardLight, Difference, Exclusion, Darken, Lighten];
+        for mode in modes {
+            let mut full = Target::cleared(layer.w, layer.h, backdrop);
+            full.composite(&layer, 0.5, mode);
+            assert!(full.px.iter().all(|p| p[3] > backdrop[3]), "{mode:?}");
+
+            // Each clipped row has four SIMD lanes and three scalar pixels, with occlusion in both.
+            let mut clipped = Target::cleared(layer.w, layer.h, backdrop);
+            clipped.clip = [1, 1, 8, 3];
+            clipped.cull = true;
+            clipped.layer = 1;
+            clipped.occ = (0..layer.px.len()).map(|i| (i % 4) as u8).collect();
+            clipped.composite(&layer, 0.5, mode);
+            for (i, &pixel) in clipped.px.iter().enumerate() {
+                let (x, y) = (i % layer.w, i / layer.w);
+                let visible = (1..8).contains(&x) && (1..3).contains(&y) && clipped.occ[i] <= clipped.layer;
+                let expected = if visible { full.px[i] } else { backdrop };
+                assert_eq!(pixel, expected, "{mode:?} at ({x}, {y})");
+            }
         }
     }
 
@@ -507,6 +746,40 @@ mod tests {
             let mut expected = t.px.clone();
             unpremultiply(&mut expected);
             assert_eq!(t.into_unpremultiplied(), expected.into_flattened());
+        }
+    }
+
+    #[test]
+    fn unpremultiply_uniform_blocks_preserve_single_channel_differences() {
+        for a in 1..255 {
+            let mut pixels = [[11, 23, 31, a]; 16 * 5];
+            for channel in 0..4 {
+                pixels[16 * (channel + 1) + 15 - channel][channel] ^= 1;
+            }
+            let mut expected = pixels;
+            unpremultiply(&mut expected);
+            unpremultiply_slice(&mut pixels);
+            assert_eq!(pixels, expected, "alpha {a}");
+        }
+    }
+
+    #[test]
+    fn unpremultiply_matches_scalar_for_every_partial_alpha_mask() {
+        for mask in 0..=u16::MAX {
+            let mut pixels = std::array::from_fn::<_, 16, _>(|i| {
+                let a = if mask & (1 << i) != 0 {
+                    33 + i as u8 * 13
+                } else if i & 1 == 0 {
+                    0
+                } else {
+                    255
+                };
+                [i as u8, 80, 175, a]
+            });
+            let mut expected = pixels;
+            unpremultiply(&mut expected);
+            unpremultiply_slice(&mut pixels);
+            assert_eq!(pixels, expected, "mask {mask:#06x}");
         }
     }
 
@@ -728,6 +1001,21 @@ mod tests {
     }
 
     #[test]
+    fn solid_spans_keep_neighbors_and_match_slice_fill() {
+        for offset in 0..4 {
+            for len in 0..=65 {
+                let mut actual = [[4, 5, 6, 255]; 70];
+                let mut expected = actual;
+                let range = offset..offset + len;
+                let px = [13, 59, 157, 255];
+                expected[range.clone()].fill(px);
+                fill_solid(&mut actual[range], px);
+                assert_eq!(actual, expected, "{offset} + {len}");
+            }
+        }
+    }
+
+    #[test]
     fn replace_run_matches_blend_without_changing_depth() {
         for cull in [false, true] {
             let mut t = Target::new(8, 1);
@@ -746,6 +1034,35 @@ mod tests {
             assert_eq!(t.px, expected);
             assert_eq!(t.occ, [0, 3, 1, 2, 5, 2, 0, 9]);
             assert!(!t.opaque.any());
+        }
+    }
+
+    #[test]
+    fn hidden_clip_respects_depth_ties_and_single_pixel_holes() {
+        let mut target = Target::new(43, 7);
+        let clip = [2, 1, 41, 6];
+        target.occ = vec![0; 43 * 7];
+        for y in 1..6 {
+            target.occ[y * 43 + 2..y * 43 + 41].fill(255);
+        }
+        target.layer = 255;
+        assert!(target.clip_hidden(clip, true));
+        assert!(!target.clip_hidden(clip, false));
+        target.layer = 254;
+        assert!(!target.clip_hidden(clip, false));
+        target.cull = true;
+        assert!(target.clip_hidden(clip, false));
+        // Both full SIMD chunks, their scalar tail, and every row.
+        for y in 1..6 {
+            for x in 2..41 {
+                let i = y * 43 + x;
+                target.occ[i] = 254;
+                assert!(!target.clip_hidden(clip, false));
+                assert!(target.clip_hidden(clip, true));
+                target.occ[i] = 253;
+                assert!(!target.clip_hidden(clip, true));
+                target.occ[i] = 255;
+            }
         }
     }
 

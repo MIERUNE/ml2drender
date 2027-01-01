@@ -242,6 +242,71 @@ fn globe_cameras_share_buckets_inside_the_horizon() {
 }
 
 #[test]
+fn globe_tiles_are_those_in_view() {
+    let (mut kept, mut seen_tiles, mut all) = (0, 0, 0);
+    for center in [[13.4, 52.52], [178., -20.], [-100., 88.], [0., 0.], [40., -75.]] {
+        for (zoom, bearing) in [(0.4, 0.), (1.7, 200.), (2.6, 20.), (4.3, 0.), (6.8, 45.), (9.5, 100.)] {
+            let view =
+                View { center, zoom, bearing, width: 400, height: 300, tiled: false, ..View::tile(0, 0, 0, 512) };
+            let warp = crate::reproject::Warp::new_globe(&view, 1.).0;
+            let z = zoom as i32 + 1;
+            let n = 2f64.powi(z);
+            let mut seen = std::collections::BTreeSet::new();
+            for [x, y] in warp.pixel_world().filter(|p| p[0].is_finite()) {
+                let row = (y * n).floor().clamp(0., n - 1.);
+                seen.insert(((x * n).floor().rem_euclid(n) as i64, row as i64));
+            }
+            let shows = |x: i64, y: i64| {
+                let (x, y) = (x as f64, y as f64);
+                warp.globe_shows([x / n, y / n, (x + 1.) / n, (y + 1.) / n], 0.)
+            };
+            for &(x, y) in &seen {
+                assert!(shows(x, y), "{z}/{x}/{y} at {center:?}, {zoom}");
+                // The same in every copy of the world.
+                assert!(shows(x + n as i64, y) && shows(x - n as i64, y));
+            }
+            if z <= 6 {
+                let n = n as i64;
+                kept += (0..n * n).filter(|i| shows(i % n, i / n)).count();
+                seen_tiles += seen.len();
+                all += n * n;
+            }
+        }
+    }
+    assert!(kept < seen_tiles * 3 / 2 && kept * 4 < all as usize, "{kept} kept, {seen_tiles} seen of {all}");
+}
+
+#[test]
+fn globe_pattern_shares_a_fill_without_triangles() {
+    // The color draws from the rings alone. The pattern above it reads the same bucket.
+    let style = r##"{"version":8,"sprite":"/sheet","projection":{"type":"globe"},
+        "sources":{"g":{"type":"geojson","data":{"type":"Polygon","coordinates":[
+            [[-30,-20],[30,-20],[10,5],[30,30],[-30,30],[-30,-20]],
+            [[-20,-10],[-20,20],[-5,20],[-5,-10],[-20,-10]]]}}},
+        "layers":[
+            {"id":"color","type":"fill","source":"g","paint":{"fill-color":"#f00","fill-antialias":false}},
+            {"id":"top","type":"fill","source":"g","paint":{"fill-pattern":"white","fill-antialias":false}}]}"##;
+    let plain = style.replace(r#""fill-pattern":"white""#, r##""fill-color":"#fff""##);
+    let white = [255; 4];
+    for (zoom, bearing) in [(2., 0.), (3.4, 20.)] {
+        let view = View { zoom, bearing, center: [3., 4.], tiled: false, ..View::tile(0, 0, 0, 512) };
+        let render = |style: &str| {
+            let mut r = Renderer::new(style, view).unwrap();
+            r.provide("/sheet.json", Some(br#"{"white":{"x":0,"y":0,"width":4,"height":4,"pixelRatio":1}}"#));
+            r.provide("/sheet.png", Some(&encode_png(&[255; 64], 4, 4).unwrap()));
+            r.render().unwrap()
+        };
+        let (actual, expected) = (render(style), render(&plain));
+        let pairs = || actual.as_chunks::<4>().0.iter().zip(expected.as_chunks::<4>().0);
+        // The pattern's transparent padding lets a little of the color through.
+        let covered = |p: &[u8; 4]| p[0] == 255 && p[3] == 255;
+        let wrong = pairs().filter(|(a, b)| covered(a) != (**b == white)).count();
+        assert!(wrong < 20, "{wrong} pixels at {zoom}");
+        assert!(pairs().filter(|(a, _)| a[1] > 180).count() > 20_000);
+    }
+}
+
+#[test]
 fn globe_fill_redraw_keeps_subdivided_outline_vertices() {
     // A hole can make the triangulator skip collinear grid points. Subdivision
     // then adds vertices on the boundary, beyond the original ring vertices.

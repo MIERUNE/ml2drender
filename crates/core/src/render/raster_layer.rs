@@ -8,6 +8,9 @@ use crate::image::{Filter, Texture};
 use crate::style::Layer;
 use crate::tile::{RenderTile, TileId};
 
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
+
 type P = [f64; 2];
 
 /// Parent fallback texture blended underneath a newly loaded child tile during `raster-fade-duration`.
@@ -20,6 +23,15 @@ pub struct ParentFade {
 }
 
 impl ParentFade {
+    /// The scale and the corner of a child in the parent.
+    fn part(&self, child: &TileId) -> Option<[f64; 3]> {
+        let parent = self.parent_id;
+        let dz = child.z.checked_sub(parent.z).filter(|&d| d > 0)?;
+        let scale = 1.0 / (1u64 << dz) as f64;
+        let corner = |child: u32, parent: u32| (child as u64 - ((parent as u64) << dz)) as f64 * scale;
+        Some([scale, corner(child.x, parent.x), corner(child.y, parent.y)])
+    }
+
     #[inline]
     fn mix(&self, parent: [f32; 4], child: [f32; 4]) -> [f32; 4] {
         let inv = 1.0 - self.t;
@@ -143,6 +155,67 @@ impl Quad {
             subdivided: false,
         }
     }
+
+    /// How many times each side is divided, and the vertices row by row: their place in output pixels
+    /// and `[u, v, 1] / w`.
+    fn vertices(&self, ctx: &Ctx) -> (usize, Vec<(P, [f32; 3])>) {
+        let to_world = ctx.tile_to_world(&self.tile);
+        let off = ctx.transform.aligned_offset();
+        let [tl, tr, br, bl] = self.corners;
+        let w = self.warp;
+        // Vertex shader for a mesh vertex at fractional tile position `f`.
+        let vertex = |f: P| -> (P, [f32; 3]) {
+            let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+            let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
+            let den = w[0] * f[0] + w[1] * f[1] + 1.0;
+            let across = [tr[0] - tl[0] + w[0] * tr[0], tr[1] - tl[1] + w[0] * tr[1]];
+            let down = [bl[0] - tl[0] + w[1] * bl[0], bl[1] - tl[1] + w[1] * bl[1]];
+            let projective =
+                [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
+            let pos = lerp(projective, bilinear, w[2]);
+            let wp = to_world(pos);
+            let s = ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]);
+            let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
+            (s, [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
+        };
+        let g: usize = if self.subdivided { 16 } else { 1 };
+        let verts = (0..=g)
+            .flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64]))
+            .map(vertex)
+            .collect();
+        (g, verts)
+    }
+}
+
+/// At 1:1 scale both filters return the original texel at its center.
+/// Small power-of-two dimensions make those normalized UVs exact in f32.
+/// With neutral paint and full alpha the shader rounds back to the same bytes.
+fn copy_aligned(target: &mut Target, pts: [P; 4], level: &crate::image::Level) -> bool {
+    let [x, y] = pts[0];
+    let (w, h) = (level.w, level.h);
+    if !w.is_power_of_two() || !h.is_power_of_two() || w.max(h) > 8192 || x.fract() != 0.0 || y.fract() != 0.0 {
+        return false;
+    }
+    let (right, bottom) = (x + w as f64, y + h as f64);
+    if pts != [[x, y], [right, y], [x, bottom], [right, bottom]] {
+        return false;
+    }
+    // Float-to-usize casts clip negative coordinates to the framebuffer.
+    let [left, top, stop, end] = target.clip;
+    let (x0, x1) = (left.max(x as usize), stop.min(right as usize));
+    let (y0, y1) = (top.max(y as usize), end.min(bottom as usize));
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let len = x1 - x0;
+    let src = (y0 as f64 - y) as usize * w + (x0 as f64 - x) as usize;
+    let dst = y0 * target.w + x0;
+    for row in 0..y1 - y0 {
+        let a = src + row * w;
+        let b = dst + row * target.w;
+        target.px[b..b + len].copy_from_slice(&level.px[a..a + len]);
+    }
+    true
 }
 
 pub fn draw_quad(
@@ -154,40 +227,152 @@ pub fn draw_quad(
     mask: Option<&Mask>,
     fade: Option<&ParentFade>,
 ) {
-    let to_world = ctx.tile_to_world(&q.tile);
-    let off = ctx.transform.aligned_offset();
-    let [tl, tr, br, bl] = q.corners;
-    let w = q.warp;
-    // Vertex shader for a mesh vertex at fractional tile position `f`.
-    let vertex = |f: P| -> (P, [f32; 3]) {
-        let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
-        let den = w[0] * f[0] + w[1] * f[1] + 1.0;
-        let across = [tr[0] - tl[0] + w[0] * tr[0], tr[1] - tl[1] + w[0] * tr[1]];
-        let down = [bl[0] - tl[0] + w[1] * bl[0], bl[1] - tl[1] + w[1] * bl[1]];
-        let projective =
-            [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
-        let pos = lerp(projective, bilinear, w[2]);
-        let wp = to_world(pos);
-        let s = ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]);
-        let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
-        (s, [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
-    };
-    let g = if q.subdivided { 16 } else { 1 };
-    let verts: Vec<(P, [f32; 3])> =
-        (0..=g).flat_map(|y| (0..=g).map(move |x| [x as f64 / g as f64, y as f64 / g as f64])).map(vertex).collect();
+    let (g, verts) = q.vertices(ctx);
     let (tw, th) = tex.size();
     let neutral = params.neutral_color();
     let fade_uv = fade.and_then(|f| {
-        let child = q.tile.canonical;
-        let dz = child.z.checked_sub(f.parent_id.z).filter(|&d| d > 0)?;
-        let scale = 1.0 / (1u64 << dz) as f64;
-        let ox = (child.x as u64 - ((f.parent_id.x as u64) << dz)) as f64 * scale;
-        let oy = (child.y as u64 - ((f.parent_id.y as u64) << dz)) as f64 * scale;
+        let [scale, ox, oy] = f.part(&q.tile.canonical)?;
         let (pw, ph) = f.tex.size();
         Some((f, scale, ox, oy, pw as f64 * scale, ph as f64 * scale))
     });
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    // Standard unwarped tile quad (`warp == [0, 0, 1]`, `g == 1`): `ratio == 1.0` everywhere, so
+    // interpolate 2 varyings `[u, v]` directly without per-pixel perspective division and draw as
+    // a single convex quad.
+    if !q.subdivided && q.warp == [0.0, 0.0, 1.0] {
+        let pts = [verts[0].0, verts[1].0, verts[2].0, verts[3].0];
+        let uv2 = [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let (a, b) = ([1, 0, 2], [1, 2, 3]);
+        let lambda = mip_lambda(a.map(|i| verts[i].0), a.map(|i| verts[i].1), tw as f64, th as f64);
+        let level = tex.level(params.mag, Filter::Linear, lambda);
+        if let Some((f, scale, ox, oy, ptw, pth)) = fade_uv {
+            let parent_lambda = mip_lambda(a.map(|i| verts[i].0), a.map(|i| verts[i].1), ptw, pth);
+            let parent_level = f.tex.level(params.mag, Filter::Linear, parent_lambda);
+            let mut shade = |t: &[f32; 2]| {
+                let child_texel = Texture::sample_level(level.0, level.1, t[0], t[1]);
+                let pu = (ox + t[0] as f64 * scale) as f32;
+                let pv = (oy + t[1] as f64 * scale) as f32;
+                let parent_texel = Texture::sample_level(parent_level.0, parent_level.1, pu, pv);
+                Some(params.shade(f.mix(parent_texel, child_texel), neutral))
+            };
+            #[cfg(simd)]
+            {
+                let shade4 = simd::Shade::new(params, neutral);
+                let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, f.t);
+                let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv2[i]));
+                let mut run4 = |t: &[crate::render::v128::v128; 2], k: &super::x4::K| {
+                    let c = shade4.shade_fade_uv(level, parent_level, t[0], t[1], &fade4, k);
+                    super::x4::Shaded { draw: k.all_ones, c, uniform: None }
+                };
+                if let Some(q) = raster::convex_quad(a, b, &pts) {
+                    if let Some(quad) = raster::QuadSetup::new(target.clip, q, tri(a), tri(b)) {
+                        let k = super::x4::K::new();
+                        quad.setup.runs(|y, x0, x1| {
+                            let (cut, l, r) = quad.row(y, x0, x1);
+                            super::x4::row_pub(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, &mut run4);
+                        });
+                    }
+                } else {
+                    for t in [a, b] {
+                        let (p, v) = tri(t);
+                        super::x4::triangle(target, mask, p, v, &mut shade, &mut run4);
+                    }
+                }
+                return;
+            }
+            #[cfg(not(simd))]
+            {
+                for t in [a, b] {
+                    raster::triangle(target, mask, t.map(|i| pts[i]), t.map(|i| uv2[i]), &mut shade);
+                }
+                return;
+            }
+        }
+        let opaque = neutral && tex.is_opaque();
+        if opaque
+            && params.opacity == 1.0
+            && mask.is_none()
+            && !target.cull
+            && !target.counting_fragments()
+            && copy_aligned(target, pts, level.0)
+        {
+            return;
+        }
+        let mut shade = |t: &[f32; 2]| {
+            let texel = Texture::sample_level(level.0, level.1, t[0], t[1]);
+            if opaque {
+                let channel = |v: f32| ((v - 0.5) + 0.5) * params.opacity;
+                Some([channel(texel[0]), channel(texel[1]), channel(texel[2]), params.opacity])
+            } else {
+                Some(params.shade(texel, neutral))
+            }
+        };
+        #[cfg(simd)]
+        {
+            let shade4 = simd::Shade::new(params, neutral);
+            let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv2[i]));
+            if let Some(q) = raster::convex_quad(a, b, &pts) {
+                if let Some(quad) = raster::QuadSetup::new(target.clip, q, tri(a), tri(b)) {
+                    let k = super::x4::K::new();
+                    let full_opaque = opaque
+                        && params.opacity == 1.0
+                        && level.1 == Filter::Linear
+                        && level.0.w >= 2
+                        && level.0.h >= 2
+                        && level.0.px.len() >= level.0.w * level.0.h;
+                    let mut run4 = |t: &[crate::render::v128::v128; 2], k: &super::x4::K| {
+                        let c = if opaque {
+                            shade4.shade_uv_opaque(level, t[0], t[1], k)
+                        } else {
+                            shade4.shade_uv(level, t[0], t[1], k)
+                        };
+                        super::x4::Shaded { draw: k.all_ones, c, uniform: None }
+                    };
+                    quad.setup.runs(|y, x0, x1| {
+                        let (cut, l, r) = quad.row(y, x0, x1);
+                        if full_opaque {
+                            if l.gx[1] == 0.0 && l.row == r.row && l.gx == r.gx && l.p0x == r.p0x {
+                                let (x0, x1, row_mask) = match mask.and_then(|m| m.clip_run(y, x0, x1)) {
+                                    Some(run) if run.is_empty() => return,
+                                    Some(run) => (run.start, run.end, None),
+                                    None => (x0, x1, mask),
+                                };
+                                if row_mask.is_none() {
+                                    simd::draw_opaque_const_row(target, level.0, y, x0, x1, l, &k, &mut shade);
+                                    return;
+                                }
+                            } else {
+                                simd::draw_opaque_row(target, mask, level.0, y, x0, x1, cut, l, r, &k, &mut shade);
+                                return;
+                            }
+                        }
+                        super::x4::row_pub(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, &mut run4);
+                    });
+                }
+            } else {
+                let mut run4 = |t: &[crate::render::v128::v128; 2], k: &super::x4::K| {
+                    let c = if opaque {
+                        shade4.shade_uv_opaque(level, t[0], t[1], k)
+                    } else {
+                        shade4.shade_uv(level, t[0], t[1], k)
+                    };
+                    super::x4::Shaded { draw: k.all_ones, c, uniform: None }
+                };
+                for t in [a, b] {
+                    let (p, v) = tri(t);
+                    super::x4::triangle(target, mask, p, v, &mut shade, &mut run4);
+                }
+            }
+            return;
+        }
+        #[cfg(not(simd))]
+        {
+            for t in [a, b] {
+                raster::triangle(target, mask, t.map(|i| pts[i]), t.map(|i| uv2[i]), &mut shade);
+            }
+            return;
+        }
+    }
+    #[cfg(simd)]
     let shade4 = simd::Shade::new(params, neutral);
     for y in 0..g {
         for x in 0..g {
@@ -199,16 +384,26 @@ pub fn draw_quad(
                 let lambda = mip_lambda(p, v, tw as f64, th as f64);
                 if let Some((f, scale, ox, oy, ptw, pth)) = fade_uv {
                     let parent_lambda = mip_lambda(p, v, ptw, pth);
+                    let level = tex.level(params.mag, Filter::Linear, lambda);
+                    let parent_level = f.tex.level(params.mag, Filter::Linear, parent_lambda);
                     let mut shade = |t: &[f32; 3]| {
                         let u = t[0] / t[2];
                         let vv = t[1] / t[2];
-                        let child_texel = tex.sample(u, vv, params.mag, Filter::Linear, lambda);
+                        let child_texel = Texture::sample_level(level.0, level.1, u, vv);
                         let pu = (ox + u as f64 * scale) as f32;
                         let pv = (oy + vv as f64 * scale) as f32;
-                        let parent_texel = f.tex.sample(pu, pv, params.mag, Filter::Linear, parent_lambda);
+                        let parent_texel = Texture::sample_level(parent_level.0, parent_level.1, pu, pv);
                         let mixed = f.mix(parent_texel, child_texel);
                         Some(params.shade(mixed, neutral))
                     };
+                    #[cfg(simd)]
+                    {
+                        let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, f.t);
+                        super::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| {
+                            shade4.shade_fade(level, parent_level, t, &fade4, k)
+                        });
+                    }
+                    #[cfg(not(simd))]
                     raster::triangle(target, mask, p, v, &mut shade);
                     continue;
                 }
@@ -216,12 +411,12 @@ pub fn draw_quad(
                     let texel = tex.sample(t[0] / t[2], t[1] / t[2], params.mag, Filter::Linear, lambda);
                     Some(params.shade(texel, neutral))
                 };
-                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                #[cfg(simd)]
                 {
                     let level = tex.level(params.mag, Filter::Linear, lambda);
                     super::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| shade4.shade(level, t, k));
                 }
-                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+                #[cfg(not(simd))]
                 raster::triangle(target, mask, p, v, &mut shade);
             }
         }
@@ -231,12 +426,28 @@ pub fn draw_quad(
 /// The raster fragment shader for four pixels of a row at once (WASM SIMD): the perspective
 /// division, `Texture::sample` and `RasterParams::shade` with the same operations in the same
 /// order per lane, so the image is bit for bit the scalar one.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(simd)]
 mod simd {
     use super::super::x4;
     use super::RasterParams;
     use crate::image::{Filter, Level};
-    use core::arch::wasm32::*;
+    use crate::render::v128::*;
+
+    /// `ParentFade` coordinates and crossfade weight as vectors.
+    pub struct Fade {
+        ox: v128,
+        oy: v128,
+        scale: v128,
+        t: v128,
+        inv_t: v128,
+    }
+
+    impl Fade {
+        pub fn new(ox: f32, oy: f32, scale: f32, t: f32) -> Fade {
+            let f = |x: f32| f32x4_splat(hoist(x));
+            Fade { ox: f(ox), oy: f(oy), scale: f(scale), t: f(t), inv_t: f(1.0 - t) }
+        }
+    }
 
     /// `RasterParams` as vectors.
     pub struct Shade {
@@ -255,7 +466,7 @@ mod simd {
 
     impl Shade {
         pub fn new(p: &RasterParams, neutral: bool) -> Shade {
-            let f = |x: f32| f32x4_splat(std::hint::black_box(x));
+            let f = |x: f32| f32x4_splat(hoist(x));
             Shade {
                 neutral,
                 zero: f(0.0),
@@ -277,12 +488,61 @@ mod simd {
             x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None }
         }
 
+        /// Child and parent texture levels sampled at perspective varyings `t`, crossfaded, and shaded.
+        #[inline]
+        pub fn shade_fade(
+            &self,
+            child: (&Level, Filter),
+            parent: (&Level, Filter),
+            t: &[v128; 3],
+            fade: &Fade,
+            k: &x4::K,
+        ) -> x4::Shaded {
+            let c = self.shade_fade_uv(child, parent, f32x4_div(t[0], t[2]), f32x4_div(t[1], t[2]), fade, k);
+            x4::Shaded { draw: u32x4_splat(u32::MAX), c, uniform: None }
+        }
+
+        /// Fast path for neutral color adjustments on an opaque texture (`alpha == 255` everywhere):
+        /// samples only RGB channels and skips alpha unpacking, interpolation, and division.
+        #[inline]
+        pub fn shade_uv_opaque(&self, level: (&Level, Filter), u: v128, v: v128, k: &x4::K) -> [v128; 4] {
+            let rgb = x4::sample_rgb(level, u, v, k);
+            let channel = |v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), self.opacity);
+            [channel(rgb[0]), channel(rgb[1]), channel(rgb[2]), self.opacity]
+        }
+
+        /// Child and parent texture levels sampled at `(u, v)`, crossfaded with `fade`, and shaded.
+        #[inline]
+        pub fn shade_fade_uv(
+            &self,
+            child: (&Level, Filter),
+            parent: (&Level, Filter),
+            u: v128,
+            v: v128,
+            fade: &Fade,
+            k: &x4::K,
+        ) -> [v128; 4] {
+            let child_texel = x4::sample(child, u, v, k);
+            let pu = f32x4_add(fade.ox, f32x4_mul(u, fade.scale));
+            let pv = f32x4_add(fade.oy, f32x4_mul(v, fade.scale));
+            let parent_texel = x4::sample(parent, pu, pv, k);
+            let mixed: [v128; 4] = std::array::from_fn(|i| {
+                f32x4_add(f32x4_mul(parent_texel[i], fade.inv_t), f32x4_mul(child_texel[i], fade.t))
+            });
+            self.shade_texel(mixed, k)
+        }
+
         /// The texture `level` sampled at normalized coordinates `(u, v)` and shaded.
         #[inline]
         pub fn shade_uv(&self, level: (&Level, Filter), u: v128, v: v128, k: &x4::K) -> [v128; 4] {
             let texel = x4::sample(level, u, v, k);
+            self.shade_texel(texel, k)
+        }
+
+        #[inline]
+        fn shade_texel(&self, texel: [v128; 4], k: &x4::K) -> [v128; 4] {
             let a = texel[3];
-            if self.neutral && i32x4_all_true(f32x4_eq(a, f32x4_splat(1.0))) {
+            if self.neutral && i32x4_all_true(f32x4_eq(a, k.one)) {
                 let channel = |v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), self.opacity);
                 return [channel(texel[0]), channel(texel[1]), channel(texel[2]), self.opacity];
             }
@@ -307,6 +567,463 @@ mod simd {
             [rgb[0], rgb[1], rgb[2], alpha]
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_const_row_checked(
+        slice: &mut [[u8; 4]],
+        row0: &[[u8; 4]],
+        row1: &[[u8; 4]],
+        wmax: v128,
+        wf: v128,
+        pow2_w: bool,
+        fy: v128,
+        gy: v128,
+        u_lo: &mut v128,
+        u_hi: &mut v128,
+        u_step4: v128,
+        bias: v128,
+        k: &x4::K,
+    ) {
+        let half = k.half;
+        let alpha_ff = k.alpha_ff;
+        for dst in slice.as_chunks_mut::<4>().0 {
+            let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(*u_lo), f32x4_demote_f64x2_zero(*u_hi));
+            let tx = if pow2_w { u } else { f32x4_mul(u, wf) };
+            let raw = x4::sample_const_row_raw::<3>(row0, row1, wmax, tx, fy, gy, k);
+            let ch = |v| f32x4_add(f32x4_sub(f32x4_mul(v, k.inv255), half), half);
+            x4::store_opaque_rgb4_block(dst, [ch(raw[0]), ch(raw[1]), ch(raw[2])], k.f255, bias, alpha_ff);
+            *u_lo = f64x2_add(*u_lo, u_step4);
+            *u_hi = f64x2_add(*u_hi, u_step4);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn step_linear_checked(
+        slice: &mut [[u8; 4]],
+        lvl: &Level,
+        pow2: bool,
+        lo: &mut [v128; 2],
+        hi: &mut [v128; 2],
+        step4: [v128; 2],
+        bias: v128,
+        k: &x4::K,
+    ) {
+        let wf = f32x4_splat(hoist(lvl.w as f32));
+        let hf = f32x4_splat(hoist(lvl.h as f32));
+        let half = k.half;
+        let alpha_ff = k.alpha_ff;
+        for dst in slice.as_chunks_mut::<4>().0 {
+            let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[0]), f32x4_demote_f64x2_zero(hi[0]));
+            let v = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[1]), f32x4_demote_f64x2_zero(hi[1]));
+            let (tx, ty) = if pow2 { (u, v) } else { (f32x4_mul(u, wf), f32x4_mul(v, hf)) };
+            let raw = x4::sample_linear_texels_raw::<3>(&lvl.px, lvl.w, lvl.h, tx, ty, k);
+            let ch = |val| f32x4_add(f32x4_sub(f32x4_mul(val, k.inv255), half), half);
+            x4::store_opaque_rgb4_block(dst, [ch(raw[0]), ch(raw[1]), ch(raw[2])], k.f255, bias, alpha_ff);
+            lo[0] = f64x2_add(lo[0], step4[0]);
+            hi[0] = f64x2_add(hi[0], step4[0]);
+            lo[1] = f64x2_add(lo[1], step4[1]);
+            hi[1] = f64x2_add(hi[1], step4[1]);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn blend_const_row_tail(
+        t: &mut super::Target,
+        i: usize,
+        n: u32,
+        row0: &[[u8; 4]],
+        row1: &[[u8; 4]],
+        wmax: v128,
+        wf: v128,
+        pow2_w: bool,
+        fy: v128,
+        gy: v128,
+        u_lo: v128,
+        u_hi: v128,
+        k: &x4::K,
+    ) {
+        let keep = u32x4_lt(k.lanes, u32x4_splat(n));
+        let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+        let tx = if pow2_w { u } else { f32x4_mul(u, wf) };
+        let raw = x4::sample_const_row_raw::<3>(row0, row1, wmax, tx, fy, gy, k);
+        let ch = |v| f32x4_add(f32x4_sub(f32x4_mul(v, k.inv255), k.half), k.half);
+        x4::blend(t, i, [ch(raw[0]), ch(raw[1]), ch(raw[2]), k.one], keep);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn blend_linear_tail(
+        t: &mut super::Target,
+        i: usize,
+        n: u32,
+        lvl: &Level,
+        pow2: bool,
+        lo: [v128; 2],
+        hi: [v128; 2],
+        k: &x4::K,
+    ) {
+        let keep = u32x4_lt(k.lanes, u32x4_splat(n));
+        let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[0]), f32x4_demote_f64x2_zero(hi[0]));
+        let v = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[1]), f32x4_demote_f64x2_zero(hi[1]));
+        let (tx, ty) = if pow2 {
+            (u, v)
+        } else {
+            (f32x4_mul(u, f32x4_splat(lvl.w as f32)), f32x4_mul(v, f32x4_splat(lvl.h as f32)))
+        };
+        let raw = x4::sample_linear_texels_raw::<3>(&lvl.px, lvl.w, lvl.h, tx, ty, k);
+        let ch = |val| f32x4_add(f32x4_sub(f32x4_mul(val, k.inv255), k.half), k.half);
+        x4::blend(t, i, [ch(raw[0]), ch(raw[1]), ch(raw[2]), k.one], keep);
+    }
+
+    /// North-up unmasked scanline fast path for opaque neutral rasters at full opacity
+    /// (`gx[1] == 0`, `Filter::Linear`): hoists vertical lookup and row slices once per row and
+    /// stores opaque RGB pixels inline without reading the destination framebuffer.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn draw_opaque_const_row(
+        t: &mut super::Target,
+        lvl: &Level,
+        y: usize,
+        x0: usize,
+        x1: usize,
+        plane: super::raster::RowPlane<2>,
+        k: &x4::K,
+        shade: &mut impl FnMut(&[f32; 2]) -> Option<super::raster::Rgba>,
+    ) {
+        let v1 = plane.row[1] as f32;
+        let ty = v1 * lvl.h as f32;
+        let yf = ty - 0.5;
+        let y0 = yf.floor();
+        let fy_s = yf - y0;
+        let yi = (y0 as i32).clamp(-1, lvl.h as i32);
+        let r0_idx = yi.clamp(0, lvl.h as i32 - 1) as usize;
+        let r1_idx = (yi + 1).clamp(0, lvl.h as i32 - 1) as usize;
+        let row0 = &lvl.px[r0_idx * lvl.w..(r0_idx + 1) * lvl.w];
+        let row1 = &lvl.px[r1_idx * lvl.w..(r1_idx + 1) * lvl.w];
+        let fy = f32x4_splat(fy_s);
+        let gy = f32x4_sub(k.one, fy);
+        let wmax = i32x4_splat(lvl.w as i32 - 1);
+        let wf = f32x4_splat(hoist(lvl.w as f32));
+        let half = k.half;
+        let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+        let alpha_ff = k.alpha_ff;
+        let pow2_w = lvl.w.is_power_of_two();
+        let u_scale = if pow2_w { lvl.w as f64 } else { 1.0 };
+
+        let row_u = f64x2_splat(plane.row[0] * u_scale);
+        let gx_u = f64x2_splat(plane.gx[0] * u_scale);
+        let p0x = f64x2_splat(plane.p0x);
+        let left = f64x2_splat(x0 as f64);
+        let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, hoist(1.5))), p0x);
+        let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, hoist(3.5))), p0x);
+        let mut u_lo = f64x2_add(row_u, f64x2_mul(gx_u, dx_lo));
+        let mut u_hi = f64x2_add(row_u, f64x2_mul(gx_u, dx_hi));
+        let u_step4 = f64x2_splat(plane.gx[0] * u_scale * 4.0);
+
+        let row_base = y * t.w;
+        let mut x = x0;
+        if !t.cull {
+            let n_blocks = (x1.saturating_sub(x0) / 4).min(t.px.len().saturating_sub(row_base + x0) / 4);
+            let (in_start, in_end) = if pow2_w {
+                x4::interior_block_range(plane.row[0], plane.gx[0], plane.p0x, x0, n_blocks, lvl.w as f64, lvl.w)
+            } else {
+                (0, 0)
+            };
+            let dst_blocks = &mut t.px[row_base + x0..row_base + x0 + n_blocks * 4];
+            if in_start > 0 {
+                step_const_row_checked(
+                    &mut dst_blocks[..in_start * 4],
+                    row0,
+                    row1,
+                    wmax,
+                    wf,
+                    pow2_w,
+                    fy,
+                    gy,
+                    &mut u_lo,
+                    &mut u_hi,
+                    u_step4,
+                    bias,
+                    k,
+                );
+            }
+            for dst in dst_blocks[in_start * 4..in_end * 4].as_chunks_mut::<4>().0 {
+                let tx = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+                // SAFETY: `interior_block_range` verified every lane in `in_start..in_end` has `0 <= xi < lvl.w - 1`.
+                let raw = unsafe { x4::sample_const_row_interior_raw::<3>(row0, row1, tx, fy, gy, k) };
+                let ch = |v| f32x4_add(f32x4_sub(f32x4_mul(v, k.inv255), half), half);
+                x4::store_opaque_rgb4_block(dst, [ch(raw[0]), ch(raw[1]), ch(raw[2])], k.f255, bias, alpha_ff);
+                u_lo = f64x2_add(u_lo, u_step4);
+                u_hi = f64x2_add(u_hi, u_step4);
+            }
+            if in_end < n_blocks {
+                step_const_row_checked(
+                    &mut dst_blocks[in_end * 4..],
+                    row0,
+                    row1,
+                    wmax,
+                    wf,
+                    pow2_w,
+                    fy,
+                    gy,
+                    &mut u_lo,
+                    &mut u_hi,
+                    u_step4,
+                    bias,
+                    k,
+                );
+            }
+            x += n_blocks * 4;
+            if x < x1 && row_base + x + 4 <= t.px.len() {
+                blend_const_row_tail(
+                    t,
+                    row_base + x,
+                    (x1 - x) as u32,
+                    row0,
+                    row1,
+                    wmax,
+                    wf,
+                    pow2_w,
+                    fy,
+                    gy,
+                    u_lo,
+                    u_hi,
+                    k,
+                );
+                x = x1;
+            }
+        } else {
+            let layer_v = u32x4_splat(t.layer as u32);
+            while x < x1 && row_base + x + 4 <= t.px.len() {
+                let i = row_base + x;
+                let n = (x1 - x).min(4) as u32;
+                let mut keep = if n == 4 { k.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+                keep = v128_and(keep, u32x4_le(x4::occlusion4(t, i), layer_v));
+                if v128_any_true(keep) {
+                    let u = u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(u_lo), f32x4_demote_f64x2_zero(u_hi));
+                    let tx = if pow2_w { u } else { f32x4_mul(u, wf) };
+                    let raw = x4::sample_const_row_raw::<3>(row0, row1, wmax, tx, fy, gy, k);
+                    let ch = |v| f32x4_add(f32x4_sub(f32x4_mul(v, k.inv255), half), half);
+                    let rgb = [ch(raw[0]), ch(raw[1]), ch(raw[2])];
+                    if u32x4_all_true(keep) {
+                        x4::store_opaque_rgb4(t, i, rgb, k.f255, bias, alpha_ff);
+                    } else {
+                        x4::blend(t, i, [rgb[0], rgb[1], rgb[2], k.one], keep);
+                    }
+                }
+                u_lo = f64x2_add(u_lo, u_step4);
+                u_hi = f64x2_add(u_hi, u_step4);
+                x += 4;
+            }
+        }
+        for x in x..x1 {
+            if !t.visible(row_base + x) {
+                continue;
+            }
+            let dx = x as f64 + 0.5 - plane.p0x;
+            let vary = [(plane.row[0] + plane.gx[0] * dx) as f32, v1];
+            if let Some(c) = shade(&vary) {
+                t.blend(row_base + x, c);
+            }
+        }
+    }
+
+    /// General (rotated) scanline fast path for opaque neutral rasters at full opacity
+    /// (`Filter::Linear`): samples 3 channels directly and stores unmasked 4-pixel blocks inline
+    /// without out-of-line shader/blend calls or framebuffer reads.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn draw_opaque_row(
+        t: &mut super::Target,
+        mask: Option<&super::Mask>,
+        lvl: &Level,
+        y: usize,
+        x0: usize,
+        x1: usize,
+        cut: usize,
+        l: super::raster::RowPlane<2>,
+        r: super::raster::RowPlane<2>,
+        k: &x4::K,
+        shade: &mut impl FnMut(&[f32; 2]) -> Option<super::raster::Rgba>,
+    ) {
+        let (x0, x1, mask) = match mask.and_then(|m| m.clip_run(y, x0, x1)) {
+            Some(run) if run.is_empty() => return,
+            Some(run) => (run.start, run.end, None),
+            None => (x0, x1, mask),
+        };
+        let row_base = y * t.w;
+        // Fast path for unmasked, unculled single-plane rows (the common parallelogram quad case).
+        if mask.is_none() && !t.cull && (x0 >= cut || x1 <= cut) {
+            let p = if x0 < cut { l } else { r };
+            let n_blocks = (x1.saturating_sub(x0) / 4).min(t.px.len().saturating_sub(row_base + x0) / 4);
+            let mut x = x0;
+            if n_blocks > 0 || (x < x1 && row_base + x + 4 <= t.px.len()) {
+                let pow2 = lvl.w.is_power_of_two() && lvl.h.is_power_of_two();
+                let (u_scale, v_scale) = if pow2 { (lvl.w as f64, lvl.h as f64) } else { (1.0, 1.0) };
+                let left = f64x2_splat(x0 as f64);
+                let p0x = f64x2_splat(p.p0x);
+                let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, hoist(1.5))), p0x);
+                let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, hoist(3.5))), p0x);
+                let (r0, g0) = (f64x2_splat(p.row[0] * u_scale), f64x2_splat(p.gx[0] * u_scale));
+                let (r1, g1) = (f64x2_splat(p.row[1] * v_scale), f64x2_splat(p.gx[1] * v_scale));
+                let mut lo = [f64x2_add(r0, f64x2_mul(g0, dx_lo)), f64x2_add(r1, f64x2_mul(g1, dx_lo))];
+                let mut hi = [f64x2_add(r0, f64x2_mul(g0, dx_hi)), f64x2_add(r1, f64x2_mul(g1, dx_hi))];
+                let step4 = [f64x2_splat(p.gx[0] * u_scale * 4.0), f64x2_splat(p.gx[1] * v_scale * 4.0)];
+
+                let w_shift = lvl.w.trailing_zeros();
+                let half = k.half;
+                let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+                let alpha_ff = k.alpha_ff;
+
+                if n_blocks > 0 {
+                    let (in_start, in_end) = if pow2 {
+                        let (bx0, bx1) =
+                            x4::interior_block_range(p.row[0], p.gx[0], p.p0x, x0, n_blocks, lvl.w as f64, lvl.w);
+                        let (by0, by1) =
+                            x4::interior_block_range(p.row[1], p.gx[1], p.p0x, x0, n_blocks, lvl.h as f64, lvl.h);
+                        let s = bx0.max(by0);
+                        let e = bx1.min(by1);
+                        if s < e { (s, e) } else { (0, 0) }
+                    } else {
+                        (0, 0)
+                    };
+
+                    let dst_blocks = &mut t.px[row_base + x0..row_base + x0 + n_blocks * 4];
+                    if in_start > 0 {
+                        step_linear_checked(
+                            &mut dst_blocks[..in_start * 4],
+                            lvl,
+                            pow2,
+                            &mut lo,
+                            &mut hi,
+                            step4,
+                            bias,
+                            k,
+                        );
+                    }
+                    for dst in dst_blocks[in_start * 4..in_end * 4].as_chunks_mut::<4>().0 {
+                        let tx =
+                            u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[0]), f32x4_demote_f64x2_zero(hi[0]));
+                        let ty =
+                            u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[1]), f32x4_demote_f64x2_zero(hi[1]));
+                        // SAFETY: `pow2` is true and `interior_block_range` verified every lane in `in_start..in_end` is strictly interior.
+                        let raw = unsafe {
+                            x4::sample_linear_interior_pow2_raw::<3>(&lvl.px, lvl.w, lvl.h, w_shift, tx, ty, k)
+                        };
+                        let ch = |val| f32x4_add(f32x4_sub(f32x4_mul(val, k.inv255), half), half);
+                        x4::store_opaque_rgb4_block(dst, [ch(raw[0]), ch(raw[1]), ch(raw[2])], k.f255, bias, alpha_ff);
+                        lo[0] = f64x2_add(lo[0], step4[0]);
+                        hi[0] = f64x2_add(hi[0], step4[0]);
+                        lo[1] = f64x2_add(lo[1], step4[1]);
+                        hi[1] = f64x2_add(hi[1], step4[1]);
+                    }
+                    if in_end < n_blocks {
+                        step_linear_checked(&mut dst_blocks[in_end * 4..], lvl, pow2, &mut lo, &mut hi, step4, bias, k);
+                    }
+                    x += n_blocks * 4;
+                }
+                if x < x1 && row_base + x + 4 <= t.px.len() {
+                    blend_linear_tail(t, row_base + x, (x1 - x) as u32, lvl, pow2, lo, hi, k);
+                    x = x1;
+                }
+            }
+            for x in x..x1 {
+                let dx = x as f64 + 0.5 - p.p0x;
+                let vary = [(p.row[0] + p.gx[0] * dx) as f32, (p.row[1] + p.gx[1] * dx) as f32];
+                if let Some(c) = shade(&vary) {
+                    t.blend(row_base + x, c);
+                }
+            }
+            return;
+        }
+        let init_plane = |p: &super::raster::RowPlane<2>, x: usize| {
+            let left = f64x2_splat(x as f64);
+            let p0x = f64x2_splat(p.p0x);
+            let dx_lo = f64x2_sub(f64x2_add(left, f64x2(0.5, hoist(1.5))), p0x);
+            let dx_hi = f64x2_sub(f64x2_add(left, f64x2(2.5, hoist(3.5))), p0x);
+            let (r0, g0) = (f64x2_splat(p.row[0]), f64x2_splat(p.gx[0]));
+            let (r1, g1) = (f64x2_splat(p.row[1]), f64x2_splat(p.gx[1]));
+            (
+                [f64x2_add(r0, f64x2_mul(g0, dx_lo)), f64x2_add(r1, f64x2_mul(g1, dx_lo))],
+                [f64x2_add(r0, f64x2_mul(g0, dx_hi)), f64x2_add(r1, f64x2_mul(g1, dx_hi))],
+                [f64x2_splat(p.gx[0] * 4.0), f64x2_splat(p.gx[1] * 4.0)],
+            )
+        };
+        let mut on_left = x0 < cut;
+        let (mut lo, mut hi, mut step4) = init_plane(if on_left { &l } else { &r }, x0);
+        let half = f32x4_splat(hoist(0.5));
+        let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+        let alpha_ff = k.alpha_ff;
+        let layer_v = u32x4_splat(t.layer as u32);
+        let mut x = x0;
+        while x < x1 && row_base + x + 4 <= t.px.len() {
+            let i = row_base + x;
+            let n = (x1 - x).min(4) as u32;
+            let mut keep = if n == 4 { k.all_ones } else { u32x4_lt(k.lanes, u32x4_splat(n)) };
+            if t.cull {
+                keep = v128_and(keep, u32x4_le(x4::occlusion4(t, i), layer_v));
+            }
+            if let Some(m) = mask {
+                let lane = |j: usize| if j < n as usize && m.get(x + j, y) { u32::MAX } else { 0 };
+                keep = v128_and(keep, u32x4(lane(0), lane(1), lane(2), lane(3)));
+            }
+            let left_vary = if on_left && x + 4 > cut {
+                let a = [
+                    u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[0]), f32x4_demote_f64x2_zero(hi[0])),
+                    u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[1]), f32x4_demote_f64x2_zero(hi[1])),
+                ];
+                (lo, hi, step4) = init_plane(&r, x);
+                on_left = false;
+                Some(a)
+            } else {
+                None
+            };
+            if v128_any_true(keep) {
+                let cur = [
+                    u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[0]), f32x4_demote_f64x2_zero(hi[0])),
+                    u32x4_shuffle::<0, 1, 4, 5>(f32x4_demote_f64x2_zero(lo[1]), f32x4_demote_f64x2_zero(hi[1])),
+                ];
+                let [u, v] = match left_vary {
+                    Some(a) => {
+                        let left = u32x4_lt(k.lanes, u32x4_splat((cut - x) as u32));
+                        [v128_bitselect(a[0], cur[0], left), v128_bitselect(a[1], cur[1], left)]
+                    }
+                    None => cur,
+                };
+                let raw = x4::sample_linear_raw::<3>(&lvl.px, lvl.w, lvl.h, u, v, k);
+                let ch = |val| f32x4_add(f32x4_sub(f32x4_mul(val, k.inv255), half), half);
+                let rgb = [ch(raw[0]), ch(raw[1]), ch(raw[2])];
+                if u32x4_all_true(keep) {
+                    x4::store_opaque_rgb4(t, i, rgb, k.f255, bias, alpha_ff);
+                } else {
+                    x4::blend(t, i, [rgb[0], rgb[1], rgb[2], k.one], keep);
+                }
+            }
+            lo[0] = f64x2_add(lo[0], step4[0]);
+            hi[0] = f64x2_add(hi[0], step4[0]);
+            lo[1] = f64x2_add(lo[1], step4[1]);
+            hi[1] = f64x2_add(hi[1], step4[1]);
+            x += 4;
+        }
+        for x in x..x1 {
+            if mask.is_some_and(|m| !m.get(x, y)) || !t.visible(row_base + x) {
+                continue;
+            }
+            let p = if x < cut { &l } else { &r };
+            let dx = x as f64 + 0.5 - p.p0x;
+            let vary = [(p.row[0] + p.gx[0] * dx) as f32, (p.row[1] + p.gx[1] * dx) as f32];
+            if let Some(c) = shade(&vary) {
+                t.blend(row_base + x, c);
+            }
+        }
+    }
 }
 
 /// Sample tiled raster textures directly at each output pixel of a projected or globe `warp`,
@@ -327,10 +1044,11 @@ pub fn draw_direct_tiled<'a>(
     let grid = DirectTiles::build(tiles, |&tex| tex);
     let globe = warp.is_globe();
     let neutral = params.neutral_color();
+    let all_opaque = neutral && tiles.iter().all(|(_, tex)| tex.is_opaque());
     if fades.is_empty()
         && let Some(mesh) = warp.globe_screen_mesh()
     {
-        draw_globe_mesh_tiled(dst, mesh, m, inner_w, inner_h, &grid, params, neutral);
+        draw_globe_mesh_tiled(dst, mesh, m, inner_w, inner_h, &grid, params, neutral, all_opaque);
         return true;
     }
     let mut prev: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
@@ -340,8 +1058,12 @@ pub fn draw_direct_tiled<'a>(
     // Resolve the parent on a cursor miss, including transitions to a tile with no fade.
     let mut cursor = TileCursor::<(&'a Texture, Option<&ParentFade>)>::new();
     let load = |id: TileId, tex: &'a Texture| (tex, fades.get(&id));
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(simd)]
     let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
+    #[cfg(simd)]
+    let direct_store = all_opaque && params.opacity == 1.0 && !dst.cull;
+    #[cfg(simd)]
+    let bias = crate::render::v128::f32x4_splat(crate::render::v128::hoist(0.5_f32.next_down()));
     for row in 0..inner_h {
         let y = m + row;
         let has_next = row + 1 < inner_h;
@@ -352,9 +1074,9 @@ pub fn draw_direct_tiled<'a>(
         }
         let row_base = y * dst.w + m;
         let mut col = 0usize;
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        #[cfg(simd)]
         if fades.is_empty() {
-            use core::arch::wasm32::*;
+            use crate::render::v128::*;
             let interior_row = row > 0 && has_next;
             while col + 4 <= inner_w {
                 if interior_row
@@ -364,8 +1086,24 @@ pub fn draw_direct_tiled<'a>(
                         globe_texture_run::<true>(&curr, &next, &prev, col, (z, tx, ty), tex.size(), params.mag)
                 {
                     let level = tex.level_from_rho2(params.mag, Filter::Linear, rho2);
-                    let c = s4.shade_uv(level, f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]), &k_simd);
-                    super::x4::blend_row4(dst, row_base + col, c);
+                    let (uv, vv) = (f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
+                    let c = if all_opaque {
+                        s4.shade_uv_opaque(level, uv, vv, &k_simd)
+                    } else {
+                        s4.shade_uv(level, uv, vv, &k_simd)
+                    };
+                    if direct_store {
+                        super::x4::store_opaque_rgb4(
+                            dst,
+                            row_base + col,
+                            [c[0], c[1], c[2]],
+                            k_simd.f255,
+                            bias,
+                            k_simd.alpha_ff,
+                        );
+                    } else {
+                        super::x4::blend_row4(dst, row_base + col, c);
+                    }
                     col += 4;
                     continue;
                 }
@@ -383,8 +1121,24 @@ pub fn draw_direct_tiled<'a>(
                 if let [Some((level, u0, v0)), Some((l1, u1, v1)), Some((l2, u2, v2)), Some((l3, u3, v3))] = samples
                     && [l1, l2, l3].iter().all(|l| std::ptr::eq(l.0, level.0) && l.1 == level.1)
                 {
-                    let c = s4.shade_uv(level, f32x4(u0, u1, u2, u3), f32x4(v0, v1, v2, v3), &k_simd);
-                    super::x4::blend_row4(dst, row_base + col, c);
+                    let (uv, vv) = (f32x4(u0, u1, u2, u3), f32x4(v0, v1, v2, v3));
+                    let c = if all_opaque {
+                        s4.shade_uv_opaque(level, uv, vv, &k_simd)
+                    } else {
+                        s4.shade_uv(level, uv, vv, &k_simd)
+                    };
+                    if direct_store {
+                        super::x4::store_opaque_rgb4(
+                            dst,
+                            row_base + col,
+                            [c[0], c[1], c[2]],
+                            k_simd.f255,
+                            bias,
+                            k_simd.alpha_ff,
+                        );
+                    } else {
+                        super::x4::blend_row4(dst, row_base + col, c);
+                    }
                 } else {
                     for (j, sample) in samples.into_iter().enumerate() {
                         if let Some(((level, filter), u, v)) = sample {
@@ -396,7 +1150,7 @@ pub fn draw_direct_tiled<'a>(
                 col += 4;
             }
         }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        #[cfg(not(simd))]
         if fades.is_empty() && row > 0 && has_next {
             while col + 4 <= inner_w {
                 if let Some((z, tx, ty, (tex, _))) = cursor.last()
@@ -705,6 +1459,7 @@ fn draw_globe_mesh_tiled<'a>(
     grid: &DirectTiles<&'a Texture>,
     params: &RasterParams,
     neutral: bool,
+    all_opaque: bool,
 ) {
     const BAND: usize = 32;
     let grid_n = mesh.globe.grid_n;
@@ -717,8 +1472,14 @@ fn draw_globe_mesh_tiled<'a>(
     let mut band = vec![[f64::NAN; 2]; band_rows * inner_w];
     let mut tile_cursor = TileCursor::<&'a Texture>::new();
 
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(simd)]
     let (s4, k_simd) = (simd::Shade::new(params, neutral), super::x4::K::new());
+    #[cfg(simd)]
+    let direct_store = all_opaque && params.opacity == 1.0 && !dst.cull;
+    #[cfg(simd)]
+    let bias = crate::render::v128::f32x4_splat(crate::render::v128::hoist(0.5_f32.next_down()));
+    #[cfg(not(simd))]
+    let _ = all_opaque;
 
     // Track the written span of each row, including halo rows used by mip selection.
     let mut spans = [(inner_w, 0usize); BAND + 2];
@@ -749,9 +1510,9 @@ fn draw_globe_mesh_tiled<'a>(
             let has_next = row + 1 < inner_h;
             let row_base = (margin + row) * dst.w + margin;
 
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            #[cfg(simd)]
             {
-                use core::arch::wasm32::*;
+                use crate::render::v128::*;
                 let mut run_start = 0usize;
                 let mut run_len = 0usize;
                 let mut run_lvl: Option<(&crate::image::Level, Filter)> = None;
@@ -764,13 +1525,24 @@ fn draw_globe_mesh_tiled<'a>(
                              us: [f32; 4],
                              vs: [f32; 4]| {
                     if len == 4 {
-                        let c = s4.shade_uv(
-                            lvl,
-                            f32x4(us[0], us[1], us[2], us[3]),
-                            f32x4(vs[0], vs[1], vs[2], vs[3]),
-                            &k_simd,
-                        );
-                        super::x4::blend_row4(dst, row_base + start, c);
+                        let (uv, vv) = (f32x4(us[0], us[1], us[2], us[3]), f32x4(vs[0], vs[1], vs[2], vs[3]));
+                        let c = if all_opaque {
+                            s4.shade_uv_opaque(lvl, uv, vv, &k_simd)
+                        } else {
+                            s4.shade_uv(lvl, uv, vv, &k_simd)
+                        };
+                        if direct_store {
+                            super::x4::store_opaque_rgb4(
+                                dst,
+                                row_base + start,
+                                [c[0], c[1], c[2]],
+                                k_simd.f255,
+                                bias,
+                                k_simd.alpha_ff,
+                            );
+                        } else {
+                            super::x4::blend_row4(dst, row_base + start, c);
+                        }
                     } else {
                         for j in 0..len {
                             let texel = Texture::sample_level(lvl.0, lvl.1, us[j], vs[j]);
@@ -836,7 +1608,7 @@ fn draw_globe_mesh_tiled<'a>(
                     flush(dst, run_start, run_len, run_lvl.unwrap(), us, vs);
                 }
             }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            #[cfg(not(simd))]
             {
                 let mut col = lo;
                 while col < hi {
@@ -1380,6 +2152,51 @@ mod tests {
     }
 
     #[test]
+    fn aligned_copy_matches_raster_triangles_and_respects_clip() {
+        let level =
+            crate::image::Level { w: 32, h: 8, px: (0..=255u8).map(|v| [v, 255 - v, v.rotate_left(3), 255]).collect() };
+        let params = RasterParams::default_paint();
+        let uv = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
+        for [x, y] in [[0., 0.], [-9., -3.], [14., 5.], [-32., 1.]] {
+            let pts = [[x, y], [x + 32., y], [x, y + 8.], [x + 32., y + 8.]];
+            for clip in [[0, 0, 32, 8], [3, 1, 29, 7]] {
+                let blank = || {
+                    let mut t = Target::cleared(32, 8, [1, 2, 3, 64]);
+                    t.clip = clip;
+                    t
+                };
+                let mut got = blank();
+                assert!(copy_aligned(&mut got, pts, &level));
+                for filter in [Filter::Nearest, Filter::Linear] {
+                    let mut expected = blank();
+                    for tri in [[1, 0, 2], [1, 2, 3]] {
+                        raster::triangle(&mut expected, None, tri.map(|i| pts[i]), tri.map(|i| uv[i]), &mut |t| {
+                            Some(params.shade(Texture::sample_level(&level, filter, t[0], t[1]), true))
+                        });
+                    }
+                    assert_eq!(got.px, expected.px);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_copy_rejects_subpixel_and_transformed_quads() {
+        let level = crate::image::Level { w: 2, h: 2, px: vec![[255; 4]; 4] };
+        let mut dst = Target::cleared(4, 4, [0; 4]);
+        let pts = [[0., 0.], [2., 0.], [0., 2.], [2., 2.]];
+        for q in [
+            pts.map(|[x, y]| [x + 0.25, y]),
+            pts.map(|[x, y]| [2. - y, x]),
+            pts.map(|[x, y]| [x * 2., y]),
+            [pts[0], pts[1], pts[2], [2., 2.0f64.next_up()]],
+        ] {
+            assert!(!copy_aligned(&mut dst, q, &level));
+        }
+        assert_eq!(dst.px, [[0; 4]; 16]);
+    }
+
+    #[test]
     fn neutral_raster_preserves_shader_rounding() {
         let mut p = RasterParams {
             opacity: 1.0,
@@ -1547,5 +2364,120 @@ mod tests {
         assert!(matches!((default.mag, parsed.mag), (Filter::Linear, Filter::Linear)));
         assert_eq!(default.fade_duration, parsed.fade_duration);
         assert!(default.neutral_color());
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn interior_block_range_guarantees_in_bounds_bilinear_indices() {
+        let cases = [
+            // (dim, x0, n_blocks, row, gx, p0x)
+            (256usize, 0usize, 64usize, 0.0f64, 1.0 / 256.0, 0.0f64),
+            (256, 3, 60, 1.0, -1.0 / 256.0, 3.0),
+            (256, 10, 40, -0.05, 1.1 / 160.0, 10.0),
+            (256, 0, 64, 0.5, 0.0, 0.0),
+            (256, 0, 64, 0.001, 0.0, 0.0),
+            (4, 0, 16, 0.0, 0.25, 0.0),
+            (3, 0, 16, 0.5, 0.01, 0.0),
+            (256, 0, 0, 0.5, 0.01, 0.0),
+            (256, 3, 64, -1.0e25, 0.01, 0.0),
+            (256, 3, 64, 0.0, 1e-300, 0.0),
+            (256, 0, 64, f64::NAN, 0.01, 0.0),
+            (256, 0, 64, 0.5, f64::INFINITY, 0.0),
+        ];
+        for (dim, x0, n_blocks, row, gx, p0x) in cases {
+            let (b0, b1) = crate::render::x4::interior_block_range(row, gx, p0x, x0, n_blocks, dim as f64, dim);
+            assert!(b0 <= b1 && b1 <= n_blocks);
+            for b in b0..b1 {
+                for lane in 0..4 {
+                    let x = x0 + b * 4 + lane;
+                    let tx = ((row + gx * (x as f64 + 0.5 - p0x)) * dim as f64) as f32;
+                    let xi = (tx - 0.5).floor() as i32;
+                    assert!(
+                        xi >= 0 && xi < dim as i32 - 1,
+                        "out of bounds xi={xi} at dim={dim} x={x} tx={tx} range=({b0},{b1})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn parent_fade_simd_matches_scalar() {
+        use crate::render::v128::*;
+        let mk_tex = |seed: u8| {
+            let mut px = Vec::with_capacity(8 * 8);
+            for y in 0..8u8 {
+                for x in 0..8u8 {
+                    let a = 120u8.saturating_add((x.wrapping_mul(17) ^ y.wrapping_mul(31) ^ seed) % 136);
+                    let r = ((x.wrapping_mul(29).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                    let g = ((y.wrapping_mul(37).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                    let b = (((x ^ y).wrapping_mul(41).wrapping_add(seed) as u16) * a as u16 / 255) as u8;
+                    px.push([r, g, b, a]);
+                }
+            }
+            Texture::from_premultiplied(8, 8, px, false)
+        };
+        let child_tex = mk_tex(13);
+        let parent_tex = std::rc::Rc::new(mk_tex(97));
+        let k = crate::render::x4::K::new();
+        let params_list = [
+            RasterParams::default_paint(),
+            RasterParams {
+                opacity: 0.72,
+                brightness_low: 0.1,
+                brightness_high: 0.85,
+                saturation: 0.35,
+                contrast: 1.25,
+                spin: [0.8, 0.15, 0.05],
+                mag: Filter::Linear,
+                fade_duration: 300.0,
+            },
+        ];
+        for params in &params_list {
+            let neutral = params.neutral_color();
+            let shade4 = simd::Shade::new(params, neutral);
+            for t in [0.0f32, 0.25, 0.63, 0.99] {
+                let fade =
+                    ParentFade { tex: std::rc::Rc::clone(&parent_tex), parent_id: TileId { z: 2, x: 1, y: 1 }, t };
+                let [scale, ox, oy] = fade.part(&TileId { z: 4, x: 5, y: 6 }).unwrap();
+                let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, t);
+                let us = [0.05f32, 0.31, 0.67, 0.94];
+                let vs = [0.12f32, 0.44, 0.78, 0.89];
+                let child_lvl = child_tex.level(params.mag, Filter::Linear, 0.0);
+                let parent_lvl = parent_tex.level(params.mag, Filter::Linear, 0.0);
+                let out = shade4.shade_fade_uv(
+                    child_lvl,
+                    parent_lvl,
+                    f32x4(us[0], us[1], us[2], us[3]),
+                    f32x4(vs[0], vs[1], vs[2], vs[3]),
+                    &fade4,
+                    &k,
+                );
+                let got: [[f32; 4]; 4] = std::array::from_fn(|c| {
+                    [
+                        f32x4_extract_lane::<0>(out[c]),
+                        f32x4_extract_lane::<1>(out[c]),
+                        f32x4_extract_lane::<2>(out[c]),
+                        f32x4_extract_lane::<3>(out[c]),
+                    ]
+                });
+                for lane in 0..4 {
+                    let ct = Texture::sample_level(child_lvl.0, child_lvl.1, us[lane], vs[lane]);
+                    let pu = (ox + us[lane] as f64 * scale) as f32;
+                    let pv = (oy + vs[lane] as f64 * scale) as f32;
+                    let pt = Texture::sample_level(parent_lvl.0, parent_lvl.1, pu, pv);
+                    let expected = params.shade(fade.mix(pt, ct), neutral);
+                    for c in 0..4 {
+                        assert!(
+                            (got[c][lane] - expected[c]).abs() < 1e-5,
+                            "neutral={neutral} t={t} lane={lane} c={c}: got={} expected={}",
+                            got[c][lane],
+                            expected[c]
+                        );
+                    }
+                }
+            }
+        }
     }
 }

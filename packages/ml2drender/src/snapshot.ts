@@ -1,4 +1,5 @@
 import type { LayerEdit, StyleSpecification } from './api.ts';
+import { diffFeatures, receivedJson, type FeatureSet } from './feature-set.ts';
 
 type Fields = Record<string, unknown>;
 
@@ -8,14 +9,16 @@ export function capture(value: unknown, base?: unknown, immutable?: WeakMap<obje
   return captureField(value, base, immutable);
 }
 
-function captureField(value: unknown, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
+function capturePrimitive(value: unknown): unknown {
   if (typeof value === 'number' && !Number.isFinite(value)) throw new TypeError('Expected a finite JSON number');
-  if (value === null || typeof value !== 'object') {
-    if (typeof value === 'function' || typeof value === 'bigint' || typeof value === 'symbol') {
-      throw new TypeError('Expected JSON data');
-    }
-    return value;
+  if (typeof value === 'function' || typeof value === 'bigint' || typeof value === 'symbol') {
+    throw new TypeError('Expected JSON data');
   }
+  return value;
+}
+
+function captureField(value: unknown, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
+  if (value === null || typeof value !== 'object') return capturePrimitive(value);
   if (value === base || (base !== undefined && immutable?.get(value) === base)) return base;
   const owned = captureObject(value, base, immutable, identity);
   immutable?.set(value, owned);
@@ -111,12 +114,93 @@ export function captureStyle(
   return owned;
 }
 
+/** Capture an immutable array whose length changed. Rows that survive in order are matched by
+ * reference, so adding or removing a few rows does not need a table of all IDs. */
+function captureResized(
+  value: readonly unknown[],
+  prevRaw: readonly unknown[],
+  previous: readonly unknown[],
+  immutable: WeakMap<object, unknown>,
+  identity?: 'id' | 'scope',
+): unknown[] {
+  const idOf = (item: unknown) => identity && item && typeof item === 'object' ? (item as Fields)[identity] : undefined;
+  const out: unknown[] = new Array(value.length);
+  const skipped: unknown[] = [];
+  let byId: Map<unknown, unknown> | undefined;
+  let next = 0;
+  let search = true;
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i] ?? null;
+    if (next < prevRaw.length && raw === (prevRaw[next] ?? null)) {
+      out[i] = previous[next++];
+      continue;
+    }
+    const id = idOf(raw);
+    if (next < previous.length && id !== undefined && id === idOf(previous[next])) {
+      out[i] = capture(raw, previous[next++], immutable);
+      continue;
+    }
+    // Look past removed rows. After one miss, leave the rest to the ID table.
+    if (search && next < prevRaw.length) {
+      const found = prevRaw.indexOf(raw, next);
+      if (found >= 0) {
+        while (next < found) skipped.push(previous[next++]);
+        out[i] = previous[next++];
+        continue;
+      }
+      search = false;
+    }
+    if (id !== undefined && !byId) {
+      byId = new Map(skipped.map(item => [idOf(item), item]));
+      for (let j = next; j < previous.length; j++) byId.set(idOf(previous[j]), previous[j]);
+    }
+    out[i] = capture(raw, id === undefined ? previous[i] : byId!.get(id), immutable);
+  }
+  return out;
+}
+
+// The array already remembers each raw row. During initial capture, avoid
+// recording a second identity entry for every small object in that row.
+// Keep expensive subtrees (e.g. a line's coordinates) reusable on edits.
+function captureRows(value: readonly unknown[], immutable: WeakMap<object, unknown>): unknown[] {
+  let visited = 0;
+  function copy(raw: unknown): unknown {
+    const start = visited++;
+    if (raw === null || typeof raw !== 'object') return capturePrimitive(raw);
+    const existing = immutable.get(raw);
+    if (existing !== undefined) return existing;
+    let owned: unknown;
+    if (Array.isArray(raw)) {
+      const out = new Array(raw.length);
+      for (let i = 0; i < raw.length; i++) out[i] = copy(raw[i] ?? null);
+      if (out.length >= 64) immutableArraySource.set(out, raw);
+      owned = out;
+    } else {
+      const out: Fields = Object.create(recordPrototype);
+      for (const key in raw) {
+        if (!Object.hasOwn(raw, key)) continue;
+        const item = (raw as Fields)[key];
+        if (item !== undefined) out[key] = copy(item);
+      }
+      owned = out;
+    }
+    if (visited - start >= 64) immutable.set(raw, owned);
+    return owned;
+  }
+  return copy(value) as unknown[];
+}
+
 function captureObject(value: object, base: unknown, immutable?: WeakMap<object, unknown>, identity?: 'id' | 'scope'): unknown {
   if (Array.isArray(value)) {
     const previous = Array.isArray(base) ? base : undefined;
     const sameLen = previous !== undefined && previous.length === value.length;
     const rawPrev = immutable && previous ? immutableArraySource.get(previous) : undefined;
     const prevRaw = rawPrev && immutable!.get(rawPrev) === previous ? rawPrev : undefined;
+    if (prevRaw && !sameLen && prevRaw.length === previous!.length) {
+      const out = captureResized(value, prevRaw, previous!, immutable!, identity);
+      if (out.length >= 64) immutableArraySource.set(out, value);
+      return out;
+    }
     const prevRawLen = prevRaw?.length ?? 0;
     let byId: Map<string | number, unknown> | undefined;
     let copy: unknown[] | undefined = sameLen ? undefined : new Array(value.length);
@@ -152,6 +236,15 @@ function captureObject(value: object, base: unknown, immutable?: WeakMap<object,
     return out;
   }
   return captureRecord(value as Fields, base, immutable, (key, field, prev) => {
+    // A registered collection owns immutable rows. Avoid reading its lazy
+    // features array, even when switching back to an ordinary collection.
+    if (key === 'data') {
+      if (isIndexedCollection(field)) return field;
+      if (isIndexedCollection(prev)) prev = undefined;
+    }
+    if (key === 'features' && prev === undefined && immutable && Array.isArray(field) && field.length >= 64) {
+      return captureRows(field, immutable);
+    }
     const childIdentity = key === 'layers' || key === 'features' ? 'id' : key === 'overlays' ? 'scope' : undefined;
     return captureField(field, prev, immutable, childIdentity);
   });
@@ -168,6 +261,73 @@ function sameExcept(a: Fields, b: Fields, except: Set<string>): boolean {
 
 export type LayerMove = { type: 'move-layer'; id: string; before: string | null };
 type FeatureDiff = { upsert: object[]; remove: string[] };
+
+// Only explicitly registered, immutable FeatureCollections
+// can bypass capture. Ordinary GeoJSON, including proxies, keeps its usual path.
+export const indexedCollections = new WeakMap<object, FeatureSet>();
+
+// Session captures contain only plain JSON. Serialize just the ancestors of
+// received collections here, preserving key order and normal JSON escaping.
+function withFields(record: object, fields: Map<string, string>): string {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(record)) {
+    const json = fields.get(key) ?? JSON.stringify(value);
+    if (json !== undefined) parts.push(JSON.stringify(key) + ':' + json);
+  }
+  return '{' + parts.join(',') + '}';
+}
+
+export function stringifyCapturedStyle(style: StyleSpecification): string {
+  const sources = new Map<string, string>();
+  for (const [id, source] of Object.entries(style.sources ?? {})) {
+    if (source?.type !== 'geojson' || typeof source.data !== 'object') continue;
+    const set = indexedCollections.get(source.data);
+    const json = set && receivedJson(set);
+    if (json) sources.set(id, withFields(source, new Map([['data', json]])));
+  }
+  if (!sources.size) return JSON.stringify(style);
+  return withFields(style, new Map([['sources', withFields(style.sources, sources)]]));
+}
+
+/** @internal Whether this is the `data` of a FeatureSet, which never changes. Compare it by reference:
+ * reading its `features` builds the whole array. */
+export function isIndexedCollection(data: unknown): boolean {
+  return data !== null && typeof data === 'object' && indexedCollections.has(data);
+}
+
+export function sameValue(a: unknown, b: unknown): boolean {
+  // Encoded worker declarations use NaN for an already acknowledged source.
+  if (a === b || (Number.isNaN(a) && Number.isNaN(b))) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
+    return true;
+  }
+  if (Array.isArray(b)) return false;
+  // Distinct collection values must not be expanded just to coalesce pending requests.
+  if (isIndexedCollection(a) || isIndexedCollection(b)) return false;
+  const oa = a as Record<string, unknown>, ob = b as Record<string, unknown>;
+  let count = 0;
+  for (const key in oa) {
+    if (!Object.hasOwn(oa, key)) continue;
+    count++;
+    if (!Object.hasOwn(ob, key) || !sameValue(oa[key], ob[key])) return false;
+  }
+  for (const key in ob) {
+    if (!Object.hasOwn(ob, key)) continue;
+    if (--count < 0) return false;
+  }
+  return count === 0;
+}
+
+export function indexedDiff(before: object, after: object): FeatureDiff | undefined {
+  const left = indexedCollections.get(before), right = indexedCollections.get(after);
+  if (!left || !right) return;
+  const change = diffFeatures(right, left);
+  if (change.kind === 'patch') return { upsert: change.upsert, remove: change.remove };
+}
+
 // The wire patch is relative to the current core. Replay needs the complete capture.
 export type SourceUpdate = { type: 'update-source-data'; id: string; data: object; diff?: FeatureDiff };
 export type StateEdit = { type: 'set-state-default'; key: string; value: unknown }
@@ -219,7 +379,13 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
     || (source.promoteId !== undefined && typeof source.promoteId !== 'string')) return;
   const before = collectionFields(old);
   const after = collectionFields(source.data);
-  if (!before || !after || !sameExcept(before, after, featureField)) return;
+  if (!before || !after) return;
+  if (indexedCollections.has(before) || indexedCollections.has(after)) {
+    // The index is by top-level ID. Mixed representations and other ID
+    // policies need a complete replacement, just like a reordered collection.
+    return source.promoteId === undefined ? indexedDiff(before, after) : undefined;
+  }
+  if (!sameExcept(before, after, featureField)) return;
   const a = before.features, b = after.features;
   if (!Array.isArray(a) || !Array.isArray(b)) return;
 
@@ -240,69 +406,54 @@ function featureDiff(old: object, source: Extract<Source, { type: 'geojson' }>):
       return Number.isSafeInteger(n) && String(n) === id ? n : id;
     }
   }
-  // Replacements in the same slots only require unique IDs, even on the
-  // first edit. Check density before allocating anything proportional to size.
-  if (a.length === b.length) {
-    const upsert: object[] = [];
-    let inPlace = true;
-    for (let i = 0; i < b.length; i++) {
-      if (a[i] === b[i]) continue;
-      const k = key(b[i]);
-      if (k === undefined || k !== key(a[i])) {
-        inPlace = false;
-        break;
-      }
-      upsert.push(b[i]);
-      if (upsert.length > limit) return;
+  // Walk both arrays together. Surviving rows must keep their order and new rows must follow
+  // them, since anything else would change painting and query order. So a row of `a` that does
+  // not line up was removed, and what is left of `b` at the end of `a` was appended.
+  const upsert: object[] = [];
+  const remove: string[] = [];
+  let i = 0;
+  for (let pos = 0; pos < a.length; pos++) {
+    if (i < b.length && a[pos] === b[i]) {
+      i++;
+      continue;
     }
-    if (inPlace) {
-      if (validFeatureIds.get(a) !== promoteKey) {
-        const seen = new Set<string | number>();
-        for (const feature of a) {
-          const id = key(feature);
-          if (id === undefined || seen.has(id)) return;
-          seen.add(id);
-        }
-        validFeatureIds.set(a, promoteKey);
-      }
-      validFeatureIds.set(b, promoteKey);
-      return { upsert, remove: [] };
-    }
+    const id = key(a[pos]);
+    if (id === undefined) return;
+    if (i < b.length && key(b[i]) === id) {
+      // A removal can shift features keyed by a promoted property.
+      if (pos === i || capture(b[i], a[pos]) !== a[pos]) upsert.push(b[i]);
+      i++;
+    } else remove.push(String(id));
+    if (upsert.length + remove.length > limit) return;
   }
-  const positions = new Map<string | number, number>();
-  for (let i = 0; i < a.length; i++) {
-    const id = key(a[i]);
-    if (id === undefined || positions.has(id)) return;
-    positions.set(id, i);
+  const added = new Set<string | number>();
+  for (; i < b.length; i++) {
+    const id = key(b[i]);
+    if (id === undefined || added.has(id)) return;
+    added.add(id);
+    upsert.push(b[i]);
+    if (upsert.length + remove.length > limit) return;
+  }
+  // The core needs unique IDs. An added ID that `a` already has is a reordered row.
+  const seen = validFeatureIds.get(a) === promoteKey ? undefined : new Set<string | number>();
+  if (seen || added.size) {
+    for (const feature of a) {
+      const id = key(feature);
+      if (id === undefined || added.has(id) || seen?.has(id)) return;
+      seen?.add(id);
+    }
   }
   validFeatureIds.set(a, promoteKey);
-  // Replacements stay in place and new rows append. An insertion among
-  // surviving rows or a reorder would change painting and query order.
-  let last = -1;
-  const upsert: object[] = [];
-  for (let i = 0; i < b.length; i++) {
-    const feature = b[i];
-    const id = key(feature);
-    if (id === undefined) return;
-    const pos = positions.get(id);
-    if (pos === undefined) {
-      last = a.length;
-      upsert.push(feature);
-    } else {
-      if (pos <= last) return;
-      last = pos;
-      // A removal can shift features keyed by a promoted property.
-      if (feature !== a[pos] && (pos === i || capture(feature, a[pos]) !== a[pos])) upsert.push(feature);
-    }
-    if (upsert.length > limit) return;
-    positions.set(id, -1); // A second occurrence fails the order check.
-  }
-  const remove: string[] = [];
-  for (const [id, pos] of positions) if (pos >= 0) remove.push(String(id));
-  if (upsert.length + remove.length <= limit) {
-    validFeatureIds.set(b, promoteKey);
-    return { upsert, remove };
-  }
+  validFeatureIds.set(b, promoteKey);
+  return { upsert, remove };
+}
+
+// A full GeoJSON edit constructs a JSON tree alongside the live index. For
+// large indexed sources the style reader can stream point rows instead.
+function largeCollection(source: Source): boolean {
+  if (source.type !== 'geojson' || source.filter !== undefined || !source.data || typeof source.data !== 'object') return false;
+  // 1024 minimal point features cover the inline reader's 64 KiB minimum.
+  return (indexedCollections.get(source.data)?.size ?? 0) >= 1024;
 }
 
 function planSources(before: StyleSpecification['sources'], after: StyleSpecification['sources']): SourceChange[] | null {
@@ -316,7 +467,7 @@ function planSources(before: StyleSpecification['sources'], after: StyleSpecific
   }
   for (const [id, source] of Object.entries(after)) {
     if (!Object.hasOwn(before, id)) {
-      if (!id || !canStage(source)) return null;
+      if (!id || !canStage(source) || largeCollection(source)) return null;
       updates.push({ type: 'add-source', id, source });
       continue;
     }
@@ -326,6 +477,7 @@ function planSources(before: StyleSpecification['sources'], after: StyleSpecific
       || !sameExcept(old, source, dataField) || !old.data || typeof old.data !== 'object'
       || !source.data || typeof source.data !== 'object' || Array.isArray(source.data)) return null;
     const diff = featureDiff(old.data, source);
+    if (!diff && largeCollection(source)) return null;
     const update: SourceUpdate = { type: 'update-source-data', id, data: source.data };
     if (diff) update.diff = diff;
     updates.push(update);

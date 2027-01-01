@@ -3,11 +3,6 @@
 use fearless_simd::prelude::*;
 use fearless_simd::{f32x4, i32x4, u8x16, u32x4};
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 #[inline(always)]
 pub(super) fn line_alpha<S: Simd>(
     [round, up]: [f32x4<S>; 2],
@@ -27,11 +22,6 @@ pub(super) fn clamp01<S: Simd>(simd: S, x: f32x4<S>) -> f32x4<S> {
     x.simd_gt(one).select(one, x)
 }
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 /// Blend four pixels whose source channels are already in 0..=1.
 #[inline(always)]
 pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>; 4], keep: fearless_simd::mask32x4<S>) {
@@ -58,49 +48,9 @@ pub(super) fn blend<S: Simd>(simd: S, dest: &mut [[u8; 4]; 4], color: [f32x4<S>;
     *dest = res.to_array().map(u32::to_le_bytes);
 }
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
-/// Blend a row of a solid line from the distance across it, matching the scalar loop bit for bit:
-/// `across` advances by repeated addition. Channels of `c` must be in 0..=1.
-#[inline(always)]
-pub(super) fn thin_run<S: Simd>(
-    simd: S,
-    pixels: &mut [[u8; 4]],
-    [mut across, step, inv_k]: [f64; 3],
-    [inset, outset, blur]: [f32; 3],
-    c: [f32; 4],
-) {
-    let [inset, outset, blur] = [inset, outset, blur].map(|v| f32x4::splat(simd, v));
-    let color = c.map(|v| f32x4::splat(simd, v));
-    let all = f32x4::splat(simd, 0.0).simd_eq(f32x4::splat(simd, 0.0));
-    let mut group = |dest: &mut [[u8; 4]; 4]| {
-        let distance: [f32; 4] = std::array::from_fn(|_| {
-            let d = (across.abs() * inv_k) as f32;
-            across += step;
-            d
-        });
-        let d = f32x4::from_slice(simd, &distance);
-        let alpha = clamp01(simd, (d - inset).min_precise(outset - d) / blur);
-        blend(simd, dest, color.map(|v| v * alpha), all);
-    };
-    let (groups, tail) = pixels.as_chunks_mut::<4>();
-    for dest in groups {
-        group(dest);
-    }
-    if !tail.is_empty() {
-        let mut dest = [[0; 4]; 4];
-        dest[..tail.len()].copy_from_slice(tail);
-        group(&mut dest);
-        tail.copy_from_slice(&dest[..tail.len()]);
-    }
-}
-
 /// Round nonnegative channels half up, saturating to the RGBA8 range.
 #[inline(always)]
-fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
+pub(super) fn round_bytes<S: Simd>(simd: S, value: f32x4<S>) -> u32x4<S> {
     // Adding 0.5 itself rounds its f32 predecessor up to 1. Instead add the
     // predecessor: at 0.5 the sum is a tie that rounds to 1 (even), at every
     // larger half-integer it rounds to the next integer too. The float just
@@ -168,8 +118,8 @@ pub(super) fn dem_unpack_row<S: Simd>(simd: S, src: &[[u8; 4]], dst: &mut [f32],
 
 /// Compute one row of `hillshadePrepare` Sobel slopes, four pixels at a time.
 pub(super) fn dem_slope_row<S: Simd>(simd: S, r0: &[f32], r1: &[f32], r2: &[f32], dst: &mut [[u8; 4]], scale: f32) {
-    let scale_v = f32x4::splat(simd, scale);
-    let inv8 = f32x4::splat(simd, 0.125);
+    // Multiplying by 0.125 (2^-3) is exact in IEEE 754 for normal f32 values.
+    let scale8_v = f32x4::splat(simd, scale * 0.125);
     let bias = f32x4::splat(simd, 128.0 / 255.0);
     let f255 = f32x4::splat(simd, 255.0);
     let hi = u32x4::splat(simd, 0xffff_0000);
@@ -184,10 +134,10 @@ pub(super) fn dem_slope_row<S: Simd>(simd: S, r0: &[f32], r1: &[f32], r2: &[f32]
         let g = f32x4::from_slice(simd, &r2[col..col + 4]);
         let h = f32x4::from_slice(simd, &r2[col + 1..col + 5]);
         let i = f32x4::from_slice(simd, &r2[col + 2..col + 6]);
-        let dx = ((c + f + f + i) - (a + d + d + g)) * scale_v;
-        let dy = ((g + h + h + i) - (a + b + b + c)) * scale_v;
-        let ux = round_bytes(simd, clamp01(simd, dx * inv8 + bias) * f255);
-        let uy = round_bytes(simd, clamp01(simd, dy * inv8 + bias) * f255);
+        let dx8 = ((c + f + f + i) - (a + d + d + g)) * scale8_v;
+        let dy8 = ((g + h + h + i) - (a + b + b + c)) * scale8_v;
+        let ux = round_bytes(simd, clamp01(simd, dx8 + bias) * f255);
+        let uy = round_bytes(simd, clamp01(simd, dy8 + bias) * f255);
         *dg = (ux | (uy << 8) | hi).to_array().map(u32::to_le_bytes);
         col += 4;
     }
@@ -201,6 +151,14 @@ pub(super) fn dem_slope_row<S: Simd>(simd: S, r0: &[f32], r1: &[f32], r2: &[f32]
         *slot = [unorm(dx * 0.125 + 128.0 / 255.0), unorm(dy * 0.125 + 128.0 / 255.0), 255, 255];
         col += 1;
     }
+}
+
+/// Whether the whole row lies behind higher opaque layers.
+pub(super) fn hidden_run<S: Simd>(simd: S, depth: &[u8], layer: u8) -> bool {
+    let threshold = u8x16::splat(simd, layer);
+    let (blocks, tail) = depth.as_chunks::<16>();
+    blocks.iter().all(|block| !u8x16::from_slice(simd, block).simd_le(threshold).any_true())
+        && tail.iter().all(|&d| d > layer)
 }
 
 /// Write a constant color to pixels that pass the opaque depth test without updating depth.
@@ -228,6 +186,7 @@ pub(super) fn replace_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &[u8]
 }
 
 /// Blend a constant color `count` times over an unmasked run, respecting optional occlusion.
+/// Every pixel gets the value of [`blend_pixel`], wherever the run starts.
 pub(super) fn blend_run<S: Simd>(
     simd: S,
     pixels: &mut [[u8; 4]],
@@ -299,30 +258,55 @@ pub(super) fn cover_run<S: Simd>(simd: S, pixels: &mut [[u8; 4]], depth: &mut [u
     }
 }
 
-/// Skip blocks of opaque or transparent pixels. Adding one to the high
-/// byte wraps 255 to zero, so only partial alpha sets one of its top seven bits.
+/// Select just the partially transparent pixels. A single antialiased edge
+/// should not force a scalar scan of its opaque or transparent neighbors.
 pub(super) fn unpremultiply<S: Simd>(simd: S, pixels: &mut [[u8; 4]]) {
     let increment = u32x4::splat(simd, 1 << 24);
-    let mask = u32x4::splat(simd, 0xfe00_0000);
+    let partial = u32x4::splat(simd, 0xfe00_0000);
     let zero = u32x4::splat(simd, 0);
     let (blocks, tail) = pixels.as_chunks_mut::<16>();
     for block in blocks {
-        let mut bits = zero;
-        for group in block.as_chunks::<4>().0 {
-            bits |= u32x4::from_slice(simd, &group.map(u32::from_le_bytes)) + increment;
+        // Adding one to alpha maps 255 and 0 to 0 and 1. Most blocks
+        // have no other alpha, so test them before collecting lane bits.
+        let (groups, _) = block.as_chunks::<4>();
+        let [a, b, c, d] =
+            [0, 1, 2, 3].map(|i| u32x4::from_slice(simd, &groups[i].map(u32::from_le_bytes)) + increment);
+        if ((a | b | c | d) & partial).simd_eq(zero).all_true() {
+            continue;
         }
-        if (bits & mask).simd_ne(zero).any_true() {
+        // Pack alpha bytes in the order 0,4,8,12,1,5,... using only shifts
+        // and masks.
+        let alpha = (a >> 24)
+            | ((b >> 16) & u32x4::splat(simd, 0xff00))
+            | ((c >> 8) & u32x4::splat(simd, 0xff_0000))
+            | (d & u32x4::splat(simd, 0xff00_0000));
+        let mut mask = alpha.bitcast::<u8x16<S>>().simd_gt(u8x16::splat(simd, 1)).to_bitmask() as u32;
+        if mask.count_ones() >= 8 {
+            // Solid translucent fills often cover the entire block. Compare
+            // the same incremented words used above, including RGB.
+            if mask == 0xffff {
+                let first = u32x4::splat(simd, u32::from_le_bytes(block[0])) + increment;
+                if ((a ^ first) | (b ^ first) | (c ^ first) | (d ^ first)).simd_eq(zero).all_true() {
+                    let mut pixel = block[0];
+                    super::raster::unpremultiply_pixel(&mut pixel);
+                    block.fill(pixel);
+                    continue;
+                }
+            }
+            // For dense coverage a linear pass costs less than enumerating bits.
             super::raster::unpremultiply(block);
+            continue;
+        }
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let index = (bit & 3) * 4 + (bit >> 2);
+            super::raster::unpremultiply_pixel(&mut block[index]);
+            mask &= mask - 1;
         }
     }
     super::raster::unpremultiply(tail);
 }
 
-#[cfg(any(
-    test,
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-))]
 /// SIMD fast path for `Target::composite` with `LayerBlend::Normal` and `opacity` in `0.0..=1.0`.
 pub(super) fn composite_normal<S: Simd>(
     simd: S,
@@ -402,6 +386,152 @@ pub(super) fn composite_normal<S: Simd>(
         }
         *dp = blend_pixel(simd, *dp, s);
     }
+}
+
+/// SIMD fast path for `Target::composite` on the 9 separable premultiplied W3C blend modes
+/// (`PlusLighter`, `Screen`, `Multiply`, `Overlay`, `HardLight`, `Difference`, `Exclusion`,
+/// `Darken`, `Lighten`). Returns `false` if `mode` is not handled here.
+pub(super) fn composite_blend<S: Simd>(
+    simd: S,
+    dest: &mut [[u8; 4]],
+    src: &[[u8; 4]],
+    occ: Option<(&[u8], u8)>,
+    opacity: f32,
+    mode: super::raster::LayerBlend,
+) -> bool {
+    use super::raster::LayerBlend::*;
+    match mode {
+        PlusLighter | Screen | Multiply | Overlay | HardLight | Difference | Exclusion | Darken | Lighten => {}
+        _ => return false,
+    }
+    let zero = u32x4::splat(simd, 0);
+    let zero_f = f32x4::splat(simd, 0.0);
+    let one = f32x4::splat(simd, 1.0);
+    let two = f32x4::splat(simd, 2.0);
+    let mask255 = u32x4::splat(simd, 255);
+    let f255 = f32x4::splat(simd, 255.0);
+    let op = f32x4::splat(simd, opacity);
+    let layer_v = occ.map(|(_, layer)| u32x4::splat(simd, u32::from(layer)));
+
+    let (dst_g, dst_rem) = dest.as_chunks_mut::<4>();
+    let (src_g, src_rem) = src.as_chunks::<4>();
+    let (occ_g, occ_rem) = match occ {
+        Some((o, _)) => {
+            let (g, r) = o.as_chunks::<4>();
+            (Some(g), Some(r))
+        }
+        None => (None, None),
+    };
+    let mut memo_src = u32x4::splat(simd, 0);
+    let mut memo_dst = u32x4::splat(simd, 0);
+    let mut memo_out = [[0u8; 4]; 4];
+    let mut memo_valid = false;
+    for (gi, (dg, sg)) in dst_g.iter_mut().zip(src_g).enumerate() {
+        let src4 = u32x4::from_slice(simd, &sg.map(u32::from_le_bytes));
+        let alpha_u32 = src4 >> 24;
+        let mut keep = alpha_u32.simd_ne(zero);
+        if !keep.any_true() {
+            continue;
+        }
+        if let (Some(og), Some(lv)) = (occ_g, layer_v) {
+            let occ4 = u32x4::from_slice(simd, &og[gi].map(u32::from));
+            keep &= occ4.simd_le(lv);
+            if !keep.any_true() {
+                continue;
+            }
+        }
+        let all_keep = keep.all_true();
+        let dst4 = u32x4::from_slice(simd, &dg.map(u32::from_le_bytes));
+        if all_keep && memo_valid && src4.simd_eq(memo_src).all_true() && dst4.simd_eq(memo_dst).all_true() {
+            *dg = memo_out;
+            continue;
+        }
+        let s = [0, 1, 2, 3].map(|ch| {
+            let shift = (ch * 8) as u32;
+            ((src4 >> shift) & mask255).to_float::<f32x4<S>>() / f255 * op
+        });
+        keep &= s[3].simd_ne(zero_f);
+        if !keep.any_true() {
+            continue;
+        }
+        let d = [0, 1, 2, 3].map(|ch| {
+            let shift = (ch * 8) as u32;
+            ((dst4 >> shift) & mask255).to_float::<f32x4<S>>() / f255
+        });
+        let (sa, da) = (s[3], d[3]);
+        let (inv_sa, inv_da) = (one - sa, one - da);
+        let out_f: [f32x4<S>; 4] = match mode {
+            PlusLighter => [0, 1, 2, 3].map(|k| s[k] + d[k]),
+            Screen => [0, 1, 2, 3].map(|k| s[k] + d[k] * (one - s[k])),
+            Multiply => {
+                let c = |k: usize| inv_da * s[k] + inv_sa * d[k] + s[k] * d[k];
+                [c(0), c(1), c(2), sa + da * inv_sa]
+            }
+            Overlay => {
+                let sa_da = sa * da;
+                let c = |k: usize| {
+                    let (sk, dk) = (s[k], d[k]);
+                    let ds = dk * sk;
+                    let bright = sk + dk + da * sk + sa * dk - sa_da - two * ds;
+                    let dark = inv_da * sk + inv_sa * dk + two * ds;
+                    (two * dk).simd_ge(da).select(bright, dark)
+                };
+                [c(0), c(1), c(2), sa + da * inv_sa]
+            }
+            HardLight => {
+                let sa_da = sa * da;
+                let c = |k: usize| {
+                    let (sk, dk) = (s[k], d[k]);
+                    let ds = dk * sk;
+                    let bright = sk + dk + da * sk + sa * dk - sa_da - two * ds;
+                    let dark = inv_da * sk + inv_sa * dk + two * ds;
+                    (two * sk).simd_ge(sa).select(bright, dark)
+                };
+                [c(0), c(1), c(2), sa + da * inv_sa]
+            }
+            Difference => {
+                let c = |k: usize| s[k] + d[k] - two * (s[k] * da).min_precise(d[k] * sa);
+                [c(0), c(1), c(2), sa + da * inv_sa]
+            }
+            Exclusion => {
+                let c = |k: usize| s[k] + d[k] - two * s[k] * d[k];
+                [c(0), c(1), c(2), sa + da * inv_sa]
+            }
+            Darken => {
+                let c = |k: usize| s[k] + d[k] - (s[k] * da).max_precise(d[k] * sa);
+                [c(0), c(1), c(2), sa + da * inv_sa]
+            }
+            Lighten => {
+                let c = |k: usize| s[k] + d[k] - (s[k] * da).min_precise(d[k] * sa);
+                [c(0), c(1), c(2), sa + da * inv_sa]
+            }
+            _ => unreachable!(),
+        };
+        let mut packed = u32x4::splat(simd, 0);
+        for (ch, v) in out_f.into_iter().enumerate() {
+            packed |= round_bytes(simd, clamp01(simd, v) * f255) << (ch as u32 * 8);
+        }
+        let res = keep.select(packed, dst4);
+        *dg = res.to_array().map(u32::to_le_bytes);
+        if all_keep {
+            memo_src = src4;
+            memo_dst = dst4;
+            memo_out = *dg;
+            memo_valid = true;
+        }
+    }
+    for (i, (dp, sp)) in dst_rem.iter_mut().zip(src_rem).enumerate() {
+        if sp[3] == 0 || occ_rem.is_some_and(|o| o[i] > occ.unwrap().1) {
+            continue;
+        }
+        let s = sp.map(|c| c as f32 / 255.0 * opacity);
+        if s[3] == 0.0 {
+            continue;
+        }
+        let d = dp.map(|c| c as f32 / 255.0);
+        *dp = mode.apply_rgba(s, d);
+    }
+    true
 }
 
 #[cfg(test)]
@@ -506,6 +636,68 @@ mod tests {
     }
 
     #[test]
+    fn composite_blend_matches_scalar_across_all_premultiplied_modes() {
+        use super::super::raster::LayerBlend::*;
+        let len = 37;
+        let src: Vec<[u8; 4]> = (0..len)
+            .map(|i| match i % 7 {
+                0 => [0, 0, 0, 0],
+                1 => [255, 128, 64, 255],
+                2 => [120, 60, 30, 128],
+                3 => [1, 1, 1, 1],
+                4 => [200, 180, 100, 220],
+                5 => [0, 255, 0, 255],
+                _ => [80, 10, 40, 90],
+            })
+            .collect();
+        let base_dst: Vec<[u8; 4]> = (0..len)
+            .map(|i| {
+                let a = ((i * 37 + 13) % 256) as u8;
+                [
+                    (((i * 19 % 256) * a as usize) / 255) as u8,
+                    (((i * 43 % 256) * a as usize) / 255) as u8,
+                    (((i * 71 % 256) * a as usize) / 255) as u8,
+                    a,
+                ]
+            })
+            .collect();
+        let occ: Vec<u8> = (0..len).map(|i| (i % 5) as u8).collect();
+        let modes = [PlusLighter, Screen, Multiply, Overlay, HardLight, Difference, Exclusion, Darken, Lighten];
+        for mode in modes {
+            for opacity in [1.0f32, 0.5, 0.25, 1e-38] {
+                for use_occ in [false, true] {
+                    let mut actual = base_dst.clone();
+                    let mut expected = base_dst.clone();
+                    let layer = 2u8;
+                    for (i, p) in src.iter().enumerate() {
+                        if p[3] == 0 || (use_occ && occ[i] > layer) {
+                            continue;
+                        }
+                        let s = p.map(|c| c as f32 / 255.0 * opacity);
+                        if s[3] == 0.0 {
+                            continue;
+                        }
+                        let d = expected[i].map(|c| c as f32 / 255.0);
+                        expected[i] = mode.apply_rgba(s, d);
+                    }
+                    let handled = fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        composite_blend(
+                            simd,
+                            &mut actual,
+                            &src,
+                            use_occ.then_some((occ.as_slice(), layer)),
+                            opacity,
+                            mode,
+                        )
+                    });
+                    assert!(handled);
+                    assert_eq!(actual, expected, "mode={mode:?} opacity={opacity} use_occ={use_occ}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn replace_run_and_blend_run_match_scalar_across_lengths_counts_and_occlusion() {
         let base_dst: Vec<[u8; 4]> = (0..37)
             .map(|i| [(i * 23 % 256) as u8, (i * 41 % 256) as u8, (i * 67 % 256) as u8, ((i * 29 + 17) % 256) as u8])
@@ -550,6 +742,26 @@ mod tests {
                         });
                         assert_eq!(actual, expected, "blend_run len={len} count={count} use_occ={use_occ}");
                     }
+                }
+            }
+        }
+    }
+
+    // A run can start anywhere, so its pixels must not depend on their position in it. A partial redraw
+    // starts runs where a full one does not.
+    #[test]
+    fn runs_blend_like_single_pixels() {
+        let base: Vec<[u8; 4]> = (0..=255u8).map(|v| [v, 255 - v, v ^ 85, v]).collect();
+        for alpha in (1..100).map(|a| a as f32 / 100.0) {
+            for tint in [0.0, 0.3, 0.75, 1.0] {
+                let color = [tint * alpha, (1.0 - tint) * alpha, 0.5 * alpha, alpha];
+                let expected: Vec<_> = base.iter().map(|&p| super::super::raster::blend_pixel(p, color)).collect();
+                for start in 0..4 {
+                    let mut actual = base.clone();
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        blend_run(simd, &mut actual[start..], None, color, 1);
+                    });
+                    assert_eq!(actual[start..], expected[start..], "alpha={alpha} tint={tint} start={start}");
                 }
             }
         }

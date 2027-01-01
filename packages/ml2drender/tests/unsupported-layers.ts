@@ -1,4 +1,4 @@
-// Layers of types the renderer does not draw are left out.
+// Both unsupported layers leave the white background intact.
 // Run: node tests/unsupported-layers.ts (after pnpm build:wasm)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

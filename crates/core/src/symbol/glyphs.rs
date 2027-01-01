@@ -5,10 +5,11 @@
 //! load leaves its glyphs missing (MapLibre would draw them with the browser's fonts instead).
 //!
 //! Only the glyphs of the code points the text needs are kept from a range file (CJK text uses
-//! a few glyphs from each of many ranges); a range is needed again when text needs one of its
-//! code points that was not looked up yet.
+//! a few glyphs from each of many ranges). When text needs one of its code points that was not looked
+//! up yet, the range comes from `GlyphFiles`, or is needed again if it is not there.
 
 use super::glyph_cache::GlyphCache;
+use super::glyph_files::GlyphFiles;
 use super::ideographs::is_ideograph;
 use crate::hash::HashMap;
 use crate::pbf::Reader;
@@ -45,22 +46,79 @@ fn zigzag(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
+/// Fast membership test for `glyphs::parse`: a stack 256-bit bitset when all wanted codepoints
+/// lie in one 256-codepoint range (every standard PBF range request), else `BTreeSet` with
+/// min/max bounds rejection.
+struct WantedSet<'a> {
+    min: u32,
+    max: u32,
+    /// `Some((base, bits))` when every codepoint fits in `base..base + 256`.
+    bits: Option<(u32, [u64; 4])>,
+    set: &'a BTreeSet<u32>,
+}
+
+impl<'a> WantedSet<'a> {
+    fn new(set: &'a BTreeSet<u32>) -> Option<Self> {
+        let (&min, &max) = (set.first()?, set.last()?);
+        let base = min & !255;
+        let bits = (max < base + 256).then(|| {
+            let mut words = [0u64; 4];
+            for &cp in set {
+                let off = (cp - base) as usize;
+                words[off >> 6] |= 1u64 << (off & 63);
+            }
+            (base, words)
+        });
+        Some(Self { min, max, bits, set })
+    }
+
+    #[inline(always)]
+    fn contains(&self, id: u32) -> bool {
+        if id < self.min || id > self.max {
+            return false;
+        }
+        match self.bits {
+            Some((base, words)) => {
+                let off = (id - base) as usize;
+                (words[off >> 6] >> (off & 63)) & 1 != 0
+            }
+            None => self.set.contains(&id),
+        }
+    }
+}
+
+enum OrderedGlyph<'a> {
+    /// Validated ordered layout whose ID is not in `wanted` (no trailing overrides possible).
+    Skipped,
+    /// Validated ordered layout whose ID is in `wanted`.
+    Matched(u32, &'a [u8], Metrics),
+    /// Non-standard field layout: caller must fall back to general protobuf parsing.
+    Fallback,
+}
+
 // Common encoding in the font fixtures: ordered fields and five one-byte metrics.
 // Check the entire suffix before trusting the ID: protobuf permits later overrides.
 #[inline]
-fn ordered_fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
-    let mut r = Reader { buf: data.strip_prefix(&[8])?, pos: 0 };
-    let id = r.varint()? as u32;
+fn ordered_fields<'a>(data: &'a [u8], wanted: &WantedSet<'_>) -> OrderedGlyph<'a> {
+    let Some(rest) = data.strip_prefix(&[8]) else { return OrderedGlyph::Fallback };
+    let mut r = Reader { buf: rest, pos: 0 };
+    let Some(id_raw) = r.varint() else { return OrderedGlyph::Fallback };
+    let id = id_raw as u32;
     if r.buf.get(r.pos) != Some(&18) {
-        return None;
+        return OrderedGlyph::Fallback;
     }
     r.pos += 1;
-    let bitmap = r.bytes()?;
-    let &[24, width, 32, height, 40, left, 48, top, 56, advance] = &r.buf[r.pos..] else { return None };
+    let Some(bitmap) = r.bytes() else { return OrderedGlyph::Fallback };
+    let &[24, width, 32, height, 40, left, 48, top, 56, advance] = &r.buf[r.pos..] else {
+        return OrderedGlyph::Fallback;
+    };
     if width | height | left | top | advance >= 128 {
-        return None;
+        return OrderedGlyph::Fallback;
     }
-    Some((
+    if !wanted.contains(id) {
+        return OrderedGlyph::Skipped;
+    }
+    OrderedGlyph::Matched(
         id,
         bitmap,
         Metrics {
@@ -70,7 +128,7 @@ fn ordered_fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
             top: zigzag(top as u64) as f64,
             advance: advance as f64,
         },
-    ))
+    )
 }
 
 fn fields(data: &[u8]) -> Option<(u32, &[u8], Metrics)> {
@@ -143,6 +201,7 @@ impl Glyph {
 /// `parseGlyphPbf`: glyphs → stacks (field 1) → glyph (field 3), for the code points in `wanted`.
 pub fn parse(data: &[u8], wanted: &BTreeSet<u32>) -> HashMap<u32, Rc<Glyph>> {
     let mut out = HashMap::default();
+    let Some(wanted) = WantedSet::new(wanted) else { return out };
     let mut r = Reader { buf: data, pos: 0 };
     while let Some((field, wire)) = r.field() {
         let Some(stack) = (if (field, wire) == (1, 2) { r.bytes() } else { r.skip(wire).map(|_| &[][..]) }) else {
@@ -152,8 +211,12 @@ pub fn parse(data: &[u8], wanted: &BTreeSet<u32>) -> HashMap<u32, Rc<Glyph>> {
         while let Some((field, wire)) = s.field() {
             if (field, wire) == (3, 2) {
                 let Some(bytes) = s.bytes() else { break };
-                if let Some((id, bitmap, metrics)) = ordered_fields(bytes).or_else(|| fields(bytes))
-                    && wanted.contains(&id)
+                let matched = match ordered_fields(bytes, &wanted) {
+                    OrderedGlyph::Skipped => None,
+                    OrderedGlyph::Matched(id, bitmap, metrics) => Some((id, bitmap, metrics)),
+                    OrderedGlyph::Fallback => fields(bytes).filter(|(id, _, _)| wanted.contains(*id)),
+                };
+                if let Some((id, bitmap, metrics)) = matched
                     && let Some(g) = make_glyph(bitmap, metrics)
                 {
                     #[cfg(test)]
@@ -232,10 +295,17 @@ enum Provider {
 
 /// Requests are grouped by range. Shaping only needs a single code point lookup
 /// once the section's font stack has been resolved.
-#[derive(Default)]
 pub(super) struct FontStack {
     ranges: HashMap<u32, Range>,
+    /// Direct lookup table for ASCII code points (`0..128`), avoiding HashMap probes on the hot path.
+    ascii: [Option<Rc<Glyph>>; 128],
     glyphs: HashMap<u32, Rc<Glyph>>,
+}
+
+impl Default for FontStack {
+    fn default() -> Self {
+        Self { ranges: HashMap::default(), ascii: std::array::from_fn(|_| None), glyphs: HashMap::default() }
+    }
 }
 
 impl FontStack {
@@ -244,8 +314,56 @@ impl FontStack {
         self.ranges.get(&range).is_some_and(|r| r.failed)
     }
 
+    #[inline(always)]
     pub fn get(&self, c: char) -> Option<&Rc<Glyph>> {
-        self.glyphs.get(&(c as u32))
+        let cp = c as u32;
+        if cp < 128 { self.ascii[cp as usize].as_ref() } else { self.glyphs.get(&cp) }
+    }
+
+    #[inline(always)]
+    pub fn get_ascii(&self, b: u8) -> Option<&Rc<Glyph>> {
+        self.ascii.get(b as usize).and_then(Option::as_ref)
+    }
+
+    fn contains_cp(&self, cp: u32) -> bool {
+        if cp < 128 { self.ascii[cp as usize].is_some() } else { self.glyphs.contains_key(&cp) }
+    }
+
+    fn insert_glyph(&mut self, cp: u32, glyph: Rc<Glyph>) {
+        if cp < 128 {
+            self.ascii[cp as usize] = Some(glyph);
+        } else {
+            self.glyphs.insert(cp, glyph);
+        }
+    }
+
+    fn insert_if_absent(&mut self, cp: u32, make: impl FnOnce() -> Rc<Glyph>) {
+        if cp < 128 {
+            self.ascii[cp as usize].get_or_insert_with(make);
+        } else {
+            self.glyphs.entry(cp).or_insert_with(make);
+        }
+    }
+
+    fn extend_glyphs(&mut self, iter: impl IntoIterator<Item = (u32, Rc<Glyph>)>) {
+        for (cp, g) in iter {
+            self.insert_glyph(cp, g);
+        }
+    }
+
+    fn remove_if_reserved(&mut self, cp: u32) {
+        if cp < 128 {
+            if self.ascii[cp as usize].as_ref().is_some_and(|g| g.reserved) {
+                self.ascii[cp as usize] = None;
+            }
+        } else if self.glyphs.get(&cp).is_some_and(|g| g.reserved) {
+            self.glyphs.remove(&cp);
+        }
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Rc<Glyph>> {
+        self.ascii.iter().flatten().chain(self.glyphs.values())
     }
 
     /// Ask for the original letters only once a presentation form is known to be missing.
@@ -255,7 +373,7 @@ impl FontStack {
             let missing = self
                 .ranges
                 .get(&(cp / 256))
-                .is_some_and(|r| r.failed || (r.looked_up.contains(&cp) && !self.glyphs.contains_key(&cp)));
+                .is_some_and(|r| r.failed || (r.looked_up.contains(&cp) && !self.contains_cp(cp)));
             if missing {
                 fallback.extend(unshaped(cp));
             }
@@ -274,7 +392,10 @@ pub struct Glyphs {
     local_ideographs: bool,
     /// Glyphs shared with other renderers.
     cache: Option<GlyphCache>,
-    /// Glyphs [`needs`](Self::needs) took from `cache` (`None`: missing in the font), held here so that
+    /// Range files provided before, unless `discard_files`.
+    files: RefCell<GlyphFiles>,
+    discard_files: bool,
+    /// Glyphs [`needs`](Self::needs) took from `cache` or `files` (`None`: missing in the font), held here so that
     /// eviction cannot take them back, until [`settle`](Self::settle) moves them to `stacks`.
     taken: RefCell<HashMap<String, HashMap<u32, Option<Rc<Glyph>>>>>,
     /// The code points [`reserve`](Self::reserve) stands in for.
@@ -284,6 +405,8 @@ pub struct Glyphs {
     /// Carried over to faces created by later style updates.
     #[cfg_attr(not(feature = "font-faces"), allow(dead_code))]
     linear_sdf: bool,
+    /// Finds words in labels too long for one line.
+    word_breaker: Option<crate::WordBreaker>,
     /// Labels shaped for earlier tiles from the glyphs of `stacks`.
     pub(super) shaped: super::shaping::Shaped,
 }
@@ -299,7 +422,7 @@ impl Glyphs {
     pub(crate) fn bitmap_stats(&self) -> (usize, usize) {
         self.stacks
             .values()
-            .flat_map(|stack| stack.glyphs.values())
+            .flat_map(|stack| stack.values())
             .fold((0, 0), |(count, size), g| (count + 1, size + g.bitmap.capacity()))
     }
 
@@ -322,6 +445,7 @@ impl Glyphs {
             self.url.clone_from(&style.glyphs);
             self.stacks.clear();
             self.taken.get_mut().clear();
+            self.files.get_mut().clear();
             self.shaped.clear();
         }
         #[cfg(feature = "font-faces")]
@@ -348,6 +472,19 @@ impl Glyphs {
         false
     }
 
+    pub(super) fn word_breaker(&self) -> Option<crate::WordBreaker> {
+        #[cfg(feature = "word-breaks")]
+        let default = Some(super::shaping::dictionary_words as crate::WordBreaker);
+        #[cfg(not(feature = "word-breaks"))]
+        let default = None;
+        self.word_breaker.or(default)
+    }
+
+    pub(crate) fn set_word_breaker(&mut self, breaker: Option<crate::WordBreaker>) {
+        self.word_breaker = breaker;
+        self.shaped.clear();
+    }
+
     pub(crate) fn has_faces(&self) -> bool {
         #[cfg(feature = "font-faces")]
         {
@@ -356,6 +493,14 @@ impl Glyphs {
         #[cfg(not(feature = "font-faces"))]
         {
             false
+        }
+    }
+
+    /// Whether to keep range files for text that needs more of their glyphs later.
+    pub(crate) fn set_keep_files(&mut self, keep: bool) {
+        self.discard_files = !keep;
+        if !keep {
+            self.files.get_mut().clear();
         }
     }
 
@@ -465,14 +610,18 @@ impl Glyphs {
                         .is_some_and(|r| r.failed || r.looked_up.contains(&cp))
             };
             let mut fallback = font.map(|f| f.fallback_letters(cps)).unwrap_or_default();
-            if let Some(cache) = &self.cache {
+            if self.cache.is_some() || !self.files.borrow().is_empty() {
                 let taken = taken.entry(stack.clone()).or_default();
                 let take = |taken: &mut HashMap<_, _>, cps: &BTreeSet<u32>| {
-                    let unknown: Vec<_> =
-                        cps.iter().copied().filter(|cp| !known(*cp) && !taken.contains_key(cp)).collect();
-                    cache.get(cache_url, stack, unknown.into_iter(), |cp, glyph| {
-                        taken.insert(cp, glyph);
-                    });
+                    let unknown = |taken: &HashMap<_, _>| -> Vec<u32> {
+                        cps.iter().copied().filter(|cp| !known(*cp) && !taken.contains_key(cp)).collect()
+                    };
+                    if let Some(cache) = &self.cache {
+                        cache.get(cache_url, stack, unknown(taken).into_iter(), |cp, glyph| {
+                            taken.insert(cp, glyph);
+                        });
+                    }
+                    self.take_from_files(cache_url, stack, &unknown(taken), taken);
                 };
                 take(taken, cps);
                 let missing = |cp: &&u32| taken.get(cp).is_some_and(Option::is_none);
@@ -491,6 +640,21 @@ impl Glyphs {
             }
         }
         out
+    }
+
+    /// Decode those of the sorted `cps` whose range file is still here into `taken`.
+    fn take_from_files(&self, cache_url: &str, stack: &str, cps: &[u32], taken: &mut HashMap<u32, Option<Rc<Glyph>>>) {
+        let mut files = self.files.borrow_mut();
+        for cps in cps.chunk_by(|a, b| a / 256 == b / 256) {
+            let Some(bytes) = files.get(stack, cps[0] / 256) else { continue };
+            let glyphs = parse(bytes, &cps.iter().copied().collect());
+            if let Some(cache) = &self.cache {
+                cache.insert(cache_url, stack, cps.iter().map(|cp| (*cp, glyphs.get(cp).cloned())));
+            }
+            for cp in cps {
+                taken.insert(*cp, glyphs.get(cp).cloned());
+            }
+        }
     }
 
     /// Missing code points grouped by font stack (across 256-codepoint ranges).
@@ -543,7 +707,7 @@ impl Glyphs {
                 let cache_url = self.url.as_deref().unwrap_or("");
                 cache.insert(cache_url, stack, pending.iter().map(|cp| (*cp, glyphs.get(cp).cloned())));
             }
-            font.glyphs.extend(glyphs);
+            font.extend_glyphs(glyphs);
         }
         for cp in pending {
             font.ranges.entry(cp / 256).or_default().looked_up.insert(cp);
@@ -560,7 +724,7 @@ impl Glyphs {
             if font.ranges.entry(cp / 256).or_default().looked_up.insert(cp)
                 && let Some(glyph) = local.decode()
             {
-                font.glyphs.insert(cp, Rc::new(glyph));
+                font.insert_glyph(cp, Rc::new(glyph));
             }
         }
     }
@@ -568,11 +732,23 @@ impl Glyphs {
     /// The range file `key` (`None`: failed to load), keeping the glyphs of `wanted`.
     pub fn provide(&mut self, key: (String, u32), wanted: &BTreeSet<u32>, bytes: Option<&[u8]>) {
         self.settle();
+        if let Some(bytes) = bytes
+            && !self.discard_files
+            && is_complete(bytes)
+        {
+            self.files.get_mut().insert(&key.0, key.1, bytes);
+        }
         let stack = key.0.clone();
         let font = self.stacks.entry(key.0).or_default();
-        let range = font.ranges.entry(key.1).or_default();
-        let wanted: BTreeSet<u32> = wanted.difference(&range.looked_up).copied().collect();
-        if range.failed || wanted.is_empty() {
+        let (failed, empty_looked_up, wanted) = {
+            let range = font.ranges.entry(key.1).or_default();
+            (
+                range.failed,
+                range.looked_up.is_empty(),
+                wanted.difference(&range.looked_up).copied().collect::<BTreeSet<u32>>(),
+            )
+        };
+        if failed || wanted.is_empty() {
             return;
         }
         match bytes {
@@ -581,12 +757,12 @@ impl Glyphs {
                 if let (Some(cache), Some(url)) = (&self.cache, &self.url) {
                     cache.insert(url, &stack, wanted.iter().map(|cp| (*cp, glyphs.get(cp).cloned())));
                 }
-                font.glyphs.extend(glyphs);
+                font.extend_glyphs(glyphs);
             }
-            None if range.looked_up.is_empty() => range.failed = true,
+            None if empty_looked_up => font.ranges.entry(key.1).or_default().failed = true,
             None => {}
         }
-        range.looked_up.extend(wanted);
+        font.ranges.entry(key.1).or_default().looked_up.extend(wanted);
     }
 
     /// Look for glyphs in `cache` before asking for them, and add those provided.
@@ -600,7 +776,7 @@ impl Glyphs {
             let font = self.stacks.entry(stack).or_default();
             for (cp, glyph) in glyphs {
                 font.ranges.entry(cp / 256).or_default().looked_up.insert(cp);
-                font.glyphs.extend(glyph.map(|g| (cp, g)));
+                font.extend_glyphs(glyph.map(|g| (cp, g)));
             }
         }
     }
@@ -614,7 +790,7 @@ impl Glyphs {
         for (stack, cps) in missing {
             let font = self.stacks.entry(stack.clone()).or_default();
             for &cp in &cps {
-                font.glyphs.entry(cp).or_insert_with(|| Rc::new(Glyph::reserved(cp)));
+                font.insert_if_absent(cp, || Rc::new(Glyph::reserved(cp)));
             }
             self.reserved.push((stack, cps));
         }
@@ -624,9 +800,7 @@ impl Glyphs {
         for (stack, cps) in self.reserved.drain(..) {
             let Some(font) = self.stacks.get_mut(&stack) else { continue };
             for cp in cps {
-                if font.glyphs.get(&cp).is_some_and(|g| g.reserved) {
-                    font.glyphs.remove(&cp);
-                }
+                font.remove_if_reserved(cp);
             }
         }
     }
@@ -645,7 +819,7 @@ impl Glyphs {
     pub fn insert(&mut self, stack: &str, c: char, metrics: Metrics) {
         let cp = c as u32;
         let glyph = Glyph { bitmap: Vec::new(), bw: 0, bh: 0, double: false, reserved: false, metrics };
-        self.stacks.entry(stack.to_string()).or_default().glyphs.insert(cp, Rc::new(glyph));
+        self.stacks.entry(stack.to_string()).or_default().insert_glyph(cp, Rc::new(glyph));
     }
 }
 
@@ -675,6 +849,27 @@ mod tests {
         assert_eq!(glyphs.stack("B").unwrap().get('A').unwrap().metrics.advance, 13.);
         assert!(glyphs.stack("A").unwrap().get('B').is_none());
         assert!(glyphs.stack("A").unwrap().get('あ').is_none());
+    }
+
+    #[test]
+    fn other_letters_of_a_provided_file_need_no_request() {
+        // The file has "A" and "B".
+        let file = [10, 12, 26, 4, 8, 65, 56, 8, 26, 4, 8, 66, 56, 9];
+        let text = |s: &str| Dependencies::from([("f".into(), s.chars().map(|c| c as u32).collect())]);
+        let mut glyphs = Glyphs::new(Some("{fontstack}/{range}"));
+        for (_, (key, wanted)) in glyphs.needs(&text("A")) {
+            glyphs.provide(key, &wanted, Some(&file));
+        }
+        assert!(glyphs.get("f", 'B').is_none());
+        assert!(glyphs.needs(&text("ABC")).is_empty());
+        glyphs.settle();
+        assert_eq!(glyphs.get("f", 'B').unwrap().metrics.advance, 9.);
+        assert!(glyphs.get("f", 'C').is_none());
+        // Other files and fonts are still needed.
+        assert_eq!(glyphs.needs(&text("ABĀ")).len(), 1);
+        // A host that keeps little downloads the file again.
+        glyphs.set_keep_files(false);
+        assert_eq!(glyphs.needs(&text("ABD")).len(), 1);
     }
 
     #[test]
@@ -740,7 +935,7 @@ mod tests {
         let font = glyphs.stacks.entry("f".to_string()).or_default();
         let range = font.ranges.entry(0xFE).or_default();
         range.looked_up.extend([0xFE8F, 0xFE76]);
-        font.glyphs.insert(
+        font.insert_glyph(
             0xFE8F,
             Rc::new(Glyph {
                 bitmap: vec![],
@@ -854,26 +1049,40 @@ mod tests {
         let mut data = vec![8, 128, 156, 1, 18, 128, 1];
         data.extend(0..128);
         data.extend([24, 10, 32, 2, 40, 3, 48, 8, 56, 12]);
-        let (id, bitmap, m) = ordered_fields(&data).unwrap();
         let (expected, pixels, metrics) = fields(&data).unwrap();
+        let wanted_hit = BTreeSet::from([expected]);
+        let hit = WantedSet::new(&wanted_hit).unwrap();
+        let OrderedGlyph::Matched(id, bitmap, m) = ordered_fields(&data, &hit) else {
+            panic!("expected ordered glyph match");
+        };
         assert_eq!((id, bitmap), (expected, pixels));
         let values = |m: Metrics| [m.width, m.height, m.left, m.top, m.advance];
         assert_eq!(values(m), values(metrics));
         assert_eq!(values(m), [10., 2., -2., 4., 12.]);
+        let wanted_miss = BTreeSet::from([expected + 1]);
+        let miss = WantedSet::new(&wanted_miss).unwrap();
+        assert!(matches!(ordered_fields(&data, &miss), OrderedGlyph::Skipped));
+        // Multi-range wanted set falls back from 256-bit mask to BTreeSet cleanly.
+        let multi = BTreeSet::from([65, expected]);
+        let multi_set = WantedSet::new(&multi).unwrap();
+        assert!(multi_set.bits.is_none());
+        assert!(matches!(ordered_fields(&data, &multi_set), OrderedGlyph::Matched(id, _, _) if id == expected));
         for end in 0..data.len() {
-            assert!(ordered_fields(&data[..end]).is_none());
+            assert!(matches!(ordered_fields(&data[..end], &hit), OrderedGlyph::Fallback));
         }
     }
 
     #[test]
     fn fallback_respects_field_order_overrides_and_multibyte_metrics() {
+        let want_both = BTreeSet::from([1, 2]);
+        let wanted = WantedSet::new(&want_both).unwrap();
         for data in [
             &[8, 1, 18, 1, 42, 24, 1, 32, 1, 40, 0, 48, 0, 56, 7, 8, 2][..],
             &[18, 1, 42, 56, 7, 8, 2],
             &[8, 2, 18, 1, 42, 24, 1, 32, 1, 40, 128, 1, 48, 0, 56, 7],
             &[8, 2, 18, 1, 42, 24, 1, 32, 1, 40, 0, 48, 0, 56, 128],
         ] {
-            assert!(ordered_fields(data).is_none());
+            assert!(matches!(ordered_fields(data, &wanted), OrderedGlyph::Fallback));
             let mut pbf = vec![10, data.len() as u8 + 2, 26, data.len() as u8];
             pbf.extend_from_slice(data);
             assert!(parse(&pbf, &BTreeSet::from([1])).is_empty());

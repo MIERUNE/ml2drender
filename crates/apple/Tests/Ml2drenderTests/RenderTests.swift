@@ -90,9 +90,13 @@ final class RenderTests: XCTestCase {
         XCTAssert(pixels.contains(white))  // background
         XCTAssert(pixels.contains(red))  // the circle
         let png = try await image.pngData()
+        let encoded = try await renderer.renderEncoded(Tile(z: 5, x: 28, y: 12, pixelRatio: 2), format: .png)
+        XCTAssertEqual(encoded, png)
         XCTAssertEqual(Array(png.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
         let webp = try await image.webpData()
-        XCTAssertEqual(Array(webp[8..<12]), Array("WEBP".utf8))
+        XCTAssertEqual(Array(webp[12..<16]), Array("VP8L".utf8))
+        let lossy = try await image.webpData(quality: 0)
+        XCTAssertEqual(Array(lossy[12..<16]), Array("VP8 ".utf8))
         let jpeg = try await image.jpegData(quality: 90)
         XCTAssertEqual(Array(jpeg.prefix(2)), [0xFF, 0xD8])
         let clamped = try await image.jpegData(quality: 1000)
@@ -189,6 +193,38 @@ final class RenderTests: XCTestCase {
             XCTAssertEqual(urls.filter { $0 == "t/1/0/0" }.count, parentLoads, "\(tiles)")
             XCTAssertEqual(urls.filter { $0 == "t/1/1/0" }.count, 1, "\(tiles)")
         }
+    }
+
+    func testLineBreaking() async throws {
+        func field(_ tag: UInt8, _ data: Data) -> Data {
+            let n = data.count
+            return Data(n < 128 ? [tag, UInt8(n)] : [tag, UInt8(n & 127 | 128), UInt8(n >> 7)]) + data
+        }
+        var stack = field(10, Data("T".utf8)) + field(18, Data("0".utf8))
+        for c in "12/".utf8 {
+            // A solid 12 px box.
+            let bitmap = field(18, Data(repeating: 255, count: 324))
+            stack += field(26, Data([8, c]) + bitmap + Data([24, 12, 32, 12, 40, 0, 48, 0, 56, 14]))
+        }
+        let glyphs = field(10, stack)
+        let style = json([
+            "version": 8, "glyphs": "{fontstack}/{range}",
+            "sources": ["p": ["type": "geojson", "data": ["type": "Point", "coordinates": [0, 0]]]],
+            "layers": [[
+                "id": "l", "type": "symbol", "source": "p",
+                "layout": ["text-field": "1111/2222", "text-font": ["T"], "text-max-width": 3],
+            ]],
+        ])
+        func rows(_ mode: LineBreaking) async throws -> Int {
+            let renderer = try MapRenderer(style: style, loadResource: { _ in glyphs }, lineBreaking: mode)
+            let image = try await renderer.renderView(View(center: LngLat(0, 0), zoom: 0, width: 160, height: 80))
+            let bytes = [UInt8](image.data)
+            return (0..<80).filter { y in bytes[(y * 640)..<((y + 1) * 640)].contains { $0 != 0 } }.count
+        }
+        // GL JS breaks after a slash. UAX #14 does not before a digit.
+        let (unicode, glJs) = (try await rows(.unicode), try await rows(.glJs))
+        XCTAssertGreaterThan(unicode, 0)
+        XCTAssertGreaterThan(glJs, unicode + 10)
     }
 
     func testUnreadableResources() async throws {
@@ -323,6 +359,13 @@ final class RenderTests: XCTestCase {
         let crs = try renderer.projected(Crs(projjson: longlat))
         let box = ProjectedBox(minX: 130, minY: 32, maxX: 150, maxY: 42, size: 64, pixelRatio: 2)
         var image = try await crs.render(box)
+        let encoded = try await crs.renderEncoded(box, format: .jpeg(quality: 79.5))
+        let jpeg = try await image.jpegData(quality: 80)
+        XCTAssertEqual(encoded, jpeg)
+        let lossy = try await crs.renderEncoded(box, format: .lossyWebp(quality: 79.5))
+        let webp = try await image.webpData(quality: 80)
+        XCTAssertEqual(lossy, webp)
+        await assertThrows({ try await image.webpData(quality: Double.nan) }, invalidArgument)
         XCTAssertEqual([image.width, image.height, image.data.count], [128, 64, 128 * 64 * 4])
         XCTAssertEqual(at(image, 64, 32), red)
         XCTAssertEqual(at(image, 0, 0), white)
@@ -398,7 +441,7 @@ final class RenderTests: XCTestCase {
         XCTAssertThrowsError(try crs.toStyle { _ in "" }) { XCTAssert(invalidArgument($0)) }
     }
 
-    func testUnsupportedLayersSkipped() async throws {
+    func testExtrusionAndUnknownLayerSkipped() async throws {
         let box = [[[130, 30], [150, 30], [150, 45], [130, 45], [130, 30]]]
         let renderer = try MapRenderer(style: json([
             "version": 8,
@@ -410,8 +453,8 @@ final class RenderTests: XCTestCase {
             ],
         ]))
         let image = try await renderer.renderView(View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32))
-        // fill-extrusion and unknown types are left out: only the background shows.
-        XCTAssertEqual(at(image, 32, 16), white)
+        // Both unsupported layers leave the white background intact.
+        XCTAssertEqual(at(image, 32, 16), [255, 255, 255, 255])
     }
 
     func testCustomMissing() async throws {

@@ -9,6 +9,7 @@
   "engines": { "node": "^22.23.4 || ^24.22.1 || >=26.12.1" },
   "exports": {
     ".": "./src/index.ts",
+    "./browser": "./src/browser-entry.ts",
     "./renderer.wasm": {
       "types": "./src/wasm.d.ts",
       "default": "./wasm/ml2drender_wasm.wasm"
@@ -17,6 +18,7 @@
   "publishConfig": {
     "exports": {
       ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+      "./browser": { "types": "./dist/browser-entry.d.ts", "default": "./dist/browser-entry.js" },
       "./renderer.wasm": {
         "types": "./src/wasm.d.ts",
         "default": "./wasm/ml2drender_wasm.wasm"
@@ -25,9 +27,9 @@
   },
   "files": ["dist", "src/wasm.d.ts", "wasm"],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/worker-url.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node tests/load-wasm.ts && node tests/wasm-memory.ts && node tests/single-flight.ts && node tests/shared-instance.ts && node tests/shared-cache.ts && node tests/load-glyphs.ts && node tests/ideographs.ts && node tests/arrivals.ts && node tests/projected-view.ts && node tests/source-filters.ts && node tests/unsupported-layers.ts && node tests/collector.ts && node tests/browser.ts && node tests/globe-camera.ts && node tests/ergonomics.ts && node tests/large-resource.ts && node tests/host-images.ts && node tests/reuse-pixel-buffer.ts && node tests/pixel-pan.ts && node tests/worker-session.ts",
+    "test": "node tests/load-wasm.ts && node tests/wasm-memory.ts && node tests/single-flight.ts && node tests/shared-instance.ts && node tests/warm-up.ts && node tests/shared-cache.ts && node tests/load-glyphs.ts && node tests/ideographs.ts && node tests/words.ts && node tests/arrivals.ts && node tests/projected-view.ts && node tests/source-filters.ts && node tests/unsupported-layers.ts && node tests/collector.ts && node tests/browser.ts && node tests/picking.ts && node tests/browser-map.ts && node tests/globe-camera.ts && node tests/ergonomics.ts && node tests/large-resource.ts && node tests/host-images.ts && node tests/reuse-pixel-buffer.ts && node tests/pixel-pan.ts && node tests/worker-session.ts && node tests/source-transfer.ts && node --test tests/feature-set.test.mjs && node tests/screen-camera.ts",
     "docs": "typedoc"
   },
   "dependencies": {

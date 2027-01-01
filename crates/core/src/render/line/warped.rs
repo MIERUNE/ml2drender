@@ -76,7 +76,7 @@ impl<'a> WarpedTile<'a> {
                         if last.replace(v.pos) != Some(v.pos) {
                             at = crs.as_mut().and_then(Iterator::next);
                         }
-                        if v.source_point {
+                        if v.source_point() {
                             path.push(screen(v.pos, at));
                         }
                     }

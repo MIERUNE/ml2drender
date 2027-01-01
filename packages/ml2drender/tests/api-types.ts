@@ -1,14 +1,14 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   attachMapCanvas, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
-  fitMercatorBounds, MapRenderer, transformMercatorView,
+  FeatureSet, fitMercatorBounds, MapRenderer, transformMercatorView,
   type ClusterFeature, type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult,
   type FeatureState, type InitOptions, type LayerEdit, type MapImage, type OverlayCollector, type OverlayRegistration,
   type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View, type WorkerMapSession,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
 
-async function display(session: DisplaySession = createMapSession({ wasm })) {
+async function display(session: DisplaySession = createMapSession({ wasm, memoryLimit: 96 << 20 })) {
   const frame = await session.render();
   if (!frame) return;
   // @ts-expect-error Only software frames guarantee synchronous pixels.
@@ -113,7 +113,12 @@ async function projectedPngs(renderer: MapRenderer): Promise<Uint8Array<ArrayBuf
   // The same camera as `renderer.renderView`.
   const view: Parameters<MapRenderer['renderView']>[0] = { center: [139.76, 35.68], zoom: 4, width: 512, height: 512 };
   const camera = await utmRenderer.renderView(view);
-  return Promise.all([box.toPng(), tile.toWebp(), tile.toJpeg(80), camera.toPng()]);
+  const encoded: Uint8Array<ArrayBuffer> = await utmRenderer.renderEncoded(view, { jpeg: 85 });
+  void encoded;
+  await renderer.renderEncoded(view, { webp: 80 });
+  // @ts-expect-error JPEG requires a quality.
+  await renderer.renderEncoded(view, 'jpeg');
+  return Promise.all([box.toPng(), tile.toWebp(), tile.toWebp(80), tile.toJpeg(80), camera.toPng()]);
 }
 
 async function sourceTile(renderer: MapRenderer): Promise<Response> {
@@ -205,7 +210,7 @@ MapRenderer.init({ version: 7, sources: {}, layers: [] });
 
 async function sharedRender(style: StyleSpecification) {
   using shared = createCache({ styleBytes: 16 << 20, glyphBytes: 4 << 20 });
-  const r = await MapRenderer.init(style, {wasm, cache: {ttlMs: 0, shared}});
+  const r = await MapRenderer.init(style, {wasm, memoryLimit: 96 << 20, cache: {ttlMs: 0, shared}});
   try {
     return await r.renderTile({z: 0, x: 0, y: 0});
   } finally {
@@ -252,3 +257,18 @@ function browserHost(canvas: HTMLCanvasElement, worker?: WorkerMapSession) {
   session.dispose();
 }
 void browserHost;
+
+function editSites(features: FeatureSet['data']['features']) {
+  const sites = FeatureSet.from(features, { key: ['line', 'code'] as const });
+  const id = sites.idOf({ line: 'A', code: 1 });
+  const site = sites.get(id);
+  if (!site) return;
+  const moved = sites.update(id, { ...site, geometry: { type: 'Point', coordinates: [139, 35] } });
+  const restored: FeatureSet = moved.remove(id).insert(site);
+  const source: StyleSpecification['sources'][string] = { type: 'geojson', data: restored.data };
+  // @ts-expect-error Select a row by its displayed ID.
+  sites.get({ line: 'A', code: 1 });
+  // @ts-expect-error The session transfer format is private.
+  sites.transfer(moved);
+  return source;
+}

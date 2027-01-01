@@ -1,12 +1,13 @@
 //! Style JSON validation and compilation into reusable [`CompiledStyle`] snapshots.
 
+mod inline;
+
 use std::rc::Rc;
 
 use serde_json::Value as J;
 
 use crate::expression::analysis::PropertyKeys;
 use crate::expression::source::{PromoteId, Source as VmSource};
-use crate::expression::style::LayerType;
 use crate::hash::HashMap;
 use crate::source::{CompiledSource, LayerRequirements, SourceKind, promoted_key};
 #[cfg(feature = "font-faces")]
@@ -35,7 +36,7 @@ impl CompiledStyle {
     }
 
     fn check(style_json: &str, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
-        let mut document: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let (mut document, collections) = inline::parse(style_json)?;
         Self::check_document(&document, rejects)?;
         // Hold sources to the rules for adding one by an edit.
         if let Some(J::Object(sources)) = document.get_mut("sources").map(J::take) {
@@ -43,7 +44,7 @@ impl CompiledStyle {
                 edits::check_source(&id, source)?;
             }
         }
-        Ok(())
+        collections.finish(None, &symbol::is_supported_script, true)
     }
 
     fn check_document(document: &J, rejects: impl Fn(expression::style::DiagnosticCode) -> bool) -> Result<(), Error> {
@@ -81,7 +82,7 @@ impl CompiledStyle {
         checked: bool,
         parse: impl FnOnce(J, serde_json::Map<String, J>) -> Result<style::Style, Error>,
     ) -> Result<Self, Error> {
-        let mut json: J = style_json.parse().map_err(|e: serde_json::Error| Error::Style(e.to_string()))?;
+        let (mut json, collections) = inline::parse(style_json)?;
         if checked {
             Self::check_document(&json, |_| true)?;
         }
@@ -135,11 +136,15 @@ impl CompiledStyle {
             }
             sources.insert(id, source);
         }
+        collections.finish(Some(&mut sources), script_check, checked)?;
         #[cfg(not(feature = "font-faces"))]
         let mut style = parse(json, source_filters)?;
         let mut consumers = HashMap::default();
         for layer in &mut style.layers {
             let spec = &layer.spec;
+            if !crate::layer_traits::traits(spec.layer_type()).drawn {
+                continue;
+            }
             if let (Some(id), Some(name)) = (spec.source(), spec.source_layer())
                 && let Some(src) = sources.get(id)
                 && src.kind == SourceKind::Vector
@@ -150,12 +155,8 @@ impl CompiledStyle {
         }
         for ((id, name), (promote, layers)) in consumers {
             if let Some(src) = sources.get_mut(id) {
-                let max_zoom = layers
-                    .iter()
-                    .filter(|l| l.layer_type() != &LayerType::FillExtrusion)
-                    .map(|l| l.max_zoom())
-                    .fold(f64::NEG_INFINITY, f64::max);
-                let queryable = layers.iter().any(|l| query::supports_layer(l.layer_type()));
+                let max_zoom = layers.iter().map(|l| l.max_zoom()).fold(f64::NEG_INFINITY, f64::max);
+                let queryable = layers.iter().any(|l| query::needs_properties(l.layer_type()));
                 let mut keys = PropertyKeys::for_layers(layers);
                 if let Some(filter) = style.source_filters.get(id) {
                     filter.include_properties(&mut keys);

@@ -12,7 +12,7 @@ use crate::mvt;
 use crate::render;
 use crate::supercluster;
 use crate::tile::{self, TileId};
-use crate::{J, VectorLayers};
+use crate::{J, PointBuffer, VectorLayers};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -75,25 +75,22 @@ impl TileJson {
 }
 
 /// The source `filter`: features of a FeatureCollection are kept where it evaluates to true
-/// (at zoom 0, against the GeoJSON properties and id).
-fn filter_geojson(data: &mut J, e: &expression::Expression, check: &(dyn Fn(&str) -> bool + Sync)) {
-    if data["type"] != "FeatureCollection" {
-        return;
-    }
-    let mut scan = e.scan();
-    let keep = |f: &J| {
-        let properties = match expression::Value::from_json(&f["properties"]) {
+/// (at zoom 0, against the GeoJSON properties and id). Without a filter all are.
+fn geojson_filter<'a>(
+    filter: Option<&'a expression::Expression>,
+    check: &'a (dyn Fn(&str) -> bool + Sync),
+) -> impl FnMut(&J, &J) -> bool + 'a {
+    let mut scan = filter.map(|e| e.scan());
+    move |id, props| {
+        let Some(scan) = &mut scan else { return true };
+        let properties = match expression::Value::from_json(props) {
             expression::Value::Object(o) => expression::Properties::Object(o),
             _ => Default::default(),
         };
         let mut feature = expression::Feature::new(properties);
-        feature.id = f.get("id").filter(|v| !v.is_null()).map(expression::Value::from_json);
+        feature.id = (!id.is_null()).then(|| expression::Value::from_json(id));
         let ctx = expression::EvalContext::new(&feature).with_supported_script(check);
         matches!(scan.evaluate(&ctx), expression::Value::Bool(true))
-    };
-    // Preserve source order. Indexing assigns generateId from the filtered positions.
-    if let Some(features) = data.get_mut("features").and_then(J::as_array_mut) {
-        features.retain(keep);
     }
 }
 
@@ -104,6 +101,14 @@ pub(crate) struct GeoJsonConfig {
 }
 
 impl GeoJsonConfig {
+    pub(crate) fn builder(&self, count: usize) -> geojson::Builder {
+        geojson::Builder::new(self.options.clone(), count, self.filter.is_none())
+    }
+
+    pub(crate) fn filter<'a>(&'a self, check: &'a (dyn Fn(&str) -> bool + Sync)) -> impl FnMut(&J, &J) -> bool + 'a {
+        geojson_filter(self.filter.as_deref(), check)
+    }
+
     pub(crate) fn from_options(o: GeoJsonOptions, identity: bool) -> Self {
         let scale = geojson::EXTENT / 512.0;
         let cluster = o.cluster.map(|c| supercluster::Options {
@@ -132,14 +137,31 @@ impl GeoJsonConfig {
         }
     }
 
+    /// Like `build` with a downloaded document. Also whether it has a GeoJSON type.
+    pub(crate) fn read(
+        &self,
+        bytes: &[u8],
+        check: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Option<(geojson::GeoJsonIndex, bool)> {
+        let mut keep = self.filter(check);
+        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut |f| {
+            self.filter.is_none() || keep(&f["id"], &f["properties"])
+        })
+    }
+
     pub(crate) fn build(
         &self,
         mut data: J,
         check: &(dyn Fn(&str) -> bool + Sync),
         inline: bool,
     ) -> geojson::GeoJsonIndex {
-        if let Some(filter) = self.filter.as_deref() {
-            filter_geojson(&mut data, filter, check);
+        // Preserve source order. Indexing assigns generateId from the filtered positions.
+        if self.filter.is_some()
+            && data["type"] == "FeatureCollection"
+            && let Some(features) = data.get_mut("features").and_then(J::as_array_mut)
+        {
+            let mut keep = self.filter(check);
+            features.retain(|f| keep(&f["id"], &f["properties"]));
         }
         let mut index = geojson::GeoJsonIndex::new(&data, self.options.clone());
         if inline && self.filter.is_none() {
@@ -179,20 +201,20 @@ impl PendingConfig {
         check: &(dyn Fn(&str) -> bool + Sync),
         attribution: &mut Option<Rc<str>>,
     ) -> (Data, Option<&'static str>) {
-        let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
-            if let Self::TileJson(overrides) = self {
-                *attribution = overrides.tile_json(None).attribution.map(Rc::from);
-            }
-            return (Data::Failed, bytes.map(|_| "it is not valid JSON"));
-        };
+        let invalid = bytes.map(|_| "it is not valid JSON");
         match self {
             Self::GeoJson(config) => {
+                let Some((index, known)) = bytes.and_then(|b| config.read(b, check)) else {
+                    return (Data::Failed, invalid);
+                };
                 // An API can answer with a JSON error message. It has no features.
-                let known = doc["type"].as_str().is_some_and(geojson::is_type);
-                let index = Rc::new(config.build(doc, check, false));
-                (Data::GeoJson { index, inline: None }, (!known).then_some("it has no GeoJSON type"))
+                (Data::GeoJson { index: Rc::new(index), inline: None }, (!known).then_some("it has no GeoJSON type"))
             }
             Self::TileJson(overrides) => {
+                let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
+                    *attribution = overrides.tile_json(None).attribution.map(Rc::from);
+                    return (Data::Failed, invalid);
+                };
                 let (tiles, resolved) = TileJson::resolve(overrides, Some(&doc));
                 // Metadata may change without invalidating any decoded tiles.
                 *attribution = resolved;
@@ -225,9 +247,19 @@ pub(crate) enum Data {
 
 #[derive(Clone)]
 pub(crate) enum TileData {
-    Vector(Arc<Vec<mvt::Layer>>),
+    Vector(Arc<mvt::CachedLayers>),
     Raster(Rc<image::Texture>),
-    Dem(Rc<render::dem::Dem>),
+    Dem(Rc<render::dem::SharedDem>),
+}
+
+impl TileData {
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Vector(layers) => layers.bytes(),
+            Self::Raster(tex) => tex.bytes(),
+            Self::Dem(dem) => dem.bytes(),
+        }
+    }
 }
 
 /// All style layers that consume this source layer share the decoded tile,
@@ -348,9 +380,9 @@ impl TileCache {
 #[derive(Default)]
 pub(crate) struct VectorCache {
     /// GeoJSON tiles and overzoom slices shared by glyph discovery and all style layers.
-    /// Include the data tile so fallback parents cannot share the wrong slice, and whether the
-    /// slice keeps a whole tile of buffer for points (a tile view, see `View::tiled`).
-    pub(crate) vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>,
+    /// Include the data tile so fallback parents cannot share the wrong slice, and the buffer
+    /// of its points.
+    pub(crate) vector_layers: std::cell::RefCell<HashMap<(TileId, TileId, PointBuffer), VectorLayers>>,
     /// Layer buckets by `(data tile, canonical tile, overscaled zoom)`, kept across views.
     pub(crate) buckets: std::cell::RefCell<HashMap<(TileId, TileId, u8), Rc<render::TileBuckets>>>,
 }
@@ -435,6 +467,15 @@ pub(crate) fn requirements_cover(
 }
 
 impl Source {
+    /// Source zoom limit used to scale overzoomed lines.
+    pub(crate) fn line_maxzoom(&self) -> Option<u8> {
+        match &self.data {
+            Data::Tiled(tiles) => Some(tiles.maxzoom),
+            Data::GeoJson { index, .. } => Some(index.maxzoom()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn from_compiled(def: CompiledSource) -> Self {
         let origin = match &def.data {
             Data::Pending(url, config) => Some((url.clone(), config.clone())),
@@ -532,7 +573,9 @@ impl Source {
     }
 
     #[inline]
-    pub(crate) fn vector_layers(&self) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId, bool), VectorLayers>>> {
+    pub(crate) fn vector_layers(
+        &self,
+    ) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId, PointBuffer), VectorLayers>>> {
         self.vector_cache().map(|v| &v.vector_layers)
     }
 
@@ -608,7 +651,7 @@ impl Source {
         vector
             .vector_layers
             .borrow_mut()
-            .entry((canonical, canonical, false))
+            .entry((canonical, canonical, PointBuffer::Geometry))
             .or_insert_with(|| {
                 let (layer, rows) = index.tile_with_rows(canonical.z, canonical.x, canonical.y);
                 if let Some(rows) = rows {
@@ -616,7 +659,7 @@ impl Source {
                 } else {
                     geojson_tile_rows.borrow_mut().remove(&canonical);
                 }
-                VectorLayers::Ready(Arc::new(vec![layer]))
+                VectorLayers::Ready(Arc::new(vec![layer].into()))
             })
             .clone()
     }
@@ -631,8 +674,12 @@ impl Source {
         let index = Rc::make_mut(index);
         let dirty = index.commit_update(update);
         let mut patched: Vec<(TileId, usize)> = Vec::new();
-        let mut all_dirty =
-            dirty.had_removals() || dirty.changed_rows().is_empty() || dirty.changed_rows().len() > max_dirty_changes;
+        // The edited features of each patched tile, as a range of `patched`.
+        let mut patched_tiles = HashMap::default();
+        let patchable = !dirty.had_removals()
+            && !dirty.changed_rows().is_empty()
+            && dirty.changed_rows().len() <= max_dirty_changes;
+        let mut all_dirty = !patchable;
         if let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &mut self.storage {
             let vector_layers = vector.vector_layers.get_mut();
             let tile_rows = geojson_tile_rows.get_mut();
@@ -640,19 +687,34 @@ impl Source {
                 if !dirty.touches(t) {
                     return true;
                 }
-                if !all_dirty
+                let start = patched.len();
+                // A tile that is made again, such as one with few features, does not affect the others.
+                if patchable
                     && let Some(ordinals) = tile_rows.get(&t)
                     && let VectorLayers::Ready(arc) = layers
                     && let Some(layer) = Arc::make_mut(arc).first_mut()
                     && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
                 {
+                    patched_tiles.insert(t, start..patched.len());
                     return true;
                 }
                 tile_rows.remove(&t);
                 all_dirty = true;
                 false
             });
-            vector.buckets.get_mut().retain(|&(_, t, _), _| !dirty.touches(t));
+            vector.buckets.get_mut().retain(|&(_, t, _), buckets| {
+                if !dirty.touches(t) {
+                    return true;
+                }
+                // Drawing completes the kept buckets: only it knows the layers and their filters.
+                let (Some(range), Some(buckets)) = (patched_tiles.get(&t), Rc::get_mut(buckets)) else {
+                    return false;
+                };
+                let features: Vec<usize> = patched[range.clone()].iter().map(|&(_, i)| i).collect();
+                let buckets = buckets.get_mut();
+                buckets.retain(|_, bucket| crate::render::keep_edited(bucket.as_ref(), &features));
+                !buckets.is_empty()
+            });
         }
         (dirty, patched, all_dirty)
     }
@@ -983,8 +1045,232 @@ pub(crate) fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, u64>, id
     *t = (*t).max(clock);
 }
 
-// ponytail: a tile count, not bytes. Dense low-zoom tiles cost far more; bound by size if
-// memory becomes the constraint.
+/// Global byte budget for retained decoded tiles and derived layer buckets across all sources.
+/// Keeps peak memory comfortably under serverless Wasm limits while retaining active views.
+pub(crate) const MAX_CACHED_BYTES: usize = 48 * 1024 * 1024;
+
+/// One evictable tile or overzoom slice inside a [`Source`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EvictEntry {
+    Data(TileId),
+    Slice(TileId, TileId),
+    GeoJson(TileId),
+}
+
+/// An eviction candidate sorted globally across all sources by `(clock, src_idx, entry)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvictCandidate {
+    pub(crate) clock: u64,
+    pub(crate) src_idx: usize,
+    pub(crate) entry: EvictEntry,
+}
+
+fn buckets_bytes(buckets: &Rc<render::TileBuckets>) -> usize {
+    buckets.borrow().values().map(|b| render::cache_bytes(b.as_ref())).sum()
+}
+
+fn tile_cache_entry_bytes(tiled: &TileCache, id: TileId) -> usize {
+    let primary = tiled.tiles.get(&id).and_then(Option::as_ref).map_or(0, TileData::bytes);
+    let other = tiled.other_density.get(&id).and_then(Option::as_ref).map_or(0, TileData::bytes);
+    primary + other
+}
+
+impl Source {
+    /// Approximate heap bytes currently retained by this source's tile and bucket caches.
+    pub(crate) fn cached_bytes(&self) -> usize {
+        match &self.storage {
+            SourceStorage::Vector { tiled, vector, .. } => {
+                let tiles: usize = tiled
+                    .tiles
+                    .values()
+                    .chain(tiled.other_density.values())
+                    .filter_map(Option::as_ref)
+                    .map(TileData::bytes)
+                    .sum();
+                let buckets: usize = vector.buckets.borrow().values().map(buckets_bytes).sum();
+                tiles + buckets + vector.vector_layers.borrow().values().map(VectorLayers::bytes).sum::<usize>()
+            }
+            SourceStorage::GeoJson { vector, geojson_tile_rows, .. } => {
+                vector.buckets.borrow().values().map(buckets_bytes).sum::<usize>()
+                    + vector.vector_layers.borrow().values().map(VectorLayers::bytes).sum::<usize>()
+                    + geojson_tile_rows.borrow().values().map(crate::vec_bytes).sum::<usize>()
+            }
+            SourceStorage::Raster { tiled } => tiled
+                .tiles
+                .values()
+                .chain(tiled.other_density.values())
+                .filter_map(Option::as_ref)
+                .map(TileData::bytes)
+                .sum(),
+            SourceStorage::RasterDem { tiled, dem_tiles, .. } => {
+                let tiles: usize = tiled
+                    .tiles
+                    .values()
+                    .chain(tiled.other_density.values())
+                    .filter_map(Option::as_ref)
+                    .map(TileData::bytes)
+                    .sum();
+                let slopes: usize = dem_tiles.borrow().values().map(|(_, dt)| dt.bytes()).sum();
+                tiles + slopes
+            }
+            SourceStorage::None => 0,
+        }
+    }
+
+    /// Append all entries older than `keep_since` that can be evicted to shed memory.
+    pub(crate) fn evictable_entries(&self, keep_since: u64, src_idx: usize, out: &mut Vec<EvictCandidate>) {
+        match &self.storage {
+            SourceStorage::Vector { tiled, slice_last_used, .. } => {
+                for (&id, &clock) in tiled.last_used.borrow().iter() {
+                    if clock < keep_since {
+                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Data(id) });
+                    }
+                }
+                for (&(data, tile), &clock) in slice_last_used.borrow().iter() {
+                    if clock < keep_since {
+                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Slice(data, tile) });
+                    }
+                }
+            }
+            SourceStorage::GeoJson { last_used, .. } => {
+                for (&id, &clock) in last_used.borrow().iter() {
+                    if clock < keep_since {
+                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::GeoJson(id) });
+                    }
+                }
+            }
+            SourceStorage::Raster { tiled } | SourceStorage::RasterDem { tiled, .. } => {
+                for (&id, &clock) in tiled.last_used.borrow().iter() {
+                    if clock < keep_since {
+                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Data(id) });
+                    }
+                }
+            }
+            SourceStorage::None => {}
+        }
+    }
+
+    /// Evict a single entry chosen by global byte-budget LRU, returning approximate bytes freed.
+    pub(crate) fn evict_entry(&mut self, entry: EvictEntry) -> usize {
+        match (&mut self.storage, entry) {
+            (SourceStorage::Vector { tiled, vector, slice_last_used, .. }, EvictEntry::Data(id)) => {
+                if tiled.last_used.get_mut().remove(&id).is_none() {
+                    return 0;
+                }
+                let mut freed = tile_cache_entry_bytes(tiled, id);
+                tiled.tiles.remove(&id);
+                tiled.other_density.remove(&id);
+                tiled.stale_tiles.remove(&id);
+                slice_last_used.get_mut().retain(|(data, _), _| *data != id);
+                vector.vector_layers.get_mut().retain(|&(data, _, _), layers| {
+                    if data == id {
+                        freed += layers.bytes();
+                    }
+                    data != id
+                });
+                vector.buckets.get_mut().retain(|&(data, _, _), buckets| {
+                    if data == id {
+                        freed += buckets_bytes(buckets);
+                        #[cfg(test)]
+                        cache_profile::record(|c| c.bucket_evictions += buckets.borrow().len());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += 1);
+                freed
+            }
+            (SourceStorage::Vector { vector, slice_last_used, .. }, EvictEntry::Slice(data, tile)) => {
+                if slice_last_used.get_mut().remove(&(data, tile)).is_none() {
+                    return 0;
+                }
+                let mut freed = 0;
+                vector.vector_layers.get_mut().retain(|&(d, t, _), layers| {
+                    if d == data && t == tile {
+                        freed += layers.bytes();
+                        return false;
+                    }
+                    true
+                });
+                vector.buckets.get_mut().retain(|&(d, t, _), buckets| {
+                    if d == data && t == tile {
+                        freed += buckets_bytes(buckets);
+                        #[cfg(test)]
+                        cache_profile::record(|c| c.bucket_evictions += buckets.borrow().len());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                freed
+            }
+            (SourceStorage::GeoJson { last_used, vector, geojson_tile_rows }, EvictEntry::GeoJson(id)) => {
+                if last_used.get_mut().remove(&id).is_none() {
+                    return 0;
+                }
+                let mut freed = 0;
+                vector.vector_layers.get_mut().retain(|&(data, _, _), layers| {
+                    if data == id {
+                        freed += layers.bytes();
+                    }
+                    data != id
+                });
+                if let Some(rows) = geojson_tile_rows.get_mut().remove(&id) {
+                    freed += crate::vec_bytes(&rows);
+                }
+                vector.buckets.get_mut().retain(|&(data, _, _), buckets| {
+                    if data == id {
+                        freed += buckets_bytes(buckets);
+                        #[cfg(test)]
+                        cache_profile::record(|c| c.bucket_evictions += buckets.borrow().len());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += 1);
+                freed
+            }
+            (SourceStorage::Raster { tiled }, EvictEntry::Data(id)) => {
+                if tiled.last_used.get_mut().remove(&id).is_none() {
+                    return 0;
+                }
+                let freed = tile_cache_entry_bytes(tiled, id);
+                tiled.tiles.remove(&id);
+                tiled.other_density.remove(&id);
+                tiled.stale_tiles.remove(&id);
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += 1);
+                freed
+            }
+            (SourceStorage::RasterDem { tiled, dem_tiles, .. }, EvictEntry::Data(id)) => {
+                if tiled.last_used.get_mut().remove(&id).is_none() {
+                    return 0;
+                }
+                let mut freed = tile_cache_entry_bytes(tiled, id);
+                tiled.tiles.remove(&id);
+                tiled.other_density.remove(&id);
+                tiled.stale_tiles.remove(&id);
+                dem_tiles.get_mut().retain(|_, ((data, neighbors, _, _), dt)| {
+                    if *data == id || neighbors.iter().flatten().any(|&n| n == id) {
+                        freed += dt.bytes();
+                        false
+                    } else {
+                        true
+                    }
+                });
+                #[cfg(test)]
+                cache_profile::record(|c| c.tile_evictions += 1);
+                freed
+            }
+            _ => 0,
+        }
+    }
+}
+
 pub(crate) const MAX_CACHED_TILES: usize = 8;
 
 pub(crate) fn evict_old<K: Copy + Ord + std::hash::Hash>(
@@ -1020,10 +1306,13 @@ mod tests {
         let SourceStorage::Vector { tiled, vector, slice_last_used, .. } = &mut src.storage else {
             panic!("expected Vector storage");
         };
-        tiled.tiles.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
-        tiled.other_density.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
+        tiled.tiles.insert(data, Some(TileData::Vector(Arc::default())));
+        tiled.other_density.insert(data, Some(TileData::Vector(Arc::default())));
         tiled.stale_tiles.insert(data);
-        vector.vector_layers.get_mut().insert((data, child, false), VectorLayers::Ready(Arc::new(Vec::new())));
+        vector
+            .vector_layers
+            .get_mut()
+            .insert((data, child, PointBuffer::Geometry), VectorLayers::Ready(Arc::default()));
         vector.buckets.get_mut().insert((data, child, child.z), Rc::new(std::cell::RefCell::new(HashMap::default())));
         stamp(tiled.last_used.get_mut(), data, clock);
         stamp(slice_last_used.get_mut(), (data, child), clock);
@@ -1041,8 +1330,8 @@ mod tests {
 
         src.invalidate_tile_derived(a);
         assert!(src.tiles().unwrap().contains_key(&a) && src.tiles().unwrap().contains_key(&b));
-        assert!(!src.vector_layers().unwrap().borrow().contains_key(&(a, a_child, false)));
-        assert!(src.vector_layers().unwrap().borrow().contains_key(&(b, b_child, false)));
+        assert!(!src.vector_layers().unwrap().borrow().contains_key(&(a, a_child, PointBuffer::Geometry)));
+        assert!(src.vector_layers().unwrap().borrow().contains_key(&(b, b_child, PointBuffer::Geometry)));
         assert!(!src.slice_last_used().unwrap().borrow().contains_key(&(a, a_child)));
         assert!(src.slice_last_used().unwrap().borrow().contains_key(&(b, b_child)));
         assert!(!src.buckets().unwrap().borrow().contains_key(&(a, a_child, a_child.z)));
@@ -1113,5 +1402,48 @@ mod tests {
             "coordinates": [[0, 1], [1, 1], [1, 0], [0, 0]]
         }));
         assert!(image.tiled().is_none() && image.vector_cache().is_none() && image.last_used().is_none());
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_tiles_across_sources_while_protecting_active_clock() {
+        let style = json!({
+            "version": 8,
+            "sources": {
+                "r1": {"type": "raster", "tiles": ["https://example.test/r1/{z}/{x}/{y}.png"]},
+                "r2": {"type": "raster", "tiles": ["https://example.test/r2/{z}/{x}/{y}.png"]}
+            },
+            "layers": []
+        })
+        .to_string();
+        let mut r = crate::Renderer::new(&style, crate::View::tile(0, 0, 0, 256)).unwrap();
+        let big_tex =
+            || Rc::new(crate::image::Texture::from_premultiplied(64, 64, vec![[255, 0, 0, 255]; 64 * 64], false));
+        // Insert 4 tiles total (well under MAX_CACHED_TILES=8 per source), 16 KiB each = 64 KiB.
+        let ids = [
+            ("r1", TileId { z: 2, x: 0, y: 0 }, 1u64),
+            ("r2", TileId { z: 2, x: 1, y: 0 }, 2u64),
+            ("r1", TileId { z: 2, x: 2, y: 0 }, 3u64),
+            ("r2", TileId { z: 2, x: 3, y: 0 }, 5u64), // active (>= keep_since = 5)
+        ];
+        for (name, id, clock) in ids {
+            let tiled = r.sources.get_mut(name).unwrap().tiled_mut().unwrap();
+            tiled.tiles.insert(id, Some(TileData::Raster(big_tex())));
+            tiled.last_used.get_mut().insert(id, clock);
+        }
+        assert_eq!(r.sources.values().map(Source::cached_bytes).sum::<usize>(), 4 * 16 * 1024);
+
+        // Budget of 32 KiB should evict clock 1 (r1) and clock 2 (r2), keeping clock 3 (r1) and 5 (r2).
+        r.evict_over_budget(5, 32 * 1024);
+        assert_eq!(r.sources.values().map(Source::cached_bytes).sum::<usize>(), 2 * 16 * 1024);
+        assert!(!r.sources["r1"].tiled().unwrap().tiles.contains_key(&ids[0].1));
+        assert!(!r.sources["r2"].tiled().unwrap().tiles.contains_key(&ids[1].1));
+        assert!(r.sources["r1"].tiled().unwrap().tiles.contains_key(&ids[2].1));
+        assert!(r.sources["r2"].tiled().unwrap().tiles.contains_key(&ids[3].1));
+
+        // Even with a 0-byte budget, tiles at or newer than keep_since=5 are never evicted.
+        r.evict_over_budget(5, 0);
+        assert!(!r.sources["r1"].tiled().unwrap().tiles.contains_key(&ids[2].1));
+        assert!(r.sources["r2"].tiled().unwrap().tiles.contains_key(&ids[3].1));
+        assert_eq!(r.sources.values().map(Source::cached_bytes).sum::<usize>(), 16 * 1024);
     }
 }

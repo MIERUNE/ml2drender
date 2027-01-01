@@ -13,7 +13,7 @@ pub fn for_each_pixel(w: usize, h: usize, p: [[f64; 2]; 3], mut f: impl FnMut(us
         for x in x0..x1 {
             let cx = x as f64 + 0.5;
             let mut wts = [0.0; 3];
-            for (i, (a, dx, dy, sign, _)) in setup.edges.iter().enumerate() {
+            for (i, (a, dx, dy, _, sign, _)) in setup.edges.iter().enumerate() {
                 wts[i] = sign * (dx * (cy - a[1]) - dy * (cx - a[0])) / setup.area;
             }
             if setup.flip {
@@ -31,8 +31,8 @@ pub fn for_each_run(w: usize, h: usize, p: [[f64; 2]; 3], f: impl FnMut(usize, u
     }
 }
 
-/// An edge from its lexicographically smaller endpoint: (base, dx, dy, sign, include).
-type Edge = ([f64; 2], f64, f64, f64, bool);
+/// An edge from its lexicographically smaller endpoint: (base, dx, dy, inv_dy, sign, include).
+type Edge = ([f64; 2], f64, f64, f64, f64, bool);
 
 /// A positively oriented triangle's (or, with `E = 4`, convex quad's) edge functions and pixel bounds.
 pub(in crate::render) struct Setup<const E: usize = 3> {
@@ -49,21 +49,35 @@ pub(in crate::render) struct Setup<const E: usize = 3> {
 
 /// The first center on or to the right of a non-horizontal edge, clipped
 /// to lo..hi. Use the same two products and base point as the edge test.
-/// The intersection only supplies a guess, checked on both sides in case
+/// The reciprocal intersection only supplies a guess, checked on both sides in case
 /// of rounding or cancellation near a pixel center.
 #[inline]
-pub(crate) fn edge_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
+fn edge_cut_inv(lo: i64, hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> i64 {
+    (cut_at(lo, hi, x, dy, inv_dy, y_term) as i64).clamp(lo, hi)
+}
+
+/// Return an integral cut, possibly outside the span. The caller clips it.
+/// Only the fallback search needs bounds.
+#[inline(always)]
+fn cut_at(lo: i64, hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> f64 {
     let y_term = if dy < 0.0 { -y_term } else { y_term };
-    let dy = dy.abs();
-    let before = |i: i64| dy * (i as f64 + 0.5 - x) < y_term;
-    let hint = ((x + y_term / dy - 0.5).ceil() as i64).clamp(lo, hi);
-    if hint > lo && !before(hint - 1) {
-        hi = hint - 1;
-    } else if hint < hi && before(hint) {
-        lo = hint + 1;
-    } else {
+    cut_at_pos(lo, hi, x, dy.abs(), inv_dy, y_term)
+}
+
+#[inline(always)]
+fn cut_at_pos(lo: i64, hi: i64, x: f64, dy: f64, inv_dy: f64, y_term: f64) -> f64 {
+    let hint = (x + y_term * inv_dy - 0.5).ceil();
+    // Check both centers before converting the intersection to a pixel index.
+    // This avoids converting the clamped index back to f64 for each neighbor.
+    if dy * (hint - 0.5 - x) < y_term && !(dy * (hint + 0.5 - x) < y_term) {
         return hint;
     }
+    search_cut(lo, hi, x, dy, y_term) as f64
+}
+
+#[cold]
+fn search_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
+    let before = |i: i64| dy * (i as f64 + 0.5 - x) < y_term;
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         if before(mid) {
@@ -73,6 +87,12 @@ pub(crate) fn edge_cut(mut lo: i64, mut hi: i64, x: f64, dy: f64, y_term: f64) -
         }
     }
     lo
+}
+
+/// The first center on or to the right of a non-horizontal edge, clipped to lo..hi.
+#[inline]
+pub(crate) fn edge_cut(lo: i64, hi: i64, x: f64, dy: f64, y_term: f64) -> i64 {
+    edge_cut_inv(lo, hi, x, dy, 1.0 / dy.abs(), y_term)
 }
 
 impl Setup {
@@ -130,7 +150,8 @@ fn edge_of(a: [f64; 2], b: [f64; 2]) -> Edge {
     let include = dy < 0.0 || (dy == 0.0 && dx < 0.0);
     let flip = (b[0], b[1]) < (a[0], a[1]);
     let (base, ddx, ddy) = if flip { (b, -dx, -dy) } else { (a, dx, dy) };
-    (base, ddx, ddy, if flip { -1.0 } else { 1.0 }, include)
+    let inv_dy = if ddy == 0.0 { 0.0 } else { 1.0 / ddy.abs() };
+    (base, ddx, ddy, inv_dy, if flip { -1.0 } else { 1.0 }, include)
 }
 
 /// Where edge `e` (of a positively oriented triangle) splits row `y`'s pixels `lo..hi`: returns
@@ -138,13 +159,13 @@ fn edge_of(a: [f64; 2], b: [f64; 2]) -> Edge {
 /// `lo..cut`. The same test as `Setup::runs`, for finite coordinates.
 #[inline(always)]
 fn edge_split(e: &Edge, y: usize, lo: usize, hi: usize) -> (usize, bool) {
-    let &(a, dx, dy, sign, include) = e;
+    let &(a, dx, dy, inv_dy, sign, include) = e;
     let y_term = dx * (y as f64 + 0.5 - a[1]);
     if dy == 0.0 {
         let v = sign * y_term;
         return (lo, !(v < 0.0 || (v == 0.0 && !include)));
     }
-    (edge_cut(lo as i64, hi as i64, a[0], dy, y_term) as usize, include)
+    (edge_cut_inv(lo as i64, hi as i64, a[0], dy, inv_dy, y_term) as usize, include)
 }
 
 impl Setup<4> {
@@ -183,11 +204,7 @@ impl Setup<4> {
 impl<const E: usize> Setup<E> {
     /// Calls `f(y, x0, x1)` for each run `x0..x1` of covered pixels in row `y`.
     pub(in crate::render) fn runs(&self, mut f: impl FnMut(usize, usize, usize)) {
-        #[cfg(any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        ))]
+        #[cfg(simd)]
         if self.x1 - self.x0 < 8 {
             // Row by row, the runs of consecutive pixels inside all three edges, from the left.
             let mut masks = [0u8; narrow::ROWS];
@@ -208,14 +225,15 @@ impl<const E: usize> Setup<E> {
             }
             return;
         }
-        let (x0, x1) = (self.x0, self.x1 + 1);
+        // Keep the span in integral f64 columns until all edges have clipped it.
+        let (x0, x1) = (self.x0 as f64, (self.x1 + 1) as f64);
         'rows: for y in self.y0..=self.y1 {
             let cy = y as f64 + 0.5;
             let (mut row_x0, mut row_x1) = (x0, x1);
             // Both left (inclusive) and right (exclusive) edges cut the row
             // at the first pixel center on or to the right of the edge.
             let mut exact = true;
-            for (&(a, dx, dy, sign, include), &[lo, hi]) in self.edges.iter().zip(&self.spans) {
+            for (&(a, dx, dy, inv_dy, sign, include), &[lo, hi]) in self.edges.iter().zip(&self.spans) {
                 // A convex polygon's row is bounded by the edges that cross it: the others'
                 // lines pass outside it.
                 if dy != 0.0 && (cy < lo || cy > hi) {
@@ -234,10 +252,12 @@ impl<const E: usize> Setup<E> {
                     }
                     continue;
                 }
-                let cut = edge_cut(row_x0, row_x1, a[0], dy, y_term);
+                let cut = cut_at(self.x0, self.x1 + 1, a[0], dy, inv_dy, y_term);
                 if include {
-                    row_x0 = cut;
-                } else {
+                    if row_x0 < cut {
+                        row_x0 = cut;
+                    }
+                } else if row_x1 > cut {
                     row_x1 = cut;
                 }
                 if row_x0 >= row_x1 {
@@ -249,9 +269,9 @@ impl<const E: usize> Setup<E> {
                 continue;
             }
             let mut run: Option<i64> = None;
-            for x in row_x0..row_x1 {
+            for x in row_x0 as i64..row_x1 as i64 {
                 let cx = x as f64 + 0.5;
-                let inside = self.edges.iter().all(|(a, dx, dy, sign, include)| {
+                let inside = self.edges.iter().all(|(a, dx, dy, _, sign, include)| {
                     let e = sign * (dx * (cy - a[1]) - dy * (cx - a[0]));
                     !(e < 0.0 || (e == 0.0 && !include))
                 });
@@ -271,16 +291,382 @@ impl<const E: usize> Setup<E> {
     }
 }
 
+#[cfg(any(test, feature = "cpu-extrusion"))]
+impl<const E: usize> Setup<E> {
+    /// Banded variant of `runs` for tall convex triangles/quads (such as 3x supersampled roofs):
+    /// splits `y0..=y1` at edge endpoints so interior bands evaluate only one left and one right
+    /// edge per row without per-row edge loops, span checks, or sign branches.
+    pub(in crate::render) fn runs_banded(&self, mut f: impl FnMut(usize, usize, usize)) {
+        #[cfg(simd)]
+        if self.x1 - self.x0 < 8 {
+            self.runs_dyn(&mut f);
+            return;
+        }
+        let (x0, x1) = (self.x0 as f64, (self.x1 + 1) as f64);
+        if (E == 3 || E == 4)
+            && self.y1 - self.y0 >= 4
+            && let Some(bands) = self.compute_bands()
+        {
+            let ix0 = self.x0;
+            let ix1 = self.x1 + 1;
+            for b in &bands.items[..bands.len] {
+                match *b {
+                    Band::Single(y) => self.run_row_dyn(y, x0, x1, &mut f),
+                    Band::Pair { start, end, lx, ly, ldx, ldy, linv, rx, ry, rdx, rdy, rinv } => {
+                        for y in start..end {
+                            let cy = y as f64 + 0.5;
+                            let lcut = cut_at_pos(ix0, ix1, lx, ldy, linv, ldx * (cy - ly));
+                            let rcut = cut_at_pos(ix0, ix1, rx, rdy, rinv, rdx * (cy - ry));
+                            let rx0 = if x0 < lcut { lcut } else { x0 };
+                            let rx1 = if x1 > rcut { rcut } else { x1 };
+                            if rx0 < rx1 {
+                                f(y as usize, rx0 as usize, rx1 as usize);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        self.runs_dyn(&mut f);
+    }
+
+    #[inline(never)]
+    pub(in crate::render) fn runs_dyn(&self, f: &mut dyn FnMut(usize, usize, usize)) {
+        self.runs(f);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_row_dyn(&self, y: i64, x0: f64, x1: f64, f: &mut dyn FnMut(usize, usize, usize)) {
+        let cy = y as f64 + 0.5;
+        let (mut row_x0, mut row_x1) = (x0, x1);
+        let mut exact = true;
+        for (&(a, dx, dy, inv_dy, sign, include), &[lo, hi]) in self.edges.iter().zip(&self.spans) {
+            if dy != 0.0 && (cy < lo || cy > hi) {
+                continue;
+            }
+            let y_term = dx * (cy - a[1]);
+            if !y_term.is_finite() || !dy.is_finite() {
+                exact = false;
+                continue;
+            }
+            if dy == 0.0 {
+                let e = sign * y_term;
+                if e < 0.0 || (e == 0.0 && !include) {
+                    return;
+                }
+                continue;
+            }
+            let cut = cut_at(self.x0, self.x1 + 1, a[0], dy, inv_dy, y_term);
+            if include {
+                if row_x0 < cut {
+                    row_x0 = cut;
+                }
+            } else if row_x1 > cut {
+                row_x1 = cut;
+            }
+            if row_x0 >= row_x1 {
+                return;
+            }
+        }
+        if exact {
+            f(y as usize, row_x0 as usize, row_x1 as usize);
+            return;
+        }
+        let mut run: Option<i64> = None;
+        for x in row_x0 as i64..row_x1 as i64 {
+            let cx = x as f64 + 0.5;
+            let inside = self.edges.iter().all(|(a, dx, dy, _, sign, include)| {
+                let e = sign * (dx * (cy - a[1]) - dy * (cx - a[0]));
+                !(e < 0.0 || (e == 0.0 && !include))
+            });
+            match (inside, run) {
+                (true, None) => run = Some(x),
+                (false, Some(r)) => {
+                    f(y as usize, r as usize, x as usize);
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(r) = run {
+            f(y as usize, r as usize, row_x1 as usize);
+        }
+    }
+
+    #[inline(never)]
+    fn compute_bands(&self) -> Option<Bands> {
+        if !self.edges.iter().all(|e| e.1.is_finite() && e.2.is_finite()) {
+            return None;
+        }
+        let mut y_lo = self.y0;
+        let mut y_hi = self.y1;
+        for &(a, dx, dy, _, sign, include) in &self.edges {
+            if dy == 0.0 {
+                let e_lo = sign * (dx * (y_lo as f64 + 0.5 - a[1]));
+                if !e_lo.is_finite() {
+                    return None;
+                }
+                if e_lo < 0.0 || (e_lo == 0.0 && !include) {
+                    y_lo += 1;
+                    if y_lo > y_hi {
+                        return Some(Bands::empty());
+                    }
+                    let e_next = sign * (dx * (y_lo as f64 + 0.5 - a[1]));
+                    if e_next < 0.0 || (e_next == 0.0 && !include) {
+                        return Some(Bands::empty());
+                    }
+                }
+                let e_hi = sign * (dx * (y_hi as f64 + 0.5 - a[1]));
+                if !e_hi.is_finite() {
+                    return None;
+                }
+                if e_hi < 0.0 || (e_hi == 0.0 && !include) {
+                    y_hi -= 1;
+                    if y_lo > y_hi {
+                        return Some(Bands::empty());
+                    }
+                    let e_prev = sign * (dx * (y_hi as f64 + 0.5 - a[1]));
+                    if e_prev < 0.0 || (e_prev == 0.0 && !include) {
+                        return Some(Bands::empty());
+                    }
+                }
+            }
+        }
+
+        let cy_lo = y_lo as f64 + 0.5;
+        let cy_hi = y_hi as f64 + 0.5;
+        let mut splits = [0.0f64; 4];
+        let mut n_splits = 0usize;
+        for (&(_, _, dy, _, _, _), &[lo, hi]) in self.edges.iter().zip(&self.spans) {
+            if dy == 0.0 {
+                continue;
+            }
+            for vy in [lo, hi] {
+                if vy >= cy_lo && vy <= cy_hi && !splits[..n_splits].contains(&vy) {
+                    splits[n_splits] = vy;
+                    n_splits += 1;
+                }
+            }
+        }
+        for i in 1..n_splits {
+            let v = splits[i];
+            let mut j = i;
+            while j > 0 && splits[j - 1] > v {
+                splits[j] = splits[j - 1];
+                j -= 1;
+            }
+            splits[j] = v;
+        }
+
+        let make_pair = |start: i64, end: i64| -> Option<Band> {
+            let mid_cy = start as f64 + 0.5;
+            let mut left: Option<Edge> = None;
+            let mut right: Option<Edge> = None;
+            for (&e, &[lo, hi]) in self.edges.iter().zip(&self.spans) {
+                if e.2 == 0.0 || mid_cy < lo || mid_cy > hi {
+                    continue;
+                }
+                if e.5 {
+                    if left.is_some() {
+                        return None;
+                    }
+                    left = Some(e);
+                } else {
+                    if right.is_some() {
+                        return None;
+                    }
+                    right = Some(e);
+                }
+            }
+            let (l, r) = (left?, right?);
+            let (lx, ly, ldx, ldy, linv) =
+                if l.2 < 0.0 { (l.0[0], l.0[1], -l.1, -l.2, l.3) } else { (l.0[0], l.0[1], l.1, l.2, l.3) };
+            let (rx, ry, rdx, rdy, rinv) =
+                if r.2 < 0.0 { (r.0[0], r.0[1], -r.1, -r.2, r.3) } else { (r.0[0], r.0[1], r.1, r.2, r.3) };
+            let cy0 = start as f64 + 0.5;
+            let cy1 = (end - 1) as f64 + 0.5;
+            if !(ldx * (cy0 - ly)).is_finite()
+                || !(ldx * (cy1 - ly)).is_finite()
+                || !(rdx * (cy0 - ry)).is_finite()
+                || !(rdx * (cy1 - ry)).is_finite()
+            {
+                return None;
+            }
+            Some(Band::Pair { start, end, lx, ly, ldx, ldy, linv, rx, ry, rdx, rdy, rinv })
+        };
+
+        let mut out = Bands::empty();
+        let mut cur = y_lo;
+        let end_all = y_hi + 1;
+        for &sy in &splits[..n_splits] {
+            let band_end = ((sy - 0.5).ceil() as i64).clamp(cur, end_all);
+            if cur < band_end {
+                if !out.push(make_pair(cur, band_end)?) {
+                    return None;
+                }
+                cur = band_end;
+            }
+            if cur < end_all && cur as f64 + 0.5 == sy {
+                if !out.push(Band::Single(cur)) {
+                    return None;
+                }
+                cur += 1;
+            }
+        }
+        if cur < end_all && !out.push(make_pair(cur, end_all)?) {
+            return None;
+        }
+        Some(out)
+    }
+}
+
+#[cfg(any(test, feature = "cpu-extrusion"))]
+#[derive(Clone, Copy)]
+enum Band {
+    Single(i64),
+    Pair {
+        start: i64,
+        end: i64,
+        lx: f64,
+        ly: f64,
+        ldx: f64,
+        ldy: f64,
+        linv: f64,
+        rx: f64,
+        ry: f64,
+        rdx: f64,
+        rdy: f64,
+        rinv: f64,
+    },
+}
+
+#[cfg(any(test, feature = "cpu-extrusion"))]
+struct Bands {
+    items: [Band; 9],
+    len: usize,
+}
+
+#[cfg(any(test, feature = "cpu-extrusion"))]
+impl Bands {
+    fn empty() -> Self {
+        Self { items: [Band::Single(0); 9], len: 0 }
+    }
+
+    fn push(&mut self, b: Band) -> bool {
+        if self.len >= self.items.len() {
+            return false;
+        }
+        self.items[self.len] = b;
+        self.len += 1;
+        true
+    }
+}
+
 /// Row-by-row coverage of a whole polygon from the outline of its triangles.
 #[derive(Default)]
 pub struct Scan {
-    /// (first row, last row, base, dx, dy, winding)
-    edges: Vec<(i64, i64, [f64; 2], f64, f64, i32)>,
-    active: Vec<usize>,
-    cuts: Vec<(i64, i32)>,
+    /// (first row, last row, base, dx, dy, inv_dy, winding)
+    edges: Vec<(i64, i64, [f64; 2], f64, f64, f64, i32)>,
+    /// Pixel column in the high bits, positive winding in the low bit.
+    cuts: Vec<u32>,
+}
+
+const SCAN_LIMIT: f64 = (1 << 20) as f64;
+
+/// At integer zoom a Mercator tile often has a common subpixel translation
+/// from the latitude round trip. Even a vertex almost on a pixel center is
+/// safe when both products in every triangle edge test are exact.
+///
+/// Coordinates below 2^20 with at most 32 fractional bits subtract exactly.
+/// On a translated 1/16-pixel grid each edge delta has at most 4 fractional
+/// bits. Its product with a center offset inside the polygon bounds thus has
+/// at most 36 fractional bits and magnitude at most width * height. Keep it
+/// within the 53 bits of an f64 significand. Never snap a vertex to the grid.
+fn exact_edge_products(points: &[[f64; 2]]) -> bool {
+    const SCALE: f64 = (1u64 << 32) as f64;
+    const GRID: f64 = 16.0; // 8192 tile units per 512 pixels
+    const MAX_AREA: f64 = (1u64 << f64::MANTISSA_DIGITS) as f64 / (SCALE * GRID);
+    let [x0, y0] = points[0];
+    let (mut left, mut right, mut top, mut bottom) = (x0, x0, y0, y0);
+    let fits = |v: f64, origin: f64| {
+        v.abs() < SCAN_LIMIT && (v * SCALE).fract() == 0.0 && ((v - origin) * GRID).fract() == 0.0
+    };
+    for &[x, y] in points {
+        if !fits(x, x0) || !fits(y, y0) {
+            return false;
+        }
+        left = left.min(x);
+        right = right.max(x);
+        top = top.min(y);
+        bottom = bottom.max(y);
+    }
+    (right - left) * (bottom - top) <= MAX_AREA
 }
 
 impl Scan {
+    // A directed quad whose opposite vertices are top and bottom is two
+    // monotone chains. Each chain changes edge at most once. Keep the same
+    // pixel-center tests as the general sweep, even when the chains cross.
+    #[inline]
+    fn quad(
+        clip: [usize; 4],
+        p: &[[f64; 2]],
+        outline: &[[u32; 2]],
+        f: &mut impl FnMut(usize, usize, usize, usize),
+    ) -> bool {
+        let [a, b, c, d, ..] = p else { return false };
+        // convex_ring_outline emits either orientation in vertex order.
+        let (b, d) = match outline {
+            [[0, 1], [1, 2], [2, 3], [3, 0]] => (b, d),
+            [[1, 0], [2, 1], [3, 2], [0, 3]] => (d, b),
+            _ => return false,
+        };
+        // Rotate the directed cycle so that a and c bound both middle vertices in y.
+        let (a, b, c, d) = if a[1] <= c[1] { (a, b, c, d) } else { (c, d, a, b) };
+        let (a, b, c, d) = if b[1] <= a[1] && d[1] >= c[1] {
+            (b, c, d, a)
+        } else if d[1] <= a[1] && b[1] >= c[1] {
+            (d, a, b, c)
+        } else if (a[1]..=c[1]).contains(&b[1]) && (a[1]..=c[1]).contains(&d[1]) {
+            (a, b, c, d)
+        } else {
+            return false;
+        };
+        let [lo, top, hi, bottom] = clip.map(|x| x as i64);
+        let row = |p: &[f64; 2]| ((p[1] - 0.5).floor() as i64 + 1).max(top).min(bottom);
+        let mut y = row(a);
+        let end = row(c);
+        if y >= end {
+            return true;
+        }
+        let (r, l) = (row(b), row(d));
+        let mut left = edge_of(*d, *a);
+        let mut right = edge_of(*a, *b);
+        loop {
+            if y == l {
+                left = edge_of(*c, *d);
+            }
+            if y == r {
+                right = edge_of(*b, *c);
+            }
+            let stop = (if y < l { l } else { end }).min(if y < r { r } else { end });
+            while y < stop {
+                let cy = y as f64 + 0.5;
+                let x0 = edge_cut_inv(lo, hi, left.0[0], left.2, left.3, left.1 * (cy - left.0[1]));
+                let x1 = edge_cut_inv(lo, hi, right.0[0], right.2, right.3, right.1 * (cy - right.0[1]));
+                if x0 < x1 {
+                    f(y as usize, x0 as usize, x1 as usize, 1);
+                }
+                y += 1;
+            }
+            if y == end {
+                return true;
+            }
+        }
+    }
+
     /// Calls `f(y, x0, x1, count)` for the pixels of each row that the triangles behind `outline` cover:
     /// `Setup::runs` of each of them, with the number of covering triangles. `outline` is
     /// `triangle_outline` of triangles with corners `p`, which wind around their interior
@@ -290,8 +676,8 @@ impl Scan {
     /// share decide nothing: the two triangles of one get exactly negated values. A triangle
     /// also tests the lines of its edges beyond their ends, which only matters, through rounding,
     /// for a pixel center next to a corner. Returns false, having called nothing, if a corner is
-    /// that close to a center without being on it (where the tests are exact), or too far away
-    /// for this bound on the rounding to hold: draw the triangles then.
+    /// that close to a center without an exact edge test, or too far away for this bound on the
+    /// rounding to hold. The caller then draws the triangles.
     pub fn runs(
         &mut self,
         clip: [usize; 4],
@@ -299,17 +685,27 @@ impl Scan {
         outline: &[[u32; 2]],
         mut f: impl FnMut(usize, usize, usize, usize),
     ) -> bool {
-        const LIMIT: f64 = (1 << 20) as f64;
         const NEAR: f64 = 1e-6;
         for q in p {
             // Not NaN either.
-            if !(q[0].abs() < LIMIT && q[1].abs() < LIMIT) {
+            if !(q[0].abs() < SCAN_LIMIT && q[1].abs() < SCAN_LIMIT) {
                 return false;
             }
             let (dx, dy) = ((q[0] - q[0].floor() - 0.5).abs(), (q[1] - q[1].floor() - 0.5).abs());
             if dx < NEAR && dy < NEAR && (dx != 0.0 || dy != 0.0) {
-                return false;
+                if !exact_edge_products(p) {
+                    return false;
+                }
+                break;
             }
+        }
+        if outline.len() == 4 && Self::quad(clip, p, outline, &mut f) {
+            return true;
+        }
+        // All vertices are inside SCAN_LIMIT, so even the rightmost
+        // clipped cut fits alongside its winding in one u32.
+        if clip[0] >= SCAN_LIMIT as usize {
+            return true;
         }
         self.edges.clear();
         let (lo, hi) = (clip[0] as i64, clip[2] as i64);
@@ -331,37 +727,48 @@ impl Scan {
             }
             // As `Setup::new`: from the lexicographically smaller end.
             let (base, other) = if (b[0], b[1]) < (a[0], a[1]) { (b, a) } else { (a, b) };
-            self.edges.push((y0, y1, base, other[0] - base[0], other[1] - base[1], winding));
+            let dy = other[1] - base[1];
+            self.edges.push((y0, y1, base, other[0] - base[0], dy, 1.0 / dy.abs(), winding));
         }
         self.edges.sort_unstable_by_key(|e| e.0);
-        self.active.clear();
-        let mut next = 0;
+        // In the sorted buffer, edges before first have expired and those
+        // from next onwards have yet to start. Group all active edges in between.
+        let (mut first, mut next) = (0, 0);
         let Some(mut y) = self.edges.first().map(|e| e.0) else { return true };
         loop {
+            let mut end = i64::MAX;
+            let previous_active = first..next;
+            for i in previous_active {
+                if self.edges[i].1 < y {
+                    self.edges.swap(first, i);
+                    first += 1;
+                } else {
+                    end = end.min(self.edges[i].1 + 1);
+                }
+            }
+            if first == next {
+                let Some(edge) = self.edges.get(next) else { return true };
+                y = edge.0;
+            }
             while next < self.edges.len() && self.edges[next].0 <= y {
-                self.active.push(next);
+                end = end.min(self.edges[next].1 + 1);
                 next += 1;
             }
-            let edges = &self.edges;
-            self.active.retain(|&i| edges[i].1 >= y);
-            if self.active.is_empty() {
-                match edges.get(next) {
-                    Some(e) => y = e.0,
-                    None => return true,
-                }
-                continue;
+            // The set stays fixed until an edge starts or ends. Its cuts
+            // can still change order on every row.
+            if let Some(edge) = self.edges.get(next) {
+                end = end.min(edge.0);
             }
-            // A pair of opposite edges bounds at most one run. Keep it until
-            // an edge ends or the next one starts, even if the two cross.
-            if let &[a, b] = self.active.as_slice()
-                && edges[a].5 != edges[b].5
+            let active = &self.edges[first..next];
+            // A pair of opposite edges bounds at most one run, even if they cross.
+            if let [a, b] = active
+                && a.6 != b.6
             {
-                let (left, right) = if edges[a].5 > 0 { (edges[a], edges[b]) } else { (edges[b], edges[a]) };
-                let end = (left.1.min(right.1) + 1).min(edges.get(next).map_or(i64::MAX, |e| e.0));
+                let (left, right) = if a.6 > 0 { (a, b) } else { (b, a) };
                 while y < end {
                     let cy = y as f64 + 0.5;
-                    let x0 = edge_cut(lo, hi, left.2[0], left.4, left.3 * (cy - left.2[1]));
-                    let x1 = edge_cut(lo, hi, right.2[0], right.4, right.3 * (cy - right.2[1]));
+                    let x0 = edge_cut_inv(lo, hi, left.2[0], left.4, left.5, left.3 * (cy - left.2[1]));
+                    let x1 = edge_cut_inv(lo, hi, right.2[0], right.4, right.5, right.3 * (cy - right.2[1]));
                     if x0 < x1 {
                         f(y as usize, x0 as usize, x1 as usize, 1);
                     }
@@ -369,45 +776,41 @@ impl Scan {
                 }
                 continue;
             }
-            let cy = y as f64 + 0.5;
-            // Few edges cross a row: insert each cut in order.
-            self.cuts.clear();
-            for &i in &self.active {
-                let (_, _, a, dx, dy, winding) = edges[i];
-                let x = edge_cut(lo, hi, a[0], dy, dx * (cy - a[1]));
-                let at = self.cuts.iter().rposition(|c| c.0 <= x).map_or(0, |k| k + 1);
-                self.cuts.insert(at, (x, winding));
-            }
-            // Inside while more left edges than right ones lie to the left. Cuts that rounding
-            // put in the wrong order leave a negative count, which covers nothing, as the
-            // empty run of the triangle between them.
-            let (mut inside, mut previous) = (0, lo);
-            // All triangles were oriented alike before cancelling shared edges.
-            // The positive winding is the number of draws for a translucent fill.
-            for cuts in self.cuts.chunk_by(|a, b| a.0 == b.0) {
-                // Coincident opposite edges do not interrupt the run.
-                let w: i32 = cuts.iter().map(|c| c.1).sum();
-                if w == 0 {
-                    continue;
+            while y < end {
+                let cy = y as f64 + 0.5;
+                self.cuts.clear();
+                self.cuts.extend(active.iter().map(|&(_, _, a, dx, dy, inv_dy, winding)| {
+                    let x = edge_cut_inv(lo, hi, a[0], dy, inv_dy, dx * (cy - a[1]));
+                    (x as u32) << 1 | u32::from(winding > 0)
+                }));
+                self.cuts.sort_unstable();
+                // Inside while more left edges than right ones lie to the left. Cuts that rounding
+                // put in the wrong order leave a negative count, which covers nothing, as the
+                // empty run of the triangle between them.
+                let (mut inside, mut previous) = (0, lo as usize);
+                // All triangles were oriented alike before cancelling shared edges.
+                // The positive winding is the number of draws for a translucent fill.
+                for cuts in self.cuts.chunk_by(|a, b| a >> 1 == b >> 1) {
+                    // Coincident opposite edges do not interrupt the run.
+                    let w: i32 = cuts.iter().map(|c| if c & 1 == 0 { -1 } else { 1 }).sum();
+                    if w == 0 {
+                        continue;
+                    }
+                    let x = (cuts[0] >> 1) as usize;
+                    if inside > 0 && x > previous {
+                        f(y as usize, previous, x, inside as usize);
+                    }
+                    inside += w;
+                    previous = x;
                 }
-                let x = cuts[0].0;
-                if inside > 0 && x > previous {
-                    f(y as usize, previous as usize, x as usize, inside as usize);
-                }
-                inside += w;
-                previous = x;
+                y += 1;
             }
-            y += 1;
         }
     }
 }
 
 /// `Setup::runs` of triangles up to 8 pixels wide, a pair of pixels at a time.
-#[cfg(any(
-    all(target_arch = "wasm32", target_feature = "simd128"),
-    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-    target_arch = "x86_64"
-))]
+#[cfg(simd)]
 mod narrow {
     use super::Setup;
 
@@ -453,7 +856,7 @@ mod narrow {
             });
             // `sign (row - term)` as `sign row - sign term`: negating is exact, so the edge values
             // are the same (up to the sign of a zero, which the tests below ignore).
-            let terms: [[f64x2<S>; P]; E] = self.edges.map(|(a, _, dy, sign, _)| {
+            let terms: [[f64x2<S>; P]; E] = self.edges.map(|(a, _, dy, _, sign, _)| {
                 let (ax, dy, sign) = (f64x2::splat(simd, a[0]), f64x2::splat(simd, dy), f64x2::splat(simd, sign));
                 centers.map(|cx| sign * (dy * (cx - ax)))
             });
@@ -462,7 +865,7 @@ mod narrow {
                 let cy = (y + i as i64) as f64 + 0.5;
                 // Lane j of pair k: pixel x0 + 2k + j is outside an edge.
                 let mut outside = [simd.splat_mask64x2(false); P];
-                for (&(a, dx, _, sign, include), terms) in self.edges.iter().zip(&terms) {
+                for (&(a, dx, _, _, sign, include), terms) in self.edges.iter().zip(&terms) {
                     let row = f64x2::splat(simd, sign * (dx * (cy - a[1])));
                     for (out, &term) in outside.iter_mut().zip(terms) {
                         let e = row - term;
@@ -626,16 +1029,31 @@ impl<const N: usize> QuadSetup<N> {
     }
 }
 
-/// Fast solid-color 1px AA GL line (`gl.LINES`) for fill outlines: pre-clips to `clip_rect`,
-/// steps `minor` incrementally without per-pixel division, skips `mask` lookups when `mask` is
-/// `None` (rectangle clip), and uses the hoisted SIMD single-pixel blender.
-#[allow(clippy::too_many_arguments)]
+/// Dispatch visibility once per ring, including the closing edge of an open ring.
+pub(in crate::render) fn solid_ring(
+    target: &mut Target,
+    clip: [usize; 4],
+    ring: &[[f64; 2]],
+    open: bool,
+    scroll: [i32; 2],
+    blender: &crate::render::line_segment::Blender,
+    visible: impl Fn(&Target, usize, usize, usize) -> bool,
+) {
+    let mut edge = |a, b| line_solid(target, clip, &visible, a, b, scroll, blender);
+    for &[a, b] in ring.array_windows::<2>() {
+        edge(a, b);
+    }
+    if open {
+        edge(ring[ring.len() - 1], ring[0]);
+    }
+}
+
+/// Solid 1px AA GL line for fill outlines, with one reciprocal per segment.
 #[inline]
-pub(in crate::render) fn line_solid(
+pub(super) fn line_solid(
     t: &mut Target,
     clip_rect: [usize; 4],
-    mask: Option<&Mask>,
-    visible: &impl Fn(usize) -> bool,
+    visible: &impl Fn(&Target, usize, usize, usize) -> bool,
     a: [f64; 2],
     b: [f64; 2],
     scroll: [i32; 2],
@@ -649,41 +1067,73 @@ pub(in crate::render) fn line_solid(
     let (major_a, major_b, minor_a, minor_d) = if x_major { (a[0], b[0], a[1], dy) } else { (a[1], b[1], a[0], dx) };
     let (lo, hi) = if major_a <= major_b { (major_a, major_b) } else { (major_b, major_a) };
     let (maj_lo, maj_hi, min_lo, min_hi) = if x_major {
-        (clip_rect[0] as i64, clip_rect[2] as i64, clip_rect[1] as i64, clip_rect[3] as i64)
+        (clip_rect[0], clip_rect[2], clip_rect[1], clip_rect[3])
     } else {
-        (clip_rect[1] as i64, clip_rect[3] as i64, clip_rect[0] as i64, clip_rect[2] as i64)
+        (clip_rect[1], clip_rect[3], clip_rect[0], clip_rect[2])
     };
-    let start = ((lo - 0.5).ceil() as i64).max(maj_lo);
-    let end = ((hi - 0.5).ceil() as i64).min(maj_hi);
+    let start = ((lo - 0.5).ceil() as usize).max(maj_lo);
+    let end = ((hi - 0.5).ceil() as usize).min(maj_hi);
     if start >= end {
         return;
     }
-    let minor_b = minor_a + minor_d;
-    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
-    if min_m > min_hi as f64 || max_m <= min_lo as f64 {
-        return;
-    }
-    // Do the diamond-exit tie break in the gesture's original coordinates.
-    // Adding the interpolated fraction to a translated coordinate can round
-    // an exact pixel boundary to the other side after an integer pan.
+    // Clip and resolve diamond-exit ties in the gesture's original coordinates.
+    // Adding the integer offset can round an endpoint onto the last included
+    // boundary. Rejecting it in translated coordinates would lose that row.
     let shift = scroll[x_major as usize] as f64;
     let minor_a = minor_a + shift;
-    let inv_dm = 1.0 / (major_b - major_a);
+    let minor_b = minor_a + minor_d;
+    let (min_m, max_m) = if minor_a <= minor_b { (minor_a, minor_b) } else { (minor_b, minor_a) };
+    if min_m > min_hi as f64 + shift || max_m <= min_lo as f64 + shift {
+        return;
+    }
     let w = t.w;
-    let cull = t.cull;
-    let layer = t.layer;
+    if minor_d == 0.0 && (major_b - major_a).abs() > 1e-300 {
+        let boundary = minor_a.ceil();
+        let edge = (boundary - shift) as usize;
+        if edge <= min_lo || edge > min_hi {
+            return;
+        }
+        let j = edge - 1;
+        let d = (boundary - 0.5 - minor_a).abs() as f32;
+        let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
+        let cb = blender.prepare(alpha);
+        if x_major {
+            let row_base = j * w;
+            for i in start..end {
+                let index = row_base + i;
+                if visible(t, index, i, j) {
+                    t.px[index] = cb.blend(t.px[index]);
+                }
+            }
+        } else {
+            let mut index = start * w + j;
+            for i in start..end {
+                if visible(t, index, j, i) {
+                    t.px[index] = cb.blend(t.px[index]);
+                }
+                index += w;
+            }
+        }
+        return;
+    }
+    let inv_dm = 1.0 / (major_b - major_a);
     for i in start..end {
         let cur = minor_a + minor_d * ((i as f64 + 0.5 - major_a) * inv_dm);
-        let j = (cur.ceil() - shift) as i64 - 1;
-        if j < min_lo || j >= min_hi {
+        let boundary = cur.ceil();
+        // The minor index is one less than the boundary. Reject zero
+        // before subtracting, including boundaries clamped from below.
+        let edge = (boundary - shift) as usize;
+        if edge <= min_lo || edge > min_hi {
             continue;
         }
-        let (x, y) = if x_major { (i as usize, j as usize) } else { (j as usize, i as usize) };
+        let j = edge - 1;
+        let (x, y) = if x_major { (i, j) } else { (j, i) };
         let index = y * w + x;
-        if (cull && t.occ[index] > layer) || !visible(index) || mask.is_some_and(|m| !m.get(x, y)) {
+        if !visible(t, index, x, y) {
             continue;
         }
-        let d = (j as f64 + shift + 0.5 - cur).abs() as f32;
+        // The selected pixel spans [boundary - 1, boundary] on the minor axis.
+        let d = (boundary - 0.5 - cur).abs() as f32;
         let alpha = 1.0 - d * d * (3.0 - 2.0 * d);
         t.px[index] = blender.blend(t.px[index], alpha);
     }
@@ -759,4 +1209,60 @@ pub fn varying_gradients<const N: usize>(p: [[f64; 2]; 3], v: [[f32; N]; 3]) -> 
 pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+#[test]
+fn banded_runs_match_general_runs_on_triangles_and_quads() {
+    let clip = [3, 2, 41, 37];
+    let tris = [
+        [[1.0, 1.0], [35.0, 5.5], [12.5, 34.0]],
+        [[5.0, 4.5], [30.0, 4.5], [17.0, 28.5]],
+        [[5.0, 28.5], [30.0, 28.5], [17.0, 4.5]],
+        [[-10.0, 0.25], [50.0, 18.5], [20.0, 45.0]],
+    ];
+    for t in tris {
+        for p in [t, [t[0], t[2], t[1]]] {
+            let Some(setup) = Setup::new(clip, p) else { continue };
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            setup.runs(|y, x0, x1| a.push((y, x0, x1)));
+            setup.runs_banded(|y, x0, x1| b.push((y, x0, x1)));
+            assert_eq!(a, b, "tri {p:?}");
+        }
+    }
+    let quads = [
+        [[6.0, 4.5], [29.0, 4.5], [34.0, 29.5], [4.0, 29.5]],
+        [[14.0, 3.0], [36.5, 14.5], [22.0, 33.5], [2.5, 19.5]],
+        [[-4.0, 1.5], [44.0, 9.5], [38.0, 40.0], [1.0, 32.0]],
+    ];
+    for q in quads {
+        for p in [q, [q[0], q[3], q[2], q[1]]] {
+            let Some(setup) = Setup::quad(clip, p) else { continue };
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            setup.runs(|y, x0, x1| a.push((y, x0, x1)));
+            setup.runs_banded(|y, x0, x1| b.push((y, x0, x1)));
+            assert_eq!(a, b, "quad {p:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clipped_edge_cuts_match_pixel_centers() {
+    // Crossings on either side of a center, outside the clip, or so
+    // far from the origin that adding the quotient loses the fraction.
+    for x in [-1e150, -1e16, -3.25, 0.5, 6.0, 13.5, 1e16, 1e150] {
+        for dy in [f64::from_bits(1), 0.1, 1.0, 7.0, 1e100] {
+            for center in [-0.5, 0.5, 3.5, 8.5, 13.5, 17.5] {
+                let tie = dy * (center - x);
+                for term in [tie.next_down(), tie, tie.next_up()] {
+                    for (lo, hi) in [(0, 17), (3, 14), (8, 9), (8, 8)] {
+                        let expected = (lo..hi).find(|&i| dy * (i as f64 + 0.5 - x) >= term).unwrap_or(hi);
+                        assert_eq!(edge_cut(lo, hi, x, dy, term), expected);
+                        assert_eq!(edge_cut(lo, hi, x, -dy, -term), expected);
+                    }
+                }
+            }
+        }
+    }
 }

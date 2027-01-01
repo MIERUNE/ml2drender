@@ -12,8 +12,12 @@ export function workload(style: string): 'realistic' | 'micro' {
     case 'omt-bright':
     case 'omt-positron':
       return 'realistic';
+    case 'halfCovered':
+    case 'comb':
     case 'fill':
     case 'line':
+    case 'buildings':
+    case 'buildings, shadows and ambient occlusion':
     case 'globe-fill':
     case 'lengths':
     case 'lines':
@@ -39,14 +43,9 @@ export function pairedChanges(base: number[], head: number[]): number[] {
   return head.map((time, i) => time / base[i] - 1);
 }
 
-// A retry replaces the initial timing samples. Only warm, independent draws
-// can repeat inside one timer without changing the workload.
-export function retryRepeats(ratio: number, threshold: number, warm: boolean, medians: number[]): number {
-  if (!(ratio > threshold)) return 0;
-  if (!warm) return 1;
-  // Target 50 ms on the slower variant, even if a coarse clock reported zero.
-  return Math.max(1, Math.round(50 / Math.max(1, ...medians)));
-}
+// CPU clocks can tick in whole milliseconds. Repeat a sample that takes `ms` until it takes about `target` ms,
+// so that one tick stays a small part of it. A coarse clock can also report zero.
+export const repeatsFor = (target: number, ms: number) => Math.max(1, Math.round(target / Math.max(1, ms)));
 
 const percentOf = (ratio: number) => Number((ratio * 100).toFixed(1));
 

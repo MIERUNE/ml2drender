@@ -14,6 +14,7 @@ use std::{
     rc::Rc,
 };
 
+#[derive(Clone)]
 struct Label {
     bucket: Rc<SymbolBucket>,
     index: usize,
@@ -59,12 +60,12 @@ fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
     let mut hash = FxHasher::default();
     let feature = &bucket.features[inst.feature];
     if (inst.text.iter().any(Option::is_some) || inst.vertical_text.is_some())
-        && let Some(text_hash) = feature.text_hash
+        && let Some(text_hash) = feature.text_hash()
     {
         text_hash.hash(&mut hash);
     }
     if inst.icon.or(inst.vertical_icon).is_some() {
-        feature.icon_hash.hash(&mut hash);
+        feature.icon_hash().hash(&mut hash);
     }
     (x.round() as i64, y.round() as i64, hash.finish())
 }
@@ -72,6 +73,7 @@ fn key(bucket: &SymbolBucket, index: usize, scale: f64) -> (i64, i64, u64) {
 // Time is measured in fade durations. GL JS Placement::stillRecent keeps
 // the last placement for one duration while zoom changes. Use the same
 // cadence for fade targets, while still computing current collision boxes.
+#[derive(Clone)]
 struct ZoomPlacement {
     time: f64,
     zoom: f64,
@@ -116,10 +118,14 @@ type DebugPlacements = Vec<Vec<Option<CollisionDebug>>>;
 pub struct Placed {
     pub layers: Vec<(usize, Buckets)>,
     pub leaders: Vec<Option<usize>>,
-    pub placements: Vec<Placements>,
+    /// Shared with what the renderer remembers of its last placement.
+    pub placements: Rc<Vec<Placements>>,
     pub debug: Vec<DebugPlacements>,
     /// Current placement only, shared across stationary fade frames.
     pub queries: Option<Rc<Vec<Vec<QueryBoxes>>>>,
+    /// Of the current placement only, without outgoing labels.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) shown: Rc<Vec<super::placement::Shown>>,
 }
 
 fn compatible_symbol_layout(
@@ -145,6 +151,18 @@ fn compatible_symbol_layout(
 }
 
 impl Fades {
+    /// Cancellation invalidates stationary placement along with the pixels.
+    /// Only the cross-frame history needs to survive a partial draw.
+    pub(crate) fn history(&self) -> Self {
+        Self {
+            last: self.last,
+            zoom_commit: self.zoom_commit.clone(),
+            groups: self.groups.clone(),
+            pending: self.pending,
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn has_history(&self) -> bool {
         self.pending || self.waiting_for_glyphs || !self.groups.is_empty()
     }
@@ -247,12 +265,13 @@ impl Fades {
             if leaders[group].is_none() && self.has_labels(group) {
                 leaders[group] = Some(layers.len());
                 layers.push((index, Vec::new()));
-                placements.push(Vec::new());
+                Rc::make_mut(placements).push(Vec::new());
                 if !debug.is_empty() {
                     debug.push(Vec::new());
                 }
             }
         }
+        let placements = Rc::make_mut(placements);
         for (i, ((layer, buckets), rows)) in layers.iter_mut().zip(placements).enumerate() {
             let group = style.layers[*layer].layout_zoom_group_index();
             let history = self.groups.entry(group).or_default();

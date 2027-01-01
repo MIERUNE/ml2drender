@@ -31,6 +31,8 @@ bool ml2d_renderer_set_projected_view(Ml2dRenderer *r, const uint8_t *projjson, 
 // The source ml2d_renderer_export_tile returns; empty for none. False on error.
 bool ml2d_renderer_set_export_source(Ml2dRenderer *r, const uint8_t *source, size_t len);
 void ml2d_renderer_set_keep_buckets(Ml2dRenderer *r, bool keep);
+// Break labels into lines like GL JS instead of by UAX #14.
+void ml2d_renderer_set_gl_js_line_breaks(Ml2dRenderer *r, bool enabled);
 // Drop tiles and layer buckets, keeping the style, sources, sprites and glyphs; with keep_parent, each source keeps
 // one vector tile sliced for the current view. Call only when no render is in progress.
 void ml2d_renderer_trim_tiles(Ml2dRenderer *r, bool keep_parent);
@@ -73,5 +75,7 @@ bool ml2d_project(const uint8_t *projjson, size_t len, double lng, double lat, d
 
 Ml2dBytes ml2d_encode_png(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height);
 Ml2dBytes ml2d_encode_webp(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height);
+// Lossy color at quality 0-100 with lossless alpha.
+Ml2dBytes ml2d_encode_webp_lossy(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height, uint8_t quality);
 // quality 1-100; flattened over black.
 Ml2dBytes ml2d_encode_jpeg(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height, uint8_t quality);

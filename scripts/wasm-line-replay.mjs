@@ -1,4 +1,5 @@
 // Offline Americana replay.
+import { createWasmMemory } from '../packages/ml2drender/src/wasm-memory.ts';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -57,10 +58,12 @@ const view = (x, y) => [
 ];
 
 function make(file) {
-  const w = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(file))).exports;
+  const module = new WebAssembly.Module(readFileSync(file));
+  const w = new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) }, ml2drender: { word_starts: () => 0 } }).exports;
   const output = () => Buffer.from(w.memory.buffer, w.out_ptr(), w.out_len());
   function input(bytes, fn) {
     const ptr = w.alloc(bytes.length);
+    if (!ptr && bytes.length) throw new RangeError("Cannot allocate Wasm input");
     try {
       new Uint8Array(w.memory.buffer, ptr, bytes.length).set(bytes);
       return fn(ptr, bytes.length);

@@ -1,0 +1,3018 @@
+use super::*;
+use crate::View;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn surface_uploads_batch_sparse_words_and_dense_runs() {
+    let mut gpu = Gpu::default();
+    let mut old = vec![[0; 4]; 960];
+    let mut new = old.clone();
+    for stage in 0..4 {
+        for i in (0..200).step_by(10).chain((400..800).step_by(10)) {
+            match stage {
+                0 if i < 200 => new[i][3] = 1,
+                1 => new[i][2] = 42,
+                2 => new[i] = [2; 4],
+                3 => new[i] = [0; 4],
+                _ => {}
+            }
+        }
+        let mut out = Writer::default();
+        let rows = Arc::new(new.clone());
+        out.update_surface(1, new.len(), &old, &rows, &rows);
+        let creates = if stage == 0 { vec![json!({"mesh":1, "vertices":960*16})] } else { vec![] };
+        let header = json!({"creates":creates, "writes":out.writes, "drops":[], "resizes":[], "grows":[]});
+        gpu.apply(&out.finish(&header.to_string()));
+        let writes = header["writes"].as_array().unwrap();
+        assert_eq!(writes.len(), [20, 1, 2, 2][stage]);
+        if stage == 1 {
+            assert_eq!(writes[0]["scatterEnd"], 791 * 16);
+            assert_eq!(gpu.written, 60 * 8);
+        }
+        let expected: Vec<_> = new.as_flattened().iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(gpu.meshes[&1]["vertex"], expected);
+        old.clone_from(&new);
+    }
+}
+
+#[test]
+fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
+    let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4], [5, 6, 7, 8]]);
+    let mut out = Writer::default();
+    out.words(1, "index", 0, &[0]);
+    out.surface(2, &rows, 1..2);
+    out.surface(2, &rows, 2..3);
+    // Images share the payload but have their own entries in the header.
+    assert_eq!(out.len(), 36);
+    out.payload.extend_from_slice(&9_u32.to_le_bytes());
+    out.surface(3, &rows, 1..3);
+    out.words(4, "index", 0, &[10]);
+    assert_eq!(out.payload.len(), 12);
+    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":16,"start":4,"length":16}));
+    assert_eq!(out.writes[2]["start"], 20);
+    assert_eq!(out.writes[3]["start"], 40);
+    assert_eq!(out.writes[4]["start"], 72);
+
+    let frame = out.finish("{}").to_bytes();
+    assert_eq!(&frame[..8], b"\x04\0\0\0{}  ");
+    let expected: Vec<_> = (0_u32..=9).chain(1..=8).chain([10]).flat_map(u32::to_le_bytes).collect();
+    assert_eq!(frame[8..], expected);
+}
+
+#[test]
+fn frame_parts_keep_grid_and_surface_allocations_and_order() {
+    let mut out = Writer::default();
+    let rows = Arc::new(vec![[0; 4], [1, 2, 3, 4]]);
+    let grid = vec![[5, 6, 7, 8]];
+    let row_ptr = rows[1].as_ptr();
+    let grid_ptr = grid[0].as_ptr();
+    out.surface(1, &rows, 1..2);
+    out.owned_words(2, "vertex", 12, grid.into_flattened());
+    out.words(3, "index", 0, &[9]);
+    assert_eq!(out.writes[1], json!({"mesh":2,"buffer":"vertex","offset":48,"start":16,"length":16}));
+    let frame = out.finish("{}");
+    drop(rows);
+    let pointers: Vec<_> = frame
+        .parts()
+        .filter_map(|part| match part {
+            GpuFramePart::Words(words) => Some(words.as_ptr()),
+            GpuFramePart::Bytes(_) => None,
+        })
+        .collect();
+    assert_eq!(pointers, [row_ptr, grid_ptr]);
+    assert_eq!(&frame.to_bytes()[8..], (1_u32..=9).flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+}
+
+/// Stands in for the executor: buffers by mesh, and the last header.
+#[derive(Default)]
+struct Gpu {
+    meshes: BTreeMap<u64, BTreeMap<String, Vec<u8>>>,
+    index16: BTreeSet<u64>,
+    modes: BTreeMap<u64, Vec<u32>>,
+    packed: BTreeMap<u64, Vec<bool>>,
+    header: J,
+    written: usize,
+}
+
+/// The vertices of a triangle or of an edge without their slot, and its shades.
+type Triangle = ([Vec<u32>; 3], Vec<u8>);
+
+impl Gpu {
+    fn apply(&mut self, frame: &GpuFrame) {
+        let frame = &frame.to_bytes();
+        let n = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+        let header: J = serde_json::from_slice(&frame[4..4 + n]).unwrap();
+        let payload = &frame[4 + n..];
+        for c in header["creates"].as_array().unwrap() {
+            let bytes = |size: &J| vec![0; size.as_u64().unwrap() as usize];
+            if let Some(size) = c.get("vertices") {
+                let mesh = BTreeMap::from([("vertex".into(), bytes(size))]);
+                assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
+                continue;
+            }
+            if let Some(sizes) = c.get("sheet").or(c.get("label")).and_then(J::as_object) {
+                let mesh = sizes.iter().map(|(k, size)| (k.clone(), bytes(size))).collect();
+                assert!(self.meshes.insert(c["mesh"].as_u64().unwrap(), mesh).is_none());
+                continue;
+            }
+            let id = c["mesh"].as_u64().unwrap();
+            let mut mesh = BTreeMap::from(["vertex", "index"].map(|k| (k.to_string(), bytes(&c[k]))));
+            let modes: Vec<u32> = c
+                .get("modes")
+                .and_then(J::as_array)
+                .map(|a| a.iter().map(|m| m.as_u64().unwrap() as u32).collect())
+                .unwrap_or_else(|| vec![0; c["shades"].as_array().unwrap().len()]);
+            for (k, size) in c["shades"].as_array().unwrap().iter().enumerate() {
+                if modes[k] == CLASS_INDEXED {
+                    mesh.insert(CLASS[k].into(), bytes(&c["class"]));
+                }
+                mesh.insert(SHADE[k].into(), bytes(size));
+            }
+            if c.get("index16").and_then(J::as_bool).unwrap_or(false) {
+                self.index16.insert(id);
+            }
+            if let Some(packed) = c.get("packed") {
+                self.packed.insert(id, serde_json::from_value(packed.clone()).unwrap());
+            }
+            self.modes.insert(id, modes);
+            assert!(self.meshes.insert(id, mesh).is_none());
+        }
+        for g in header["grows"].as_array().unwrap() {
+            let mesh = self.meshes.get_mut(&g["mesh"].as_u64().unwrap()).unwrap();
+            for (k, size) in g["sheet"].as_object().unwrap() {
+                let buffer = mesh.get_mut(k).unwrap();
+                assert!(buffer.len() <= size.as_u64().unwrap() as usize);
+                buffer.resize(size.as_u64().unwrap() as usize, 0);
+            }
+        }
+        for r in header["resizes"].as_array().unwrap() {
+            let id = r["mesh"].as_u64().unwrap();
+            let k = r["channel"].as_u64().unwrap() as usize;
+            let mesh = self.meshes.get_mut(&id).unwrap();
+            if let Some(size) = r.get("size").and_then(J::as_u64) {
+                *mesh.get_mut(SHADE[k]).unwrap() = vec![0; size as usize];
+                self.packed.get_mut(&id).unwrap()[k] = r["packed"].as_bool().unwrap();
+            }
+            if let Some(mode) = r.get("classMode").and_then(J::as_u64) {
+                let mode = mode as u32;
+                self.modes.get_mut(&id).unwrap()[k] = mode;
+                if mode == CLASS_INDEXED {
+                    mesh.insert(CLASS[k].into(), vec![0; r["classSize"].as_u64().unwrap() as usize]);
+                } else {
+                    mesh.remove(CLASS[k]);
+                }
+            }
+        }
+        for w in header["writes"].as_array().unwrap() {
+            let [offset, start, length] = ["offset", "start", "length"].map(|k| w[k].as_u64().unwrap() as usize);
+            let mesh = self.meshes.get_mut(&w["mesh"].as_u64().unwrap()).unwrap();
+            let dest = mesh.get_mut(w["buffer"].as_str().unwrap()).unwrap();
+            let data = &payload[start..start + length];
+            if let Some(end) = w["scatterEnd"].as_u64() {
+                let mut previous = offset;
+                assert_eq!(length % 8, 0);
+                for pair in data.as_chunks::<8>().0 {
+                    let at = u32::from_le_bytes(pair[..4].try_into().unwrap()) as usize * 4;
+                    assert!(at >= previous && at + 4 <= end as usize);
+                    dest[at..at + 4].copy_from_slice(&pair[4..]);
+                    previous = at + 4;
+                }
+            } else {
+                dest[offset..offset + length].copy_from_slice(data);
+            }
+        }
+        for id in header["drops"].as_array().unwrap() {
+            let id = id.as_u64().unwrap();
+            self.meshes.remove(&id).unwrap();
+            self.index16.remove(&id);
+            self.modes.remove(&id);
+            self.packed.remove(&id);
+        }
+        self.written = payload.len();
+        self.header = header;
+    }
+
+    /// What each draw shows, whatever the room between features.
+    fn scene(&self) -> Vec<(J, J, Vec<Triangle>)> {
+        let draws = self.header["draws"].as_array().unwrap();
+        let used = draws.iter().flat_map(|d| [&d["mesh"], &d["label"]["sheet"], &d["sheet"]]).filter_map(J::as_u64);
+        let held: BTreeSet<u64> = self.meshes.iter().filter(|(_, m)| !m.contains_key("quads")).map(|m| *m.0).collect();
+        let used: BTreeSet<u64> = used.collect();
+        assert!(used.is_superset(&held) && self.meshes.len() <= held.len() + 1, "no mesh leaks");
+        let word = |b: &[u8], i: usize| -> [u8; 4] { b[i * 4..i * 4 + 4].try_into().unwrap() };
+        let at = |d: &J| json!([d["toScreen"], d["turn"], d["owner"]]);
+        // What is in the sheet instead of where it is.
+        let texels = |d: &J, at: f64, words: usize| -> Vec<u8> {
+            let Some(sheet) = d["sheet"].as_u64().filter(|_| words > 0) else { return Vec::new() };
+            self.meshes[&sheet]["texels"][at as usize * 4..][..words * 4].to_vec()
+        };
+        let dash = |d: &J, dash: &[f64]| texels(d, dash[0], dash[1].abs() as usize * 64);
+        let image = |d: &J, image: &[f64]| {
+            let [w, h] = [image[1] as usize % 4096, image[1] as usize / 4096];
+            texels(d, image[0], if w > 0 { (w + 2) * (h + 2) } else { 0 })
+        };
+        let floats = |b: &[u8]| -> Vec<f64> { (0..4).map(|i| f32::from_le_bytes(word(b, i)).into()).collect() };
+        let draw = |d: &J| {
+            if d["kind"] == "sheets" || d["kind"] == "world" {
+                let color: Vec<f64> = serde_json::from_value(d["color"].clone()).unwrap();
+                let pixels = if d["kind"] == "sheets" { image(d, &color) } else { Vec::new() };
+                let what = json!([at(d), color[1], color[2], color[3], d["repeat"]]);
+                return (d["clip"].clone(), what, vec![([vec![], vec![], vec![]], pixels)]);
+            }
+            if d["kind"] == "background" {
+                return (d["clip"].clone(), at(d), vec![]);
+            }
+            let mesh_id = d["mesh"].as_u64().unwrap();
+            let mesh = &self.meshes[&mesh_id];
+            let is_index16 = self.index16.contains(&mesh_id);
+            let read_index = |buf: &[u8], i: usize| -> usize {
+                if is_index16 {
+                    u16::from_le_bytes(buf[i * 2..i * 2 + 2].try_into().unwrap()) as usize
+                } else {
+                    u32::from_le_bytes(word(buf, i)) as usize
+                }
+            };
+            let class_idx = |k: usize, slot: usize| -> usize {
+                match self.modes.get(&mesh_id).and_then(|m| m.get(k).copied()).unwrap_or(CLASS_INDEXED) {
+                    CLASS_SHARED => 0,
+                    CLASS_DIRECT => slot,
+                    _ => u32::from_le_bytes(word(&mesh[CLASS[k]], slot)) as usize,
+                }
+            };
+            let kind_str = d["kind"].as_str().unwrap();
+            let shade_stride = |k: usize| if self.packed[&mesh_id][k] { 4 } else { 16 };
+            let (stride, channels) = match kind_str {
+                "heatmap" => {
+                    return (d["clip"].clone(), J::Null, vec![([vec![], vec![], vec![]], mesh["vertex"].clone())]);
+                }
+                "line" => (4, 2),
+                "dash" | "linePattern" => (6, 3),
+                "gradient" => (8, 3),
+                "fillPattern" => (3, if mesh.contains_key(SHADE[2]) { 3 } else { 2 }),
+                _ => (3, 1),
+            };
+            let pieces: Vec<[usize; 2]> = serde_json::from_value(d["pieces"].clone()).unwrap();
+            if !d["grid"].is_null() {
+                let visible = pieces.iter().flat_map(|&[first, count]| (first / 3)..(first + count) / 3);
+                let triangles = visible.map(|tri| {
+                    let points = [0, 1, 2].map(|k| {
+                        let i = read_index(&mesh["index"], tri * 3 + k);
+                        [0, 1, 2, 3].map(|j| u32::from_le_bytes(word(&mesh["vertex"], 4 * i + j))).to_vec()
+                    });
+                    (points, Vec::new())
+                });
+                return (d["clip"].clone(), d["grid"].clone(), triangles.collect());
+            }
+            if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
+                let used = pieces[0][1] * if d["kind"] == "circle" { 28 } else { 16 };
+                assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
+                let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"], d["light"]]);
+                return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())]);
+            }
+            if d["kind"] == "point" || d["kind"] == "kernel" {
+                let circles = pieces.iter().flat_map(|&[first, count]| first..first + count);
+                let circles = circles.filter_map(|v| {
+                    let [x, y, flags] = [0, 1, 2].map(|i| u32::from_le_bytes(word(&mesh["vertex"], v * 3 + i)));
+                    let shade = |k: usize| {
+                        let slot = (flags & 0x3fff_ffff) as usize;
+                        let class = class_idx(k, slot);
+                        let stride = shade_stride(k);
+                        mesh[SHADE[k]][class * stride..][..stride].iter().copied()
+                    };
+                    let shades = (0..3).filter(|k| mesh.contains_key(SHADE[*k])).flat_map(shade).collect();
+                    (flags >> 31 == 1).then(|| ([vec![x, y], vec![], vec![]], shades))
+                });
+                return (d["clip"].clone(), at(d), circles.collect());
+            }
+            if d["kind"] == "label" {
+                let read = |b: &[u8], at: usize, n: usize| -> Vec<u32> {
+                    (at * n..(at + 1) * n).map(|i| u32::from_le_bytes(word(b, i))).collect()
+                };
+                let sheet = &self.meshes[&d["label"]["sheet"].as_u64().unwrap()];
+                let quads = (0..pieces[0][1]).map(|i| {
+                    let at = read(&mesh["instance"], i, 2);
+                    let mut quad = read(&sheet["quads"], at[0] as usize, 14);
+                    // The pixels themselves instead of where they are.
+                    let (size, texels) =
+                        ((quad[10] & 0xffff) * (quad[10] >> 16), std::mem::take(&mut quad[9]) as usize);
+                    let words = if quad[11] == 0 { size.div_ceil(4) } else { size } as usize;
+                    quad.extend((texels..texels + words).map(|i| u32::from_le_bytes(word(&sheet["texels"], i))));
+                    let mut record = read(&mesh["record"], (at[1] & 0x1fff_ffff) as usize, 6);
+                    quad.push(at[1] >> 29);
+                    let paint = read(&mesh["paint"], std::mem::take(&mut record[3]) as usize, 6);
+                    ([quad, record, paint], Vec::new())
+                });
+                let mut label = d["label"].clone();
+                label["sheet"] = J::Null;
+                return (d["clip"].clone(), json!([d["toScreen"], label]), quads.collect());
+            }
+            let [vertex, index] = ["vertex", "index"].map(|k| &mesh[k]);
+            if d["kind"] == "outline" || d["kind"] == "outlinePattern" {
+                // The interior has shown the images.
+                let k = usize::from(mesh.contains_key(SHADE[1 + usize::from(d["kind"] == "outlinePattern")]));
+                let read = |v: usize| [0, 1, 2].map(|i| u32::from_le_bytes(word(vertex, v * 3 + i)));
+                let edges = pieces.iter().flat_map(|&[first, count]| first..first + count);
+                let edges = edges.map(|v| (v, read(v))).filter(|(_, [.., flags])| flags >> 31 == 1);
+                let edges = edges.map(|(v, [x, y, flags])| {
+                    let [xx, yy, next] = read(v + 1);
+                    assert_eq!(next & 0x3fff_ffff, flags & 0x3fff_ffff, "an edge stays within its slot");
+                    let slot = (flags & 0x3fff_ffff) as usize;
+                    let class = class_idx(k, slot);
+                    let stride = shade_stride(k);
+                    ([vec![x, y], vec![xx, yy], vec![]], mesh[SHADE[k]][class * stride..][..stride].to_vec())
+                });
+                return (d["clip"].clone(), json!([d["toScreen"], d["mark"]]), edges.collect());
+            }
+            let triangles = pieces.iter().flat_map(|&[first, count]| (first / 3)..(first + count) / 3);
+            let corner = |i: usize| {
+                let v = read_index(index, i) * stride;
+                let mut words: Vec<u32> = (v..v + stride).map(|i| u32::from_le_bytes(word(vertex, i))).collect();
+                let slot = words[stride - 1] & 0x3fff_ffff;
+                words[stride - 1] &= !0x3fff_ffff;
+                (words, slot as usize)
+            };
+            let triangles = triangles.filter_map(|t| {
+                let c = [0, 1, 2].map(|k| corner(t * 3 + k));
+                assert!(c.iter().all(|(_, slot)| *slot == c[0].1), "a triangle stays within its slot");
+                (c[0].0 != c[1].0 || c[1].0 != c[2].0).then(|| {
+                    let shade = |k: usize| {
+                        let class = class_idx(k, c[0].1);
+                        let stride = shade_stride(k);
+                        let shade = &mesh[SHADE[k]][class * stride..][..stride];
+                        if stride == 4 {
+                            return shade.to_vec();
+                        }
+                        let own = floats(shade);
+                        let place = match kind_str {
+                            "fillPattern" if k == channels - 1 => Some((0, image(d, &own))),
+                            "linePattern" if k == 0 => Some((0, image(d, &own))),
+                            "dash" | "gradient" if k == 2 && own[2] != 0. => Some((4, dash(d, &own[1..]))),
+                            _ => None,
+                        };
+                        let mut shade = shade.to_vec();
+                        if let Some((at, pixels)) = place {
+                            shade[at..at + 4].fill(0);
+                            shade.extend(pixels);
+                        }
+                        shade
+                    };
+                    let shades = (0..channels).flat_map(shade).collect();
+                    (c.map(|c| c.0), shades)
+                })
+            });
+            let mut repeat = d["repeat"].clone();
+            let numbers = |v: &J| serde_json::from_value::<Vec<f64>>(v.clone()).ok();
+            if let Some(all) = numbers(&repeat["dash"]) {
+                repeat["dash"][0] = json!(dash(d, &all));
+            }
+            let triangles: Vec<Triangle> = triangles.collect();
+            if let Some(ramp) = numbers(&repeat["gradient"]) {
+                let rows = triangles.iter().flat_map(|t| &t.0).map(|v| v[6]).filter(|row| *row != u32::MAX).max();
+                repeat["gradient"][0] =
+                    json!(texels(d, ramp[0], rows.map_or(0, |n| n as usize + 1) * ramp[1] as usize));
+            }
+            (d["clip"].clone(), json!([d["toScreen"], d["mark"], repeat]), triangles)
+        };
+        draws.iter().map(draw).collect()
+    }
+}
+
+fn parcel(id: usize, ring: &[[f64; 2]]) -> J {
+    let ring: Vec<_> = ring.iter().chain(&ring[..1]).collect();
+    json!({"type":"Feature","id":id,"properties":{"key":id,"kind":id % 3},
+        "geometry":{"type":"Polygon","coordinates":[ring]}})
+}
+
+/// The boundary of a parcel, along which a gradient can run.
+fn path(mut feature: J) -> J {
+    if feature["geometry"]["type"] == "Polygon" {
+        feature["geometry"] = json!({"type":"LineString","coordinates":feature["geometry"]["coordinates"][0]});
+    }
+    feature
+}
+
+/// A regular polygon.
+fn regular(id: usize, [x, y]: [f64; 2], r: f64, corners: usize) -> J {
+    let angle = |i: usize| i as f64 / corners as f64 * std::f64::consts::TAU;
+    parcel(id, &(0..corners).map(|i| [x + r * angle(i).cos(), y + r * angle(i).sin()]).collect::<Vec<_>>())
+}
+
+/// Bytes of a vertex of a fill.
+const VERTEX: usize = 12;
+
+const COLUMNS: usize = 20;
+fn place(id: usize) -> [f64; 2] {
+    [0.004 + (id % COLUMNS) as f64 * 0.0036, 0.004 + (id / COLUMNS) as f64 * 0.0036]
+}
+
+/// Overlapping parcels in one z12 tile, enough for it to be patched.
+fn parcels() -> Vec<J> {
+    (0..400).map(|i| regular(i, place(i), 0.003, 4)).collect()
+}
+
+fn paint() -> J {
+    json!({"fill-antialias":false,"fill-opacity":0.5,"fill-color":["match",["get","kind"],0,"#f00",1,"#0f0","#00f"]})
+}
+
+fn fill(paint: &J, layout: &J) -> J {
+    json!({"id":"parcels","type":"fill","source":"s","layout":layout,"paint":paint})
+}
+
+fn line() -> J {
+    json!({"id":"lines","type":"line","source":"s","layout":{"line-join":"round"},"paint":{"line-width":4,
+        "line-opacity":0.5,"line-color":["match",["get","kind"],0,"#800","#008"]}})
+}
+
+fn style(features: &[J], paint: &J, layout: &J) -> String {
+    document(features, &[fill(paint, layout)])
+}
+
+fn document(features: &[J], layers: &[J]) -> String {
+    let graded = layers.iter().any(|l| l["id"] == "graded");
+    let features: Vec<_> = features.iter().map(|f| if graded { path(f.clone()) } else { f.clone() }).collect();
+    let background = json!({"id":"bg","type":"background","paint":{"background-color":"#fff"}});
+    let layers: Vec<_> = [&background].into_iter().chain(layers).collect();
+    json!({"version":8,"glyphs":"/{fontstack}/{range}","sources":{"s":{"type":"geojson","lineMetrics":graded,"data":{"type":"FeatureCollection","features":features}}},
+        "layers":layers})
+    .to_string()
+}
+
+fn view() -> View {
+    View { center: [0.044, 0.044], zoom: 12., width: 512, height: 512, tiled: false, ..View::tile(0, 0, 0, 512) }
+}
+
+/// Images for patterns.
+const IMAGES: [(&str, usize, usize, bool); 3] = [("hatch", 6, 4, false), ("cross", 5, 9, false), ("shape", 8, 8, true)];
+
+/// A renderer that has the glyphs and images of the labels.
+fn renderer(features: &[J], layers: &[J], view: View) -> Renderer {
+    let mut r = Renderer::new(&document(features, layers), view).unwrap();
+    for (name, w, h, sdf) in IMAGES {
+        let pixels: Vec<u8> = (0..w * h).flat_map(|i| [(i * 7 % 200) as u8, 0, 40, 255 - (i % 5 * 20) as u8]).collect();
+        r.add_image_rgba(name, &pixels, [w, h], &json!({"sdf":sdf}).to_string()).unwrap();
+    }
+    if layers.iter().any(|l| l["type"] == "symbol") {
+        let options = |sdf: bool| json!({"sdf":sdf}).to_string();
+        let pixels = |k: usize| (0..8 * 8 * 4).map(|i| (i * k % 251) as u8).collect::<Vec<_>>();
+        r.add_image_rgba("dot", &pixels(7), [8, 8], &options(false)).unwrap();
+        r.add_image_rgba("mark", &pixels(5), [8, 8], &options(true)).unwrap();
+        for need in r.needs() {
+            let glyphs =
+                crate::camera::synthetic_glyph_range(&"AB0123456789".chars().collect::<Vec<_>>(), 8, 10, 10, 9);
+            r.provide(&need.url, Some(&glyphs));
+        }
+        assert!(r.needs().is_empty());
+    }
+    r
+}
+
+struct Scene {
+    features: Vec<J>,
+    layers: Vec<J>,
+    states: J,
+    view: View,
+    r: Renderer,
+    gpu: Gpu,
+    /// Indexes to ask later, with the hits of their own frame. `None` asks at once.
+    later: Option<Vec<(Box<FeatureIndex>, Vec<String>)>>,
+    shown: usize,
+}
+
+/// The hits at a grid of points.
+fn hits(r: &mut Renderer, mut index: Box<FeatureIndex>) -> Vec<String> {
+    if index.awaits_hits() {
+        r.settle_hits();
+    }
+    index.complete();
+    // A box finds all buildings in it, and a point only the nearest one.
+    let point = |x: usize, y: usize| {
+        [1, 0].map(|d| index.query_json(&json!({"bounds":[x, y, x + d, y + d]}).to_string()).unwrap()).concat()
+    };
+    (0..512).step_by(24).flat_map(|x| (0..512).step_by(24).map(move |y| (x, y))).map(|(x, y)| point(x, y)).collect()
+}
+
+#[track_caller]
+fn assert_hits(r: &mut Renderer, index: Box<FeatureIndex>, expected: &[String]) {
+    for (i, (actual, expected)) in hits(r, index).iter().zip(expected).enumerate() {
+        assert_eq!(actual, expected, "hits at point {i}");
+    }
+}
+
+impl Scene {
+    fn new(layout: J) -> Self {
+        Self::with(vec![fill(&paint(), &layout)])
+    }
+
+    fn with(layers: Vec<J>) -> Self {
+        let features = parcels();
+        let r = renderer(&features, &layers, view());
+        let mut scene =
+            Self { features, layers, states: json!([]), view: view(), r, gpu: Gpu::default(), later: None, shown: 0 };
+        scene.r.enable_feature_queries();
+        // Tiles record where their features come from once a source has been edited.
+        scene.edit(scene.features[0].clone());
+        scene.show();
+        scene
+    }
+
+    fn edit(&mut self, feature: J) {
+        let graded = self.layers.iter().any(|l| l["id"] == "graded");
+        let shape = if graded { path(feature.clone()) } else { feature.clone() };
+        self.r.update_geojson("s", &[shape], &[]).unwrap();
+        let id = &feature["id"];
+        match self.features.iter_mut().find(|f| f["id"] == *id) {
+            Some(old) => *old = feature,
+            None => self.features.push(feature),
+        }
+    }
+
+    /// Turn on exactly these features.
+    fn select(&mut self, ids: &[usize]) {
+        self.states = ids.iter().map(|id| json!({"source":"s","id":id,"state":{"on":true}})).collect();
+        self.r.set_feature_states_json(Some(&self.states.to_string())).unwrap();
+    }
+
+    fn set_view(&mut self, view: View) {
+        self.view = view;
+        self.r.set_view(view);
+    }
+
+    /// Edit the layer whose type starts the name.
+    fn set_paint(&mut self, name: &str, value: J) {
+        let ty = match name.split('-').next().unwrap() {
+            "text" | "icon" => "symbol",
+            "fill" if name.starts_with("fill-extrusion") => "fill-extrusion",
+            ty => ty,
+        };
+        let layer = self.layers.iter_mut().find(|l| l["type"] == ty).unwrap();
+        layer["paint"][name] = value.clone();
+        let id = layer["id"].clone();
+        self.r
+            .apply_layer_edits_json(&json!([{"type":"paint","id":id,"property":name,"value":value}]).to_string())
+            .unwrap();
+    }
+
+    /// Prepare a frame, compare it with a new renderer, and return the size of its uploads.
+    #[track_caller]
+    fn show(&mut self) -> usize {
+        self.gpu.apply(&self.r.gpu_frame().unwrap());
+        let mut fresh = renderer(&self.features, &self.layers, self.view);
+        fresh.enable_feature_queries();
+        fresh.set_feature_states_json(Some(&self.states.to_string())).unwrap();
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame().unwrap());
+        assert!(self.gpu.scene() == expected.scene(), "triangles or colors differ");
+        assert_eq!(self.gpu.header["covers"], expected.header["covers"]);
+        assert_eq!(self.gpu.header["skipped"], expected.header["skipped"]);
+        assert_eq!(self.gpu.header["groups"], expected.header["groups"]);
+        let index = self.r.take_feature_index().unwrap();
+        let expected = fresh.take_feature_index().unwrap();
+        let expected = hits(&mut fresh, expected);
+        self.shown += 1;
+        match &mut self.later {
+            // Hold some indexes for a few changes, and free others without asking.
+            Some(later) if self.shown % 3 == 1 => later.push((index, expected)),
+            Some(_) if self.shown % 3 == 2 => {}
+            _ => assert_hits(&mut self.r, index, &expected),
+        }
+        if self.later.as_ref().is_some_and(|l| l.len() > 1) {
+            self.ask_first();
+        }
+        self.gpu.written
+    }
+
+    #[track_caller]
+    fn ask_first(&mut self) {
+        let (index, expected) = self.later.as_mut().unwrap().remove(0);
+        assert_hits(&mut self.r, index, &expected);
+    }
+
+    fn defer(mut self) -> Self {
+        self.r.defer_feature_hits();
+        self.later = Some(Vec::new());
+        self
+    }
+}
+
+/// Bytes of a feature's vertices with its closing point, and of its triangles.
+fn mesh_bytes(corners: usize) -> usize {
+    (corners + 1) * VERTEX + (corners - 2) * 12
+}
+
+#[test]
+fn an_edit_uploads_one_feature() {
+    let mut scene = Scene::new(json!({}));
+    assert_eq!(scene.show(), 0, "an unchanged frame uploads nothing");
+    for r in [0.004, 0.002, 0.005] {
+        scene.edit(regular(210, place(210), r, 4));
+        assert_eq!(scene.show(), mesh_bytes(4));
+    }
+    // The ordinary renderer still sees every edit.
+    let cpu = scene.r.render().unwrap();
+    let fresh = document(&scene.features, &scene.layers);
+    assert!(cpu == Renderer::new(&fresh, view()).unwrap().render().unwrap());
+}
+
+#[test]
+fn a_feature_that_outgrows_its_place_gets_room_for_the_next_edit() {
+    let mut scene = Scene::new(json!({}));
+    let edit = |scene: &mut Scene, corners| {
+        scene.edit(regular(210, place(210), 0.004, corners));
+        scene.show()
+    };
+    assert_eq!(edit(&mut scene, 3), 5 * VERTEX + 24, "the last vertex and the second triangle are cleared");
+    // It moves behind the others, with room for two hexagons: 14 vertices and 24 indices.
+    assert_eq!(edit(&mut scene, 6), 14 * VERTEX + 24 * 4);
+    for corners in [7, 9, 10, 5] {
+        assert_eq!(edit(&mut scene, corners), 14 * VERTEX + 24 * 4);
+    }
+    // A tile in too many pieces moves to a new mesh, where the feature keeps its room.
+    let mut whole = 0;
+    for id in 0..70 {
+        scene.edit(regular(id, place(id), 0.004, 5));
+        whole += usize::from(scene.show() > 400 * mesh_bytes(4));
+    }
+    assert_eq!(whole, 1);
+    assert_eq!(edit(&mut scene, 10), 14 * VERTEX + 24 * 4);
+}
+
+#[test]
+fn colors_are_evaluated_again_only_when_their_inputs_change() {
+    let mut scene = Scene::new(json!({}));
+    // A third of the parcels share the color that changes.
+    scene.set_paint("fill-color", json!(["match", ["get", "kind"], 0, "#f00", 1, "#ff0", "#00f"]));
+    assert_eq!(scene.show(), 16);
+    let mut changed = scene.features[210].clone();
+    changed["properties"]["kind"] = json!(1);
+    scene.edit(changed);
+    assert_eq!(scene.show(), 4, "the geometry is the same, but not the class");
+    scene.set_view(View { zoom: 12.5, ..view() });
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("fill-opacity", json!(["interpolate", ["linear"], ["zoom"], 12, 0.2, 13, 0.4]));
+    assert_eq!(scene.show(), 3 * 16);
+    scene.set_view(View { zoom: 12.25, ..view() });
+    assert_eq!(scene.show(), 3 * 16, "the opacity depends on the zoom");
+    scene.set_paint("fill-color", json!(["interpolate", ["linear"], ["get", "key"], 0, "#f00", 400, "#00f"]));
+    // Direct mode needs no class buffer upload.
+    assert_eq!(scene.show(), 400 * 16);
+    scene.set_paint("fill-color", json!(["step", ["get", "key"], "#f00", 200, "#00f"]));
+    assert_eq!(scene.show(), 3 * 16 + 400 * 4);
+    scene.set_paint("fill-color", json!("#123"));
+    scene.set_paint("fill-opacity", json!(0.5));
+    assert_eq!(scene.show(), 16, "shared mode drops the class buffer and uploads one color");
+    scene.set_paint("fill-opacity", json!(0.6));
+    assert_eq!(scene.show(), 16);
+    assert_eq!(scene.show(), 0);
+}
+
+#[test]
+fn a_single_translucent_slot_promotes_the_palette_and_preserves_coverage_precision() {
+    let paint = json!({"fill-antialias":false,"fill-color":"red",
+        "fill-opacity":["case",["boolean",["feature-state","dim"],false],0.125,1]});
+    let mut r = Renderer::new(&style(&parcels(), &paint, &json!({})), view()).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let id = gpu.header["creates"][0]["mesh"].as_u64().unwrap();
+    assert!(gpu.packed[&id][0]);
+    r.set_feature_states_json(Some(r#"[{"source":"s","id":7,"state":{"dim":true}}]"#)).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(!gpu.packed[&id][0]);
+    assert!(gpu.meshes[&id]["shade0"].as_chunks::<16>().0.iter().any(|s| s[12..] == 0.125_f32.to_le_bytes()));
+    r.clear_feature_states();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(gpu.packed[&id][0]);
+}
+
+#[test]
+fn feature_and_global_state_change_colors() {
+    let features = parcels();
+    let paint = json!({"fill-antialias":false,"fill-color":["case",["boolean",["feature-state","on"],false],"#f00",
+        ["case",["==",["global-state","mode"],"dark"],"#111","#eee"]]});
+    let mut r = Renderer::new(&style(&features, &paint, &json!({})), view()).unwrap();
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    let mut frame = |r: &mut Renderer| {
+        gpu.apply(&r.gpu_frame().unwrap());
+        gpu.written
+    };
+    frame(&mut r);
+    r.set_feature_states_json(Some(r#"[{"source":"s","id":7,"state":{"on":true}}]"#)).unwrap();
+    assert_eq!(frame(&mut r), 4);
+    r.set_global_state_json(Some(r#"{"mode":"dark"}"#)).unwrap();
+    assert_eq!(frame(&mut r), 399 * 4);
+    assert_eq!(frame(&mut r), 0);
+    r.clear_feature_states();
+    assert_eq!(frame(&mut r), 4);
+}
+
+#[test]
+fn state_keys_find_their_features() {
+    let mut features = parcels();
+    for (i, id) in [json!("7"), json!("07"), json!(1.5), json!(-3), json!(9007199254740993u64)].into_iter().enumerate()
+    {
+        features[20 + i]["id"] = id;
+    }
+    let paint =
+        json!({"fill-antialias":false,"fill-color":["case",["boolean",["feature-state","on"],false],"#f00","#eee"]});
+    let mut r = Renderer::new(&style(&features, &paint, &json!({})), view()).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let on = json!({"on":true});
+    // The number and the string 7 have the same key.
+    for (id, slots) in
+        [(json!(7), 2), (json!("07"), 1), (json!(1.5), 1), (json!(-3), 1), (json!(12), 1), (json!(5000), 0)]
+    {
+        for state in [json!([{"source":"s","id":id,"state":on}]), json!([])] {
+            r.set_feature_states_json(Some(&state.to_string())).unwrap();
+            gpu.apply(&r.gpu_frame().unwrap());
+            assert_eq!(gpu.written, slots * 4, "{id}");
+            let mut fresh = Renderer::new(&style(&features, &paint, &json!({})), view()).unwrap();
+            fresh.set_feature_states_json(Some(&state.to_string())).unwrap();
+            let mut expected = Gpu::default();
+            expected.apply(&fresh.gpu_frame().unwrap());
+            assert!(gpu.scene() == expected.scene());
+        }
+    }
+}
+
+#[test]
+fn a_theme_changes_the_palette_only() {
+    let ink = json!(["match", ["get", "kind"], 0, ["global-state", "ink"], "#999"]);
+    let mut doc: J =
+        serde_json::from_str(&style(&parcels(), &json!({"fill-antialias":false,"fill-color":ink}), &json!({})))
+            .unwrap();
+    doc["state"] = json!({"ink":{"default":"#f00"}});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    for (state, default, bytes) in [("#0f0", "#0f0", 4), ("null", "#f00", 4), ("null", "#f00", 0)] {
+        let state = if state == "null" { J::Null } else { json!(state) };
+        r.set_global_state_json(Some(&json!({"ink":state}).to_string())).unwrap();
+        gpu.apply(&r.gpu_frame().unwrap());
+        assert_eq!(gpu.written, bytes);
+        doc["state"]["ink"]["default"] = json!(default);
+        let mut expected = Gpu::default();
+        expected.apply(&Renderer::new(&doc.to_string(), view()).unwrap().gpu_frame().unwrap());
+        assert!(gpu.scene() == expected.scene());
+    }
+}
+
+#[test]
+fn a_failed_frame_loses_no_change() {
+    let mut scene = Scene::new(json!({}));
+    scene.edit(regular(210, place(210), 0.004, 4));
+    scene.r.set_view(View { bearing: 30., ..view() });
+    assert!(matches!(scene.r.gpu_frame_at_pitch(61.), Err(Error::Unsupported(_))));
+    scene.r.render().unwrap();
+    scene.edit(regular(100, place(100), 0.004, 4));
+    scene.r.set_view(view());
+    assert_eq!(scene.show(), 2 * mesh_bytes(4));
+}
+
+#[test]
+fn a_rebuilt_bucket_uploads_what_differs() {
+    let mut scene = Scene::new(json!({"fill-sort-key":["-",0,["get","key"]]}));
+    scene.edit(regular(210, place(210), 0.004, 4));
+    assert_eq!(scene.show(), mesh_bytes(4), "sorted fills are always rebuilt");
+    assert_eq!(scene.show(), 0);
+}
+
+/// The size of the writes to each buffer of the last frame.
+fn written(scene: &Scene) -> BTreeMap<String, u64> {
+    let mut sizes = BTreeMap::new();
+    for w in scene.gpu.header["writes"].as_array().unwrap() {
+        *sizes.entry(w["buffer"].as_str().unwrap().to_owned()).or_default() += w["length"].as_u64().unwrap();
+    }
+    sizes
+}
+
+#[track_caller]
+fn assert_written<const N: usize>(scene: &mut Scene, expected: [(&str, u64); N]) {
+    scene.show();
+    assert_eq!(written(scene), expected.map(|(k, v)| (k.to_owned(), v)).into());
+}
+
+#[test]
+fn the_color_and_the_width_of_a_line_change_apart() {
+    let mut scene = Scene::with(vec![line()]);
+    scene.set_paint("line-width", json!(6));
+    assert_written(&mut scene, [("shade1", 16)]);
+    scene.set_paint("line-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
+    assert_written(&mut scene, [("shade0", 16)]);
+    let by_key = |far: u32| json!(["interpolate", ["linear"], ["get", "key"], 0, 1, 400, far]);
+    scene.set_paint("line-width", by_key(9));
+    assert_written(&mut scene, [("shade1", 400 * 16)]);
+    scene.set_paint("line-opacity", json!(0.7));
+    assert_written(&mut scene, [("shade0", 2 * 16)]);
+    scene.set_paint("line-color", by_key_color());
+    assert_written(&mut scene, [("shade0", 400 * 16)]);
+    // The plan of the colors outlives an edit of the widths.
+    let plan = |scene: &Scene, k: usize| {
+        let layer = scene.r.style.layers.iter().find(|l| l.id() == "lines").unwrap();
+        layer.gpu_plans[k].get().cloned()
+    };
+    let before = [0, 1].map(|k| plan(&scene, k).unwrap());
+    scene.set_paint("line-width", by_key(5));
+    assert!(std::rc::Rc::ptr_eq(&before[0], &plan(&scene, 0).unwrap()));
+    assert!(plan(&scene, 1).is_none());
+    // The first line keeps its width.
+    assert_written(&mut scene, [("shade1", 399 * 16)]);
+    // One feature changes its width. Its color changes too, but not its shape.
+    let mut changed = scene.features[210].clone();
+    changed["properties"]["key"] = json!(50);
+    scene.edit(changed);
+    assert_written(&mut scene, [("shade0", 16), ("shade1", 16)]);
+    for (name, value) in [("line-gap-width", 3), ("line-offset", 2), ("line-blur", 1), ("line-width", 0)] {
+        scene.set_paint(name, json!(value));
+        scene.show();
+        assert!(written(&scene).keys().all(|k| k.ends_with('1')), "{name}");
+    }
+}
+
+fn by_key_color() -> J {
+    json!(["interpolate", ["linear"], ["get", "key"], 0, "#f00", 400, "#00f"])
+}
+
+#[test]
+fn an_edit_updates_a_polygon_and_its_boundary() {
+    let mut scene = Scene::with(both());
+    let mut edit = |corners, r| {
+        scene.edit(regular(210, place(210), r, corners));
+        scene.show()
+    };
+    for corners in [4, 5, 6, 5, 4, 9, 3] {
+        let n = edit(corners, 0.004);
+        assert!((1..3000).contains(&n), "{n} bytes for {corners} corners");
+    }
+    // The triangles of a line are drawn after those of all polygons.
+    let kinds: Vec<_> = scene.gpu.header["draws"].as_array().unwrap().iter().map(|d| d["kind"].clone()).collect();
+    assert_eq!(kinds, ["fill", "line"]);
+}
+
+#[test]
+fn a_feature_state_changes_a_width_and_its_hits() {
+    let mut scene = Scene::with(vec![line()]);
+    scene.set_paint("line-width", json!(["case", ["boolean", ["feature-state", "on"], false], 20, 2]));
+    scene.show();
+    for ids in [&[210][..], &[210, 7], &[7], &[]] {
+        scene.select(ids);
+        let changed = scene.show();
+        assert_eq!(changed, 16, "one line changes at a time");
+    }
+}
+
+#[test]
+fn sorted_lines_and_joints_by_feature_match() {
+    let mut sorted = line();
+    sorted["layout"] = json!({"line-sort-key":["-",0,["get","key"]],
+        "line-join":["match",["get","kind"],0,"miter","round"]});
+    let mut scene = Scene::with(vec![sorted]);
+    scene.edit(regular(210, place(210), 0.004, 4));
+    let n = scene.show();
+    assert!((1..1500).contains(&n), "{n}");
+    let mut changed = scene.features[210].clone();
+    changed["geometry"] = json!({"type":"MultiLineString","coordinates":[[[0.03, 0.03], [0.05, 0.06]], [[0.06, 0.03], [0.06, 0.06], [0.07, 0.07]]]});
+    scene.edit(changed);
+    scene.show();
+}
+
+#[test]
+fn a_layer_that_a_shader_cannot_draw_is_left_out() {
+    let mut layers = both();
+    layers.push(json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{"fill-extrusion-height":20}}));
+    let mut scene = Scene::with(layers);
+    let whole = scene.gpu.header["draws"].as_array().unwrap().len();
+    for (value, skipped) in [(json!("hatch"), 1), (J::Null, 0), (json!("cross"), 1), (J::Null, 0)] {
+        scene.set_paint("fill-extrusion-pattern", value);
+        // The other layers are drawn, and their features are found.
+        scene.show();
+        let list = scene.gpu.header["skipped"].as_array().unwrap();
+        assert_eq!(list.len(), skipped);
+        assert!(
+            list.iter().all(|s| s["layer"] == "houses" && s["reason"].as_str().unwrap().contains("pattern")),
+            "{list:?}"
+        );
+        assert_eq!(scene.gpu.header["draws"].as_array().unwrap().len(), whole - skipped);
+        let index = scene.r.take_feature_index();
+        assert!(index.is_none(), "the hits were taken");
+    }
+}
+
+#[test]
+fn a_layer_is_put_on_the_others_as_a_whole() {
+    let mut scene = Scene::with(vec![outlined(), line()]);
+    let groups = |scene: &Scene| scene.gpu.header["groups"].clone();
+    assert_eq!(groups(&scene), json!([]));
+    scene.set_paint("line-layer-opacity", json!(0.5));
+    assert_eq!(scene.show(), 0, "nothing in the layer changes");
+    assert_eq!(groups(&scene), json!([{"first":2,"end":3,"opacity":0.5,"blend":"normal"}]));
+    scene.set_paint("fill-layer-blend", json!("multiply"));
+    assert_eq!(scene.show(), 0);
+    let fill = json!({"first":0,"end":2,"opacity":1.0,"blend":"multiply"});
+    assert_eq!(groups(&scene), json!([fill, {"first":2,"end":3,"opacity":0.5,"blend":"normal"}]));
+    // Like on the CPU, a layer without opacity is not there to be found.
+    scene.set_paint("line-layer-opacity", json!(0));
+    scene.show();
+    assert_eq!(groups(&scene), json!([fill]));
+    scene.set_paint("line-layer-opacity", json!(1));
+    scene.show();
+    assert_eq!(groups(&scene), json!([fill]));
+}
+
+fn patterned(name: &str) -> J {
+    let mut layer = if name.starts_with("fill") { outlined() } else { line() };
+    layer["paint"][name] = match name {
+        "line-gradient" => gradient("#f00"),
+        _ => json!(["match", ["get", "kind"], 0, "hatch", "cross"]),
+    };
+    if name == "line-gradient" {
+        layer["id"] = json!("graded");
+    }
+    layer
+}
+
+fn gradient(end: &str) -> J {
+    json!(["interpolate", ["linear"], ["line-progress"], 0, "#00f", 1, end])
+}
+
+#[test]
+fn a_pattern_is_sent_once() {
+    for (name, layer) in [("fill-pattern", patterned("fill-pattern")), ("line-pattern", patterned("line-pattern"))] {
+        let mut scene = Scene::with(vec![layer]);
+        assert_eq!(scene.show(), 0);
+        scene.set_paint(name, json!("cross"));
+        let n = scene.show();
+        assert!(n <= 16 * 3 + 400 * 4, "{name}: {n}, the image is there already");
+        scene.set_paint(name, json!("shape"));
+        let n = scene.show();
+        assert!((1..=16 * 3 + 400 * 4 + 400).contains(&n), "{name}: {n}, only the new image");
+        scene.edit(regular(210, place(210), 0.004, 4));
+        let n = scene.show();
+        assert!((1..3000).contains(&n), "{name}: {n}");
+        // Without its image, a feature is not shown.
+        scene.set_paint(name, json!(["match", ["get", "kind"], 0, "missing", "hatch"]));
+        scene.show();
+    }
+}
+
+#[test]
+fn an_image_that_changes_is_sent_again() {
+    let mut scene = Scene::with(vec![patterned("fill-pattern")]);
+    let replace = |r: &mut Renderer, k: usize| {
+        let pixels: Vec<u8> = (0..6 * 4 * 4).map(|i| if i % 4 == 3 { 255 } else { (i * k % 200) as u8 }).collect();
+        r.remove_image("hatch").unwrap();
+        r.add_image_rgba("hatch", &pixels, [6, 4], "{}").unwrap();
+    };
+    for k in [3, 5, 3] {
+        replace(&mut scene.r, k);
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        assert!((1..3000).contains(&scene.gpu.written), "{}", scene.gpu.written);
+        let mut fresh = renderer(&scene.features, &scene.layers, scene.view);
+        replace(&mut fresh, k);
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame().unwrap());
+        assert!(scene.gpu.scene() == expected.scene(), "the pixels differ");
+    }
+}
+
+#[test]
+fn a_gradient_changes_apart_from_the_lines() {
+    let mut scene = Scene::with(vec![patterned("line-gradient")]);
+    assert_eq!(scene.gpu.header["draws"][0]["kind"], "gradient");
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("line-gradient", gradient("#0f0"));
+    let ramp = scene.show();
+    assert!((1..100_000).contains(&ramp), "{ramp}, only the new colors");
+    scene.set_paint("line-gradient", gradient("#f00"));
+    scene.show();
+    // Colors that nobody uses any more do not pile up.
+    let size = |scene: &Scene| {
+        let sheet = scene.gpu.header["draws"][0]["sheet"].as_u64().unwrap();
+        scene.gpu.meshes[&sheet]["texels"].len()
+    };
+    let mut most = 0;
+    for i in 0..60 {
+        scene.set_paint("line-gradient", gradient(&format!("#{:06x}", i * 4001 + 1)));
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        most = most.max(size(&scene));
+    }
+    scene.show();
+    assert!(most < 24 << 20, "{most}");
+}
+
+#[test]
+fn dashes_by_feature_share_their_rows() {
+    let mut scene = Scene::with(vec![dashed()]);
+    let by_kind = |a: J, b: J| json!(["match", ["get", "kind"], 0, ["literal", a], ["literal", b]]);
+    scene.set_paint("line-dasharray", by_kind(json!([2, 1]), json!([3, 1])));
+    scene.show();
+    scene.set_paint("line-dasharray", by_kind(json!([3, 1]), json!([2, 1])));
+    let n = scene.show();
+    assert!(n <= 400 * 16, "{n}, both rows are there already");
+    scene.set_paint("line-width", json!(6));
+    scene.show();
+}
+
+/// The CPU shows nothing either.
+#[test]
+fn dashes_without_a_length_hide_the_line() {
+    for value in [json!([0, 0]), json!(["match", ["get", "kind"], 0, ["literal", [0, 0]], ["literal", [0, 0]]])] {
+        let mut layer = line();
+        layer["paint"]["line-dasharray"] = value;
+        let mut scene = Scene::with(vec![layer]);
+        let shown = scene.r.render().unwrap();
+        let empty = renderer(&scene.features, &[], view()).render().unwrap();
+        let differ = shown.iter().zip(&empty).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0);
+    }
+}
+
+#[test]
+fn hits_are_indexed_when_asked_and_then_patched() {
+    let mut scene = Scene::with(both()).defer();
+    let frame = |scene: &mut Scene| {
+        scene.r.gpu_frame().unwrap();
+        scene.r.take_feature_index().unwrap()
+    };
+    let pan = |scene: &mut Scene, dx: f64| scene.set_view(View { center: [0.044 + dx, 0.044], ..view() });
+    let edit = |scene: &mut Scene, r: f64| scene.edit(regular(210, place(210), r, 4));
+    assert!(!frame(&mut scene).awaits_hits(), "nothing changed");
+    pan(&mut scene, 0.001);
+    let held = frame(&mut scene);
+    assert!(held.awaits_hits());
+    // The edit builds the hits of the frame in use, and patches them for the next.
+    edit(&mut scene, 0.004);
+    assert!(!held.awaits_hits());
+    assert!(!frame(&mut scene).awaits_hits());
+    // Nobody can ask for the hits of this frame any more, so they are never built.
+    pan(&mut scene, 0.002);
+    drop(frame(&mut scene));
+    edit(&mut scene, 0.002);
+    let last = frame(&mut scene);
+    assert!(last.awaits_hits());
+    scene.r.settle_hits();
+    assert!(!last.awaits_hits());
+    edit(&mut scene, 0.003);
+    assert!(!frame(&mut scene).awaits_hits());
+    // A new width moves the hits of the lines only.
+    scene.set_paint("line-width", json!(9));
+    assert!(frame(&mut scene).awaits_hits());
+}
+
+#[test]
+fn a_gpu_frame_leaves_the_later_hits_of_the_cpu_frame_alone() {
+    let mut scene = Scene::with(both()).defer();
+    scene.r.render().unwrap();
+    for step in 1..4 {
+        scene.set_view(View { center: [0.044 + step as f64 * 0.001, 0.044], ..view() });
+        scene.r.render().unwrap();
+        drop(scene.r.take_feature_index());
+        scene.r.gpu_frame().unwrap();
+        scene.edit(regular(210, place(210), 0.002 + step as f64 * 0.001, 4));
+        let pixels = scene.r.render().unwrap();
+        let index = scene.r.take_feature_index().unwrap();
+        let mut fresh = Renderer::new(&document(&scene.features, &scene.layers), scene.view).unwrap();
+        fresh.enable_feature_queries();
+        assert!(pixels == fresh.render().unwrap());
+        let expected = fresh.take_feature_index().unwrap();
+        let expected = hits(&mut fresh, expected);
+        assert_hits(&mut scene.r, index, &expected);
+    }
+}
+
+/// The colors on the way from one to another, whatever the slots are.
+#[test]
+fn paint_moves_with_time() {
+    let mut scene = Scene::with(both());
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        (scene.gpu.written, scene.gpu.header["pending"] == true)
+    };
+    assert_eq!(at(&mut scene, 0.), (0, false));
+    scene.set_paint("line-color", json!("#0f0"));
+    let (first, pending) = at(&mut scene, 1000.);
+    assert!(pending && first <= 400 * 20, "{first}");
+    let (next, pending) = at(&mut scene, 1100.);
+    assert!(pending && (1..=400 * 20).contains(&next), "{next}, every feature has its own color on the way");
+    let (last, pending) = at(&mut scene, 1400.);
+    assert!(!pending && last > 0);
+    assert_eq!(at(&mut scene, 1500.), (0, false));
+    assert!(scene.show() == 0, "a frame without a time shows the same");
+    // One color for all needs only itself.
+    scene.set_paint("line-color", json!("#00f"));
+    at(&mut scene, 2000.);
+    assert_eq!(at(&mut scene, 2100.), (16, true));
+    // A frame without a time ends the transition.
+    scene.show();
+    assert_eq!(scene.gpu.header["pending"], false);
+}
+
+/// The CPU indexes what it draws, so its hits have the size on the way.
+#[test]
+fn hits_grow_with_a_size_in_transition() {
+    let by_kind = |small: f64, large: f64| json!(["match", ["get", "kind"], 0, small, large]);
+    let dots = json!({"id":"dots","type":"circle","source":"s","paint":{"circle-radius":2}});
+    for (layer, name, sizes) in [
+        (dots.clone(), "circle-radius", [json!(22), json!(3)]),
+        (dots.clone(), "circle-radius", [by_kind(20., 10.), json!(4)]),
+        (dots, "circle-stroke-width", [json!(20), json!(0)]),
+        (line(), "line-width", [json!(24), json!(2)]),
+        (line(), "line-width", [by_kind(20., 10.), json!(4)]),
+    ] {
+        let mut scene = Scene::with(vec![layer.clone()]);
+        let mut cpu = renderer(&scene.features, &[layer], scene.view);
+        cpu.enable_feature_queries();
+        let check = |scene: &mut Scene, cpu: &mut Renderer, now: f64| {
+            scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap();
+            cpu.render_frame_ms(0, Some(now), 300.).unwrap();
+            let expected = cpu.take_feature_index().unwrap();
+            let expected = hits(cpu, expected);
+            let index = scene.r.take_feature_index().unwrap();
+            hits(&mut scene.r, index) == expected
+        };
+        assert!(check(&mut scene, &mut cpu, 0.));
+        for (k, size) in sizes.into_iter().enumerate() {
+            let id = scene.layers[0]["id"].clone();
+            scene.set_paint(name, size.clone());
+            let edit = json!([{"type":"paint","id":id,"property":name,"value":size}]).to_string();
+            cpu.apply_layer_edits_json(&edit).unwrap();
+            let start = 1000. * (k + 1) as f64;
+            for after in [0., 100., 500.] {
+                assert!(check(&mut scene, &mut cpu, start + after), "{name} {size} after {after} ms");
+            }
+        }
+    }
+}
+
+#[test]
+fn labels_fade_with_time() {
+    let mut scene = Scene::with(labels());
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        (written(scene), scene.gpu.header["pending"] == true)
+    };
+    at(&mut scene, 0.);
+    scene.set_view(View { zoom: 12.6, ..view() });
+    assert!(at(&mut scene, 1000.).1);
+    // New labels are sent once they show at all.
+    at(&mut scene, 1100.);
+    let (sizes, pending) = at(&mut scene, 1170.);
+    assert!(pending && sizes.keys().all(|k| k == "paint"), "{sizes:?}, only the opacities change");
+    assert!(!at(&mut scene, 1500.).1);
+    scene.show();
+}
+
+/// Independent sequences, so that they run at the same time.
+macro_rules! random_changes {
+    ($($name:ident: $scene:expr, $seed:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            random_changes($scene, $seed);
+        }
+    )*};
+}
+
+fn dashed() -> J {
+    let mut layer = line();
+    layer["paint"]["line-dasharray"] = json!([2, 1]);
+    layer
+}
+
+#[test]
+fn dashes_change_apart_from_the_lines() {
+    let mut scene = Scene::with(vec![dashed()]);
+    let kind = |scene: &Scene| scene.gpu.header["draws"][0]["kind"].clone();
+    assert_eq!(kind(&scene), "dash");
+    scene.set_paint("line-dasharray", json!([3, 1, 1]));
+    assert_eq!(scene.show(), 256, "only the new pattern is sent");
+    scene.set_paint("line-dasharray", json!([2, 1]));
+    assert_eq!(scene.show(), 0, "the old pattern is still there");
+    // The width scales the dashes too.
+    scene.set_paint("line-width", json!(6));
+    assert_written(&mut scene, [("shade1", 16), ("shade2", 16)]);
+    scene.set_paint("line-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
+    assert_written(&mut scene, [("shade0", 16)]);
+    // Between integer zooms, the stroke grows but the dashes keep their width.
+    scene.set_paint("line-width", json!(["interpolate", ["linear"], ["zoom"], 12, 6, 13, 10]));
+    scene.show();
+    scene.set_view(View { zoom: 12.5, ..view() });
+    assert_written(&mut scene, [("shade1", 16)]);
+    let moved = |scene: &mut Scene, r| {
+        scene.edit(regular(210, place(210), r, 4));
+        scene.show()
+    };
+    let n = moved(&mut scene, 0.004);
+    assert!((1..3000).contains(&n), "{n}");
+    // A solid line has other vertices.
+    scene.set_paint("line-dasharray", json!(null));
+    assert!(scene.show() > 100_000);
+    assert_eq!(kind(&scene), "line");
+    scene.set_paint("line-dasharray", json!([2, 1]));
+    assert!(scene.show() > 100_000);
+}
+
+#[test]
+fn a_channel_that_comes_back_has_no_old_values() {
+    let by_kind = |a, b| json!(["match", ["get", "kind"], 0, a, b]);
+    let by_key = |far: f64| json!(["interpolate", ["linear"], ["get", "key"], 0, 0.1, 400, far]);
+    let mut dash = Scene::with(vec![dashed()]);
+    dash.set_paint("line-width", by_key(9.));
+    dash.show();
+    dash.set_paint("line-dasharray", json!(null));
+    dash.set_paint("line-width", by_key(3.));
+    dash.show();
+    dash.set_paint("line-dasharray", json!([2, 1]));
+    dash.show();
+    let mut fill = Scene::with(vec![outlined()]);
+    fill.set_paint("fill-opacity", by_key(0.9));
+    fill.set_paint("fill-outline-color", by_kind("#f00", "#00f"));
+    fill.show();
+    fill.set_paint("fill-outline-color", json!(null));
+    fill.set_paint("fill-opacity", by_key(0.3));
+    fill.show();
+    fill.set_paint("fill-outline-color", by_kind("#f00", "#00f"));
+    fill.show();
+}
+
+fn outlined() -> J {
+    let mut paint = paint();
+    paint["fill-antialias"] = json!(true);
+    fill(&paint, &json!({}))
+}
+
+#[test]
+fn an_outline_needs_no_upload_of_its_own() {
+    let mut scene = Scene::with(vec![outlined(), line()]);
+    let kinds = |scene: &Scene| -> Vec<(J, J)> {
+        let draws = scene.gpu.header["draws"].as_array().unwrap();
+        draws.iter().map(|d| (d["kind"].clone(), d["mark"].clone())).collect()
+    };
+    assert_eq!(kinds(&scene), [("fill".into(), 0.into()), ("outline".into(), 255.into()), ("line".into(), 0.into())]);
+    scene.set_paint("fill-antialias", json!(false));
+    assert_eq!(scene.show(), 0);
+    assert_eq!(kinds(&scene).len(), 2);
+    scene.set_paint("fill-antialias", json!(true));
+    assert_eq!(scene.show(), 0);
+    // An opaque color hides the outline inside.
+    scene.set_paint("fill-color", json!("#123"));
+    scene.set_paint("fill-opacity", json!(1));
+    scene.show();
+    assert_eq!(kinds(&scene)[..2], [("fill".into(), 1.into()), ("outline".into(), 1.into())]);
+    // The first color of its own needs a buffer. The next one changes a single value.
+    scene.set_paint("fill-outline-color", json!("#f00"));
+    scene.show();
+    assert_eq!(kinds(&scene)[1].1, 255);
+    scene.set_paint("fill-outline-color", json!("#0f0"));
+    assert_written(&mut scene, [("shade1", 4)]);
+    scene.set_paint("fill-color", json!("#321"));
+    assert_written(&mut scene, [("shade0", 4)]);
+    let mut scene = Scene::with(vec![outlined()]);
+    scene.edit(regular(210, place(210), 0.004, 4));
+    assert_eq!(scene.show(), mesh_bytes(4));
+}
+
+#[test]
+fn outlines_follow_holes_parts_and_open_rings() {
+    let mut scene = Scene::with(vec![outlined()]);
+    let edges = |scene: &Scene| scene.gpu.scene()[1].2.len();
+    let before = edges(&scene);
+    let square = |r: f64| {
+        let [x, y] = place(210);
+        json!([[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]])
+    };
+    let hole = |r: f64| {
+        let mut ring = square(r);
+        ring.as_array_mut().unwrap().reverse();
+        ring
+    };
+    let mut change = |geometry: J| {
+        let mut f = scene.features[210].clone();
+        f["geometry"] = geometry;
+        scene.edit(f);
+        scene.show();
+        edges(&scene) as i64 - before as i64
+    };
+    assert_eq!(change(json!({"type":"Polygon","coordinates":[square(0.004), hole(0.002)]})), 4);
+    assert_eq!(change(json!({"type":"MultiPolygon","coordinates":[[square(0.004), hole(0.003)], [square(0.001)]]})), 8);
+    // A fill closes the ring of a line.
+    let [x, y] = place(210);
+    let line = json!([[x, y], [x + 0.004, y], [x + 0.004, y + 0.004]]);
+    assert_eq!(change(json!({"type":"LineString","coordinates":line})), -1);
+    assert_eq!(change(json!({"type":"Polygon","coordinates":[square(0.003)]})), 0);
+}
+
+fn both() -> Vec<J> {
+    vec![fill(&paint(), &json!({})), line()]
+}
+
+/// Labels over parcels, most of which find no room.
+fn labels() -> Vec<J> {
+    let symbols = json!({"id":"labels","type":"symbol","source":"s",
+        "layout":{"text-field":["concat","A",["get","key"]],"text-font":["Test Font"],"text-size":10,"icon-image":"dot",
+            "text-anchor":"top","text-offset":[0,0.5]},
+        "paint":{"text-color":["match",["get","kind"],0,"#800","#008"],"text-halo-color":"#fff","text-halo-width":1}});
+    vec![fill(&paint(), &json!({})), symbols]
+}
+
+#[test]
+fn shared_label_layout_preserves_each_layers_hits_on_cpu_and_gpu() {
+    let mut layers = labels();
+    let mut copy = layers[1].clone();
+    copy["id"] = json!("copy");
+    copy["paint"]["text-color"] = json!("#090");
+    let mut hidden = line();
+    hidden["paint"]["line-layer-opacity"] = json!(0);
+    layers.extend([hidden, copy]);
+    let mut r = renderer(&[regular(0, view().center, 0.003, 4)], &layers, view());
+    r.enable_feature_queries();
+    let query = |r: &mut Renderer| {
+        let mut index = r.take_feature_index().unwrap();
+        r.settle_hits();
+        index.complete();
+        let hits: Vec<J> = serde_json::from_str(&index.query_json(r#"{"bounds":[220,220,292,292]}"#).unwrap()).unwrap();
+        hits.into_iter().map(|hit| hit["layer"].clone()).collect::<Vec<_>>()
+    };
+    r.render().unwrap();
+    let cpu = query(&mut r);
+    assert_eq!(cpu, ["copy", "labels", "parcels"]);
+    r.gpu_frame().unwrap();
+    assert_eq!(query(&mut r), cpu);
+}
+
+#[test]
+fn labels_send_what_changed() {
+    let mut scene = Scene::with(labels());
+    let kinds: Vec<_> = scene.gpu.scene().iter().map(|(.., quads)| quads.len()).collect();
+    assert!(kinds.len() == 3 && kinds[1] > 20 && kinds[2] > 60, "{kinds:?}");
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("text-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
+    assert_written(&mut scene, [("paint", 24)]);
+    // The first label is always placed.
+    scene.edit(regular(0, [0.0041, 0.004], 0.003, 4));
+    let fill = mesh_bytes(4);
+    let sent = scene.show() - fill;
+    assert_eq!(sent, 2 * 24, "the positions of its icon and its text");
+    let of_labels = |scene: &mut Scene, x| {
+        scene.set_view(View { center: [x, 0.044], ..view() });
+        scene.show();
+        let sizes = written(scene);
+        ["instance", "record", "paint", "quads", "texels"].iter().filter_map(|k| sizes.get(*k)).sum::<u64>()
+    };
+    assert_eq!(of_labels(&mut scene, 0.0445), 0, "the same labels are placed");
+    let panned = of_labels(&mut scene, 0.08);
+    assert!((1..12_000).contains(&panned), "{panned}");
+}
+
+/// Labels are placed again only when placement could read something else.
+#[test]
+fn an_unchanged_placement_is_used_again() {
+    let mut layers = labels();
+    let global = |key: &str, default: J| json!(["coalesce", ["global-state", key], default]);
+    layers[1]["layout"]["text-allow-overlap"] = global("overlap", json!(false));
+    layers[1]["paint"]["text-color"] = global("ink", json!("#123"));
+    let mut scene = Scene::with(layers);
+    let reused = |scene: &mut Scene| {
+        crate::cache_profile::WORK.take();
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        let work = crate::cache_profile::WORK.take();
+        assert!(work.reused_placements <= 1);
+        assert_eq!(work.reused_placements == 0, work.placement_attempts > 0);
+        // Whatever was reused must be what a new renderer places.
+        scene.show();
+        work.reused_placements == 1
+    };
+    assert!(reused(&mut scene));
+    for (name, value, kept) in [
+        ("text-color", json!("#080"), true),
+        ("text-opacity", json!(["match", ["get", "kind"], 0, 0.5, 1]), true),
+        ("text-halo-width", json!(2), true),
+        ("fill-color", json!("#0ff"), true),
+        ("text-translate", json!([9, 4]), false),
+        ("text-translate", json!([9, 4]), true),
+        ("icon-translate", json!([0, 7]), false),
+        ("icon-translate-anchor", json!("viewport"), true),
+    ] {
+        scene.set_paint(name, value);
+        assert_eq!(reused(&mut scene), kept, "{name}");
+    }
+    scene.select(&[3, 4]);
+    assert!(reused(&mut scene), "a feature state");
+    scene.edit(regular(0, [0.0041, 0.004], 0.003, 4));
+    assert!(!reused(&mut scene), "a moved label");
+    for view in
+        [View { center: [0.0441, 0.044], ..view() }, View { zoom: 12.2, ..view() }, View { width: 500, ..view() }]
+    {
+        scene.set_view(view);
+        assert!(!reused(&mut scene), "a new view");
+    }
+    assert!(reused(&mut scene));
+    // The style itself never changes here.
+    for (state, kept) in [(json!({"ink":"#f00"}), true), (json!({"overlap":true}), false), (json!({}), false)] {
+        scene.r.set_global_state_json(Some(&state.to_string())).unwrap();
+        crate::cache_profile::WORK.take();
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        assert_eq!(crate::cache_profile::WORK.take().reused_placements == 1, kept, "{state}");
+    }
+    let edit = json!([{"type":"layout","id":"labels","property":"text-optional","value":true}]);
+    scene.r.apply_layer_edits_json(&edit.to_string()).unwrap();
+    scene.layers[1]["layout"]["text-optional"] = json!(true);
+    assert!(!reused(&mut scene), "a new layout");
+}
+
+/// Tests compare each placement with one of all labels, and each list of shown labels with a search.
+#[test]
+fn labels_far_from_the_view_are_left_out() {
+    let layout = [
+        json!({}),
+        json!({"text-offset":[0,14],"text-padding":9}),
+        json!({"text-variable-anchor":["top","left","bottom"],"text-radial-offset":12}),
+        json!({"text-rotation-alignment":"map","text-rotate":["*",10,["get","kind"]],"icon-rotation-alignment":"map"}),
+        json!({"text-writing-mode":["vertical","horizontal"],"symbol-z-order":"viewport-y"}),
+        json!({"symbol-sort-key":["%",["get","key"],7],"text-size":30}),
+    ];
+    for (layout, all) in layout.into_iter().map(|l| (l, false)).chain([
+        // Labels that always show keep their place in the buffers.
+        (json!({"text-allow-overlap":true}), true),
+        (json!({"icon-allow-overlap":true,"text-optional":true}), true),
+    ]) {
+        let mut layers = vec![labels().remove(1)];
+        layers[0]["filter"] = json!(["==", ["geometry-type"], "Point"]);
+        layers[0]["layout"].as_object_mut().unwrap().extend(layout.as_object().unwrap().clone());
+        layers[0]["paint"]["text-translate"] = json!([40, -30]);
+        let points: Vec<J> =
+            (0..2500).map(|i| point(i, [(i % 50) as f64 * 0.002 - 0.01, (i / 50) as f64 * 0.002 - 0.01])).collect();
+        // Most of a tile of the source lies outside the view.
+        let close = View { zoom: 12.9, width: 200, height: 160, ..view() };
+        let mut r = renderer(&points, &layers, close);
+        r.enable_feature_queries();
+        r.gpu_frame().unwrap();
+        let mut replaced = 0;
+        for step in 0..12 {
+            let x = 0.044 + step as f64 * 0.0041;
+            let bearing = if step % 3 == 2 { 35. } else { 0. };
+            r.set_view(View { center: [x, 0.044], zoom: 12.9 - step as f64 * 0.05, bearing, ..close });
+            // A label moves into the view from the far corner of its tile.
+            r.update_geojson("s", &[point(357 + step, [x.min(0.08), 0.0443])], &[]).unwrap();
+            crate::cache_profile::WORK.take();
+            r.gpu_frame().unwrap();
+            let work = crate::cache_profile::WORK.take();
+            let attempts = work.placement_attempts;
+            replaced += work.patches;
+            let placed = r.last_placement.borrow();
+            let total: usize = placed.as_ref().unwrap().instances();
+            assert!(attempts > 0 && (attempts < total || all), "{attempts} of {total} for {layout}");
+        }
+        assert!(replaced > 0, "no label was replaced in its tile for {layout}");
+    }
+}
+
+#[test]
+fn labels_of_all_kinds_match_a_new_renderer() {
+    for (layout, paint) in [
+        (json!({"icon-image":"mark"}), json!({"icon-color":"#f00","icon-halo-color":"#0f0","icon-halo-width":2})),
+        (json!({"icon-size":1.5,"text-letter-spacing":-0.1}), json!({"text-halo-width":2})),
+        (json!({"icon-text-fit":"both","text-variable-anchor":["top","left"]}), json!({"text-translate":[3,4]})),
+        (json!({"text-field":["format","A",{"text-color":"#f00"},["image","dot"],"B",{"font-scale":2}]}), json!({})),
+        (json!({"text-allow-overlap":true,"icon-allow-overlap":true}), json!({})),
+        (json!({"text-allow-overlap":true,"symbol-sort-key":["get","kind"]}), json!({"text-halo-width":2})),
+        (json!({"text-size":["interpolate",["linear"],["zoom"],12,["+",8,["get","kind"]],13,20]}), json!({})),
+    ] {
+        let mut layers = labels();
+        for (part, values) in [("layout", layout), ("paint", paint)] {
+            layers[1][part].as_object_mut().unwrap().extend(values.as_object().unwrap().clone());
+        }
+        let mut scene = Scene::with(layers);
+        for step in 1..4 {
+            scene.set_view(View { center: [0.044 + step as f64 * 0.0031, 0.044], ..view() });
+            scene.show();
+            scene.edit(regular(step, place(step), 0.002, 4));
+            scene.show();
+        }
+        scene.set_view(View { zoom: 12.4, ..view() });
+        scene.show();
+    }
+}
+
+#[test]
+fn rotating_and_following_a_line_match_fresh_labels() {
+    let mut scene = Scene::with(labels());
+    let long = json!({"type":"LineString","coordinates":[[0.01, 0.04], [0.08, 0.042]]});
+    scene.edit(json!({"type":"Feature","id":1000,"properties":{"key":1,"kind":1},"geometry":long}));
+    scene.show();
+    for (name, value) in [("text-rotate", json!(30)), ("icon-rotate", json!(30)), ("symbol-placement", json!("line"))] {
+        for change in [value, J::Null] {
+            let edit = json!([{"type":"layout","id":"labels","property":name,"value":change}]);
+            scene.r.apply_layer_edits_json(&edit.to_string()).unwrap();
+            if change.is_null() {
+                scene.layers[1]["layout"].as_object_mut().unwrap().remove(name);
+            } else {
+                scene.layers[1]["layout"][name] = change;
+            }
+            scene.show();
+            assert_eq!(scene.show(), 0);
+        }
+    }
+}
+
+random_changes! {
+    label_changes_match_a_new_renderer_1: Scene::with(labels()), 20;
+    label_changes_match_a_new_renderer_2: Scene::with(labels()), 21;
+    label_changes_match_a_new_renderer_3: Scene::with(labels()).defer(), 22;
+    fill_changes_match_a_new_renderer_1: Scene::with(vec![fill(&paint(), &json!({}))]), 1;
+    fill_changes_match_a_new_renderer_2: Scene::with(vec![fill(&paint(), &json!({}))]), 2;
+    fill_changes_match_a_new_renderer_3: Scene::with(vec![fill(&paint(), &json!({}))]), 3;
+    line_changes_match_a_new_renderer_1: Scene::with(vec![line()]), 4;
+    line_changes_match_a_new_renderer_2: Scene::with(vec![line()]), 5;
+    line_changes_match_a_new_renderer_3: Scene::with(vec![line()]), 6;
+    polygon_and_boundary_changes_match_a_new_renderer_1: Scene::with(both()), 7;
+    polygon_and_boundary_changes_match_a_new_renderer_2: Scene::with(both()), 8;
+    polygon_and_boundary_changes_match_a_new_renderer_3: Scene::with(both()), 9;
+    dash_changes_match_a_new_renderer_1: Scene::with(vec![dashed()]), 17;
+    dash_changes_match_a_new_renderer_2: Scene::with(vec![dashed()]).defer(), 18;
+    dash_changes_match_a_new_renderer_3: Scene::with(vec![outlined(), dashed()]), 19;
+    pattern_changes_match_a_new_renderer_1: Scene::with(vec![patterned("fill-pattern")]), 27;
+    pattern_changes_match_a_new_renderer_2: Scene::with(vec![patterned("line-pattern")]), 28;
+    pattern_changes_match_a_new_renderer_3: Scene::with(vec![patterned("fill-pattern"), line()]).defer(), 29;
+    gradient_changes_match_a_new_renderer_1: Scene::with(vec![patterned("line-gradient")]), 30;
+    gradient_changes_match_a_new_renderer_2: Scene::with(vec![patterned("line-gradient")]).defer(), 31;
+    outline_changes_match_a_new_renderer_1: Scene::with(vec![outlined()]), 14;
+    outline_changes_match_a_new_renderer_2: Scene::with(vec![outlined()]), 15;
+    outline_changes_match_a_new_renderer_3: Scene::with(vec![outlined(), line()]).defer(), 16;
+    circle_changes_match_a_new_renderer_1: Scene::with(vec![circle()]), 23;
+    circle_changes_match_a_new_renderer_2: Scene::with(vec![circle()]), 24;
+    circle_changes_match_a_new_renderer_3: Scene::with(vec![sorted_circle()]), 25;
+    circle_changes_match_a_new_renderer_4: Scene::with(vec![fill(&paint(), &json!({})), circle()]).defer(), 26;
+    changes_with_later_hits_match_a_new_renderer_1: Scene::with(vec![fill(&paint(), &json!({}))]).defer(), 10;
+    changes_with_later_hits_match_a_new_renderer_2: Scene::with(vec![line()]).defer(), 11;
+    changes_with_later_hits_match_a_new_renderer_3: Scene::with(both()).defer(), 12;
+    changes_with_later_hits_match_a_new_renderer_4: Scene::with(both()).defer(), 13;
+    changes_below_and_above_buildings_match_a_new_renderer_1: Scene::with(town()), 14;
+    changes_below_and_above_buildings_match_a_new_renderer_2: Scene::with(town()).defer(), 15;
+}
+
+fn random_changes(mut scene: Scene, seed: u64) {
+    let types: Vec<String> = scene.layers.iter().map(|l| l["type"].as_str().unwrap().to_owned()).collect();
+    let (mut state, mut small) = (seed.wrapping_mul(0x2545_f491_4f6c_dd1d), 0);
+    let mut random = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % n
+    };
+    let outlined = scene.layers[0]["paint"]["fill-antialias"] == true;
+    let paints = scene.layers[0]["paint"].clone();
+    let repeats = ["fill-pattern", "line-pattern", "line-gradient"].into_iter().find(|name| !paints[name].is_null());
+    for step in 0..50 {
+        let mut structural = false;
+        for _ in 0..1 + random(3) {
+            if let Some(name) = repeats.filter(|_| random(4) == 0) {
+                let by_kind = json!(["match", ["get", "kind"], 0, "missing", 1, "shape", "hatch"]);
+                let on = json!(["case", ["boolean", ["feature-state", "on"], false], "cross", "hatch"]);
+                let images = [J::Null, json!("hatch"), by_kind, on][random(4)].clone();
+                let gradients = [J::Null, gradient("#0f0"), gradient("#f0f"), gradient("#f00")][random(4)].clone();
+                scene.set_paint(name, if name == "line-gradient" { gradients } else { images });
+                structural = true;
+                continue;
+            }
+            let ty = &types[random(types.len())];
+            if ty == "symbol" && random(2) == 0 {
+                let on = json!(["case", ["boolean", ["feature-state", "on"], false], "#f00", "#333"]);
+                let by_kind = json!(["match", ["get", "kind"], 0, "#800", 1, "#080", "#008"]);
+                let color = [json!("#123"), by_kind, on][random(3)].clone();
+                let number =
+                    [json!(0), json!(1), json!(0.5), json!(["match", ["get", "kind"], 0, 1, 0.3])][random(4)].clone();
+                match random(7) {
+                    6 => scene.set_paint("text-translate", json!([random(3) * 5, 0])),
+                    0 => scene.set_paint("text-color", color),
+                    1 => scene.set_paint("text-halo-color", color),
+                    2 => scene.set_paint("text-halo-width", number),
+                    3 => scene.set_paint("text-opacity", number),
+                    4 => scene.set_paint("icon-opacity", number),
+                    _ => scene.set_view(View { zoom: 12. + random(3) as f64 * 0.3, ..view() }),
+                }
+                continue;
+            }
+            let ty = if ty == "symbol" { &types[0] } else { ty };
+            match random(if ["line", "circle", "fill-extrusion"].contains(&ty.as_str()) || outlined { 30 } else { 26 })
+            {
+                26.. if ty == "fill-extrusion" => {
+                    let on = json!(["case", ["boolean", ["feature-state", "on"], false], 300, 20]);
+                    let height = [json!(0), json!(100), json!(["get", "key"]), on][random(4)].clone();
+                    match random(3) {
+                        0 => scene.set_paint("fill-extrusion-base", json!([0, 10][random(2)])),
+                        _ => scene.set_paint("fill-extrusion-height", height),
+                    }
+                }
+                26.. if ty == "circle" => {
+                    let on = json!(["case", ["boolean", ["feature-state", "on"], false], 12, 2]);
+                    let number = [json!(0), json!(3), json!(["get", "kind"]), on][random(4)].clone();
+                    match random(6) {
+                        0 | 1 => scene.set_paint("circle-radius", number),
+                        2 | 3 => scene.set_paint("circle-stroke-width", number),
+                        4 => scene.set_paint("circle-blur", json!([0., 0.3, 1.][random(3)])),
+                        _ => {
+                            let by_kind = json!(["match", ["get", "kind"], 0, "#800", "#008"]);
+                            scene.set_paint(
+                                "circle-stroke-color",
+                                [json!("#123"), by_kind, by_key_color()][random(3)].clone(),
+                            );
+                        }
+                    }
+                }
+                26.. if ty == "fill" => match random(4) {
+                    0 => scene.set_paint("fill-antialias", json!([true, false][random(2)])),
+                    1 => scene.set_paint("fill-color", json!("#0ff")),
+                    _ => {
+                        let on = json!(["case", ["boolean", ["feature-state", "on"], false], "#f00", "#333"]);
+                        let by_kind = json!(["match", ["get", "kind"], 0, "#800", "#008"]);
+                        scene.set_paint(
+                            "fill-outline-color",
+                            [json!(null), json!("#000"), by_kind, on][random(4)].clone(),
+                        );
+                    }
+                },
+                29.. if random(2) == 0 => {
+                    let by_zoom = json!(["step", ["zoom"], ["literal", [2, 1]], 12.2, ["literal", [1, 2, 3]]]);
+                    let dashes = [json!(null), json!([3, 1]), json!([2, 0]), by_zoom];
+                    scene.set_paint("line-dasharray", dashes[random(4)].clone());
+                }
+                26.. => {
+                    let on = json!(["case", ["boolean", ["feature-state", "on"], false], 12, 2]);
+                    let (name, values) = match random(4) {
+                        0 | 1 => ("line-width", [json!(3), json!(0), json!(["get", "kind"]), on]),
+                        2 => ("line-offset", [json!(0), json!(0), json!(-4), json!(["get", "kind"])]),
+                        _ => ("line-gap-width", [json!(0), json!(0), json!(5), json!(["get", "kind"])]),
+                    };
+                    scene.set_paint(name, values[random(4)].clone());
+                }
+                0 => scene.set_paint(&format!("{ty}-opacity"), json!([0.3, 0.5, 1.][random(3)])),
+                1 => scene.set_paint(&format!("{ty}-translate"), json!([random(3) * 5, 0])),
+                2 => {
+                    let dx = random(3) as f64 * 0.01;
+                    scene.set_view(View { center: [0.044 + dx, 0.044], ..view() });
+                }
+                3 => {
+                    scene.edit(regular(1000 + step, place(random(400)), 0.003, 4));
+                    structural = true;
+                }
+                4 => {
+                    let gone = scene.features.remove(random(scene.features.len()));
+                    scene.r.update_geojson("s", &[], &[gone["id"].clone()]).unwrap();
+                    structural = true;
+                }
+                22..=25 => {
+                    let ids: Vec<usize> = (0..[1, 1, 3, 30][random(4)]).map(|_| random(400)).collect();
+                    scene.select(&ids);
+                }
+                20 | 21 => {
+                    let colors = [
+                        paint()["fill-color"].clone(),
+                        json!(["match", ["get", "kind"], 0, "#ff0", 1, "#0f0", "#00f"]),
+                        json!(["match", ["get", "kind"], 1, "#f00", 0, "#0f0", "#00f"]),
+                        json!(["step", ["get", "key"], "#f00", 200, "#00f"]),
+                        json!(["interpolate", ["linear"], ["get", "key"], 0, "#f00", 400, "#00f"]),
+                        json!("#0ff"),
+                        json!(["case", ["boolean", ["feature-state", "on"], false], "#fff", "#00f"]),
+                        json!([
+                            "case",
+                            ["boolean", ["feature-state", "on"], false],
+                            "#fff",
+                            ["==", ["get", "kind"], 1],
+                            "#f00",
+                            "#00f"
+                        ]),
+                    ];
+                    scene.set_paint(&format!("{ty}-color"), colors[random(8)].clone());
+                }
+                5 => {
+                    let kept = scene.view;
+                    scene.set_view(View { bearing: 20., ..kept });
+                    scene.show();
+                    scene.set_view(kept);
+                }
+                _ => {
+                    let id = scene.features[random(scene.features.len())]["id"].as_u64().unwrap() as usize;
+                    let at = place(if id < 400 { id } else { random(400) });
+                    scene.edit(regular(id, at, 0.002 + random(4) as f64 * 0.001, 3 + random(6)));
+                }
+            }
+        }
+        let written = scene.show();
+        small += usize::from(!structural && written > 0 && written < 3000);
+    }
+    // Circles that sort across tiles are sent again when their number changes, and so are buildings.
+    let whole = scene.layers[0]["layout"].get("circle-sort-key").is_some() || types.contains(&"fill-extrusion".into());
+    assert!(small > 4 || whole, "{small} steps were small");
+}
+
+/// Buildings on the parcels, between layers that send only what changed.
+fn town() -> Vec<J> {
+    let mut layers = both();
+    layers.push(json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{"fill-extrusion-color":"#ac0",
+        "fill-extrusion-height":["+",20,["*",40,["get","kind"]]],"fill-extrusion-opacity":0.5}}));
+    layers.push(circle());
+    layers
+}
+
+/// A circle at each corner of the parcels.
+fn circle() -> J {
+    json!({"id":"dots","type":"circle","source":"s","paint":{"circle-radius":4,"circle-opacity":0.5,
+        "circle-color":["match",["get","kind"],0,"#800","#008"]}})
+}
+
+fn heatmap() -> J {
+    json!({"id":"heat","type":"heatmap","source":"s","paint":{"heatmap-radius":20,
+        "heatmap-weight":["interpolate",["linear"],["get","key"],0,0,400,1]}})
+}
+
+fn sorted_circle() -> J {
+    let mut layer = circle();
+    layer["layout"] = json!({"circle-sort-key":["get","kind"]});
+    layer
+}
+
+fn point(id: usize, at: [f64; 2]) -> J {
+    json!({"id":id,"type":"Feature","properties":{"key":id,"kind":id % 3},"geometry":{"type":"Point","coordinates":at}})
+}
+
+/// Enough points for their tiles to be patched, where four tiles meet.
+fn dots(layer: J) -> Scene {
+    let mut layer = layer;
+    layer["filter"] = json!(["==", ["geometry-type"], "Point"]);
+    let mut scene = Scene::with(vec![layer]);
+    let points = (1000..2600).map(|id| point(id, [(id % 40) as f64 * 0.002 - 0.04, (id / 40) as f64 * 0.002 - 0.09]));
+    let points: Vec<J> = points.collect();
+    scene.r.update_geojson("s", &points, &[]).unwrap();
+    scene.features.extend(points);
+    scene.set_view(View { center: [0.0003, 0.0004], ..view() });
+    scene.show();
+    scene
+}
+
+/// Bytes of a point: its place in the tile, and its slot.
+const DOT: usize = 12;
+
+#[test]
+fn circles_send_what_changed() {
+    let mut scene = dots(circle());
+    let tiles = |scene: &Scene| scene.gpu.header["draws"].as_array().unwrap().len();
+    assert_eq!(tiles(&scene), 4);
+    assert_eq!(scene.show(), 0);
+    scene.edit(point(1710, [0.0201, -0.0061]));
+    assert_eq!(scene.show(), DOT);
+    // The same tiles, seen from elsewhere.
+    scene.set_view(View { center: [0.0013, 0.0024], ..view() });
+    assert_eq!(scene.show(), 0);
+    scene.set_view(View { center: [0.0013, 0.0024], zoom: 12.4, ..view() });
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("circle-translate", json!([3, 1]));
+    assert_eq!(scene.show(), 0);
+    scene.set_paint("circle-color", json!(["match", ["get", "kind"], 0, "#080", "#008"]));
+    assert_written(&mut scene, [("shade0", 4 * 16)]);
+    scene.set_paint("circle-radius", json!(6));
+    assert_written(&mut scene, [("shade1", 4 * 16)]);
+    scene.set_paint("circle-radius", json!(["case", ["boolean", ["feature-state", "on"], false], 12, 6]));
+    scene.show();
+    scene.select(&[1710]);
+    // It is in the buffers of the other tiles too.
+    assert_written(&mut scene, [("shade1", 4 * 16)]);
+    scene.set_paint("circle-stroke-width", json!(2));
+    scene.show();
+    scene.set_paint("circle-stroke-color", json!("#f00"));
+    assert_written(&mut scene, [("shade2", 4 * 16)]);
+}
+
+#[test]
+fn circle_stroke_channel_survives_until_the_transition_ends() {
+    let mut layer = circle();
+    layer["paint"]["circle-stroke-width"] = json!(2);
+    layer["paint"]["circle-stroke-color"] = json!("#f00");
+    let mut scene = Scene::with(vec![layer]);
+    let at = |scene: &mut Scene, now: f64| {
+        scene.gpu.apply(&scene.r.gpu_frame_ms(0., 0, Some(now), 300.).unwrap());
+        let draws = scene.gpu.scene();
+        let (_, shades) = &draws[0].2[0];
+        // The fill, disk parameters and optional stroke each occupy one vec4f.
+        shades[2 * 16..].to_vec()
+    };
+    let red = [1_f32, 0., 0., 1.].map(f32::to_le_bytes).concat();
+    assert_eq!(at(&mut scene, 0.), red);
+    scene.r.set_paint_property("dots", "circle-stroke-width", J::Null).unwrap();
+    at(&mut scene, 1000.);
+    assert_eq!(at(&mut scene, 1100.), red);
+    assert!(at(&mut scene, 1400.).is_empty());
+}
+
+#[test]
+fn a_heatmap_sends_what_changed() {
+    let mut scene = dots(heatmap());
+    assert_eq!(scene.show(), 0);
+    scene.edit(point(1710, [0.0201, -0.0061]));
+    assert_eq!(scene.show(), DOT);
+    for (name, value, limit) in [
+        ("heatmap-intensity", json!(2), 0),
+        ("heatmap-opacity", json!(0.5), 4),
+        ("heatmap-color", json!(["interpolate", ["linear"], ["heatmap-density"], 0, "#fff", 1, "#000"]), 4096),
+        // Its points no longer have classes.
+        ("heatmap-weight", json!(1), 15000),
+    ] {
+        scene.set_paint(name, value);
+        let sent = scene.show();
+        assert!(sent <= limit, "{name}: {sent} bytes");
+    }
+}
+
+#[test]
+fn a_heatmap_of_points_and_paths_changes_its_geometry_mode() {
+    // The points of a tile stay kernels, whatever its polygons become.
+    let mut scene = Scene::with(vec![heatmap()]);
+    let dot = point(1710, [0.0003, 0.0004]);
+    scene.r.update_geojson("s", std::slice::from_ref(&dot), &[]).unwrap();
+    scene.features.push(dot);
+    scene.show();
+    for mode in ["line", "polygon", "point", "line"] {
+        scene.layers[0]["layout"] = json!({"heatmap-geometry-mode":mode});
+        scene.r.set_layout_property("heat", "heatmap-geometry-mode", mode).unwrap();
+        scene.show();
+        let draws = scene.gpu.header["draws"].as_array().unwrap();
+        assert_eq!(draws.last().unwrap()["spans"] == 0, mode == "point");
+        let shown = scene.gpu.scene();
+        let kernels: usize =
+            draws.iter().zip(&shown).filter(|(d, _)| d["kind"] == "kernel").map(|(_, s)| s.2.len()).sum();
+        assert_eq!(kernels == 1, mode != "point", "{mode}: {kernels} kernels");
+    }
+}
+
+#[test]
+fn a_change_of_paint_keeps_the_circles_of_a_tile() {
+    let mut scene = dots(circle());
+    let work = |scene: &mut Scene| {
+        crate::cache_profile::WORK.take();
+        scene.gpu.apply(&scene.r.gpu_frame().unwrap());
+        let work = crate::cache_profile::WORK.take();
+        (work.builds, work.patches)
+    };
+    for (name, value) in
+        [("circle-color", json!("#0f0")), ("circle-radius", json!(["get", "kind"])), ("circle-blur", json!(1))]
+    {
+        scene.set_paint(name, value);
+        assert_eq!(work(&mut scene), (0, 0), "{name}");
+    }
+    scene.edit(point(1710, [0.0201, -0.0061]));
+    assert_eq!(work(&mut scene), (0, 4));
+    // Paint that reads the geometry needs buckets that keep it.
+    scene
+        .set_paint("circle-radius", json!(["case", ["within", {"type":"Polygon","coordinates":[[[-0.01,-0.01],[0.01,-0.01],[0.01,0.01],[-0.01,0.01],[-0.01,-0.01]]]}], 9, 3]));
+    assert_eq!(work(&mut scene), (4, 0));
+    scene.show();
+}
+
+#[test]
+fn a_circle_moves_between_tiles() {
+    let mut scene = dots(circle());
+    // The buffers of both tiles have room for it.
+    for (x, most) in [(0.0002, 3000), (-0.0002, 100), (0.0002, 100), (-0.0004, 100), (0.0101, 60_000)] {
+        scene.edit(point(1700, [x, 0.0102]));
+        let written = scene.show();
+        assert!(written <= most, "{x}: {written}");
+    }
+    let mut parts = point(1700, [0., 0.]);
+    for count in [3, 1, 7, 2] {
+        let at: Vec<_> = (0..count).map(|i| [0.003 * i as f64 - 0.004, 0.0021]).collect();
+        parts["geometry"] = json!({"type":"MultiPoint","coordinates":at});
+        scene.edit(parts.clone());
+        scene.show();
+    }
+}
+
+#[test]
+fn faint_circles_show() {
+    let mut scene = Scene::with(vec![circle()]);
+    for opacity in [
+        json!(0.0001),
+        json!(0.005),
+        json!(["match", ["get", "kind"], 0, 0.005, 0.5]),
+        json!(["*", 0.001, ["get", "key"]]),
+    ] {
+        scene.set_paint("circle-opacity", opacity.clone());
+        scene.show();
+        let shown = scene.gpu.scene();
+        assert!(shown[0].2.iter().any(|(_, shades)| {
+            (f32::from_le_bytes(shades[12..16].try_into().unwrap()) - opacity.as_f64().unwrap_or(0.005) as f32).abs()
+                < 1e-7
+        }));
+    }
+}
+
+/// Such circles share one buffer in pixels.
+#[test]
+fn circles_that_sort_across_tiles_keep_their_order() {
+    let mut scene = dots(sorted_circle());
+    let kinds = |scene: &Scene| -> Vec<J> {
+        scene.gpu.header["draws"].as_array().unwrap().iter().map(|d| d["kind"].clone()).collect()
+    };
+    assert_eq!(kinds(&scene), ["circle"]);
+    assert_eq!(scene.show(), 0);
+    scene.edit(point(1700, [0.0101, 0.0102]));
+    scene.show();
+    scene.edit(point(1700, [0.0102, 0.0102]));
+    assert_eq!(scene.show(), 28);
+    // One tile needs no such order.
+    scene.set_view(View { center: [0.044, 0.044], width: 256, height: 256, ..view() });
+    scene.show();
+    assert_eq!(kinds(&scene), ["point"]);
+    scene.set_view(View { center: [0.0003, 0.0004], ..view() });
+    scene.show();
+    assert_eq!(kinds(&scene), ["circle"]);
+}
+
+#[test]
+fn circles_release_empty_layers() {
+    let mut dots = circle();
+    dots["filter"] = json!(["==", ["geometry-type"], "Point"]);
+    let tint = json!({"id":"tint","type":"background","paint":{"background-opacity":0.25}});
+    let mut scene = Scene::with(vec![dots, tint]);
+    scene.edit(point(1000, [0.044, 0.044]));
+    assert!(scene.show() > 0);
+    assert_eq!(scene.show(), 0);
+    scene.edit(point(1000, [10., 0.044]));
+    assert_eq!(scene.show(), 0);
+    assert!(scene.gpu.meshes.is_empty());
+}
+
+/// The mesh of a layer of buildings in the only tile that has some.
+fn building(r: &Renderer) -> Rc<render::ExtrusionMesh> {
+    let mut meshes = r.gpu.extrusions.values().filter(|m| !m.rows.is_empty());
+    let mesh = Rc::clone(meshes.next().unwrap());
+    assert!(meshes.next().is_none());
+    mesh
+}
+
+/// Where shadows fall, in device pixels from the middle of the flat map.
+fn shadows(gpu: &Gpu) -> Vec<[f64; 2]> {
+    let draws = gpu.header["draws"].as_array().unwrap().iter().filter(|d| d["kind"] == "effects");
+    draws
+        .flat_map(|d| {
+            let [c, s, dx, dy]: [f64; 4] = serde_json::from_value(d["rotation"].clone()).unwrap();
+            let sun: [f64; 2] = serde_json::from_value(d["sun"].clone()).unwrap();
+            let vertices = &gpu.meshes[&d["mesh"].as_u64().unwrap()]["vertex"];
+            vertices.as_chunks::<16>().0.iter().map(move |v| {
+                let [x, y, h] = [0, 4, 8].map(|i| f64::from(f32::from_le_bytes(v[i..i + 4].try_into().unwrap())));
+                let (x, y) = (x + sun[0] * h, y + sun[1] * h);
+                [x * c - y * s + dx, x * s + y * c + dy]
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn null_roof_attributes_use_the_same_mesh_as_omitted_properties() {
+    let mut feature = regular(1, [0.044, 0.044], 0.01, 4);
+    feature["properties"] = json!({"rise":null,"direction":null});
+    let mesh = |layer: &J| {
+        let mut r = renderer(std::slice::from_ref(&feature), std::slice::from_ref(layer), view());
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame().unwrap());
+        gpu.meshes.first_key_value().unwrap().1["vertex"].clone()
+    };
+    let mut layer = json!({"id":"house","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"skillion"},"paint":{"fill-extrusion-height":600}});
+    let default = mesh(&layer);
+    layer["layout"]["fill-extrusion-roof-direction"] = json!(["get", "direction"]);
+    layer["paint"]["fill-extrusion-roof-height"] = json!(["get", "rise"]);
+    assert!(mesh(&layer) == default);
+    layer["paint"]["fill-extrusion-roof-height"] = json!(0);
+    assert!(mesh(&layer) != default);
+}
+
+#[test]
+fn sparse_building_edits_match_fresh_buffers_and_picking() {
+    let layer = json!({"id":"blocks","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12,
+                  "fill-extrusion-roof-shape":["coalesce",["get","profile"],"flat"]},
+        "paint":{"fill-extrusion-height":["coalesce",["get","height"],100],
+                 "fill-extrusion-color":["case",["==",["get","kind"],1],"#480","#abc"],
+                 "fill-extrusion-ambient-occlusion-ground-radius":12,
+                 "fill-extrusion-ambient-occlusion-ground-intensity":0.6}});
+    let mut scene = Scene::with(vec![layer]).defer();
+    let update = |scene: &mut Scene, id: usize, height: usize, profile: &str| {
+        let mut f = scene.features[id].clone();
+        f["properties"] = json!({"height":height,"profile":profile,"kind":height % 3});
+        scene.edit(f);
+    };
+    // Change distant records together, including the first and last. Neither
+    // the offsets of the walls nor the geometry of old query frames may move.
+    for id in [399, 0, 217] {
+        update(&mut scene, id, 130, "flat");
+    }
+    let bytes = scene.show();
+    assert!(bytes > 0 && bytes < scene.r.gpu.extrusions.values().map(|m| m.rows.len()).sum::<usize>() * 16 / 2);
+    // Changing roof topology or removing the walls requires repacking.
+    for (height, profile) in [(0, "flat"), (120, "gabled"), (117, "gabled"), (160, "flat"), (140, "flat")] {
+        update(&mut scene, 217, height, profile);
+        assert!(scene.show() > 0);
+    }
+    while scene.later.as_ref().is_some_and(|held| !held.is_empty()) {
+        scene.ask_first();
+    }
+}
+
+#[test]
+fn building_delta_picks_respect_occlusion_ties_and_old_frames() {
+    let layers = [json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":["coalesce",["get","height"],10]}})];
+    let mut features = parcels();
+    for (id, f) in features[..2].iter_mut().enumerate() {
+        *f = regular(id, view().center, 0.003, 4);
+        f["properties"]["height"] = json!(500);
+    }
+    let mut r = renderer(&features, &layers, view());
+    r.enable_feature_queries();
+    r.update_geojson("s", &features[..1], &[]).unwrap();
+    r.gpu_frame().unwrap();
+    let initial = r.take_feature_index().unwrap();
+    let buffers = building(&r).metadata_buffers();
+    let base = initial.test_layer("houses").unwrap().building_base();
+    let point = r#"{"bounds":[256,256,256,256]}"#;
+    let rectangle = r#"{"bounds":[245,245,270,270]}"#;
+    let mut held = Vec::new();
+    // A tie with the unmodified first building must still prefer that building.
+    for (id, h) in [(1, 600), (1, 500), (0, 300), (1, 200), (0, 500)] {
+        features[id]["properties"]["height"] = json!(h);
+        r.update_geojson("s", &features[id..=id], &[]).unwrap();
+        r.gpu_frame().unwrap();
+        let index = r.take_feature_index().unwrap();
+        assert_eq!(buffers, building(&r).metadata_buffers());
+        assert_eq!(index.test_layer("houses").unwrap().building_base(), base);
+        let mut fresh = renderer(&features, &layers, view());
+        fresh.enable_feature_queries();
+        fresh.gpu_frame().unwrap();
+        held.push((index, fresh.take_feature_index().unwrap()));
+    }
+    r.gpu_frame_at_pitch(35.).unwrap();
+    let tilted = r.take_feature_index().unwrap();
+    assert_eq!(tilted.test_layer("houses").unwrap().building_base(), base);
+    assert!(tilted.test_layer("houses").unwrap().has_building_changes());
+    assert_ne!(initial.query_json(point).unwrap(), "[]");
+    for (snapshot, fresh) in held {
+        for q in [point, rectangle] {
+            assert_eq!(snapshot.query_json(q).unwrap(), fresh.query_json(q).unwrap());
+        }
+    }
+}
+
+#[test]
+fn extrusion_depth_tracks_height_edits_and_frame_queries() {
+    let buildings = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":["get","height"],"fill-extrusion-opacity":0.5,"fill-extrusion-base":["get","base"],
+        "fill-extrusion-color":["get","color"]}});
+    let block = |id: usize, height: f64| {
+        let mut f = regular(id, [0.044, 0.044], 0.01, 4);
+        f["properties"] = json!({"height":height,"base":0,"color":"#ac0"});
+        f
+    };
+    let mut r = renderer(&[block(1, 200.), block(2, 100.)], &[buildings], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(!gpu.scene().is_empty());
+    let initial = r.take_feature_index().unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.written, 0);
+    r.update_geojson("s", &[block(1, 20.)], &[]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(gpu.written > 0);
+    let query = |index: &FeatureIndex| {
+        let hits: J = serde_json::from_str(&index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap()).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        hits[0]["id"].as_f64().unwrap()
+    };
+    assert_eq!(query(&r.take_feature_index().unwrap()), 2.);
+    assert_eq!(query(&initial), 1.);
+}
+
+#[test]
+fn contact_edits_keep_the_mesh_but_geometry_edits_replace_it() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":20},
+        "paint":{"fill-extrusion-height":150,"fill-extrusion-ambient-occlusion-ground-radius":10,
+                 "fill-extrusion-ambient-occlusion-ground-intensity":0.6}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    let held = building(&r);
+    for (key, value) in [("intensity", 0.4), ("radius", 25.)] {
+        let property = format!("fill-extrusion-ambient-occlusion-ground-{key}");
+        r.apply_layer_edits_json(
+            &json!([{"type":"paint","id":"houses","property":property,"value":value}]).to_string(),
+        )
+        .unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+        assert_eq!(gpu.written, 0);
+        assert!(Rc::ptr_eq(&held, &building(&r)));
+    }
+    r.update_geojson("s", &[regular(1, [0.048, 0.044], 0.01, 4)], &[]).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert!(gpu.written > 0);
+    assert!(!Rc::ptr_eq(&held, &building(&r)));
+}
+
+#[test]
+fn pitch_keeps_building_vertices_and_picks_with_each_frames_camera() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":["global-state","h"]}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    r.set_global_state_json(Some(r#"{"h":3000}"#)).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let original = r.take_feature_index().unwrap();
+    let held = building(&r);
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    let tilted = r.take_feature_index().unwrap();
+    assert_eq!(gpu.written, 0);
+    assert!(Rc::ptr_eq(&held, &building(&r)));
+    r.set_global_state_json(Some(r#"{"h":20}"#)).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    assert!(gpu.written > 0);
+    let low = r.take_feature_index().unwrap();
+    for query in [r#"{"bounds":[256,145,256,145]}"#, r#"{"bounds":[252,141,260,149]}"#] {
+        assert_eq!(original.query_json(query).unwrap(), "[]");
+        assert_ne!(tilted.query_json(query).unwrap(), "[]");
+        assert_eq!(low.query_json(query).unwrap(), "[]");
+    }
+}
+
+#[test]
+fn tiled_extrusions_keep_roofs_in_place_and_preserve_feature_inputs_without_queries() {
+    let buildings = json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-color":["match",["get","key"],1,"#ff0000","#0000ff"],
+        "fill-extrusion-height":["get","meters"]}});
+    let mut a = regular(1, [0.026, 0.044], 0.005, 4);
+    let mut b = regular(2, [0.056, 0.044], 0.005, 4);
+    let mut previous = None;
+    for z in [10., 1000.] {
+        a["properties"]["meters"] = json!(z);
+        b["properties"]["meters"] = json!(z);
+        let mut r = renderer(&[a.clone(), b.clone()], std::slice::from_ref(&buildings), View { tiled: true, ..view() });
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame().unwrap());
+        let (_, mesh) = gpu.meshes.first_key_value().unwrap();
+        let data = mesh["vertex"].as_chunks::<16>().0;
+        assert_eq!(data.len(), 12);
+        for expected in [[255, 10, 10, 255], [11, 11, 255, 255]] {
+            assert!(data.iter().any(|v| v[12..] == expected));
+        }
+        let screen = data.iter().map(|v| v[..8].to_vec()).collect::<Vec<_>>();
+        if let Some(old) = previous.replace(screen.clone()) {
+            assert_eq!(screen, old);
+        }
+    }
+}
+
+#[test]
+fn roof_edits_keep_flat_meshes_and_use_the_latest_direction_for_new_slopes() {
+    let mut features = [regular(1, view().center, 0.008, 4)];
+    features[0]["properties"]["profile"] = json!("flat");
+    let mut layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12,
+                  "fill-extrusion-roof-shape":["get","profile"],"fill-extrusion-roof-direction":15},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-roof-height":45}});
+    let mut r = renderer(&features, &[layer.clone()], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let first = building(&r);
+    let property = "fill-extrusion-roof-direction";
+    for value in [70, 125] {
+        r.set_layout_property("houses", property, json!(value)).unwrap();
+        layer["layout"][property] = json!(value);
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        assert!(Rc::ptr_eq(&first, &building(&r)));
+        assert_eq!(gpu.written, 0);
+    }
+    r.set_paint_property("houses", "fill-extrusion-roof-height", json!(125)).unwrap();
+    layer["paint"]["fill-extrusion-roof-height"] = json!(125);
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert!(Rc::ptr_eq(&first, &building(&r)));
+    features[0]["properties"]["profile"] = json!("gabled");
+    r.update_geojson("s", &features, &[]).unwrap();
+    for direction in [None, Some(65)] {
+        if let Some(direction) = direction {
+            r.set_layout_property("houses", property, json!(direction)).unwrap();
+            layer["layout"][property] = json!(direction);
+        }
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.written > 0);
+        let mut fresh = renderer(&features, &[layer.clone()], view());
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert_eq!(gpu.scene(), expected.scene());
+    }
+}
+
+#[test]
+fn roof_direction_edits_keep_shared_and_split_footprints_distinct() {
+    let features = [regular(1, view().center, 0.008, 4)];
+    let houses = |id: &str| {
+        json!({"id":id,"source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"flat","fill-extrusion-roof-direction":10},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-roof-height":125}})
+    };
+    let mut layers = [houses("left"), houses("right")];
+    let mut r = renderer(&features, &layers, view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    for (key, value, shared) in [
+        ("fill-extrusion-roof-direction", json!(50), false),
+        ("fill-extrusion-roof-direction", json!(70), false),
+        ("fill-extrusion-roof-direction", json!(10), true),
+        ("fill-extrusion-roof-shape", json!("gabled"), false),
+        ("fill-extrusion-roof-direction", json!(135), false),
+    ] {
+        layers[0]["layout"][key] = value.clone();
+        r.set_layout_property("left", key, value).unwrap();
+        assert_eq!(r.style.layers[1].bucket_id == r.style.layers[2].bucket_id, shared);
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let mut fresh = renderer(&features, &layers, view());
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+    }
+}
+
+#[test]
+fn local_terrain_edits_patch_only_moved_foundations() {
+    let features = [regular(1, [0.022, 0.022], 0.004, 4), regular(2, [0.066, 0.066], 0.003, 5)];
+    let layers = [json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":12},
+        "paint":{"fill-extrusion-height":350}})];
+    let open = || {
+        let mut r = renderer(&features, &layers, view());
+        r.enable_feature_queries();
+        r
+    };
+    let bounds = [0., 0., 0.088, 0.088];
+    let mut samples = vec![0.; 81];
+    let mut r = open();
+    let mut gpu = Gpu::default();
+    r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    let first = building(&r);
+    // The intermediate grid is never drawn. A distant edit changes no foundation.
+    r.set_gpu_terrain(bounds, [9, 9], vec![200.; 81]).unwrap();
+    samples[0] = 200.;
+    r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert!(Rc::ptr_eq(&first, &building(&r)));
+    assert_eq!(gpu.written, 3 * 16); // corner, east and south normals
+    let held = r.take_feature_index().unwrap();
+    let probe = r#"{"bounds":[128,340,128,340]}"#;
+    let previous = held.query_json(probe).unwrap();
+    for elevation in [180., -50., 0.] {
+        samples[6 * 9 + 2] = elevation;
+        r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let grid_id = r.gpu.grid_mesh.unwrap().0;
+        let grid: Vec<_> = gpu.header["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["mesh"] == grid_id)
+            .map(|w| (w["offset"].as_u64().unwrap(), w["length"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(grid, [((5 * 9 + 2) * 16, 16), ((6 * 9 + 1) * 16, 48), ((7 * 9 + 2) * 16, 16)]);
+        let index = r.take_feature_index().unwrap();
+        assert!(index.test_layer("houses").unwrap().has_building_changes());
+        let mut fresh = open();
+        fresh.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+        let reference = fresh.take_feature_index().unwrap();
+        for x in (80..440).step_by(16) {
+            for y in (64..448).step_by(16) {
+                let q = format!(r#"{{"bounds":[{x},{y},{x},{y}]}}"#);
+                assert_eq!(index.query_json(&q).unwrap(), reference.query_json(&q).unwrap());
+            }
+        }
+        assert_eq!(held.query_json(probe).unwrap(), previous);
+    }
+    r.set_gpu_terrain(bounds, [9, 9], samples).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+    assert_eq!(gpu.written, 0);
+}
+
+#[test]
+fn terrain_patches_preserve_clamped_and_relocated_foundations() {
+    let layers = [json!({"id":"homes","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-height":120}})];
+    let features =
+        [regular(1, [0.01, 0.01], 0.002, 4), regular(2, [0.044, 0.044], 0.002, 4), regular(3, [0.08, 0.08], 0.002, 4)];
+    let open = || renderer(&features, &layers, view());
+    let mut r = open();
+    let mut gpu = Gpu::default();
+    let mut samples = vec![0.; 13 * 9];
+    let bounds = [0.02, 0.02, 0.068, 0.068];
+    // The outer buildings sample clamped corners. Move the grid beneath
+    // them without changing any heights, then move it back and edit it.
+    for (extent, edits) in [
+        (bounds, &[][..]),
+        (bounds, &[(8 * 13, 95.)][..]),
+        (bounds, &[(12, 130.)][..]),
+        ([0., 0., 0.088, 0.088], &[][..]),
+        (bounds, &[(4 * 13 + 6, 70.), (5 * 13 + 5, -15.)][..]),
+        (bounds, &[(0, 25.), (8 * 13 + 12, 50.)][..]),
+    ] {
+        for &(i, z) in edits {
+            samples[i] = z;
+        }
+        let mut fresh = open();
+        let mut expected = Gpu::default();
+        for (renderer, target) in [(&mut r, &mut gpu), (&mut fresh, &mut expected)] {
+            renderer.set_gpu_terrain(extent, [13, 9], samples.clone()).unwrap();
+            target.apply(&renderer.gpu_frame_at_pitch(42.).unwrap());
+        }
+        assert!(gpu.scene() == expected.scene());
+        if extent != bounds {
+            let id = r.gpu.grid_mesh.unwrap().0;
+            assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["mesh"] != id));
+        }
+    }
+}
+
+#[test]
+fn terrain_changes_are_atomic_and_pitch_does_not_leak_to_the_next_frame() {
+    let layer = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":220}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let flat = gpu.scene();
+    let bounds = [-0.02, -0.02, 0.1, 0.1];
+    r.set_gpu_terrain(bounds, [2, 2], vec![400., 0., 0., 300.]).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(60.).unwrap());
+    let hills = gpu.scene();
+    assert_ne!(hills, flat);
+    for p in [f64::NAN, -0.1, 60.1] {
+        assert!(r.gpu_frame_at_pitch(p).is_err());
+    }
+    assert!(r.set_gpu_terrain(bounds, [2, 2], vec![1.; 3]).is_err());
+    assert!(r.set_gpu_terrain(bounds, [2, 2], vec![f32::NAN; 4]).is_err());
+    assert!(r.set_gpu_terrain([0.; 4], [2, 2], vec![0.; 4]).is_err());
+    gpu.apply(&r.gpu_frame_at_pitch(60.).unwrap());
+    assert_eq!(gpu.scene(), hills);
+    assert_eq!(gpu.written, 0);
+    r.set_gpu_terrain([0.; 4], [0, 0], vec![]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.scene(), flat);
+}
+
+#[test]
+fn query_layer_filters_do_not_reveal_an_occluded_roof() {
+    let layer =
+        |id: &str, z: usize| json!({"id":id,"source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":z}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer("tall", 220), layer("low", 20)], view());
+    r.enable_feature_queries();
+    r.gpu_frame_at_pitch(30.).unwrap();
+    let frame = r.take_feature_index().unwrap();
+    let query =
+        |layer: &str| frame.query_json(&json!({"bounds":[256,256,256,256],"layers":[layer]}).to_string()).unwrap();
+    assert_eq!(query("low"), "[]");
+    assert_ne!(query("tall"), "[]");
+}
+
+#[test]
+fn the_presented_ground_keeps_its_projection_and_does_not_reorder_overlays() {
+    let shape = regular(1, [0.044, 0.0234], 0.002, 4);
+    let park = fill(&json!({"fill-color":"green"}), &json!({}));
+    let mut r = renderer(std::slice::from_ref(&shape), std::slice::from_ref(&park), view());
+    r.enable_feature_queries();
+    r.defer_feature_hits();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    assert!(gpu.header["drape"].is_array());
+    let mut old = r.take_feature_index().unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(gpu.header["drape"].is_null());
+    let mut current = r.take_feature_index().unwrap();
+    let hit = |idx: &mut FeatureIndex, y: usize| {
+        idx.complete();
+        let hits = idx.query_json(&json!({"bounds":[256,y,256,y]}).to_string()).unwrap();
+        hits != "[]"
+    };
+    r.settle_hits();
+    assert!(hit(&mut old, 351));
+    assert!(!hit(&mut old, 376));
+    assert!(!hit(&mut current, 351));
+    assert!(hit(&mut current, 376));
+    let houses = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":220}});
+    let mut r = renderer(&[shape], &[houses, park], view());
+    gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert_eq!(gpu.header["skipped"][0]["layer"], "parcels");
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.header["skipped"], json!([]));
+}
+
+#[test]
+fn map_light_turns_with_the_footprint_and_viewport_light_stays_fixed() {
+    let footprint = regular(1, view().center, 0.002, 4);
+    let layer = json!({"id":"towers","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":800}});
+    let mut style: J = serde_json::from_str(&document(&[footprint], &[layer])).unwrap();
+    let mut shadow = |anchor: &str, bearing| {
+        style["light"] = json!({"anchor":anchor,"position":[1.,0.,45.],"shadow-intensity":1.});
+        let mut r = Renderer::new(&style.to_string(), View { bearing, ..view() }).unwrap();
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+        assert_eq!(gpu.header["skipped"], json!([]));
+        let effect = gpu.header["draws"].as_array().unwrap().iter().find(|d| d["kind"] == "effects").unwrap();
+        assert!(!effect["sun"].is_null());
+        let mut far = [0_f64; 2];
+        for [x, y] in shadows(&gpu) {
+            far = [far[0].max(x), far[1].max(y)];
+        }
+        far
+    };
+    // A light from the north casts south. Looking east rotates south to the right.
+    for [x, y] in [shadow("map", 0.), shadow("viewport", 90.)] {
+        assert!(y > x + 30., "{x}, {y}");
+    }
+    let [x, y] = shadow("map", 90.);
+    assert!(x > y + 30., "{x}, {y}");
+}
+
+#[test]
+fn a_rotated_pitched_frame_keeps_its_circle_hits_after_returning_to_flat() {
+    let layer = json!({"id":"pins","source":"s","type":"circle","paint":{"circle-radius":8}});
+    let mut r = renderer(&[point(42, [0.0646, 0.044])], &[layer], View { bearing: 90., ..view() });
+    r.enable_feature_queries();
+    r.defer_feature_hits();
+    r.gpu_frame_at_pitch(45.).unwrap();
+    let mut old = r.take_feature_index().unwrap();
+    r.set_view(view());
+    r.gpu_frame().unwrap();
+    let mut flat = r.take_feature_index().unwrap();
+    let ids = |idx: &mut FeatureIndex, x: usize, y: usize| {
+        idx.complete();
+        let hits: J = serde_json::from_str(&idx.query_json(&json!({"bounds":[x,y,x,y]}).to_string()).unwrap()).unwrap();
+        hits.as_array().unwrap().iter().map(|h| h["id"].as_f64().unwrap()).collect::<Vec<_>>()
+    };
+    r.settle_hits();
+    assert_eq!(ids(&mut old, 256, 180), [42.]);
+    assert!(ids(&mut old, 376, 256).is_empty());
+    assert_eq!(ids(&mut flat, 376, 256), [42.]);
+    assert!(ids(&mut flat, 256, 180).is_empty());
+}
+
+#[test]
+fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":450,"fill-extrusion-ambient-occlusion-ground-radius":2,
+        "fill-extrusion-ambient-occlusion-ground-intensity":0.5}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(1, view().center, 0.002, 4)], &[layer])).unwrap();
+    doc["light"] = json!({"anchor":"map","shadow-intensity":0.4});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    r.enable_feature_queries();
+    r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![0.; 129 * 129]).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let first = gpu.scene();
+    let held = building(&r);
+    assert_eq!(first.len(), 3);
+    assert!(first[0].2.len() < 128 * 128 / 2);
+    for (pitch, bearing) in [(42., 0.), (42., 29.), (60., 90.), (0., 0.)] {
+        r.set_view(View { bearing, ..view() });
+        gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+        assert_eq!(gpu.written, 0);
+        let scene = gpu.scene();
+        assert!(Rc::ptr_eq(&held, &building(&r)));
+        assert_eq!(scene == first, pitch == 0.);
+        assert!(!scene[0].2.is_empty());
+        let index = r.take_feature_index().unwrap();
+        assert_ne!(index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap(), "[]");
+    }
+    r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![15.; 129 * 129]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!(!Rc::ptr_eq(&held, &building(&r)));
+}
+
+#[test]
+fn compact_buffers_use_index16_elide_class_buffers_and_switch_modes() {
+    // Static vector tile: exact vertex/index sizing (no +1024 padding), uint16 indices,
+    // and elided class0 buffer for constant color.
+    let vec_style = json!({
+        "version": 8,
+        "sources": {"v": {"type": "vector", "tiles": ["https://example.test/{z}/{x}/{y}.pbf"], "minzoom": 0, "maxzoom": 14}},
+        "layers": [{
+            "id": "f", "type": "fill", "source": "v", "source-layer": "l",
+            "paint": {"fill-color": "#336699", "fill-antialias": false}
+        }]
+    })
+    .to_string();
+    let mut vr = Renderer::new(&vec_style, View::tile(0, 0, 0, 256)).unwrap();
+    let ring = vec![[100, 100], [500, 100], [500, 500], [100, 500], [100, 100]];
+    let tile = crate::mvt::encode(&[crate::mvt::Layer {
+        name: "l".into(),
+        extent: 4096,
+        features: vec![crate::mvt::Feature {
+            id: Some(crate::mvt::FeatureId::Mvt(1)),
+            ty: crate::mvt::GeomType::Polygon,
+            geometry: crate::mvt::Geometry::from_paths(vec![ring]),
+            properties: crate::expression::Properties::default(),
+        }],
+    }]);
+    for need in vr.needs() {
+        vr.provide(&need.url, Some(&tile));
+    }
+    let mut vgpu = Gpu::default();
+    vgpu.apply(&vr.gpu_frame().unwrap());
+    let create = &vgpu.header["creates"][0];
+    assert_eq!(create["index16"], true);
+    // Single quad: 5 vertices * 12 B = 60 B (no +1024 padding), 6 u16 indices = 12 B.
+    assert_eq!(create["vertex"], 60);
+    assert_eq!(create["index"], 12);
+    assert_eq!(create["modes"], json!([CLASS_SHARED]));
+    assert_eq!(create["shades"], json!([4]));
+    assert!(vgpu.header["writes"].as_array().unwrap().iter().all(|w| w["buffer"] != "class0"));
+
+    // Dynamic paint mode transitions on an editable GeoJSON tile without rebuilding the mesh:
+    // Classes -> Direct -> Shared -> Classes.
+    let features: Vec<J> = (0..10).map(|i| regular(i, place(i), 0.003, 4)).collect();
+    let initial = json!(["match", ["get", "kind"], 0, "#f00", 1, "#0f0", "#00f"]);
+    let layer = json!({"id":"f","type":"fill","source":"s","paint":{"fill-antialias":false,"fill-color":initial}});
+    let mut r = Renderer::new(&document(&features, &[layer]), view()).unwrap();
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let id = gpu.header["creates"][0]["mesh"].as_u64().unwrap();
+    assert_eq!(gpu.modes[&id], vec![CLASS_INDEXED]);
+    assert!(gpu.meshes[&id].contains_key("class0"));
+
+    let check_matches_fresh = |r: &mut Renderer, gpu: &mut Gpu, paint_val: J| {
+        r.set_paint_property("f", "fill-color", paint_val.clone()).unwrap();
+        gpu.apply(&r.gpu_frame().unwrap());
+        let layer =
+            json!({"id":"f","type":"fill","source":"s","paint":{"fill-antialias":false,"fill-color":paint_val}});
+        let mut fresh = Renderer::new(&document(&features, &[layer]), view()).unwrap();
+        let mut fresh_gpu = Gpu::default();
+        fresh_gpu.apply(&fresh.gpu_frame().unwrap());
+        assert_eq!(gpu.scene(), fresh_gpu.scene());
+    };
+    check_matches_fresh(&mut r, &mut gpu, json!(["rgb", ["*", ["get", "key"], 20], 100, 150]));
+    assert_eq!(gpu.modes[&id], vec![CLASS_DIRECT]);
+    assert!(!gpu.meshes[&id].contains_key("class0"));
+
+    check_matches_fresh(&mut r, &mut gpu, json!("#112233"));
+    assert_eq!(gpu.modes[&id], vec![CLASS_SHARED]);
+    assert!(!gpu.meshes[&id].contains_key("class0"));
+
+    check_matches_fresh(&mut r, &mut gpu, json!(["match", ["get", "kind"], 0, "#00f", 1, "#ff0", "#f0f"]));
+    assert_eq!(gpu.modes[&id], vec![CLASS_INDEXED]);
+    assert!(gpu.meshes[&id].contains_key("class0"));
+
+    // Small terrain grid uses uint16 indices.
+    r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![0.; 129 * 129]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let grid_create = gpu.header["creates"].as_array().unwrap().iter().find(|c| c["shades"] == json!([])).unwrap();
+    assert_eq!(grid_create["index16"], true);
+    assert_eq!(grid_create["index"], 128 * 128 * 6 * 2);
+}
+
+#[test]
+fn one_instance_per_wall_preserves_the_projection_and_pick_triangles() {
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":200,"fill-extrusion-vertical-gradient":true}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer], view());
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let mesh = building(&r);
+    let surface = &*mesh.rows.packed();
+    let instances = surface.as_chunks::<3>().0;
+    let walls: Vec<_> = instances.iter().filter(|r| r[2][0] == WALL_TAG).collect();
+    assert_eq!(walls.len(), 4);
+    assert_eq!(instances.len(), 6);
+    assert_eq!(extrusion_triangles(surface).count(), 10);
+    for wall in walls {
+        let [a, d, c] = *wall;
+        let mut triangles = extrusion_triangles(wall);
+        assert_eq!(triangles.next(), Some([a, [d[0], d[1], a[2], a[3]], d]));
+        assert_eq!(triangles.next(), Some([a, d, [a[0], a[1], c[1], c[2]]]));
+        assert!(triangles.next().is_none());
+    }
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    assert_eq!(gpu.written, 0);
+}
+
+#[test]
+fn building_tree_preserves_depth_ties_box_order_and_detached_frames() {
+    // Enough coincident roofs to split the tree, and one outside the first viewport.
+    let layer = json!({"id":"homes","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":100}});
+    let home = View { width: 192, height: 192, ..view() };
+    let away = View { center: [0.071, 0.044], ..home };
+    let mut features: Vec<_> = (0..17).map(|id| regular(id, home.center, 0.003, 4)).collect();
+    features.push(regular(17, away.center, 0.003, 4));
+    let mut r = renderer(&features, &[layer], home);
+    r.enable_feature_queries();
+    let at = |r: &mut Renderer, view| {
+        r.set_view(view);
+        r.gpu_frame().unwrap();
+        r.take_feature_index().unwrap()
+    };
+    let first = at(&mut r, home);
+    let original = building(&r);
+    let moved = at(&mut r, away);
+    assert!(Rc::ptr_eq(&original, &building(&r)));
+    r.update_geojson("s", &[regular(17, home.center, 0.003, 4)], &[]).unwrap();
+    let edited = at(&mut r, away);
+    drop(r);
+    let ids = |index: &FeatureIndex, query: &str| {
+        let hits: Vec<J> = serde_json::from_str(&index.query_json(query).unwrap()).unwrap();
+        hits.iter().map(|hit| hit["id"].as_f64().unwrap() as usize).collect::<Vec<_>>()
+    };
+    let point = r#"{"bounds":[96,96,96,96]}"#;
+    assert!(ids(&edited, point).is_empty());
+    assert_eq!(ids(&moved, point), [17]);
+    assert_eq!(ids(&first, point), [0]);
+    assert!(ids(&first, r#"{"bounds":[96,96,96,96],"filter":["==","key",1]}"#).is_empty());
+    assert_eq!(ids(&first, r#"{"bounds":[92,92,100,100]}"#), (0..17).rev().collect::<Vec<_>>());
+    assert_eq!(ids(&first, r#"{"bounds":[0,0,192,192],"filter":["==","kind",2]}"#), [14, 11, 8, 5, 2]);
+}
+
+#[test]
+fn moved_building_outside_original_tree_is_pickable_after_pan() {
+    let layers = [json!({"id":"homes","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":100}})];
+    let mut features = parcels();
+    let mut r = renderer(&features, &layers, view());
+    r.enable_feature_queries();
+    r.update_geojson("s", &features[..1], &[]).unwrap();
+    r.gpu_frame().unwrap();
+    let initial = r.take_feature_index().unwrap();
+    let base = initial.test_layer("homes").unwrap().building_base();
+
+    // The new viewport excludes the entire original tree, including the
+    // old footprint. Only the replacement makes this tile visible to queries.
+    let center = [0.081, 0.044];
+    features[0] = regular(0, center, 0.003, 4);
+    features[0]["properties"]["kind"] = json!(42);
+    r.update_geojson("s", &features[..1], &[]).unwrap();
+    r.gpu_frame().unwrap();
+    let moved = r.take_feature_index().unwrap();
+    let away = View { center, width: 32, height: 32, ..view() };
+    r.set_view(away);
+    r.gpu_frame().unwrap();
+    let panned = r.take_feature_index().unwrap();
+    drop(r);
+    for index in [&moved, &panned] {
+        let layer = index.test_layer("homes").unwrap();
+        assert_eq!(layer.building_base(), base);
+        assert!(layer.has_building_changes());
+    }
+    let mut fresh = renderer(&features, &layers, away);
+    fresh.enable_feature_queries();
+    fresh.gpu_frame().unwrap();
+    let expected = fresh.take_feature_index().unwrap();
+    for q in [r#"{"bounds":[16,16,16,16]}"#, r#"{"bounds":[0,0,32,32],"filter":["==","kind",42]}"#] {
+        let hits = panned.query_json(q).unwrap();
+        assert_ne!(hits, "[]");
+        assert_eq!(hits, expected.query_json(q).unwrap());
+    }
+    let old = r#"{"bounds":[23,489,23,489]}"#;
+    assert_ne!(initial.query_json(old).unwrap(), "[]");
+    assert_eq!(moved.query_json(old).unwrap(), "[]");
+}
+
+#[test]
+fn building_styles_follow_state_zoom_and_replaced_declarations() {
+    let mut layer = json!({"id":"tower","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":["case",["boolean",["feature-state","on"],false],600,100],
+        "fill-extrusion-color":["interpolate",["linear"],["zoom"],12,"#f00",13,"#00f"]}});
+    let features = [regular(1, view().center, 0.007, 4)];
+    let mut r = renderer(&features, std::slice::from_ref(&layer), view());
+    let frame = |r: &mut Renderer| {
+        r.gpu_frame().unwrap();
+        building(r)
+    };
+    let initial = frame(&mut r);
+    r.set_view(View { center: [0.045, 0.044], ..view() });
+    assert!(Rc::ptr_eq(&initial, &frame(&mut r)));
+    r.set_feature_states_json(Some(r#"[{"source":"s","id":1,"state":{"on":true}}]"#)).unwrap();
+    assert_ne!(initial.rows.packed(), frame(&mut r).rows.packed());
+    r.clear_feature_states();
+    assert_eq!(initial.rows.packed(), frame(&mut r).rows.packed());
+    r.set_view(View { zoom: 12.25, ..view() });
+    let zoomed = frame(&mut r);
+    assert_ne!(initial.rows.packed(), zoomed.rows.packed());
+    layer["paint"]["fill-extrusion-height"] = json!(450);
+    let replacement = document(&features, &[layer]);
+    r.set_style(&replacement).unwrap();
+    let replaced = frame(&mut r);
+    assert_ne!(zoomed.rows.packed(), replaced.rows.packed());
+    let mut fresh = Renderer::new(&replacement, View { zoom: 12.25, ..view() }).unwrap();
+    assert_eq!(replaced.rows.packed(), frame(&mut fresh).rows.packed());
+}
+
+#[test]
+fn building_styles_advance_through_the_last_frame_of_a_transition() {
+    let layer = json!({"id":"tower","type":"fill-extrusion","source":"s","paint":{
+        "fill-extrusion-height":200,"fill-extrusion-color":"#f00"}});
+    let mut r = renderer(&[regular(1, view().center, 0.007, 4)], &[layer], view());
+    let at = |r: &mut Renderer, now| {
+        r.gpu_frame_ms(0., 0, Some(now), 0.).unwrap();
+        building(r)
+    };
+    let red = at(&mut r, 0.);
+    r.apply_layer_edits_json(r##"[{"type":"paint","id":"tower","property":"fill-extrusion-color","value":"#00f"}]"##)
+        .unwrap();
+    at(&mut r, 1000.);
+    let middle = at(&mut r, 1100.);
+    assert_ne!(red.rows.packed(), middle.rows.packed());
+    let blue = at(&mut r, 1400.);
+    assert_ne!(middle.rows.packed(), blue.rows.packed());
+    assert!(Rc::ptr_eq(&blue, &at(&mut r, 1500.)));
+}
+
+#[test]
+fn flat_buildings_keep_vertices_and_update_picks_when_panning() {
+    let layers = [json!({"id":"tower","type":"fill-extrusion","source":"s",
+        "paint":{"fill-extrusion-height":700}})];
+    let features = [regular(1, [0.044, 35.693], 0.007, 4)];
+    let start = View { center: [0.044, 35.693], pixel_ratio: 2., ..view() };
+    let mut r = renderer(&features, &layers, start);
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+    let first = r.take_feature_index().unwrap();
+    let held = building(&r);
+    let mut last = Vec::new();
+    for center in [[0.055, 35.693], [0.055, 35.681], start.center] {
+        let moved = View { center, ..start };
+        r.set_view(moved);
+        gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.written, 0);
+        assert!(Rc::ptr_eq(&held, &building(&r)));
+
+        let mut fresh = renderer(&features, &layers, moved);
+        fresh.enable_feature_queries();
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.header["draws"], expected.header["draws"]);
+        let fresh_index = fresh.take_feature_index().unwrap();
+        let current = hits(&mut fresh, fresh_index);
+        assert_ne!(last, current);
+        let index = r.take_feature_index().unwrap();
+        assert_hits(&mut r, index, &current);
+        last = current;
+    }
+    assert_hits(&mut r, first, &last);
+}
+
+#[test]
+fn buildings_send_only_new_tiles_when_the_view_moves_or_zooms() {
+    let layer = |shape: &str| {
+        json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":shape,"fill-extrusion-rounded-corner-distance":5},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-ambient-occlusion-wall-intensity":0.5,
+            "fill-extrusion-ambient-occlusion-wall-radius":40,"fill-extrusion-ambient-occlusion-ground-intensity":0.5,
+            "fill-extrusion-ambient-occlusion-ground-radius":20,"fill-extrusion-translate":[7,-4]}})
+    };
+    // One in each of the four tiles around the corner, and one in a fifth.
+    let at = [[0.02, 0.02], [-0.02, 0.02], [0.02, -0.02], [-0.02, -0.02], [0.13, 0.02]];
+    let features: Vec<_> = (0..5).map(|i| regular(i, at[i], 0.002, 4)).collect();
+    let home = View { center: [0., 0.], ..view() };
+    for (shape, hills) in [("flat", false), ("gabled", false), ("dome", true)] {
+        let mut doc: J = serde_json::from_str(&document(&features, &[layer(shape)])).unwrap();
+        doc["light"] = json!({"anchor":"map","position":[1.,30.,45.],"shadow-intensity":0.4});
+        let start = |view: View| {
+            let mut r = Renderer::new(&doc.to_string(), view).unwrap();
+            if hills {
+                r.set_gpu_terrain([-0.3, -0.3, 0.3, 0.3], [2, 2], vec![400., 0., 0., 300.]).unwrap();
+            }
+            r.enable_feature_queries();
+            r
+        };
+        let mut r = start(home);
+        let mut gpu = Gpu::default();
+        gpu.apply(&r.gpu_frame().unwrap());
+        let whole = gpu.written;
+        let mut check = |view: View, pitch: f64| {
+            r.set_view(view);
+            gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+            let mut fresh = start(view);
+            let mut expected = Gpu::default();
+            expected.apply(&fresh.gpu_frame_at_pitch(pitch).unwrap());
+            assert!(gpu.scene() == expected.scene(), "{shape}: triangles or places differ");
+            // A draped map answers only points.
+            let [kept, new] = [&mut r, &mut fresh].map(|r| r.take_feature_index().unwrap());
+            let mut found = 0;
+            for (x, y) in (0..512).step_by(8).flat_map(|x| (0..512).step_by(8).map(move |y| (x, y))) {
+                let [kept, new] =
+                    [&kept, &new].map(|i| i.query_json(&json!({"bounds":[x, y, x, y]}).to_string()).unwrap());
+                assert_eq!(kept, new, "{shape}: hits at {x}, {y}");
+                found += usize::from(new != "[]");
+            }
+            assert!(found > 0);
+            gpu.written
+        };
+        let moved = |x: f64, y: f64| View { center: [x, y], ..home };
+        assert_eq!(check(moved(0.003, -0.002), 0.), 0);
+        assert_eq!(check(View { pixel_ratio: 1.5, zoom: 12.8, ..home }, 0.), 0);
+        // A tilted flat map is a plane of two triangles.
+        let plane = if hills { 0 } else { 6 * 16 };
+        assert_eq!(check(View { zoom: 12.4, bearing: 20., ..moved(0.003, 0.004) }, 40.), plane);
+        let entered = check(moved(0.05, 0.), 0.);
+        assert!((1..whole / 3).contains(&entered), "{shape}: {entered} of {whole}");
+    }
+}
+
+#[test]
+fn building_patches_across_four_tiles() {
+    let center = [360. / 4096., 0.];
+    let view = View { center, zoom: 16.6, pixel_ratio: 2., ..view() };
+    let unit = 360. / (512. * 131072.);
+    let mut features: Vec<_> = (0..1024)
+        .map(|i| {
+            let x = (i % 32) as f64 * 16. - 256.;
+            let y = (i / 32) as f64 * 16. - 256.;
+            let point = |dx: f64, dy: f64| [center[0] + (x + dx) * unit, -(y + dy) * unit];
+            let mut f = parcel(i, &[point(0., 0.), point(11., 0.), point(11., 10.), point(0., 10.)]);
+            f["properties"] = json!({"meters":6+i%38, "profile":"flat"});
+            f
+        })
+        .collect();
+    let layer = json!({"id":"blocks","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-rounded-corner-distance":2,"fill-extrusion-roof-shape":["get","profile"]},
+        "paint":{"fill-extrusion-height":["get","meters"],
+                 "fill-extrusion-ambient-occlusion-ground-radius":12,
+                 "fill-extrusion-ambient-occlusion-ground-intensity":0.6}});
+    let open = |features: &[J]| {
+        let mut style: J = serde_json::from_str(&document(features, std::slice::from_ref(&layer))).unwrap();
+        style["light"] = json!({"shadow-intensity":0.6});
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    let mut r = open(&features);
+    let mut gpu = Gpu::default();
+    // Include buffered features that clip to zero rows, a corner crossing
+    // and a topology change that has to repack the affected tiles.
+    for (id, h) in [(8, 105), (8, 96), (528, 91), (8, 90), (528, 0), (528, 75)] {
+        features[id]["properties"]["meters"] = json!(h);
+        r.update_geojson("s", &features[id..=id], &[]).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
+        let index = r.take_feature_index().unwrap();
+        if matches!(h, 96 | 91 | 90) {
+            assert!(index.test_layer("blocks").unwrap().has_building_changes());
+        }
+        let mut fresh = open(&features);
+        let mut expected = Gpu::default();
+        expected.apply(&fresh.gpu_frame_at_pitch(42.).unwrap());
+        assert!(gpu.scene() == expected.scene());
+        let reference = fresh.take_feature_index().unwrap();
+        for x in (4..512).step_by(16) {
+            for y in (4..512).step_by(16) {
+                let q = format!(r#"{{"bounds":[{x},{y},{x},{y}]}}"#);
+                assert_eq!(index.query_json(&q).unwrap(), reference.query_json(&q).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edited_building_leaves_other_tiles_alone() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":300}});
+    let at = [[0.02, 0.02], [-0.02, 0.02], [0.02, -0.02], [-0.02, -0.02]];
+    let features: Vec<_> = (0..4).map(|i| regular(i, at[i], 0.002, 4)).collect();
+    let mut r = renderer(&features, &[layer], View { center: [0., 0.], ..view() });
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let whole = gpu.written;
+    r.update_geojson("s", &[regular(2, [0.021, -0.02], 0.002, 5)], &[]).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert!((1..whole / 2).contains(&gpu.written), "{} of {whole}", gpu.written);
+}
+
+#[test]
+fn extrusion_lighting_wall_ao_and_gradient_update_without_uploading_geometry() {
+    let layer = json!({"id":"houses","source":"s","type":"fill-extrusion",
+        "layout":{"fill-extrusion-roof-shape":"gabled"},
+        "paint":{"fill-extrusion-height":300,"fill-extrusion-color":"#10a080",
+            "fill-extrusion-roof-color":"#d77f40","fill-extrusion-roof-height":120,
+            "fill-extrusion-ambient-occlusion-wall-intensity":0.5,
+            "fill-extrusion-ambient-occlusion-wall-radius":40}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(1, [0.044, 0.044], 0.01, 4)], &[layer])).unwrap();
+    doc["light"] = json!({"anchor":"viewport","position":[1.,90.,45.],"intensity":0.5,
+        "ambient-intensity":0.5,"ambient-color":"#ffffff","color":"#ffffff"});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    let held = building(&r);
+    // Wall AO no longer splits each wall horizontally into two instances.
+    let wall_instances = held.rows.packed().as_chunks::<3>().0.iter().filter(|row| row[2][0] == WALL_TAG).count();
+    assert_eq!(wall_instances, 6);
+
+    // Viewport-anchored light bearing rotation keeps the mesh and uploads 0 bytes.
+    r.set_view(View { bearing: 45., ..view() });
+    gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+    assert_eq!(gpu.written, 0);
+    assert!(Rc::ptr_eq(&held, &building(&r)));
+
+    // Wall AO intensity/radius and vertical-gradient edits update only draw uniforms.
+    for (property, value) in [
+        ("fill-extrusion-ambient-occlusion-wall-intensity", json!(0.9)),
+        ("fill-extrusion-ambient-occlusion-wall-radius", json!(120)),
+        ("fill-extrusion-vertical-gradient", json!(false)),
+        ("fill-extrusion-vertical-gradient", json!(true)),
+    ] {
+        r.apply_layer_edits_json(
+            &json!([{"type":"paint","id":"houses","property":property,"value":value}]).to_string(),
+        )
+        .unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(35.).unwrap());
+        assert_eq!(gpu.written, 0, "{property}");
+        assert!(Rc::ptr_eq(&held, &building(&r)), "{property}");
+    }
+}
+
+#[test]
+fn wall_ao_edits_update_only_the_target_layers_uniforms_across_tiles() {
+    let features = [regular(1, [-0.02, 0.02], 0.002, 4), regular(2, [0.02, 0.02], 0.002, 5)];
+    let layer = |id: &str, color: &str, amount: f64, radius: f64| {
+        json!({
+            "id": id, "source":"s", "type":"fill-extrusion",
+            "paint":{"fill-extrusion-color":color, "fill-extrusion-height":120,
+                "fill-extrusion-ambient-occlusion-wall-radius":radius,
+                "fill-extrusion-ambient-occlusion-wall-intensity":amount}
+        })
+    };
+    let make = |amount, radius| {
+        renderer(
+            &features,
+            &[layer("a", "#f00", amount, radius), layer("b", "#00f", 0.3, 15.)],
+            View { center: [0., 0.02], ..view() },
+        )
+    };
+    let mut r = make(0.4, 10.);
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+    let held = r.gpu.extrusions.clone();
+    // Edit the radius while intensity is zero, then vary intensity at zero radius.
+    for (amount, radius) in [(0.7, 10.), (0., 10.), (0., 20.), (0.2, 20.), (0.2, 0.), (0.8, 0.), (0.8, 10.)] {
+        r.set_paint_property("a", "fill-extrusion-ambient-occlusion-wall-intensity", amount).unwrap();
+        r.set_paint_property("a", "fill-extrusion-ambient-occlusion-wall-radius", radius).unwrap();
+        gpu.apply(&r.gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.written, 0);
+        assert!(held.iter().all(|(key, mesh)| Rc::ptr_eq(mesh, &r.gpu.extrusions[key])));
+        let uniforms: Vec<_> = gpu.header["draws"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["kind"] == "extrusion")
+            .map(|d| (d["light"]["ambient"][3].as_f64().unwrap(), d["light"]["direct"][3].as_f64().unwrap()))
+            .collect();
+        assert_eq!(uniforms, [(amount, radius), (amount, radius), (0.3, 15.), (0.3, 15.)]);
+        let mut fresh = Gpu::default();
+        fresh.apply(&make(amount, radius).gpu_frame_at_pitch(40.).unwrap());
+        assert_eq!(gpu.scene(), fresh.scene());
+    }
+}
+
+#[test]
+fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
+    let vec_style = json!({
+        "version": 8,
+        "sources": {"v": {"type": "vector", "tiles": ["https://example.test/{z}/{x}/{y}.pbf"], "minzoom": 0, "maxzoom": 14}},
+        "layers": [{
+            "id": "f", "type": "fill", "source": "v", "source-layer": "l",
+            "paint": {"fill-color": "#336699", "fill-antialias": false}
+        }]
+    })
+    .to_string();
+    let tile_bytes = crate::mvt::encode(&[crate::mvt::Layer {
+        name: "l".into(),
+        extent: 4096,
+        features: vec![crate::mvt::Feature {
+            id: Some(crate::mvt::FeatureId::Mvt(1)),
+            ty: crate::mvt::GeomType::Polygon,
+            geometry: crate::mvt::Geometry::from_paths(vec![vec![
+                [100, 100],
+                [500, 100],
+                [500, 500],
+                [100, 500],
+                [100, 100],
+            ]]),
+            properties: crate::expression::Properties::default(),
+        }],
+    }]);
+    let mut r = Renderer::new(&vec_style, View::tile(4, 0, 0, 256)).unwrap();
+    for x in 0..12u32 {
+        r.set_view(View::tile(4, x, 0, 256));
+        for need in r.needs() {
+            r.provide(&need.url, Some(&tile_bytes));
+        }
+        r.gpu_frame().unwrap();
+    }
+    let cached = r.sources["v"].tiled().unwrap().tiles.len();
+    assert!(cached <= crate::source::MAX_CACHED_TILES, "expected <= MAX_CACHED_TILES, got {cached}");
+}

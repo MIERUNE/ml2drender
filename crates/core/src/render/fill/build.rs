@@ -1,51 +1,73 @@
 //! Builds a tile's `FillBucket`: joins rings to polygons, and shapes them for the projection.
 
-use super::{FillBucket, FillPolygon, bent_short_edge, folded, projected_ring_outline, triangle_outline};
+use super::{FillBucket, FillPolygon, RingCheck, bent_short_edge, folded, projected_ring_outline, triangle_outline};
 use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
+use crate::render::patch::Edits;
 use crate::render::{
     BucketPaths, CrsOffsets, Ctx, EXTENT, GeomType, Granularity, Layer, RefCell, RenderTile, Rounding, SMOOTH_BUFFER,
-    Split, TileFeatures, UNPROJECTED, bent, classify_paths, point_bounds, rounded,
+    Split, TileFeatures, UNPROJECTED, bent, bounds_overlap, classify_paths, rounded, signed_area,
 };
 use crate::reproject::Warp;
 use std::cell::OnceCell;
 use std::ops::Range;
 
+pub(super) fn rounding(tf: &TileFeatures, meters: f64) -> Option<Rounding> {
+    (meters > 0.).then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() })
+}
+
 impl FillBucket {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64) -> Self {
-        let mut rounding = (meters > 0.)
-            .then(|| Rounding { distance: rounded::tile_units(meters, tf.tile.canonical), ..Default::default() });
-        let mut features = ctx.bucket_features(layer, tf, Some("fill-sort-key"));
-        let projection = if features.is_empty() { None } else { MeshProjection::new(ctx, &tf.tile) };
+        Self::build(layer, ctx, tf, meters, None)
+    }
+
+    /// When building for one frame, reject disjoint polygons against the same
+    /// padded Mercator bounds as FillTile::shape. Classify holes before culling.
+    pub(super) fn build(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64, area: Option<[f32; 4]>) -> Self {
+        let mut rounding = rounding(tf, meters);
+        let unsorted = layer.layer_type() != &crate::LayerType::Fill || layer.layout("fill-sort-key").is_constant();
+        let selection = ctx.geometry_selection(layer, tf, "fill-sort-key");
+        let per_feature = selection.per_feature();
+        let count = selection.len();
+        let projection = if count == 0 { None } else { MeshProjection::new(layer, ctx, &tf.tile) };
+        let loader = (count > 0).then(|| BucketPaths::loader(ctx, tf, Granularity::Fill));
         let mut rings = BucketPaths::default();
         let mut mesh = MeshBuilder::default();
         let mut groups = Vec::new();
-        for (i, f) in features.iter().enumerate() {
-            if f.ty == GeomType::Point {
+        let mut representative = None;
+        for i in 0..count {
+            let index = selection.index(i);
+            if tf.layer.features[index].ty == GeomType::Point {
                 continue;
             }
-            rings.load_with_rounding(ctx, tf, f, rounding.as_mut(), Granularity::Fill);
+            representative.get_or_insert(i);
+            rings.load_with_loader(tf, index, rounding.as_mut(), loader.as_ref().unwrap());
             let first = mesh.polygons.len();
-            // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
-            if rings.iter().len() == 1 {
-                mesh.add(&rings, &[0], projection.as_ref());
-            } else {
-                for polygon in classify_paths(rings.iter(), 500) {
-                    mesh.add(&rings, &polygon, projection.as_ref());
-                }
+            // A single feature can hold thousands of disjoint buildings.
+            // Reserve the full input only when keeping all its polygons.
+            if projection.is_none() && area.is_none() && rings.iter().len() > 1 {
+                mesh.points.reserve(rings.points.len());
+                mesh.ring_lens.reserve(rings.iter().len());
             }
-            groups.push((i, first..mesh.polygons.len()));
+            classify_paths(rings.iter(), 500, |polygon| {
+                if let [(_, i)] = polygon
+                    && projection.is_none()
+                {
+                    mesh.add_ring(rings.path(*i), area);
+                } else {
+                    mesh.add(&rings, polygon.iter().map(|&(_, i)| i), projection.as_ref());
+                }
+            });
+            if per_feature {
+                groups.push((i, first..mesh.polygons.len()));
+            }
         }
         // Buckets outlive the build, often for many renders. Drop the growth slack, and the
         // features themselves when drawing reads only constants from the first one.
         let MeshBuilder { mut polygons, mut points, mut ring_lens, mut crs, mut triangles, mut outline, .. } = mesh;
-        if !ctx.keeps_bucket_features(layer)
-            && let Some(&(first, _)) = groups.first()
-        {
-            features.swap(0, first);
-            features.truncate(1);
+        let features = selection.finish(ctx, layer, tf, representative);
+        if !per_feature && !features.is_empty() {
             groups = vec![(0, 0..polygons.len())];
         }
-        features.shrink_to_fit();
         groups.shrink_to_fit();
         polygons.shrink_to_fit();
         points.shrink_to_fit();
@@ -57,15 +79,31 @@ impl FillBucket {
             features,
             groups,
             polygons,
-            bounds: point_bounds(points.iter()),
+            bounds: Default::default(),
             points,
             crs,
             ring_lens,
             triangles: RefCell::new(triangles),
             outline: RefCell::new(outline),
             edge_cache: Default::default(),
+            unused_mesh: 0,
+            edits: Edits::new(per_feature && ctx.transform.warp().is_none() && unsorted),
         }
     }
+}
+
+/// The polygons that `rings` make up, each with its outer ring first.
+pub(super) fn each_polygon(rings: &BucketPaths, mut f: impl FnMut(&[usize])) {
+    // Fast path: most features (e.g. buildings) are a single ring and need no hole classification.
+    if rings.iter().len() == 1 {
+        return f(&[0]);
+    }
+    let mut indices = Vec::new();
+    classify_paths(rings.iter(), 500, |polygon| {
+        indices.clear();
+        indices.extend(polygon.iter().map(|&(_, i)| i));
+        f(&indices);
+    });
 }
 
 /// How a projected output shapes the polygons of one tile.
@@ -83,6 +121,9 @@ struct MeshProjection<'a, P> {
     ortho: Option<OrthoBend>,
     globe: Option<&'a Warp>,
     pure_globe: bool,
+    /// Whether the rings of a pure globe's polygons are enough to draw them. Patterns, extrusions and
+    /// the extension to a pole need triangles.
+    solid_globe: bool,
     /// Whether drawing reads the points in the CRS.
     keep_crs: bool,
     one_to_one: bool,
@@ -99,7 +140,11 @@ fn near_tile(p: &[f64; 2]) -> bool {
 
 impl<'a> MeshProjection<'a, ()> {
     /// `None` for Mercator.
-    fn new(ctx: &'a Ctx<'a>, tile: &'a RenderTile) -> Option<MeshProjection<'a, impl Fn([f64; 2]) -> [f64; 2]>> {
+    fn new(
+        layer: &Layer,
+        ctx: &'a Ctx<'a>,
+        tile: &'a RenderTile,
+    ) -> Option<MeshProjection<'a, impl Fn([f64; 2]) -> [f64; 2]>> {
         let warp = ctx.transform.warp()?;
         let (project, tol, split) = ctx.tile_to_crs(tile, Granularity::Fill)?;
         let globe = Some(warp).filter(|w| w.is_globe());
@@ -110,6 +155,9 @@ impl<'a> MeshProjection<'a, ()> {
             ctx.tile_cubic(warp, tile).is_none().then(|| OrthoBend::new(tile.canonical.z, radius))
         });
         let (top, bottom) = (tile.canonical.y == 0, tile.canonical.y == (1u32 << tile.canonical.z) - 1);
+        let pure_globe = globe.is_some_and(|w| w.globeness() >= 0.9999);
+        let solid = layer.layer_type() == &crate::LayerType::Fill
+            && !layer.paint_properties().is_set(crate::expression::style::Paint::FillPattern);
         Some(MeshProjection {
             ctx,
             tile,
@@ -125,7 +173,8 @@ impl<'a> MeshProjection<'a, ()> {
             flat: smooth && ctx.flat_tile(tile),
             ortho,
             globe,
-            pure_globe: globe.is_some_and(|w| w.globeness() >= 0.9999),
+            pure_globe,
+            solid_globe: pure_globe && solid && !top && !bottom,
             keep_crs,
             one_to_one: keep_crs && warp.one_to_one(),
             north: top && globe.and_then(|w| w.north_pole()).is_some(),
@@ -136,6 +185,11 @@ impl<'a> MeshProjection<'a, ()> {
 }
 
 impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
+    /// Whether the polygon goes on beyond the world's copy that its tile draws.
+    fn crosses_cut(&self, points: &[[f64; 2]]) -> bool {
+        self.tile.canonical.z == 0 && points.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT)
+    }
+
     /// Whether a ring leaves the map. Completes `crs`, the projected `points`, up to the first that does.
     fn leaves_map(&self, points: &[[f64; 2]], crs: &mut Vec<[f64; 2]>) -> bool {
         if self.smooth {
@@ -176,10 +230,10 @@ impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
     }
 
     /// Whether the triangles are fine enough as they are.
-    fn is_flat(&self, points: &[[f64; 2]], indices: &[usize]) -> bool {
+    fn is_flat(&self, points: &[[f64; 2]], indices: &[u32]) -> bool {
         let step2 = self.step * self.step;
-        let short = |i: usize, j: usize| {
-            let (p, q) = (points[i], points[j]);
+        let short = |i: u32, j: u32| {
+            let (p, q) = (points[i as usize], points[j as usize]);
             (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) <= step2
         };
         self.flat
@@ -201,11 +255,37 @@ impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
         self.globe.map_or(0.0, |w| w.globe_safe_radius_sq(self.step_world()))
     }
 
+    /// Whether the rings, projected to `crs`, bound the projected polygon on a pure globe: they are in
+    /// view, their edges are as fine as those of triangles, and they do not turn over.
+    fn rings_hold(&self, points: &[[f64; 2]], ring_lens: &[usize], crs: &[[f64; 2]]) -> bool {
+        let whole = self.smooth && points.iter().all(near_tile);
+        if !whole && crs.len() < points.len() {
+            return false;
+        }
+        let safe_r2 = if self.step_world() <= 0.125 { self.safe_radius_sq() } else { 0.0 };
+        let inside = |q: [f64; 2]| q[0] * q[0] + q[1] * q[1] < safe_r2;
+        let mut start = 0;
+        ring_lens.iter().all(|&len| {
+            let ring = start..start + len;
+            start += len;
+            (whole || signed_area(&points[ring.clone()]) * signed_area(&crs[ring.clone()]) < 0.0)
+                && ring.clone().all(|i| {
+                    let j = if i + 1 == ring.end { ring.start } else { i + 1 };
+                    let (a, b) = (points[i], points[j]);
+                    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) <= self.step * self.step
+                        && (whole
+                            || inside(crs[i]) && inside(crs[j])
+                            || a == b
+                            || !bent(&self.project, a, b, crs[i], crs[j], 0.0))
+                })
+        })
+    }
+
     /// Whether subdivided triangles still do not follow the projection, or turn over.
     fn bends(
         &self,
         points: &[[f64; 2]],
-        indices: &[usize],
+        indices: &[u32],
         crs: &mut Vec<[f64; 2]>,
         safe_r2: f64,
         checked: &mut CheckedEdges,
@@ -232,7 +312,7 @@ impl<P: Fn([f64; 2]) -> [f64; 2]> MeshProjection<'_, P> {
         crs.iter().any(|p| !p[0].is_finite())
             || indices.as_chunks::<3>().0.iter().any(|t| {
                 (0..3).any(|i| {
-                    let (a, b) = (t[i], t[(i + 1) % 3]);
+                    let (a, b) = (t[i] as usize, t[(i + 1) % 3] as usize);
                     if skip_interior_bend && inside(crs[a]) && inside(crs[b]) {
                         return false;
                     }
@@ -255,34 +335,48 @@ struct MeshBuilder {
     points: Vec<[f64; 2]>,
     ring_lens: Vec<usize>,
     crs: CrsOffsets,
-    triangles: Vec<usize>,
+    triangles: Vec<u32>,
     outline: Vec<[u32; 2]>,
 
     /// The polygon's points in the CRS, as far as they are known.
     projected: Vec<[f64; 2]>,
     /// The polygon's triangles.
-    indices: Vec<usize>,
-    holes: Vec<usize>,
+    indices: Vec<u32>,
+    holes: Vec<u32>,
     earcut: Option<earcut::Earcut<f64>>,
     checked: CheckedEdges,
     outline_edges: Vec<u64>,
+    rings: RingCheck,
 }
 
 impl MeshBuilder {
+    /// A Mercator polygon without holes. Check the source slice before copying it.
+    fn add_ring(&mut self, ring: &[[f64; 2]], area: Option<[f32; 4]>) {
+        let bounds = FillPolygon::bounds_of(ring);
+        if area.is_some_and(|a| !bounds_overlap(bounds, a)) {
+            return;
+        }
+        let start = self.points.len();
+        let ring_start = self.ring_lens.len();
+        self.ring_lens.push(ring.len());
+        self.points.extend_from_slice(ring);
+        self.polygons.push(self.polygon_with_bounds(start, ring_start, bounds));
+    }
+
     /// Add the polygon made up of some of `rings`, the outer one first.
     fn add<P: Fn([f64; 2]) -> [f64; 2]>(
         &mut self,
         rings: &BucketPaths,
-        polygon: &[usize],
+        polygon: impl Iterator<Item = usize>,
         projection: Option<&MeshProjection<P>>,
     ) {
         let (start, ring_start) = (self.points.len(), self.ring_lens.len());
         self.holes.clear();
         // Rings bring the points projected to test their bends.
         self.projected.clear();
-        for (k, &j) in polygon.iter().enumerate() {
+        for (k, j) in polygon.enumerate() {
             if k != 0 {
-                self.holes.push(self.points.len() - start);
+                self.holes.push((self.points.len() - start) as u32);
             }
             let ring = rings.path(j);
             self.ring_lens.push(ring.len());
@@ -299,9 +393,13 @@ impl MeshBuilder {
 
     /// The polygon from the points and rings added last, without a mesh.
     fn polygon(&self, start: usize, ring_start: usize) -> FillPolygon {
+        self.polygon_with_bounds(start, ring_start, FillPolygon::bounds_of(&self.points[start..]))
+    }
+
+    fn polygon_with_bounds(&self, start: usize, ring_start: usize, bounds: [f32; 4]) -> FillPolygon {
         FillPolygon {
             crs: 0,
-            bounds: FillPolygon::bounds_of(&self.points[start..]),
+            bounds,
             outline: Default::default(),
             points: start..self.points.len(),
             ring_lens: ring_start..self.ring_lens.len(),
@@ -340,6 +438,50 @@ impl MeshBuilder {
                 rings: true,
                 ..self.polygon(start, ring_start)
             };
+        }
+        if projection.solid_globe && !off_map && self.points.len() - start > 4 {
+            let (points, ring_lens) = (&self.points[start..], &self.ring_lens[ring_start..]);
+            let first = self.outline.len();
+            if !projection.crosses_cut(points)
+                && projection.rings_hold(points, ring_lens, &self.projected)
+                && self.rings.outline(points, ring_lens, &mut self.outline)
+            {
+                return FillPolygon {
+                    outline: OnceCell::from(first..self.outline.len()),
+                    ring_outline: true,
+                    ..self.polygon(start, ring_start)
+                };
+            }
+        }
+        // On a flat projected tile, a polygon inside the smooth buffer whose bounding box
+        // diagonal fits within `step` guarantees every earcut triangle edge <= `step`.
+        // `is_flat` would always return true, so defer triangulation just like Mercator.
+        if projection.flat && projection.tol.is_finite() && !off_map {
+            let points = &self.points[start..];
+            if !points.is_empty() {
+                let bounds = FillPolygon::bounds_of(points);
+                if f64::from(bounds[0]) >= -SMOOTH_BUFFER
+                    && f64::from(bounds[2]) <= EXTENT + SMOOTH_BUFFER
+                    && f64::from(bounds[1]) >= -SMOOTH_BUFFER
+                    && f64::from(bounds[3]) <= EXTENT + SMOOTH_BUFFER
+                {
+                    let dx = f64::from(bounds[2]) - f64::from(bounds[0]);
+                    let dy = f64::from(bounds[3]) - f64::from(bounds[1]);
+                    if dx * dx + dy * dy <= projection.step * projection.step {
+                        return FillPolygon {
+                            crs: 0,
+                            bounds,
+                            outline: Default::default(),
+                            points: start..self.points.len(),
+                            ring_lens: ring_start..self.ring_lens.len(),
+                            triangles: Default::default(),
+                            edge: false,
+                            ring_outline: false,
+                            rings: false,
+                        };
+                    }
+                }
+            }
         }
         self.indices.clear();
         self.earcut.get_or_insert_with(earcut::Earcut::new).earcut_slice(
@@ -395,8 +537,7 @@ impl MeshBuilder {
     ) -> (bool, Option<Range<usize>>) {
         let points = &self.points[start..];
         let first = self.outline.len();
-        let cut = || projection.tile.canonical.z == 0 && points.iter().any(|q| q[0] < 0.0 || q[0] > EXTENT);
-        if projection.pure_globe && !off_map && self.indices.len() > 3 && !cut() {
+        if projection.pure_globe && !off_map && self.indices.len() > 3 && !projection.crosses_cut(points) {
             triangle_outline(points, &self.indices, &mut self.outline, &mut self.outline_edges);
         }
         let mut intact = self.outline.len() > first;

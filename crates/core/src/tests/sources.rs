@@ -187,7 +187,7 @@ fn overzoom_keeps_shared_layers_and_exports() {
             "version":8, "sources":{"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"maxzoom":1,"tileSize":tile_size}},
             "layers":[
                 {"id":"low","type":"fill","source":"s","source-layer":"land","maxzoom":1.5},
-                {"id":"3d","type":"fill-extrusion","source":"s","source-layer":"land"},
+                {"id":"3d","type":"fill-extrusion","source":"s","source-layer":"buildings"},
                 {"id":"road","type":"line","source":"s","source-layer":"roads","maxzoom":1.5},
                 {"id":"labels","type":"symbol","source":"s","source-layer":"roads","minzoom":1.5}
             ]
@@ -195,11 +195,12 @@ fn overzoom_keeps_shared_layers_and_exports() {
         let mut r = Renderer::new(&style.to_string(), View::tile(2, 1, 1, tile_size)).unwrap();
         let src = r.sources.get_mut("s").unwrap();
         src.set_all_layers(export);
-        let data = ["land", "roads"].map(|name| mvt::Layer { name: name.into(), extent: 4096, features: vec![] });
+        let data =
+            ["land", "roads", "buildings"].map(|name| mvt::Layer { name: name.into(), extent: 4096, features: vec![] });
         src.tiled_mut()
             .unwrap()
             .tiles
-            .insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(std::sync::Arc::new(data.into()))));
+            .insert(TileId { z: 1, x: 0, y: 0 }, Some(TileData::Vector(std::sync::Arc::new(Vec::from(data).into()))));
         let slice = r
             .tile_layers(&r.sources["s"])
             .into_iter()
@@ -212,16 +213,21 @@ fn overzoom_keeps_shared_layers_and_exports() {
         assert_eq!(initialized(), 0);
         assert!(slice.named("missing").is_none());
         assert_eq!(initialized(), 0);
+        let before = slice.bytes();
+        assert_eq!(initialized(), 0, "weighing a slice must not decode it");
         let roads = slice.named("roads").unwrap();
+        assert!(slice.bytes() > before);
         assert!(std::ptr::eq(roads, slice.named("roads").unwrap()));
         assert_eq!(initialized(), 1);
         let names = slice.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
         assert_eq!(initialized(), names.len());
         names
     };
-    assert_eq!(layers(512, false), ["roads"]);
-    assert_eq!(layers(256, false), ["land", "roads"]);
-    assert_eq!(layers(512, true), ["land", "roads"]);
+    // The synthetic parent already contains every layer, including ones
+    // without a consumer. Only the low-zoom land fill expires at z2.
+    assert_eq!(layers(512, false), ["roads", "buildings"]);
+    assert_eq!(layers(256, false), ["land", "roads", "buildings"]);
+    assert_eq!(layers(512, true), ["land", "roads", "buildings"]);
 }
 
 #[test]
@@ -249,7 +255,7 @@ fn overzoom_slices_are_shared_but_sources_and_children_are_distinct() {
             .tiled_mut()
             .unwrap()
             .tiles
-            .insert(parent, Some(TileData::Vector(std::sync::Arc::new(vec![layer]))));
+            .insert(parent, Some(TileData::Vector(std::sync::Arc::new(vec![layer].into()))));
     }
     let layers = |id: &str, tile: TileId| {
         renderer
@@ -482,6 +488,45 @@ fn tile_ratio_routes_late_responses_to_the_requested_density() {
     fixed.provide("/t", Some(&[]));
     fixed.set_view(View { pixel_ratio: 2., ..view });
     assert!(fixed.needs().is_empty());
+}
+
+#[test]
+fn geojson_points_without_meshes_count_toward_eviction() {
+    let style = serde_json::json!({
+        "version": 8, "sources": {"g": {"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+        "layers": [{"id":"dots","source":"g","type":"circle"}]
+    });
+    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+    r.render().unwrap();
+    let src = r.sources.get_mut("g").unwrap();
+    let bytes = src.cached_bytes();
+    assert!(bytes >= size_of::<mvt::Feature>());
+    let id = TileId { z: 0, x: 0, y: 0 };
+    assert_eq!(src.evict_entry(source::EvictEntry::GeoJson(id)), bytes);
+    assert_eq!(src.cached_bytes(), 0);
+}
+
+#[test]
+fn extrusion_only_attribution_follows_supported_views() {
+    let mut style = serde_json::json!({
+        "version": 8,
+        "sources": {"s":{"type":"vector","tiles":["/{z}/{x}/{y}"],"attribution":"Survey"}},
+        "layers": [{"id":"roofs","type":"fill-extrusion","source":"s","source-layer":"buildings",
+            "paint":{"fill-extrusion-height":15}}]
+    });
+    let view = View::tile(2, 1, 1, 512);
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    if cfg!(feature = "cpu-extrusion") {
+        assert_eq!(r.attributions(), [Attribution { source: "s", html: "Survey" }]);
+        assert!(!r.needs().is_empty());
+    } else {
+        assert!(r.attributions().is_empty());
+        assert!(r.needs().is_empty());
+    }
+    style["projection"] = serde_json::json!({"type":"globe"});
+    r.set_style(&style.to_string()).unwrap();
+    assert!(r.attributions().is_empty());
+    assert!(r.needs().is_empty());
 }
 
 #[test]

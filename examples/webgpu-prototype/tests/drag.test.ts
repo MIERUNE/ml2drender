@@ -1,0 +1,625 @@
+// Edits one of three overlapping translucent parcels in Chrome with WebGPU and compares every
+// presented state with a fresh CPU render. Set CHROME to use another executable.
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { chromium, type Browser, type Page } from 'playwright-core';
+import { createServer, type ViteDevServer } from 'vite';
+import type { Tests } from './harness.ts';
+
+let server: ViteDevServer, browser: Browser, page: Page;
+const errors: string[] = [];
+
+before(async () => {
+  server = await createServer({ root: new URL('..', import.meta.url).pathname, logLevel: 'error', server: { port: 0 } });
+  await server.listen();
+  const { CHROME } = process.env;
+  browser = await chromium.launch({
+    ...(CHROME ? { executablePath: CHROME } : { channel: 'chrome' }), args: ['--enable-unsafe-webgpu'],
+  });
+  page = await browser.newPage();
+  page.on('pageerror', error => errors.push(String(error)));
+  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+  await page.goto(new URL('tests/harness.html', server.resolvedUrls!.local[0]).href);
+  await page.waitForFunction(() => window.tests);
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+function run<K extends keyof Tests>(name: K, ...args: Parameters<Tests[K]>): Promise<Awaited<ReturnType<Tests[K]>>> {
+  return page.evaluate(([name, args]) => (window.tests[name as K] as (...a: unknown[]) => Promise<never>)(...args as unknown[]),
+    [name, args] as const);
+}
+/** Triangle edges can round differently on a GPU. Interiors may differ by one step of a channel. */
+function same(d: { pixels: number; max: number; hits: boolean }, edge = 40) {
+  assert.ok(d.hits, 'ordered hits differ');
+  assert.ok(d.pixels <= edge, `${d.pixels} pixels differ, by up to ${d.max}`);
+}
+
+// Enough parcels for tiles to be patched, in source order. Sorted ones are always built again.
+for (const [count, sorted, layers] of [
+  [8000, false, 'fill'], [8000, false, 'outlined'], [8000, true, 'fill'], [500, false, 'fill'],
+  [8000, false, 'line'], [8000, false, 'dash'], [8000, true, 'line'], [8000, false, 'both'], [500, false, 'both'],
+] as const) test(`a drag among ${count}${sorted ? ' sorted' : ''} features (${layers}) uploads one and matches the CPU`, async t => {
+  const [first, ...edits] = await run('drag', count, sorted, layers);
+  t.diagnostic(await run('adapter'));
+  t.diagnostic(JSON.stringify([first, ...edits]));
+  same(first!);
+  if (layers === 'line' || layers === 'dash') assert.ok([first!, ...edits].every(e => e.corner.includes(2)), 'the corner is hit where it is');
+  else assert.deepEqual([first!, ...edits].map(e => e.top.filter(id => id <= 3)), [[3, 2], [3, 2], [3], [3], [3, 2]]);
+  for (const edit of edits) {
+    same(edit);
+    assert.ok(edit.stale.pixels > 500, 'the edit shows');
+    assert.ok(edit.uploaded > 0 && edit.uploaded < (layers === 'fill' || layers === 'outlined' ? 1000 : 4000), `${edit.uploaded} of ${first!.uploaded} bytes`);
+  }
+});
+
+for (const layers of ['line', 'both'] as const) test(`styles of lines match the CPU (${layers})`, async t => {
+  for (const state of await run('restyle', 1000, layers)) {
+    t.diagnostic(JSON.stringify(state));
+    same(state);
+  }
+});
+
+for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'color relief', 'heatmap', 'heatmap geometry', 'fill', 'line', 'fill pattern', 'line pattern', 'dashes by feature', 'gradient', 'background pattern', 'end of the world',
+  'fill as a whole', 'line as a whole', 'raster as a whole', 'see through'] as const) test(`a layer matches the CPU through changes and turns (${name})`, async t => {
+  const states = await run('layer', name);
+  states.forEach(state => t.diagnostic(JSON.stringify(state)));
+  for (const state of states) {
+    // Rounding shifts soft ends of dashes and edges of patterns by a few steps.
+    const { far, max } = state;
+    // Overlapping segments and strips accumulate in R16Float. The default
+    // color ramp amplifies rounding differences where several lines cross.
+    const overlap = name === 'heatmap geometry' && !['one line', 'one outline', 'vertices'].includes(state.name);
+    // A blend can double an error of one step in what is below, and burning divides it by the color of the layer.
+    if (overlap) {
+      assert.equal(far, 0, `geometry heatmap differs by up to ${max}`);
+      assert.ok(state.hits, 'ordered hits differ');
+    } else if (/layer-blend/.test(state.name) && (/burn/.test(state.name) ? far < 700 : max <= 3)) assert.ok(state.hits, 'ordered hits differ');
+    else same(state, far <= 2 ? 300 : 40);
+    assert.equal(state.skipped, '[]');
+    assert.ok(state.shown > 500, 'the layer shows');
+    if (state.name === 'again') assert.equal(state.uploaded, 0);
+  }
+});
+
+test('heatmaps reuse density only while the inputs match', async t => {
+  const states = await run('heatCache');
+  for (const state of states) {
+    t.diagnostic(JSON.stringify(state));
+    assert.ok(state.max <= 1, state.name);
+    const unchanged = ['color', 'still'].includes(state.name);
+    const oneLayer = ['skipped span write', 'skipped point write', 'uniform'].includes(state.name);
+    assert.equal(state.passes, unchanged ? 0 : oneLayer ? 1 : 2, state.name);
+    if (state.name === 'pan 2') assert.equal(state.uploaded, 0);
+  }
+});
+
+test('outlines of fills match the CPU', async t => {
+  for (const state of await run('outline', 1000)) {
+    t.diagnostic(JSON.stringify(state));
+    same(state);
+    if (state.name !== 'fill-antialias false') assert.ok(state.outline > 200, 'the outline shows');
+  }
+});
+
+for (const cap of ['butt', 'round', 'square'] as const) test(`dashes match the CPU (${cap})`, async t => {
+  for (const state of await run('dashes', 1000, cap)) {
+    t.diagnostic(JSON.stringify(state));
+    same(state);
+    if (!/null|2,0/.test(state.name)) assert.ok(state.dashes > 200, 'the dashes show');
+  }
+});
+
+for (const name of ['labels', 'raster', 'fill', 'line', 'circle', 'heatmap', 'background'] as const) test(`changes in time match the CPU (${name})`, async t => {
+  const states = await run('animation', name);
+  states.forEach(state => t.diagnostic(JSON.stringify(state)));
+  for (const state of states) {
+    assert.equal(state.skipped, '[]');
+    same(state, state.far <= 2 ? 300 : 40);
+  }
+  assert.ok(states.filter(s => s.pending && s.moved > 500).length > 2, 'the changes take time');
+});
+
+for (const [name, layout, paint] of [
+  ['text and icons', {}, {}],
+  ['rotated text and icons', { 'text-rotate': ['*', ['get', 'kind'], -26], 'icon-rotate': 32 }, {}],
+  ['icons with a distance', { 'icon-image': 'mark', 'icon-size': 1.3 }, { 'icon-color': '#070', 'icon-halo-color': '#ff0', 'icon-halo-width': 2 }],
+  ['overlapping labels', { 'text-allow-overlap': true, 'icon-allow-overlap': true, 'text-letter-spacing': -0.1 }, {}],
+  ['labels sorted across tiles', { 'text-allow-overlap': true, 'icon-allow-overlap': true, 'symbol-sort-key': ['%', ['id'], 7] }, {}],
+  ['sorted labels with overlapping halos', { 'text-allow-overlap': true, 'icon-allow-overlap': true, 'text-letter-spacing': -0.1, 'icon-size': 1.3, 'symbol-sort-key': ['-', 0, ['id']] }, {}],
+  ['images in text', { 'text-field': ['format', ['get', 'name'], { 'text-color': '#f0f' }, ['image', 'dot'], {}, 'x', { 'font-scale': 1.5 }] }, {}],
+] as const) test(`labels match the CPU (${name})`, async t => {
+  for (const state of await run('labels', 1500, layout, paint)) {
+    t.diagnostic(JSON.stringify(state));
+    same(state);
+    assert.ok(state.labels > 2000, 'the labels show');
+  }
+});
+
+test('terrain block culling preserves coverage at ridges and partial edge blocks', async t => {
+  for (const state of await run('terrainBlocks')) {
+    t.diagnostic(JSON.stringify(state));
+    assert.equal(state.alpha, 0);
+    // The resolved color can round differently across MSAA draws.
+    assert.ok(state.max <= (state.samples === 4 ? 2 : 0));
+    assert.ok(state.drawn < state.total);
+    assert.equal(state.drawn === 0, state.pan === 2000);
+  }
+});
+
+test('terrain reuses both buffers during camera motion and indices during elevation edits', async t => {
+  const states = await run('residentGrid');
+  t.diagnostic(JSON.stringify(states));
+  const vertices = 5 * 3 * 16, mesh = vertices + 4 * 2 * 6 * 2;
+  const peakEdit = 5 * 16; // The center height and four adjacent slopes.
+  assert.deepEqual(states.map(s => s.uploaded), [mesh, 0, 0, 0, 0, peakEdit, mesh, 0, mesh]);
+  assert.equal(states.at(-1)!.hash, states[0]!.hash);
+  assert.equal(new Set(states.map(s => s.hash)).size, states.length - 1);
+});
+
+test('ground lighting is opt-in and smooth with and without a map texture', async t => {
+  for (const draped of [false, true]) {
+    const { states, invalid } = await run('groundLighting', draped);
+    t.diagnostic(JSON.stringify(states));
+    assert.ok(invalid);
+    const [off, on, half, reset] = states;
+    assert.deepEqual(reset, off);
+    assert.deepEqual(off!.ground, [202, 202, 202, 202, 202]);
+    assert.equal(off!.center, draped ? 128 : 202);
+    assert.equal(off!.east, off!.center);
+    assert.ok(on!.east < half!.east && half!.east < off!.east);
+    for (const state of states) {
+      assert.deepEqual(state.hits, draped ? [7] : []);
+      assert.equal(state.passes, draped ? 1 : 0);
+    }
+    const lit = on!.ground;
+    assert.ok(lit[0]! > 202 && lit[4]! < 202);
+    assert.ok(lit.slice(1).every((value, i) => value < lit[i]!));
+    assert.ok(half!.ground.every((value, i) => Math.abs(value - (202 + lit[i]!) / 2) <= 1));
+  }
+});
+
+test('a turn with pitch keeps ground labels, icons, circles and picks behind the visible surface', async t => {
+  for (const state of await run('tiltedMarks')) {
+    t.diagnostic(JSON.stringify(state));
+    const { stage, pin, ring, tower, text } = state;
+    assert.deepEqual(state.skipped, []);
+    if (stage === 'ridge') {
+      assert.deepEqual(pin.hits, []);
+      assert.deepEqual(tower.hits, []);
+      assert.deepEqual(ring.hits, []);
+      assert.deepEqual(text.hits, []);
+      continue;
+    }
+    assert.deepEqual(tower.hits, [13]);
+    assert.ok(tower.color[2]! > tower.color[0]!);
+    assert.deepEqual(pin.hits, [11,11]);
+    assert.equal(pin.color[0], 200);
+    assert.deepEqual(ring.color, ['turn','retina'].includes(stage) ? [255,0,0,255] : [0,255,0,255]);
+    assert.ok(ring.hits.includes(11));
+    assert.ok(text.hits.includes(11));
+  }
+});
+
+test('draped roads and fills follow the nearest visible ground through edits and resize', async t => {
+  const states = await run('drape');
+  assert.deepEqual(states.map(s => s.passes), [0, 1, 1, 1, 1, 1, 2, 3, 3]);
+  for (const state of states) t.diagnostic(JSON.stringify(state));
+  for (const { stage, road, north, park, seam, tower, uploaded } of states) {
+    const moved = ['flat', 'slope', 'still', 'reset'].includes(stage);
+    const colored = ['paint', 'retina', 'reset'].includes(stage);
+    const street = moved ? north : road;
+    if (stage === 'ridge') {
+      assert.deepEqual(road.hits, []);
+      assert.ok(road.color[1]! > road.color[0]!);
+      assert.deepEqual(tower.hits, []);
+      continue;
+    }
+    assert.deepEqual(street.hits, [2, 1]);
+    assert.deepEqual(street.color, [255, 0, colored ? 255 : 0, 255]);
+    assert.deepEqual(park.hits, [1]);
+    assert.deepEqual(park.color, [0, 255, 0, 255]);
+    if (!moved) {
+      assert.deepEqual(seam, street);
+      assert.deepEqual(tower.hits, [3]);
+      assert.ok(tower.color[2]! > tower.color[0]!);
+    }
+    if (stage === 'still') assert.equal(uploaded, 0);
+  }
+});
+
+test('layer opacity survives a move between flat, draped and multisampled ground', async () => {
+  for (const { stage, road, north, tower } of await run('drape', true)) {
+    if (stage === 'ridge') {
+      assert.deepEqual(tower.hits, []);
+      continue;
+    }
+    const street = ['flat', 'slope', 'still', 'reset'].includes(stage) ? north : road;
+    assert.deepEqual(street.hits, [2, 1]);
+    const blue = ['paint', 'retina', 'reset'].includes(stage) ? 128 : 0;
+    [128, 128, blue, 255].forEach((channel, i) => assert.ok(Math.abs(street.color[i]! - channel) <= 1,
+      JSON.stringify({ stage, street })));
+  }
+});
+
+for (const ao of [false, true]) test(`panning flat buildings ${ao ? 'with wall AO ' : ''}changes the picture and hits without uploading the mesh`, async () => {
+  const frames = await run('buildingPan', ao);
+  for (const [i, frame] of frames.entries()) {
+    if (i === 0) assert.ok(frame.uploaded > 0);
+    else assert.equal(frame.uploaded, 0);
+    assert.ok(frame.equal, JSON.stringify({ i, ...frame }));
+    assert.ok(frame.probes > 0);
+    assert.equal(frame.mismatches, 0);
+    const centered = i % 4 === 0 || i % 4 === 3;
+    assert.deepEqual(frame.center, centered ? [2] : []);
+    assert.equal(!!frame.red, centered);
+  }
+});
+
+test('pitch, shared depth and a foreground ridge agree with visible building hits', async t => {
+  const states = await run('ridge');
+  for (const state of states) t.diagnostic(JSON.stringify(state));
+  for (const { stage, overlap, uploaded } of states) {
+    if (stage === 'ridge' || stage === 'repeat') {
+      assert.deepEqual(overlap.hits, []);
+      assert.ok(overlap.color[1]! > overlap.color[0]!);
+      if (stage === 'repeat') assert.equal(uploaded, 0);
+    } else {
+      assert.deepEqual(overlap.hits, [stage === 'swap' ? 2 : 1]);
+      if (stage === 'lower') assert.ok(overlap.color[0]! > overlap.color[1]!);
+      else {
+        const expected = stage === 'swap' ? [133,133,255,255] : [255,132,132,255];
+        expected.forEach((v,i) => assert.ok(Math.abs(overlap.color[i]! - v) <= 1));
+      }
+    }
+  }
+  assert.notDeepEqual(states[0]!.south.color, states[1]!.south.color);
+});
+
+test('scattered wall colors survive a skipped frame', async () => {
+  assert.deepEqual(await run('skippedWallColors', false), { changed: true, equal: true, uploaded: true, scattered: true });
+});
+
+test('wall AO survives a skipped frame without a mesh upload', async () => {
+  assert.deepEqual(await run('skippedWallColors', true), { changed: true, equal: true, uploaded: false, scattered: false });
+});
+
+test('height edits restore unchanged ground AO and skipped uploads invalidate it', async () => {
+  const states = await run('effectEdits');
+  for (const s of states) {
+    assert.ok(s.equal && s.hits, s.stage);
+  }
+  assert.equal(states[2]!.restores, 1);
+  assert.equal(states[3]!.passes, states[2]!.passes);
+  assert.ok(states[4]!.passes > states[3]!.passes);
+});
+
+test('two layers share one ground mask with independent AO strengths and radii', async () => {
+  const [both, short, long] = await run('sharedGroundMask');
+  assert.ok(short![0]! < long![0]! && short![1] === 255 && long![1]! < 255);
+  assert.deepEqual(both, [short![0], long![1]]);
+});
+
+test('a taller building shadows a lower roof without shadowing itself or changing hits', async t => {
+  const frames = await run('roofShadows');
+  t.diagnostic(JSON.stringify(frames));
+  assert.deepEqual(frames[0], frames[5]);
+  assert.deepEqual(frames[1], frames[2]);
+  // Lowering the caster to the same height clears the shadow, even though
+  // the ground mask still contains a shadow and the receiver did not move.
+  assert.deepEqual(frames[0], frames[3]);
+  assert.deepEqual(frames[1], frames[4]);
+  for (const frame of frames) {
+    assert.deepEqual(frame.hits, [2]);
+    frame.gpu.forEach((v, i) => assert.ok(Math.abs(v - frame.cpu[i]!) <= 1));
+  }
+  for (const key of ['cpu', 'gpu'] as const) {
+    const before = frames[0]![key], after = frames[1]![key];
+    assert.equal(after[0], before[0]);
+    assert.ok(after[1]! < before[1]! - 50);
+    assert.equal(after[2], before[2]);
+  }
+});
+
+test('roof styles, rounding, wall AO and ground shadows survive edits', async t => {
+  const frames = await run('roofStyles');
+  for (const f of frames) t.diagnostic(JSON.stringify(f));
+  const at = (name: string) => frames.find(f => f.stage === name)!;
+  assert.equal(at('flat').hash, at('clear').hash);
+  assert.equal(at('flat').hash, at('noRise').hash);
+  assert.deepEqual(at('flat').corner, [42]);
+  assert.deepEqual(at('corners').corner, []);
+  assert.equal(at('shadow').west, 255);
+  assert.ok(at('eastLight').west < 200);
+  assert.equal(at('eastLight').far, 255);
+  assert.equal(at('ambient').far, 255);
+  assert.deepEqual(at('ambient').rise, [223, 223]);
+  assert.deepEqual(at('tinted').rise, [0, 0]);
+  assert.ok(at('shadow').far < 200);
+  assert.deepEqual(at('shadow').east, []);
+  assert.equal(at('shadow').hash, at('repeat').hash);
+  assert.equal(at('repeat').bytes, 0);
+  assert.ok(at('contact').near < 255);
+  assert.equal(at('contact').far, 255);
+  // Four wall instances, with no copies from neighboring tiles.
+  assert.equal(at('contact').bytes, 4 * 32);
+  assert.equal(at('weaker').bytes, 0);
+  assert.ok(at('weaker').near > at('contact').near && at('weaker').near < 255);
+  assert.equal(at('wider').bytes, 0);
+  assert.ok(at('wider').far < 255);
+  const roofs = frames.slice(frames.indexOf(at('skillion')), frames.indexOf(at('gableAgain')));
+  assert.equal(new Set(roofs.map(f => f.hash)).size, 10);
+  for (const roof of roofs) assert.deepEqual(roof.center, [42]);
+  // A barrel has twelve bands of geometry. The color ramp should be
+  // smoother than that, while a gable must retain its sharp ridge.
+  assert.ok(at('round').shades > 12);
+  assert.ok(at('dome').shades > 12);
+  assert.equal(at('rotated').shades, 2);
+  assert.equal(at('gableAgain').hash, at('gabled').hash);
+  assert.notEqual(at('rotated').hash, at('gabled').hash);
+  assert.notEqual(at('pitch').hash, at('wall').hash);
+  for (const name of ['wall', 'wallHalf', 'wallAgain', 'wallOff', 'wallOn', 'wallNarrow', 'wallZeroRadius', 'wallRestored']) {
+    assert.equal(at(name).bytes, 0, name);
+    assert.deepEqual(at(name).center, at('pitch').center, name);
+  }
+  for (const name of ['wall', 'pitch'] as const) assert.notEqual(at('wallHalf').hash, at(name).hash);
+  for (const name of ['wallAgain', 'wallOn', 'wallRestored'] as const) assert.equal(at(name).hash, at('wall').hash);
+  assert.equal(at('wallOff').hash, at('pitch').hash);
+  assert.equal(at('wallZeroRadius').hash, at('pitch').hash);
+  assert.notEqual(at('wallNarrow').hash, at('wall').hash);
+  assert.notEqual(at('wallNarrow').hash, at('pitch').hash);
+  assert.notEqual(at('wall').hash, at('draped').hash);
+  assert.equal(at('wall').hash, at('noShadow').hash);
+  assert.deepEqual(at('hidden').center, []);
+  assert.equal(at('shown').hash, at('noShadow').hash);
+  assert.deepEqual(at('shown').center, at('wall').center);
+});
+
+test('4x MSAA smooths the silhouette without double blending or changing hits', async t => {
+  const rows = await run('sceneSamples');
+  // One pass, two passes sharing depth, then one pass again, at the same size.
+  assert.deepEqual(rows[1]!.states[0], rows[0]!.states[0]);
+  assert.deepEqual(rows[2]!.states, rows[0]!.states);
+  for (const row of rows) {
+    t.diagnostic(JSON.stringify(row));
+    const [off, on, restored] = row.states;
+    assert.deepEqual(restored, off);
+    assert.deepEqual(on!.hits, off!.hits);
+    assert.equal(on!.hits[0], 1);
+    assert.equal(on!.ground, off!.ground);
+    assert.ok(on!.partial > off!.partial + 100);
+    assert.deepEqual(on!.color, off!.color);
+    // White ambient light adds 0.03 to red's two empty channels before blending.
+    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 131) <= 1 && Math.abs(on!.color[2]! - 131) <= 1);
+  }
+});
+
+test('extrusions use depth for drawing and picking and blend a translucent layer once', async t => {
+  const white = { color: [255, 255, 255, 255], hits: [] };
+  for (const f of await run('buildings')) {
+    t.diagnostic(JSON.stringify(f));
+    assert.deepEqual(f.cpuHits, [f.overlap.hits, f.roof.hits, f.wall.hits, f.hole.hits]);
+    if (f.stage === 'hid') {
+      assert.deepEqual(f.cpuRoof, [255, 255, 255]);
+      for (const p of [f.overlap, f.roof, f.wall, f.hole, f.seam, f.outer]) assert.deepEqual(p, white);
+      continue;
+    }
+    const front = ['shorter', 'restore'].includes(f.stage) ? 2 : 1;
+    const tint = (rgb: number[], expected: number[]) => expected.forEach((v,i) => assert.ok(Math.abs(rgb[i]! - v) <= 1));
+    assert.deepEqual(f.overlap.hits, [front]);
+    assert.ok(front === 1 ? f.cpuRoof[0]! > f.cpuRoof[2]! : f.cpuRoof[2]! > f.cpuRoof[0]!);
+    tint(f.overlap.color, [...f.cpuRoof, 255]);
+    assert.deepEqual(f.roof.hits, [3]);
+    tint(f.roof.color, [131,255,131,255]);
+    assert.deepEqual(f.seam, f.roof);
+    assert.deepEqual(f.outer, f.roof);
+    assert.deepEqual(f.hole, white);
+    if (f.stage === 'start' || f.stage === 'still') {
+      assert.deepEqual(f.wall.hits, [3]);
+      assert.ok(f.wall.color[1]! > 128 && f.wall.color[1]! < 255);
+    } else assert.deepEqual(f.wall, white);
+    if (f.stage === 'still') assert.equal(f.uploaded, 0);
+  }
+});
+
+for (const sorted of [true, false]) test(`${sorted ? 'sorted ' : ''}circles with stroke and blur below a translucent background`, async t => {
+  for (const result of await run('circles', sorted)) {
+    t.diagnostic(JSON.stringify(result));
+    assert.equal(result.hits, true);
+    assert.ok(result.max <= 3);
+    const { action, uploaded } = result;
+    if (action === 'still') assert.equal(uploaded, 0);
+    if (action === 'move') assert.equal(uploaded, sorted ? 28 : 12);
+    if (!sorted && ['pan', 'zoom'].includes(action)) assert.equal(uploaded, 0);
+  }
+});
+
+test('labels along a road match the CPU', async t => {
+  for (const result of await run('roadLabels')) {
+    t.diagnostic(JSON.stringify(result));
+    same(result);
+    assert.ok(result.quads > 20);
+  }
+});
+
+test('a prepared frame changes nothing until it is presented', async t => {
+  const { held, shown } = await run('delayed');
+  t.diagnostic(JSON.stringify({ held, shown }));
+  same(held);
+  same(shown);
+});
+
+test('cancelling keeps an unrelated edit, and a rejected batch leaks nothing', async t => {
+  const result = await run('cancelAndReject');
+  t.diagnostic(JSON.stringify(result));
+  same(result.cancelled);
+  assert.match(result.message, /missing/);
+  assert.equal(result.uploaded, 0);
+  same(result.rejected);
+});
+
+for (const layers of ['line', 'both'] as const) test(`changes that are shown at once need no old hits (${layers})`, async t => {
+  const { steps, rejected, uploaded, invalidPitch, asked } = await run('atOnce', layers);
+  t.diagnostic(JSON.stringify(steps));
+  for (const step of Object.values(steps)) same(step);
+  assert.equal(Object.keys(steps).length, 4);
+  assert.match(rejected, /missing/);
+  assert.equal(uploaded, 0);
+  assert.match(invalidPitch, /pitch/);
+  assert.match(asked, /given up/);
+});
+
+test('a failed upload releases the rejected and queued hit indexes', async () => {
+  const result = await run('failedUpload');
+  assert.equal(result.failed, true);
+  assert.deepEqual(result.released, [true, true]);
+  assert.ok(Array.isArray(result.hits));
+});
+
+test('a pan and a turn upload no geometry', async t => {
+  const result = await run('panAndTurn');
+  t.diagnostic(JSON.stringify(result));
+  for (const step of [result.panned, result.turned, result.returned]) {
+    assert.equal(step.uploaded, 0);
+    same(step);
+  }
+});
+
+test('buildings that a pan or a zoom keeps look like new ones', async t => {
+  for (const f of await run('heldBuildings')) {
+    t.diagnostic(JSON.stringify(f));
+    assert.ok(f.found > 100);
+    assert.ok(f.hits <= 2, `${f.hits} of 400 hits differ`);
+    assert.ok(f.pixels <= 600, `${f.pixels} pixels differ`);
+    if (f.step !== 'start') assert.ok(f.uploaded < f.whole / 100, `${f.uploaded} of ${f.whole} bytes`);
+  }
+});
+
+test('the building demo changes height and opacity', async () => {
+  const demo = await browser.newPage();
+  demo.on('pageerror', error => errors.push(String(error)));
+  demo.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+  await demo.goto(new URL('../buildings.html', page.url()).href);
+  await demo.waitForFunction(() => document.querySelector('#heightValue')!.textContent === '105 m', null, { timeout: 10000 });
+  const box = (await demo.locator('canvas').boundingBox())!;
+  await demo.mouse.move(box.x + box.width * 323 / 512, box.y + box.height * 96 / 512);
+  if (process.env.BUILDING_SCREENSHOT) await demo.locator('main').screenshot({ path: process.env.BUILDING_SCREENSHOT });
+  assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
+  await demo.locator('#lighting').press('Home');
+  assert.equal(await demo.textContent('#lightingValue'), '0%');
+  assert.equal(await demo.textContent('#hit'), 'Building 9 · 105 m');
+  await demo.locator('#samples').selectOption('4');
+  await demo.locator('#bearing').press('End');
+  assert.equal(await demo.textContent('#bearingValue'), '180°');
+  await demo.locator('#bearing').press('Home');
+  assert.equal(await demo.textContent('#bearingValue'), '-180°');
+  await demo.locator('#bearing').press('End');
+  await demo.locator('#ratio').selectOption('1');
+  assert.equal(await demo.locator('canvas').getAttribute('width'), '512');
+  await demo.locator('#shape').selectOption('mansard');
+  await demo.locator('#shadow').press('Home');
+  assert.equal(await demo.textContent('#shadowValue'), '0%');
+  await demo.locator('#direction').press('End');
+  assert.equal(await demo.textContent('#directionValue'), '360°');
+  await demo.locator('#wall').press('Home');
+  assert.equal(await demo.textContent('#wallValue'), '0%');
+  await demo.locator('#pitch').press('End');
+  assert.equal(await demo.textContent('#pitchValue'), '60°');
+  await demo.locator('#hill').press('Home');
+  assert.equal(await demo.textContent('#hillValue'), '0 m');
+  await demo.locator('#road').press('End');
+  assert.equal(await demo.textContent('#roadValue'), '12 px');
+  await demo.locator('#height').press('End');
+  assert.equal(await demo.textContent('#heightValue'), '160 m');
+  await demo.locator('#bearing').evaluate(e => {
+    (e as HTMLInputElement).value = '0';
+    e.dispatchEvent(new Event('input'));
+  });
+  await demo.locator('#opacity').press('Home');
+  assert.equal(await demo.textContent('#hit'), 'Ground');
+  await demo.close();
+});
+
+test('the demo drags a corner with the pointer', async () => {
+  const demo = await browser.newPage();
+  demo.on('pageerror', error => errors.push(String(error)));
+  await demo.goto(new URL('.', page.url().replace('tests/', '')).href);
+  await demo.waitForFunction(() => document.querySelector('output')!.value);
+  const box = (await demo.locator('canvas').boundingBox())!;
+  await demo.mouse.move(box.x + 327, box.y + 297);
+  await demo.mouse.down();
+  await demo.mouse.move(box.x + 355, box.y + 235, { steps: 5 });
+  await demo.mouse.up();
+  await demo.waitForFunction(() => document.querySelector('output')!.value.includes(' 336 bytes'));
+  if (process.env.SCREENSHOT) await demo.screenshot({ path: process.env.SCREENSHOT });
+  await demo.close();
+});
+
+test('stages of a change', async t => {
+  for (const count of [1_000, 10_000, 100_000]) {
+    for (const kind of ['move', 'vertex', 'pan', 'look', 'grab', 'recolor', 'palette', 'ramp', 'plain', 'hover'] as const) {
+      for (const queries of kind === 'look' ? [true] : [true, false]) {
+        const stages = await run('stages', count, kind, ['recolor', 'palette', 'ramp', 'plain', 'hover'].includes(kind) ? 21 : 101, queries, 'fill');
+        t.diagnostic(`${count} ${kind}${queries ? '' : ' without hits'}: ${JSON.stringify(stages)}`);
+      }
+    }
+  }
+});
+
+test('stages of a change of fills with an outline', async t => {
+  for (const kind of ['move', 'vertex', 'pan', 'palette', 'ramp', 'hover'] as const) {
+    for (const layers of ['fill', 'outlined'] as const) {
+      const stages = await run('stages', 100_000, kind, ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21, true, layers, true);
+      t.diagnostic(`100000 ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
+    }
+  }
+});
+
+test('stages of a change of dashed lines', async t => {
+  for (const kind of ['move', 'vertex', 'pan', 'palette', 'ramp', 'hover', 'width', 'widths'] as const) {
+    for (const layers of ['line', 'dash'] as const) {
+      const stages = await run('stages', 100_000, kind, ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21, true, layers, true);
+      t.diagnostic(`100000 ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
+    }
+  }
+});
+
+test('stages of a change of labels', async t => {
+  for (const count of [2_000, 100_000]) {
+    for (const kind of ['still', 'pan', 'drag', 'zoom', 'color', 'opacity', 'move', 'rename'] as const) {
+      const stages = await run('labelStages', count, kind, count > 10_000 ? 21 : 51);
+      t.diagnostic(`${count} ${kind}: ${JSON.stringify(stages)}`);
+    }
+  }
+  for (const kind of ['still', 'drag', 'zoom', 'move'] as const) {
+    t.diagnostic(`100000 ${kind} in 1440 × 900: ${JSON.stringify(await run('labelStages', 100_000, kind, 21, true))}`);
+  }
+});
+
+test('stages of a change of circles', async t => {
+  for (const count of [2_000, 100_000]) {
+    for (const kind of ['still', 'pan', 'drag', 'zoom', 'move', 'color', 'size', 'hover'] as const) {
+      const stages = await run('circleStages', count, kind, count > 10_000 ? 21 : 51);
+      t.diagnostic(`${count} ${kind}: ${JSON.stringify(stages)}`);
+    }
+  }
+});
+
+const LINE_CHANGES = ['move', 'vertex', 'pan', 'look', 'grab', 'hover', 'recolor', 'palette', 'ramp', 'width', 'widths', 'apart'] as const;
+for (const layers of ['line', 'both'] as const) test(`stages of a change of lines (${layers})`, async t => {
+  for (const kind of LINE_CHANGES) {
+    const repeats = ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21;
+    const stages = await run('stages', 100_000, kind, repeats, true, layers);
+    t.diagnostic(`100000 ${kind}: ${JSON.stringify(stages)}`);
+  }
+  for (const kind of ['move', 'grab', 'width', 'widths'] as const) {
+    t.diagnostic(`100000 ${kind} at once: ${JSON.stringify(await run('stages', 100_000, kind, 21, true, layers, true))}`);
+  }
+  for (const kind of ['width', 'widths'] as const) {
+    t.diagnostic(`100000 ${kind} without hits: ${JSON.stringify(await run('stages', 100_000, kind, 21, false, layers))}`);
+  }
+});
+
+test('no errors were reported', () => assert.deepEqual(errors, []));

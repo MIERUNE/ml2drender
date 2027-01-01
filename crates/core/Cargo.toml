@@ -11,12 +11,18 @@ publish = false
 render-tests = []
 # Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
 scene-capture = []
+# Private experiment: fills as buffers and draws for a WebGPU executor.
+gpu-prototype = ["cpu-extrusion"]
+# Experimental zero-pitch building rendering. Standard 2D builds skip this layer.
+cpu-extrusion = []
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
 font-faces = [
     "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
     "dep:unicode-properties", "dep:icu_segmenter",
 ]
+# Dictionary that wraps labels in Thai, Lao, Khmer and Burmese (about 0.7 MB compressed).
+word-breaks = ["dep:icu_segmenter"]
 
 [dependencies]
 harfrust = { version = "0.16.2", optional = true }
@@ -26,24 +32,27 @@ brotli-decompressor = { version = "4", optional = true }
 woff2-patched = { version = "0.4", optional = true }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"], optional = true }
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
-ml2drender-style = { package = "ml-style-vm", version = "0.2.2" }
+ml2drender-style = { package = "ml-style-vm", version = "0.2.3" }
 serde_json.workspace = true
 serde_core = "1"
 indexmap = "2"
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"
+unicode-linebreak = "0.1.5"
 earcut = "0.4.13"
 flatgeom = { version = "0.2.0", default-features = false }
 tinymvt = "0.5.0"
 miniz_oxide = "0.8"
-png = "0.18"
+ml2d-png = { path = "../png" }
 zune-jpeg = "0.4"
-image-webp = "0.2"
+ml2d-webp = { path = "../webp" }
 i_overlay = { version = "9", default-features = false }
 jpeg-encoder = { version = "0.7.1", default-features = false, features = ["std"] }
 ml2d-projection = { path = "../projection" }
 
 [dev-dependencies]
+image-webp = "0.2"
+png = "0.18"
 ml2d-projection = { path = "../projection", features = ["test-support"] }
 
 [lints]

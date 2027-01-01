@@ -122,6 +122,55 @@ proptest! {
 }
 
 #[test]
+fn projected_line_hits_follow_pixel_offsets_and_translations() {
+    use crate::{projection::test_crs, reproject::ProjectedView};
+
+    // At 60° N a vertical Mercator step projects to about half its height in degrees.
+    // Also turn a sloping line where the projection changes its direction relative to the map.
+    for (offset, dy, lat, slope, bearing) in [(16, 0, 60., 0., 0.), (0, 16, 60., 0., 0.), (20, -8, 75., 2.5, 30.)] {
+        let mut view = ProjectedView::fit(&test_crs::geographic(), [0., lat - 5., 20., lat + 5.], 200, 1.5, 0);
+        view.bearing = bearing;
+        let style = json!({
+            "version": 8,
+            "sources": {"s": {"type": "geojson", "data": {
+                "type": "LineString", "coordinates": [[5, lat + slope], [15, lat - slope]]
+            }}},
+            "layers": [{"id": "l", "type": "line", "source": "s", "paint": {
+                "line-width": 4, "line-offset": offset, "line-translate": [0, dy]
+            }}]
+        });
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+        r.enable_feature_queries();
+        #[cfg(feature = "scene-capture")]
+        r.enable_scene_capture();
+        r.set_projected_view(&view).unwrap();
+        let pixels = r.render().unwrap();
+        let index = r.take_feature_index().unwrap();
+        // Compare the middle column away from antialiased edges, in CSS pixels.
+        let width = (view.width as f64 * view.pixel_ratio) as usize;
+        let mut painted = 0;
+        for (row, pixels) in pixels.chunks_exact(width * 4).enumerate() {
+            let alpha = pixels[width / 2 * 4 + 3];
+            if alpha == 0 || alpha == 255 {
+                let x = (width as f64 / 2. + 0.5) / view.pixel_ratio;
+                let y = (row as f64 + 0.5) / view.pixel_ratio;
+                let hit = query(&index, [x, y, x, y]) != "[]";
+                assert_eq!(hit, alpha == 255, "offset {offset}, translation {dy}, y {y}");
+                painted += usize::from(alpha == 255);
+            }
+        }
+        assert!(painted > 0);
+        #[cfg(feature = "scene-capture")]
+        if slope == 0. {
+            let scene = r.take_scene().unwrap();
+            let crate::SceneItem::Line { paths, .. } = &scene.items[0] else { panic!("expected a line") };
+            // The captured centre line is 16 CSS pixels below the middle of the view.
+            assert!(paths.iter().flatten().all(|p| (p[1] / view.pixel_ratio - 66.).abs() < 0.1));
+        }
+    }
+}
+
+#[test]
 fn globe_line_hits_cross_the_antimeridian_with_the_stroke() {
     // The line ends just east of the antimeridian, and its round cap is drawn on both sides.
     let line = json!({"type": "LineString", "coordinates": [[-178.5, 0.0], [-150.0, 0.0]]});

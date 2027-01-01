@@ -637,6 +637,11 @@ fn raster_zoom_out_does_not_evict_children_before_the_fade() {
         for resource in r.needs() {
             r.provide(&resource.url, Some(&red));
         }
+        // No departing child has been stamped at this zoom yet. Cancelling
+        // here must leave even the oldest ones available for the retry.
+        let count = r.sources["r"].tiles().unwrap().len();
+        assert!(r.render_frame_ms_until(0, Some(90.), 0., Some(&|| true)).unwrap().is_none());
+        assert_eq!(r.sources["r"].tiles().unwrap().len(), count);
         let (first, pending) = r.render_frame_ms(0, Some(100.), 0.).unwrap();
         assert!(pending);
         let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[160 * 320 + 160];
@@ -693,6 +698,27 @@ fn active_raster_fade() -> (Renderer, String) {
     assert!(r.render_frame_ms(0, Some(500.0), 0.0).unwrap().1);
 
     (r, style)
+}
+
+#[test]
+fn interrupted_raster_draw_keeps_the_previous_crossfade() {
+    let (mut reference, _) = active_raster_fade();
+    let expected = reference.render_frame_ms(0, Some(650.), 0.).unwrap();
+    let mut completed = false;
+    for stop in 1..=16 {
+        let (mut r, _) = active_raster_fade();
+        let polls = std::cell::Cell::new(0);
+        let interrupt = || {
+            polls.set(polls.get() + 1);
+            polls.get() == stop
+        };
+        if r.render_frame_ms_until(0, Some(600.), 0., Some(&interrupt)).unwrap().is_some() {
+            completed = true;
+            break;
+        }
+        assert!(r.render_frame_ms(0, Some(650.), 0.).unwrap() == expected, "checkpoint {stop}");
+    }
+    assert!(completed);
 }
 
 #[test]

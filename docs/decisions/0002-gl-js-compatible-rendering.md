@@ -12,7 +12,15 @@ Accepted on 2026-12-22
 
 ml2drender renders like GL JS by default. Where an exact GL JS match costs quality and we can measure a better result, add an explicit renderer option instead of changing the default. The first option is `TextQuality`. `TextQuality::GlJs`, the default, keeps GL JS's SDF text edge width of 0.105. `TextQuality::Sharp` narrows that base edge width to 0.08, which affects both glyph fills and text halos (their halo edge width adds the same base term).
 
-The GL JS render tests always use the defaults. Views without a GL JS reference, such as ml2drender's own projected-view snapshots, may opt in.
+The GL JS render tests use the defaults, with `LineBreaking::GlJs`. `@ml2drender/testing` stands in for GL JS and uses it too. Views without a GL JS reference, such as ml2drender's own projected-view snapshots, may opt in.
+
+Compatibility does not extend to errors. Where the style specification or the math shows that GL JS is wrong, the correct result is the default. A difference from another renderer alone does not show that. The render tests list each case with its reason in `known-failures.json`. There are three so far.
+
+**Hillshade slopes at low zooms.** GL JS interpolates the latitude linearly across a Mercator tile. Up to latitude 75° this makes slopes up to 55% too gentle at zooms 0 and 1, 16% at zoom 2 and 7% at zoom 3, and by less than 0.5% from zoom 5. We take the latitude from the Mercator position, as our projected views already did. There is no option to restore the error.
+
+**Dashes and patterns of `lineMetrics` sources.** The specification defines dash lengths as multiples of the line width, and notes that such sources miss that scale. GL JS stretches them with the length of the line. Ours keep the specified lengths and continue across tiles. There is no option to restore the error.
+
+**Line breaking.** Labels break by UAX #14 by default, and `LineBreaking::GlJs` (`lineBreaking: 'gl-js'` in JavaScript) restores GL JS's rules. GL JS allows a break after any ideograph or kana, so a line can start with a small kana, a long vowel mark or a closing bracket, which Japanese typesetting forbids. Users see these as errors rather than as a rendering style, and nothing but a comparison with GL JS needs them. We also keep a number with the ideograph after it, as in 3丁目, where UAX #14 would allow a break. A label can take a different shape than in GL JS, which can change which labels collide.
 
 ## Context
 

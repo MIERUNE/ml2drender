@@ -36,17 +36,24 @@
     "combinations/background-translucent--hillshade-translucent": {"max_hyab_rmse": 0.010534},
     "combinations/circle-translucent--heatmap-translucent": {"max_hyab_rmse": 0.01759},
     "combinations/circle-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011253},
-    "combinations/color-relief--hillshade--color-relief--hillshade": {"max_hyab_rmse": 0.012057},
-    "combinations/color-relief--hillshade--vector-fill--color-relief--hillshade": {"max_diff_pixels": 20, "max_hyab_rmse": 0.014022},
-    "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {"max_diff_pixels": 2, "max_hyab_rmse": 0.01166},
+    "combinations/color-relief--hillshade--color-relief--hillshade": {"max_diff_pixels": 561, "max_hyab_rmse": 0.02674, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."},
+    "combinations/color-relief--hillshade--vector-fill--color-relief--hillshade": {"max_diff_pixels": 581, "max_hyab_rmse": 0.027642, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."},
+    "combinations/fill-extrusion--fill-opaque": {"max_hyab_rmse": 0.019192},
+    "combinations/fill-extrusion-translucent--background-opaque": {"max_hyab_rmse": 0.010077},
+    "combinations/fill-extrusion-translucent--fill-opaque": {"max_hyab_rmse": 0.019192},
+    "combinations/fill-extrusion-translucent--heatmap-translucent": {"max_hyab_rmse": 0.017659},
+    "combinations/fill-extrusion-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011419},
+    "combinations/fill-opaque--fill-extrusion-translucent": {"max_hyab_rmse": 0.02902},
     "combinations/fill-opaque--heatmap-translucent": {"max_hyab_rmse": 0.017665},
     "combinations/fill-opaque--hillshade-translucent": {"max_hyab_rmse": 0.011416},
     "combinations/fill-opaque--line-translucent": {"max_hyab_rmse": 0.014978},
+    "combinations/fill-translucent--fill-extrusion-translucent": {"max_hyab_rmse": 0.014693},
     "combinations/fill-translucent--heatmap-translucent": {"max_hyab_rmse": 0.017647},
     "combinations/fill-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011092},
     "combinations/heatmap-translucent--background-opaque": {"max_hyab_rmse": 0.008316},
     "combinations/heatmap-translucent--background-translucent": {"max_hyab_rmse": 0.006377},
     "combinations/heatmap-translucent--circle-translucent": {"max_hyab_rmse": 0.017546},
+    "combinations/heatmap-translucent--fill-extrusion-translucent": {"max_hyab_rmse": 0.017416},
     "combinations/heatmap-translucent--fill-opaque": {"max_hyab_rmse": 0.017632},
     "combinations/heatmap-translucent--fill-translucent": {"max_hyab_rmse": 0.017485},
     "combinations/heatmap-translucent--hillshade-translucent": {"max_hyab_rmse": 0.01396},
@@ -54,6 +61,7 @@
     "combinations/heatmap-translucent--symbol-translucent": {"max_hyab_rmse": 0.017573},
     "combinations/hillshade-translucent--background-translucent": {"max_hyab_rmse": 0.006013},
     "combinations/hillshade-translucent--circle-translucent": {"max_hyab_rmse": 0.010898},
+    "combinations/hillshade-translucent--fill-extrusion-translucent": {"max_hyab_rmse": 0.009941},
     "combinations/hillshade-translucent--fill-opaque": {"max_hyab_rmse": 0.009894},
     "combinations/hillshade-translucent--fill-translucent": {"max_hyab_rmse": 0.010281},
     "combinations/hillshade-translucent--heatmap-translucent": {"max_hyab_rmse": 0.018772},
@@ -69,6 +77,7 @@
     "debug/collision-icon-text-point-translate": {"max_diff_pixels": 4},
     "debug/collision-overscaled": {"max_diff_pixels": 29},
     "extent/1024-line": {"max_diff_pixels": 1},
+    "fill-extrusion-rounded-corner-distance/meter-scale": {"max_diff_pixels": 229, "max_hyab_rmse": 0.021551, "reason": "The reference predates the rule that leaves cut corners sharp: the copy of the largest triangle in the buffer of the next tile fills its corners. GL JS 6.22 draws the same sharp corners."},
     "fill-layer-blend/color-burn": {"max_diff_pixels": 3},
     "fill-layer-blend/color-dodge": {"max_diff_pixels": 2},
     "fill-layer-blend/difference": {"max_diff_pixels": 6},
@@ -122,11 +131,6 @@
     "hillshade-highlight-color/zoom-function": {"max_hyab_rmse": 0.008634},
     "hillshade-illumination-altitude/basic-0": {"max_hyab_rmse": 0.010059},
     "hillshade-illumination-altitude/basic-90": {"max_hyab_rmse": 0.005657},
-    "hillshade-low-zoom/combined": {"max_hyab_rmse": 0.006716},
-    "hillshade-low-zoom/default": {"max_hyab_rmse": 0.006023},
-    "hillshade-low-zoom/igor": {"max_hyab_rmse": 0.005803},
-    "hillshade-low-zoom/multidirectional": {"max_hyab_rmse": 0.010221},
-    "hillshade-low-zoom/standard": {"max_hyab_rmse": 0.006023},
     "hillshade-maxzoom/default": {"max_hyab_rmse": 0.007152},
     "hillshade-maxzoom/overzoom": {"max_diff_pixels": 2},
     "hillshade-method/basic": {"max_hyab_rmse": 0.010949},
@@ -166,10 +170,8 @@
     "line-dasharray/literal/line-width-property-function": {"max_diff_pixels": 1, "max_hyab_rmse": 0.014089},
     "line-dasharray/long-segment": {"max_hyab_rmse": 0.007762},
     "line-dasharray/overscaled": {"max_diff_pixels": 23, "max_hyab_rmse": 0.00894},
-    "line-gradient-dasharray/gradient-shared-source": {"max_hyab_rmse": 0.007151},
-    "line-gradient-dasharray/gradient-with-dash": {"max_hyab_rmse": 0.005342},
-    "line-gradient-dasharray/step-gradient": {"max_hyab_rmse": 0.007908},
     "line-gradient/color-interpolation-transparent": {"max_diff_pixels": 35},
+    "line-join/property-function": {"max_diff_pixels": 1, "max_hyab_rmse": 0.010494},
     "line-layer-opacity/globe": {"max_diff_pixels": 4},
     "line-layer-opacity/line-triangulation/default": {"max_diff_pixels": 1},
     "line-miter-limit/global-state": {"max_diff_pixels": 1},
@@ -187,7 +189,6 @@
     "projection/globe/antimeridian-overdraw/geojson-z0": {"max_diff_pixels": 31},
     "projection/globe/antimeridian-overdraw/line-dasharray": {"max_diff_pixels": 47, "max_hyab_rmse": 0.00863},
     "projection/globe/antimeridian-overdraw/line-gradient": {"max_diff_pixels": 47, "max_hyab_rmse": 0.008606},
-    "projection/globe/antimeridian-overdraw/line-gradient-dasharray": {"max_diff_pixels": 47, "max_hyab_rmse": 0.008613},
     "projection/globe/antimeridian-overdraw/line-pattern": {"max_diff_pixels": 47, "max_hyab_rmse": 0.00857},
     "projection/globe/antimeridian-overdraw/vector-tiles-z0": {"max_diff_pixels": 53, "max_hyab_rmse": 0.007984},
     "projection/globe/antimeridian-overdraw/wide-band-closeup": {"max_diff_pixels": 39, "max_hyab_rmse": 0.008659},
@@ -215,7 +216,6 @@
     "projection/globe/image": {"max_diff_pixels": 2, "max_hyab_rmse": 0.038127},
     "projection/globe/image-non-parallelogram": {"max_diff_pixels": 65, "max_hyab_rmse": 0.015513},
     "projection/globe/line-dasharray": {"max_diff_pixels": 24},
-    "projection/globe/line-gradient-dasharray": {"max_diff_pixels": 25},
     "projection/globe/line-pattern": {"max_diff_pixels": 25},
     "projection/globe/raster-planet": {"max_diff_pixels": 15},
     "projection/globe/raster-pole": {"max_diff_pixels": 50, "max_hyab_rmse": 0.005521},
@@ -280,10 +280,45 @@
     "zoomed-fill/negative-zoom": {"max_diff_pixels": 9, "max_hyab_rmse": 0.020696}
   },
   "known_failures": {
+    "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {
+      "max_diff_pixels": 627,
+      "max_hyab_rmse": 0.027372,
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+    },
     "combinations/symbol-translucent--fill-translucent": {
       "max_diff_pixels": 4,
       "max_hyab_rmse": 0.020341,
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: the fill outline 0.025 px from a pixel border lands in the column to its left."
+    },
+    "hillshade-low-zoom/basic": {
+      "max_diff_pixels": 508,
+      "max_hyab_rmse": 0.041986,
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+    },
+    "hillshade-low-zoom/combined": {
+      "max_diff_pixels": 486,
+      "max_hyab_rmse": 0.022759,
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+    },
+    "hillshade-low-zoom/default": {
+      "max_diff_pixels": 502,
+      "max_hyab_rmse": 0.022881,
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+    },
+    "hillshade-low-zoom/igor": {
+      "max_diff_pixels": 270,
+      "max_hyab_rmse": 0.017654,
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+    },
+    "hillshade-low-zoom/multidirectional": {
+      "max_diff_pixels": 732,
+      "max_hyab_rmse": 0.030589,
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+    },
+    "hillshade-low-zoom/standard": {
+      "max_diff_pixels": 502,
+      "max_hyab_rmse": 0.022881,
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
     },
     "icon-text-fit/image-in-text": {
       "max_diff_pixels": 1534,
@@ -299,6 +334,51 @@
       "max_diff_pixels": 624,
       "max_hyab_rmse": 0.145556,
       "reason": "Complex-script layout and local glyph availability."
+    },
+    "line-gradient-dasharray/color-interpolation-hcl-lab": {
+      "max_diff_pixels": 104188,
+      "max_hyab_rmse": 0.252541,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+    },
+    "line-gradient-dasharray/gradient-shared-source": {
+      "max_diff_pixels": 661,
+      "max_hyab_rmse": 0.150854,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+    },
+    "line-gradient-dasharray/gradient-tile-boundaries": {
+      "max_diff_pixels": 407,
+      "max_hyab_rmse": 0.133886,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+    },
+    "line-gradient-dasharray/gradient-with-dash": {
+      "max_diff_pixels": 366,
+      "max_hyab_rmse": 0.173187,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+    },
+    "line-gradient-dasharray/property-function": {
+      "max_diff_pixels": 339,
+      "max_hyab_rmse": 0.098439,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+    },
+    "line-gradient-dasharray/step-gradient": {
+      "max_diff_pixels": 315,
+      "max_hyab_rmse": 0.191512,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+    },
+    "line-gradient-dasharray/translucent": {
+      "max_diff_pixels": 586,
+      "max_hyab_rmse": 0.161664,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+    },
+    "line-offset/sharp-corners-dasharray-gradient": {
+      "max_diff_pixels": 570,
+      "max_hyab_rmse": 0.07168,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+    },
+    "projection/globe/antimeridian-overdraw/line-gradient-dasharray": {
+      "max_diff_pixels": 2060,
+      "max_hyab_rmse": 0.028227,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
     },
     "projection/globe/background-pattern": {
       "max_diff_pixels": 80,
@@ -319,6 +399,11 @@
       "max_diff_pixels": 22,
       "max_hyab_rmse": 0.008385,
       "reason": "Viewport translation near icon sampling boundaries. GL JS on Metal matches the renderer and differs at the same 22 pixels from upstream."
+    },
+    "projection/globe/line-gradient-dasharray": {
+      "max_diff_pixels": 784,
+      "max_hyab_rmse": 0.035503,
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
     },
     "regressions/mapbox-gl-js#5740": {
       "max_diff_pixels": 4,

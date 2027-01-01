@@ -6,7 +6,7 @@ status: draft
 
 # Session reconciliation and source identity
 
-Which feature state should survive a source replacement? The December 2026 prototype below retains state by feature ID when the source options are unchanged. The alternative is to reset state when IDs may have changed meaning. Compare both policies with a complete replacement and with the last presented frame.
+How can a session apply an edited declaration without a full replacement, and still match one? The December 2026 prototype below retains feature state by feature ID when the source options are unchanged. [ADR 0004](../decisions/0004-reactivity.md) adopted this and leaves stable IDs to the application.
 
 The [VM control contract](https://github.com/MIERUNE/ml-style-vm/blob/23f7aa03acf6f1276b433987ba7e1b6476eb2f09/docs/adr/0002-reactive-state-and-control-api.md) and [structural edit proposal](https://github.com/MIERUNE/ml-style-vm/blob/23f7aa03acf6f1276b433987ba7e1b6476eb2f09/docs/adr/0004-structural-layer-edits.md) describe the evaluator side of this prototype.
 
@@ -68,4 +68,4 @@ The renderer rebinds root projection, sky and light expressions with `RootProper
 
 ## Open questions
 
-- Which source replacements should keep feature state when the same textual IDs acquire different meanings? Match full session behavior for supported cases and fall back for ambiguous changes.
+- Which further edits can skip the full replacement and still match a fresh session? Fall back for ambiguous changes.

@@ -132,11 +132,20 @@ pub fn is_cursive(c: char) -> bool {
 }
 
 pub fn allows_letter_spacing(text: &str) -> bool {
-    text.is_ascii() || !text.chars().any(is_cursive)
+    // Lowest cursive code point is U+0600 (UTF-8: 0xD8 0x80).
+    // Any valid UTF-8 string whose bytes are all < 0xD8 contains only code points < U+0600.
+    text.bytes().all(|b| b < 0xD8) || !text.chars().any(is_cursive)
 }
 
 pub fn allows_vertical_writing_mode(text: &str) -> bool {
-    !text.is_ascii() && text.chars().any(has_upright_vertical_orientation)
+    // Lowest upright-vertical code point is U+02EA (UTF-8: 0xCB 0xAA).
+    // Any valid UTF-8 string whose bytes are all < 0xCB contains only code points < U+02C0.
+    !text.bytes().all(|b| b < 0xCB) && text.chars().any(has_upright_vertical_orientation)
+}
+
+pub fn has_arabic(text: &str) -> bool {
+    // Lowest Arabic code point is U+0600 (UTF-8: 0xD8 0x80).
+    !text.bytes().all(|b| b < 0xD8) && text.chars().any(is_arabic)
 }
 
 /// `codePointHasNeutralVerticalOrientation`.
@@ -201,6 +210,26 @@ pub fn is_arabic(c: char) -> bool {
 /// `[\p{P}\p{S}]`, approximated as anything that is not a letter, number, mark, space or control.
 pub fn is_symbol_or_punctuation(c: char) -> bool {
     !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control() && !unicode_normalization::char::is_combining_mark(c)
+}
+
+/// Marks written on or after a letter as part of it, and the Thai and Lao vowel sign am.
+pub fn joins_previous(c: char) -> bool {
+    !c.is_ascii() && (unicode_normalization::char::is_combining_mark(c) || matches!(c, '\u{e33}' | '\u{eb3}'))
+}
+
+/// Whether a line break between `before` and `after` splits a syllable of Thai, Lao, Khmer or Burmese,
+/// as dictionaries do in words they lack.
+pub fn splits_syllable(before: &str, after: &str) -> bool {
+    let mut next = after.chars();
+    let Some(first) = next.next() else { return false };
+    joins_previous(first)
+        // Thai and Lao vowels written after their consonant, and the repetition sign.
+        || matches!(first, '\u{17d7}' | '\u{e2f}' | '\u{e30}' | '\u{e32}' | '\u{e45}' | '\u{e46}' | '\u{eb0}' | '\u{eb2}' | '\u{ebd}' | '\u{ec6}')
+        // Vowels written before it.
+        || before.ends_with(|c| matches!(c, '\u{17d2}' | '\u{1039}' | '\u{e40}'..='\u{e44}' | '\u{ec0}'..='\u{ec4}'))
+        // A silent or final consonant, marked by a killer or stacked on the next one.
+        || next.take_while(|&c| joins_previous(c)).any(|c|
+            matches!(c, '\u{e4c}' | '\u{ecc}' | '\u{1039}' | '\u{103a}' | '\u{17cd}' | '\u{17d1}'))
 }
 
 /// `\p{Nd}` (approximated by numeric characters with a decimal value or in digit blocks).
@@ -314,7 +343,9 @@ pub fn verticalized(c: char) -> Option<char> {
 /// Scripts requiring complex text shaping (Indic, Sinhala, Tibetan, Myanmar, Khmer)
 /// cannot be rendered legibly from codepoint-keyed PBF glyphs.
 pub fn is_supported_script(text: &str) -> bool {
-    text.is_ascii() || text.chars().all(pbf_supports)
+    // Lowest unsupported code point is U+0900 (UTF-8: 0xE0 0xA4 0x80).
+    // Any valid UTF-8 string whose bytes are all < 0xE0 contains only code points < U+0800.
+    text.bytes().all(|b| b < 0xE0) || text.chars().all(pbf_supports)
 }
 
 pub(super) fn pbf_supports(c: char) -> bool {
@@ -337,7 +368,24 @@ pub fn verticalize_punctuation(chars: &[char]) -> Vec<char> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_supported_script;
+    use super::{is_supported_script, splits_syllable};
+
+    #[test]
+    fn breaks_that_split_syllables() {
+        // The first bar of each is wrong, and the second right.
+        for text in ["เฎ|าะ|ฮา", "จัตุรัสทา|ห์|รีร์", "เ|ยวัด|พระ", "ນເ|ຂົ້າ|ລາດ", "ยวน้|ำตก|นี้", "ဂျမာ|း|ရပ်", "ယ|န်|ထျ", "ម|៉ល|ធី"]
+        {
+            let parts: Vec<&str> = text.split('|').collect();
+            assert!(splits_syllable(parts[0], &parts[1..].concat()), "{text}");
+            assert!(!splits_syllable(&parts[..2].concat(), parts[2]), "{text}");
+        }
+        for (a, b) in
+            [("ก", "ดิ์"), ("ກ", "ລິ໌"), ("ក", "ខ៍"), ("ក", "ខ\u{17d1}"), ("ក", "ៗ"), ("ก", "ฯ"), ("ក្", "ខ"), ("က္", "က")]
+        {
+            assert!(splits_syllable(a, b), "{a}|{b}");
+        }
+        assert!(!splits_syllable("ก", ""));
+    }
 
     #[test]
     fn supported_script_rejects_complex_shaping_blocks_and_keeps_rtl_and_cjk() {
@@ -366,5 +414,26 @@ mod tests {
         assert_eq!(super::verticalized('⋯'), Some('︙'));
         assert_eq!(super::verticalized('₩'), Some('￦'));
         assert_eq!(super::verticalized('A'), None);
+    }
+
+    #[test]
+    fn utf8_byte_fast_paths_match_char_predicates_for_every_unicode_scalar() {
+        let mut buf = [0u8; 4];
+        for c in '\0'..=char::MAX {
+            let s = c.encode_utf8(&mut buf);
+            assert_eq!(super::allows_letter_spacing(s), !super::is_cursive(c), "U+{:04X}", c as u32);
+            assert_eq!(
+                super::allows_vertical_writing_mode(s),
+                super::has_upright_vertical_orientation(c),
+                "U+{:04X}",
+                c as u32
+            );
+            assert_eq!(super::has_arabic(s), super::is_arabic(c), "U+{:04X}", c as u32);
+            assert_eq!(super::is_supported_script(s), super::pbf_supports(c), "U+{:04X}", c as u32);
+            if !super::is_arabic(c) {
+                assert!(!c.to_uppercase().any(super::is_arabic), "upper U+{:04X}", c as u32);
+                assert!(!c.to_lowercase().any(super::is_arabic), "lower U+{:04X}", c as u32);
+            }
+        }
     }
 }

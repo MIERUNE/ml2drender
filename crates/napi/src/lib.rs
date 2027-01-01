@@ -309,6 +309,13 @@ impl Renderer {
         with(self.shared()?, |r| r.set_keep_buckets(keep))
     }
 
+    /// Break labels into lines like GL JS instead of by UAX #14.
+    #[napi]
+    pub fn set_gl_js_line_breaks(&self, enabled: bool) -> Result<()> {
+        let mode = if enabled { ml2drender::LineBreaking::GlJs } else { ml2drender::LineBreaking::Unicode };
+        with(self.shared()?, |r| r.set_line_breaking(mode))
+    }
+
     /// See `Renderer::trim_tiles`.
     #[napi]
     pub fn trim_tiles(&self, keep_parent: bool) -> Result<()> {
@@ -402,7 +409,7 @@ impl Task for Render {
 #[derive(Clone, Copy)]
 enum Format {
     Png,
-    Webp,
+    Webp(Option<u8>),
     Jpeg(u8),
 }
 
@@ -423,7 +430,8 @@ impl Task for Encode {
         let format = self.format;
         std::panic::catch_unwind(|| match format {
             Format::Png => ml2drender::encode_png(rgba, w, h),
-            Format::Webp => ml2drender::encode_webp(rgba, w, h),
+            Format::Webp(None) => ml2drender::encode_webp(rgba, w, h),
+            Format::Webp(Some(q)) => ml2drender::encode_webp_lossy(rgba, w, h, q),
             Format::Jpeg(q) => ml2drender::encode_jpeg(rgba, w, h, q),
         })
         .map_err(|_| Error::from_reason("encoder panicked"))?
@@ -445,8 +453,8 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> AsyncTask<Encode> {
 }
 
 #[napi(ts_return_type = "Promise<Uint8Array>")]
-pub fn encode_webp(rgba: &[u8], width: u32, height: u32) -> AsyncTask<Encode> {
-    encode(rgba, width, height, Format::Webp)
+pub fn encode_webp(rgba: &[u8], width: u32, height: u32, quality: Option<u32>) -> AsyncTask<Encode> {
+    encode(rgba, width, height, Format::Webp(quality.map(|q| q.min(100) as u8)))
 }
 
 #[napi(ts_return_type = "Promise<Uint8Array>")]

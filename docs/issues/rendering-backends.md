@@ -122,17 +122,44 @@ Start with the ground as an image from the CPU renderer, and add buildings and t
 | Mercator scale varies with latitude, and world coordinates exceed `f32` precision | Use meters around a local origin |
 | Labels have no viewpoint for placement | Omit them at first, or export only positions and text |
 
-This needs `fill-extrusion` evaluation and wall generation, a terrain mesh from DEM tiles, and a GLB writer. None of these exist yet. The first two could later serve a GPU or CPU 3D view. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
+The [WebGPU prototype](../../examples/webgpu-prototype/README.md#buildings-and-terrain) evaluates `fill-extrusion` and builds roof and wall triangles. Export still needs geometry in local meters before projection, joined tile pieces, a terrain mesh from DEM tiles and a GLB writer. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
 
 To check a first version, open an area with buildings across a tile edge in Blender. Confirm the heights, scale, orientation, wall normals and alignment between the ground image and the meshes.
 
-## Height and occlusion in a possible 3D prototype
+## Height and occlusion
+
+The [WebGPU experiment](../../examples/webgpu-prototype/README.md#visibility-and-limits) shares depth across building layers and a host-supplied height grid. The executor keeps the indexed elevation grid across camera changes, draws visible blocks in one pass and can reuse north-up building and shadow buffers during turns. Point queries intersect the displayed grid and projected building triangles to exclude buildings hidden by a ridge or another building. The [draped map](../../examples/webgpu-prototype/README.md#ground-fills-and-roads) composes surface layers including circles, labels and icons into a viewport-sized texture, with bearing and pitch active together. It samples that texture on the visible ground and maps point queries back into the flat index. The host can [join decoded XYZ elevation tiles](../../examples/webgpu-prototype/README.md#camera-and-elevation-input) with parent fallback. Next, extend tile coverage beyond the flat viewport, choose terrain detail as the camera moves and place screen-facing labels after occlusion. The [camera replay](../../examples/webgpu-prototype/README.md#cost-of-camera-and-scene-changes) measures preparation and uploads through submission. Measure CPU mesh generation, pick projection and retained offscreen geometry in dense building scenes before caching additional data.
 
 - Define height and occlusion rules at the interface. Keep the depth buffer private to each backend.
 - Backends resolve pixel visibility. Shared placement and picking need a point visibility query so that a hidden label cannot block another candidate or receive a click. Terrain and building occlusion need separate tests.
 - **Flat-plane `pitch` without depth**: tilting a flat 2D map needs no depth buffer (draw in style order and clip above the horizon behind `sky`). Main requirements beyond `pitch = 0` are frustum multi-zoom tile coverage, near-plane and horizon clipping, perspective-correct (`1/w`) varying interpolation or triangle subdivision, `*-pitch-alignment` / `*-pitch-scale` with pitched label planes, and bypassing affine scroll-blitting. A minimal prototype can reuse the existing `reproject::Warp` path without affecting `pitch = 0` SIMD paths.
 - **Lazy CPU depth buffer for extrusions, terrain and future 3D meshes**: `fill-extrusion` practically requires a depth buffer for concave/courtyard self-occlusion, overlapping `fill-extrusion-base` geometry and single-pass translucent `fill-extrusion-opacity`. Allocate depth storage lazily only when a scene includes extrusions, terrain or 3D meshes (512² is 1 MiB at `f32` or 512 KiB at `u16`), and measure the Wasm high-water mark after switching back to 2D. Once perspective projection and lazy depth storage exist, the same pure-Rust CPU triangle rasterizer can also draw draped terrain and low-to-medium poly 3D meshes (e.g. future MapLibre `model` / glTF landmark layers) for GPU-less static snapshots and headless tests, while dense 3D Tiles and 60 fps interactive PBR belong on a GPU backend.
-- **Ambient occlusion**: analytic height/ground attenuation (such as `fill-extrusion-vertical-gradient` and ground-contact darkening) is nearly free for interactive frames. For concave corners, narrow streets and general 3D meshes, an optional screen-space ambient occlusion (SSAO) pass over the same depth buffer—computed at half resolution with a depth-aware separable bilateral blur using `fearless_simd`—is feasible on CPU for static exports or high-quality modes when the extra frame cost is acceptable.
+- **Ambient occlusion**: the WebGPU demo approximates contact shading with wall and ground distance bands. Measure mesh and mask costs before enabling it for dense city scenes. For concave corners, narrow streets and general 3D meshes, an optional screen-space ambient occlusion (SSAO) pass over the same depth buffer—computed at half resolution with a depth-aware separable bilateral blur using `fearless_simd`—is feasible on CPU for static exports or high-quality modes when the extra frame cost is acceptable.
+
+Views at `pitch = 0` now draw `fill-extrusion` with such a lazy depth buffer. Their shadows and ground occlusion are held on the map in strips along the sunlight ([`extrusion/field.rs`](../../crates/core/src/render/extrusion/field.rs)), without depending on the camera position, so a pitched camera can read the same strips. Tiles keep the method below.
+
+### Lighting for independently rendered tiles
+
+Adjacent tiles must agree at their edges even when rendered in separate requests. For flat Mercator tiles, keep an orthographic view at `pitch = 0`. Vertical walls then have zero projected area. Pitched interactive views can handle walls and depth separately.
+
+Use the existing scanline fills to record the visible roof height per pixel and layer. For sloped roofs, derive `z(x, y)` from `fill-extrusion-roof-*` over the whole building footprint before clipping to a tile. Use that surface for both shading and casting shadows. Apply `fill-extrusion-opacity` once after resolving roof visibility within the layer.
+
+- **Direct light and shadows.** For buildings that extend down to the ground, sweep the height buffer away from the light. At each step, lower the incoming shadow by the drop along the light ray (`shadow_h -= Δh`). A surface below that height is in shadow. Carry `max(shadow_h, height)` forward. Independent scanlines can run in SIMD, with $O(W \times H)$ work over the padded grid. Scale the loss of direct light by `light.shadow-intensity`. Raised structures need height intervals to let light pass underneath.
+- **Ambient light and ground AO.** Use `light.ambient-color` and `light.ambient-intensity` for the light that remains in shadow. Estimate ground contact from the distance to nearby walls using `fill-extrusion-ambient-occlusion-ground-{intensity,radius}`. Fade the effect as the base rises and avoid counting the same corner twice.
+
+Apply ground AO only to ambient light and directional shadows only to direct light. For each color channel, let `A` and `D` be the ambient and direct contributions on unobstructed ground, `ao` the fraction of ambient light that reaches the ground, and `s` the shadow coverage. Multiply the ground color by `(A * ao + D * (1 - s * shadow_intensity)) / max(A + D, ε)`. This keeps direct sunlight intact near a wall and avoids attenuating ambient light twice in shadow.
+
+Cap shadow reach at low sun angles. Include enough neighboring geometry toward the light for that reach and on all sides for the AO radius. Check seams by comparing separately rendered tiles with a single render of the same area, including a roof crossing an edge and a shadow cast from outside the tile.
+
+Global illumination is out of scope. The Style Spec defines `fill-extrusion-color` as a map color and supplies no physical material parameters for light bouncing between surfaces. Inferring those properties could introduce color shifts the style author did not choose. Reflected light would also make it harder to bound the neighboring data each tile needs.
+
+#### Roof coverage and cost
+
+A local CPU prototype reused the triangle scanlines to fill the height buffer. For layers with only flat roofs, it stored a roof ID per pixel, omitted the normal buffer and precomputed each roof's colors in full sun and full shade. The sweep skipped shadow coverage calculations once the incoming shadow fell below ground level.
+
+For smoother silhouettes, the prototype combined 3×3 coverage masks across triangles and adjacent roofs with a bitwise OR before applying opacity. This avoids cracks along shared edges and double blending on internal diagonals. Each mask costs two bytes per padded pixel. The sweep still uses one height per pixel, sampled at the center. The mask smooths the outer silhouette but leaves steps between adjacent roofs of different heights unchanged. Check a translucent roof split into triangles and a narrow roof that covers only off-center samples.
+
+On Apple Silicon, the scanline and lighting changes reduced render time by 8.7–16.0% across seven cases and preserved the PNG bytes in all five scenes. With silhouette antialiasing enabled, times ranged from 0.5% faster to 4.2% slower than the original prototype. These are median paired changes over 24 runs per case. Execution order alternated and timings excluded PNG encoding. On a 768×768 tile with 1,514 buildings, median redraw time went from 17.70 ms to 14.97 ms, or 18.53 ms with antialiasing. Wasm performance and peak memory remain unmeasured.
 
 ## Spatial indexes for drawing
 
@@ -146,6 +173,8 @@ A hierarchy can help drawing as well as retrieval. The two uses share bounds but
 In the 2D [point experiments](../measurements/spatial-candidates.md), a linear coordinate scan gave most of the saving on a narrow strip, and an index did not help when nearly every point was visible. A separate unpublished 2D prototype suggests that repeatedly repainting a small region over many features in one tile can justify a local index. These preliminary results come from synthetic data. The benefit of indexing real map tiles remains open.
 
 Compare against a linear scan on real tiles. Report absolute frame time with picking on and off, how often the index is used, its construction cost, the number of frames needed to recover that cost and the memory retained until eviction.
+
+[Spatial indexes for 2D and 3D](spatial-indexes.md) compares candidate structures and outlines how to measure CPU selection and GPU transfer costs.
 
 ## First layout experiment
 
@@ -173,7 +202,7 @@ Keep a record of unsupported operations such as patterned fills, dashed strokes 
 
 ## Candidate: a GPU backend on WebGPU
 
-Nothing here has been built or measured. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
+The browser part exists as a [prototype](../../examples/webgpu-prototype/README.md) with its own measurements and limits. Its frame format is private, and a public backend is still undecided. No native host has been built. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
 
 - **In browsers**, WebGPU already runs on Metal on Apple platforms.
 - **In native apps**, [`wgpu`](https://github.com/gfx-rs/wgpu) offers an API based on WebGPU on Metal, Vulkan and D3D12, and accepts the same WGSL shaders. The Swift package could draw to a `CAMetalLayer` through it.

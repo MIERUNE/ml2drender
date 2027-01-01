@@ -1,9 +1,9 @@
 import {
   type Attribution, type Backend, type CoreState, type CoreView, type FeatureState, type ImageEncoder,
-  type ReadonlyView, type RenderedImage, type RenderResult, type ScreenCamera, type StyleSpecification, type View,
-  StyleSnapshot, coreState, coreView, pixelSize, renderedImage, serializeStylePatch, styleJson, validateState,
+  type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type ScreenCamera, type StyleSpecification, type View,
+  coreState, coreView, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, prepareStyle, validateState,
 } from './api.ts';
-import { capture, captureStyle, planEdits } from './snapshot.ts';
+import { capture, captureStyle, planEdits, sameValue } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import {
   disabled, FrameQuery, type ClusterFeature, type ClusterLeavesOptions, type FeatureQueryOptions,
@@ -38,8 +38,9 @@ export interface MapSnapshot {
 
 /** How a session captures input and displayed frames. */
 export interface SnapshotOptions {
-  /** Skip a previously captured branch when its reference is reused. Only enable
-   * this when every input is immutable, including nested arrays and state. */
+  /** Reusing references lets the session skip previously captured branches.
+   * It may still read small children of a replaced feature. Only enable this
+   * when every input is immutable, including nested arrays and state. */
   immutable?: boolean;
   /** By default any invalid overlay rejects the submission. For a scoped style or state
    * validation error, opt in to retain the last applied overlay or omit a new one.
@@ -143,10 +144,18 @@ export interface PresentedMapStore {
   subscribe(listener: (map: PresentedMap | undefined) => void): () => void;
 }
 
+// Keep the worker's control word out of application-supplied render hints.
+export const interruptFlag = Symbol('worker refresh');
+export type WorkerHints = RenderHints & { [interruptFlag]?: Int32Array };
+
 export interface RenderHints {
   /** Start view of an active north-up Mercator drag. Backends may snap motion to whole
-   * output pixels. Omit the hint on release to draw the exact logical center. */
+   * output pixels. Omit the hint on release to draw the exact logical center. A later drag at the
+   * same zoom and size can pass the same view to go on from the pixels of this one. */
   panOrigin?: ReadonlyView;
+  /** Draw with a pixel ratio of at most this much, to save time while the map moves. The frame's `width`
+   * and `height` get smaller, and its `view` keeps the requested ratio. Omit the hint for a sharp draw. */
+  maxPixelRatio?: number;
 }
 
 /** One application-controlled map. Creating it does not start a draw or fetch tiles.
@@ -158,9 +167,15 @@ export interface DisplaySession {
   /** Capture inputs including image bytes now. A different valid submission supersedes any unpublished one.
    * After a rejection the latest valid submission still applies. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
-  /** Notify the host on publication and progressive resource arrival. Glyphs that arrive close together
-   * share a notification. Returns an unsubscribe function. */
-  subscribe(invalidate: () => void): () => void;
+  /** Move the camera and keep the rest of the latest valid submission, even if it is still pending.
+   * The outcome is the same as submitting that declaration again with this view, but no style,
+   * source or state is read, so in-place edits made since then stay unseen until the next `submit`.
+   * Rejected before the first valid submission. */
+  submitView(view: View): Promise<SubmitOutcome>;
+  /** Notify the host with the new revision on publication, or without a revision for
+   * resource updates and retries. Nearby glyph arrivals share a notification.
+   * Returns an unsubscribe function. */
+  subscribe(invalidate: (revision?: number) => void): () => void;
   /** Draw the applied revision. Supply nondecreasing milliseconds for reproducible Wasm fades.
    * During a north-up Mercator drag, pass the same panOrigin on each draw to allow snapping
    * to whole output pixels. Omit it for a final draw at the exact requested center. */
@@ -202,6 +217,33 @@ export function notifyAll<T extends unknown[]>(subscriptions: Set<(...args: T) =
     }
   }
   if (errors.length) throw errors[0];
+}
+
+// A gesture can start from presented.view, which has explicit defaults.
+// Normalize before comparing both pending and applied snapshots.
+function readView(next: View): { view: View; pitchUnsupported: boolean } {
+  const rawPitch = (next as { pitch?: unknown }).pitch;
+  if (rawPitch !== undefined && !Number.isFinite(rawPitch)) throw new RangeError('pitch must be finite');
+  const { center, zoom, width, height, bearing = 0, pixelRatio = 1, margin = 0 } = next;
+  return {
+    view: { center, zoom, width, height, bearing, pixelRatio, margin },
+    pitchUnsupported: rawPitch !== undefined && rawPitch !== 0,
+  };
+}
+
+/** Build a snapshot from captured parts, or return `base` if every part is the same. */
+function ownSnapshot(base: MapSnapshot | undefined, parts: MapSnapshot): MapSnapshot {
+  const { style, slots, overlays, view, globalState, featureState } = parts;
+  if (base && style === base.style && slots === base.slots && overlays === base.overlays && view === base.view
+    && globalState === base.globalState && featureState === base.featureState) return base;
+  return Object.assign(Object.create(null), {
+    style,
+    ...(slots !== undefined ? { slots } : {}),
+    ...(overlays !== undefined ? { overlays } : {}),
+    view,
+    ...(globalState !== undefined ? { globalState } : {}),
+    ...(featureState !== undefined ? { featureState } : {}),
+  });
 }
 
 type Initialize = (style: StyleSpecification, invalidate: () => void) => Promise<Backend>;
@@ -249,29 +291,6 @@ function changesDownloads(before: StyleSpecification, after: StyleSpecification)
     !!source && !(source.type === 'geojson' && typeof source.data === 'object');
   return [...new Set([...Object.keys(a), ...Object.keys(b)])]
     .some(id => a[id] !== b[id] && (loads(a[id]) || loads(b[id])));
-}
-
-function sameValue(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i])) return false;
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-  const oa = a as Record<string, unknown>, ob = b as Record<string, unknown>;
-  let count = 0;
-  for (const key in oa) {
-    if (!Object.hasOwn(oa, key)) continue;
-    count++;
-    if (!Object.hasOwn(ob, key) || !sameValue(oa[key], ob[key])) return false;
-  }
-  for (const key in ob) {
-    if (!Object.hasOwn(ob, key)) continue;
-    if (--count < 0) return false;
-  }
-  return count === 0;
 }
 
 function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Composition): Composition {
@@ -348,6 +367,8 @@ function prepare(request: Pending, backend: Backend, previous?: Applied) {
 }
 
 interface Applied extends Composition {
+  /** The latest accepted submission. Differs from `input` while an invalid overlay is replaced or omitted. */
+  declared: MapSnapshot;
   images?: ImageSet;
   /** Tokens of the latest submission. For a scope in `failed`, they describe the failed overlay. */
   versions: SourceVersions;
@@ -360,7 +381,7 @@ interface Applied extends Composition {
   loading: boolean;
 }
 
-function rejected(path: string, error: unknown): SubmitOutcome {
+export function rejected(path: string, error: unknown): SubmitOutcome {
   if (error instanceof OverlayError) path = error.path;
   return {
     status: 'rejected',
@@ -400,18 +421,25 @@ function sourceReuser(
   };
 }
 
-function softwareFrame(backend: ImageEncoder, input: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
+function softwareFrame(backend: ImageEncoder, input: CoreView, drawn: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
   const { lng, lat, width, height, zoom, bearing, pixelRatio, margin } = input;
   const center = Object.freeze([lng, lat] as const);
   const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
   let image: RenderedImage | undefined;
-  const pixels = () => image ??= renderedImage(backend, input, result);
+  const pixels = () => image ??= renderedImage(backend, drawn, result);
   return Object.freeze({
-    revision, sequence, view, ...pixelSize(input), attributions: result.attributions,
+    revision, sequence, view, ...pixelSize(drawn), attributions: result.attributions,
     isLoading: result.isLoading, needsRedraw: result.isFading,
     get image() { return pixels(); },
     async readImage() { return pixels(); },
   });
+}
+
+const cameras = new WeakMap<DisplayFrame, CameraState>();
+
+/** Lets the worker proxy answer `project` on the host without a round trip. */
+export function frameCamera(frame: DisplayFrame): CameraState | undefined {
+  return cameras.get(frame);
 }
 
 function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
@@ -455,7 +483,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
   // Draws of older revisions on the current backend. Cancel them only after a
   // newer draw has joined their downloads.
   let superseded: AbortController[] = [];
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(revision?: number) => void>();
   const observers = new Set<() => void>();
 
   function settle(last: Pending | undefined, status: 'superseded' | 'disposed') {
@@ -473,14 +501,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     let path = 'snapshot';
     try {
       const { style, globalState, featureState } = next;
-      // A gesture can start from presented.view, which has explicit defaults.
-      // Normalize before comparing both pending and applied snapshots.
       path = 'view';
-      const rawPitch = (next.view as { pitch?: unknown }).pitch;
-      if (rawPitch !== undefined && !Number.isFinite(rawPitch)) throw new RangeError('pitch must be finite');
-      const pitchUnsupported = rawPitch !== undefined && rawPitch !== 0;
-      const { center, zoom, width, height, bearing = 0, pixelRatio = 1, margin = 0 } = next.view;
-      const view = { center, zoom, width, height, bearing, pixelRatio, margin };
+      const { view, pitchUnsupported } = readView(next.view);
       path = 'snapshot';
       const rawOverlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
       const rawSlots = next.slots && typeof next.slots === 'object' && !Array.isArray(next.slots)
@@ -570,24 +592,40 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const capturedView = capture(view, base?.input.view, immutable) as View;
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
       const capturedFeatureState = capture(featureState, base?.input.featureState, immutable) as readonly FeatureState[] | undefined;
-      const input: MapSnapshot = base && capturedStyle === base.input.style
-        && capturedSlots === base.input.slots
-        && capturedOverlays === base.input.overlays
-        && capturedView === base.input.view
-        && capturedGlobalState === base.input.globalState
-        && capturedFeatureState === base.input.featureState
-        ? base.input
-        : Object.assign(Object.create(null), {
-          style: capturedStyle,
-          ...(capturedSlots !== undefined ? { slots: capturedSlots } : {}),
-          ...(capturedOverlays !== undefined ? { overlays: capturedOverlays } : {}),
-          view: capturedView,
-          ...(capturedGlobalState !== undefined ? { globalState: capturedGlobalState } : {}),
-          ...(capturedFeatureState !== undefined ? { featureState: capturedFeatureState } : {}),
-        });
+      const input = ownSnapshot(base?.input, {
+        style: capturedStyle, slots: capturedSlots, overlays: capturedOverlays, view: capturedView,
+        globalState: capturedGlobalState, featureState: capturedFeatureState,
+      });
       const versions: SourceVersions = { base: baseVersions, overlays: overlayVersions };
       path = 'images';
       const images = captureImages(next.images, base?.images, immutable);
+      return accept(input, images, versions, pitchUnsupported);
+    } catch (error) {
+      return Promise.resolve(rejected(path, error));
+    }
+  }
+
+  function submitView(next: View): Promise<SubmitOutcome> {
+    if (disposed) return Promise.resolve({ status: 'disposed' });
+    const latest = pending ?? current;
+    if (!latest) return Promise.resolve(rejected('snapshot', new Error('Submit a style before moving the view')));
+    try {
+      const { view, pitchUnsupported } = readView(next);
+      const declared = 'declared' in latest ? latest.declared : latest.input;
+      const owned = capture(view, (current ?? latest).input.view, immutable) as View;
+      const input = ownSnapshot(current?.input, { ...declared, view: owned });
+      return accept(input, latest.images, latest.versions, pitchUnsupported);
+    } catch (error) {
+      return Promise.resolve(rejected('view', error));
+    }
+  }
+
+  /** Queue a captured submission, or settle it now if nothing would change. */
+  function accept(
+    input: MapSnapshot, images: ImageSet | undefined, versions: SourceVersions, pitchUnsupported: boolean,
+  ): Promise<SubmitOutcome> {
+    let path = 'snapshot';
+    try {
       const queued = pending?.input;
       const sameStyle = !!queued && sameValue(input.style, queued.style)
         && sameValue(input.slots, queued.slots) && sameValue(input.overlays, queued.overlays);
@@ -602,6 +640,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (current && input === current.input && images === current.images && pitchUnsupported === current.pitchUnsupported) {
         // Returning to A while B is pending must also cancel B.
         cancel('superseded');
+        current.declared = input;
         current.versions = versions;
         current.failed = undefined;
         return Promise.resolve({ status: 'unchanged', revision: current.revision, diagnostics: current.diagnostics });
@@ -698,6 +737,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         && input.featureState === previous.input.featureState && images === previous.images
         && pitchUnsupported === previous.pitchUnsupported) {
         staged?.dispose();
+        previous.declared = request.input;
         previous.versions = versions;
         previous.failed = failed;
         pending = undefined;
@@ -726,7 +766,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       if (initialized) {
         // The checked constructor has already installed the complete declaration.
       } else if (edits === null) {
-        backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
+        backend.setStyle(...prepareStyle(next, backend.sourceFilters, input.overlays?.length ? 'composed' : 'session'));
       } else if (edits.length) {
         try {
           backend.editLayers(serializeStylePatch(edits, backend.snapshot.revision), edits);
@@ -736,7 +776,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
           // This also attributes the failure without validating it all on every paint change.
           checkBase();
           if (request.composed && !checkFragments) validateOverlays(backend, input, previous?.input);
-          backend.setStyle(styleJson(next, backend.sourceFilters), new StyleSnapshot(next, !!input.overlays?.length));
+          backend.setStyle(...prepareStyle(next, backend.sourceFilters, input.overlays?.length ? 'composed' : 'session'));
         }
       } else if (staged) {
         // init() is lazy. Materialize a fresh core without fetching resources or invoking editLayers('[]').
@@ -753,7 +793,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       backend.pauseDiscovery?.();
       retireBefore(Infinity);
       current = {
-        input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
+        declared: request.input, input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
         backend, revision,
         loading: !staged && !!previous?.loading,
       };
@@ -781,7 +821,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       previous.controller?.abort();
       previous.backend.dispose();
     }
-    notifyAll(listeners);
+    notifyAll(listeners, current?.revision);
   }
 
   function abortSuperseded() {
@@ -806,11 +846,14 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     });
   }
 
-  async function draw(active: Applied, nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined> {
+  async function draw(active: Applied, nowMs?: number, hints?: WorkerHints): Promise<MapFrame | undefined> {
     if (nowMs !== undefined) {
       if (!Number.isFinite(nowMs) || nowMs < lastTime) throw new RangeError('nowMs must be finite and nondecreasing');
       lastTime = nowMs;
     }
+    const cap = hints?.maxPixelRatio ?? Infinity;
+    if (!(cap > 0)) throw new RangeError('maxPixelRatio must be positive');
+    const view = active.view.pixelRatio > cap ? { ...active.view, pixelRatio: cap } : active.view;
     const ticket = ++sequence;
     try {
       const projection = active.style.projection;
@@ -818,7 +861,9 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // A paused presentation loop can skip many revisions. Only draws need cancellation.
       const controller = active.controller ??= new AbortController();
       // Let the new draw join downloads before cancelling older draws.
-      const drawing = active.backend.render(active.view, active.state, controller.signal, { nowMs, panOrigin });
+      const drawing = active.backend.render(view, active.state, controller.signal, {
+        nowMs, panOrigin, interrupt: hints?.[interruptFlag],
+      });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {
@@ -837,7 +882,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         });
       }
       active.loading = result.isLoading;
-      const frame = softwareFrame(active.backend, active.view, result, active.revision, ticket);
+      const frame = softwareFrame(active.backend, active.view, view, result, active.revision, ticket);
       let query: FrameQuery | undefined;
       if (result.index) {
         if (displayed && ticket <= displayed.sequence) {
@@ -847,9 +892,10 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         }
       }
       frames.set(frame, { camera: result.camera, query });
+      cameras.set(frame, result.camera.state);
       return frame;
     } catch (error) {
-      if (active !== current) return undefined;
+      if (active !== current || error === interruptedFrame) return undefined;
       throw error;
     }
   }
@@ -879,6 +925,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
 
   return {
     submit,
+    submitView,
     render,
     presented: Object.freeze<PresentedMapStore>({
       getSnapshot: () => displayed,
@@ -895,7 +942,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       },
     }),
     subscribe(notify) {
-      const subscription = () => notify();
+      const subscription = (revision?: number) => notify(revision);
       if (!disposed) listeners.add(subscription);
       return () => { listeners.delete(subscription); };
     },

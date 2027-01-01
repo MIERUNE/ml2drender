@@ -34,9 +34,16 @@ jobs:
       - run: rustfmt --edition 2024 --check fuzz/*.rs
       - run: cargo clippy --all-targets --locked --workspace -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked -- -D warnings
+      # An empty RUSTFLAGS overrides .cargo/config.toml, which turns on simd128.
+      - run: RUSTFLAGS="" cargo clippy --target wasm32-unknown-unknown -p ml2drender --locked -- -D warnings
       # Also lint the code behind the optional font-faces feature.
       - run: cargo clippy --all-targets --locked -p ml2drender -p ml2drender-cli --features font-faces -- -D warnings
+      - run: cargo clippy --locked -p ml2drender --features word-breaks -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features font-faces -- -D warnings
+      - run: cargo clippy --locked -p ml2drender --lib --tests --features gpu-prototype -- -D warnings
+      - run: cargo clippy --locked -p ml2drender --lib --tests --features cpu-extrusion -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features gpu-prototype -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features cpu-extrusion -- -D warnings
       - run: uv run --project crates/python --only-group dev ruff check crates/python
       - run: uv run --project crates/python --only-group dev ruff format --check crates/python
 
@@ -60,6 +67,8 @@ jobs:
       - run: node scripts/prepare-mlt.mjs
       - run: cargo test --release --locked
       - run: cargo test --release --locked -p ml2drender -p ml2drender-cli --features font-faces
+      - run: cargo test --release --locked -p ml2drender --lib --features gpu-prototype
+      - run: cargo test --release --locked -p ml2drender --lib
       - run: python3 scripts/test_hyab.py
       - name: Restore exact PR base distances
         if: github.event_name == 'pull_request'
@@ -127,9 +136,19 @@ jobs:
       # The hillshade's four-lane libm against std's on wasm32 (a toolchain update may change them).
       - run: pnpm test:libm4
       - run: pnpm typecheck
+      # Exercise the optional executor separately from the package's production Wasm.
+      - run: pnpm --filter demo-webgpu-prototype build:wasm
+      - run: node --test examples/webgpu-prototype/tests/terrain.test.ts
       - run: node --test examples/browser/tests/*.ts
       - name: Test on Node.js
         run: pnpm --filter @ml2drender/wasm test
+      # In the runner's Chrome, drawing in a worker and on the page's thread.
+      - name: Test the React and Svelte packages
+        run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-places --workspace-concurrency 1 test
+      - name: Build the React and Svelte packages and examples
+        run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-react --filter demo-svelte --filter demo-places build
+      - name: Test interruptible worker refreshes
+        run: pnpm build:wasm:interruptible && node packages/ml2drender/tests/interruptible.ts
       - name: Test the Cloudflare Worker offline in workerd
         run: pnpm test:workers
       - name: Test that @ml2drender/node gives what @ml2drender/wasm gives

@@ -51,7 +51,8 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
     },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': bgColor } },
-      { id: 'extrude', type: 'fill-extrusion', source: 'box', paint: { 'fill-extrusion-color': '#00ff00', 'fill-extrusion-height': 10 } },
+      // Keep the background visible for paint edits. Both the extrusion and its ref are unsupported.
+      { id: 'extrude', type: 'fill-extrusion', source: 'box', layout: { visibility: 'none' }, paint: { 'fill-extrusion-color': '#00ff00', 'fill-extrusion-height': 10 } },
       { id: 'extrude-ref', ref: 'extrude', paint: { 'fill-extrusion-color': '#0000ff' } } as never,
     ],
     ...extra,
@@ -99,7 +100,7 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
     assert.equal(clean.status, 'applied');
     assert.deepEqual(clean.diagnostics, []);
 
-    // 6. Incremental addition of a fill-extrusion layer reports the exact same diagnostic as initial load.
+    // 6. Adding an extrusion warns and leaves the 2D background intact.
     const addedLayer: StyleSpecification = {
       version: 8,
       sources: { box: { type: 'geojson', data: polygon } },
@@ -111,6 +112,7 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
     const inc = await fresh.submit({ view, style: addedLayer });
     assert.equal(inc.status, 'applied');
     assert.deepEqual(stripMsg(inc.diagnostics), [{ path: 'style.layers[1].type', code: 'unsupported' }]);
+    assert.deepEqual(await centerPixel(fresh), red);
   } finally {
     fresh.dispose();
   }

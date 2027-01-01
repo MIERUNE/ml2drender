@@ -69,6 +69,8 @@ final class Core {
 
     func setKeepBuckets(_ keep: Bool) { ml2d_renderer_set_keep_buckets(handle, keep) }
 
+    func setGlJsLineBreaks(_ enabled: Bool) { ml2d_renderer_set_gl_js_line_breaks(handle, enabled) }
+
     /// Drops tiles and layer buckets; with `keepParent`, each source keeps one vector tile sliced for the current view.
     func trimTiles(keepParent: Bool) { ml2d_renderer_trim_tiles(handle, keepParent) }
 

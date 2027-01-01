@@ -31,8 +31,10 @@ const renderer = await MapRenderer.init(style);
 
 const tile = await renderer.renderTile({ z: 5, x: 28, y: 12 });                                // an XYZ tile
 const view = await renderer.renderView({ center: [139.767, 35.681], zoom: 5, width: 512, height: 512 }); // a camera
-const png = await tile.toPng(); // or toWebp(), toJpeg(80); raw RGBA in tile.data
+const png = await tile.toPng(); // or toWebp() for lossless WebP, toWebp(80) for lossy WebP, toJpeg(80)
 ```
+
+For a static file, `await renderer.renderEncoded({ z: 5, x: 28, y: 12 }, 'png')` returns the bytes. It also accepts a camera or box and works on `renderer.projected(crs)`. The formats are `'png'`, `'webp'`, `{ webp: 80 }` and `{ jpeg: 85 }`. Node runs the draw and encoder on the thread pool.
 
 Everything else (`render`, `projected(crs)` with `render` / `renderTile` / `renderView` / `getTile` / `toStyle`, the options and the types) is the [JavaScript API](https://github.com/Kanahiro/ml2drender#javascript-api) of `@ml2drender/wasm`.
 
@@ -46,7 +48,7 @@ Everything else (`render`, `projected(crs)` with `render` / `renderTile` / `rend
 | `renderView({ lng, lat, zoom, bearing, width, height, pixelRatio, margin })` (all required) | `renderView({ center: [lng, lat], zoom, width, height })` (`bearing`, `pixelRatio` and `margin` optional) |
 | (none) | `renderTile({ z, x, y })`, with labels placed so that tiles join, and `render({ bbox, size })` |
 | RGBA `Uint8Array` | `RenderedImage`: `width`, `height`, `data` (`Uint8ClampedArray`) |
-| `encodePng(rgba, width, height)` and the like | `image.toPng()`, `toWebp()`, `toJpeg(quality)` |
+| `encodePng(rgba, width, height)` and the like | `image.toPng()`, `toWebp()`, `toWebp(quality)` (0–100, lossless alpha), `toJpeg(quality)` |
 | `projected(crs).renderTile` / `renderView` with every field required | the same with the defaults of `@ml2drender/wasm`, plus `getTile` and `toStyle` |
 
 ## License

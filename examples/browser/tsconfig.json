@@ -10,5 +10,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src", "replay/experience.ts"]
+  "include": ["src", "../webgpu-prototype/src/webgpu.d.ts", "replay/experience.ts", "replay/experience.worker.ts"]
 }

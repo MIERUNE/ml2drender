@@ -187,8 +187,8 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
   const instantiate = WebAssembly.instantiate;
   let legacy = false;
   const calls: string[] = [];
-  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
-    const { exports } = await instantiate(module);
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const { exports } = await instantiate(module, imports);
     const wrapped = { ...exports };
     if (legacy) delete wrapped.renderer_new_checked;
     for (const name of ['validate_style', 'renderer_new', 'renderer_new_checked']) {
@@ -234,9 +234,9 @@ const view = { center: [0, 0] as [number, number], zoom: 1, width: 64, height: 6
   const tile = Promise.withResolvers<Uint8Array | null>();
   let loads = 0, aborts = 0, instances = 0;
   const instantiate = WebAssembly.instantiate;
-  WebAssembly.instantiate = ((module: WebAssembly.Module) => {
+  WebAssembly.instantiate = ((module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
     instances++;
-    return instantiate(module);
+    return instantiate(module, imports);
   }) as typeof WebAssembly.instantiate;
   const session = createMapSession({ wasm, loadResource: (_, signal) => {
     loads++;
@@ -276,8 +276,8 @@ for (const legacy of [false, true]) {
   const instantiate = WebAssembly.instantiate;
   const calls: [number, number][] = [];
   let stale = false;
-  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
-    const { exports } = await instantiate(module);
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const { exports } = await instantiate(module, imports);
     const wrapped = { ...exports };
     if (legacy) delete wrapped.renderer_sync_feature_states;
     for (const name of ['renderer_sync_feature_states', 'renderer_set_feature_states']) {
@@ -336,10 +336,10 @@ for (const legacy of [false, true]) {
   let stale = false;
   const imageWrites: { full: boolean; bytes: number }[] = [];
   let staleImages = false;
-  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
     started.resolve();
     await ready.promise;
-    const { exports } = await instantiate(module);
+    const { exports } = await instantiate(module, imports);
     const wrapped = { ...exports };
     for (const [name, fn] of Object.entries(exports)) {
       if (typeof fn !== 'function') continue;
@@ -1064,8 +1064,8 @@ console.log('ok: dynamic layer edits, rollback, toStyle sync, and ttlMs=0 replay
 {
   const batches: LayerEdit[][] = [];
   const instantiate = WebAssembly.instantiate;
-  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
-    const { exports } = await instantiate(module);
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const { exports } = await instantiate(module, imports);
     const apply = exports.renderer_apply_layer_edits as (...args: number[]) => number;
     return { exports: {
       ...exports,
@@ -1786,8 +1786,8 @@ console.log('ok: setStyle retains tiles arriving before the next progressive fra
   const pending = Promise.withResolvers<null>();
   let scans = 0;
   const instantiate = WebAssembly.instantiate;
-  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
-    const { exports } = await instantiate(module);
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const { exports } = await instantiate(module, imports);
     const needs = exports.renderer_needs as (handle: number) => number;
     return { exports: {
       ...exports,
@@ -1867,8 +1867,8 @@ console.log('ok: ProjectedRenderer.project and unproject');
   };
   let globalCalls = 0;
   const instantiate = WebAssembly.instantiate;
-  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module) => {
-    const { exports } = await instantiate(module);
+  const spy = mock.method(WebAssembly, 'instantiate', async (module: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const { exports } = await instantiate(module, imports);
     const setGlobal = exports.renderer_set_global_state as (h: number, p: number, l: number) => number;
     return { exports: {
       ...exports,

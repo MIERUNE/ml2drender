@@ -4,10 +4,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::densify::{Granularity, OrthoChords, PathSink, SMOOTH_BUFFER, Split, UNPROJECTED, densify_into};
-#[cfg(test)]
 use super::fill::FillBucket;
-#[cfg(test)]
-use super::line;
+use super::line::LineBucket;
+#[cfg(feature = "gpu-prototype")]
+use super::point_bucket::PointBucket;
 use super::raster::Mask;
 use super::rounded;
 use super::{Ctx, EXTENT};
@@ -16,6 +16,74 @@ use crate::hash::HashMap;
 use crate::mvt::{self, GeomType};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
+
+/// Fill and line geometry needs only source indices when every peer paints
+/// uniformly and the filter pass already selected the rows in drawing order.
+pub(super) enum GeometrySelection<'a> {
+    All(usize),
+    Matched(std::cell::Ref<'a, [usize]>),
+    Prepared { features: Vec<BucketFeature>, per_feature: bool },
+}
+
+impl Ctx<'_> {
+    pub(super) fn geometry_selection(&self, layer: &Layer, tf: &TileFeatures, sort_key: &str) -> GeometrySelection<'_> {
+        let per_feature = self.keeps_bucket_features(layer);
+        let sort = (layer.layer_type() != &crate::LayerType::FillExtrusion).then_some(sort_key);
+        if !per_feature && layer.source_filter.is_none() && sort.is_none_or(|key| layer.layout(key).is_constant()) {
+            if layer.filter().is_none() || tf.layer.features.is_empty() {
+                return GeometrySelection::All(tf.layer.features.len());
+            }
+            if let Some(indices) = self.filter_indices(layer, tf) {
+                return GeometrySelection::Matched(indices);
+            }
+        }
+        GeometrySelection::Prepared { features: self.bucket_features(layer, tf, sort), per_feature }
+    }
+}
+
+impl GeometrySelection<'_> {
+    pub(super) fn per_feature(&self) -> bool {
+        matches!(self, Self::Prepared { per_feature: true, .. })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Matched(indices) => indices.len(),
+            Self::Prepared { features, .. } => features.len(),
+        }
+    }
+
+    pub(super) fn index(&self, i: usize) -> usize {
+        match self {
+            Self::All(_) => i,
+            Self::Matched(indices) => indices[i],
+            Self::Prepared { features, .. } => features[i].index,
+        }
+    }
+
+    /// The first usable row may follow points or degenerate paths. Translate
+    /// its selection position back to a source index before preparing paint.
+    pub(super) fn finish(
+        self,
+        ctx: &Ctx,
+        layer: &Layer,
+        tf: &TileFeatures,
+        first: Option<usize>,
+    ) -> Vec<BucketFeature> {
+        let Some(first) = first else { return Vec::new() };
+        if let Self::Prepared { mut features, per_feature } = self {
+            if !per_feature {
+                features.swap(0, first);
+                features.truncate(1);
+            }
+            features.shrink_to_fit();
+            features
+        } else {
+            vec![ctx.prepare_feature(layer, tf, self.index(first), false).unwrap()]
+        }
+    }
+}
 
 /// Reused across the sorted features of one line or fill bucket.
 #[derive(Default)]
@@ -36,8 +104,12 @@ impl PathSink for (&mut Vec<[f64; 2]>, &mut Vec<[f64; 2]>) {
     }
 }
 
+#[inline]
 pub(super) fn scale_point(p: &[i32; 2], scale: f64) -> [f64; 2] {
-    [(p[0] as f64 * scale).round(), (p[1] as f64 * scale).round()]
+    // Common MVT extents divide 8192. Integer tile coordinates then land on
+    // the grid exactly, including negative coordinates in the tile buffer.
+    let q = [p[0] as f64 * scale, p[1] as f64 * scale];
+    if scale.trunc() == scale { q } else { q.map(f64::round) }
 }
 
 #[derive(Default)]
@@ -47,25 +119,24 @@ pub(super) struct Rounding {
     pub(super) output: Vec<[f64; 2]>,
 }
 
-impl BucketPaths {
-    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, f: &BucketFeature) {
-        self.load_with_rounding(ctx, tf, f, None, Granularity::Line);
-    }
+/// Per-tile projection state reused across every feature loaded into a line or fill bucket.
+pub(super) struct TilePathLoader<P> {
+    scale: f64,
+    projection: Option<(P, f64, Split)>,
+    keep_crs: bool,
+    safe_disk: (f64, f64),
+    flat_max2: f64,
+    flat_ok: bool,
+    ortho: Option<OrthoChords>,
+}
 
-    pub(super) fn load_with_rounding(
-        &mut self,
-        ctx: &Ctx,
+impl BucketPaths {
+    pub(super) fn loader<'a>(
+        ctx: &'a Ctx<'a>,
         tf: &TileFeatures,
-        f: &BucketFeature,
-        mut rounding: Option<&mut Rounding>,
         granularity: Granularity,
-    ) {
-        self.points.clear();
-        self.crs.clear();
-        self.offsets.clear();
-        self.offsets.push(0);
+    ) -> TilePathLoader<impl Fn([f64; 2]) -> [f64; 2] + use<'a>> {
         let scale = EXTENT / tf.layer.extent as f64;
-        let geometry = &tf.layer.features[f.index].geometry;
         let projection = ctx.tile_to_crs(&tf.tile, granularity);
         let keep_crs = ctx.transform.warp().is_some_and(|w| ctx.tile_cubic(w, &tf.tile).is_none());
         let safe_disk = projection.as_ref().map_or((0.0, 0.0), |(_, tol, split)| {
@@ -92,17 +163,6 @@ impl BucketPaths {
                 false
             }
         });
-        if rounding.is_none()
-            && projection.is_none()
-            && let mvt::Geometry::Packed(packed) = geometry
-            && packed.cached().is_none()
-        {
-            // The decoder rolls both buffers back on malformed geometry.
-            let _ = packed
-                .raw()
-                .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
-            return;
-        }
         let ortho = projection.as_ref().and_then(|(_, tol, _)| {
             let warp = ctx.transform.warp()?;
             let (radius, center) = warp.orthographic_sphere()?;
@@ -112,11 +172,64 @@ impl BucketPaths {
             }
             OrthoChords::new(&tf.tile, radius, center, *tol)
         });
+        TilePathLoader { scale, projection, keep_crs, safe_disk, flat_max2: flat_max * flat_max, flat_ok, ortho }
+    }
+
+    #[cfg(test)]
+    pub(super) fn load(&mut self, ctx: &Ctx, tf: &TileFeatures, index: usize) {
+        let loader = Self::loader(ctx, tf, Granularity::Line);
+        self.load_with_loader(tf, index, None, &loader);
+    }
+
+    pub(super) fn load_with_loader<P: Fn([f64; 2]) -> [f64; 2]>(
+        &mut self,
+        tf: &TileFeatures,
+        index: usize,
+        mut rounding: Option<&mut Rounding>,
+        loader: &TilePathLoader<P>,
+    ) {
+        self.points.clear();
+        self.crs.clear();
+        self.offsets.clear();
+        self.offsets.push(0);
+        let scale = loader.scale;
+        let geometry = &tf.layer.features[index].geometry;
         let near = |p: [f64; 2]| {
             (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[0])
                 && (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[1])
         };
-        let flat_max2 = flat_max * flat_max;
+        if rounding.is_none()
+            && (loader.projection.is_none() || (loader.flat_ok && !loader.keep_crs))
+            && let mvt::Geometry::Packed(packed) = geometry
+            && packed.cached().is_none()
+        {
+            // The decoder rolls both buffers back on malformed geometry.
+            let _ = packed
+                .raw()
+                .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
+            if loader.projection.is_none() {
+                return;
+            }
+            let flat_max2 = loader.flat_max2;
+            let all_flat = self.offsets.windows(2).all(|pair| {
+                let path = &self.points[pair[0] as usize..pair[1] as usize];
+                let mut prev: Option<[f64; 2]> = None;
+                for &p in path {
+                    if !near(p) || prev.is_some_and(|q| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > flat_max2) {
+                        return false;
+                    }
+                    prev = Some(p);
+                }
+                true
+            });
+            if all_flat {
+                return;
+            }
+            self.points.clear();
+            self.offsets.clear();
+            self.offsets.push(0);
+        }
+        let flat_max2 = loader.flat_max2;
         for line in geometry.iter() {
             let scaled = line.iter().map(|p| scale_point(p, scale));
             // Round the original edges before projection adds subdivision vertices.
@@ -124,8 +237,14 @@ impl BucketPaths {
                 r.input.clear();
                 r.input.extend(scaled);
                 rounded::ring(&r.input, r.distance, &mut r.output);
-                self.append(r.output.iter().copied(), projection.as_ref(), keep_crs, safe_disk, ortho.as_ref());
-            } else if flat_ok {
+                self.append(
+                    r.output.iter().copied(),
+                    loader.projection.as_ref(),
+                    loader.keep_crs,
+                    loader.safe_disk,
+                    loader.ortho.as_ref(),
+                );
+            } else if loader.flat_ok {
                 let start = self.points.len();
                 let mut ok = true;
                 let mut prev: Option<[f64; 2]> = None;
@@ -142,16 +261,22 @@ impl BucketPaths {
                     self.crs.truncate(start);
                     self.append(
                         line.iter().map(|p| scale_point(p, scale)),
-                        projection.as_ref(),
-                        keep_crs,
-                        safe_disk,
-                        ortho.as_ref(),
+                        loader.projection.as_ref(),
+                        loader.keep_crs,
+                        loader.safe_disk,
+                        loader.ortho.as_ref(),
                     );
                 }
             } else {
-                self.append(scaled, projection.as_ref(), keep_crs, safe_disk, ortho.as_ref());
+                self.append(
+                    scaled,
+                    loader.projection.as_ref(),
+                    loader.keep_crs,
+                    loader.safe_disk,
+                    loader.ortho.as_ref(),
+                );
             }
-            if keep_crs {
+            if loader.keep_crs {
                 self.crs.resize(self.points.len(), UNPROJECTED);
             }
             self.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));
@@ -206,9 +331,10 @@ const LINE_DRAW_PROPERTIES: [&str; 8] = [
     "line-dasharray",
     "line-pattern",
 ];
+const LINE_DRAW_LAYOUT: [&str; 4] = ["line-join", "line-cap", "line-miter-limit", "line-round-limit"];
 
 /// Any peer can populate a shared bucket first. A fill or line can discard
-/// all but its first feature only if every peer evaluates constant paint.
+/// all but its first feature only if every peer draws them all the same.
 /// Spatial paint and layout also need the bucket to retain coordinates.
 /// Count readers so editing one layer need not visit its unchanged peers.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -232,10 +358,11 @@ impl BucketInputs {
 
     fn reads_features(layer: &ex::style::Layer) -> bool {
         match layer.layer_type() {
+            ex::style::LayerType::FillExtrusion => true,
             ex::style::LayerType::Fill => FILL_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant()),
             ex::style::LayerType::Line => {
                 LINE_DRAW_PROPERTIES.iter().any(|&p| !layer.paint(p).is_feature_constant())
-                    || !layer.layout(crate::expression::style::Layout::LineCap).is_feature_constant()
+                    || LINE_DRAW_LAYOUT.iter().any(|&p| !layer.layout(p).is_feature_constant())
             }
             _ => false,
         }
@@ -259,6 +386,10 @@ impl BucketInputs {
 
     pub(crate) fn compatible(&self, other: &Self) -> bool {
         self.per_feature() == other.per_feature() && (self.geometry_readers == 0) == (other.geometry_readers == 0)
+    }
+
+    pub(crate) fn single_layer(&self) -> bool {
+        self.members == 1
     }
 
     pub(crate) fn per_feature(&self) -> bool {
@@ -298,6 +429,8 @@ pub(crate) enum BucketKey {
         wrap: i32,
         pixel_ratio: u64,
         tiled: bool,
+        /// Built from points cut to half a tile around the tile (`PointBuffer::Half`).
+        half_buffer: bool,
     },
 }
 
@@ -308,7 +441,9 @@ pub(crate) trait GeometryBucket: 'static {
 
 pub(super) fn point_bounds<'a>(points: impl Iterator<Item = &'a [f64; 2]>) -> [f64; 4] {
     points.fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[l, t, r, b], &[x, y]| {
-        [l.min(x), t.min(y), r.max(x), b.max(y)]
+        // The accumulators start at infinities and never become NaN. A NaN
+        // input must leave its axis unchanged, as with f64::min and max.
+        [if x < l { x } else { l }, if y < t { y } else { t }, if x > r { x } else { r }, if y > b { y } else { b }]
     })
 }
 
@@ -442,6 +577,7 @@ impl TileFeatures<'_> {
             .filter(|[x, y]| (0.0..EXTENT).contains(x) && (0.0..EXTENT).contains(y))
     }
 
+    #[cfg(any(test, feature = "label-reports"))]
     pub(crate) fn scaled_geometry(&self, index: usize) -> Vec<Vec<[f64; 2]>> {
         let scale = EXTENT / self.layer.extent as f64;
         self.layer.features[index]
@@ -496,7 +632,24 @@ impl TileFeatures<'_> {
         Some(bucket)
     }
 
-    fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+    /// Take a bucket out of the cache to change it. `None` if it is still used elsewhere.
+    pub(crate) fn take_bucket<T: 'static>(&self, key: BucketKey) -> Option<T> {
+        let bucket = self.buckets?.borrow_mut().remove(&key)?;
+        Rc::try_unwrap(bucket.downcast::<T>().ok()?).ok()
+    }
+
+    /// Put back what `take_bucket` returned.
+    pub(crate) fn return_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
+        let b = Rc::new(value);
+        if let Some(cache) = self.buckets {
+            #[cfg(test)]
+            crate::cache_profile::record(|c| c.patches += 1);
+            cache.borrow_mut().insert(key, b.clone());
+        }
+        b
+    }
+
+    pub(super) fn store_bucket<T: 'static>(&self, key: BucketKey, value: T) -> Rc<T> {
         let b = Rc::new(value);
         let Some(cache) = self.buckets else {
             #[cfg(test)]
@@ -510,9 +663,27 @@ impl TileFeatures<'_> {
     }
 }
 
-#[cfg(test)]
+/// Keep a bucket whose tile had only `features` replaced, if its next use can read them again.
+pub(crate) fn keep_edited(bucket: &dyn std::any::Any, features: &[usize]) -> bool {
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(bucket) = bucket.downcast_ref::<PointBucket>() {
+        return bucket.edits.mark_stale(features);
+    }
+    if let Some(bucket) = bucket.downcast_ref::<FillBucket>() {
+        bucket.edits.mark_stale(features)
+    } else if let Some(bucket) = bucket.downcast_ref::<LineBucket>() {
+        bucket.edits.mark_stale(features)
+    } else {
+        bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>().is_some_and(|b| b.edits.mark_stale(features))
+    }
+}
+
 pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
-    use crate::cache_profile::bytes;
+    use crate::vec_bytes as bytes;
+    #[cfg(feature = "gpu-prototype")]
+    if let Some(b) = bucket.downcast_ref::<PointBucket>() {
+        return b.cache_bytes();
+    }
     if let Some(b) = bucket.downcast_ref::<FillBucket>() {
         b.cache_bytes()
     } else if let Some(b) = bucket.downcast_ref::<crate::symbol::layout::SymbolBucket>() {
@@ -521,9 +692,11 @@ pub(crate) fn cache_bytes(bucket: &dyn std::any::Any) -> usize {
             + bytes(&b.text)
             + bytes(&b.icon)
             + bytes(&b.line_vertices)
+            + bytes(&b.demands)
+            + b.spots.get().map_or(0, |s| s.cache_bytes())
             + b.quads.cache_bytes()
     } else {
-        line::cache_bytes(bucket)
+        super::line::cache_bytes(bucket)
     }
 }
 
@@ -548,38 +721,77 @@ pub fn classify_rings(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<Vec<
 
 /// `classify_rings` as indices into `rings`.
 pub fn classify_ring_indices(rings: &[Vec<[f64; 2]>], max_rings: usize) -> Vec<Vec<usize>> {
-    classify_paths(rings.iter().map(Vec::as_slice), max_rings)
+    let mut polygons = Vec::new();
+    classify_paths(rings.iter().map(Vec::as_slice), max_rings, |polygon| {
+        polygons.push(polygon.iter().map(|&(_, i)| i).collect());
+    });
+    polygons
 }
 
+/// Emit one outer ring and its holes at a time. Multipolygons in a single
+/// feature can contain thousands of disjoint buildings. Reuse the same
+/// (absolute area, ring index) buffer as each building goes into the mesh.
 pub(super) fn classify_paths<'a>(
     rings: impl ExactSizeIterator<Item = &'a [[f64; 2]]>,
     max_rings: usize,
-) -> Vec<Vec<usize>> {
+    mut emit: impl FnMut(&[(f64, usize)]),
+) {
     if rings.len() <= 1 {
-        return vec![(0..rings.len()).collect()];
+        emit(&[(0., 0)][..rings.len()]);
+        return;
     }
-    let mut polygons: Vec<Vec<(f64, usize)>> = Vec::new();
-    let mut ccw: Option<bool> = None;
+    let mut polygon = Vec::new();
+    let mut finish = |p: &mut Vec<(f64, usize)>| {
+        if max_rings > 1 && p.len() > max_rings {
+            crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            p.truncate(max_rings);
+        }
+        emit(p);
+        p.clear();
+    };
+    let mut ccw = None;
     for (i, ring) in rings.enumerate() {
         let area = signed_area(ring);
         if area == 0.0 {
             continue;
         }
-        let ccw = *ccw.get_or_insert(area < 0.0);
-        if ccw == (area < 0.0) || polygons.is_empty() {
-            polygons.push(vec![(area.abs(), i)]);
-        } else {
-            polygons.last_mut().unwrap().push((area.abs(), i));
+        if *ccw.get_or_insert(area < 0.0) == (area < 0.0) && !polygon.is_empty() {
+            finish(&mut polygon);
+        }
+        polygon.push((area.abs(), i));
+    }
+    if !polygon.is_empty() {
+        finish(&mut polygon);
+    }
+}
+
+#[test]
+fn classified_polygons_keep_holes_and_apply_limits_independently() {
+    let square = |x: f64, size: f64| vec![[x, x], [x + size, x], [x + size, x + size], [x, x + size]];
+    let hole = |x, size| square(x, size).into_iter().rev().collect::<Vec<_>>();
+    let mut rings = [
+        square(0., 0.),
+        square(0., 20.),
+        hole(1., 2.),
+        hole(4., 3.),
+        hole(8., 2.),
+        square(0., 0.),
+        square(30., 20.),
+        hole(31., 2.),
+        hole(34., 3.),
+        square(60., 20.),
+    ];
+    for _ in 0..2 {
+        // The first polygon exceeds the cap. Keep the first of two equally
+        // large holes. The second fits exactly and retains input order.
+        assert_eq!(classify_ring_indices(&rings, 3), [vec![1, 3, 2], vec![6, 7, 8], vec![9]]);
+        assert_eq!(classify_ring_indices(&rings, 0), [vec![1, 2, 3, 4], vec![6, 7, 8], vec![9]]);
+        for ring in &mut rings {
+            ring.reverse();
         }
     }
-    polygons
-        .into_iter()
-        .map(|mut p| {
-            if max_rings > 1 && p.len() > max_rings {
-                crate::sort_cold_by(&mut p[1..], |a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-                p.truncate(max_rings);
-            }
-            p.into_iter().map(|(_, r)| r).collect()
-        })
-        .collect()
+    // Empty input and one degenerate ring retain the single-path behavior.
+    assert_eq!(classify_ring_indices(&[], 500), [Vec::<usize>::new()]);
+    assert_eq!(classify_ring_indices(&rings[..1], 500), [vec![0]]);
+    assert!(classify_ring_indices(&[vec![], vec![]], 500).is_empty());
 }

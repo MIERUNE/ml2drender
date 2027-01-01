@@ -1,0 +1,58 @@
+---
+type: Issue
+title: Sharing logic between the 2D CPU renderer and the WebGPU prototype
+status: draft
+---
+
+# Sharing logic between the 2D CPU renderer and the WebGPU prototype
+
+The CPU renderer and the WebGPU prototype share style evaluation, geometry buckets and label placement. This issue tracks the remaining differences and complements [Rendering backends](rendering-backends.md).
+
+## What is already shared or intentionally separate
+
+Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. The following pieces do not need unification:
+
+- **Core geometry and label buckets.** `FillBucket`, `LineBucket` (tessellation, offset distances, dash atlas generation, `strip::Stroke`), and `SymbolBucket` (`place_symbols`, `collect_pass_items`, `PassPaint`, `PassStyle`, `paint_for`) are reused directly by both backends.
+- **Raster, elevation, and heatmap parameter builders.** The WebGPU adapters (`render/raster_layer/gpu.rs`, `render/dem/gpu.rs`, `render/heatmap/gpu.rs`) build directly on the existing `RasterParams`, `HillshadeParams`, `ColorRamp`, and `color_ramp` types, and the circle and heatmap layers use [`PointBucket`](../../crates/core/src/render/point_bucket.rs) with their own shader and sort settings.
+- **GPU-specific incremental upload machinery.** `render/gpu.rs` (`trait Shapes`, revision diffing, columnar/palette `Painter`) exists to retain buffers across camera moves and avoid re-uploading unchanged vertices, which has no counterpart in the CPU rasterizer.
+
+## Duplications to track
+
+| Area | Severity | CPU path | WebGPU path | Risk |
+| --- | --- | --- | --- | --- |
+| `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof profiles and shading can differ between orthographic CPU and pitched GPU views. |
+| Frame layer dispatch and hit wiring | Medium | [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) | `gpu.rs` (`build_gpu_frame`) | New layer types, compositing rules, or query hooks can be added to one loop and missed in the other. |
+| Fragment/vertex shading math in WGSL | Structural | `render/line/`, `render/raster/`, `render/dem.rs`, `symbol/draw/sdf.rs` | `examples/webgpu-prototype/src/executor.ts`, `pictures.ts` | Unavoidable across Rust and WGSL; needs parity tests rather than shared source. |
+
+### 1. `fill-extrusion` roofs, lighting, and property evaluation
+
+Both renderers use cached `FillBucket` footprints and parse roof names with [`RoofShape`](../../crates/core/src/render/fill/buildings.rs). WebGPU retains the enum in its building styles, avoiding an owned string for every pitched roof. Its mesh builder preserves changes of pitch for gambrel, half-hipped and mansard roofs. The CPU renderer uses its gabled and hipped profiles for those styles.
+
+A typical map runs one backend. Keep projected geometry, culling and invalidation local to that backend. For example, the CPU needs heights and normals for orthographic shading while WebGPU can retain wall instances across pans. Measure each path separately. The comparison demo is useful for checking style interpretation, but does not justify a second runtime cache.
+
+### 2. Frame-level layer dispatch and feature-index wiring
+
+[LayerInput](../../crates/core/src/layer_draw.rs) selects the input for a visible layer in CPU drawing, WebGPU preparation and retained feature queries. Feature layers share source lookup, including heatmaps and extrusions. Both backends read the same maximum source zoom for lines. Symbol layers share a placement group but register their own hits through [index_symbols](../../crates/core/src/render_passes.rs). The static capabilities in [layer_traits.rs](../../crates/core/src/layer_traits.rs) guide scheduling and draping.
+
+Visibility, compositing and the lifetime of deferred geometry queries still depend on the frame. The CPU can repaint a clipped region or release a bucket after its last use. WebGPU retains meshes across frames and reports unsupported layers to the host.
+
+### 3. Paint thresholds, dash scaling, circle disk parameters, and scene light
+
+- [`MIN_OPACITY`](../../crates/core/src/render/mod.rs) sets the same cutoff for fills and lines in both backends.
+- [Line style](../../crates/core/src/render/line/style.rs) computes dash and pattern scale from the integer camera zoom and canonical tile zoom. For a shared dash array, only a feature-independent cap can make the dashes round. Both renderers use `dash_is_round` for shared and per-feature arrays.
+- [`CircleDisk`](../../crates/core/src/render/circle/paint.rs) computes the screen radius, blur and optional stroke edge. The scalar and SIMD paths use that edge directly. Both WebGPU paths encode a missing edge as `-1` for the shader. [`render/circle.rs`](../../crates/core/src/render/circle.rs) keeps cross-tile ordering consistent between drawing and deferred picking.
+- [`SceneLight`](../../crates/core/src/render/light.rs) evaluates building lighting and preserves the distinction between unset and zero ambient intensity. The [globe atmosphere](../../crates/core/src/render/atmosphere.rs) uses the same position parser and defaults while evaluating its own transitions. The CPU shades buildings in screen space and WebGPU shades them in north-up map space.
+
+### 4. Symbol pass traversal
+
+[`Item`](../../crates/core/src/symbol/draw.rs) groups adjacent labels by bucket and sort key for the halo and fill passes. CPU drawing, WebGPU instance generation and dirty rectangle collection use the same shader size, glyph positions and stretchable icon patches. The CPU uses the same projected corners for rasterization and dirty bounds on a flat map.
+
+[WebGPU](../../crates/core/src/symbol/draw/gpu.rs) keeps tile-relative buffers when labels stay in tile order. When tiles interleave, it stores the pass flags on each instance. A separate fill pass duplicates only the instances of that group. The CPU still rasterizes each pass directly.
+
+### 5. WGSL shaders vs CPU rasterizers
+
+`examples/webgpu-prototype/src/executor.ts` and `pictures.ts` re-implement CPU shading formulas in WGSL: 1 px outline pixel selection (`line_solid`), line gap/blur/dash coverage, circle smoothstep, SDF halo/gamma, all five hillshade methods, color-relief stop binary search, raster brightness/contrast/saturation/hue-rotate, and heatmap kernels. Because Rust and WGSL cannot share source directly, treat these as guarded by automated CPU-vs-GPU image and picking parity tests rather than attempting shader code generation.
+
+## Next checks
+
+1. Confirm CPU-vs-GPU parity tests cover the newly added WGSL paths in `pictures.ts` (all five hillshade methods, color-relief stops, raster color adjustments, and heatmap kernels) as well as rotated views and symbol gamma.

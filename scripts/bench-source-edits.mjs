@@ -1,12 +1,14 @@
 // Compare two release modules or two modules instrumented with source-heap.rs.
 // node scripts/bench-source-edits.mjs base.wasm head.wasm
+import { createWasmMemory } from '../packages/ml2drender/src/wasm-memory.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
 
 function load(path) {
   const bytes = readFileSync(path);
-  const w = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+  const module = new WebAssembly.Module(bytes);
+  const w = new WebAssembly.Instance(module, { env: { memory: createWasmMemory(module) }, ml2drender: { word_starts: () => 0 } }).exports;
   console.log(path, bytes.length, gzipSync(bytes, { level: 9 }).length);
   return w;
 }
@@ -43,6 +45,7 @@ function prepare(w, source, layer) {
   function input(value) {
     const data = Buffer.from(JSON.stringify(value));
     const ptr = w.alloc(data.length);
+    if (!ptr && data.length) throw new RangeError("Cannot allocate Wasm input");
     new Uint8Array(w.memory.buffer, ptr, data.length).set(data);
     return [ptr, data.length];
   }

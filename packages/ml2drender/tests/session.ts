@@ -3,11 +3,13 @@ import { createSession } from '../src/session.ts';
 import type { Backend } from '../src/api.ts';
 import { checkOverlays } from './overlays.ts';
 import { checkMembership } from './membership.ts';
+import { checkLineBreaking } from './line-breaking.ts';
 import { checkMoves } from './moves.ts';
 import { checkSourceData } from './source-data.ts';
 import { checkDefaults } from './state-defaults.ts';
 import { checkQueries } from './queries.ts';
 import { checkImages } from './images.ts';
+import { checkSubmitView } from './submit-view.ts';
 import { checkVersionsAndDiagnostics } from './versions-diagnostics.ts';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification, View } from '../src/index.ts';
 
@@ -30,11 +32,13 @@ async function pixel(session: MapSession) {
 /** Exercise the same state transitions and actual rendered pixels in both packages. */
 export async function checkSession(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
   await checkMoves(create);
+  await checkLineBreaking(create);
   await checkMembership(create);
   await checkSourceData(create);
   await checkDefaults(create);
   await checkImages(create);
   await checkQueries(create);
+  await checkSubmitView(create);
   await checkPresentation(create({ cache: { ttlMs: 0 } }));
   await checkRejections(create);
   await checkValidation(create);
@@ -423,7 +427,7 @@ async function checkDisplay() {
     validateStyle() {}, editLayers() {}, dispose() {},
     async render() {
       return {
-        camera: { project: () => null, unproject: () => null },
+        camera: { state: { lng: 0, lat: 0, zoom: 0, bearing: 0, width: 1, height: 1, pixelRatio: 1, weight: 0 }, project: () => null, unproject: () => null },
         isLoading: true, isFading: true, attributions: [],
         get bytes() { reads++; return new Uint8Array(25 * 24 * 4); },
       };

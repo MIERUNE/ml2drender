@@ -166,7 +166,7 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
             "-h" | "--help" => return Err(usage().to_string()),
             "--center" => {
                 let v = next(&mut i, "--center")?;
-                let mut parts = v.split(',');
+                let mut parts = v.splitn(2, ',');
                 let lng: f64 =
                     parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("invalid --center: {v}"))?;
                 let lat: f64 =
@@ -183,7 +183,7 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
             }
             "--size" => {
                 let v = next(&mut i, "--size")?;
-                let mut parts = v.split(['x', 'X', ',']);
+                let mut parts = v.splitn(2, ['x', 'X', ',']);
                 let cols: u16 =
                     parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| format!("invalid --size: {v}"))?;
                 let rows: u16 =
@@ -1149,6 +1149,26 @@ fn format_status(
 
 #[cfg(all(test, not(target_os = "wasi")))]
 #[test]
+fn center_and_size_require_exactly_two_values() {
+    let parse = |flag: &str, value: &str| parse_args(Path::new("."), &["style.json".into(), flag.into(), value.into()]);
+    assert_eq!(parse("--center", "-73.5,40").unwrap().center, Some([-73.5, 40.0]));
+    for size in ["80x24", "80X24", "80,24"] {
+        assert_eq!(parse("--size", size).unwrap().size, Some((80, 24)));
+    }
+    for (flag, value) in [
+        ("--center", "139"),
+        ("--center", "139,35,12"),
+        ("--center", "139,35,"),
+        ("--size", "80"),
+        ("--size", "80x24x2"),
+        ("--size", "80X24,"),
+    ] {
+        assert_eq!(parse(flag, value).err(), Some(format!("invalid {flag}: {value}")));
+    }
+}
+
+#[cfg(all(test, not(target_os = "wasi")))]
+#[test]
 fn braille_is_default_for_all_palettes() {
     let parse = |flags: &[&str]| {
         let mut args = vec!["style.json".to_owned()];
@@ -1741,7 +1761,7 @@ mod cell_tests {
             ("北海道札幌市中央", 5., vec!["北海道札", "幌市中央"]),
             ("北海道\u{200b}札幌市中央", 5., vec!["北海道", "札幌市中央"]),
             ("東京\n駅", 10., vec!["東京", "駅"]),
-            ("🇯🇵か\u{3099}👨‍👩‍👧", 1., vec!["🇯🇵か\u{3099}", "👨‍👩‍👧"]),
+            ("🇯🇵か\u{3099}👨‍👩‍👧", 1., vec!["🇯🇵", "か\u{3099}", "👨‍👩‍👧"]),
         ] {
             let s = style(points(&[(text, 0., 0.)]), json!({"text-max-width":width}));
             let mut r = renderer(&s, &vp, 1.);

@@ -92,3 +92,82 @@ Times are first-run medians in milliseconds. Each percentage is the median of th
 The [Berlin replay](projected-views.md) at 1024 px with one view, both tile policies and five cameras ranged from −0.9% to +1.1% in two runs of 21 pairs after six warmups. Web Mercator with retained tiles was 1.0% and 1.1% slower. Repeating just that case with 151 measured pairs gave +0.4% and +0.2% in the original order. With the modules swapped the base was 1.1% and 0.2% faster. Comparing the base with itself gave −0.9%. A small urban regression remains possible.
 
 All 340 world-view pairs, 540 Berlin pairs and 628 longer Berlin comparison pairs matched byte for byte, including warmups. Final Wasm linear memory capacity was unchanged in each comparison. The module grew by 499 bytes with `gzip -9n` (1,787,937 to 1,788,436 bytes). Native speed was not measured.
+
+## Bounded search from the outside of a row
+
+On Tokyo streets, most rows already lie inside both endpoint cuts. The dot
+product changes monotonically along each row. Start on the side most likely
+to be cut off and stop at the first pixel that belongs to the stroke. After
+eight rejected centers, binary search the remaining interval. A long row
+keeps a logarithmic worst case. Short and long rows now use the same test
+for a pixel exactly on a join.
+
+Replaying the segment endpoints, directions and clip rectangles captured on
+eight Tokyo tiles gives the following counts. Each linear endpoint can
+contribute one test of a row. A round cap has no linear cut. If the first
+endpoint rejects the whole row, the second is skipped.
+
+| DPR | Endpoint clips | First pixel accepted | Search after 4 misses | Search after 8 misses |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1,003,505 | 804,025 | 16,388 | 160 |
+| 2 | 1,521,163 | 1,233,473 | 62,375 | 5,323 |
+
+### Static rendering
+
+OpenFreeMap Bright with OpenStreetMap snapshot `20261227_080001_pt`, z14,
+512 CSS pixels. The eight x/y pairs are 14552/6451, 14553/6450, 14549/6451,
+14549/6452, 14553/6454, 14554/6449, 14552/6450 and 14553/6451.
+Use a fresh renderer with bucket retention disabled and in-memory resources.
+Time through RGBA, excluding encoding. The lines-only case keeps the background and line
+layers. The full map includes labels.
+
+Each batch rotates tile order and alternates ABBA and BAAB across tiles.
+Average the two samples per version across the eight tiles, then take the
+median of the paired percentage changes. A negative value means less time.
+The counts show faster batches. For Wasm, reverse module load order and
+DPR order in the second process. Native uses both variants in one binary.
+Some runs overlapped builds. The full map is the primary comparison.
+In the package comparison, the second process showed smaller savings
+(0.67% and 0.82% for DPR 1 and 2) than the first (2.35% and 2.56%).
+
+| Baseline | Backend | Layers | DPR 1 | DPR 2 |
+| --- | --- | --- | ---: | ---: |
+| `dbbde814` | Wasm package | Full map | -2.29% (15/21) | -2.01% (17/21) |
+| `34dd0bc8` | Wasm | Full map | -1.92% (18/21) | -1.69% (18/21) |
+| `34dd0bc8` | Wasm | Lines | -2.28% (18/21) | -0.87% (17/21) |
+| `34dd0bc8` | Native | Full map | -2.56% (11/15) | -2.76% (15/15) |
+| `34dd0bc8` | Native | Lines | -6.71% (13/15) | -6.20% (13/15) |
+
+The package build compares against `dbbde814` with the Wasm linker flag
+`--compress-relocations`. The Wasm module grew by 3,144 bytes, or 149 bytes
+with gzip at level 9. The second comparison includes [#639](https://github.com/MIERUNE/ml2drender/pull/639)
+on both sides at `34dd0bc8`, using the Cargo `wasm` and `native` profiles.
+The only source change between A and B in each pair is in `line_segment.rs`.
+Wasm measures Node 26.13.0 thread CPU time and native measures elapsed time
+on macOS arm64 with Rust 1.100.1. [Paired timings](thin-line-endpoints.csv)
+give milliseconds per image. The extra Wasm cases cover DPR 3 and two
+square views centered at the 14553/6451 tile corner at DPR 1, z14 for
+2048 and z15 for 4096. Each large view has only five measured batches.
+
+Every Tokyo case matched its baseline byte for byte during warmup. The
+world line replays above with Web Mercator and Orthographic also matched
+in all 62 comparisons. On `dbbde814` and the candidate, the native GL JS
+fixture reports were identical across all 1,489 rendered image hashes,
+including 11 projected views. Both had 25 failures against the upstream
+references. All 1,489 repeat renders matched in each build.
+
+## Solving for the crossing
+
+[#743](https://github.com/MIERUNE/ml2drender/pull/743) replaced the search from the outside of a row with two inline tests and an outlined search. Over many distinct tiles that made static tiles slower. The clip now tests both ends of the row, which settles the rows kept or dropped whole. For the rest it solves for the crossing with one division and steps to the pixel where the test changes. The same pixel test still decides every boundary, so adjacent segments stay complementary.
+
+The table compares this with main at `f33842a2` on OpenFreeMap Liberty without its building extrusions: 60 distinct z14 tiles, 15 per city, 512 CSS pixels at DPR 2, buckets built on the first round and reused afterwards. Builds alternate on each tile, and each tile counts its fastest of six rounds. Times are Node main-thread CPU time through RGBA on macOS arm64 with SIMD Wasm. The machine was running other work.
+
+| Tiles | Change |
+| --- | ---: |
+| Tokyo | -1.5% |
+| Berlin | -0.4% |
+| Cairo | -3.6% |
+| Seoul | -2.6% |
+| All (7.32 to 7.17 ms per tile) | -2.1% |
+
+All 60 images are identical, as are the hashes of the native render tests and every image compared by `scripts/compare-wasm.ts`.

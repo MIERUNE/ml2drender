@@ -14,13 +14,14 @@ import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/featu
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, styleJson, StyleSnapshot, throwIfAborted,
-  type FeatureIndex, type FrameOptions, type ScreenCamera, type TileRetention, warnFailure,
+  fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, prepareStyle, type StyleSnapshot, throwIfAborted, glJsLineBreaks,
+  type FeatureIndex, type FrameOptions, type ImageFormat, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
 import { syncImages, type ImageSet } from '../../ml2drender/src/images.ts';
 
+export { FeatureSet } from '../../ml2drender/src/feature-set.ts';
 export { getFrameUpdate, type FrameUpdate } from '../../ml2drender/src/frame-update.ts';
 export type { MapImage } from '../../ml2drender/src/images.ts';
 
@@ -47,7 +48,7 @@ export type {
 } from '../../ml2drender/src/query.ts';
 
 export type {
-  Crs, FeatureState, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
+  Crs, FeatureState, ImageFormat, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
   QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
@@ -71,6 +72,7 @@ interface NativeRenderer {
   applyLayerEdits(json: string): void;
   setTicket(ticket: number): void;
   setKeepBuckets(keep: boolean): void;
+  setGlJsLineBreaks(enabled: boolean): void;
   /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
   trimTiles(keepParent: boolean): void;
   /** URLs still needed: sources, then tiles, then glyph ranges, each stage found from the last. */
@@ -96,7 +98,7 @@ interface Binding extends CameraMath {
   project(projjson: string, lng: number, lat: number): number[];
   unproject(projjson: string, x: number, y: number): number[] | null;
   encodePng(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array<ArrayBuffer>>;
-  encodeWebp(rgba: Uint8Array, width: number, height: number): Promise<Uint8Array<ArrayBuffer>>;
+  encodeWebp(rgba: Uint8Array, width: number, height: number, quality?: number): Promise<Uint8Array<ArrayBuffer>>;
   encodeJpeg(rgba: Uint8Array, width: number, height: number, quality: number): Promise<Uint8Array<ArrayBuffer>>;
 }
 
@@ -153,6 +155,7 @@ class NativeBackend implements Backend {
   readonly #clock: () => number;
   readonly #tiles: TileRetention;
   readonly #queryable: boolean;
+  readonly #glJsBreaks: boolean;
   readonly sourceFilters?: string;
   /** The reused core (none with a TTL of 0). */
   #core: Core | undefined;
@@ -161,7 +164,7 @@ class NativeBackend implements Backend {
   #writes: Promise<void> = Promise.resolve();
   #pendingWrites = 0;
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, glJsBreaks: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
@@ -170,6 +173,7 @@ class NativeBackend implements Backend {
     this.#clock = clock;
     this.#tiles = tiles;
     this.#queryable = queryable;
+    this.#glJsBreaks = glJsBreaks;
     this.sourceFilters = sourceFilters;
   }
 
@@ -194,10 +198,11 @@ class NativeBackend implements Backend {
     return this.#startRender(box, source, undefined, signal, (native, oldest) => native.exportTile(oldest));
   }
 
-  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: 'png' | 'webp' | { quality: number }): Promise<Uint8Array<ArrayBuffer>> {
+  encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>> {
     if (format === 'png') return binding.encodePng(rgba, width, height);
     if (format === 'webp') return binding.encodeWebp(rgba, width, height);
-    return binding.encodeJpeg(rgba, width, height, format.quality);
+    if ('webp' in format) return binding.encodeWebp(rgba, width, height, format.webp);
+    return binding.encodeJpeg(rgba, width, height, format.jpeg);
   }
 
   tileMatrix(projjson: string, grid: string, z: number, x: number, y: number) {
@@ -487,6 +492,7 @@ class NativeBackend implements Backend {
   #createNative(style: string): NativeRenderer {
     const native = new binding.Renderer(style);
     if (this.#queryable) native.enableFeatureQueries();
+    if (this.#glJsBreaks) native.setGlJsLineBreaks(true);
     if (this.#ttlMs === 0 || this.#tiles !== 'lru') {
       // A core that discards buckets after each render drops them as soon as they are drawn.
       native.setKeepBuckets(false);
@@ -559,16 +565,18 @@ export class MapRenderer extends BaseMapRenderer {
   }
 }
 
-function createBackend(style: StyleSpecification, options: InitOptions, queryable = false) {
+function createBackend(style: StyleSpecification, options: InitOptions, session?: SnapshotOptions) {
   const ttlMs = cacheTtl(options);
   const filters = sourceFiltersJson(options);
-  return new NativeBackend(styleJson(style, filters), new StyleSnapshot(style), options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, filters, options.onResourceError);
+  const { queryable = false } = session ?? {};
+  const prepared = prepareStyle(style, filters, session ? 'session' : undefined);
+  return new NativeBackend(...prepared, options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), filters, options.onResourceError);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */
 export function createMapSession(options: SessionOptions = {}): MapSession {
   const { queryable, onResourceError = warnFailure } = options;
-  return createSession(async style => createBackend(style, { ...options, onResourceError }, queryable), options);
+  return createSession(async style => createBackend(style, { ...options, onResourceError }, { queryable }), options);
 }
 
 /** Options for a declarative native map session. */

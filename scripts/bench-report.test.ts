@@ -1,15 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {change, isConclusive, median, memoryChange, memoryRegressed, pairedChanges, retryRepeats, workload} from './bench-report.ts';
+import {change, isConclusive, median, memoryChange, memoryRegressed, pairedChanges, repeatsFor, workload} from './bench-report.ts';
 
-test('retry only above the gate and batch only independent warm renders', () => {
-  assert.equal(retryRepeats(0.1, 0.1, true, [2, 5]), 0);
-  assert.equal(retryRepeats(-0.2, 0.1, true, [2, 5]), 0);
-  assert.equal(retryRepeats(0.101, 0.1, true, [2, 5]), 10);
-  assert.equal(retryRepeats(0.2, 0.1, true, [5, 2]), 10);
-  assert.equal(retryRepeats(0.2, 0.1, true, [120, 150]), 1);
-  assert.equal(retryRepeats(0.2, 0.1, true, [0, 0]), 50);
-  assert.equal(retryRepeats(0.2, 0.1, false, [2, 5]), 1);
+test('repeat short samples up to the target time', () => {
+  assert.equal(repeatsFor(50, 5), 10);
+  assert.equal(repeatsFor(50, 24), 2);
+  assert.equal(repeatsFor(50, 150), 1);
+  assert.equal(repeatsFor(50, 0), 50);
+  assert.equal(repeatsFor(50, 0.2), 50);
 });
 
 test('markers follow the displayed percentage in both directions', () => {
@@ -41,13 +39,11 @@ test('pairing limits the effect of a speed shift during a run', () => {
   assert.equal(change(0.02, [0.02, 0.02, 0.02, 0.001, 0.001]), '+2.0% ≈');
 });
 
-test('confidence labels do not affect the retry threshold', () => {
+test('a change is conclusive when most pairs agree', () => {
   const inconclusive = Array.from({length: 15}, (_, i) => i < 11 ? 0.12 : 0);
   const conclusive = Array.from({length: 15}, (_, i) => i < 12 ? 0.12 : 0);
   assert.equal(isConclusive(0.12, inconclusive), false);
   assert.equal(isConclusive(0.12, conclusive), true);
-  assert.equal(retryRepeats(median(inconclusive), 0.1, true, [5, 6]), 8);
-  assert.equal(retryRepeats(median(conclusive), 0.1, true, [5, 6]), 8);
 });
 
 test('WASM peak memory regression check requires both relative and absolute growth', () => {
@@ -69,7 +65,7 @@ test('group styles by workload even when the synthetic case is expensive', () =>
   for (const style of ['bright', 'basic', 'satellite', 'dem', 'globe', 'americana', 'omt-liberty', 'omt-bright', 'omt-positron', 'real-world/nepal']) {
     assert.equal(workload(style), 'realistic');
   }
-  for (const style of ['fill', 'line', 'globe-fill', 'lengths', 'lines', 'lines32', 'lineLabels', 'labels', 'uniqueLabels', 'japanese', 'akihabara', 'icons']) {
+  for (const style of ['comb', 'fill', 'halfCovered', 'line', 'globe-fill', 'lengths', 'lines', 'lines32', 'lineLabels', 'labels', 'uniqueLabels', 'japanese', 'akihabara', 'icons']) {
     assert.equal(workload(style), 'micro');
   }
   assert.throws(() => workload('new-style'), /Unclassified/);

@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { brokenInstances, check, type MemoryExports, numericOutput, withBytes, withOutput, withText } from '../src/wasm-memory.ts';
+import { brokenInstances, check, gpuFrameOutput, type MemoryExports, numericOutput, wasmLimit, withBytes, withOutput, withText } from '../src/wasm-memory.ts';
+
+test('a module with internal memory cannot silently ignore an explicit limit', () => {
+  // (module (memory (export "memory") 1))
+  const legacy = new WebAssembly.Module(Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 0, 1, 7, 10, 1, 6, 109, 101, 109, 111, 114, 121, 2, 0,
+  ));
+  assert.equal(wasmLimit(legacy), 0);
+  assert.throws(() => wasmLimit(legacy, 128 << 20), /does not support memoryLimit/);
+});
 
 function instance() {
   const memory = new WebAssembly.Memory({ initial: 1 });
@@ -28,6 +37,19 @@ test('UTF-8 and empty inputs release exactly their allocations on a host error',
     withBytes(w, new Uint8Array(2), () => { throw error; });
   }), e => e === error);
   assert.deepEqual(freed, [[35, 2], [32, 3]]);
+  assert.ok(!brokenInstances.has(w));
+});
+
+test('a refused allocation leaves address zero untouched and releases only live inputs', () => {
+  const { w, freed } = instance();
+  const first = new Uint8Array(w.memory.buffer, 0, 4);
+  first.fill(77);
+  assert.throws(() => withBytes(w, new Uint8Array(5), () => {
+    w.alloc = () => 0;
+    withBytes(w, new Uint8Array(4), () => assert.fail('must not call the renderer'));
+  }), /Cannot allocate 4 input bytes/);
+  assert.deepEqual([...first], [77, 77, 77, 77]);
+  assert.deepEqual(freed, [[32, 5]]);
   assert.ok(!brokenInstances.has(w));
 });
 
@@ -69,4 +91,30 @@ test('output is consumed once, including decode errors, and numeric reads use cu
   w.memory.grow(1);
   new Float64Array(w.memory.buffer, 16, 2).set([1.5, -2]);
   assert.deepEqual([...numericOutput(w, 2)], [1.5, -2]);
+});
+
+test('GPU frame pieces are copied in list order and survive Wasm memory reuse', () => {
+  const { w, clears } = instance();
+  const bytes = new Uint8Array(w.memory.buffer);
+  const list = new DataView(bytes.buffer, w.out_ptr(), 24);
+  w.out_len = () => list.byteLength;
+  [bytes.length - 2, 2, 0, 0, 39, 3].forEach((word, i) => list.setUint32(i * 4, word, true));
+  bytes.set([1, 2], bytes.length - 2);
+  bytes.set([3, 4, 5], 39);
+  const frame = gpuFrameOutput(w);
+  assert.equal(clears(), 1);
+  bytes.fill(0);
+  w.memory.grow(1);
+  assert.deepEqual([...frame], [1, 2, 3, 4, 5]);
+});
+
+test('an out-of-bounds GPU frame piece still releases the output', () => {
+  const { w, clears } = instance();
+  const list = new DataView(w.memory.buffer, w.out_ptr(), 8);
+  w.out_len = () => list.byteLength;
+  list.setUint32(0, w.memory.buffer.byteLength, true);
+  list.setUint32(4, 1, true);
+  assert.throws(() => gpuFrameOutput(w), RangeError);
+  assert.equal(clears(), 1);
+  assert.ok(!brokenInstances.has(w));
 });

@@ -1,9 +1,14 @@
 const enc = new TextEncoder(), dec = new TextDecoder();
 const assert = (ok, s) => { if (!ok)
     throw new Error(s); };
-const wasm = async (url) => (await WebAssembly.instantiateStreaming(fetch(url))).instance.exports;
+const wasm = async (url) => (await WebAssembly.instantiateStreaming(fetch(url), { env: { memory: new WebAssembly.Memory({ initial: 24, maximum: 2048 }) } })).instance.exports;
 const out = w => new Uint8Array(w.memory.buffer, w.out_ptr(), w.out_len());
-function put(w, b) { const p = w.alloc(b.length); new Uint8Array(w.memory.buffer, p, b.length).set(b); return p; }
+function allocate(w, n) {
+    const p = w.alloc(n);
+    if (!p && n) throw new RangeError('Cannot allocate Wasm input');
+    return p;
+}
+function put(w, b) { const p = allocate(w, b.length); new Uint8Array(w.memory.buffer, p, b.length).set(b); return p; }
 const cache = new Map();
 function ctx(n) {
     if (!cache.has(n))
@@ -74,7 +79,7 @@ function delta(a, b) {
 // Leave one decoded tile in Wasm memory. Copy pixels out only for verification.
 async function single(w, data, n, type, mode, verify) {
     const rust = mode === 'rust', len = rust ? data.length : n * n * 4;
-    const p = w.alloc(len), buf = new Uint8Array(w.memory.buffer, p, len);
+    const p = allocate(w, len), buf = new Uint8Array(w.memory.buffer, p, len);
     let result;
     if (rust) {
         buf.set(data);
@@ -107,7 +112,7 @@ async function frame(w, list, n, type, mode, verify) {
     const rust = mode === 'rust', [h, urls] = init(w, n);
     const send = (url, p, len) => { const u = enc.encode(url), q = put(w, u); w.renderer_provide(h, q, u.length, p, len, 1); w.dealloc(q, u.length); w.dealloc(p, len); };
     const raw = () => {
-        const len = 12 + n * n * 4, p = w.alloc(len);
+        const len = 12 + n * n * 4, p = allocate(w, len);
         new Uint32Array(w.memory.buffer, p, 3).set([0x41424752, n, n]);
         return [p, len];
     };

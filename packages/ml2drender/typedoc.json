@@ -2,7 +2,8 @@
   "$schema": "https://typedoc.org/schema.json",
   "name": "@ml2drender/wasm",
   "entryPoints": [
-    "src/index.ts"
+    "src/index.ts",
+    "src/browser-entry.ts"
   ],
   "tsconfig": "tsconfig.json",
   "readme": "../../README.md",

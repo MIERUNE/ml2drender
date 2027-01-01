@@ -405,24 +405,26 @@ impl Renderer {
                 // Layout reads the tile zoom and immutable style/feature inputs. A complete
                 // frame records which layer finished glyph lookup (including failed ranges).
                 // Export can build a bucket without requesting glyphs, so a hit alone is insufficient.
-                let key = self.symbol_key(layer, rt);
+                let key = self.symbol_key(layer, rt, tl.as_ref());
                 // Vector export may reload tile data under the same tile ID.
                 let reuse = !src.all_layers();
                 #[cfg(test)]
                 let reuse = reuse && !self.probe.recheck_labels;
+                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
                 if reuse
-                    && buckets
-                        .borrow()
-                        .get(&key)
-                        .and_then(|b| b.downcast_ref::<symbol::layout::SymbolBucket>())
-                        .is_some_and(|b| b.glyph_layer == Some(index))
+                    && let Some(bucket) = buckets.borrow().get(&key)
+                    && let Some(bucket) = bucket.downcast_ref::<symbol::layout::SymbolBucket>()
+                    && bucket.glyph_layer == Some(index)
                 {
+                    // Drawing replaces the labels of edited features.
+                    if bucket.edits.is_stale() {
+                        scan.collect(&tf, Some(&bucket.edits.stale()), &mut plan.dependencies);
+                    }
                     continue;
                 }
-                let tf = render::TileFeatures { tile: rt, mask: &no_mask, layer: l, buckets: None };
-                if let Some(labels) = scan.collect(&tf, &mut plan.dependencies) {
+                if let Some(labels) = scan.collect(&tf, None, &mut plan.dependencies) {
                     #[cfg(test)]
-                    self.probe.labels(self, layer, rt, buckets, labels.len());
+                    self.probe.labels(buckets.borrow().contains_key(&key), labels.len());
                     plan.labels.insert((index, rt), labels);
                 }
             }
@@ -529,12 +531,21 @@ impl Renderer {
         // A range can change metrics and collision outcomes. Drop the
         // placement before decoding, but keep an eligible preview background.
         let glyph_key = self.glyphs.take_url(url);
+        // During a drag, new vector tiles only change their own area of the background.
+        let mut pan = if glyph_key.is_none() { self.kept.take_drag(&self.transform) } else { None };
+        let mut arrived = Vec::new();
         if glyph_key.is_some() {
             self.glyphs_arrived();
         } else {
             self.invalidate_frame();
         }
+        if self.sprites.uses(url) {
+            self.settle_hits();
+        }
         let mut changed = self.sprites.provide(url, bytes);
+        if changed {
+            pan = None;
+        }
         // Why `bytes` cannot be used. A missing resource is not a failure.
         let failures = &mut self.failures;
         let mut fail = |kind, reason: &str| {
@@ -565,11 +576,13 @@ impl Renderer {
                 }
                 src.refresh(next);
                 changed = true;
+                pan = None;
                 continue;
             }
             match &mut src.data {
                 Data::Pending(u, config) if u == url => {
                     changed = true;
+                    pan = None;
                     let (data, problem) = config.load(bytes, self.style.script_check(), &mut src.attribution);
                     if let Some(problem) = problem {
                         fail(config.kind(), problem);
@@ -586,6 +599,7 @@ impl Renderer {
                             // Drop what was built from the expired tile, in either density.
                             if use_other { &mut tiled.tiles } else { &mut tiled.other_density }.remove(&t);
                             src.invalidate_tile_derived(t);
+                            pan = None;
                         } else if (if use_other { &tiled.other_density } else { &tiled.tiles }).contains_key(&t) {
                             continue;
                         }
@@ -613,7 +627,7 @@ impl Renderer {
                                         image::Image::decode(b)
                                             .and_then(|i| render::dem::Dem::new(&i, encoding.as_str(), factors))
                                     })
-                                    .map(|d| TileData::Dem(Rc::new(d)))
+                                    .map(|d| TileData::Dem(Rc::new(render::dem::SharedDem::new(d))))
                             }
                             (SourceKind::Vector, None) if sparse => None,
                             _ if raster => None,
@@ -631,12 +645,17 @@ impl Renderer {
                                 if let Some(None) = layers {
                                     fail("vector", "it is not a valid vector tile");
                                 }
-                                Some(TileData::Vector(Arc::new(layers.flatten().unwrap_or_default())))
+                                Some(TileData::Vector(Arc::new(layers.flatten().unwrap_or_default().into())))
                             }
                         };
                         if raster && decoded.is_none() {
                             let kind = if src.kind == SourceKind::RasterDem { "raster-dem" } else { "raster" };
                             fail(kind, "it is not a valid or supported image");
+                        }
+                        if raster || decoded.is_none() {
+                            pan = None;
+                        } else {
+                            arrived.push((id.to_string(), t));
                         }
                         if let Some(tiled) = src.tiled_mut() {
                             (if use_other { &mut tiled.other_density } else { &mut tiled.tiles }).insert(t, decoded);
@@ -646,9 +665,10 @@ impl Renderer {
                 }
                 Data::Image { url: u, texture, .. } if u == url && (texture.is_none() || src.stale) => {
                     changed = true;
+                    pan = None;
                     src.stale = false;
                     // Image sources are uploaded without mipmaps.
-                    let decode = |b| image::Image::decode(b).map(|i| image::Texture::new(&i, false));
+                    let decode = |b| image::Texture::decode(b, false);
                     let next = pixels.map(|p| image::Texture::from_decoded(p, false)).or_else(|| decode(bytes?));
                     if next.is_none() {
                         fail("image", "it is not a valid or supported image");
@@ -663,6 +683,13 @@ impl Renderer {
         if changed {
             self.invalidate_frame();
             self.glyphs.invalidate_plan();
+        }
+        if let Some(mut pan) = pan {
+            if changed {
+                pan.pan_hits = None;
+            }
+            pan.arrived.extend(arrived);
+            self.kept.keep_pan(pan);
         }
     }
 }

@@ -87,9 +87,9 @@ export interface SharedCache {
    *
    * Resolves to false if some did not fit in `glyphBytes`; nothing is evicted for them. Decoding
    * blocks, so pass large sets in parts, the most useful characters first. `clear()` and
-   * `maxAgeMs` also drop preloaded glyphs. Pass the same `wasm` as to `MapRenderer.init`.
+   * `maxAgeMs` also drop preloaded glyphs. Pass the same `wasm` and `memoryLimit` as to `MapRenderer.init`.
    */
-  preloadGlyphs(glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module): Promise<boolean>;
+  preloadGlyphs(glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module, memoryLimit?: number): Promise<boolean>;
   /** Forget all entries. In-flight draws can finish. Later draws start fresh. */
   clear(): void;
   /** Release all handles and close the cache permanently. Safe to repeat. */
@@ -98,7 +98,7 @@ export interface SharedCache {
   [Symbol.dispose](): void;
 }
 
-type Preload = (cache: WasmCache, glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module) => Promise<boolean>;
+type Preload = (cache: WasmCache, glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module, memoryLimit?: number) => Promise<boolean>;
 
 /** @internal */
 export class WasmCache implements SharedCache {
@@ -130,8 +130,8 @@ export class WasmCache implements SharedCache {
     return size;
   }
 
-  preloadGlyphs(glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module): Promise<boolean> {
-    return this.#preload(this, glyphs, request, pbf, wasm);
+  preloadGlyphs(glyphs: string, request: GlyphRequest, pbf: Uint8Array, wasm?: WebAssembly.Module, memoryLimit?: number): Promise<boolean> {
+    return this.#preload(this, glyphs, request, pbf, wasm, memoryLimit);
   }
 
   clear(): void {

@@ -12,7 +12,7 @@ use crate::reproject::Warp;
 const EDGE_CACHE_MAX_ELEMENTS: usize = 65_536;
 
 pub(super) type EdgeCacheKey = (usize, i32, [u64; 2]);
-pub(super) type EdgeMesh = (Vec<[f64; 2]>, Vec<usize>);
+pub(super) type EdgeMesh = (Vec<[f64; 2]>, Vec<u32>);
 
 /// Single-camera cache of `edge_triangles` meshes on a `FillBucket`.
 /// Shifted when the camera only moves (`Warp::moved_from`), and cleared on any other change of
@@ -172,10 +172,13 @@ pub(super) struct FillTile<'a, F> {
     pub(super) to_world: F,
     /// `FillBucket::crs_warp`.
     pub(super) crs_warp: Option<&'a Warp>,
+    /// The bounding clip of this tile (exact rectangle or conservative mask bounding box).
+    pub(super) clip: [usize; 4],
     /// The clip, if it leaves out what other tiles cover.
     pub(super) rect: Option<[usize; 4]>,
-    /// Polygons outside this area are off the screen, in tile units (flat Mercator only).
-    area: Option<[f32; 4]>,
+    /// Polygons outside this area are off the screen, in tile units (`smooth_only` when derived
+    /// from a projected `TileScreenQuad`, where only smooth-buffer polygons may be culled).
+    area: Option<([f32; 4], bool)>,
     pub(super) pattern: Option<pattern::TilePattern>,
 }
 
@@ -206,7 +209,7 @@ impl<'b> FillShape<'b> {
 pub(super) fn fill_tile<'a>(
     ctx: &'a Ctx<'a>,
     tf: &'a TileFeatures<'a>,
-    bucket: Rc<FillBucket>,
+    build: impl FnOnce(Option<[f32; 4]>) -> Rc<FillBucket>,
     tr: [f64; 2],
     clip: [usize; 4],
     rect: Option<[usize; 4]>,
@@ -217,14 +220,24 @@ pub(super) fn fill_tile<'a>(
         let w = world(p);
         [w[0] + tr[0], w[1] + tr[1]]
     };
-    let area = if ctx.transform.is_projected() {
-        None
-    } else {
+    let mercator_area = if !ctx.transform.is_projected() {
         TileClipInv::new(&|p| ctx.transform.world_to_screen(to_world(p)), clip).and_then(|inv| inv.padded(2.0))
+    } else {
+        None
     };
+    let bucket = build(mercator_area);
     let crs_warp = bucket.crs_warp(ctx, &tf.tile, tr);
     let projection = FillProjection::new(ctx, &tf.tile, tr);
-    FillTile { tf, bucket, projection, to_world, crs_warp, rect, area, pattern }
+    let area = if let Some(a) = mercator_area {
+        Some((a, false))
+    } else if projection.smoothness == TileSmooth::Flat
+        && let Some(q) = projection.quad
+    {
+        TileClipInv::from_quad(q, clip, projection.flat_pad).and_then(|inv| inv.padded(2.0)).map(|a| (a, true))
+    } else {
+        None
+    };
+    FillTile { tf, bucket, projection, to_world, crs_warp, clip, rect, area, pattern }
 }
 
 impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
@@ -233,12 +246,30 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
         self.projection.transform.world_to_screen((self.to_world)(p))
     }
 
+    /// Reserve whole polygons in bucket order. Both passes skip culled polygons,
+    /// so the outline pass can consume this prefix until it runs out of vertices.
+    /// Small clips rarely visit enough polygons to justify a tile-sized allocation.
+    pub(super) fn reserve_outline(&self, positions: &mut Vec<[f64; 2]>, remaining: &mut usize) -> usize {
+        let Some(([l, t, r, b], _)) = self.area else { return 0 };
+        let polygons = &self.bucket.polygons;
+        if *remaining == 0 || polygons.len() < 256 || (r - l) * (b - t) < (EXTENT as f32).powi(2) / 2. {
+            return 0;
+        }
+        let count = polygons.partition_point(|p| p.points.end <= *remaining);
+        if count > 0 {
+            let n = polygons[count - 1].points.end;
+            positions.reserve_exact(n);
+            *remaining -= n;
+        }
+        count
+    }
+
     /// For a small Mercator clip, scan a shared paint group once for both
     /// passes. Keep consecutive polygons together in the original draw order.
     /// Bound both the scratch list and the outline paints held until layer end.
     pub(super) fn clipped_groups<'a>(&self, first: usize, out: &'a mut Vec<FillGroup>) -> Option<&'a [FillGroup]> {
         const MAX_RUNS: usize = 64;
-        let area = self.area?;
+        let (area, smooth_only) = self.area?;
         let polygons = &self.bucket.polygons;
         let clip_area = (area[2] - area[0]) * (area[3] - area[1]);
         if polygons.len() < 256 || clip_area > (EXTENT as f32).powi(2) / 16. {
@@ -246,7 +277,7 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
         }
         out.clear();
         for (i, polygon) in polygons.iter().enumerate() {
-            if !bounds_overlap(polygon.bounds, area) {
+            if !bounds_overlap(polygon.bounds, area) && (!smooth_only || self.projection.is_smooth(polygon)) {
                 continue;
             }
             if let Some((_, range)) = out.last_mut()
@@ -267,7 +298,11 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
 
     /// Whether `area` rules out all of the polygons.
     pub(super) fn all_outside(&self, polygons: std::ops::Range<usize>) -> bool {
-        self.area.is_some_and(|area| !self.bucket.polygons[polygons].iter().any(|p| bounds_overlap(p.bounds, area)))
+        self.area.is_some_and(|(area, smooth_only)| {
+            !self.bucket.polygons[polygons]
+                .iter()
+                .any(|p| bounds_overlap(p.bounds, area) || (smooth_only && !self.projection.is_smooth(p)))
+        })
     }
 
     /// A polygon of the bucket, unless its bounds are off the screen.
@@ -277,8 +312,8 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
         let polygon = &bucket.polygons[i];
         let smooth = self.projection.is_smooth(polygon);
         let off_screen = match self.area {
-            Some(area) => !bounds_overlap(polygon.bounds, area),
-            None => self.projection.off_screen(polygon, smooth, &|p| self.to_screen(p), clip),
+            Some((area, smooth_only)) if !smooth_only || smooth => !bounds_overlap(polygon.bounds, area),
+            _ => self.projection.off_screen(polygon, smooth, &|p| self.to_screen(p), clip),
         };
         (!off_screen).then(|| FillShape {
             polygon,
@@ -292,8 +327,14 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
     /// The screen positions of the first `n` points of a polygon.
     #[inline]
     pub(super) fn project(&self, shape: &FillShape, n: usize, screen: &mut Vec<[f64; 2]>) {
-        let points = &shape.points[..n];
         screen.clear();
+        self.project_append(shape, n, screen);
+    }
+
+    /// Append the screen positions of the first `n` points of a polygon to `screen`.
+    #[inline]
+    pub(super) fn project_append(&self, shape: &FillShape, n: usize, screen: &mut Vec<[f64; 2]>) {
+        let points = &shape.points[..n];
         if let Some(q) = &self.projection.quad
             && shape.smooth
         {
@@ -325,9 +366,9 @@ pub(super) fn edge_triangles(
     points: &[[f64; 2]],
     ring_lens: &[usize],
     earcut: &mut earcut::Earcut<f64>,
-    holes: &mut Vec<usize>,
-    indices: &mut Vec<usize>,
-) -> (Vec<[f64; 2]>, Vec<usize>) {
+    holes: &mut Vec<u32>,
+    indices: &mut Vec<u32>,
+) -> (Vec<[f64; 2]>, Vec<u32>) {
     let ws = ctx.transform.world_size;
     let mut start = 0;
     let mut rings: Vec<Vec<[f64; 2]>> = ring_lens
@@ -362,12 +403,13 @@ pub(super) fn edge_triangles(
         holes.clear();
         for (i, j) in polygon.into_iter().enumerate() {
             if i > 0 {
-                holes.push(points.len() - base);
+                holes.push((points.len() - base) as u32);
             }
             points.extend_from_slice(&rings[j]);
         }
         indices.clear();
         earcut.earcut_slice(&points[base..], holes, indices);
+        let base = base as u32;
         triangles.extend(indices.iter().map(|&i| base + i));
     }
     (points, triangles)
@@ -379,7 +421,118 @@ mod tests {
     use crate::render::{Mask, dummy_tile};
 
     #[test]
-    fn shared_fill_clip_keeps_order_and_falls_back_for_fragmented_ranges() {
+    fn partial_fill_keeps_enclosing_and_touching_rings_without_caching_the_clip() {
+        use crate::render::{Pass, Target, TileBuckets, bucket_inputs, draw_fill};
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8, "sources": {"s": {"type": "vector"}},
+            "layers": [{"id": "f", "type": "fill", "source": "s", "source-layer": "p",
+                        "paint": {"fill-opacity": 0.5, "fill-translate": [2, 0]}}]
+        }));
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let inputs = bucket_inputs(&style.layers);
+        let mut ctx = Ctx::new(&transform, &images).with_bucket_inputs(&inputs, false);
+        ctx.keep_buckets = false;
+        let square = |l, r| vec![[l, l], [r, l], [r, r], [l, r], [l, l]];
+        let features = [
+            // One feature with two disjoint polygons, only one in each clip.
+            vec![square(512, 1024), square(4080, 4160)],
+            vec![square(2000, 6000)],
+            vec![square(4200, 4500)],
+            vec![square(3000, 5000), square(4040, 4140).into_iter().rev().collect()],
+        ]
+        .into_iter()
+        .map(|rings| mvt::Feature {
+            id: None,
+            ty: GeomType::Polygon,
+            properties: crate::expression::Properties::Object(Default::default()),
+            geometry: mvt::Geometry::from_paths(rings),
+        })
+        .collect();
+        let data = mvt::encode(&[mvt::Layer { name: "p".into(), extent: 8192, features }]);
+        let layers = mvt::decode(&data, |_| true).unwrap();
+        let buckets = TileBuckets::default();
+        let mask = Mask::from_quad(512, 512, [[0., 0.], [512., 0.], [512., 512.], [0., 512.]]);
+        let tf = TileFeatures { tile: dummy_tile(), layer: &layers[0], mask: &mask, buckets: Some(&buckets) };
+        let layer = &style.layers[0];
+        let partial = FillBucket::build(layer, &ctx, &tf, 0., Some([4000., 4000., 4200., 4200.]));
+        assert_eq!(partial.polygons.len(), 4);
+        assert_eq!(partial.ring_lens.len(), 5);
+        assert_eq!(partial.points[0], [4080., 4080.]);
+        let draw = |ctx: &Ctx, clip| {
+            let mut target = Target::new(512, 512);
+            target.clip = clip;
+            draw_fill(
+                &mut target,
+                layer,
+                ctx,
+                std::slice::from_ref(&tf),
+                Pass::All,
+                None,
+                #[cfg(feature = "scene-capture")]
+                None,
+            );
+            assert!(target.px.iter().any(|p| p[3] > 0));
+            target.px
+        };
+        let clips = [[250, 250, 266, 266], [34, 34, 70, 70]];
+        let cropped = clips.map(|clip| draw(&ctx, clip));
+        assert!(buckets.borrow().is_empty());
+        ctx.keep_buckets = true;
+        for (clip, pixels) in clips.into_iter().zip(cropped) {
+            assert_eq!(draw(&ctx, clip), pixels);
+        }
+        assert_eq!(buckets.borrow().len(), 1);
+    }
+
+    #[test]
+    fn partial_mesh_reuse_requires_the_same_wrap_and_a_containing_clip() {
+        use crate::render::{TileBuckets, bucket_inputs};
+        let style = crate::style::Style::parse(serde_json::json!({
+            "version": 8, "sources": {"s": {"type": "vector"}},
+            "layers": [
+                {"id": "f", "type": "fill", "source": "s", "source-layer": "p"},
+                {"id": "g", "type": "fill", "source": "s", "source-layer": "p",
+                 "paint": {"fill-translate": [1, 1]}}
+            ]
+        }));
+        let inputs = bucket_inputs(&style.layers);
+        let (f, g) = (&style.layers[0], &style.layers[1]);
+        assert_eq!(f.bucket_id, g.bucket_id);
+        let transform = Transform::new([0., 0.], 0., 0., 512., 512., 1.);
+        let images = crate::sprite::ImageMap::default();
+        let mut ctx = Ctx::new(&transform, &images).with_bucket_inputs(&inputs, false);
+        ctx.keep_buckets = false;
+        let feature = mvt::Feature {
+            id: None,
+            ty: GeomType::Polygon,
+            properties: Default::default(),
+            geometry: mvt::Geometry::from_paths(vec![
+                vec![[100, 100], [200, 100], [200, 200], [100, 100]],
+                vec![[7000, 7000], [7100, 7000], [7100, 7100], [7000, 7000]],
+            ]),
+        };
+        let layer = mvt::Layer { name: "p".into(), extent: 8192, features: vec![feature] };
+        let buckets = TileBuckets::default();
+        let mut tf = TileFeatures { tile: dummy_tile(), layer: &layer, mask: &Mask::empty(), buckets: Some(&buckets) };
+        let area = [0., 0., 500., 500.];
+        let first = ctx.clipped_fill(f, &tf, area, true);
+        assert_eq!(first.polygons.len(), 1);
+        let shifted = ctx.clipped_fill(g, &tf, [-16., -16., 484., 484.], true);
+        assert!(Rc::ptr_eq(&first, &shifted));
+        let far = ctx.clipped_fill(g, &tf, [6900., 6900., 7200., 7200.], true);
+        assert_eq!(far.points[0], [7000., 7000.]);
+        tf.tile.wrap += 1;
+        let wrapped = ctx.clipped_fill(f, &tf, [6900., 6900., 7200., 7200.], true);
+        assert!(!Rc::ptr_eq(&far, &wrapped));
+        assert!(buckets.borrow().is_empty());
+        ctx.release_clipped_fills(f.bucket_id);
+        assert_eq!(Rc::strong_count(&far), 1);
+        assert_eq!(Rc::strong_count(&wrapped), 1);
+    }
+
+    #[test]
+    fn shared_fill_clip_and_outline_storage_preserve_polygon_order() {
         let style = crate::style::Style::parse(serde_json::json!({
             "version": 8, "sources": {"s": {"type": "vector"}},
             "layers": [{"id": "f", "type": "fill", "source": "s", "source-layer": "buildings"}]
@@ -413,11 +566,23 @@ mod tests {
         let tf = TileFeatures { tile: dummy_tile(), layer: &layer, mask: &Mask::empty(), buckets: None };
         let bucket = Rc::new(FillBucket::new(&style.layers[0], &ctx, &tf, 0.));
         let mut out = Vec::new();
-        let clipped = |x| fill_tile(&ctx, &tf, bucket.clone(), [0.; 2], [x, 250, x + 16, 266], None, None);
+        let clipped = |x| fill_tile(&ctx, &tf, |_| bucket.clone(), [0.; 2], [x, 250, x + 16, 266], None, None);
         assert_eq!(clipped(250).clipped_groups(0, &mut out).unwrap(), &[(0, 1..3), (0, 6..7), (0, 298..300)]);
         let fragmented = clipped(120).clipped_groups(0, &mut out).unwrap();
         assert_eq!(fragmented.len(), 64);
         assert_eq!(fragmented[63], (0, 130..300));
         assert!(clipped(64).clipped_groups(0, &mut out).unwrap().is_empty());
+
+        // A small clip spends no space. Even if only the last point is over
+        // budget, the entire polygon must fall back to the scratch buffer.
+        let full = fill_tile(&ctx, &tf, |_| bucket.clone(), [0.; 2], [0, 0, 512, 512], None, None);
+        let mut positions = Vec::new();
+        let budget = bucket.polygons[6].points.end - 1;
+        let mut remaining = budget;
+        assert_eq!(clipped(250).reserve_outline(&mut positions, &mut remaining), 0);
+        assert_eq!(remaining, budget);
+        assert_eq!(full.reserve_outline(&mut positions, &mut remaining), 6);
+        assert_eq!(remaining, budget - bucket.polygons[5].points.end);
+        assert_eq!(full.reserve_outline(&mut Vec::new(), &mut remaining), 0);
     }
 }

@@ -13,17 +13,20 @@ impl Image {
     /// PNG, JPEG or WebP, by magic bytes.
     pub fn decode(bytes: &[u8]) -> Option<Image> {
         if bytes.starts_with(b"\x89PNG") {
-            decode_png(png_reader(bytes)?)
+            let image = decode_png(bytes)?;
+            Some(Image { w: image.width as usize, h: image.height as usize, data: image.rgba.into_flattened() })
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             decode_jpeg(bytes)
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            decode_webp(bytes)
+            let image = decode_webp(bytes)?;
+            Some(Image { w: image.width, h: image.height, data: image.pixels.into_flattened() })
         } else {
             None
         }
     }
 
     /// Copy a `w`×`h` region at `(x, y)` (out-of-range pixels are transparent).
+    #[cfg(test)]
     pub fn sub_image(&self, x: usize, y: usize, w: usize, h: usize) -> Image {
         let mut data = vec![0; w * h * 4];
         // The part inside the sheet, row by row.
@@ -36,6 +39,7 @@ impl Image {
     }
 
     /// `ImageAtlas` icon entry: the image with a 1px transparent border.
+    #[cfg(test)]
     pub fn with_padding(&self) -> Image {
         let (w, h) = (self.w + 2, self.h + 2);
         let mut data = vec![0; w * h * 4];
@@ -48,6 +52,7 @@ impl Image {
 
     /// `ImageAtlas` pattern entry: the image with a 1px border of wrapped edge pixels
     /// (corners stay transparent).
+    #[cfg(test)]
     pub fn with_wrapped_padding(&self) -> Image {
         let (w, h) = (self.w + 2, self.h + 2);
         let mut data = vec![0; w * h * 4];
@@ -84,39 +89,30 @@ fn decode_jpeg(bytes: &[u8]) -> Option<Image> {
     Some(Image { w, h, data })
 }
 
-fn decode_webp(bytes: &[u8]) -> Option<Image> {
-    let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let (w, h) = dec.dimensions();
-    let mut buf = vec![0; dec.output_buffer_size()?];
-    dec.read_image(&mut buf).ok()?;
-    let data = if dec.has_alpha() {
-        buf
-    } else {
-        buf.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect()
-    };
-    Some(Image { w: w as usize, h: h as usize, data })
+// Room for large sprite sheets and image sources. Allocations that do not fit
+// in memory, such as below a Wasm limit, still fail without a trap.
+const MAX_SIDE: usize = 8192;
+
+// DEMs need straight RGBA, including RGB beneath zero alpha. Premultiply only
+// when uploading the decoded pixels to a texture.
+fn decode_webp(bytes: &[u8]) -> Option<ml2d_webp::DecodedImage> {
+    ml2d_webp::decode_rgba8_with_limit(bytes, MAX_SIDE * MAX_SIDE)
 }
 
-fn png_reader(bytes: &[u8]) -> Option<png::Reader<std::io::Cursor<&[u8]>>> {
-    let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
-    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    dec.read_info().ok()
-}
-
-fn decode_png(mut reader: png::Reader<std::io::Cursor<&[u8]>>) -> Option<Image> {
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    buf.truncate(info.buffer_size());
-    let data = match info.color_type {
-        png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => {
-            buf.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
-        }
-        png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::Indexed => return None,
+fn decode_png(bytes: &[u8]) -> Option<ml2d_png::Image<[u8; 4]>> {
+    let base = ml2d_png::DecodeLimits::default();
+    // Every other limit grows with the pixels.
+    let scale = (MAX_SIDE * MAX_SIDE).div_ceil(base.max_pixels);
+    let limits = ml2d_png::DecodeLimits {
+        max_pixels: MAX_SIDE * MAX_SIDE,
+        max_input_bytes: base.max_input_bytes * scale,
+        max_chunks: base.max_chunks * scale,
+        max_idat_chunks: base.max_idat_chunks * scale,
+        max_scanline_bytes: base.max_scanline_bytes * scale,
+        max_deflate_blocks: base.max_deflate_blocks * scale,
+        max_memory_bytes: base.max_memory_bytes * scale,
     };
-    Some(Image { w: info.width as usize, h: info.height as usize, data })
+    ml2d_png::decode_pixels(bytes, limits).ok()
 }
 
 /// Straight RGBA8 decoded by the host, borrowed while a resource is delivered.
@@ -143,7 +139,10 @@ pub(crate) struct Level {
 }
 
 pub struct Texture {
-    levels: Vec<Level>,
+    base: Level,
+    mipmaps: bool,
+    opaque: bool,
+    mips: std::cell::OnceCell<Vec<Level>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,31 +153,25 @@ pub enum Filter {
 
 impl Texture {
     pub(crate) fn bytes(&self) -> usize {
-        self.levels.iter().map(|l| l.px.len() * 4).sum()
+        self.base.px.len() * 4 + self.mips.get().map_or(0, |ms| ms.iter().map(|l| l.px.len() * 4).sum::<usize>())
     }
 
-    /// Decode a raster tile directly into its first mip level when opaque.
+    #[inline]
+    pub(crate) fn is_opaque(&self) -> bool {
+        self.opaque
+    }
+
+    /// Decode a raster tile directly into its first mip level.
     pub(crate) fn decode_tile(bytes: &[u8]) -> Option<Self> {
-        let img = if bytes.starts_with(b"\x89PNG") {
-            let mut reader = png_reader(bytes)?;
-            // Check the expanded frame. A PNG with a transparent RGB key
-            // (tRNS) decodes to RGBA and still needs premultiplication.
-            if reader.output_color_type() == (png::ColorType::Rgb, png::BitDepth::Eight) {
-                let n = reader.output_buffer_size()? / 3;
-                let mut px = Vec::new();
-                px.try_reserve_exact(n).ok()?;
-                px.resize(n, [0; 4]);
-                let info = reader.next_frame(px.as_flattened_mut()).ok()?;
-                px.truncate(info.buffer_size() / 3);
-                // Expand from the end so writes cannot touch unread triples.
-                for i in (0..px.len()).rev() {
-                    let rgb = &px.as_flattened()[3 * i..][..3];
-                    px[i] = [rgb[0], rgb[1], rgb[2], 255];
-                }
-                drop(reader);
-                return Some(Self::from_level(Level { w: info.width as usize, h: info.height as usize, px }, true));
-            }
-            decode_png(reader)?
+        Self::decode(bytes, true)
+    }
+
+    /// Decode into the first mip level. A second copy of a large image might not fit in memory.
+    pub(crate) fn decode(bytes: &[u8], mipmaps: bool) -> Option<Self> {
+        if bytes.starts_with(b"\x89PNG") {
+            let ml2d_png::Image { width, height, rgba: mut px } = decode_png(bytes)?;
+            let opaque = premultiply_in_place(&mut px);
+            Some(Self::from_level_opaque(Level { w: width as usize, h: height as usize, px }, mipmaps, opaque))
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
             let mut dec = zune_jpeg::JpegDecoder::new_with_options(
@@ -195,37 +188,18 @@ impl Texture {
             px.try_reserve_exact(n).ok()?;
             px.resize(n, [0; 4]);
             dec.decode_into(px.as_flattened_mut()).ok()?;
-            return Some(Self::from_level(Level { w: w.max(1), h: h.max(1), px }, true));
+            Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, mipmaps, true))
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-            let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-            let (w, h) = dec.dimensions();
-            let (w, h) = (w as usize, h as usize);
-            let buf_size = dec.output_buffer_size()?;
-            if !dec.has_alpha() {
-                let n = w.checked_mul(h)?;
-                if buf_size != n.checked_mul(3)? {
-                    return None;
-                }
-                let mut px = Vec::new();
-                px.try_reserve_exact(n).ok()?;
-                px.resize(n, [0; 4]);
-                dec.read_image(&mut px.as_flattened_mut()[..buf_size]).ok()?;
-                for i in (0..n).rev() {
-                    let rgb = &px.as_flattened()[3 * i..][..3];
-                    px[i] = [rgb[0], rgb[1], rgb[2], 255];
-                }
-                return Some(Self::from_level(Level { w: w.max(1), h: h.max(1), px }, true));
-            }
-            let mut buf = vec![0; buf_size];
-            dec.read_image(&mut buf).ok()?;
-            return Some(Self::from_rgba(w, h, &buf, true));
+            let ml2d_webp::DecodedImage { width: w, height: h, pixels: mut px } = decode_webp(bytes)?;
+            let opaque = premultiply_in_place(&mut px);
+            Some(Self::from_level_opaque(Level { w, h, px }, mipmaps, opaque))
         } else {
-            Image::decode(bytes)?
-        };
-        Some(Self::new(&img, true))
+            None
+        }
     }
 
-    /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter).
+    /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter),
+    /// generated lazily on the first minified sample.
     pub fn new(img: &Image, mipmaps: bool) -> Texture {
         Self::from_rgba(img.w, img.h, &img.data, mipmaps)
     }
@@ -235,89 +209,127 @@ impl Texture {
     }
 
     pub(crate) fn from_premultiplied(w: usize, h: usize, px: Vec<[u8; 4]>, mipmaps: bool) -> Texture {
-        Self::from_level(Level { w: w.max(1), h: h.max(1), px }, mipmaps)
+        let opaque = px.iter().all(|p| p[3] == 255);
+        Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, mipmaps, opaque)
     }
 
     fn from_rgba(w: usize, h: usize, data: &[u8], mipmaps: bool) -> Texture {
-        let px = data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| {
-                let a = p[3];
-                if a == 255 {
-                    *p
-                } else if a == 0 {
-                    [0, 0, 0, 0]
-                } else {
-                    // Exact `round(c * a / 255) = (c * a + 127) / 255` without integer division.
-                    let a = a as u32;
-                    let m = |c: u8| {
-                        let t = c as u32 * a + 127;
-                        ((t + 1 + (t >> 8)) >> 8) as u8
-                    };
-                    [m(p[0]), m(p[1]), m(p[2]), p[3]]
-                }
-            })
-            .collect();
-        Self::from_level(Level { w: w.max(1), h: h.max(1), px }, mipmaps)
+        let src = data.as_chunks::<4>().0;
+        let mut px = vec![[0u8; 4]; src.len()];
+        let opaque = premultiply_slice(src, &mut px);
+        Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, mipmaps, opaque)
     }
 
+    fn from_level_opaque(base: Level, mipmaps: bool, opaque: bool) -> Self {
+        Texture { base, mipmaps, opaque, mips: std::cell::OnceCell::new() }
+    }
+
+    #[cfg(test)]
     fn from_level(base: Level, mipmaps: bool) -> Self {
-        let mut levels = vec![base];
-        while mipmaps && levels.last().is_some_and(|l| l.w > 1 || l.h > 1) {
-            let l = levels.last().unwrap();
-            let (w, h) = ((l.w / 2).max(1), (l.h / 2).max(1));
-            let mut px = Vec::with_capacity(w * h);
-            for y in 0..h {
-                let row = |y: usize| &l.px[y * l.w..(y + 1) * l.w];
-                let a = row(y * 2);
-                let b = row((y * 2 + 1).min(l.h - 1));
-                for x in 0..w {
-                    let i = x * 2;
-                    let j = (i + 1).min(l.w - 1);
-                    let pixels = [a[i], a[j], b[i], b[j]].map(u32::from_ne_bytes);
-                    // Sum alternate bytes in independent 16-bit lanes. Four
-                    // samples plus the rounding bias fit in ten bits.
-                    let average = |shift: u32| {
-                        const MASK: u32 = 0x00ff_00ff;
-                        let sum: u32 = pixels.iter().map(|p| (p >> shift) & MASK).sum();
-                        ((sum + 0x0002_0002) >> 2) & MASK
-                    };
-                    px.push((average(0) | (average(8) << 8)).to_ne_bytes());
+        let opaque = base.px.iter().all(|p| p[3] == 255);
+        Self::from_level_opaque(base, mipmaps, opaque)
+    }
+
+    #[inline(never)]
+    fn build_mips(&self) -> Vec<Level> {
+        let mut mips = Vec::new();
+        let mut prev = &self.base;
+        while prev.w > 1 || prev.h > 1 {
+            let (w, h) = ((prev.w / 2).max(1), (prev.h / 2).max(1));
+            let mut px = vec![[0u8; 4]; w * h];
+            let simd_w = if prev.w >= 8 { (w / 4) * 4 } else { 0 };
+            cfg_select! {
+                simd => {
+                    use fearless_simd::{prelude::*, u8x16, u16x8, u64x2};
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        let bias = u16x8::splat(simd, 2);
+                        for y in 0..h {
+                            let a = &prev.px[y * 2 * prev.w..(y * 2 + 1) * prev.w];
+                            let by = (y * 2 + 1).min(prev.h - 1);
+                            let b = &prev.px[by * prev.w..(by + 1) * prev.w];
+                            let dst = &mut px[y * w..(y + 1) * w];
+                            for (chunk_idx, out) in dst[..simd_w].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                let i = chunk_idx * 8;
+                                let (a0_lo, a0_hi) = u8x16::from_slice(simd, a[i..i + 4].as_flattened()).widen();
+                                let (b0_lo, b0_hi) = u8x16::from_slice(simd, b[i..i + 4].as_flattened()).widen();
+                                let (a1_lo, a1_hi) = u8x16::from_slice(simd, a[i + 4..i + 8].as_flattened()).widen();
+                                let (b1_lo, b1_hi) = u8x16::from_slice(simd, b[i + 4..i + 8].as_flattened()).widen();
+                                let v0 = u64x2::from_bytes((a0_lo + b0_lo).to_bytes());
+                                let v1 = u64x2::from_bytes((a0_hi + b0_hi).to_bytes());
+                                let v2 = u64x2::from_bytes((a1_lo + b1_lo).to_bytes());
+                                let v3 = u64x2::from_bytes((a1_hi + b1_hi).to_bytes());
+                                let even01 = u16x8::from_bytes(v0.zip_low(v1).to_bytes());
+                                let odd01 = u16x8::from_bytes(v0.zip_high(v1).to_bytes());
+                                let even23 = u16x8::from_bytes(v2.zip_low(v3).to_bytes());
+                                let odd23 = u16x8::from_bytes(v2.zip_high(v3).to_bytes());
+                                let s01 = (even01 + odd01 + bias) >> 2;
+                                let s23 = (even23 + odd23 + bias) >> 2;
+                                s01.narrow(s23).store_slice(out.as_flattened_mut());
+                            }
+                            for (x, out) in dst[simd_w..].iter_mut().enumerate() {
+                                *out = box_avg_scalar(a, b, prev.w, simd_w + x);
+                            }
+                        }
+                    });
+                }
+                _ => {
+                    let _ = simd_w;
+                    for y in 0..h {
+                        let a = &prev.px[y * 2 * prev.w..(y * 2 + 1) * prev.w];
+                        let by = (y * 2 + 1).min(prev.h - 1);
+                        let b = &prev.px[by * prev.w..(by + 1) * prev.w];
+                        let dst = &mut px[y * w..(y + 1) * w];
+                        for (x, out) in dst.iter_mut().enumerate() {
+                            *out = box_avg_scalar(a, b, prev.w, x);
+                        }
+                    }
                 }
             }
-            levels.push(Level { w, h, px });
+            mips.push(Level { w, h, px });
+            prev = mips.last().unwrap();
         }
-        Texture { levels }
+        mips
+    }
+
+    #[inline]
+    pub(crate) fn mip_level(&self, idx: usize) -> &Level {
+        if idx == 0 || !self.mipmaps || (self.base.w == 1 && self.base.h == 1) {
+            return &self.base;
+        }
+        let mips = self.mips.get_or_init(|| self.build_mips());
+        &mips[(idx - 1).min(mips.len() - 1)]
     }
 
     pub fn size(&self) -> (usize, usize) {
-        (self.levels[0].w, self.levels[0].h)
+        (self.base.w, self.base.h)
     }
 
     /// Share the mip and minification thresholds between the scalar and four-pixel samplers.
     #[inline]
     pub(crate) fn level(&self, mag: Filter, min: Filter, lambda: f32) -> (&Level, Filter) {
-        let level = if lambda <= 0.5 || self.levels.len() == 1 {
-            0
-        } else {
-            ((lambda + 0.5).ceil() as usize - 1).min(self.levels.len() - 1)
-        };
-        (&self.levels[level], if lambda > 0.0 { min } else { mag })
+        let (level, filter) = self.level_index(mag, min, lambda);
+        (self.mip_level(level), filter)
+    }
+
+    /// The number of the level for `mip_level`, and how to sample it.
+    #[inline]
+    pub(crate) fn level_index(&self, mag: Filter, min: Filter, lambda: f32) -> (usize, Filter) {
+        let filter = if lambda > 0.0 { min } else { mag };
+        let level = if lambda <= 0.5 || !self.mipmaps { 0 } else { (lambda + 0.5).ceil() as usize - 1 };
+        (level, filter)
     }
 
     /// Select the mip level and filter directly from squared Jacobian norm `rho2` without `log2`.
     #[inline(always)]
     pub(crate) fn level_from_rho2(&self, mag: Filter, min: Filter, rho2: f64) -> (&Level, Filter) {
         if rho2 <= 1.0 {
-            (&self.levels[0], mag)
-        } else if rho2 <= 2.0 || self.levels.len() == 1 {
-            (&self.levels[0], min)
+            (&self.base, mag)
+        } else if rho2 <= 2.0 || !self.mipmaps {
+            (&self.base, min)
         } else {
             let exp = (((rho2.to_bits() - 1) >> 52) as i32) - 1022;
-            let level = (exp >> 1).min(self.levels.len() as i32 - 1) as usize;
-            (&self.levels[level], min)
+            let level = (exp >> 1) as usize;
+            (self.mip_level(level), min)
         }
     }
 
@@ -342,11 +354,7 @@ impl Texture {
                 let (r0, r1) = (y0.clamp(0, max_y) as usize * l.w, (y0 + 1).clamp(0, max_y) as usize * l.w);
                 let (pa, pb, pc, pd) = (l.px[r0 + xi0], l.px[r0 + xi1], l.px[r1 + xi0], l.px[r1 + xi1]);
                 cfg_select! {
-                    any(
-                        all(target_arch = "wasm32", target_feature = "simd128"),
-                        target_arch = "x86_64",
-                        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon")
-                    ) => {
+                    simd => {
                         use fearless_simd::prelude::*;
                         use fearless_simd::{f32x4, u32x4};
                         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
@@ -385,9 +393,166 @@ impl Texture {
     }
 }
 
+#[inline(always)]
+fn box_avg_scalar(a: &[[u8; 4]], b: &[[u8; 4]], src_w: usize, x: usize) -> [u8; 4] {
+    let i = x * 2;
+    let j = (i + 1).min(src_w - 1);
+    let pixels = [a[i], a[j], b[i], b[j]].map(u32::from_ne_bytes);
+    // Sum alternate bytes in independent 16-bit lanes. Four
+    // samples plus the rounding bias fit in ten bits.
+    let average = |shift: u32| {
+        const MASK: u32 = 0x00ff_00ff;
+        let sum: u32 = pixels.iter().map(|p| (p >> shift) & MASK).sum();
+        ((sum + 0x0002_0002) >> 2) & MASK
+    };
+    (average(0) | (average(8) << 8)).to_ne_bytes()
+}
+
+/// Exact `round(c * a / 255) = (c * a + 127) / 255` without integer division.
+#[inline(always)]
+pub(crate) fn premultiply_pixel(p: [u8; 4]) -> [u8; 4] {
+    let a = p[3];
+    if a == 255 {
+        p
+    } else if a == 0 {
+        [0, 0, 0, 0]
+    } else {
+        let a = a as u32;
+        let m = |c: u8| {
+            let t = c as u32 * a + 127;
+            ((t + 1 + (t >> 8)) >> 8) as u8
+        };
+        [m(p[0]), m(p[1]), m(p[2]), p[3]]
+    }
+}
+
+#[inline]
+fn premultiply_slice(src: &[[u8; 4]], dst: &mut [[u8; 4]]) -> bool {
+    let mut alpha_and = 255u8;
+    cfg_select! {
+        simd => {
+            use fearless_simd::{prelude::*, u8x16, u16x8};
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                let spread = u8x16::from_slice(
+                    simd,
+                    &[3, 3, 3, 255, 7, 7, 7, 255, 11, 11, 11, 255, 15, 15, 15, 255],
+                );
+                let keep_alpha = u8x16::from_slice(
+                    simd,
+                    &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+                );
+                let c127 = u16x8::splat(simd, 127);
+                let c1 = u16x8::splat(simd, 1);
+                let mut acc = u8x16::splat(simd, 255);
+                let (src_chunks, src_tail) = src.as_chunks::<4>();
+                let (dst_chunks, dst_tail) = dst.as_chunks_mut::<4>();
+                for (s, d) in src_chunks.iter().zip(dst_chunks) {
+                    let v = u8x16::from_slice(simd, s.as_flattened());
+                    acc &= v;
+                    // Exact `round(c * a / 255) = (t + 1 + (t >> 8)) >> 8` where `t = c * a + 127`.
+                    // Setting the alpha lane multiplier to 255 leaves alpha unchanged (`round(a * 255 / 255) == a`).
+                    let a = v.swizzle_dyn_precise(spread) | keep_alpha;
+                    let (v_lo, v_hi) = v.widen();
+                    let (a_lo, a_hi) = a.widen();
+                    let t_lo = v_lo * a_lo + c127;
+                    let r_lo = (t_lo + c1 + (t_lo >> 8)) >> 8;
+                    let t_hi = v_hi * a_hi + c127;
+                    let r_hi = (t_hi + c1 + (t_hi >> 8)) >> 8;
+                    r_lo.narrow(r_hi).store_slice(d.as_flattened_mut());
+                }
+                let lanes = acc.to_array();
+                alpha_and &= lanes[3] & lanes[7] & lanes[11] & lanes[15];
+                for (p, o) in src_tail.iter().zip(dst_tail) {
+                    alpha_and &= p[3];
+                    *o = premultiply_pixel(*p);
+                }
+            });
+        }
+        _ => {
+            for (p, o) in src.iter().zip(dst) {
+                alpha_and &= p[3];
+                *o = premultiply_pixel(*p);
+            }
+        }
+    }
+    alpha_and == 255
+}
+
+#[inline]
+fn premultiply_in_place(px: &mut [[u8; 4]]) -> bool {
+    // Most tiles are opaque. Skip writes for completely opaque blocks, and
+    // premultiply non-opaque blocks four pixels at a time.
+    let mut opaque = true;
+    cfg_select! {
+        simd => {
+            use fearless_simd::{prelude::*, u8x16, u16x8};
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                let spread = u8x16::from_slice(
+                    simd,
+                    &[3, 3, 3, 255, 7, 7, 7, 255, 11, 11, 11, 255, 15, 15, 15, 255],
+                );
+                let keep_alpha = u8x16::from_slice(
+                    simd,
+                    &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
+                );
+                let c127 = u16x8::splat(simd, 127);
+                let c1 = u16x8::splat(simd, 1);
+                let (blocks, tail) = px.as_chunks_mut::<16>();
+                for block in blocks {
+                    let (chunks, _) = block.as_chunks_mut::<4>();
+                    let v0 = u8x16::from_slice(simd, chunks[0].as_flattened());
+                    let v1 = u8x16::from_slice(simd, chunks[1].as_flattened());
+                    let v2 = u8x16::from_slice(simd, chunks[2].as_flattened());
+                    let v3 = u8x16::from_slice(simd, chunks[3].as_flattened());
+                    let lanes = (v0 & v1 & v2 & v3).to_array();
+                    if (lanes[3] & lanes[7] & lanes[11] & lanes[15]) == 255 {
+                        continue;
+                    }
+                    opaque = false;
+                    for (v, dst) in [v0, v1, v2, v3].into_iter().zip(chunks) {
+                        let a = v.swizzle_dyn_precise(spread) | keep_alpha;
+                        let (v_lo, v_hi) = v.widen();
+                        let (a_lo, a_hi) = a.widen();
+                        let t_lo = v_lo * a_lo + c127;
+                        let r_lo = (t_lo + c1 + (t_lo >> 8)) >> 8;
+                        let t_hi = v_hi * a_hi + c127;
+                        let r_hi = (t_hi + c1 + (t_hi >> 8)) >> 8;
+                        r_lo.narrow(r_hi).store_slice(dst.as_flattened_mut());
+                    }
+                }
+                for p in tail {
+                    if p[3] != 255 {
+                        opaque = false;
+                        *p = premultiply_pixel(*p);
+                    }
+                }
+            });
+        }
+        _ => {
+            for block in px.chunks_mut(16) {
+                if block.iter().fold(255, |alpha, p| alpha & p[3]) != 255 {
+                    opaque = false;
+                    for p in block {
+                        *p = premultiply_pixel(*p);
+                    }
+                }
+            }
+        }
+    }
+    opaque
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn all_levels(tex: &Texture) -> Vec<&Level> {
+        let mut out = vec![&tex.base];
+        if tex.mipmaps && (tex.base.w > 1 || tex.base.h > 1) {
+            out.extend(tex.mips.get_or_init(|| tex.build_mips()).iter());
+        }
+        out
+    }
 
     fn png_tile(color: png::ColorType, depth: png::BitDepth, trns: Option<&[u8]>, pixels: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -424,15 +589,20 @@ mod tests {
         ] {
             let expected = Texture::new(&Image::decode(&bytes).unwrap(), true);
             let actual = Texture::decode_tile(&bytes).unwrap();
-            assert_eq!(expected.levels.len(), actual.levels.len());
-            for (a, b) in expected.levels.iter().zip(&actual.levels) {
+            assert_eq!(expected.is_opaque(), actual.is_opaque());
+            // Mipmaps stay deferred until a minified level is requested.
+            assert!(actual.mips.get().is_none());
+            let (el, al) = (all_levels(&expected), all_levels(&actual));
+            assert_eq!(el.len(), al.len());
+            for (a, b) in el.iter().zip(&al) {
                 assert_eq!((a.w, a.h), (b.w, b.h));
                 assert_eq!(a.px, b.px);
             }
         }
         let keyed = Texture::decode_tile(&png_tile(Rgb, Eight, Some(&key), &rgb)).unwrap();
-        assert_eq!(keyed.levels[0].px[0], [0; 4]);
-        assert_eq!(keyed.levels[0].px[1], [rgb[3], rgb[4], rgb[5], 255]);
+        assert!(!keyed.is_opaque());
+        assert_eq!(keyed.base.px[0], [0; 4]);
+        assert_eq!(keyed.base.px[1], [rgb[3], rgb[4], rgb[5], 255]);
         let tile = png_tile(Rgb, Eight, None, &rgb);
         assert!(Texture::decode_tile(&tile[..tile.len() / 2]).is_none());
         assert!(Texture::decode_tile(b"\x89PNG").is_none());
@@ -447,32 +617,65 @@ mod tests {
         let mut rgba_alpha = rgba.clone();
         rgba_alpha[3] = 128;
         let webp_alpha = crate::encode_webp(&rgba_alpha, 5, 3).unwrap();
-        for bytes in [jpg, webp_opaque, webp_alpha] {
+        let lossy = crate::encode_webp_lossy(&rgba, 5, 3, 75).unwrap();
+        let lossy_alpha = crate::encode_webp_lossy(&rgba_alpha, 5, 3, 75).unwrap();
+        for bytes in [jpg, webp_opaque, webp_alpha, lossy, lossy_alpha] {
             let expected = Texture::new(&Image::decode(&bytes).unwrap(), true);
             let actual = Texture::decode_tile(&bytes).unwrap();
-            assert_eq!(expected.levels.len(), actual.levels.len());
-            for (a, b) in expected.levels.iter().zip(&actual.levels) {
+            assert_eq!(expected.is_opaque(), actual.is_opaque());
+            let (el, al) = (all_levels(&expected), all_levels(&actual));
+            assert_eq!(el.len(), al.len());
+            for (a, b) in el.iter().zip(&al) {
                 assert_eq!((a.w, a.h), (b.w, b.h));
                 assert_eq!(a.px, b.px);
             }
         }
-        // Verify division-free premultiplication matches `(c * a + 127) / 255` for all 65,536 pairs.
+        // Verify division-free premultiplication matches `(c * a + 127) / 255` for all 65,536 pairs
+        // across both the scalar tail and 4-pixel / 16-pixel SIMD paths.
+        let mut all_rgba = Vec::with_capacity(65_536 * 4);
+        let mut all_px = Vec::with_capacity(65_536);
         for a in 0u8..=255 {
             for c in 0u8..=255 {
-                let tex = Texture::from_rgba(1, 1, &[c, 0, 0, a], false);
-                let expected = ((c as u32 * a as u32 + 127) / 255) as u8;
-                assert_eq!(tex.levels[0].px[0], [expected, 0, 0, a]);
+                let p = [c, c.wrapping_mul(3), c.wrapping_add(a), a];
+                all_rgba.extend_from_slice(&p);
+                all_px.push(p);
             }
         }
+        let tex_batch = Texture::from_rgba(256, 256, &all_rgba, false);
+        assert!(!tex_batch.is_opaque());
+        assert!(!premultiply_in_place(&mut all_px));
+        for a in 0u8..=255 {
+            for c in 0u8..=255 {
+                let idx = a as usize * 256 + c as usize;
+                let expected = [
+                    ((c as u32 * a as u32 + 127) / 255) as u8,
+                    ((c.wrapping_mul(3) as u32 * a as u32 + 127) / 255) as u8,
+                    ((c.wrapping_add(a) as u32 * a as u32 + 127) / 255) as u8,
+                    a,
+                ];
+                assert_eq!(tex_batch.base.px[idx], expected);
+                assert_eq!(all_px[idx], expected);
+                let tex = Texture::from_rgba(1, 1, &[c, 0, 0, a], false);
+                assert_eq!(tex.is_opaque(), a == 255);
+                assert_eq!(tex.base.px[0], [expected[0], 0, 0, a]);
+            }
+        }
+        let mut opaque_px = vec![[12, 34, 56, 255]; 35];
+        assert!(premultiply_in_place(&mut opaque_px));
+        assert!(Texture::from_rgba(35, 1, opaque_px.as_flattened(), false).is_opaque());
     }
 
     #[test]
     fn mipmaps_round_each_channel_independently() {
-        for (w, h) in [(1, 17), (19, 1), (2, 2), (9, 7), (64, 64)] {
+        for (w, h) in [(1, 17), (19, 1), (2, 2), (9, 7), (17, 9), (64, 64)] {
             let px = (0..w * h).map(|i| [(i * 131) as u8, 255, (i * 31 + i / w) as u8, (i * 73) as u8]).collect();
             let texture = Texture::from_level(Level { w, h, px }, true);
-            for pair in texture.levels.windows(2) {
-                let (src, dst) = (&pair[0], &pair[1]);
+            assert!(texture.mips.get().is_none());
+            // Sampling at level 0 does not materialize mipmaps.
+            let _ = texture.level(Filter::Linear, Filter::Linear, 0.0);
+            assert!(texture.mips.get().is_none());
+            for pair in all_levels(&texture).windows(2) {
+                let (src, dst) = (pair[0], pair[1]);
                 assert_eq!((dst.w, dst.h), ((src.w / 2).max(1), (src.h / 2).max(1)));
                 for y in 0..dst.h {
                     for x in 0..dst.w {
@@ -487,6 +690,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn oversized_png_header_is_rejected() {
+        let mut bytes = png_tile(png::ColorType::Rgb, png::BitDepth::Eight, None, &[7; 45]);
+        // Claim 40,000 x 40,000 pixels and repair the checksum of the header.
+        for at in [16, 20] {
+            bytes[at..at + 4].copy_from_slice(&40_000u32.to_be_bytes());
+        }
+        let mut crc = !0u32;
+        for &byte in &bytes[12..29] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = crc >> 1 ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert!(Image::decode(&bytes).is_none());
+        assert!(Texture::decode_tile(&bytes).is_none());
+        assert!(matches!(ml2d_png::decode_rgba8(&bytes, 1 << 20), Err(ml2d_png::Error::TooLarge)));
+    }
+
+    #[test]
+    fn large_sprite_sheets_decode() {
+        // Above the codecs' own default of 4,194,304 pixels.
+        let (w, h) = (2304, 2048);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i / 97) as u8, (i % w) as u8, (i / w) as u8, 255]).collect();
+        for bytes in [crate::encode_png(&rgba, w, h).unwrap(), crate::encode_webp(&rgba, w, h).unwrap()] {
+            let image = Image::decode(&bytes).unwrap();
+            assert_eq!((image.w, image.h), (w as usize, h as usize));
+            assert!(image.data == rgba);
+            assert!(Texture::decode_tile(&bytes).is_some());
+        }
+        let lossy = crate::encode_webp_lossy(&rgba, w, h, 80).unwrap();
+        assert!(Image::decode(&lossy).is_some());
+    }
+
+    #[test]
+    fn lossy_webp_decodes_directly_into_a_tile() {
+        // Solid 4x4 RGB (127, 0, 0) encoded with cwebp in lossy mode.
+        let bytes = include_bytes!("../tests/solid-lossy.webp");
+        assert!(ml2d_webp::decode_rgba8(bytes).is_some());
+        let img = Image::decode(bytes).unwrap();
+        assert_eq!((img.w, img.h), (4, 4));
+        let tex = Texture::decode_tile(bytes).unwrap();
+        assert_eq!(tex.base.px.as_flattened(), img.data);
+        assert!(tex.is_opaque());
+        assert!(img.data[0] > 100 && img.data[1] < 10 && img.data[2] < 10);
     }
 
     /// Decodes whatever files `MLR_DECODE_FILES` (comma-separated) points at.

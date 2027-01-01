@@ -2,13 +2,16 @@
 //! `symbol_text_and_icon` shaders): glyph and icon quads rasterized with the GL rules.
 
 mod debug;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod gpu;
+mod icon;
 mod sdf;
 
 pub use debug::draw_collision_debug;
 use sdf::{SdfParams, affine_glyph_quad, draw_sdf_glyph_direct, draw_textured_quad};
 
 use super::crossfade::SymbolFades;
-use super::layout::{IconPatch, PlacedSymbol, Resolved, SymbolBucket, int16};
+use super::layout::{IconPatch, PlacedSymbol, Quad, Resolved, SymbolBucket, int16};
 use super::placement::InstancePlacement;
 use super::projection::LineProjector;
 use super::shaping::{self, ONE_EM, Tex, WritingMode};
@@ -54,6 +57,94 @@ struct Item {
     translation: P,
     /// Per-symbol screen rotation for `rotation-alignment: map` on a globe (varies by longitude/latitude).
     symbol_rotation: f64,
+}
+
+impl Item {
+    /// Symbols in the same bucket and sort group share a halo pass followed by a fill pass.
+    fn groups(items: &[Self], by_key: bool) -> impl Iterator<Item = &[Self]> {
+        items.chunk_by(move |a, b| a.bucket == b.bucket && (!by_key || a.sort_key == b.sort_key))
+    }
+
+    #[inline]
+    fn symbol_and_size<'a>(&self, bucket: &'a SymbolBucket, is_text: bool, zoom: f64) -> (&'a PlacedSymbol, f64) {
+        let (symbols, sizes) =
+            if is_text { (&bucket.text, &bucket.text_size) } else { (&bucket.icon, &bucket.icon_size) };
+        let sym = &symbols[self.symbol];
+        // Round to shader precision before applying perspective or converting to em units.
+        (sym, sizes.shader_size(zoom, sym.size) as f32 as f64)
+    }
+
+    fn uniform_sincos(&self) -> Option<(f64, f64)> {
+        match self.positions {
+            Positions::Uniform(_, angle) => Some((angle + self.symbol_rotation).sin_cos()),
+            _ => None,
+        }
+    }
+
+    /// A line label may have positions for only part of the symbol. Patch indices always
+    /// refer to the original quad, including when a stretchable icon has several parts.
+    #[inline]
+    fn quads<'a>(
+        &'a self,
+        bucket: &'a SymbolBucket,
+        sym: &PlacedSymbol,
+    ) -> impl Iterator<Item = PositionedQuad<'a>> + 'a {
+        let patches = bucket.quads.patches(sym.quads);
+        bucket.quads(sym).iter().enumerate().filter_map(move |(i, quad)| {
+            let (pos, angle) = self.positions.get(i)?;
+            let patch = patches.map(|p| &p[i]);
+            Some(PositionedQuad { quad, patch, pos, angle })
+        })
+    }
+}
+
+struct PositionedQuad<'a> {
+    quad: &'a Quad,
+    patch: Option<&'a IconPatch>,
+    pos: P,
+    angle: f64,
+}
+
+impl PositionedQuad<'_> {
+    #[inline]
+    fn texture_patch(&self) -> IconPatch {
+        self.patch.copied().unwrap_or_else(|| IconPatch::full(&self.quad.tex))
+    }
+
+    /// Scale the glyph or stretchable part first, then add the fixed icon offsets before rotation.
+    #[inline]
+    fn offsets(&self, font_scale: f64, (sin, cos): (f64, f64)) -> [P; 4] {
+        let patch = self.texture_patch();
+        let scale = patch.min_font_scale.map(|v| (f64::from(v) / 256.).max(font_scale));
+        let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
+        let pixels = [tl, [br[0], tl[1]], [tl[0], br[1]], br];
+        std::array::from_fn(|i| {
+            let [x, y] = self.quad.corners[i];
+            let [dx, dy] = pixels[i];
+            let x = f64::from(x) / 32. * scale[0] + f64::from(dx) / 16.;
+            let y = f64::from(y) / 32. * scale[1] + f64::from(dy) / 16.;
+            [x * cos - y * sin, x * sin + y * cos]
+        })
+    }
+
+    #[inline]
+    fn screen_corners(&self, font_scale: f64, (sin, cos): (f64, f64), screen_scale: P) -> [P; 4] {
+        let screen = |[x, y]: P| [(self.pos[0] + x) * screen_scale[0], (self.pos[1] + y) * screen_scale[1]];
+        if self.patch.is_some() {
+            return self.offsets(font_scale, (sin, cos)).map(screen);
+        }
+        // Ordinary glyphs and icons need no stretch correction. Keep the flat path
+        // in one pass over the four corners, which layout may have rotated already.
+        let scale = font_scale.max(0.);
+        let scaled = |[x, y]: [i16; 2]| [f64::from(x) / 32. * scale, f64::from(y) / 32. * scale];
+        if (sin, cos) == (0., 1.) {
+            return self.quad.corners.map(|corner| screen(scaled(corner)));
+        }
+        self.quad.corners.map(|corner| {
+            let [x, y] = scaled(corner);
+            screen([x * cos - y * sin, x * sin + y * cos])
+        })
+    }
 }
 
 /// Fragment paint of a symbol (per feature/section).
@@ -105,6 +196,15 @@ fn adjacent_tiles_follow_screen_order_at_both_bearings() {
     }
 }
 
+/// Whether the icons or the text of a layer can show. A constant opacity of zero hides them.
+fn pass_shows(layer: &Layer, ctx: &Ctx, tile: &RenderTile, is_text: bool) -> bool {
+    use crate::expression::style::Paint as K;
+    let name = if is_text { K::TextOpacity } else { K::IconOpacity };
+    ctx.has_paint_transition(layer.index)
+        || !layer.paint(name).is_feature_constant()
+        || num(&ctx.paint(layer, name, None, tile)) != 0.0
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Collect physical-pixel screen bounding boxes `[x0, y0, x1, y1]` for placed symbol instances
 /// in `buckets` matching `include(bucket_idx, instance_idx)`. Uses the exact quad projection of
@@ -124,42 +224,21 @@ pub(crate) fn collect_dirty_rects(
     let order: Vec<usize> = (0..buckets.len()).collect();
     let t = ctx.transform;
     let ss = screen_scale(t, w, h);
+    let which = include.map_or(Which::All, Which::If);
     for is_text in [false, true] {
         if buckets.iter().all(|b| (if is_text { &b.text } else { &b.icon }).is_empty()) {
             continue;
         }
-        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, include);
+        let (items, _) = collect_pass_items(layer, ctx, 0.0, &res, buckets, placements, &order, is_text, which);
         for item in &items {
             let bucket = &buckets[item.bucket];
-            let symbols = if is_text { &bucket.text } else { &bucket.icon };
-            let sym = &symbols[item.symbol];
-            let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-            let size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
-            let font_scale = if is_text { size / 24.0 } else { size };
-            let uniform_sincos = match item.positions {
-                Positions::Uniform(_, ga) => Some((ga + item.symbol_rotation).sin_cos()),
-                _ => None,
-            };
-            let patches = bucket.quads.patches(sym.quads);
+            let (sym, size) = item.symbol_and_size(bucket, is_text, t.zoom);
+            let font_scale = symbol_font_scale(size, is_text);
+            let uniform = item.uniform_sincos();
             let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for (qi, q) in bucket.quads(sym).iter().enumerate() {
-                let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
-                let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
-                let mfs =
-                    [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
-                let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-                let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
-                let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
-                for (ci, px) in [(0, tl), (1, [br[0], tl[1]]), (2, [tl[0], br[1]]), (3, br)] {
-                    let o = q.corners[ci];
-                    let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
-                    let v = [
-                        off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0),
-                        off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0),
-                    ];
-                    let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-                    let sx = (pos[0] + r[0]) * ss[0];
-                    let sy = (pos[1] + r[1]) * ss[1];
+            for q in item.quads(bucket, sym) {
+                let rotation = uniform.unwrap_or_else(|| (q.angle + item.symbol_rotation).sin_cos());
+                for [sx, sy] in q.screen_corners(font_scale, rotation, ss) {
                     if !(sx.is_finite() && sy.is_finite()) {
                         return false;
                     }
@@ -193,18 +272,39 @@ pub fn draw_symbol_layer(
     #[cfg(feature = "scene-capture")] scene: Option<&mut crate::Scene>,
 ) {
     let Some(first) = buckets.first() else { return };
+    let has_icon = buckets.iter().zip(placements).any(|(b, ps)| !b.icon.is_empty() && ps.iter().any(|p| p.icon));
+    let has_text = buckets.iter().zip(placements).any(|(b, ps)| !b.text.is_empty() && ps.iter().any(|p| p.text));
+    #[cfg(feature = "scene-capture")]
+    let has_cells =
+        ctx.cells.is_some() && scene.is_some() && buckets.iter().any(|b| !b.text.is_empty() && !b.instances.is_empty());
+    #[cfg(feature = "scene-capture")]
+    let has_fallback = scene.is_some() && buckets.iter().any(|b| !b.fallback_labels.is_empty());
+    #[cfg(not(feature = "scene-capture"))]
+    let (has_cells, has_fallback) = (false, false);
+    if !has_icon && !has_text && !has_cells && !has_fallback {
+        return;
+    }
+    let show_icon = has_icon && pass_shows(layer, ctx, &first.tile, false);
+    let show_text = (has_text || has_fallback) && pass_shows(layer, ctx, &first.tile, true);
+    if !show_icon && !show_text && !has_cells {
+        return;
+    }
     let res = Resolved::for_view(layer, ctx, &first.tile);
-    let constant_or = |name: crate::expression::style::Paint, default: f64| {
-        let p = layer.paint(name);
-        if !ctx.has_paint_transition(layer.index) && p.is_feature_constant() {
-            num(&ctx.paint(layer, name, None, &first.tile))
-        } else {
-            default
+    let mut stack_order = [0usize; 8];
+    let mut heap_order = Vec::new();
+    let order: &mut [usize] = if buckets.len() <= stack_order.len() {
+        for (i, slot) in stack_order[..buckets.len()].iter_mut().enumerate() {
+            *slot = i;
         }
+        &mut stack_order[..buckets.len()]
+    } else {
+        heap_order.extend(0..buckets.len());
+        &mut heap_order
     };
-    let mut order: Vec<usize> = (0..buckets.len()).collect();
-    sort_bucket_indices(&mut order, buckets, ctx.transform);
-    if constant_or(crate::expression::style::Paint::IconOpacity, 1.0) != 0.0 {
+    if order.len() > 1 {
+        sort_bucket_indices(order, buckets, ctx.transform);
+    }
+    if show_icon {
         draw_pass(
             target,
             layer,
@@ -213,7 +313,7 @@ pub fn draw_symbol_layer(
             &res,
             buckets,
             placements,
-            &order,
+            order,
             false,
             #[cfg(feature = "scene-capture")]
             None,
@@ -221,12 +321,14 @@ pub fn draw_symbol_layer(
     }
     #[cfg(feature = "scene-capture")]
     if ctx.cells.is_some() {
-        if let Some(scene) = scene {
-            capture_cells(layer, ctx, buckets, placements, &order, scene);
+        if let Some(scene) = scene
+            && has_cells
+        {
+            capture_cells(layer, ctx, buckets, placements, order, scene);
         }
         return;
     }
-    if constant_or(crate::expression::style::Paint::TextOpacity, 1.0) != 0.0 {
+    if show_text {
         draw_pass(
             target,
             layer,
@@ -235,7 +337,7 @@ pub fn draw_symbol_layer(
             &res,
             buckets,
             placements,
-            &order,
+            order,
             true,
             #[cfg(feature = "scene-capture")]
             scene,
@@ -271,7 +373,7 @@ fn capture_cells(
             let halo = (paint.halo_width > 0.0 && paint.halo[3] > 0.0)
                 .then(|| crate::scene::rgba8(paint.halo.map(|v| v * alpha)));
             let justify = text.justify.unwrap_or_else(|| {
-                let anchor = p.variable.as_ref().map_or("center", |v| v.anchor.as_str());
+                let anchor = p.variable.as_deref().map_or("center", |v| v.anchor);
                 shaping::justification(shaping::anchor_justification(anchor))
             });
             let (layer_id, text) = (layer.index, text.clone());
@@ -286,6 +388,17 @@ fn sort_items(items: &mut [Item]) {
     items.sort_by(|a, b| a.sort_key.partial_cmp(&b.sort_key).unwrap_or(std::cmp::Ordering::Equal));
 }
 
+/// Which instances to look at.
+#[derive(Clone, Copy)]
+enum Which<'a> {
+    All,
+    /// Those of a bucket for which this holds.
+    If(&'a dyn Fn(usize, usize) -> bool),
+    /// All that show anything, by bucket and in ascending order.
+    #[cfg(feature = "gpu-prototype")]
+    Listed(&'a [Vec<u32>]),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_pass_items(
     layer: &Layer,
@@ -296,7 +409,7 @@ fn collect_pass_items(
     placements: &[Vec<InstancePlacement>],
     order: &[usize],
     is_text: bool,
-    include: Option<&dyn Fn(usize, usize) -> bool>,
+    which: Which,
 ) -> (Vec<Item>, bool) {
     let t = ctx.transform;
     let prefix = if is_text { "text" } else { "icon" };
@@ -304,13 +417,22 @@ fn collect_pass_items(
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
     let along_line = rotation_alignment != "viewport" && res.placement != "point";
-    let has_variable = !res.text_along_line()
-        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+    let has_icon_text_fit = !is_text
+        && layer
+            .layout(crate::expression::style::Layout::IconTextFit)
+            .evaluate(&ctx.eval_context(t.zoom))
+            .as_str()
+            .is_some_and(|s| s != "none");
+    let has_variable = (is_text || has_icon_text_fit)
+        && !res.text_along_line()
+        && [
+            crate::expression::style::Layout::TextVariableAnchor,
+            crate::expression::style::Layout::TextVariableAnchorOffset,
+        ]
+        .iter()
+        .any(|&k| layer.layout_properties().is_set(k));
     // Layer-level layout values are evaluated at the map zoom (bucket values at the tile zoom).
-    let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
-    let has_icon_text_fit =
-        lay_now(crate::expression::style::Layout::IconTextFit).as_str().is_some_and(|s| s != "none");
-    let keep_upright = {
+    let keep_upright = along_line && {
         use crate::expression::style::Layout as K;
         let key = if is_text { K::TextKeepUpright } else { K::IconKeepUpright };
         layer.layout(key).evaluate(&ctx.eval_context(t.zoom)).is_truthy()
@@ -321,10 +443,14 @@ fn collect_pass_items(
     // Screen angle of the tile x axis (`u_rotate_symbol` / rotate-with-map label planes).
     let map_angle = t.bearing_rad;
     let mut items: Vec<Item> = Vec::new();
+    let mut owner: Vec<usize> = Vec::new();
+    let mut line_positions: Vec<Option<Vec<(P, f64)>>> = Vec::new();
+    let mut tr_self: Option<P> = None;
+    let mut tr_text: Option<P> = None;
     for &bi in order {
         let bucket = &buckets[bi];
         let symbols = if is_text { &bucket.text } else { &bucket.icon };
-        if symbols.is_empty() {
+        if symbols.is_empty() || !placements[bi].iter().any(|p| if is_text { p.text } else { p.icon }) {
             continue;
         }
         let tile = bucket.tile;
@@ -332,8 +458,11 @@ fn collect_pass_items(
         // GL JS copies the shifted text anchor to the fitted icon. Its quad still
         // uses the icon's own rotation alignment.
         let update_text_fit_icon = !is_text && has_variable && has_icon_text_fit && !bucket.text.is_empty();
-        let anchor_prefix = if update_text_fit_icon { "text" } else { prefix };
-        let tr = ctx.translate(layer, anchor_prefix, &tile);
+        let tr = if update_text_fit_icon {
+            *tr_text.get_or_insert_with(|| ctx.translate(layer, "text", &tile))
+        } else {
+            *tr_self.get_or_insert_with(|| ctx.translate(layer, prefix, &tile))
+        };
         let translation = [tr[0] * to_tile, tr[1] * to_tile];
         let to_world = ctx.tile_to_world(&tile);
         let globe_dist_ratio = |tile_pt: P| -> f64 {
@@ -345,25 +474,29 @@ fn collect_pass_items(
                 None => 1.0,
             }
         };
-        let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
-        let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-        let text_size = &bucket.text_size;
         // Keep only visible owners. One-based indices leave zero for a hidden symbol.
-        let mut owner = vec![0usize; symbols.len()];
-        for (ii, inst) in bucket.instances.iter().enumerate() {
-            if let Some(include) = include
+        owner.clear();
+        owner.resize(symbols.len(), 0);
+        let mut any_visible = false;
+        let (listed, all) = match which {
+            #[cfg(feature = "gpu-prototype")]
+            Which::Listed(shown) => (Some(shown[bi].iter().map(|&i| i as usize).collect::<Vec<_>>()), 0..0),
+            _ => (None, 0..bucket.instances.len()),
+        };
+        for ii in listed.iter().flatten().copied().chain(all) {
+            if let Which::If(include) = which
                 && !include(bi, ii)
             {
                 continue;
             }
-            let p = &placements[bi][ii];
+            let (inst, p) = (&bucket.instances[ii], &placements[bi][ii]);
             let horizontal_hidden = p.orientation == Some(WritingMode::Vertical);
             let vertical_hidden = matches!(p.orientation, Some(WritingMode::Horizontal | WritingMode::HorizontalOnly));
             if is_text {
                 // `markUsedJustification`: the shaping of the placed anchor's justification (or
                 // the vertical one); without such a shaping every shaping stays in use.
                 let used =
-                    p.variable.as_ref().map(|v| match (p.orientation, shaping::anchor_justification(&v.anchor)) {
+                    p.variable.as_deref().map(|v| match (p.orientation, shaping::anchor_justification(v.anchor)) {
                         (Some(WritingMode::Vertical), _) => inst.vertical_text,
                         (_, "right") => inst.text[0],
                         (_, "center") => inst.text[1],
@@ -374,31 +507,72 @@ fn collect_pass_items(
                     let visible = p.text && !horizontal_hidden && in_use(*s);
                     if visible || owner[*s] != 0 {
                         owner[*s] = ii + 1;
+                        any_visible = true;
                     }
                 }
                 if let Some(s) = inst.vertical_text {
-                    owner[s] = if p.text && !vertical_hidden && in_use(s) { ii + 1 } else { 0 };
+                    if p.text && !vertical_hidden && in_use(s) {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
             } else {
                 let use_horizontal = !(has_icon_text_fit && inst.vertical_icon.is_some() && horizontal_hidden);
                 if let Some(s) = inst.icon {
-                    owner[s] = if p.icon && use_horizontal { ii + 1 } else { 0 };
+                    if p.icon && use_horizontal {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
                 if let Some(s) = inst.vertical_icon {
-                    owner[s] = if p.icon && !use_horizontal { ii + 1 } else { 0 };
+                    if p.icon && !use_horizontal {
+                        owner[s] = ii + 1;
+                        any_visible = true;
+                    } else {
+                        owner[s] = 0;
+                    }
                 }
             }
         }
+        if !any_visible {
+            continue;
+        }
+        let projector = LineProjector::new_with_pitch(ctx, bucket, translation, pitch_with_map && along_line);
+        let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
+        let text_size = &bucket.text_size;
+        // In the order of the symbols, those of the listed instances.
+        let listed: Option<Vec<usize>> = listed.map(|instances: Vec<usize>| {
+            let symbols = |ii: usize| {
+                let inst = &bucket.instances[ii];
+                let [a, b, c] = if is_text { inst.text } else { [inst.icon, None, None] };
+                [a, b, c, if is_text { inst.vertical_text } else { inst.vertical_icon }].into_iter().flatten()
+            };
+            let mut listed: Vec<usize> = instances.into_iter().flat_map(symbols).collect();
+            listed.sort_unstable();
+            listed.dedup();
+            listed
+        });
+        let all = if listed.is_some() { 0..0 } else { 0..symbols.len() };
+        let in_order = || listed.iter().flatten().copied().chain(all.clone());
+        if !along_line {
+            items.reserve(in_order().filter(|&si| owner[si] != 0).count());
+        }
         // `updateLineLabels`: in symbol order, a horizontal label too steep for its line hands
         // over to the vertical one that follows it.
-        let mut line_positions: Vec<Option<Vec<(P, f64)>>> = vec![None; if along_line { symbols.len() } else { 0 }];
         if along_line {
+            line_positions.clear();
+            line_positions.resize(symbols.len(), None);
             let mut use_vertical = false;
             let rotate_to_line = res.text_rotation_alignment == "map";
             // Cull anchors against the placement view, even when the framebuffer
             // omits its margin. A long label can still reach into the output.
             let buf = 256.0 / t.pixel_ratio + placement_margin;
-            for (si, sym) in symbols.iter().enumerate() {
+            for si in in_order() {
+                let sym = &symbols[si];
                 let visible = owner[si] != 0;
                 if !visible || (sym.writing_mode == WritingMode::Vertical && !use_vertical) {
                     continue;
@@ -425,7 +599,7 @@ fn collect_pass_items(
             }
         }
         let sorted = bucket.sort_features_by_y.then(|| super::placement::sorted_symbol_indexes(bucket, map_angle));
-        let natural = if sorted.is_some() { 0..0 } else { 0..symbols.len() };
+        let natural = sorted.is_none().then(in_order).into_iter().flatten();
         let ordered = sorted.iter().flat_map(|order| order.iter()).flat_map(|&ii| {
             let inst = &bucket.instances[ii];
             let indices = if is_text {
@@ -465,9 +639,9 @@ fn collect_pass_items(
                     symbol_rotation = map_aligned_angle;
                 }
                 let shift_source = if is_text {
-                    has_variable.then_some(placement.variable.as_ref())
+                    has_variable.then_some(placement.variable.as_deref())
                 } else if update_text_fit_icon {
-                    Some(placement.variable.as_ref())
+                    Some(placement.variable.as_deref())
                 } else {
                     None
                 };
@@ -492,7 +666,7 @@ fn collect_pass_items(
                                 .map_or(sym.size, |&s| bucket.text[s].size),
                         ) * persp
                             / ONE_EM;
-                        let (h, vv) = shaping::anchor_alignment(&v.anchor);
+                        let (h, vv) = shaping::anchor_alignment(v.anchor);
                         let shift = [
                             (-(h - 0.5) * v.width / v.text_box_scale + v.text_offset[0]) * render_size,
                             (-(vv - 0.5) * v.height / v.text_box_scale + v.text_offset[1]) * render_size,
@@ -525,7 +699,7 @@ fn collect_pass_items(
                     Positions::Uniform(point, glyph_angle)
                 }
             };
-            let sort_key = bucket.features[sym.feature].sort_key.unwrap_or(0.0);
+            let sort_key = bucket.features[sym.feature].sort_key().unwrap_or(0.0);
             if has_sort_key && bucket.can_overlap {
                 sort_by_key = true;
             }
@@ -562,7 +736,12 @@ fn capture_scene_labels(
 ) {
     let t = ctx.transform;
     let has_variable = !res.text_along_line()
-        && ["text-variable-anchor", "text-variable-anchor-offset"].iter().any(|k| layer.layout_properties().is_set(*k));
+        && [
+            crate::expression::style::Layout::TextVariableAnchor,
+            crate::expression::style::Layout::TextVariableAnchorOffset,
+        ]
+        .iter()
+        .any(|&k| layer.layout_properties().is_set(k));
     let label_layout = |bucket: &SymbolBucket, fi: usize| {
         use crate::expression::style::Layout;
         // Placement already shifted variable anchors and positioned line glyphs.
@@ -660,7 +839,7 @@ fn capture_scene_labels(
                 label_layout(bucket, fi),
                 crate::scene::rgba8(fill),
                 halo,
-                feature.sort_key.unwrap_or(0.0),
+                feature.sort_key().unwrap_or(0.0),
             );
         }
     }
@@ -683,10 +862,9 @@ fn draw_pass(
     let rotation_alignment = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
     let rotate_with_map = rotation_alignment == "map";
     let pitch_with_map = if is_text { res.text_pitch_alignment == "map" } else { res.icon_pitch_alignment == "map" };
-    let lay_now = |n: crate::expression::style::Layout| layer.layout(n).evaluate(&ctx.eval_context(t.zoom));
     let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
     let (items, sort_by_key) =
-        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, None);
+        collect_pass_items(layer, ctx, placement_margin, res, buckets, placements, order, is_text, Which::All);
 
     #[cfg(feature = "scene-capture")]
     if is_text && let Some(scene) = scene {
@@ -707,19 +885,7 @@ fn draw_pass(
     let lookup = |name: &str| names.contains(name);
     let env = ctx.eval_environment(t.zoom).with_image_lookup(&lookup);
     let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
-    let halo_const = pass.halo_const;
-    let letter_spacing =
-        if is_text && layer.layout(crate::expression::style::Layout::TextLetterSpacing).is_feature_constant() {
-            num(&lay_now(crate::expression::style::Layout::TextLetterSpacing))
-        } else {
-            0.0
-        };
-    let glyph_overlap = letter_spacing * ONE_EM < 0.0 || halo_const.unwrap_or(f64::INFINITY) > 1.0;
-    let icon_size_const = if layer.layout(crate::expression::style::Layout::IconSize).is_feature_constant() {
-        num(&lay_now(crate::expression::style::Layout::IconSize))
-    } else {
-        0.0
-    };
+    let style = PassStyle::new(layer, ctx, is_text, pitch_with_map, pass.halo_const);
 
     // GL projects CSS coordinates into the integer drawing buffer. At
     // fractional DPR the effective x and y scales can differ. Keep the
@@ -728,50 +894,22 @@ fn draw_pass(
 
     // For animated symbols, find blocks touched by both directions
     // before shading. Most quads can still use the normal SIMD path.
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(simd)]
     let k = crate::render::x4::K::new();
     loop {
         let survey = fades.as_ref().is_some_and(|f| f.survey);
         // Each tile is drawn (halo pass, then fill pass) before the next; with sort keys the
         // segments of all tiles interleave.
-        let mut i = 0;
-        while i < items.len() {
-            let mut j = i + 1;
-            while j < items.len() && items[j].bucket == items[i].bucket && !sort_by_key {
-                j += 1;
-            }
-            if sort_by_key {
-                while j < items.len() && items[j].bucket == items[i].bucket && items[j].sort_key == items[i].sort_key {
-                    j += 1;
-                }
-            }
-            let bucket = &buckets[items[i].bucket];
-            let is_sdf = is_text || bucket.sdf_icons;
-            let has_halo = is_sdf && halo_const.unwrap_or(1.0) != 0.0;
-            let icon_linear = is_sdf || icon_size_const != 1.0 || bucket.icons_need_linear || pitch_with_map;
-            let size_data = if is_text { &bucket.text_size } else { &bucket.icon_size };
-            // Glyphs are always LINEAR; images inside text only when transformed or sized by zoom.
-            let zoom_sized =
-                matches!(size_data, super::layout::SizeData::Camera { .. } | super::layout::SizeData::Composite { .. });
-            let filter = if is_text {
-                if pitch_with_map || zoom_sized { Filter::Linear } else { Filter::Nearest }
-            } else if icon_linear {
-                Filter::Linear
-            } else {
-                Filter::Nearest
-            };
-
-            let mode = Mode { halo: has_halo, plain: true, is_text, filter };
-            for m in mode.passes(glyph_overlap || bucket.has_cursive_text) {
+        for group in Item::groups(&items, sort_by_key) {
+            let bucket = &buckets[group[0].bucket];
+            for m in style.modes(bucket) {
                 // The pass fixes paint, gamma and mode. Scale and fade opacity
                 // can still vary between adjacent symbols.
                 let mut fixed_params = None;
-                for item in &items[i..j] {
+                for item in group {
                     if survey && (item.opacity <= 0. || item.opacity >= 1.) {
                         continue;
                     }
-                    let symbols = if is_text { &bucket.text } else { &bucket.icon };
-                    let sym = &symbols[item.symbol];
                     draw_symbol(
                         target,
                         fades.as_mut(),
@@ -779,25 +917,62 @@ fn draw_pass(
                         &mut fixed_params,
                         ctx,
                         bucket,
-                        sym,
                         item,
-                        size_data,
                         rotate_with_map,
                         pitch_with_map,
                         is_offset,
                         screen_scale,
                         &m,
-                        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                        #[cfg(simd)]
                         &k,
                     );
                 }
             }
-            i = j;
         }
         match &mut fades {
             Some(f) if f.survey => f.finish_survey(),
             _ => break,
         }
+    }
+}
+
+/// What decides how the buckets of a pass are drawn.
+struct PassStyle {
+    is_text: bool,
+    pitch_with_map: bool,
+    halo_const: Option<f64>,
+    glyph_overlap: bool,
+    icon_size_const: f64,
+}
+
+impl PassStyle {
+    fn new(layer: &Layer, ctx: &Ctx, is_text: bool, pitch_with_map: bool, halo_const: Option<f64>) -> Self {
+        use crate::expression::style::Layout as K;
+        let constant = |n: K| {
+            let value = layer.layout(n);
+            if value.is_feature_constant() { num(&value.evaluate(&ctx.eval_context(ctx.transform.zoom))) } else { 0.0 }
+        };
+        let letter_spacing = if is_text { constant(K::TextLetterSpacing) } else { 0.0 };
+        let glyph_overlap = letter_spacing * ONE_EM < 0.0 || halo_const.unwrap_or(f64::INFINITY) > 1.0;
+        Self { is_text, pitch_with_map, halo_const, glyph_overlap, icon_size_const: constant(K::IconSize) }
+    }
+
+    fn modes(&self, bucket: &SymbolBucket) -> impl Iterator<Item = Mode> + use<> {
+        let is_text = self.is_text;
+        let is_sdf = is_text || bucket.sdf_icons;
+        let halo = is_sdf && self.halo_const.unwrap_or(1.0) != 0.0;
+        // Glyphs are always LINEAR; images inside text only when transformed or sized by zoom.
+        let linear = self.pitch_with_map
+            || if is_text {
+                matches!(
+                    bucket.text_size,
+                    super::layout::SizeData::Camera { .. } | super::layout::SizeData::Composite { .. }
+                )
+            } else {
+                is_sdf || self.icon_size_const != 1.0 || bucket.icons_need_linear
+            };
+        let filter = if linear { Filter::Linear } else { Filter::Nearest };
+        Mode { halo, plain: true, is_text, filter }.passes(self.glyph_overlap || bucket.has_cursive_text)
     }
 }
 
@@ -921,6 +1096,22 @@ impl Paint {
     }
 }
 
+/// Default SDF edge gamma for icons (matching GL JS).
+pub(super) const ICON_EDGE_GAMMA: f32 = 0.105;
+
+/// Base SDF antialiasing width in device pixels for a text or icon pass.
+#[inline]
+pub(super) fn sdf_gamma_base(ctx: &Ctx, is_text: bool) -> f32 {
+    let edge = if is_text { ctx.text_quality.edge_gamma() } else { ICON_EDGE_GAMMA };
+    edge / ctx.transform.pixel_ratio as f32
+}
+
+/// Convert `SizeData::shader_size` to the quad scale factor (glyphs are laid out at 24px).
+#[inline]
+pub(super) fn symbol_font_scale(size: f64, is_text: bool) -> f64 {
+    if is_text { size / 24.0 } else { size }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
@@ -929,19 +1120,16 @@ fn draw_symbol(
     fixed_params: &mut Option<([u32; 2], SdfParams)>,
     ctx: &Ctx,
     bucket: &SymbolBucket,
-    sym: &PlacedSymbol,
     item: &Item,
-    size_data: &super::layout::SizeData,
     rotate_with_map: bool,
     pitch_with_map: bool,
     is_offset: bool,
     screen_scale: P,
     m: &Mode,
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))] k: &crate::render::x4::K,
+    #[cfg(simd)] k: &crate::render::x4::K,
 ) {
     let t = ctx.transform;
-    let dpr = t.pixel_ratio;
-    let mut size = size_data.shader_size(t.zoom, sym.size) as f32 as f64;
+    let (sym, mut size) = item.symbol_and_size(bucket, m.is_text, t.zoom);
     let globe_warp = t.warp().filter(|w| w.is_globe());
     let to_world = ctx.tile_to_world(&bucket.tile);
     if !is_offset && let Some(warp) = globe_warp {
@@ -950,16 +1138,12 @@ fn draw_symbol(
         let distance_ratio = if pitch_with_map { 1.0 / dr.max(1e-6) } else { dr };
         size *= (0.5 + 0.5 * distance_ratio).clamp(0.0, 4.0);
     }
-    let font_scale = if m.is_text { size / 24.0 } else { size };
-    let edge = if m.is_text { ctx.text_quality.edge_gamma() } else { 0.105 };
+    let font_scale = symbol_font_scale(size, m.is_text);
     // The globe shader scales this width by each pixel's depth.
-    let gamma_base = edge / dpr as f32;
+    let gamma_base = sdf_gamma_base(ctx, m.is_text);
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
-    let uniform_sincos = match item.positions {
-        Positions::Uniform(_, ga) => Some((ga + item.symbol_rotation).sin_cos()),
-        _ => None,
-    };
+    let uniform_sincos = item.uniform_sincos();
     // All the quads of a point label share a tile anchor and rotation.
     // Along a line, the anchor and angle are specific to each glyph.
     let pitched = |warp: &crate::reproject::Warp, anchor: P, angle: f64, to_tile: f64| {
@@ -986,9 +1170,8 @@ fn draw_symbol(
         None
     };
     let mut paint_cache: Option<(usize, Paint, SdfParams)> = None;
-    let patches = bucket.quads.patches(sym.quads);
-    for (qi, q) in bucket.quads(sym).iter().enumerate() {
-        let Some((pos, glyph_angle)) = item.positions.get(qi) else { continue };
+    for placed in item.quads(bucket, sym) {
+        let q = placed.quad;
         let (paint, params) = if let Some((paint, params)) = &shared {
             (paint, *params)
         } else {
@@ -1006,43 +1189,27 @@ fn draw_symbol(
         if paint.opacity < 0.1 || item.opacity == 0. {
             continue;
         }
-        let patch = patches.map_or_else(|| IconPatch::full(&q.tex), |p| p[qi]);
-        let mfs = [patch.min_font_scale[0] as f64 * (1.0 / 256.0), patch.min_font_scale[1] as f64 * (1.0 / 256.0)];
-        let scale = [mfs[0].max(font_scale), mfs[1].max(font_scale)];
-        let (tl, br) = (patch.pixel_offset_tl, patch.pixel_offset_br);
         let mut inverse_depth = [1.0f32; 4];
         let pts = if let Some(warp) = globe_pitched {
-            let (anchor_tile, proj_scale, (sin, cos)) = uniform_pitched.unwrap_or_else(|| {
+            let (anchor_tile, proj_scale, rotation) = uniform_pitched.unwrap_or_else(|| {
                 let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
-                pitched(warp, pos.map(|x| x * to_tile), glyph_angle, to_tile)
+                pitched(warp, placed.pos.map(|x| x * to_tile), placed.angle, to_tile)
             });
-            let mut corner = |i: usize, px: [i16; 2]| {
-                let o = q.corners[i];
-                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
-                let v =
-                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
-                let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
+            let offsets = placed.offsets(font_scale, rotation);
+            let pts: [P; 4] = std::array::from_fn(|i| {
+                let r = offsets[i];
                 let world = to_world([anchor_tile[0] + r[0] * proj_scale, anchor_tile[1] + r[1] * proj_scale]);
                 let (screen, scale) = warp.globe_symbol_vertex(world.map(|s| s / t.world_size));
                 inverse_depth[i] = scale;
                 screen
-            };
-            let pts = [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)];
+            });
             if pts.iter().any(|p| !(p[0].is_finite() && p[1].is_finite())) {
                 continue;
             }
             pts
         } else {
-            let (sin, cos) = uniform_sincos.unwrap_or_else(|| (glyph_angle + item.symbol_rotation).sin_cos());
-            let corner = |i: usize, px: [i16; 2]| {
-                let o = q.corners[i];
-                let off = [o[0] as f64 * (1.0 / 32.0), o[1] as f64 * (1.0 / 32.0)];
-                let v =
-                    [off[0] * scale[0] + px[0] as f64 * (1.0 / 16.0), off[1] * scale[1] + px[1] as f64 * (1.0 / 16.0)];
-                let r = [v[0] * cos - v[1] * sin, v[0] * sin + v[1] * cos];
-                [(pos[0] + r[0]) * screen_scale[0], (pos[1] + r[1]) * screen_scale[1]]
-            };
-            [corner(0, tl), corner(1, [br[0], tl[1]]), corner(2, [tl[0], br[1]]), corner(3, br)]
+            let rotation = uniform_sincos.unwrap_or_else(|| (placed.angle + item.symbol_rotation).sin_cos());
+            placed.screen_corners(font_scale, rotation, screen_scale)
         };
         let crossfade = if let Some(f) = fades.as_deref_mut() {
             let overlap = item.opacity < 1. && f.visit(pts, target.clip, item.outgoing);
@@ -1053,7 +1220,16 @@ fn draw_symbol(
         } else {
             false
         };
-        let rect = patch.rect;
+        let rect = placed.texture_patch().rect;
+        // Fast direct blit for axis-aligned non-SDF color icons (no triangle split, hoisted UV).
+        if !crossfade
+            && globe_pitched.is_none()
+            && let Tex::Image(img) = &q.tex
+            && !img.sdf
+            && icon::draw_axis_aligned_icon(target, img, &pts, rect, m.filter, paint.opacity * item.opacity)
+        {
+            continue;
+        }
         // Fast direct quad path for non-globe-pitched SDF glyphs (no triangle split, 0..255 domain).
         // Quads overlapping a counter-fading symbol fall through to the layered crossfade path below.
         if !crossfade
@@ -1075,7 +1251,7 @@ fn draw_symbol(
                     rect,
                     params,
                     m,
-                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    #[cfg(simd)]
                     k,
                 );
                 continue;
@@ -1101,6 +1277,53 @@ fn draw_symbol(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn glyph_quad() -> Quad {
+        let glyph = super::super::glyphs::Glyph {
+            bitmap: vec![],
+            bw: 0,
+            bh: 0,
+            metrics: Default::default(),
+            double: false,
+            reserved: false,
+        };
+        Quad {
+            corners: [[-32, -64], [32, -64], [-32, 64], [32, 64]],
+            tex: Tex::Glyph(Rc::new(glyph)),
+            glyph_offset_x: 0.,
+            section: 0,
+        }
+    }
+
+    #[test]
+    fn ordinary_glyph_matches_a_full_patch_for_each_quantized_corner() {
+        let mut quad = glyph_quad();
+        quad.corners = [[-39, -52], [29, -67], [-30, 68], [37, 54]];
+        let full = IconPatch::full(&quad.tex);
+        let glyph = PositionedQuad { quad: &quad, patch: None, pos: [10., 20.], angle: 0. };
+        let patched = PositionedQuad { patch: Some(&full), ..glyph };
+        for rotation in [(0., 1.), 0.7_f64.sin_cos()] {
+            assert_eq!(
+                glyph.screen_corners(0.625, rotation, [1.5, 2.]),
+                patched.screen_corners(0.625, rotation, [1.5, 2.])
+            );
+        }
+    }
+
+    #[test]
+    fn rotated_patch_preserves_fixed_offsets_and_per_axis_minimum_scale() {
+        let quad = glyph_quad();
+        let patch = IconPatch {
+            pixel_offset_tl: [-8, -16],
+            pixel_offset_br: [24, 32],
+            min_font_scale: [512, 128],
+            ..IconPatch::full(&quad.tex)
+        };
+        let placed = PositionedQuad { quad: &quad, patch: Some(&patch), pos: [10., 20.], angle: 0. };
+        // At scale 1 the horizontal minimum doubles the width. Then rotate 90 degrees
+        // and account for the two different pixel scales of a fractional-DPR buffer.
+        assert_eq!(placed.screen_corners(1., (1., 0.), [1.5, 2.]), [[19.5, 35.], [19.5, 47.], [9., 35.], [9., 47.]]);
+    }
 
     #[test]
     fn only_overlapping_text_splits_the_halo_pass() {

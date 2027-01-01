@@ -1,10 +1,10 @@
-// Renderers share one WASM instance per module. A renderer with ttlMs 0 frees its WASM renderer
+// Renderers share one WASM instance per module and memory limit. A renderer with ttlMs 0 frees its WASM renderer
 // after each render, so serving many requests (e.g. a Cloudflare Workers isolate creating a
 // renderer per request) reuses the same memory instead of growing it.
 // Run: node tests/shared-instance.ts (after pnpm build:wasm)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { MapRenderer, type StyleSpecification } from '../src/index.ts';
+import { createMapSession, MapRenderer, type StyleSpecification } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 const features = Array.from({ length: 2000 }, (_, i) => {
@@ -46,6 +46,42 @@ assert.equal(memory(compiled), memory(first));
 assert.deepEqual((await compiled.renderView(view)).data, expected);
 assert.deepEqual((await (await MapRenderer.init(style, options)).renderView(view)).data, expected);
 
+// Memory belongs to the instance. Requests on the same page boundary can
+// reuse the same memory, but a smaller limit must never inherit a larger heap.
+{
+  const blank = { version: 8 as const, sources: {}, layers: [] };
+  const start = (memoryLimit?: number, ttlMs = 0) => MapRenderer.init(blank, { wasm, memoryLimit, cache: { ttlMs } });
+  const [small, rounded, larger, dedicated] = await Promise.all([
+    start(16 << 20), start((16 << 20) + 65535), start(96 << 20), start(16 << 20, Infinity),
+  ]);
+  assert.equal(memory(small), memory(rounded));
+  assert.notEqual(memory(small), memory(larger));
+  assert.notEqual(memory(small), memory(dedicated));
+  assert.equal(memory(first), memory(await start(128 << 20)));
+  const heap = memory(small);
+  const remaining = ((16 << 20) - heap.buffer.byteLength) / 65536;
+  assert.throws(() => heap.grow(remaining + 1), RangeError);
+  const tiny = { ...view, width: 16, height: 16 };
+  const original = await dedicated.renderView(tiny);
+  await assert.rejects(dedicated.renderView({ ...view, width: 2048, height: 2048 }), /memory budget/);
+  assert.deepEqual((await dedicated.renderView(tiny)).data, original.data);
+  for (const bad of [0, -1, NaN, Infinity, (8 << 20) - 1, 2 ** 31 + 1, (16 << 20) + 0.5]) {
+    await assert.rejects(start(bad), /memoryLimit/);
+  }
+  for (const bytes of [8 << 20, 2 ** 31]) {
+    const map = await start(bytes);
+    assert.equal((await map.renderView(tiny)).data.length, 1024);
+    map.dispose();
+  }
+  const session = createMapSession({ wasm, memoryLimit: 16 << 20 });
+  await session.submit({ style: blank, view: { ...view, width: 2048, height: 2048 } });
+  await assert.rejects(session.render(), /memory budget/);
+  await session.submit({ style: blank, view: tiny });
+  assert.deepEqual((await session.render())?.image.data, original.data);
+  session.dispose();
+  for (const map of [small, rounded, larger, dedicated]) map.dispose();
+}
+
 // Observe actual handle lifetimes on an isolated module, including a trap
 // during rendering. Restore the global API before leaving the test.
 const module = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -54,11 +90,12 @@ const allocated: number[] = [];
 const freed: number[] = [];
 let trap = false;
 let encodeTrap = false;
+let directEncodes = 0;
 let creationTrap = false;
 let instances = 0;
 try {
-  WebAssembly.instantiate = (async (m: WebAssembly.Module) => {
-    const { exports } = await instantiate(m);
+  WebAssembly.instantiate = (async (m: WebAssembly.Module, imports?: WebAssembly.Imports) => {
+    const { exports } = await instantiate(m, imports);
     instances++;
     const api = exports as Record<string, (...args: number[]) => number>;
     return { exports: {
@@ -82,6 +119,7 @@ try {
         return api.renderer_render(...args);
       },
       encode_png(...args: number[]) {
+        if (args[0] === api.out_ptr() && args[1] === api.out_len()) directEncodes++;
         if (encodeTrap) throw new WebAssembly.RuntimeError('simulated encode trap');
         return api.encode_png(...args);
       },
@@ -94,18 +132,26 @@ try {
   const shared = { wasm: module, cache: { ttlMs: 0, reuseStyle: true } };
   const small = { ...view, width: 8, height: 8 };
   const red = await MapRenderer.init(background('red'), shared);
+  const editable = await red.renderView(small);
+  const png = await red.renderEncoded(small, 'png');
+  assert.equal(directEncodes, 1, 'encode directly from the Wasm output before releasing it');
+  assert.deepEqual(png, await editable.toPng());
+  editable.data.fill(0);
+  assert.notDeepEqual(png, await editable.toPng(), 'the editable path still reads caller changes');
   const image = await red.renderView(small);
   const draw = async (color: string) => (await MapRenderer.init(background(color), shared)).renderView(small);
   assert.deepEqual((await draw('red')).data, image.data);
   assert.deepEqual(allocated, [1], 'identical JSON shares the compiled style');
   assert.notDeepEqual((await draw('blue')).data, image.data);
+  const firstBlue = allocated.at(-1)!;
   await draw('green');
   await draw('yellow');
   await red.renderView(small);
   await draw('black');
-  assert.deepEqual(freed, [2], 'hit refreshes the LRU order');
+  assert.deepEqual(freed, [firstBlue], 'hit refreshes the LRU order');
   await draw('blue');
-  assert.deepEqual(allocated, [1, 2, 3, 4, 5, 6], 'evicted styles recompile');
+  assert.equal(allocated.length, 6, 'evicted styles recompile');
+  assert.equal(new Set(allocated).size, 6, 'compiled style handles are never recycled');
   const optOut = await MapRenderer.init(background('white'), { wasm: module, cache: { ttlMs: 0, reuseStyle: false } });
   await optOut.renderView(small);
   assert.equal(allocated.length, 6);
@@ -183,6 +229,27 @@ try {
   assert.equal(freed.length, freeCount, 'a trapped allocator must not free temporary handles');
   assert.deepEqual((await draw('red')).data, image.data);
   assert.equal(instances, 4);
+
+  const direct = await MapRenderer.init(background('red'), shared);
+  encodeTrap = true;
+  await assert.rejects(direct.renderEncoded(small, 'png'), WebAssembly.RuntimeError);
+  encodeTrap = false;
+  await assert.rejects(direct.renderView(small), /crashed/);
+  assert.deepEqual((await draw('red')).data, image.data);
+  assert.equal(instances, 5, 'a trap after releasing a zero-TTL renderer retires the instance');
+
+  // Only the instance that trapped should be replaced.
+  const limited = { ...shared, memoryLimit: 16 << 20 };
+  const other = await MapRenderer.init(background('red'), limited);
+  trap = true;
+  await assert.rejects(other.renderView(small), WebAssembly.RuntimeError);
+  trap = false;
+  assert.deepEqual((await draw('red')).data, image.data);
+  assert.equal(instances, 6, 'the default limit still uses its previous instance');
+  const fresh = await MapRenderer.init(background('red'), limited);
+  assert.notEqual(memory(fresh), memory(other));
+  assert.deepEqual((await fresh.renderView(small)).data, image.data);
+  assert.equal(instances, 7);
 } finally {
   WebAssembly.instantiate = instantiate;
 }

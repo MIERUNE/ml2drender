@@ -1,10 +1,11 @@
 //! One tile of a line layer: which ways of drawing it suits, thin strokes, and what lies off the clip.
 
 use super::atlas::DashEntry;
+use super::strip::VertexScratch;
 use super::style::{LinePaint, LineStyle, MIN_OPACITY};
 use super::tessellate::{MAX_OFFSET_MITER_LENGTH, P};
-use super::warped::WarpedTile;
-use super::{FeatureLines, LineBucket, LineGeom, TessellatedLines, VertexScratch, bounds_i16_overlap};
+use super::warped::{WarpedTile, edge_anchored_into};
+use super::{FeatureLines, LineBucket, LineGeom, TessellatedLines, bounds_i16_overlap};
 use crate::expression::{
     Value,
     style::{Layout, Paint},
@@ -12,9 +13,21 @@ use crate::expression::{
 use crate::render::line_segment::{self, DashPaint, PathPainter, ThinLayout, TileAffine};
 use crate::render::raster::{Mask, Target};
 use crate::render::{
-    BucketFeature, EXTENT, PaintPadHint, PaintScan, TileClipInv, TileFeatures, TileScreenQuad, color,
-    line_paint_pad_px, num,
+    BEND_PX, BucketFeature, EXTENT, PaintPadHint, PaintScan, SMOOTH_BUFFER, TileClipInv, TileFeatures, TileScreenQuad,
+    color, line_paint_pad_px, num,
 };
+
+#[inline]
+fn bounds_i16_in_smooth(b: [i16; 4]) -> bool {
+    const LO: i16 = -(SMOOTH_BUFFER as i16);
+    const HI: i16 = (EXTENT + SMOOTH_BUFFER) as i16;
+    b[0] >= LO && b[1] >= LO && b[2] <= HI && b[3] <= HI
+}
+
+#[inline]
+fn bounds_i16_culled(b: [i16; 4], area: [f32; 4], smooth_only: bool) -> bool {
+    !bounds_i16_overlap(b, area) && (!smooth_only || bounds_i16_in_smooth(b))
+}
 
 /// Buffers reused across the features of one layer.
 #[derive(Default)]
@@ -39,7 +52,7 @@ pub(super) struct LineTile<'a> {
     clip_inv: Option<TileClipInv>,
     /// Thin strokes are drawn with `affine` in flat Mercator and with `warped` if `thin_warp`.
     pub(super) affine: Option<TileAffine>,
-    thin_warp: bool,
+    pub(super) thin_warp: bool,
     /// The paint, dash and layout of every feature, if they all have the same.
     pub(super) shared: Option<LinePaint>,
     pub(super) dash: Option<Option<usize>>,
@@ -75,15 +88,25 @@ impl<'a> LineTile<'a> {
             let w = to_world(p);
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
         };
+        let quad = if smooth { ctx.tile_screen_quad(tile) } else { None };
+        let clip_inv = if ctx.transform.warp().is_none() {
+            TileClipInv::new(&to_screen, clip)
+        } else if let Some(q) = quad {
+            let overzoom = 2f64.powf((ctx.transform.zoom - tile.overscaled_z as f64).max(0.0));
+            let extra = (overzoom * BEND_PX + tr[0].hypot(tr[1])) * style.dpr;
+            TileClipInv::from_quad(q, clip, extra)
+        } else {
+            None
+        };
         Self {
             tf,
             clip,
             mask,
             tr,
             smooth,
-            quad: if smooth { ctx.tile_screen_quad(tile) } else { None },
+            quad,
             warped: projected.map(|warp| WarpedTile::new(warp, tile)),
-            clip_inv: if ctx.transform.warp().is_none() { TileClipInv::new(&to_screen, clip) } else { None },
+            clip_inv,
             affine: style.can_thin_flat.then(|| {
                 let [s0, s1] = [[0.0, 0.0], [EXTENT, 0.0]].map(to_screen);
                 TileAffine::new(s0, [(s1[0] - s0[0]) / EXTENT, (s1[1] - s0[1]) / EXTENT])
@@ -97,10 +120,26 @@ impl<'a> LineTile<'a> {
     }
 
     /// Whether a new bucket is likely to be drawn without tessellating it.
-    pub(super) fn prefers_raw(&self) -> bool {
-        self.dash == Some(None)
-            && self.thin_layout.is_some_and(|l| l.is_eligible())
-            && (self.shared.is_none() || self.painter.is_some())
+    pub(super) fn prefers_raw(&self, style: &LineStyle) -> bool {
+        if self.dash == Some(None) {
+            return self.thin_layout.is_some_and(|l| l.is_eligible())
+                && (self.shared.is_none() || self.painter.is_some());
+        }
+        self.thin_warp
+            && self.quad.is_some()
+            && self.thin_layout.is_some_and(|l| l.is_eligible() && l.cap != line_segment::Cap::Square)
+            && self.shared.is_none_or(|v| {
+                v.width * style.dpr <= 3.0
+                    && style.thin_painter(v, self.thin_layout.unwrap(), false, &self.tf.tile, self.clip).is_some()
+            })
+    }
+
+    /// The layout of a feature whose stroke can be drawn from its centre line if it is thin.
+    pub(super) fn feature_layout(&self, style: &LineStyle, f: &BucketFeature) -> Option<ThinLayout> {
+        if self.affine.is_none() && !self.thin_warp {
+            return None;
+        }
+        Some(self.thin_layout.unwrap_or_else(|| style.thin_layout(Some(f), &self.tf.tile)))
     }
 
     /// Draw all features with the painter they share.
@@ -112,11 +151,12 @@ impl<'a> LineTile<'a> {
         bucket: &LineBucket,
         scratch: &mut LineScratch,
     ) {
+        let smooth_only = self.clip_inv.as_ref().is_some_and(TileClipInv::smooth_only);
         let area = self.shared.and_then(|v| {
             let pad = v.width * 0.5 + v.blur + v.offset.abs() * MAX_OFFSET_MITER_LENGTH;
             self.clip_inv.as_ref()?.padded(pad * dpr + 2.5)
         });
-        if area.is_some_and(|area| bucket.outside(area)) {
+        if !smooth_only && area.is_some_and(|area| bucket.outside(area)) {
             return;
         }
         let geom = &*bucket.geom.borrow();
@@ -126,14 +166,34 @@ impl<'a> LineTile<'a> {
             && let (Some(quad), LineGeom::Raw(raw)) = (self.quad, geom)
         {
             let fits = |&&fl: &&FeatureLines| {
-                let paths = raw.paths(fl, &mut scratch.unpacked);
-                painter.draw_quad_raw_feature(target, self.mask, quad, paths, fl.is_polygon(), &mut scratch.segments)
+                if area.is_some_and(|area| bounds_i16_culled(fl.bounds, area, smooth_only)) {
+                    return true;
+                }
+                let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
+                self.draw_quad_paths(
+                    painter,
+                    target,
+                    quad,
+                    paths,
+                    fl.is_polygon(),
+                    None,
+                    &mut scratch.segments,
+                    &mut scratch.vertices,
+                )
             };
             from = raw.lines.iter().take_while(fits).count();
         }
-        for (i, fl) in geom.lines().iter().enumerate().skip(from) {
-            if area.is_none_or(|area| bounds_i16_overlap(fl.bounds, area)) {
-                self.draw_thin(painter, target, geom, i, scratch);
+        if smooth_only {
+            for (i, fl) in geom.lines().iter().enumerate().skip(from) {
+                if !area.is_some_and(|area| bounds_i16_culled(fl.bounds, area, true)) {
+                    self.draw_thin(painter, target, geom, i, scratch);
+                }
+            }
+        } else {
+            for (i, fl) in geom.lines().iter().enumerate().skip(from) {
+                if area.is_none_or(|area| bounds_i16_overlap(fl.bounds, area)) {
+                    self.draw_thin(painter, target, geom, i, scratch);
+                }
             }
         }
     }
@@ -150,19 +210,142 @@ impl<'a> LineTile<'a> {
     ) -> Option<usize> {
         let geom = &*bucket.geom.borrow();
         let (Some(layout), LineGeom::Raw(raw)) = (self.thin_layout, geom) else { return Some(0) };
+        let style = paints.style;
+        // Cache constant painter for shared paint + constant dasharray.
+        let shared_dash_painter = self
+            .thin_warp
+            .then_some(())
+            .filter(|_| self.quad.is_some() && layout.cap != line_segment::Cap::Square)
+            .and_then(|_| self.shared.zip(self.dash.flatten()))
+            .filter(|&(v, _)| v.width * style.dpr <= 3.0)
+            .and_then(|(v, di)| Some((style.thin_painter(v, layout, false, &self.tf.tile, self.clip)?, di)));
         for (i, &fl) in raw.lines.iter().enumerate() {
             let f = &bucket.features[fl.feature_index()];
             let Some(values) = paints.visible(fl, f) else { continue };
-            let style = paints.style;
             let dash = self.dash.unwrap_or_else(|| style.dash(dashes, Some(f), &self.tf.tile));
-            let painter = match dash {
-                None => style.thin_painter(values, layout, true, &self.tf.tile, self.clip),
-                Some(_) => None,
-            };
-            let Some(painter) = painter else { return Some(i) };
-            self.draw_thin(&painter, target, geom, i, scratch);
+            match dash {
+                None => {
+                    let Some(painter) = style.thin_painter(values, layout, true, &self.tf.tile, self.clip) else {
+                        return Some(i);
+                    };
+                    self.draw_thin(&painter, target, geom, i, scratch);
+                }
+                Some(di) => {
+                    let Some(quad) = self.quad.filter(|_| self.thin_warp && layout.cap != line_segment::Cap::Square)
+                    else {
+                        return Some(i);
+                    };
+                    if values.width * style.dpr > 3.0 {
+                        return Some(i);
+                    }
+                    let texture = dashes[di].texture();
+                    if texture.length <= 0.0 {
+                        continue;
+                    }
+                    let width = style.dash_width(f, &self.tf.tile, values.width);
+                    let dash = style.projected_dash(texture, width);
+                    let local_painter;
+                    let painter = match &shared_dash_painter {
+                        Some((p, _)) => p,
+                        None => {
+                            let Some(p) = style.thin_painter(values, layout, false, &self.tf.tile, self.clip) else {
+                                return Some(i);
+                            };
+                            local_painter = p;
+                            &local_painter
+                        }
+                    };
+                    let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
+                    if !self.draw_quad_paths(
+                        painter,
+                        target,
+                        quad,
+                        paths,
+                        fl.is_polygon(),
+                        dash,
+                        &mut scratch.segments,
+                        &mut scratch.vertices,
+                    ) {
+                        return Some(i);
+                    }
+                }
+            }
         }
         None
+    }
+
+    /// Draw source points from either a raw bucket or a strip tessellated by a peer layer.
+    /// Check the entire feature before blending so a fallback never draws a path twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_quad_paths(
+        &self,
+        painter: &PathPainter,
+        target: &mut Target,
+        quad: TileScreenQuad,
+        paths: impl Iterator<Item = impl Iterator<Item = P>> + Clone,
+        is_polygon: bool,
+        dash: Option<DashPaint>,
+        segments: &mut line_segment::Scratch,
+        vertices: &mut VertexScratch,
+    ) -> bool {
+        let project = |p: P| {
+            let range = -SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER;
+            if !range.contains(&p[0]) || !range.contains(&p[1]) {
+                return None;
+            }
+            let sp = quad.eval(p);
+            (sp[0].is_finite() && sp[1].is_finite()).then_some(sp)
+        };
+        // Fallback restarts the entire feature. Validate later paths before emitting the first,
+        // whose points we can check as we fill scratch. A single path needs just one pass.
+        if paths.clone().skip(1).flatten().any(|p| project(p).is_none()) {
+            return false;
+        }
+        let inside = |p: P| (0.0..=EXTENT).contains(&p[0]) && (0.0..=EXTENT).contains(&p[1]);
+        for path in paths {
+            segments.clear_pts();
+            let Some(mut dash) = dash else {
+                for p in path {
+                    let Some(sp) = project(p) else { return false };
+                    segments.push_pt(sp);
+                }
+                painter.draw_path(target, self.mask, is_polygon, segments, None);
+                continue;
+            };
+            let points = &mut vertices.points;
+            points.clear();
+            let mut any_crossing = false;
+            for p in path {
+                let Some(sp) = project(p) else { return false };
+                let Some(&(prev_p, prev_s, prev_d)) = points.last() else {
+                    points.push((p, sp, 0.0));
+                    continue;
+                };
+                if prev_p == p {
+                    continue;
+                }
+                any_crossing |= inside(prev_p) != inside(p);
+                let step = ((sp[0] - prev_s[0]).powi(2) + (sp[1] - prev_s[1]).powi(2)).sqrt();
+                points.push((p, sp, prev_d + step));
+            }
+            if points.len() < 2 {
+                continue;
+            }
+            if any_crossing {
+                edge_anchored_into(points, &[0], dash.scale, &mut vertices.along, &mut vertices.along_anchors);
+                for (&(_, sp, _), &a) in points.iter().zip(&vertices.along) {
+                    segments.push_dash(sp, a);
+                }
+                // Edge anchoring has already converted the distances to dash periods.
+                dash.scale = 1.0;
+            } else {
+                for &(_, sp, d) in points.iter() {
+                    segments.push_dash(sp, d);
+                }
+            }
+            painter.draw_path(target, self.mask, is_polygon, segments, Some(dash));
+        }
+        true
     }
 
     /// Draw a thin solid feature.
@@ -205,15 +388,17 @@ impl<'a> LineTile<'a> {
         dash: Option<DashPaint>,
         segments: &mut line_segment::Scratch,
     ) {
-        for path in tess.slice(fl).paths() {
+        let slice = tess.slice(fl);
+        for range in slice.path_ranges() {
             segments.clear_pts();
             let mut previous = None;
-            for v in path {
+            for i in range {
+                let v = &slice.vertices[i];
                 // Dashes need the strip distances, including coincident restarts.
-                if dash.is_none() && !v.source_point {
+                if dash.is_none() && !v.source_point() {
                     continue;
                 }
-                let key = (v.pos, dash.map(|_| v.linesofar));
+                let key = (v.pos, dash.map(|_| slice.linesofar(i)));
                 if previous == Some(key) {
                     continue;
                 }
@@ -283,7 +468,8 @@ impl<'a> StrokeClip<'a> {
     }
 
     pub(super) fn skips_bucket(&self, bucket: &LineBucket) -> bool {
-        self.area.is_some_and(|area| bucket.outside(area))
+        let smooth_only = self.inv.is_some_and(TileClipInv::smooth_only);
+        !smooth_only && self.area.is_some_and(|area| bucket.outside(area))
     }
 
     /// How far a stroke reaches in device pixels.
@@ -296,7 +482,7 @@ impl<'a> StrokeClip<'a> {
             return false;
         }
         let (Some(inv), Some(miter)) = (self.inv, self.miter) else { return false };
-        inv.padded(self.pad(values, miter)).is_some_and(|area| !bounds_i16_overlap(fl.bounds, area))
+        inv.padded(self.pad(values, miter)).is_some_and(|area| bounds_i16_culled(fl.bounds, area, inv.smooth_only()))
     }
 
     /// `pad` for a later `PaintPadHint::Clip`, infinite if unknown.
@@ -343,7 +529,8 @@ impl<'t, 'a> FeaturePaints<'t, 'a> {
 
     /// The paint of a feature, or `None` if it leaves no pixels in the clip.
     pub(super) fn visible(&mut self, fl: FeatureLines, f: &BucketFeature) -> Option<LinePaint> {
-        if self.clip.area.is_some_and(|area| !bounds_i16_overlap(fl.bounds, area)) {
+        let smooth_only = self.clip.inv.is_some_and(TileClipInv::smooth_only);
+        if self.clip.area.is_some_and(|area| bounds_i16_culled(fl.bounds, area, smooth_only)) {
             return None;
         }
         let values = self.evaluate(f)?;

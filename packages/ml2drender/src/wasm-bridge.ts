@@ -5,10 +5,12 @@ import { constrainY, worldSize } from './camera.ts';
 import type { GlyphRequest, LocalGlyph } from './index.ts';
 import { type CacheExports, Styles } from './shared-cache.ts';
 import {
-  brokenInstances, check, decoder, encoder, type MemoryExports, numericOutput, outputText, withBytes, withOutput, withText,
+  brokenInstances, check, createWasmMemory, decoder, encoder, type MemoryExports, numericOutput, outputText, withBytes, withOutput, withText,
 } from './wasm-memory.ts';
+import { markWordStarts } from './words.ts';
 
 export interface WasmExports extends CacheExports, MemoryExports {
+  init_memory_limit?(bytes: number): number;
   out_update?(): number;
   style_compile(ptr: number, len: number): number;
   validate_overlay(ptr: number, len: number): number;
@@ -18,9 +20,9 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
   renderer_new_checked?: WasmExports['renderer_new'];
-  renderer_set_view(handle: number, ...view: ViewArgs): void;
+  renderer_set_view(handle: number, ...view: ViewArgs): number | void;
   renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
-    pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): void;
+    pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): number | void;
   renderer_screen_camera(handle: number): number;
   renderer_screen_center?(handle: number): number;
   renderer_enable_feature_queries(handle: number): void;
@@ -38,6 +40,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_set_sprite_cache(handle: number, cache: number): void;
   renderer_set_external_glyphs?(handle: number, enabled: number): void;
   renderer_set_local_ideographs?(handle: number, enabled: number): void;
+  renderer_set_gl_js_line_breaks?(handle: number, enabled: number): void;
   renderer_local_glyph_needs?(handle: number): number;
   renderer_provide_local_glyphs?(handle: number, fontPtr: number, fontLen: number, dataPtr: number, dataLen: number): number;
   renderer_needs(handle: number): number;
@@ -58,7 +61,9 @@ export interface WasmExports extends CacheExports, MemoryExports {
     rgbaPtr: number, rgbaLen: number, width: number, height: number): void;
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
+  renderer_gpu_frame_ms?(handle: number, pitch: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
+  renderInterruptible?(flag: Int32Array, handle: number, oldest: number, nowMs: number, duration: number): number;
   renderer_attributions?(handle: number): number | void;
   renderer_take_failures?(handle: number): number;
   renderer_render(handle: number, oldest: number): number;
@@ -72,9 +77,11 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_export_tile(handle: number, oldest: number): number;
   encode_png(ptr: number, len: number, width: number, height: number): number;
   encode_webp(ptr: number, len: number, width: number, height: number): number;
+  encode_webp_lossy?(ptr: number, len: number, width: number, height: number, quality: number): number;
   encode_jpeg(ptr: number, len: number, width: number, height: number, quality: number): number;
   renderer_retained_rgba?(handle: number, width: number, height: number): number;
   renderer_free(handle: number): void;
+  renderer_free_keep_output?(handle: number): void;
   projection_new(ptr: number, len: number): number;
   projection_forward(handle: number, lng: number, lat: number): number;
   projection_inverse(handle: number, x: number, y: number): number;
@@ -115,7 +122,7 @@ export const MAX_RETRY_MS = 60_000;
 /** The bundled module, compiled once. */
 let bundled: Promise<WebAssembly.Module> | undefined;
 
-export async function loadWasm(module: WebAssembly.Module | undefined): Promise<WasmExports> {
+export async function loadWasm(module: WebAssembly.Module | undefined, limit: number): Promise<WasmExports> {
   if (!module) {
     // Vite bundles this asset for browsers. Workers supply their imported module and
     // never fetch or compile WASM at runtime. Fetched directly: `loadResource` serves the style.
@@ -137,8 +144,30 @@ export async function loadWasm(module: WebAssembly.Module | undefined): Promise<
     }
     module = await bundled;
   }
-  const instance = await WebAssembly.instantiate(module);
-  return instance.exports as unknown as WasmExports;
+  let flag: Int32Array | undefined;
+  const memory = limit ? createWasmMemory(module, limit) : undefined;
+  const instance = await WebAssembly.instantiate(module, {
+    env: memory ? { memory } : {},
+    ml2drender: {
+      interrupted: () => flag ? Atomics.load(flag, 0) : 0,
+      word_starts: (ptr: number, len: number) => markWordStarts(new Uint16Array(wasm.memory.buffer, ptr >>> 0, len)),
+    },
+  });
+  const wasm = instance.exports as unknown as WasmExports;
+  if (memory && (wasm.memory !== memory || !wasm.init_memory_limit?.(limit))) {
+    throw new Error('This WASM build could not initialize memoryLimit');
+  }
+  const render = instance.exports.renderer_render_interruptible;
+  if (typeof render !== 'function') return wasm;
+  return {
+    ...wasm,
+    renderInterruptible(current, ...args) {
+      // Only the synchronous call may observe this draw's flag. Other
+      // renderers can share the instance between calls.
+      flag = current;
+      try { return render(...args); } finally { flag = undefined; }
+    },
+  };
 }
 
 export function readGlyphNeeds(w: WasmExports, count: number): GlyphRequest[] {
@@ -257,23 +286,30 @@ export function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: 
 }
 
 /**
- * One WASM instance per module (the bundled one under `undefined`), shared by renderers that keep
+ * One WASM instance per module and memory limit, shared by renderers that keep
  * nothing between renders (`ttlMs` 0): memory freed by one render is reused by the next. (WASM memory never shrinks, and an instance per renderer holds its own until collected;
  * on Cloudflare Workers all of it counts towards the isolate's 128 MB.) A renderer that keeps
  * resources gets its own instance, which goes with it.
  */
-const instances = new Map<WebAssembly.Module | undefined, Promise<WasmExports>>();
+type InstanceMap = Map<number, Promise<WasmExports>>;
+const instances = new WeakMap<WebAssembly.Module, InstanceMap>();
+const bundledInstances: InstanceMap = new Map();
 // One handle per instance, including when callers discard zero-TTL renderers
 // without disposing them. The handle is used only in synchronous calls.
 export const projections = new WeakMap<WasmExports, { key: string; handle: number }>();
 
-export function sharedWasm(module: WebAssembly.Module | undefined): Promise<WasmExports> {
-  let instance = instances.get(module);
+export function sharedWasm(module: WebAssembly.Module | undefined, limit: number): Promise<WasmExports> {
+  let byLimit = module ? instances.get(module) : bundledInstances;
+  if (!byLimit) {
+    byLimit = new Map();
+    instances.set(module!, byLimit);
+  }
+  let instance = byLimit.get(limit);
   if (!instance) {
-    const loading = loadWasm(module);
-    instances.set(module, loading);
+    const loading = loadWasm(module, limit);
+    byLimit.set(limit, loading);
     // A failed load is retried by the next call.
-    loading.catch(() => { if (instances.get(module) === loading) instances.delete(module); });
+    loading.catch(() => { if (byLimit.get(limit) === loading) byLimit.delete(limit); });
     instance = loading;
   }
   return instance;
@@ -283,7 +319,10 @@ export function sharedWasm(module: WebAssembly.Module | undefined): Promise<Wasm
 export function discardInstance(module: WebAssembly.Module | undefined, instance: Promise<WasmExports>, w: WasmExports) {
   brokenInstances.add(w);
   styles.delete(w);
-  if (instances.get(module) === instance) instances.delete(module);
+  const byLimit = module ? instances.get(module) : bundledInstances;
+  if (byLimit) {
+    for (const [limit, cached] of byLimit) if (cached === instance) byLimit.delete(limit);
+  }
 }
 
 /** One allocation in 32-bit Wasm holds less than 2 GiB, at 4 bytes per pixel. */
@@ -320,7 +359,10 @@ export function screenCamera(w: WasmExports, handle: number, view: CoreView): Sc
     const pair = numericOutput(w, 2);
     return [pair[0], pair[1]];
   }
-  return { project: (lng, lat) => point(0, lng, lat), unproject: (x, y) => point(1, x, y) };
+  return {
+    state: { lng, lat, zoom, bearing, width, height, pixelRatio, weight },
+    project: (lng, lat) => point(0, lng, lat), unproject: (x, y) => point(1, x, y),
+  };
 }
 
 export function takeFeatureIndex(w: WasmExports, handle: number): FeatureIndex {

@@ -1,0 +1,83 @@
+---
+type: ADR
+title: "ADR 0009. Tilt views with one camera for every backend"
+status: draft
+---
+
+# ADR 0009. Tilt views with one camera for every backend
+
+## Context
+
+Camera pitch started out of scope, and the CPU renderer on main still has none. Views there already draw buildings in perspective with a depth buffer, and hold their shadows on the map, so a tilted camera can read them. The [WebGPU prototype](../../examples/webgpu-prototype/README.md#buildings-and-terrain) accepts 0 to 60 degrees.
+
+By 2027-01-01, three unmerged lines of work had each added more. None of them was pushed. This comparison comes from their code and notes, not from new measurements.
+
+| Work | How the ground is drawn | What it adds | Distance from main |
+| --- | --- | --- | --- |
+| A. `feat/webgpu-globe`, `feat/webgpu-style-terrain`, `feat/webgpu-marks-in-3d`, each on top of the one before | Layers go through a tilted projection. Terrain on WebGPU reads pictures of the ground at several sizes. | Tilted globes and flat maps, coarser distant tiles, upright labels and circles, hits, terrain on WebGPU. With the `gpu-prototype` feature the CPU tilts its map too, without buildings. | Includes the perspective buildings of main |
+| B. `feat/static-style-camera`, which extends uncommitted work in another checkout | A flat picture of the map, as large as the view, laid on the ground | CPU buildings, terrain and tilted globes, `roll`, `centerAltitude`, sky and fog, labels hidden by depth, up to 85 degrees | Predates the perspective buildings of main and shares 28 of its 52 changed core files with later changes there |
+| C. `feat/cpu-pitch` | A larger flat picture that covers the far edge | CPU buildings with shadows and ground occlusion from the shadow field of main | Built on an earlier version of the perspective buildings |
+
+The three have separate cameras and entry points. Merging them one by one would leave the core with several answers to where a point appears.
+
+A flat picture also limits quality. To cover the far edge at 60 degrees, it needs 11.2 times the pixels of the output, or 47 MB for 1024 × 1024. At 45 degrees it needs 3.2 times. At the top edge the same factor gives the rows of the picture per row of the output, and bilinear sampling reads only two of them, so distant thin lines can break up. A picture as large as the view avoids the memory but leaves the far ground empty. These factors follow from the camera of GL JS, 1.5 view heights from the center, without margins for filtering.
+
+The render tests skip 287 cases for their pitch. At least 189 of these use flat Web Mercator without terrain, and 159 of those stay within 60 degrees without roll or sky.
+
+## Proposed decision
+
+**Build on A.** It treats a tilted flat map as a globe that has not begun to bend, so flat maps, globes and the transition between them share one projection. [ADR 0005](0005-projection-independent-rendering.md) asks for the same: project geometry and never warp a finished map. Take features from B and C onto that camera, and leave their cameras and entry points behind.
+
+**One camera.** `View` gets `pitch`, and every consumer derives its positions from the same camera: drawing, tile selection, label placement, hits and markers, on the CPU and on WebGPU. Match GL JS in field of view and in the meaning of `center` and `zoom`. At zero pitch, keep the existing code path and its exact output.
+
+**Tilting is not a GPU feature.** Move the camera and the tilted projection out of `gpu-prototype`, so that a server without a GPU draws what a browser shows.
+
+**One set of buildings on the CPU.** Keep the perspective buildings of main and their shadow field, and give them the tilted camera. C has done most of this. The painter of B, which draws the WebGPU meshes in software, can serve as a reference in tests.
+
+**Scope.** Start with 0 to 60 degrees on flat maps and globes. Tiles stay orthographic at zero pitch, because neighbors drawn in separate requests have to join. Views in other projections [come later](#terrain-beyond-the-first-version). Combinations that a backend cannot draw are reported by name, never drawn flat without notice.
+
+**From B, later and one at a time.** `roll`, `centerAltitude`, angles above 60 degrees, sky and fog, and terrain on the CPU. Each has a use, and none is needed for the first version.
+
+### Terrain beyond the first version
+
+Extend terrain in stages, on the same camera.
+
+1. **Flat Web Mercator and globes**, as in [#820](https://github.com/MIERUNE/ml2drender/pull/820) and [#821](https://github.com/MIERUNE/ml2drender/pull/821). A globe seen from very far away or close to a pole stays level and lists `terrain` as skipped.
+2. **Other planar projections, where the scale varies little across the view.** One factor from meters to pixels, taken at the center, then fits the whole view. Decide by that variation and not by the name of the projection, because the scale of Web Mercator varies with latitude too. Report wider views as unsupported. Choose elevation tiles by their resolution on the ground, so that high latitudes do not load needless detail.
+3. **Ground past 85.0511 degrees.** Mercator elevation tiles end there. Extend the elevation at their edge instead of falling to 0 m, which would put a cliff around the high ice of Antarctica. This only avoids the cliff and does not show the real terrain.
+4. **Real polar elevation** needs a source that is not in Mercator tiles. That belongs to [ADR 0008](0008-source-access.md).
+
+## Order of work
+
+Each step is a pull request of its own that keeps main working.
+
+1. Merge A in its three parts: globe, terrain, marks.
+2. Make its camera and projection available without the GPU feature, and add `pitch` to the Rust `View`.
+3. Give the CPU buildings of main that camera, using the clipping and the receiver area of C. Then compare with A on WebGPU and close C.
+4. Turn on the render tests for pitch within the scope. List each case that still fails in `known-failures.json`.
+5. Expose `pitch` in JavaScript, Node.js, Python and Swift together.
+6. Port what remains of B as separate changes, starting with sky and `roll`.
+
+Until step 2 is merged, new pitch work should start from A. Work on B and C can continue on parts that do not depend on their cameras.
+
+## Alternatives and consequences
+
+- **Build on B.** It draws the most on the CPU today. It would bring a second way to draw the ground, with the limits above, and it has to be moved past a large part of main first.
+- **Build on C.** It has the best shadows on the CPU, but its separate `PitchedRenderer` would give every binding, session and test a second path.
+- **Keep all three behind features.** Nobody has to change course now. Every later change to labels, tiles or hits would then have to be made and tested three times.
+- **Tilt only on WebGPU.** Servers without a GPU could not draw what a browser shows, and tests without WebGL could not cover tilted maps.
+
+Fast paths that assume an affine view, such as moving kept pixels when panning, must switch off when the view is tilted. The size of the Wasm binary counts against this feature, since users who never tilt a map download it too.
+
+## Before adoption
+
+- The authors of A, B and C agree on the order above.
+- Views at zero pitch are identical in RGBA, and the benchmark shows no slowdown.
+- A 1024 × 1024 view at 60 degrees with shadows and dense tiles stays within 128 MiB of Wasm memory.
+- The CPU and WebGPU agree on positions and hits in the same tilted view.
+
+## Open questions
+
+- The notes of A say that lines on the CPU keep their width in the distance, unlike on the GPU, and that the CPU picture has small faults in the transition of a globe. Which of these have to be fixed before pitch is public?
+- Flat layers listed after buildings follow the order of the style in A, except on terrain. C paints them over the buildings. The render tests should decide.
+- Labels show through buildings by default, as in GL JS, and A has an option to hide them. Should that option be public?

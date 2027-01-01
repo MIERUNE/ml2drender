@@ -6,7 +6,7 @@ status: draft
 
 # Background reuse during hover
 
-This experiment concerns [sparse selection updates](interactive-map-api.md#sparse-selection-updates). It can proceed independently of [ADR 0004 adoption](reactivity.md).
+This experiment concerns [sparse selection updates](interactive-map-api.md#sparse-selection-updates). It can proceed independently of [ADR 0004](../decisions/0004-reactivity.md).
 
 Since this proposal was written, the renderer has gained [partial redraws](spatial-invalidation.md) for feature-state changes at a fixed camera, with picking enabled or disabled. The question remains for hovers that still redraw the whole frame, such as those that restyle labels. Recheck the constraints below against the current code first.
 

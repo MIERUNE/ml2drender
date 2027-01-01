@@ -1,14 +1,19 @@
 import {
-  resourceBytes, type Attribution, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+  coreView, resourceBytes, type Attribution, type CameraState, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
+import { projectPoint, unprojectPoint } from './camera.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
+import { capture, sameValue } from './snapshot.ts';
+import {
+  attachSources, detachSources, encodeSources, sameSources, type DetachedSource, type KnownSources, type SentSource, type SourceBatches,
+} from './source-transfer.ts';
 import type { MapOverlay } from './overlays.ts';
 import type {
   ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry,
   SourceQueryOptions, SourceQueryResult, SourceTarget,
 } from './query.ts';
 import {
-  notifyAll, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints,
+  frameCamera, interruptFlag, notifyAll, rejected, type DisplayFrame, type MapFrame, type MapSession, type MapSnapshot, type RenderHints, type WorkerHints,
   type RevisionToken, type SubmitOutcome,
 } from './session.ts';
 
@@ -17,7 +22,6 @@ type ResourceLoader = NonNullable<InitOptions['loadResource']>;
 /**
  * Minimal message-passing endpoint satisfied by Web `Worker`, `DedicatedWorkerGlobalScope` (`self`),
  * and `MessagePort` (including Node `MessageChannel` ports).
- * @experimental
  */
 export interface WorkerEndpoint {
   postMessage(message: unknown, transfer?: Transferable[]): void;
@@ -27,18 +31,22 @@ export interface WorkerEndpoint {
 }
 
 /**
- * Identity, view, and asynchronous coordinate/feature queries for the displayed worker frame.
- * @experimental
+ * Identity, view and coordinates of the displayed worker frame, with asynchronous feature queries.
  */
 export interface WorkerPresentedMap {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. */
   readonly view: Required<ReadonlyView>;
-  /** Degrees to CSS pixels from the top left. Rejects if this frame was replaced or the session disposed. */
-  project(lngLat: readonly [lng: number, lat: number]): Promise<[x: number, y: number] | null>;
-  /** CSS pixels to degrees. Rejects if this frame was replaced or the session disposed. */
-  unproject(point: readonly [x: number, y: number]): Promise<[lng: number, lat: number] | null>;
+  /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
+  readonly attributions: readonly Attribution[];
+  /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
+  readonly isLoading: boolean;
+  /** Degrees to CSS pixels from the top left. Offscreen points are valid. Hidden globe points return null.
+   * Computed on the calling thread, so that markers can move in step with the frame. */
+  project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
+  /** CSS pixels to degrees. Returns null where the projection has no inverse. */
+  unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
   /** Query rendered features on this displayed frame inside the worker.
    * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): Promise<FeatureQueryResult>;
@@ -53,7 +61,7 @@ export interface WorkerPresentedMap {
   getClusterLeaves(source: SourceTarget, clusterId: number, options?: ClusterLeavesOptions): Promise<ClusterFeature[]>;
 }
 
-/** Readable store of the currently displayed worker frame, usable with Svelte and React `useSyncExternalStore`. @experimental */
+/** Readable store of the currently displayed worker frame, usable with Svelte and React `useSyncExternalStore`. */
 export interface WorkerPresentedMapStore {
   getSnapshot(): WorkerPresentedMap | undefined;
   subscribe(listener: (map: WorkerPresentedMap | undefined) => void): () => void;
@@ -62,15 +70,20 @@ export interface WorkerPresentedMapStore {
 /**
  * Main-thread proxy for a {@link MapSession} running in a Web Worker or across a `MessagePort`.
  * Transfers rendered RGBA buffers zero-copy, preserves {@link getFrameUpdate} dirty-rectangle hints,
- * commits presentation synchronously on the main thread, and runs picking/projection queries asynchronously
- * in the worker against the exact displayed frame.
- * @experimental
+ * commits presentation and converts coordinates synchronously on the main thread, and runs picking queries
+ * asynchronously in the worker against the exact displayed frame.
  */
 export interface WorkerMapSession {
   readonly presented: WorkerPresentedMapStore;
-  /** Matching sourceVersions skip transfer of sources confirmed by the worker. */
+  /** Matching sourceVersions skip transfer of sources confirmed by the worker.
+   * During a draw, consecutive camera-only submissions may share a single update.
+   * Earlier views then resolve as `superseded` once the worker accepts the latest view. */
   submit(next: MapSnapshot): Promise<SubmitOutcome>;
-  subscribe(invalidate: () => void): () => void;
+  /** Move the camera and keep the rest of the latest valid submission. Only the view crosses the port.
+   * See {@link MapSession.submitView}. */
+  submitView(view: View): Promise<SubmitOutcome>;
+  /** Receives the published revision for new declarations and no revision for other redraws. */
+  subscribe(invalidate: (revision?: number) => void): () => void;
   render(nowMs?: number, hints?: RenderHints): Promise<MapFrame | undefined>;
   /** While a submission is unresolved, returns false without drawing and schedules
    * another invalidation once the worker has confirmed the active revision. */
@@ -85,14 +98,21 @@ export interface WorkerMapSession {
   dispose(): void;
 }
 
-/** Host options for {@link createWorkerSession}. @experimental */
+/** Host options for {@link createWorkerSession}. */
 export interface WorkerSessionOptions {
+  /** Allow new input to interrupt a refresh of the displayed revision between layers.
+   * Requires shared memory and a worker using the optional `interruptible` Wasm build.
+   * Otherwise the draw runs to completion. Defaults to false.
+   * @experimental */
+  interruptible?: boolean;
   /** Optional resource loader executed on the host thread and bridged to the worker when requested.
    * Omit to let the worker fetch resources directly with its own `fetch` or custom loader. */
   loadResource?: ResourceLoader;
   /** Treat submitted snapshot branches (`style`, `overlays`, `images`, `slots`, `globalState`,
    * `featureState`, `sourceVersions`) as immutable so unchanged top-level references are omitted
-   * from `postMessage` payloads and reused by reference inside the worker. Overlay
+   * from `postMessage` payloads and reused by reference inside the worker. So are unchanged sources
+   * and the unchanged features of a GeoJSON source, both matched by reference. Large
+   * feature arrays may be read across multiple tasks after submit returns. Overlay
    * `featureState` arrays are also matched by scope when the overlays list changes. */
   immutable?: boolean;
   /** Receive progressive download errors forwarded from the worker. Defaults to `console.error`. */
@@ -102,7 +122,7 @@ export interface WorkerSessionOptions {
   onResourceError?: (failure: ResourceFailure) => void;
 }
 
-/** Options passed to a {@link WorkerSessionFactory} inside {@link serveWorkerSession}. @experimental */
+/** Options passed to a {@link WorkerSessionFactory} inside {@link serveWorkerSession}. */
 export interface WorkerServerContext {
   /** Bridged host loader when the host supplied `loadResource`, or `undefined` to use the worker's default loader. */
   readonly loadResource?: ResourceLoader;
@@ -112,10 +132,10 @@ export interface WorkerServerContext {
   readonly onResourceError: (failure: ResourceFailure) => void;
 }
 
-/** Factory creating the worker-side {@link MapSession} inside {@link serveWorkerSession}. @experimental */
+/** Factory creating the worker-side {@link MapSession} inside {@link serveWorkerSession}. */
 export type WorkerSessionFactory = (context: WorkerServerContext) => MapSession;
 
-/** Options for {@link serveWorkerSession}. @experimental */
+/** Options for {@link serveWorkerSession}. */
 export interface WorkerServerOptions {
   /** Transfer rendered RGBA `ArrayBuffer`s zero-copy (default `true`). Set to `false` if the
    * worker session enables `reusePixelBuffer: true` so the worker's retained buffer is not detached. */
@@ -142,6 +162,7 @@ interface WireFrame {
   readonly isFading: boolean;
   readonly needsRedraw: boolean;
   readonly update?: WireUpdate;
+  readonly camera?: CameraState;
 }
 
 type DeltaField = 'style' | 'overlays' | 'images' | 'slots' | 'globalState' | 'featureState' | 'sourceVersions';
@@ -156,14 +177,86 @@ const SIMPLE_DELTA_FIELDS: readonly ('images' | 'slots' | 'globalState' | 'featu
 
 type WireSnapshot = Partial<MapSnapshot> & { readonly view: MapSnapshot['view'] };
 
+interface Submission {
+  readonly snapshot: WireSnapshot;
+  /** The snapshot holds nothing but a view for `submitView`. */
+  readonly viewOnly?: true;
+  readonly reuse?: readonly DeltaField[];
+  readonly reuseOverlayStates?: ReadonlySet<string>;
+  /** Immutable sources and FeatureSets, held by reference until the message is posted. The snapshot has `null` in their place. */
+  readonly detached?: readonly DetachedSource[];
+}
+
+// Only combine ordinary cameras. Let the session report malformed inputs and
+// pitch diagnostics in order, so a bad view can never replace a valid one.
+function ordinaryCamera(view: MapSnapshot['view']): boolean {
+  try {
+    if (!Array.isArray(view.center) || view.center.length !== 2 || 'pitch' in view) return false;
+    coreView(view, false);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Copy objects and arrays, reading through reactive proxies. Buffers and other built-ins stay as they are. */
+function plain(value: unknown): unknown {
+  if (Array.isArray(value)) return Array.from(value, plain);
+  if (!value || Object.prototype.toString.call(value) !== '[object Object]') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, field]) => [key, plain(field)]));
+}
+
+/** Structured clone refuses proxies, such as Svelte's `$state`. Pay for a copy only if there is one. */
+function withPlain<T, R>(value: T, use: (value: T) => R): R {
+  try {
+    return use(value);
+  } catch (error) {
+    if ((error as DOMException | undefined)?.name !== 'DataCloneError') throw error;
+    return use(plain(value) as T);
+  }
+}
+
+// A mutable style still needs a synchronous read on each submit. Compare it to
+// our own copy and allocate only changed branches. Versioned sources may have
+// non-JSON placeholders that only the worker can resolve.
+function captureSubmission(message: Submission, previous?: Submission): Submission | SubmitOutcome {
+  if (!previous?.snapshot.style || message.snapshot.sourceVersions || previous.snapshot.sourceVersions) {
+    return cloneSubmission(message);
+  }
+  const { style, ...rest } = message.snapshot;
+  let owned: WireSnapshot['style'];
+  try {
+    owned = capture(style, previous.snapshot.style) as WireSnapshot['style'];
+  } catch (error) {
+    return rejected('snapshot', error);
+  }
+  const copy = cloneSubmission({ ...message, snapshot: rest });
+  return { ...copy, snapshot: { ...copy.snapshot, style: owned } };
+}
+
+/** Copy a message, except for its detached sources. */
+function cloneSubmission<T extends Submission>({ detached, ...message }: T): T {
+  const copy = withPlain(message, value => structuredClone(value)) as T;
+  return detached ? { ...copy, detached } : copy;
+}
+
+function sameDeclaration(a: Submission, b: Submission): boolean {
+  if (!sameSources(a.detached, b.detached)) return false;
+  // Images have non-JSON buffers and scoped deltas depend on the preceding acknowledgement.
+  if (a.viewOnly !== b.viewOnly) return false;
+  if (a.snapshot.images || b.snapshot.images || a.reuseOverlayStates || b.reuseOverlayStates) return false;
+  const { view: av, ...left } = a.snapshot;
+  const { view: bv, ...right } = b.snapshot;
+  return ordinaryCamera(av) && ordinaryCamera(bv) && sameValue(a.reuse, b.reuse) && sameValue(left, right);
+}
+
 type HostMessage =
+  | { readonly type: 'rows'; readonly index: number; readonly rows: unknown[] }
+  | { readonly type: 'discardRows' }
   | { readonly type: 'init'; readonly hasHostLoader: boolean }
-  | { readonly type: 'submit'; readonly id: number; readonly snapshot: WireSnapshot;
-      readonly reuse?: readonly DeltaField[]; readonly reuseOverlayStates?: ReadonlySet<string> }
-  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints }
+  | ({ readonly type: 'submit'; readonly id: number; readonly sources?: readonly SentSource[] } & Submission)
+  | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints; readonly interrupt?: Int32Array }
   | { readonly type: 'present'; readonly sequence: number }
-  | { readonly type: 'project'; readonly id: number; readonly sequence: number; readonly lngLat: readonly [number, number] }
-  | { readonly type: 'unproject'; readonly id: number; readonly sequence: number; readonly point: readonly [number, number] }
   | {
       readonly type: 'query';
       readonly id: number;
@@ -205,7 +298,7 @@ type HostMessage =
   | { readonly type: 'dispose' };
 
 type WorkerMessage =
-  | { readonly type: 'invalidate' }
+  | { readonly type: 'invalidate'; readonly revision?: number }
   | { readonly type: 'error'; readonly message: string }
   | { readonly type: 'resourceError'; readonly failure: ResourceFailure }
   | { readonly type: 'submitResult'; readonly id: number; readonly outcome: SubmitOutcome }
@@ -388,20 +481,19 @@ function noWorkerEncode(): Promise<Uint8Array<ArrayBuffer>> {
 /**
  * Create a main-thread {@link WorkerMapSession} proxy connected to {@link serveWorkerSession}
  * on the other end of `endpoint`.
- * @experimental
  */
 export function createWorkerSession(
   endpoint: WorkerEndpoint,
   options: WorkerSessionOptions = {},
 ): WorkerMapSession {
   const { loadResource, immutable = false, onError = (error: unknown) => console.error(error), onResourceError = warnFailure } = options;
-  const listeners = new Set<() => void>();
+  const listeners = new Set<(revision?: number) => void>();
   const observers = new Set<(map: WorkerPresentedMap | undefined) => void>();
   const pending = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>();
   const loaders = new Map<number, AbortController>();
   const symbols = new Map<symbol, string>();
   const seqToToken = new Map<number, symbol>();
-  const frames = new WeakMap<DisplayFrame, { revision: number; sequence: number }>();
+  const frames = new WeakMap<DisplayFrame, { revision: number; sequence: number; camera?: CameraState }>();
 
   let nextId = 0;
   let disposed = false;
@@ -410,31 +502,114 @@ export function createWorkerSession(
   let skipped = false;
   let confirmed: SentVersions = new Map();
   let confirmedRefs: SnapshotRefs | undefined;
-  let duringCommit: Array<Extract<HostMessage, { id: number }>> | undefined;
-  // A submission that reached the worker during a draw would make the frame stale before it can be shown,
-  // so a drag faster than the draws would show nothing. Hold submissions until the frame was presented.
+  const sentSources: KnownSources = new Map();
+  type Deferred = Array<Extract<HostMessage, { id: number }>>;
+  let duringCommit: Deferred | undefined;
+  let duringTransfer: Deferred | undefined;
+  // Protect the first frame of each revision so a fast drag cannot starve the
+  // display. A refresh of an already shown revision can yield to new input.
   const drawing = new Set<number>();
-  let held: Array<Extract<HostMessage, { type: 'submit' }>> = [];
+  const interrupts = new Map<number, Int32Array>();
+  const interruptible = options.interruptible && typeof SharedArrayBuffer !== 'undefined' && globalThis.crossOriginIsolated !== false;
+  let canYield = false;
+  const held: { id: number; latest: Submission; result: Promise<SubmitOutcome> }[] = [];
+  let heldCount = 0; // Count callers, including those sharing a worker request.
   let latestRevision = 0;
   let displayed: WorkerPresentedMap | undefined;
 
-  function send(payload: HostMessage) {
-    // A submit inside commit must reach the worker after the presentation.
-    // Capture even these reentrant calls synchronously, before user code can mutate them.
-    if (duringCommit && 'id' in payload) duringCommit.push(structuredClone(payload));
-    else endpoint.postMessage(wrap(payload));
+  function post(message: HostMessage, sent?: () => void) {
+    withPlain(message, value => endpoint.postMessage(wrap(value)));
+    sent?.();
+    // A failed clone must leave the active draw alone.
+    if (message.type === 'submit' || message.type === 'dispose') {
+      for (const flag of interrupts.values()) Atomics.store(flag, 0, 1);
+    }
   }
 
-  function sendSubmit(message: Extract<HostMessage, { type: 'submit' }>) {
-    // Capture now, before user code can mutate the snapshot.
-    if (drawing.size) held.push(structuredClone(message));
-    else send(message);
+  // Only the final submit changes the source history on either end. Yield between
+  // posts so cloning one large collection doesn't block input for a whole frame.
+  function postRows(
+    message: Extract<HostMessage, { type: 'submit' }>, batches: SourceBatches, sent: () => void,
+  ) {
+    // Schedule ordinary tasks so input and timers can run between chunks.
+    const { port1, port2 } = new MessageChannel();
+    const nextTask = () => new Promise<void>(resolve => {
+      port1.onmessage = () => resolve();
+      port2.postMessage(null);
+    });
+    const deferred: Deferred = [];
+    duringTransfer = deferred;
+    void transfer();
+
+    async function transfer() {
+      try {
+        for (const [index, parts] of batches) {
+          for (const rows of parts) {
+            if (disposed) return;
+            post({ type: 'rows', index, rows });
+            await nextTask();
+          }
+        }
+        if (!disposed) post(message, sent);
+      } catch (error) {
+        pending.get(message.id)?.reject(error);
+        pending.delete(message.id);
+        if (!disposed) {
+          try { post({ type: 'discardRows' }); } catch { /* endpoint already closed */ }
+        }
+      } finally {
+        port1.close();
+        port2.close();
+        duringTransfer = undefined;
+        flushDeferred(deferred);
+      }
+    }
+  }
+
+  function send(payload: HostMessage) {
+    // Preserve submit/render order. Resource replies and displayed-frame queries
+    // can still make progress while a new declaration is being sent.
+    const deferred = duringCommit ?? (payload.type === 'submit' || payload.type === 'render'
+      || payload.type === 'retryFailed' ? duringTransfer : undefined);
+    if (deferred && 'id' in payload) {
+      deferred.push(payload.type === 'submit' ? cloneSubmission(payload) : withPlain(payload, value => structuredClone(value)));
+    } else if (payload.type === 'submit' && payload.detached) {
+      const { detached, ...rest } = payload;
+      const { sources, batches, sent } = encodeSources(sentSources, rest.snapshot, detached, rest.reuse);
+      if (batches) {
+        // The view, unlike the detached immutable sources, can change after submit returns.
+        const view = withPlain(rest.snapshot.view, value => structuredClone(value));
+        postRows({ ...rest, snapshot: { ...rest.snapshot, view }, sources }, batches, sent);
+      } else post({ ...rest, sources }, sent);
+    } else post(payload);
+  }
+
+  function holdSubmission(message: Submission) {
+    const last = held.at(-1);
+    if (last && sameDeclaration(last.latest, message)) {
+      last.latest = message;
+      heldCount++;
+      return last;
+    }
+    const id = ++nextId;
+    const result = new Promise<SubmitOutcome>((resolve, reject) => pending.set(id, { resolve, reject }));
+    const group = { id, latest: message, result };
+    held.push(group);
+    heldCount++;
+    return group;
   }
 
   function releaseHeld() {
-    const messages = held;
-    held = [];
-    for (const message of messages) send(message);
+    if (!heldCount) return;
+    heldCount = 0;
+    for (const { id, latest } of held.splice(0)) {
+      try {
+        send({ type: 'submit', id, ...latest });
+      } catch (error) {
+        pending.get(id)?.reject(error);
+        pending.delete(id);
+      }
+    }
   }
 
   /** Stop holding submissions for one draw, or for all of them. */
@@ -465,8 +640,12 @@ export function createWorkerSession(
     });
   }
 
-  function makePresented(frame: DisplayFrame): WorkerPresentedMap {
-    const { revision, sequence, view } = frame;
+  function makePresented(frame: DisplayFrame, camera?: CameraState): WorkerPresentedMap {
+    const { revision, sequence, view, attributions, isLoading } = frame;
+    const knownCamera = () => {
+      if (!camera) throw new Error('The worker did not send the camera of this frame');
+      return camera;
+    };
     const ensureActive = () => {
       if (disposed || displayed?.sequence !== sequence) {
         throw new Error('Presented frame is no longer active');
@@ -476,14 +655,10 @@ export function createWorkerSession(
       revision,
       sequence,
       view,
-      async project(lngLat) {
-        ensureActive();
-        return rpc<[number, number] | null>(id => send({ type: 'project', id, sequence, lngLat }));
-      },
-      async unproject(point) {
-        ensureActive();
-        return rpc<[number, number] | null>(id => send({ type: 'unproject', id, sequence, point }));
-      },
+      attributions,
+      isLoading,
+      project: lngLat => projectPoint(knownCamera(), lngLat),
+      unproject: point => unprojectPoint(knownCamera(), point),
       async queryRenderedFeatures(geometry, queryOptions) {
         ensureActive();
         return rpc<FeatureQueryResult>(id => send({ type: 'query', id, sequence, geometry, options: queryOptions }));
@@ -542,7 +717,7 @@ export function createWorkerSession(
       image,
       readImage: () => Promise.resolve(image),
     };
-    frames.set(frame, { revision: wire.revision, sequence: wire.sequence });
+    frames.set(frame, { revision: wire.revision, sequence: wire.sequence, camera: wire.camera });
     return frame;
   }
 
@@ -552,7 +727,10 @@ export function createWorkerSession(
     if (!msg) return;
     switch (msg.type) {
       case 'invalidate':
-        notifyAll(listeners);
+        // Publication already requests a replacement for any skipped frame.
+        // Resource notifications alone cannot confirm the pending submission.
+        if (msg.revision !== undefined) skipped = false;
+        notifyAll(listeners, msg.revision);
         return;
       case 'error':
         onError(new Error(msg.message));
@@ -571,6 +749,9 @@ export function createWorkerSession(
         return;
       }
       case 'renderResult': {
+        const flag = interrupts.get(msg.id);
+        interrupts.delete(msg.id);
+        if (!msg.frame && flag && Atomics.load(flag, 0) && submissions) skipped = true;
         const entry = pending.get(msg.id);
         if (!entry) return;
         pending.delete(msg.id);
@@ -591,6 +772,7 @@ export function createWorkerSession(
         return;
       }
       case 'rpcError': {
+        interrupts.delete(msg.id);
         const entry = pending.get(msg.id);
         if (!entry) return;
         pending.delete(msg.id);
@@ -645,6 +827,29 @@ export function createWorkerSession(
   endpoint.start?.();
   send({ type: 'init', hasHostLoader: !!loadResource });
 
+  // The declaration in the worker stays the same, and so does what it has confirmed.
+  async function submitView(view: View): Promise<SubmitOutcome> {
+    if (disposed) return { status: 'disposed' };
+    submissions++;
+    try {
+      const message: Submission = structuredClone({ snapshot: { view }, viewOnly: true });
+      const group = drawing.size ? holdSubmission(message) : undefined;
+      const outcome = await (group?.result ?? rpc<SubmitOutcome>(id => send({ type: 'submit', id, ...message })));
+      const accepted = outcome.status === 'applied' || outcome.status === 'unchanged';
+      return accepted && group && group.latest !== message ? { status: 'superseded' } : outcome;
+    } finally {
+      settleSubmission();
+    }
+  }
+
+  function settleSubmission() {
+    if (--submissions === 0 && skipped) {
+      skipped = false;
+      // Even unchanged and rejected declarations need a retry after a skipped draw.
+      queueMicrotask(() => notifyAll(listeners));
+    }
+  }
+
   async function submit(next: MapSnapshot): Promise<SubmitOutcome> {
     if (disposed) return { status: 'disposed' };
     const { encoded, reuse, reuseOverlayStates, sent, shared, nextRefs, sharedRefs } =
@@ -655,26 +860,33 @@ export function createWorkerSession(
     confirmedRefs = sharedRefs;
     submissions++;
     try {
-      const outcome = await rpc<SubmitOutcome>(id => sendSubmit({
-        type: 'submit', id, snapshot: encoded, ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }),
-      }));
-      if (submissions === 1 && (outcome.status === 'applied' || outcome.status === 'unchanged')) {
+      const { snapshot, detached } = immutable ? detachSources(encoded)
+        : detachSources(encoded, fields => withPlain(fields, value => structuredClone(value)));
+      // After the last FeatureSet is gone, one more message lets both ends forget it.
+      const tracked = immutable || detached.length > 0 || sentSources.size > 0;
+      const message: Submission = { snapshot, ...(tracked && { detached }), ...(reuse && { reuse }), ...(reuseOverlayStates && { reuseOverlayStates }) };
+      // Capture now, before user code can mutate the snapshot. A shared declaration
+      // can still fail validation, in which case every caller receives the rejection.
+      const captured = drawing.size ? captureSubmission(message, immutable ? undefined : held.at(-1)?.latest) : message;
+      if ('status' in captured) return captured;
+      const group = drawing.size ? holdSubmission(captured) : undefined;
+      const outcome = await (group?.result ?? rpc<SubmitOutcome>(id => send({ type: 'submit', id, ...captured })));
+      if (outcome.status !== 'applied' && outcome.status !== 'unchanged') return outcome;
+      if (group && group.latest !== captured) return { status: 'superseded' };
+      if (submissions === 1) {
         confirmed = sent;
         confirmedRefs = nextRefs;
       }
       return outcome;
+    } catch (error) {
+      if (disposed) return { status: 'disposed' };
+      throw error;
     } finally {
-      if (--submissions === 0 && skipped) {
-        skipped = false;
-        // Even unchanged and rejected declarations need a retry after a skipped draw.
-        queueMicrotask(() => notifyAll(listeners));
-      }
+      settleSubmission();
     }
   }
 
-  function flushDeferred() {
-    const deferred = duringCommit!;
-    duringCommit = undefined;
+  function flushDeferred(deferred: Deferred) {
     if (disposed) return;
     for (const message of deferred) {
       try {
@@ -690,7 +902,7 @@ export function createWorkerSession(
     const meta = frames.get(frame);
     if (!meta || disposed || presenting || meta.revision !== latestRevision) return false;
     if (displayed && meta.sequence <= displayed.sequence) return false;
-    if (submissions > held.length) {
+    if (submissions > heldCount) {
       skipped = true;
       return false;
     }
@@ -704,9 +916,12 @@ export function createWorkerSession(
         }
         if (disposed) return false;
         send({ type: 'present', sequence: meta.sequence });
-        displayed = makePresented(frame);
+        displayed = makePresented(frame, meta.camera);
+        canYield = true;
       } finally {
-        flushDeferred();
+        const deferred = duringCommit;
+        duringCommit = undefined;
+        flushDeferred(deferred);
         endDraw();
       }
       notifyAll(observers, displayed);
@@ -732,8 +947,9 @@ export function createWorkerSession(
       },
     }),
     submit,
+    submitView,
     subscribe(invalidate) {
-      const fn = () => invalidate();
+      const fn = (revision?: number) => invalidate(revision);
       if (!disposed) listeners.add(fn);
       return () => { listeners.delete(fn); };
     },
@@ -742,8 +958,16 @@ export function createWorkerSession(
       // Draw the latest submission, even if that makes an earlier frame stale.
       releaseHeld();
       return rpc<MapFrame | undefined>(id => {
-        send({ type: 'render', id, nowMs, hints });
-        drawing.add(id);
+        const refresh = canYield && !submissions && displayed?.revision === latestRevision;
+        if (refresh && interruptible) {
+          const interrupt = new Int32Array(new SharedArrayBuffer(4));
+          send({ type: 'render', id, nowMs, hints, interrupt });
+          interrupts.set(id, interrupt);
+        } else send({ type: 'render', id, nowMs, hints });
+        // If an unchanged or rejected submit prevents presentation, protect
+        // the retry so a stream of such submits cannot starve the display.
+        canYield = false;
+        if (!refresh) drawing.add(id);
       });
     },
     presentFrame,
@@ -763,7 +987,9 @@ export function createWorkerSession(
       endpoint.removeEventListener('messageerror', onEndpointError);
       listeners.clear();
       rejectAll(new Error('Worker session is disposed'));
-      held = [];
+      interrupts.clear();
+      held.length = 0;
+      heldCount = 0;
       confirmed.clear();
       confirmedRefs = undefined;
       symbols.clear();
@@ -784,7 +1010,6 @@ export function createWorkerSession(
  * Bind a worker-side {@link MapSession} (or factory) to `endpoint` so a host
  * {@link createWorkerSession} can drive it over `postMessage`.
  * Returns a `dispose()` function to detach listeners and dispose the session manually.
- * @experimental
  */
 export function serveWorkerSession(
   endpoint: WorkerEndpoint,
@@ -800,6 +1025,8 @@ export function serveWorkerSession(
   let session: MapSession | undefined;
   let unsubscribe: (() => void) | undefined;
   let lastAccepted: MapSnapshot | undefined;
+  const receivedSources: KnownSources = new Map();
+  const batches = new Map<number, unknown[]>();
 
   function send(payload: WorkerMessage, transfers?: Transferable[]) {
     if (disposed) return;
@@ -834,7 +1061,7 @@ export function serveWorkerSession(
           onResourceError: failure => send({ type: 'resourceError', failure }),
         })
       : sessionOrFactory;
-    unsubscribe = session.subscribe(() => send({ type: 'invalidate' }));
+    unsubscribe = session.subscribe(revision => send({ type: 'invalidate', revision }));
     return session;
   }
 
@@ -853,6 +1080,8 @@ export function serveWorkerSession(
     session?.dispose();
     session = undefined;
     lastAccepted = undefined;
+    receivedSources.clear();
+    batches.clear();
   }
 
   function onMessage(event: MessageEvent) {
@@ -860,6 +1089,15 @@ export function serveWorkerSession(
     const msg = unwrap<HostMessage>(event.data);
     if (!msg) return;
     switch (msg.type) {
+      case 'rows': {
+        let rows = batches.get(msg.index);
+        if (!rows) batches.set(msg.index, rows = []);
+        for (const row of msg.rows) rows.push(row);
+        return;
+      }
+      case 'discardRows':
+        batches.clear();
+        return;
       case 'init':
         ensureSession(msg.hasHostLoader);
         return;
@@ -881,7 +1119,16 @@ export function serveWorkerSession(
       }
       case 'submit': {
         const s = ensureSession(false);
+        if (msg.viewOnly) {
+          void s.submitView(msg.snapshot.view).then(
+            outcome => send({ type: 'submitResult', id: msg.id, outcome }),
+            error => send({ type: 'rpcError', id: msg.id, message: errorMessage(error) }),
+          );
+          return;
+        }
         let snapshot = msg.snapshot as MapSnapshot;
+        if (msg.sources) attachSources(receivedSources, snapshot, msg.sources, msg.reuse, batches);
+        batches.clear();
         if (msg.reuse?.length && lastAccepted) {
           const merged: Record<string, unknown> = { ...snapshot };
           for (const field of msg.reuse) {
@@ -912,7 +1159,8 @@ export function serveWorkerSession(
         const s = ensureSession(false);
         // Timers run once the worker has nothing left to compute for this draw.
         const waiting = setTimeout(() => send({ type: 'renderWaiting', id: msg.id }), 0);
-        void s.render(msg.nowMs, msg.hints).finally(() => clearTimeout(waiting)).then(
+        const hints: WorkerHints | undefined = msg.interrupt ? { ...msg.hints, [interruptFlag]: msg.interrupt } : msg.hints;
+        void s.render(msg.nowMs, hints).finally(() => clearTimeout(waiting)).then(
           frame => {
             if (disposed) return;
             if (!frame) {
@@ -960,6 +1208,7 @@ export function serveWorkerSession(
               isFading: frame.image.isFading,
               needsRedraw: frame.needsRedraw,
               update,
+              camera: frameCamera(frame),
             };
             send({ type: 'renderResult', id: msg.id, frame: wire }, transfers);
           },
@@ -971,8 +1220,6 @@ export function serveWorkerSession(
         send({ type: 'rpcResult', id: msg.id, value: session ? session.retryFailed() : false });
         return;
       }
-      case 'project':
-      case 'unproject':
       case 'query':
       case 'querySource':
       case 'clusterExpansionZoom':
@@ -986,8 +1233,6 @@ export function serveWorkerSession(
         try {
           let value: unknown;
           switch (msg.type) {
-            case 'project': value = cur.project(msg.lngLat); break;
-            case 'unproject': value = cur.unproject(msg.point); break;
             case 'query': value = cur.queryRenderedFeatures(msg.geometry, msg.options); break;
             case 'querySource': value = cur.querySourceFeatures(msg.source, msg.options); break;
             case 'clusterExpansionZoom': value = cur.getClusterExpansionZoom(msg.source, msg.clusterId); break;

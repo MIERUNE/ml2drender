@@ -50,6 +50,31 @@ fn interleaved_projected_cameras_reuse_only_matching_meshes() {
 }
 
 #[test]
+fn buffered_symbols_on_smooth_polar_tiles_stay_in_their_world() {
+    let mut r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 64)).unwrap();
+    r.set_projected_view(&reproject::ProjectedView {
+        projjson: test_crs::projected("Orthographic", test_crs::WGS84, &[("Latitude of natural origin", 90.)]),
+        bbox: [-900000., -900000., 900000., 900000.],
+        bearing: 0.,
+        width: 96,
+        height: 96,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    })
+    .unwrap();
+    let t = r.transform.reprojected(r.active_warp().unwrap().clone());
+    let ctx = r.ctx_for(&t);
+    for (x, edge, sign) in [(0, 0., -1.), (4095, render::EXTENT, 1.)] {
+        let tile = RenderTile { canonical: TileId { z: 12, x, y: 128 }, overscaled_z: 12, wrap: 0 };
+        assert!(ctx.tile_screen_quad(&tile).is_some());
+        let proj = symbol::placement::TileProjection::new(&ctx, &tile, 0.);
+        assert!(proj.in_domain([edge - sign, 4096.]));
+        assert!(!proj.in_domain([edge + sign, 4096.]));
+    }
+}
+
+#[test]
 fn projected_symbol_cache_tracks_output_density_when_the_picture_is_downscaled() {
     let style = r#"{"version":8,"sprite":"/sheet","sources":{"g":{"type":"geojson","data":{"type":"Point","coordinates":[0,84]}}},"layers":[{"id":"marker","source":"g","type":"symbol","layout":{"icon-image":"red"}}]}"#;
     let mut r = Renderer::new(style, View::tile(0, 0, 0, 64)).unwrap();
@@ -1733,4 +1758,40 @@ fn projected_patterns_and_dashes_repeat_evenly_on_the_output() {
     let dash = |p: &[u8]| p[1] < 128;
     let (limb, center) = (changes(&dashes, 12, &dash), changes(&dashes, 104, &dash));
     assert!(center >= 4 && limb.abs_diff(center) <= 1, "dash changes: limb {limb}, center {center}");
+}
+
+#[test]
+fn projected_rasters_read_no_finer_tiles_than_show() {
+    // A conformal projection at zoom 7 near 80°N shrinks Mercator nearly six times.
+    let view = reproject::ProjectedView {
+        projjson: test_crs::projected(
+            "Polar Stereographic (variant B)",
+            test_crs::WGS84,
+            &[("Latitude of standard parallel", 90.0), ("Longitude of origin", 0.0)],
+        ),
+        bbox: [-160e3, -1260e3, 160e3, -940e3],
+        bearing: 0.0,
+        width: 512,
+        height: 512,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let tiles = |kind: &str, minzoom: u8, pixel_ratio: f64| {
+        let style = serde_json::json!({"version":8,
+            "sources":{"s":{"type":kind,"tiles":["{z}/{x}/{y}"],"tileSize":512,"minzoom":minzoom}},
+            "layers":[{"id":"l","type":if kind == "raster" { "raster" } else { "hillshade" },"source":"s"}]});
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+        r.set_projected_view(&reproject::ProjectedView { pixel_ratio, ..view.clone() }).unwrap();
+        let needs = r.needs();
+        let zoom = |url: &str| url.split('/').next().unwrap().parse::<u8>().unwrap();
+        (zoom(&needs[0].url), needs.len())
+    };
+    let (shown, count) = tiles("raster", 0, 1.0);
+    let (picture, all) = tiles("raster-dem", 0, 1.0);
+    assert!(shown < picture && count * 2 < all, "{shown} ({count}) {picture} ({all})");
+    // A denser output shows more.
+    assert_eq!(tiles("raster", 0, 2.0).0, shown + 1);
+    // A source without coarser tiles is still drawn.
+    assert_eq!(tiles("raster", picture, 1.0).0, picture);
 }

@@ -1,18 +1,25 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
+pub(crate) mod deferred;
+#[cfg(feature = "gpu-prototype")]
+mod extrusion;
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use extrusion::BuildingTile;
 mod fill;
 mod line;
 mod source;
+#[cfg(feature = "cpu-extrusion")]
+mod surface;
 mod symbol;
 mod tile;
 
 pub(crate) use source::SourceSnapshot;
 
 use crate::{
-    Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
+    ActiveProjection, Error, HashMap, J, LayerRequirements, PropertyKeys, RenderTile, Renderer, ScreenCamera,
     expression::{self as ex, analysis::Dependencies as D},
     hash::HashSet,
     mvt::FeatureId,
-    render::{BucketFeature, CircleGrid, Ctx, TileFeatures, circle_triangles},
+    render::{BucketFeature, Ctx, TileFeatures, circle},
     style::Layer,
     symbol::placement::QueryBox,
 };
@@ -24,8 +31,11 @@ use std::{rc::Rc, sync::Arc};
 
 // A new consumer must retain the same properties as a freshly compiled style.
 pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
-    use crate::LayerType;
-    matches!(ty, LayerType::Circle | LayerType::Fill | LayerType::Line | LayerType::Symbol)
+    crate::layer_traits::traits(ty).queryable
+}
+
+pub(super) fn needs_properties(ty: &crate::LayerType) -> bool {
+    crate::layer_traits::traits(ty).hit_properties
 }
 
 // Opt in before decoding. A query can read attributes unused by any style expression.
@@ -40,7 +50,7 @@ pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>
 }
 
 impl Renderer {
-    /// Collect circle, fill, line and symbol hits on subsequent style-camera draws. Call before `needs`.
+    /// Collect circle, fill, line and symbol hits on subsequent draws. Call before `needs`.
     pub fn enable_feature_queries(&mut self) {
         if self.queries_enabled {
             return;
@@ -60,13 +70,26 @@ impl Renderer {
         }
     }
 
+    pub(super) fn new_feature_index(&self) -> Option<Box<FeatureIndex>> {
+        self.queries_enabled.then(|| {
+            Box::new(match self.projection.active() {
+                // An explicit CRS has no style camera. Use the requested CSS
+                // viewport, independent of the Mercator camera for tile coverage.
+                Some(ActiveProjection::Projected(view, _)) => {
+                    FeatureIndex { css: [view.width as f64, view.height as f64], ..FeatureIndex::default() }
+                }
+                _ => FeatureIndex::new(self.screen_camera()),
+            })
+        })
+    }
+
     /// Take the index immediately after a successful draw. It outlives this renderer.
     pub fn take_feature_index(&mut self) -> Option<Box<FeatureIndex>> {
         self.feature_index.take()
     }
 }
 
-type Bounds = [f64; 4];
+pub(crate) type Bounds = [f64; 4];
 type Point = [f64; 2];
 
 struct LayerInfo {
@@ -82,7 +105,29 @@ struct Record {
     id: Option<FeatureId>,
     feature: ex::Feature,
     shape: crate::render::StoredShape,
+    // Indices in LayerIndex.shapes, or rows in a building surface.
     shapes: std::ops::Range<usize>,
+}
+
+impl Record {
+    fn new(tf: &TileFeatures, f: &BucketFeature, wire_id: bool, shapes: std::ops::Range<usize>) -> Self {
+        // Keep the original tile geometry for matching records, before paint
+        // offsets, line merging or corner rounding. The index outlives the tile.
+        let mut feature = f.feature.clone();
+        let shape = crate::render::HostShape {
+            geometry: &tf.layer.features[f.index].geometry,
+            ty: f.ty,
+            scale: crate::render::EXTENT / tf.layer.extent as f64,
+            tile: Ctx::canonical(&tf.tile),
+        }
+        .store();
+        // As in GL JS, the MVT query filter sees the wire ID even when
+        // the returned feature uses a promoted ID for feature-state.
+        if wire_id {
+            feature.id = tf.layer.features[f.index].id.as_ref().map(FeatureId::to_value);
+        }
+        Self { tile: tf.tile, index: f.index, id: f.id.clone(), feature, shape, shapes }
+    }
 }
 
 // Serialize each match directly into the response. A viewport query can
@@ -173,26 +218,24 @@ impl Serialize for Geometry {
     }
 }
 
-struct Circle {
-    center: [f64; 2],
-    radius: f64,
-    grid: Option<Box<CircleGrid>>,
-}
-
 enum Shape {
-    Circle(Circle),
+    Circle(circle::Hit),
     Fill(fill::Polygon),
     Line(line::Line),
     Symbol(QueryBox),
+    #[cfg(feature = "cpu-extrusion")]
+    Surface(surface::Triangle, Option<Arc<crate::render::extrusion::TileRoof>>),
 }
 
 impl Shape {
     fn bounds(&self) -> Bounds {
         match self {
-            Self::Circle(Circle { center: [x, y], radius: r, .. }) => [x - r, y - r, x + r, y + r],
+            Self::Circle(circle) => circle.bounds(),
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
             Self::Symbol(hit) => hit.bounds,
+            #[cfg(feature = "cpu-extrusion")]
+            Self::Surface(tri, _) => surface::bounds(*tri),
         }
     }
 
@@ -202,63 +245,10 @@ impl Shape {
             Self::Fill(polygon) => polygon.intersects(layer, clip, bounds),
             Self::Line(line) => line.intersects(layer, clip, bounds),
             Self::Symbol(hit) => hit.intersects(bounds),
+            #[cfg(feature = "cpu-extrusion")]
+            Self::Surface(tri, _) => surface::intersects(*tri, bounds),
         }
     }
-}
-
-impl Circle {
-    fn intersects(&self, [left, top, right, bottom]: Bounds) -> bool {
-        let [x, y] = self.center;
-        let dx = x - x.clamp(left, right);
-        let dy = y - y.clamp(top, bottom);
-        dx * dx + dy * dy < self.radius * self.radius
-            && self.grid.as_ref().is_none_or(|grid| {
-                circle_triangles(grid).any(|(p, uv)| intersects_triangle(p, uv, [left, top, right, bottom]))
-            })
-    }
-}
-
-// Clip the projected triangle to the query, carrying its unit-disk coordinates.
-// Every triangle lies in one quadrant, so the nearest point to the origin is
-// on a clipped edge. A point query can leave an edge of length zero.
-fn intersects_triangle(p: [[f64; 2]; 3], uv: [[f32; 2]; 3], bounds: Bounds) -> bool {
-    let mut polygon = [[0.0f64; 4]; 7];
-    for i in 0..3 {
-        polygon[i] = [p[i][0], p[i][1], uv[i][0] as f64, uv[i][1] as f64];
-    }
-    let mut len = 3usize;
-    let mut clipped = [[0.0f64; 4]; 7];
-    for (i, edge) in bounds.into_iter().enumerate() {
-        let axis = i % 2;
-        let inside = |v: [f64; 4]| if i < 2 { v[axis] >= edge } else { v[axis] <= edge };
-        if len == 0 {
-            return false;
-        }
-        let mut a = polygon[len - 1];
-        let mut clen = 0usize;
-        for &b in &polygon[..len] {
-            if inside(a) != inside(b) {
-                let t = (edge - a[axis]) / (b[axis] - a[axis]);
-                clipped[clen] = std::array::from_fn(|k| a[k] + t * (b[k] - a[k]));
-                clen += 1;
-            }
-            if inside(b) {
-                clipped[clen] = b;
-                clen += 1;
-            }
-            a = b;
-        }
-        polygon = clipped;
-        len = clen;
-    }
-    let poly = &polygon[..len];
-    poly.iter().zip(poly.iter().cycle().skip(1)).any(|(a, b)| {
-        let (u, v) = (a[2], a[3]);
-        let (du, dv) = (b[2] - u, b[3] - v);
-        let len2 = du * du + dv * dv;
-        let t = if len2 == 0. { 0. } else { (-(u * du + v * dv) / len2).clamp(0., 1.) };
-        (u + t * du).powi(2) + (v + t * dv).powi(2) < 1.
-    })
 }
 
 /// Shared immutable base + tombstone set for O(1) differential picking updates when a few
@@ -270,11 +260,13 @@ struct DeltaBase {
     tombstones: HashSet<(RenderTile, usize)>,
 }
 
-/// Immutable per-layer picking geometry in output device pixels, shared across frames
-/// when only other layers change on a fixed camera.
+/// Immutable per-layer picking geometry. Buildings retain tile-space boxes
+/// with this frame's camera. Other shapes are in output device pixels.
 pub(crate) struct LayerIndex {
     pub(crate) style_layer: usize,
     info: LayerInfo,
+    #[cfg(feature = "gpu-prototype")]
+    buildings: Vec<extrusion::Placement>,
     records: Vec<Record>,
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
@@ -292,6 +284,8 @@ impl LayerIndex {
             info: LayerInfo {
                 id: layer.id().to_owned(),
                 kind: match layer.layer_type() {
+                    #[cfg(feature = "cpu-extrusion")]
+                    crate::LayerType::FillExtrusion => "fill-extrusion",
                     crate::LayerType::Fill => "fill",
                     crate::LayerType::Line => "line",
                     crate::LayerType::Circle => "circle",
@@ -301,6 +295,8 @@ impl LayerIndex {
                 source: layer.source().unwrap_or_default().to_owned(),
                 source_layer: layer.source_layer().map(String::from),
             },
+            #[cfg(feature = "gpu-prototype")]
+            buildings: Vec::new(),
             records: Vec::new(),
             shapes: Vec::new(),
             edges: Vec::new(),
@@ -313,6 +309,10 @@ impl LayerIndex {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
+        #[cfg(feature = "gpu-prototype")]
+        if !self.buildings.is_empty() {
+            return false;
+        }
         self.records.is_empty() && self.delta.as_ref().is_none_or(|d| d.base.records.is_empty())
     }
 
@@ -361,12 +361,23 @@ impl LayerIndex {
 /// Only matching attributes cross the host boundary.
 #[derive(Default)]
 pub struct FeatureIndex {
+    #[cfg(feature = "gpu-prototype")]
+    terrain: Option<extrusion::Terrain>,
+    #[cfg(feature = "gpu-prototype")]
+    drape: Option<crate::gpu::camera::Drape>,
     css: [f64; 2],
     identity: bool,
     clip: Bounds,
     layers: Vec<Arc<LayerIndex>>,
     building: Option<LayerIndex>,
     sources: HashMap<String, SourceSnapshot>,
+    /// Collect vector layers in `skipped` instead of indexing them.
+    pub(crate) defer: bool,
+    skipped: Vec<usize>,
+    deferred: Option<Arc<deferred::Deferred>>,
+    // Device-pixel origin of the viewport in the deferred vector layers.
+    // Symbols are always placed in the current viewport.
+    vector_origin: [u32; 2],
 }
 
 fn cells(bounds: Bounds) -> [u32; 4] {
@@ -380,11 +391,9 @@ impl FeatureIndex {
         Self { css, identity, ..Self::default() }
     }
 
-    /// Explicit projected views have no style camera. Supply its missing CSS extent
-    /// only in tests that exercise the captured geometry in such a view.
     #[cfg(test)]
-    pub(crate) fn set_test_viewport(&mut self, css: [f64; 2]) {
-        self.css = css;
+    pub(crate) fn test_layer(&self, id: &str) -> Option<&Arc<LayerIndex>> {
+        self.layers.iter().find(|l| l.info.id == id)
     }
 
     pub(crate) fn set_clip(&mut self, clip: [usize; 4]) {
@@ -457,18 +466,8 @@ impl FeatureIndex {
         self.building.as_mut().expect("active query layer")
     }
 
-    pub(crate) fn circle(&mut self, center: [f64; 2], radius: f64) {
-        let circle = Circle { center, radius, grid: None };
-        if radius > 0. && radius.is_finite() && circle.intersects(self.clip) {
-            self.active().shapes.push(Shape::Circle(circle));
-        }
-    }
-
-    pub(crate) fn globe_circle(&mut self, center: [f64; 2], grid: CircleGrid) {
-        let radius =
-            grid.iter().flatten().flatten().map(|p| (p[0] - center[0]).hypot(p[1] - center[1])).fold(0., f64::max);
-        let circle = Circle { center, radius, grid: Some(Box::new(grid)) };
-        if radius > 0. && circle.intersects(self.clip) {
+    pub(crate) fn circle(&mut self, circle: circle::Hit) {
+        if circle.visible(self.clip) {
             self.active().shapes.push(Shape::Circle(circle));
         }
     }
@@ -497,22 +496,7 @@ impl FeatureIndex {
                 }
             }
         }
-        // Keep the original tile geometry for matching records, before paint
-        // offsets, line merging or corner rounding. The index outlives the tile.
-        let mut feature = f.feature.clone();
-        let shape = crate::render::HostShape {
-            geometry: &tf.layer.features[f.index].geometry,
-            ty: f.ty,
-            scale: crate::render::EXTENT / tf.layer.extent as f64,
-            tile: Ctx::canonical(&tf.tile),
-        }
-        .store();
-        // As in GL JS, the MVT query filter sees the wire ID even when
-        // the returned feature uses a promoted ID for feature-state.
-        if layer.info.source_layer.is_some() {
-            feature.id = tf.layer.features[f.index].id.as_ref().map(FeatureId::to_value);
-        }
-        layer.records.push(Record { tile: tf.tile, index: f.index, id: f.id.clone(), feature, shape, shapes });
+        layer.records.push(Record::new(tf, f, layer.info.source_layer.is_some(), shapes));
     }
 
     fn geometry(&self, record: &Record) -> Option<Geometry> {
@@ -523,7 +507,7 @@ impl FeatureIndex {
     /// Query rendered features (default / `op: "rendered"`), loaded source features (`op: "source"`),
     /// or cluster inspection (`op: "clusterExpansionZoom" | "clusterChildren" | "clusterLeaves"`).
     pub fn query_json(&self, request: &str) -> Result<String, Error> {
-        debug_assert!(self.building.is_none());
+        debug_assert!(self.building.is_none() && self.deferred.is_none());
         let json_error = |e: serde_json::Error| Error::Style(e.to_string());
         let q: J = serde_json::from_str(request).map_err(json_error)?;
         match q.get("op").and_then(J::as_str) {
@@ -563,16 +547,40 @@ impl FeatureIndex {
         let mut output = Vec::new();
         let mut serializer = serde_json::Serializer::new(&mut output);
         let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
-        for layer in self.layers.iter().rev() {
+        #[cfg(feature = "gpu-prototype")]
+        let (nearest, ground_point) = if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+            let ground = self.terrain_depth(bounds);
+            let nearest = self.visible_building(bounds, ground);
+            let map = self.drape.and_then(|d| d.map_point([r * 0.5, b * 0.5], [bounds[0], bounds[1]], ground?));
+            (nearest, map)
+        } else if self.drape.is_some() {
+            return Err(Error::Unsupported("draped features require a point query".into()));
+        } else {
+            (None, None)
+        };
+        #[cfg(feature = "cpu-extrusion")]
+        let cpu_hit = self.cpu_building(bounds);
+        for (_i, layer) in self.layers.iter().enumerate().rev() {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
+            // Reuse the flat vector index only at the nearest visible surface.
+            #[cfg(feature = "gpu-prototype")]
+            let bounds = if self.drape.is_some() && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol") {
+                let Some([u, v]) = ground_point.filter(|_| nearest.is_none()) else { continue };
+                [u, v, u, v]
+            } else {
+                bounds
+            };
+            let origin = self.vector_origin;
+            let (clip, bounds) = if origin == [0, 0] || layer.info.kind == "symbol" {
+                (self.clip, bounds)
+            } else {
+                let shift = |rect: Bounds| std::array::from_fn(|i| rect[i] + f64::from(origin[i % 2]));
+                (shift(self.clip), shift(bounds))
+            };
             seen.clear();
-            let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
-                let record = &src.records[id];
-                if !src.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(src, self.clip, bounds)) {
-                    return Ok(());
-                }
+            let mut emit_record = |info: &LayerInfo, record: &Record| -> Result<(), Error> {
                 let tile = RenderTile { wrap: 0, ..record.tile };
                 if !seen.insert((tile, record.index)) {
                     return Ok(());
@@ -587,12 +595,12 @@ impl FeatureIndex {
                 }
                 let t = tile.canonical;
                 hits.serialize_element(&QueryHit {
-                    layer: &src.info.id,
-                    layer_type: src.info.kind,
-                    source: &src.info.source,
+                    layer: &info.id,
+                    layer_type: info.kind,
+                    source: &info.source,
                     properties: &record.feature.properties,
                     occurrence: (tile.overscaled_z, t.z, t.x, t.y, record.index),
-                    source_layer: src.info.source_layer.as_deref(),
+                    source_layer: info.source_layer.as_deref(),
                     geometry: self.geometry(record),
                     id: record.id.as_ref().map(|id| match id {
                         FeatureId::Mvt(n) if *n > (1 << 53) - 1 => J::String(n.to_string()),
@@ -600,6 +608,37 @@ impl FeatureIndex {
                     }),
                 })
                 .map_err(json_error)
+            };
+            #[cfg(feature = "cpu-extrusion")]
+            if layer.info.kind == "fill-extrusion"
+                && !layer.records.is_empty()
+                && bounds[0] == bounds[2]
+                && bounds[1] == bounds[3]
+            {
+                if let Some((_, record)) = cpu_hit.filter(|&(i, _)| i == _i) {
+                    emit_record(&layer.info, record)?;
+                }
+                continue;
+            }
+            #[cfg(feature = "gpu-prototype")]
+            if !layer.buildings.is_empty() {
+                if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
+                    if let Some((_, record)) = nearest.filter(|&(i, _)| i == _i) {
+                        emit_record(&layer.info, record)?;
+                    }
+                } else {
+                    for placement in layer.buildings.iter().rev() {
+                        placement.query_box(bounds, |record| emit_record(&layer.info, record))?;
+                    }
+                }
+                continue;
+            }
+            let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
+                let record = &src.records[id];
+                if src.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(src, clip, bounds)) {
+                    emit_record(&src.info, record)?;
+                }
+                Ok(())
             };
             if let Some(delta) = &layer.delta {
                 let rank = |tile: RenderTile| delta.tile_order.iter().position(|&t| t == tile).unwrap_or(usize::MAX);
@@ -691,6 +730,38 @@ mod proptests;
 mod spatial_tests {
     use crate::{Renderer, View};
     use serde_json::{Value, json};
+
+    #[test]
+    fn projected_hits_use_the_output_css_viewport() {
+        use crate::{projection::test_crs, reproject::ProjectedView};
+
+        let style = json!({
+            "version":8,
+            "sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"bottom","type":"circle","source":"s"},{"id":"top","type":"circle","source":"s"}]
+        });
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+        r.enable_feature_queries();
+        r.set_projected_view(&ProjectedView {
+            projjson: test_crs::projected("Equal Earth", test_crs::WGS84, &[]),
+            bbox: [-300000., -225000., 100000., 75000.],
+            width: 200,
+            height: 150,
+            pixel_ratio: 1.5,
+            margin: 4,
+            bearing: 0.,
+            tiled: false,
+        })
+        .unwrap();
+        let rgba = r.render().unwrap();
+        // The origin is three quarters across and one quarter down the output.
+        assert_ne!(rgba[(56 * 300 + 225) * 4 + 3], 0);
+        let index = r.take_feature_index().unwrap();
+        let hits = index.query_json(r#"{"bounds":[150,37.5,150,37.5]}"#).unwrap();
+        let hits: Vec<Value> = serde_json::from_str(&hits).unwrap();
+        assert_eq!(hits.iter().map(|h| &h["layer"]).collect::<Vec<_>>(), ["top", "bottom"]);
+        assert_eq!(index.query_json(r#"{"bounds":[225,56,225,56]}"#).unwrap(), "[]");
+    }
 
     #[test]
     fn detached_query_uses_geometry_after_a_filter_only_bucket_is_gone() {
