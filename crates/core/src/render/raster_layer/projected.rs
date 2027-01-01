@@ -199,9 +199,10 @@ pub(crate) fn draw_direct_image(
     let neutral = params.neutral_color();
     #[cfg(simd)]
     let (shade4, k) = (simd::Shade::new(params, neutral), crate::render::x4::K::new());
-    image_samples(warp, corners, warp_params, tex, |base, group| {
+    const LANES: usize = if cfg!(simd) { 4 } else { 1 };
+    image_sample_batches::<LANES>(warp, corners, warp_params, tex, |i, samples| {
         let samples =
-            group.map(|hit| hit.map(|(u, v, lambda)| (tex.level_index(params.mag, Filter::Linear, lambda), u, v)));
+            samples.map(|s| s.map(|(u, v, lambda)| (tex.level_index(params.mag, Filter::Linear, lambda), u, v)));
         #[cfg(simd)]
         if let [Some((level, u0, v0)), Some((l1, u1, v1)), Some((l2, u2, v2)), Some((l3, u3, v3))] = samples
             && level == l1
@@ -213,30 +214,42 @@ pub(crate) fn draw_direct_image(
             let level = (tex.mip_level(level.0), level.1);
             // The original image path normalizes each texel before interpolation.
             if let Some(texel) = x4::sample_icon(level, u, v, &k) {
-                x4::blend(dst, base, shade4.shade_texel(texel, &k), k.all_ones);
+                x4::blend(dst, i, shade4.shade_texel(texel, &k), k.all_ones);
             }
             return;
         }
         for (j, hit) in samples.into_iter().enumerate() {
             if let Some(((index, filter), u, v)) = hit {
                 let texel = Texture::sample_level(tex.mip_level(index), filter, u, v);
-                dst.blend(base + j, params.shade(texel, neutral));
+                dst.blend(i + j, params.shade(texel, neutral));
             }
         }
     })
 }
 
-const IMAGE_LANES: usize = if cfg!(simd) { 4 } else { 1 };
-type ImageSamples = [Option<(f32, f32, f32)>; IMAGE_LANES];
-
-/// Both backends invert the same quad and use the same local scale for mip selection.
-/// Missing samples keep their lane so the last group never spills into the next row.
+#[cfg(feature = "gpu-prototype")]
 pub(super) fn image_samples(
     warp: &crate::reproject::Warp,
     corners: [P; 4],
     warp_params: [f64; 3],
     tex: &Texture,
-    mut emit: impl FnMut(usize, ImageSamples),
+    mut sample: impl FnMut(usize, f32, f32, f32),
+) -> bool {
+    image_sample_batches::<1>(warp, corners, warp_params, tex, |i, [hit]| {
+        if let Some((u, v, lambda)) = hit {
+            sample(i, u, v, lambda);
+        }
+    })
+}
+
+/// Invert the same quad and compute the local scale for both backends.
+/// Pad partial batches with missing samples so they never cross a row boundary.
+fn image_sample_batches<const LANES: usize>(
+    warp: &crate::reproject::Warp,
+    corners: [P; 4],
+    warp_params: [f64; 3],
+    tex: &Texture,
+    mut emit: impl FnMut(usize, [Option<(f32, f32, f32)>; LANES]),
 ) -> bool {
     let [tl, tr, br, bl] = corners;
     let [wx, wy, blend] = warp_params;
@@ -455,10 +468,10 @@ pub(super) fn image_samples(
             };
             Some((u as f32, v as f32, lambda))
         };
-        for col in (0..inner_w).step_by(IMAGE_LANES) {
-            let group = std::array::from_fn(|j| sample(col + j));
-            if group.iter().any(Option::is_some) {
-                emit(row_base + col, group);
+        for col in (0..inner_w).step_by(LANES) {
+            let samples = std::array::from_fn(|j| sample(col + j));
+            if samples.iter().any(Option::is_some) {
+                emit(row_base + col, samples);
                 drawn = true;
             }
         }
