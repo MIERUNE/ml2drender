@@ -1,5 +1,8 @@
-//! Scene lighting and building occlusion before shading a surface.
-use super::{Ctx, Layer, Value, dummy_tile, num, opaque_rgb};
+//! Style values before choosing a coordinate system or shading a surface.
+use super::Value;
+#[cfg(feature = "cpu-extrusion")]
+use super::{Ctx, Layer, dummy_tile, num, opaque_rgb};
+#[cfg(feature = "cpu-extrusion")]
 use crate::expression::style::{Light, Paint, RootProperties};
 
 /// Radius, clockwise azimuth from north or viewport up, and polar angle from vertical. Both angles are in degrees.
@@ -15,11 +18,13 @@ pub(super) fn position(value: Option<&Value>) -> [f64; 3] {
 
 /// Unit horizontal bearing towards the light and the polar angle from vertical.
 /// Both screen and map coordinates have positive Y pointing down.
+#[cfg(feature = "cpu-extrusion")]
 pub(super) struct SunDirection {
     pub(super) towards: [f64; 2],
     polar: f64,
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl SunDirection {
     pub(super) fn new(azimuth: f64, polar: f64) -> Self {
         let (sin, cos) = azimuth.sin_cos();
@@ -34,11 +39,13 @@ impl SunDirection {
 }
 
 /// Layer-wide occlusion settings. Keep the radius in metres until projection.
+#[cfg(feature = "cpu-extrusion")]
 pub(super) struct Occlusion {
     pub(super) intensity: f64,
     pub(super) radius: f64,
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl Occlusion {
     fn eval(layer: &Layer, ctx: &Ctx, intensity: Paint, radius: Paint) -> Self {
         let value = |key| num(&ctx.paint(layer, key, None, &dummy_tile()));
@@ -64,11 +71,10 @@ impl Occlusion {
     }
 }
 
+#[cfg(feature = "cpu-extrusion")]
 /// Parsed `light` root properties shared by CPU orthographic and WebGPU extrusion shading.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SceneLight {
-    #[cfg(feature = "gpu-prototype")]
-    pub(super) is_default: bool,
     pub(super) anchor_map: bool,
     pub(super) radius: f64,
     pub(super) azimuth_deg: f64,
@@ -80,6 +86,7 @@ pub(super) struct SceneLight {
     pub(super) explicit_ambient_intensity: Option<f32>,
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl SceneLight {
     pub(super) fn eval(light: Option<&RootProperties<Light>>, ctx: &Ctx) -> Self {
         let env = ctx.eval_environment(ctx.transform.zoom);
@@ -98,8 +105,6 @@ impl SceneLight {
             .then(|| eval_prop(Light::AmbientIntensity).map(|v| num(&v).clamp(0.0, 1.0) as f32))
             .flatten();
         Self {
-            #[cfg(feature = "gpu-prototype")]
-            is_default: light.is_none(),
             anchor_map,
             radius,
             azimuth_deg,
@@ -110,6 +115,14 @@ impl SceneLight {
             explicit_ambient_color,
             explicit_ambient_intensity,
         }
+    }
+
+    /// Either ambient property switches on independent sky lighting.
+    pub(super) fn ambient(&self) -> Option<[f32; 3]> {
+        (self.explicit_ambient_color.is_some() || self.explicit_ambient_intensity.is_some()).then(|| {
+            let intensity = self.explicit_ambient_intensity.unwrap_or(1. - self.intensity);
+            self.explicit_ambient_color.unwrap_or([1.; 3]).map(|c| c * intensity)
+        })
     }
 
     /// Light azimuth in screen space (radians clockwise from top of viewport).
@@ -128,7 +141,7 @@ impl SceneLight {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu-extrusion"))]
 mod tests {
     use super::*;
     use crate::style::Style;

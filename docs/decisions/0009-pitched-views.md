@@ -34,9 +34,18 @@ The render tests skip 287 cases for their pitch. At least 189 of these use flat 
 
 **One set of buildings on the CPU.** Keep the perspective buildings of main and their shadow field, and give them the tilted camera. C has done most of this. The painter of B, which draws the WebGPU meshes in software, can serve as a reference in tests.
 
-**Scope.** Start with 0 to 60 degrees on flat maps and globes. Tiles stay orthographic at zero pitch, because neighbors drawn in separate requests have to join. Views in other projections come later. Combinations that a backend cannot draw are reported by name, never drawn flat without notice.
+**Scope.** Start with 0 to 60 degrees on flat maps and globes. Tiles stay orthographic at zero pitch, because neighbors drawn in separate requests have to join. Views in other projections [come later](#terrain-beyond-the-first-version). Combinations that a backend cannot draw are reported by name, never drawn flat without notice.
 
 **From B, later and one at a time.** `roll`, `centerAltitude`, angles above 60 degrees, sky and fog, and terrain on the CPU. Each has a use, and none is needed for the first version.
+
+### Terrain beyond the first version
+
+Extend terrain in stages, on the same camera.
+
+1. **Flat Web Mercator and globes**, as in [#820](https://github.com/MIERUNE/ml2drender/pull/820) and [#821](https://github.com/MIERUNE/ml2drender/pull/821). A globe seen from very far away or close to a pole stays level and lists `terrain` as skipped.
+2. **Other planar projections, where the scale varies little across the view.** One factor from meters to pixels, taken at the center, then fits the whole view. Decide by that variation and not by the name of the projection, because the scale of Web Mercator varies with latitude too. Report wider views as unsupported. Choose elevation tiles by their resolution on the ground, so that high latitudes do not load needless detail.
+3. **Ground past 85.0511 degrees.** Mercator elevation tiles end there. Extend the elevation at their edge instead of falling to 0 m, which would put a cliff around the high ice of Antarctica. This only avoids the cliff and does not show the real terrain.
+4. **Real polar elevation** needs a source that is not in Mercator tiles. That belongs to [ADR 0008](0008-source-access.md).
 
 ## Order of work
 

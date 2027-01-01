@@ -64,15 +64,7 @@ impl LightParams {
         let sun = SunDirection::new(parsed.screen_azimuth_rad(ctx), polar);
         let dir = sun.vector(radius);
 
-        // Either ambient property enables separate ambient and direct lighting.
-        let explicit_ambient = if parsed.explicit_ambient_color.is_some() || parsed.explicit_ambient_intensity.is_some()
-        {
-            let ac = parsed.explicit_ambient_color.unwrap_or([1.0, 1.0, 1.0]);
-            let ai = parsed.explicit_ambient_intensity.unwrap_or(1.0 - intensity);
-            Some([ac[0] * ai, ac[1] * ai, ac[2] * ai])
-        } else {
-            None
-        };
+        let explicit_ambient = parsed.ambient();
 
         // Separate horizontal ground irradiance into ambient (occluded by Ground AO) and direct
         // sunlight (occluded by directional shadow):
@@ -204,7 +196,8 @@ struct RadialWedge {
     grad_t: [f64; 2],
 }
 
-struct RadialFootprint {
+#[derive(Clone)]
+pub(super) struct RadialFootprint {
     center: [f64; 2],
     wedges: Vec<RadialWedge>,
 }
@@ -212,7 +205,7 @@ struct RadialFootprint {
 impl RadialFootprint {
     /// Build a radial decomposition around the area-weighted centroid of `outer` if every edge
     /// faces strictly outward from the centroid (i.e. star-shaped with respect to the centroid).
-    fn from_ring(outer: &[[f64; 2]]) -> Option<Self> {
+    pub(super) fn from_ring(outer: &[[f64; 2]]) -> Option<Self> {
         let mut m = outer.len();
         if m >= 2 && (outer[0][0] - outer[m - 1][0]).abs() < 1e-9 && (outer[0][1] - outer[m - 1][1]).abs() < 1e-9 {
             m -= 1;
@@ -263,7 +256,7 @@ impl RadialFootprint {
 
     /// Return `(t, grad_t)` for point `p` inside the star-shaped footprint.
     #[inline]
-    fn eval(&self, p: [f64; 2]) -> Option<(f64, [f64; 2])> {
+    pub(super) fn eval(&self, p: [f64; 2]) -> Option<(f64, [f64; 2])> {
         let rx = p[0] - self.center[0];
         let ry = p[1] - self.center[1];
         for w in &self.wedges {
@@ -460,24 +453,7 @@ impl RoofFrame {
             // Azimuth clockwise from north -> screen (sin, -cos)
             [rad.sin(), -rad.cos()]
         } else {
-            // Infer ridge from the longest polygon edge (including closing edge), so slope axis `u`
-            // is perpendicular to it.
-            let mut best_len2 = 0.0;
-            let mut best_v = [1.0, 0.0];
-            for i in 0..m {
-                let p0 = pts[i];
-                let p1 = pts[(i + 1) % m];
-                let dx = p1[0] - p0[0];
-                let dy = p1[1] - p0[1];
-                let len2 = dx * dx + dy * dy;
-                // Opposite walls are as long. The first one wins in every view, whatever their rounding.
-                if len2 > best_len2 * (1.0 + 1e-6) {
-                    best_len2 = len2;
-                    let len = len2.sqrt();
-                    best_v = [dx / len, dy / len];
-                }
-            }
-            [-best_v[1], best_v[0]]
+            RoofShape::default_axis(pts)
         };
         let v = [-u[1], u[0]];
         let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -556,6 +532,10 @@ fn repeated(tiles: &[TileFeatures], i: usize, outer: &[[f64; 2]]) -> bool {
     if dx == 0 && dy == 0 {
         return false;
     }
+    has_neighbor(tiles, i, [dx, dy])
+}
+
+fn has_neighbor(tiles: &[TileFeatures], i: usize, [dx, dy]: [i64; 2]) -> bool {
     let place = |tile: &super::RenderTile| {
         let id = tile.canonical;
         (id.z, i64::from(id.x) + (i64::from(tile.wrap) << id.z), i64::from(id.y))
@@ -599,8 +579,8 @@ impl Raised {
         let frame = RoofFrame::compute(outer, direction.map(|deg| (deg - bearing_deg).to_radians()));
         let rise = roof_height.map_or_else(
             || {
-                let span_m = (2.0 * frame.half_u.min(frame.half_v) * m_per_px) as f32;
-                (0.35 * span_m).min(height - base)
+                let half_m = frame.half_u.min(frame.half_v) * m_per_px;
+                (RoofShape::default_rise(half_m) as f32).min(height - base)
             },
             |rise| rise as f32,
         );
@@ -609,9 +589,165 @@ impl Raised {
     }
 }
 
+// Tile views sample the roof at the query point, including curved and
+// radial profiles. A single profile is shared by the footprint's triangles.
+pub(crate) struct TileRoof(perspective::Roof);
+impl TileRoof {
+    pub(crate) fn height(&self, p: [f64; 2]) -> f64 {
+        f64::from(self.0.at(p).0)
+    }
+}
+
+pub(crate) fn query(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    clip: [usize; 4],
+    perspective: bool,
+    index: &mut crate::FeatureIndex,
+) {
+    if ctx.transform.warp().is_some_and(|w| w.is_globe()) || tiles.is_empty() {
+        return;
+    }
+    let opacity = num(&ctx.paint(layer, Paint::FillExtrusionOpacity, None, &super::dummy_tile())).clamp(0., 1.) as f32;
+    let m_per_px = meters_per_pixel(ctx);
+    if opacity <= 0. || !m_per_px.is_finite() {
+        return;
+    }
+    let buildings = Buildings::new(layer, ctx, tiles);
+    if perspective {
+        let light = LightParams::eval(ctx.light, ctx);
+        return perspective::draw(
+            perspective::Output::Hits(clip, index),
+            layer,
+            ctx,
+            tiles,
+            &buildings,
+            &light,
+            opacity,
+            None,
+        );
+    }
+    visit_roofs(layer, ctx, tiles, &buildings, clip.map(|v| v as f64), m_per_px, Some(index), |_, _, _| {});
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_roofs(
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    buildings: &Buildings,
+    [cull_min_x, cull_min_y, cull_max_x, cull_max_y]: [f64; 4],
+    m_per_px: f64,
+    mut index: Option<&mut crate::FeatureIndex>,
+    mut visit: impl FnMut(FeatureShape, &[[f64; 2]], &[[u32; 3]]),
+) {
+    let mut screen = Vec::new();
+    let mut clipped = Vec::new();
+    let mut placed = None;
+    buildings.visit(|i, building| {
+        if !building.is_area() {
+            return;
+        }
+        let tile = &tiles[i].tile;
+        if placed.as_ref().is_none_or(|&(of, _, _)| of != i) {
+            // Keep the outer buffer when no neighboring tile supplies the
+            // shadow casters just beyond the view.
+            let sides = [[-1, 0], [1, 0], [0, -1], [0, 1]].map(|d| has_neighbor(tiles, i, d));
+            placed = Some((i, tile_to_screen(layer, ctx, tile), sides));
+        }
+        let Some((_, to_screen, sides)) = &placed else { return };
+        let (height, base) = (building.height as f32, building.base as f32);
+        for footprint in building.footprints() {
+            if footprint.triangles.is_empty() || repeated(tiles, i, &footprint.points[..footprint.ring_lens[0]]) {
+                continue;
+            }
+            screen.clear();
+            screen.extend(footprint.points.iter().map(|&p| to_screen(p)));
+            if off_map(ctx, &screen) {
+                continue;
+            }
+            let outer = &screen[..footprint.ring_lens[0]];
+            let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for &[x, y] in outer {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            if max_x <= cull_min_x || min_x >= cull_max_x || max_y <= cull_min_y || min_y >= cull_max_y {
+                continue;
+            }
+            let (frame, eaves, radial) =
+                Raised::new(building, ctx, tile, footprint.points[0]).over(outer, ctx.transform.bearing_deg, m_per_px);
+            // Flat tile roofs can extend out of view to supply shadow and AO
+            // samples. A pitched copy has its own slopes, so cut it at the seam.
+            let triangles = if height > eaves || index.is_some() {
+                footprint.roof_triangles(&mut screen, to_screen, *sides, &mut clipped)
+            } else {
+                footprint.triangles.as_chunks::<3>().0
+            };
+            if (height > eaves && triangles.is_empty()) || off_map(ctx, &screen) {
+                continue;
+            }
+            if let Some(hits) = &mut index {
+                let roof = (height > eaves).then(|| {
+                    std::sync::Arc::new(TileRoof(perspective::Roof {
+                        shape: building.shape,
+                        frame,
+                        radial: radial.clone(),
+                        eaves,
+                        rise: height - eaves,
+                        m_per_px,
+                    }))
+                });
+                for tri in triangles {
+                    hits.tile_roof(
+                        tri.map(|i| {
+                            let [x, y] = screen[i as usize];
+                            [x, y, f64::from(height)]
+                        }),
+                        roof.clone(),
+                    );
+                }
+            }
+            let triangles = if height > eaves { triangles } else { footprint.triangles.as_chunks::<3>().0 };
+            visit(
+                FeatureShape {
+                    faces: 0..0,
+                    bbox: [min_x, min_y, max_x, max_y],
+                    height,
+                    base,
+                    eaves,
+                    color: building.roof,
+                    roof_shape: building.shape,
+                    frame,
+                    radial,
+                },
+                &screen,
+                triangles,
+            );
+        }
+        if let Some(hits) = &mut index {
+            hits.finish_feature(&tiles[i], building.feature);
+        }
+    });
+}
+
 /// Draw a `fill-extrusion` layer at `pitch` 0 with ground AO and directional shadows. Map tiles look at
 /// every roof from straight above, so that separate tiles meet. Other views have a `perspective`.
-pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures], perspective: bool) {
+pub fn draw_fill_extrusion(
+    target: &mut Target,
+    layer: &Layer,
+    ctx: &Ctx,
+    tiles: &[TileFeatures],
+    perspective: bool,
+    mut index: Option<&mut crate::FeatureIndex>,
+) {
+    if let Some(hits) = &mut index {
+        hits.begin_layer(layer, target.clip);
+    }
     if ctx.transform.warp().is_some_and(|w| w.is_globe()) || tiles.is_empty() {
         return;
     }
@@ -655,7 +791,16 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
         // Opaque buildings leave less ground to darken.
         let opaque = opacity >= 1.0;
         if opaque {
-            perspective::draw(target, layer, ctx, tiles, &buildings, &light, opacity, seen);
+            perspective::draw(
+                perspective::Output::Frame(target, index.take()),
+                layer,
+                ctx,
+                tiles,
+                &buildings,
+                &light,
+                opacity,
+                seen,
+            );
         }
         if let Some((field, grid)) = &field {
             let shades = field::Shades::new(&light);
@@ -704,7 +849,16 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
             }
         }
         if !opaque {
-            perspective::draw(target, layer, ctx, tiles, &buildings, &light, opacity, seen);
+            perspective::draw(
+                perspective::Output::Frame(target, index.take()),
+                layer,
+                ctx,
+                tiles,
+                &buildings,
+                &light,
+                opacity,
+                seen,
+            );
         }
         return;
     }
@@ -723,58 +877,23 @@ pub fn draw_fill_extrusion(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles:
     let mut max_height_m: f32 = 0.0;
     let mut any_elevated = false;
     let mut faces = Vec::new();
-    let mut screen = Vec::new();
-    let mut placed = None;
-    Buildings::new(layer, ctx, tiles).visit(|i, building| {
-        if !building.is_area() {
-            return;
-        }
-        let tile = &tiles[i].tile;
-        if placed.as_ref().is_none_or(|&(of, _)| of != i) {
-            placed = Some((i, tile_to_screen(layer, ctx, tile)));
-        }
-        let Some((_, to_screen)) = &placed else { return };
-        let (height, base) = (building.height as f32, building.base as f32);
-        for footprint in building.footprints() {
-            if footprint.triangles.is_empty() || repeated(tiles, i, &footprint.points[..footprint.ring_lens[0]]) {
-                continue;
-            }
-            screen.clear();
-            screen.extend(footprint.points.iter().map(|&p| to_screen(p)));
-            if off_map(ctx, &screen) {
-                continue;
-            }
-            let outer = &screen[..footprint.ring_lens[0]];
-            let (mut min_x, mut min_y, mut max_x, mut max_y) =
-                (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for &[x, y] in outer {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-            if max_x <= cull_min_x || min_x >= cull_max_x || max_y <= cull_min_y || min_y >= cull_max_y {
-                continue;
-            }
-            any_elevated |= base > 0.01 && height > base;
-            max_height_m = max_height_m.max(height);
-            let (frame, eaves, radial) =
-                Raised::new(building, ctx, tile, footprint.points[0]).over(outer, ctx.transform.bearing_deg, m_per_px);
+    visit_roofs(
+        layer,
+        ctx,
+        tiles,
+        &Buildings::new(layer, ctx, tiles),
+        [cull_min_x, cull_min_y, cull_max_x, cull_max_y],
+        m_per_px,
+        index,
+        |mut shape, screen, triangles| {
+            any_elevated |= shape.base > 0.01 && shape.height > shape.base;
+            max_height_m = max_height_m.max(shape.height);
             let start = faces.len();
-            append_faces(&mut faces, &screen, footprint.triangles.as_chunks::<3>().0);
-            shapes.push(FeatureShape {
-                faces: start..faces.len(),
-                bbox: [min_x, min_y, max_x, max_y],
-                height,
-                base,
-                eaves,
-                color: building.roof,
-                roof_shape: building.shape,
-                frame,
-                radial,
-            });
-        }
-    });
+            append_faces(&mut faces, screen, triangles);
+            shape.faces = start..faces.len();
+            shapes.push(shape);
+        },
+    );
 
     if shapes.is_empty() {
         return;
@@ -2432,8 +2551,7 @@ fn eval_pitched_roof(
             (z, n)
         }
         RoofShape::Saltbox => {
-            // Asymmetric ridge offset toward -u (`ridge_u = -0.3 * half_u`): short steep side, long gentle side.
-            let ridge_u = -0.3 * frame.half_u;
+            let ridge_u = RoofShape::SALTBOX_RIDGE * frame.half_u;
             let (span, sign) =
                 if du >= ridge_u { (frame.half_u - ridge_u, 1.0f32) } else { (frame.half_u + ridge_u, -1.0) };
             let t = ((du - ridge_u).abs() / span.max(1e-3)).clamp(0.0, 1.0) as f32;
@@ -5998,6 +6116,74 @@ mod tests {
     }
 
     #[test]
+    fn patterned_buildings_do_not_fall_back_to_solid_pickable_roofs() {
+        let feature = rect_feature(-0.0004, -0.0004, 0.0004, 0.0004, json!({"h":30,"c":"#f00"}));
+        let style = blocks(vec![feature], json!({"fill-extrusion-pattern":"hatch"}));
+        let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 0.)).unwrap();
+        r.enable_feature_queries();
+        assert!(r.needs().is_empty());
+        assert!(r.render().unwrap().iter().all(|&v| v == 255));
+        assert_eq!(r.take_feature_index().unwrap().query_json(r#"{"bounds":[128,128,128,128]}"#).unwrap(), "[]");
+    }
+
+    #[test]
+    fn building_queries_follow_the_visible_roof_and_wall() {
+        let low = rect_feature(0.0006, -0.0002, 0.0009, 0.0002, json!({"h": 20, "c": "#00f"}));
+        let tall = rect_feature(0.0003, -0.0002, 0.0005, 0.0002, json!({"h": 150, "c": "#f00"}));
+        for (tiled, deferred, shape) in
+            [(false, false, "flat"), (false, true, "gabled"), (true, false, "gabled"), (true, true, "flat")]
+        {
+            let mut style = blocks(vec![tall.clone(), low.clone()], json!({}));
+            style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape":shape});
+            let view = View { tiled, ..camera_view([0., 0.], 0.) };
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            r.enable_feature_queries();
+            if deferred {
+                r.defer_feature_hits();
+            }
+            assert!(r.needs().is_empty());
+            let pixels = r.render().unwrap();
+            let mut index = r.take_feature_index().unwrap();
+            r.settle_hits();
+            index.complete();
+            drop(r);
+            let query = |bounds: [f64; 4]| -> Vec<serde_json::Value> {
+                serde_json::from_str(&index.query_json(&json!({"bounds":bounds}).to_string()).unwrap()).unwrap()
+            };
+            assert!(query([0., 0., 16., 16.]).is_empty());
+            let all = query([0., 0., 256., 256.]);
+            assert!(all.iter().all(|hit| hit["layerType"] == "fill-extrusion"));
+            for h in [20, 150] {
+                assert!(
+                    all.iter().any(|hit| hit["properties"]["h"].as_f64() == Some(f64::from(h))),
+                    "{tiled} {shape} {all:?}"
+                );
+            }
+            let mut red = 0;
+            for x in 128..256 {
+                let i = 4 * (129 * 256 + x);
+                let px = &pixels[i..i + 3];
+                // Orthographic edges use coverage AA. A partially red pixel
+                // can have its center outside the geometric footprint.
+                if px[1] > 30 || px[0].abs_diff(px[2]) < 50 {
+                    continue;
+                }
+                let p = x as f64 + 0.5;
+                let hits = query([p, 129.5, p, 129.5]);
+                let h = if px[0] > px[2] {
+                    red += 1;
+                    150
+                } else {
+                    20
+                };
+                assert_eq!(hits.len(), 1, "{tiled} {shape} {x}");
+                assert_eq!(hits[0]["properties"]["h"].as_f64(), Some(f64::from(h)), "{tiled} {shape} {x}");
+            }
+            assert!(red > 10);
+        }
+    }
+
+    #[test]
     fn perspective_shows_walls_and_the_nearest_surface_in_any_order() {
         let low = rect_feature(0.0006, -0.0002, 0.0009, 0.0002, json!({"h": 20, "c": "#00f"}));
         let tall = rect_feature(0.0003, -0.0002, 0.0005, 0.0002, json!({"h": 150, "c": "#f00"}));
@@ -6067,6 +6253,30 @@ mod tests {
             let kept = r.render().unwrap();
             assert_eq!(kept, render_geojson(style(60.0), v));
             assert_ne!(kept, render_geojson(style(60.0), View { tiled: true, ..v }));
+        }
+    }
+
+    #[test]
+    fn a_query_inside_one_tile_excludes_the_other_tiles_buffer() {
+        let building = rect_feature(-0.0003, 0.0018, 0.0003, 0.0022, json!({"h":30,"c":"#f00"}));
+        for shape in ["flat", "gabled"] {
+            let mut style = blocks(vec![building.clone()], json!({}));
+            style["layers"][1]["layout"] = json!({"fill-extrusion-roof-shape":shape});
+            for tiled in [false, true] {
+                let view = View { tiled, ..camera_view([0., 0.002], 0.) };
+                let mut r = Renderer::new(&style.to_string(), view).unwrap();
+                r.enable_feature_queries();
+                assert!(r.needs().is_empty());
+                let pixels = r.render().unwrap();
+                assert_eq!(pixels, render_geojson(style.clone(), view));
+                let index = r.take_feature_index().unwrap();
+                for x in [110., 140.] {
+                    let q = json!({"bounds":[x,125.,x+5.,130.]});
+                    let hits: Vec<serde_json::Value> =
+                        serde_json::from_str(&index.query_json(&q.to_string()).unwrap()).unwrap();
+                    assert_eq!(hits.len(), 1, "{tiled} {shape} {x} {hits:?}");
+                }
+            }
         }
     }
 

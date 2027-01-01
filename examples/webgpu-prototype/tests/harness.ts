@@ -896,10 +896,46 @@ const tests = {
     return frames;
   },
 
+  async roofShadows() {
+    const block = (id: number, left: number, right: number, h: number) => ({
+      type: 'Feature', id, properties: { h }, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(left, 120), toLngLat(right, 120), toLngLat(right, 200),
+        toLngLat(left, 200), toLngLat(left, 120),
+      ]] },
+    });
+    const core = new Core(wasm, { version: 8, state: { darkness: { default: 0 } },
+      light: { position: [1, 270, 45], 'shadow-intensity': ['global-state', 'darkness'],
+        intensity: 0.7, 'ambient-intensity': 0.3 },
+      sources: { s: { type: 'geojson', data: { type: 'FeatureCollection',
+        features: [block(1, 90, 150, 1000), block(2, 160, 242, 100)] } } },
+      layers: [{ type: 'fill-extrusion', id: 'b', source: 's', paint: {
+        'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-color': '#eeeeee',
+      } }],
+    }, view());
+    const executor = await gpu();
+    const out = [];
+    for (const [darkness, height] of [[0], [1], [1], [1, 100], [1, 1000], [0]] as const) {
+      executor.change(core, () => {
+        core.setGlobalState({ darkness });
+        if (height) core.edit([{ type: 'update-geojson', id: 's', upsert: [block(1, 90, 150, height)], remove: [] }]);
+      });
+      const rgba = await executor.pixels();
+      const cpu = core.render();
+      const colors = (bytes: Uint8Array | Uint8ClampedArray) =>
+        [120, 175, 226].map(x => bytes[(160 * 512 + x) * 4]!);
+      out.push({ gpu: colors(rgba), cpu: colors(cpu.bytes), hits: executor.hits(175, 160) });
+      cpu.hits.free();
+    }
+    executor.destroy();
+    core.free();
+    return out;
+  },
+
   async roofStyles() {
     // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
+    // A square has a zero-length hip ridge, identical to a pyramid.
     const polygon = { type: 'Polygon', coordinates: [[toLngLat(90, 110), toLngLat(190, 110),
-      toLngLat(190, 210), toLngLat(90, 210), toLngLat(90, 110)]] };
+      toLngLat(190, 220), toLngLat(90, 220), toLngLat(90, 110)]] };
     const core = new Core(wasm, { version: 8,
       state: { darkness: { default: 0 }, sunPosition: { default: [1, 270, 45] },
         skyTint: { default: '#ffffff' }, ambient: { default: 0.5 }, direct: { default: 0.5 } },
@@ -998,7 +1034,8 @@ const tests = {
         'fill-extrusion-ambient-occlusion-wall-radius': 20,
         'fill-extrusion-ambient-occlusion-wall-intensity': id === 'high' ? 0.6 : 0 },
     });
-    const core = new Core(wasm, { version: 8, sources: { s: { type: 'geojson', data } }, layers: [
+    // Use white ambient light to isolate one blend of the lit red roof over white.
+    const core = new Core(wasm, { version: 8, light: { intensity: 0 }, sources: { s: { type: 'geojson', data } }, layers: [
       { id: 'sky', type: 'background', paint: { 'background-color': '#000' } },
       { id: 'land', type: 'fill', source: 's', filter: ['==', ['id'], 2], paint: { 'fill-color': '#fff' } },
       layer('high', 100, '#f00'),
@@ -1070,12 +1107,13 @@ const tests = {
         return { color: [...rgba.slice(offset, offset + 4)], hits: executor.hits(x + 0.5, y + 0.5) };
       };
       // The same Wasm instance can switch back to orthographic rendering
-      // between GPU frames. Lighting differs, but roof order must survive edits.
+      // between GPU frames. Check roof lighting and order after each edit.
       const cpu = core.render();
       const offset = (512 * 250 + 140) * 4;
       const cpuRoof = [...cpu.bytes.slice(offset, offset + 3)];
+      const cpuHits = [140, 385, 352, 410].map(x => cpu.hits.at(x + 0.5, 250.5));
       cpu.hits.free();
-      out.push({ stage, cpuRoof, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
+      out.push({ stage, cpuRoof, cpuHits, uploaded: executor.uploaded, overlap: at(140, 250), roof: at(385, 250), wall: at(352, 250),
         hole: at(410, 250), seam: at(385, 256), outer: at(470, 250) });
     }
     executor.destroy();
@@ -1354,6 +1392,29 @@ const tests = {
     executor.destroy();
     const [prepare, idle] = sums.map(v => +(v / repeats).toFixed(2));
     return { edit: +(edited / repeats).toFixed(2), prepare, gpu: idle, uploaded: Math.round(uploaded / repeats), most, first };
+  },
+
+  async failedUpload() {
+    const core = new Core(wasm, style(features(500)), view());
+    const executor = await gpu();
+    try {
+      executor.change(core, () => {});
+      const bad = core.gpuFrame();
+      const waiting = core.gpuFrame();
+      executor.prepare({ ...bad, bytes: new Uint8Array(0) });
+      executor.prepare(waiting);
+      let failed = false;
+      try { executor.present(); } catch { failed = true; }
+      const released = [bad, waiting].map(({ hits }) => {
+        try { hits.at(0, 0); } catch (error) { return String(error).includes('given up'); }
+        return false;
+      });
+      executor.change(core, () => {});
+      return { failed, released, hits: executor.hits(330, 300) };
+    } finally {
+      executor.destroy();
+      core.free();
+    }
   },
 
   /** Give up the hits on screen before each change. */

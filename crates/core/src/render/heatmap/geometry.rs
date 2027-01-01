@@ -470,6 +470,40 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_paths_cover_the_globe_at_any_center() {
+        let line = json!({"type":"LineString","coordinates":[[-179.9,20],[-90,20],[0,20],[90,20],[179.9,20]]});
+        let area = json!({"type":"Polygon","coordinates":[
+            [[-179.9,-30],[179.9,-30],[179.9,30],[-179.9,30],[-179.9,-30]]
+        ]});
+        for (mode, geometry) in [("line", line), ("polygon", area)] {
+            let style = json!({"version":8,"projection":{"type":"globe"},
+            "sources":{"s":{"type":"geojson","tolerance":0,"data":{
+                "type":"Feature","properties":{},"geometry":geometry
+            }}},
+            "layers":[{"id":"h","type":"heatmap","source":"s","layout":{"heatmap-geometry-mode":mode},"paint":{
+                "heatmap-radius":20,"heatmap-weight":0.5,
+                "heatmap-color":["interpolate",["linear"],["heatmap-density"],0,"black",1,"white"]
+            }}]});
+            for lon in [-170., -120., -10., 0., 10., 60., 170.] {
+                let view = View {
+                    zoom: 1.,
+                    center: [lon, 0.],
+                    width: 256,
+                    height: 256,
+                    tiled: false,
+                    ..View::tile(0, 0, 0, 512)
+                };
+                let img = Renderer::new(&style.to_string(), view).unwrap().render().unwrap();
+                for x in (32..=224).step_by(16) {
+                    let peak = (0..256).map(|y| red(&img, x, y)).max().unwrap();
+                    // Overlapping copies would add up to twice the density.
+                    assert!((90..=140).contains(&peak), "{mode} at {lon}, column {x}: {peak}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn heatmap_points_keep_their_kernel_in_all_modes() {
         let mut r = renderer(json!({"type":"Point","coordinates":[0,0]}));
         let original = r.render().unwrap();

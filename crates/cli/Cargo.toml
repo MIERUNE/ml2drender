@@ -15,7 +15,7 @@ font-faces = ["ml2drender/font-faces", "word-breaks"]
 word-breaks = ["ml2drender/word-breaks"]
 
 [dependencies]
-ml2drender = { path = "../core", features = ["label-reports", "render-tests", "scene-capture"] }
+ml2drender = { path = "../core", features = ["label-reports", "render-tests", "scene-capture", "cpu-extrusion"] }
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
