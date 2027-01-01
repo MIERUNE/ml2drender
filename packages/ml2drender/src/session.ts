@@ -396,6 +396,8 @@ interface Applied extends Composition {
   draws?: Set<(frame: MapFrame | undefined) => void>;
   /** Replaces a crashed backend. Set once per revision, so that a view which always crashes cannot loop. */
   restart?: Promise<void>;
+  /** Why this revision cannot be drawn. The same for each later draw. */
+  failure?: Error;
   loading: boolean;
 }
 
@@ -472,6 +474,11 @@ function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQu
     getClusterChildren: query?.clusterChildren ?? disabled,
     getClusterLeaves: query?.clusterLeaves ?? disabled,
   });
+}
+
+/** What crashed. Draws after the crash fail with an error that only refers to it. */
+function crashCause(error: unknown): unknown {
+  return error instanceof Error && error.cause ? error.cause : error;
 }
 
 /** `onRestart` receives a crash that the session hides by drawing again on a new backend. */
@@ -737,7 +744,7 @@ export function createSession(
     active.backend = backend;
     active.loading = false;
     old.dispose();
-    onRestart?.(error);
+    onRestart?.(crashCause(error));
   }
 
   async function publish() {
@@ -972,7 +979,9 @@ export function createSession(
       // Draws that overlap share the new backend.
       await (active.restart ??= restart(active, error));
       if (active !== current) return undefined;
-      if (active.backend === backend) throw error;
+      if (active.backend === backend) {
+        throw active.failure ??= new Error('The renderer crashed again on this view. It may need a larger memoryLimit', { cause: crashCause(error) });
+      }
       return attempt(active, view, nowMs, hints);
     }
   }

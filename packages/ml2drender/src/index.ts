@@ -197,7 +197,7 @@ export type SessionOptions = InitOptions & SnapshotOptions & {
   /** Receive a failed download in progressive mode. Defaults to `console.error`. The session keeps
    * drawing the resources it has. Also receives a crash of the renderer, such as running out of
    * `memoryLimit`, when the session starts a new one and draws again. That happens once per submitted
-   * revision. If it crashes again, `render()` rejects. With `retryPolicy: 'backoff'` (default), later renders request a
+   * revision. If it crashes again, `render()` rejects until the next revision. With `retryPolicy: 'backoff'` (default), later renders request a
    * failed URL again after a growing delay; with `retryPolicy: 'manual'`, retries happen only when
    * the host calls `session.retryFailed()`. */
   onError?: (error: unknown) => void;
