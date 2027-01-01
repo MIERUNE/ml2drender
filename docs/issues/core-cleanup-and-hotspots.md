@@ -49,6 +49,24 @@ Audit of `431dac81` identifies four concrete follow-ups that do not overlap acti
 3. **Extract `fill.rs` from `crates/core/src/render/mod.rs` and audit remaining `core::slice::sort` Wasm bloat.** After `#477` moved `densify.rs`, `background.rs` and `circle.rs` out, `render/mod.rs` still spans 5,791 lines (largely `FillBucket` and `draw_fill`, with `render::draw_fill` at 57 KB in [wasm-functions.md](../measurements/wasm-functions.md)), alongside `lib.rs` (4,761 lines) and `render/line.rs` (4,069 lines). Splitting `fill.rs` makes the largest renderer module manageable; separately, ~429 KB raw of `core::slice::sort` bodies remain in the Wasm build and can be audited for cold or small-slice consolidations using paired timings and compressed size checks.
 4. **Already tracked elsewhere (cross-reference only):** single-pass strict style validation and compilation (`CompiledStyle::check` + renderer build) is tracked in [renderer-cooperation-and-roadmap.md](renderer-cooperation-and-roadmap.md#prioritize-reuse-of-compiled-layers); preserving `symbol::fade::Fades` across `set_compiled_style` is tracked in [reactivity.md](reactivity.md#checks-from-before-acceptance); and `DisplaySession` / Worker presenter work is tracked in [interactive-map-roadmap.md](interactive-map-roadmap.md#workflow-support).
 
+## First static render: measured non-targets
+
+Where does the first static render still spend its time, and which small changes are not worth another attempt? These profiles use `0e686809` in Wasm on Node, drawing 800×600 at z14 with a new renderer for each image and responses served from memory. Shares are inclusive, cover only the main stages and come from a sampling profiler on a loaded machine, so read them as approximate.
+
+| Style | Total | Style setup | Resource delivery | Lines | Fills | Symbol preparation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| OpenFreeMap Liberty | 27.5 ms | 5% | 19% | 32% | 6% | 10% |
+| VersaTiles | 33.1 ms | 9% | 10% | 17% | 9% | 30% |
+| Americana | 45.8 ms | 43% | 8% | 14% | 2% | 10% |
+| swisstopo | 60.8 ms | 6% | 28% | 15% | 20% | 17% |
+| GSI optimal | 24.9 ms | 14% | 10% | 42% | 4% | 6% |
+
+No single function outside line drawing dominates across these styles. Three prototypes were measured against an unchanged build and dropped:
+
+- **Skip the end cuts on rows away from both ends of a thin segment** (`rasterize_segment`). Pixels matched in 198 views, but drawing only the line layers changed by −1.9% in Liberty and −0.5% in VersaTiles over 120 pairs, with the prototype faster in just 68 and 63 of them. Whole views showed no gain. Earlier attempts to shade these rows four pixels at a time (#332, #334, #705) were closed as well.
+- **Read one- and two-byte tag indices directly in `tinymvt`'s selective decoder.** Scanning tags is the largest single part of delivery in Liberty. Decoding real tiles took 0.7–5.2% less time, which is under 0.3% of a Liberty render. It can go along with another `tinymvt` change.
+- **Avoid the layer declarations that `LayerEditor` stores for later edits** (ml-style-vm 0.2.4). Reusing one buffer gave no consistent gain. Leaving them out entirely would save about 3.3 ms in Americana and 0.1–0.4 ms in the other four styles, and only when a style is compiled. Building them on the first edit instead means keeping the parsed style in memory or parsing it again. Reusing a `CompiledStyle` already avoids this cost for later images.
+
 ## Historical audit
 
 ### Priority 0: correctness and cache-integrity hazards

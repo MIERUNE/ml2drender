@@ -86,7 +86,7 @@ impl super::Writer {
                 let end = runs.last().unwrap().end * size_of::<Row>();
                 self.run(super::Run::Words(pairs));
                 self.record(id, "vertex", offset, start);
-                self.writes.last_mut().unwrap()["scatterEnd"] = end.into();
+                self.writes.last_mut().unwrap().scatter_end = Some(end);
                 return;
             }
             // For dense edits, bridge at most 1 KiB of unchanged vertices.

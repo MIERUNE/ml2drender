@@ -682,6 +682,7 @@ dependencies = [
  "ml2d-webp",
  "png",
  "proptest",
+ "serde",
  "serde_core",
  "serde_json",
  "skrifa",

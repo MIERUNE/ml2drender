@@ -140,13 +140,19 @@ pub(crate) struct Level {
     pub(crate) px: Vec<[u8; 4]>,
 }
 
+// A GPU frame can outlive the texture. Share only the mip it uploads.
+#[cfg(feature = "gpu-prototype")]
+type StoredLevel = std::sync::Arc<Level>;
+#[cfg(not(feature = "gpu-prototype"))]
+type StoredLevel = Level;
+
 pub struct Texture {
-    base: Level,
+    base: StoredLevel,
     max_mip: u32,
     opaque: bool,
     // Allocate the slots on first minification. Their addresses stay fixed while
     // a sampler holds a reference to one level and requests another.
-    mips: OnceCell<Box<[OnceCell<Level>]>>,
+    mips: OnceCell<Box<[OnceCell<StoredLevel>]>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -228,6 +234,8 @@ impl Texture {
 
     fn from_level_opaque(base: Level, mipmaps: bool, opaque: bool) -> Self {
         let max_mip = if mipmaps { base.w.max(base.h).max(1).ilog2() } else { 0 };
+        #[cfg(feature = "gpu-prototype")]
+        let base = StoredLevel::new(base);
         Texture { base, max_mip, opaque, mips: OnceCell::new() }
     }
 
@@ -238,7 +246,7 @@ impl Texture {
     }
 
     #[inline(never)]
-    fn build_mips(&self, count: usize) -> &Level {
+    fn build_mips(&self, count: usize) -> &StoredLevel {
         let mips = self.mips.get_or_init(|| (0..self.max_mip).map(|_| OnceCell::new()).collect());
         let mut prev = &self.base;
         for slot in &mips[..count] {
@@ -247,7 +255,7 @@ impl Texture {
         prev
     }
 
-    fn downsample(prev: &Level) -> Level {
+    fn downsample(prev: &Level) -> StoredLevel {
         let (w, h) = ((prev.w / 2).max(1), (prev.h / 2).max(1));
         let mut px = vec![[0u8; 4]; w * h];
         let simd_w = if prev.w >= 8 { (w / 4) * 4 } else { 0 };
@@ -298,11 +306,19 @@ impl Texture {
                 }
             }
         }
-        Level { w, h, px }
+        let level = Level { w, h, px };
+        #[cfg(feature = "gpu-prototype")]
+        let level = StoredLevel::new(level);
+        level
     }
 
     #[inline]
     pub(crate) fn mip_level(&self, idx: usize) -> &Level {
+        self.stored_level(idx)
+    }
+
+    #[inline]
+    pub(crate) fn stored_level(&self, idx: usize) -> &StoredLevel {
         let idx = idx.min(self.max_mip as usize);
         if idx == 0 {
             return &self.base;
@@ -666,7 +682,7 @@ mod tests {
     #[test]
     fn empty_texture_has_only_the_base_level() {
         let tex = Texture::from_level(Level { w: 0, h: 0, px: Vec::new() }, true);
-        assert!(std::ptr::eq(tex.mip_level(usize::MAX), &tex.base));
+        assert!(std::ptr::eq(tex.stored_level(usize::MAX), &tex.base));
     }
 
     #[test]

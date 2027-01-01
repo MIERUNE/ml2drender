@@ -18,6 +18,11 @@ use color_relief::ColorRamp;
 use hillshade::HillshadeParams;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
+// GPU frames can share the immutable, backfilled elevations across threads.
+#[cfg(not(feature = "gpu-prototype"))]
+use std::rc::Rc as DemRef;
+#[cfg(feature = "gpu-prototype")]
+use std::sync::Arc as DemRef;
 
 /// Skip disabled hillshading before resolving tiles. Color stops require the
 /// source encoding, which becomes available with the first tile.
@@ -241,11 +246,11 @@ impl Dem {
 
 /// A loaded DEM tile. Its border is whatever the last drawn tile filled in, so that `backfillDEM`
 /// needs no copy of the whole tile.
-pub struct SharedDem(RefCell<Rc<Dem>>);
+pub struct SharedDem(RefCell<DemRef<Dem>>);
 
 impl SharedDem {
     pub fn new(dem: Dem) -> SharedDem {
-        SharedDem(RefCell::new(Rc::new(dem)))
+        SharedDem(RefCell::new(DemRef::new(dem)))
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -263,7 +268,7 @@ pub struct DemTile {
     /// they are, both in widths of this one.
     borders: Vec<Border>,
     /// Kept for layers that read elevations. While it is, its border does not change.
-    filled: OnceCell<Rc<Dem>>,
+    filled: OnceCell<DemRef<Dem>>,
     slopes: OnceCell<Texture>,
 }
 
@@ -277,13 +282,14 @@ impl DemTile {
         Self { borders, ..self }
     }
 
-    fn fill(&self) -> Rc<Dem> {
+    fn fill(&self) -> DemRef<Dem> {
         // A world copy of this tile can be its own neighbor: read them all before writing.
-        let neighbors: Vec<_> = self.neighbors.iter().map(|(n, dx, dy)| (Rc::clone(&n.0.borrow()), *dx, *dy)).collect();
-        let borders: Vec<_> = self.borders.iter().map(|(n, ..)| Rc::clone(&n.0.borrow())).collect();
+        let neighbors: Vec<_> =
+            self.neighbors.iter().map(|(n, dx, dy)| (DemRef::clone(&n.0.borrow()), *dx, *dy)).collect();
+        let borders: Vec<_> = self.borders.iter().map(|(n, ..)| DemRef::clone(&n.0.borrow())).collect();
         let mut shared = self.raw.0.borrow_mut();
         // This copies the tile if another drawn tile keeps it with its own border.
-        let dem = Rc::make_mut(&mut shared);
+        let dem = DemRef::make_mut(&mut shared);
         dem.replicate_border();
         for (neighbor, dx, dy) in &neighbors {
             dem.backfill(neighbor, *dx, *dy);
@@ -292,7 +298,7 @@ impl DemTile {
             let texels = dem.dim as f64;
             dem.backfill_scaled(border, *side, corner.map(|v| v * texels), scale * texels / border.dim as f64);
         }
-        Rc::clone(&shared)
+        DemRef::clone(&shared)
     }
 
     fn dim(&self) -> usize {
@@ -301,6 +307,10 @@ impl DemTile {
 
     /// The elevations, with the border from the neighbors.
     pub fn elevations(&self) -> &Dem {
+        self.shared_elevations()
+    }
+
+    pub(crate) fn shared_elevations(&self) -> &DemRef<Dem> {
         self.filled.get_or_init(|| self.fill())
     }
 
