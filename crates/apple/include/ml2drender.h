@@ -17,6 +17,14 @@ typedef struct {
 const char *ml2d_last_error(void);
 void ml2d_bytes_free(Ml2dBytes bytes);
 
+// Offline PROJJSON for one EPSG code. The code list is borrowed for the lifetime of the library.
+Ml2dBytes ml2d_epsg(uint32_t code);
+typedef struct {
+  const uint32_t *ptr;
+  size_t len;
+} Ml2dEpsgCodes;
+Ml2dEpsgCodes ml2d_epsg_codes(void);
+
 // A renderer of the style (JSON text), or NULL on error. Set a view before needs.
 Ml2dRenderer *ml2d_renderer_new(const uint8_t *style, size_t len);
 void ml2d_renderer_free(Ml2dRenderer *r);

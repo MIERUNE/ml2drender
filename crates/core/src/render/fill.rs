@@ -10,6 +10,8 @@ use super::{
 mod build;
 #[cfg(feature = "cpu-extrusion")]
 mod buildings;
+#[cfg(all(test, feature = "cpu-extrusion"))]
+pub(super) use buildings::ROOF_HEIGHTS;
 #[cfg(feature = "cpu-extrusion")]
 pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall};
 #[cfg(feature = "gpu-prototype")]
@@ -782,6 +784,9 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                                 continue;
                             };
                             (pa, pb, sa, sb, va, vb) = (cpa, cpb, csa, csb, cva, cvb);
+                        }
+                        if !(sa[0].is_finite() && sa[1].is_finite() && sb[0].is_finite() && sb[1].is_finite()) {
+                            continue;
                         }
                         // Where the tile cuts a polygon that goes on to the pole.
                         if edge

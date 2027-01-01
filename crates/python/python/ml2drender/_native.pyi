@@ -88,6 +88,12 @@ def camera_bbox(
 ) -> tuple[float, float, float, float]:
     """Unrotated projected bounds around a CRS point."""
 
+def epsg(code: int) -> str | None:
+    """PROJJSON for a code in the offline catalog."""
+
+def epsg_codes() -> list[int]:
+    """Available numeric EPSG codes in ascending order."""
+
 def tile_matrix(
     projjson: str, grid: str, z: int, x: int, y: int
 ) -> tuple[tuple[float, float, float, float], float, float]:

@@ -27,6 +27,7 @@ for (const type of ['mercator', 'globe', 'vertical-perspective', 'identity'] as 
     const frame = (await session.render())!;
     assert.ok(session.presentFrame(frame, () => {}));
     const map = session.presented.getSnapshot()!, camera = frameCamera(frame)!;
+    assert.ok(!('projjson' in camera));
     const at = JSON.stringify({ type, view });
     for (let n = 0; n < 12; n++) {
       const point = [random(-20, 110), random(-20, 110)] as const;

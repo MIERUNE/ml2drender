@@ -497,7 +497,11 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             (Some((rotations, crs)), _) => {
                 self.project_warped(&stroke, b, rotations, crs, texture.scale_x != 0.0, all_near, scratch)
             }
-            (None, Some(warp)) => self.project_globe(&stroke, b, warp, scratch),
+            (None, Some(warp)) => {
+                if !self.project_globe(&stroke, b, warp, scratch) {
+                    return;
+                }
+            }
             (None, None) => self.project_flat(&stroke, b, scratch),
         }
         // In Mercator the extruded, translated vertices bound the whole strip.
@@ -601,8 +605,9 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     }
 
     /// Globe: extrude in world space scaled by `projectLineThickness(tileY)` and project onto
-    /// the sphere, matching MapLibre GL JS `line.vertex.glsl`.
-    fn project_globe(&self, stroke: &Stroke, b: LineSlice<'_>, warp: &Warp, scratch: &mut VertexScratch) {
+    /// the sphere, matching MapLibre GL JS `line.vertex.glsl`. Returns `false` when the entire
+    /// feature lies behind the horizon.
+    fn project_globe(&self, stroke: &Stroke, b: LineSlice<'_>, warp: &Warp, scratch: &mut VertexScratch) -> bool {
         let VertexScratch { screen, extruded_x, .. } = scratch;
         let ctx = self.style.ctx;
         let tr = self.tile.tr;
@@ -610,12 +615,36 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let g = warp.globeness();
         let planet_scale = warp.planet_scale();
         let ws = ctx.transform.world_size;
+        let visible_world_y = warp.globe_visible_y_range().and_then(|[min_y, max_y]| {
+            // `v.extrude` and `v.offset` are `i8` scaled by `EXTRUDE_SCALE`, and `cos(lat) > 0.086`
+            // on clamped Mercator `y in [0, 1]`.
+            let max_ext_y = (stroke.offset.abs() + stroke.outset.abs()) * (128.0 / EXTRUDE_SCALE);
+            let max_dy = max_ext_y * (planet_scale / 0.08) + tr[1].abs();
+            max_dy.is_finite().then_some([min_y * ws - max_dy, max_y * ws + max_dy])
+        });
+        if let Some([lo_world, hi_world]) = visible_world_y
+            && b.bounds != [i16::MIN, i16::MIN, i16::MAX, i16::MAX]
+        {
+            let y_min = (self.to_world)([0.0, f64::from(b.bounds[1])])[1];
+            let y_max = (self.to_world)([0.0, f64::from(b.bounds[3])])[1];
+            if y_min > hi_world || y_max < lo_world {
+                return false;
+            }
+        }
         let tile_px = ctx.tile_px(&self.tile.tf.tile);
         let cos_lut = dem::mercator_cos_lat_lut();
         extruded_x.clear();
         screen.clear();
         screen.extend(b.vertices.iter().map(|v| {
             let w = (self.to_world)(v.pos);
+            if let Some([lo_world, hi_world]) = visible_world_y
+                && (w[1] > hi_world || w[1] < lo_world)
+            {
+                if clip_x {
+                    extruded_x.push(0.0);
+                }
+                return w;
+            }
             let [ox, oy] = stroke.extrude(v);
             let my = (w[1] / ws).clamp(0.0, 1.0);
             let cos_lat = dem::mercator_cos_lat_with(cos_lut, my) as f64;
@@ -628,6 +657,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             [w[0] + dx, w[1] + dy]
         }));
         ctx.transform.world_to_screen_batch(screen);
+        true
     }
 
     /// Other projections: project the centre line and extrude it on the screen.

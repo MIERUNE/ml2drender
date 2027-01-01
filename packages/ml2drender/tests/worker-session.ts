@@ -1,13 +1,26 @@
 // End-to-end WorkerMapSession proxy tests over MessageChannel with real Wasm rendering.
 // Run: node tests/worker-session.ts
 import assert from 'node:assert/strict';
+import { checkProjectedSession } from './projected-session.ts';
 import { readFileSync } from 'node:fs';
 import {
-  createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
+  MapRenderer, createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
   type MapOverlay, type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
 } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, () => createMapSession({ wasm, queryable: true, progressive: false }));
+  try {
+    await checkProjectedSession(createWorkerSession(port1, { wasm }), style => MapRenderer.init(style, { wasm }));
+  } finally {
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
 
 const degree = 360 / (512 * 2 ** 12);
 const dotStyle = (x: number, color = '#70eece', id = 1): StyleSpecification => ({
