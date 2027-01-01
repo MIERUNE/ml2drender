@@ -14,7 +14,7 @@ ml2drender renders like GL JS by default. Where an exact GL JS match costs quali
 
 The GL JS render tests use the defaults, with `LineBreaking::GlJs`. `@ml2drender/testing` stands in for GL JS and uses it too. Views without a GL JS reference, such as ml2drender's own projected-view snapshots, may opt in.
 
-Compatibility does not extend to errors. Where the style specification or the math shows that GL JS is wrong, the correct result is the default. A difference from another renderer alone does not show that. The render tests list each case with its reason in `known-failures.json`. There are five so far.
+Compatibility does not extend to errors. Where the style specification or the math shows that GL JS is wrong, the correct result is the default. A difference from another renderer alone does not show that. The render tests list each case with its reason in `known-failures.json`, whose `upstream_bugs` links the reports that we know of. There are five so far.
 
 **Hillshade slopes at low zooms.** GL JS interpolates the latitude linearly across a Mercator tile. Up to latitude 75° this makes slopes up to 55% too gentle at zooms 0 and 1, 16% at zoom 2 and 7% at zoom 3, and by less than 0.5% from zoom 5. We take the latitude from the Mercator position, as our projected views already did. There is no option to restore the error.
 
