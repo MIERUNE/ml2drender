@@ -55,6 +55,7 @@ fn overlap(v: [f64; 2], a: [f64; 2], b: [f64; 2]) -> bool {
 }
 
 /// Whether edges that do not follow each other do more than touch where both end. Their bounds must touch.
+#[inline(always)]
 fn conflict(edges: &[Edge], i: usize, j: usize) -> bool {
     let (s, o) = (&edges[i], &edges[j]);
     if s.next as usize == j || o.next as usize == i {
@@ -93,8 +94,20 @@ impl RingCheck {
         out: &mut Vec<[u32; 2]>,
     ) -> bool {
         const LIMIT: f64 = (1 << 23) as f64;
-        if points.len() > 1 << 24 || !points.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
+        // Bound the pairwise containment work in holes_inside before building edges.
+        if points.len() > 1 << 24 || ring_lens.len() > 64 {
             return false;
+        }
+        // Collect the bounds for packing while validating the coordinates.
+        let [mut left, mut top, mut right, mut bottom] = [LIMIT, LIMIT, -LIMIT, -LIMIT];
+        for &[x, y] in points {
+            if x.trunc() != x || y.trunc() != y || x.abs() >= LIMIT || y.abs() >= LIMIT {
+                return false;
+            }
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
         }
         self.edges.clear();
         let begin = out.len();
@@ -127,7 +140,14 @@ impl RingCheck {
             back |= overlap(edges[0].p, edges[count - 1].p, edges[0].q);
             start += len;
         }
-        let ok = !back && self.separate();
+        // Use exact pair tests only when the packed bounds would also be exact.
+        let size = (right - left).max(bottom - top) as u32;
+        let ok = !back
+            && if ring_lens.len() == 1 && self.edges.len() <= 8 && size <= FAR {
+                self.small_ring_separate()
+            } else {
+                self.separate(left, top, size)
+            };
         let ok = ok && self.holes_inside(ring_lens, points);
         if !ok {
             out.truncate(begin);
@@ -141,9 +161,6 @@ impl RingCheck {
     fn holes_inside(&mut self, lens: &[usize], points: &[[f64; 2]]) -> bool {
         if lens.len() <= 1 {
             return true;
-        }
-        if lens.len() > 64 {
-            return false;
         }
         self.rings.clear();
         let mut start = 0;
@@ -181,15 +198,27 @@ impl RingCheck {
         true
     }
 
+    /// For a single small ring, compare non-adjacent pairs directly. Skip
+    /// the preceding edge and, for the closing edge, the first one too.
+    fn small_ring_separate(&self) -> bool {
+        for (i, a) in self.edges.iter().enumerate().skip(2) {
+            for j in usize::from(a.next == 0)..i - 1 {
+                let b = &self.edges[j];
+                let apart =
+                    |k: usize| a.p[k].max(a.q[k]) < b.p[k].min(b.q[k]) || b.p[k].max(b.q[k]) < a.p[k].min(a.q[k]);
+                if !apart(0) && !apart(1) && conflict(&self.edges, i, j) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Whether no edges conflict that do not follow each other. Edges that do are near each other, so blocks of
     /// them rule out most pairs at once. Gives up if too many are left.
-    fn separate(&mut self) -> bool {
+    fn separate(&mut self, left: f64, top: f64, size: u32) -> bool {
         let Self { edges, lows, highs, blocks, .. } = self;
-        let [left, top, right, bottom] = edges.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |a, e| {
-            [a[0].min(e.p[0]), a[1].min(e.p[1]), a[2].max(e.p[0]), a[3].max(e.p[1])]
-        });
         // Coarser bounds still touch wherever the exact ones do.
-        let size = (right - left).max(bottom - top) as i32 as u32;
         let shift = (size >> 15).checked_ilog2().map_or(0, |n| n + 1);
         lows.clear();
         highs.clear();
@@ -290,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_find_what_comparing_all_pairs_does() {
+    fn ring_checks_match_all_pairs() {
         let mut state = 0x9e3779b97f4a7c15u64;
         let mut next = move |n: u64| {
             state ^= state << 13;
@@ -299,17 +328,21 @@ mod tests {
             state % n
         };
         let mut found = [0; 2];
-        for _ in 0..2000 {
+        for i in 0..2600 {
             // A star whose corners now and then leave their place.
-            let n = 33 + next(100);
+            // Include both sides of the cutoff for comparing small rings directly.
+            let n = if i < 2000 { 33 + next(100) } else { 4 + next(6) };
             let ring: Vec<[f64; 2]> = (0..n)
                 .map(|i| {
-                    let i = if next(150) == 0 { next(n) } else { i };
+                    let i = if next(if n <= 9 { 6 } else { 150 }) == 0 { next(n) } else { i };
                     let (sin, cos) = (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos();
                     let r = (30 + next(100)) as f64;
                     [(r * cos).round(), (r * sin).round()]
                 })
                 .collect();
+            if signed_area(&ring) == 0.0 {
+                continue;
+            }
             // Also where the packed bounds are coarser than the coordinates.
             for scale in [1.0, 3000.0] {
                 let ring: Vec<[f64; 2]> = ring.iter().map(|p| p.map(|v| v * scale)).collect();

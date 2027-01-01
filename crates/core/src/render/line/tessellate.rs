@@ -36,15 +36,18 @@ pub(super) fn perp(a: P) -> P {
 pub(super) fn dist(a: P, b: P) -> f64 {
     mag(sub(a, b))
 }
-fn js_round(v: f64) -> f64 {
-    crate::expression::js::round(v)
-}
 
 /// `Math.round(63 * v)` as stored in the vertex attributes: the extrude bytes go into a
 /// `Uint8Array` offset by 128 (decoded as `byte - 128`), `a_offset_normal` into an `Int8Array`.
 /// Both wrap to the same signed byte; the shader divides it by 63 again.
+#[inline]
 fn quantize(v: f64) -> i8 {
-    ((js_round(EXTRUDE_SCALE * v) as i64 + 128).rem_euclid(256) - 128) as i8
+    let x = EXTRUDE_SCALE * v;
+    // As in js::round, ties go toward positive infinity. The integer cast
+    // discards the sign of zero and narrowing to i8 keeps the low byte.
+    let lower = x.floor();
+    let rounded = if x - lower >= 0.5 { lower + 1.0 } else { lower };
+    rounded as i64 as i8
 }
 
 const FLAG_ROUND: u32 = 1 << 31;
@@ -207,43 +210,55 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn add_half_vertex(&mut self, p: P, ex: f64, ey: f64, ox: f64, oy: f64, round: bool, up: bool) {
-        // GL JS stores the progress of a `lineMetrics` line as a fraction of the largest distance,
-        // so its dashes and patterns stretch with the line. Measure in tile units like other lines.
-        let total = if self.clip.is_some() { self.scaled_distance * self.whole_length() } else { self.scaled_distance };
-        // Stored as an integer of half the distance (LINE_DISTANCE_SCALE), decoded times two.
-        let half = (total * 0.5) as i64;
-        let inline_half = if (0..LINESOFAR_MASK as i64).contains(&half) {
-            if !self.linesofar_f64.is_empty() {
-                self.linesofar_f64.push((half as f64) * 2.0);
-            }
-            half as u32
-        } else {
-            if self.linesofar_f64.is_empty() {
-                self.linesofar_f64.reserve(self.vertices.len() + 1);
-                self.linesofar_f64.extend(self.vertices.iter().map(|v| v.inline_linesofar()));
-            }
-            self.linesofar_f64.push((half as f64) * 2.0);
-            LINESOFAR_MASK
-        };
-        if self.clip.is_some() || !self.gradients.is_empty() {
-            if self.gradients.is_empty() {
-                self.gradients.resize(self.vertices.len(), (0.0, 0));
-            }
-            // A collapsed clip has a constant color and no distance along its ramp.
-            let uv_x = match self.clip {
-                Some((s, e)) if e != s => ((self.scaled_distance - s) / (e - s)) as f32,
-                _ => 0.0,
-            };
-            let split = self.clips.len() as u32;
-            self.gradients.push((uv_x, split));
-        }
-        let packed = inline_half | if round { FLAG_ROUND } else { 0 } | if up { FLAG_UP } else { 0 };
+        let packed = self.pack_distance::<1>() | if round { FLAG_ROUND } else { 0 } | if up { FLAG_UP } else { 0 };
         self.vertices.push(Vertex {
             pos: p,
             extrude: [quantize(ex), quantize(ey)],
             offset: [quantize(ox), quantize(oy)],
             packed,
         });
+    }
+
+    /// Both sides of a strip share the distance and gradient. A join fan adds one side at a time.
+    #[inline]
+    fn pack_distance<const N: usize>(&mut self) -> u32 {
+        let total = if self.clip.is_none() && self.gradients.is_empty() {
+            self.scaled_distance
+        } else {
+            self.push_gradient::<N>()
+        };
+        // Store half the distance inline until a vertex needs the parallel table.
+        let half = (total * 0.5) as i64;
+        let inline = (0..LINESOFAR_MASK as i64).contains(&half);
+        if !inline || !self.linesofar_f64.is_empty() {
+            self.push_exact_distance::<N>(half);
+        }
+        if inline { half as u32 } else { LINESOFAR_MASK }
+    }
+
+    #[cold]
+    fn push_exact_distance<const N: usize>(&mut self, half: i64) {
+        if self.linesofar_f64.is_empty() {
+            self.linesofar_f64.reserve(self.vertices.len() + N);
+            self.linesofar_f64.extend(self.vertices.iter().map(|v| v.inline_linesofar()));
+        }
+        self.linesofar_f64.extend_from_slice(&[half as f64 * 2.0; N]);
+    }
+
+    /// Keep the gradient table aligned even when only some features have lineMetrics.
+    #[inline(never)]
+    fn push_gradient<const N: usize>(&mut self) -> f64 {
+        if self.gradients.is_empty() {
+            self.gradients.resize(self.vertices.len(), (0.0, 0));
+        }
+        // A collapsed clip has a constant color and no distance along its ramp.
+        let uv_x = match self.clip {
+            Some((s, e)) if e != s => ((self.scaled_distance - s) / (e - s)) as f32,
+            _ => 0.0,
+        };
+        self.gradients.extend_from_slice(&[(uv_x, self.clips.len() as u32); N]);
+        // Store distances in tile units even where lineMetrics gives a fraction of the whole line.
+        if self.clip.is_some() { self.scaled_distance * self.whole_length() } else { self.scaled_distance }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -264,8 +279,17 @@ impl Builder {
         let ry = -normal[1] - normal[0] * end_right;
         let ox = on[0] + (normal[0] - on[0]) * fallback;
         let oy = on[1] + (normal[1] - on[1]) * fallback;
-        self.add_half_vertex(p, lx, ly, ox, oy, round, false);
-        self.add_half_vertex(p, rx, ry, -ox, -oy, round, true);
+        let packed = self.pack_distance::<2>() | if round { FLAG_ROUND } else { 0 };
+        // Quantize each sign separately because Math.round breaks ties toward positive infinity.
+        self.vertices.extend_from_slice(&[
+            Vertex { pos: p, extrude: [lx, ly].map(quantize), offset: [ox, oy].map(quantize), packed },
+            Vertex {
+                pos: p,
+                extrude: [rx, ry].map(quantize),
+                offset: [-ox, -oy].map(quantize),
+                packed: packed | FLAG_UP,
+            },
+        ]);
         // The distance attribute has limited bits; restart it on long lines.
         if self.distance > MAX_LINE_DISTANCE / 2.0 && self.total_distance == 0.0 {
             self.distance = 0.0;
@@ -661,4 +685,51 @@ pub(super) fn offset_distances(b: LineSlice<'_>, scaled: bool) -> Vec<f64> {
     let mut out = Vec::new();
     offset_distances_into(b, scaled, 1.0, &mut out);
     out
+}
+
+#[test]
+fn quantize_matches_js_round_wrapping() {
+    let check = |v: f64| {
+        let rounded = crate::expression::js::round(EXTRUDE_SCALE * v) as i64;
+        let expected = (rounded.wrapping_add(128).rem_euclid(256) - 128) as i8;
+        assert_eq!(quantize(v), expected, "v={v}");
+    };
+    for k in -512..=512 {
+        let tie = (k as f64 + 0.5) / EXTRUDE_SCALE;
+        for v in [tie.next_down(), tie, tie.next_up()] {
+            check(v);
+        }
+    }
+    for v in [-0.0, 0.0, 1e16, -1e16, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        check(v);
+    }
+}
+
+#[test]
+fn distance_tables_stay_aligned_after_an_overflow_and_a_clip() {
+    let mut b = Builder::default();
+    let limit = LINESOFAR_MASK as f64 * 2.0;
+    let single = |b: &mut Builder, d| {
+        b.scaled_distance = d;
+        b.add_half_vertex([0.0; 2], 0.0, 0.0, 0.0, 0.0, true, false);
+    };
+    let pair = |b: &mut Builder, d| {
+        b.scaled_distance = d;
+        b.add_current_vertex([0.0; 2], [0.5, 0.0], 0.0, 0.0, true, None, 0.0);
+    };
+    single(&mut b, limit - 1.0);
+    assert!(b.linesofar_f64.is_empty());
+    pair(&mut b, limit);
+    assert_eq!(b.linesofar_f64, [limit - 2.0, limit, limit]);
+    let [left, right] = [b.vertices[1], b.vertices[2]];
+    assert!(left.round() && right.round() && !left.up() && right.up());
+    assert_eq!([left.offset, right.offset], [[32, 0], [-31, 0]]);
+    b.clip = Some((0.25, 0.75));
+    b.clips.push(b.clip.unwrap());
+    b.line_length = 100.0;
+    pair(&mut b, 0.5);
+    b.clip = None;
+    single(&mut b, 7.0);
+    assert_eq!(b.linesofar_f64, [limit - 2.0, limit, limit, 50.0, 50.0, 6.0]);
+    assert_eq!(b.gradients, [(0.0, 0), (0.0, 0), (0.0, 0), (0.5, 1), (0.5, 1), (0.0, 1)]);
 }
