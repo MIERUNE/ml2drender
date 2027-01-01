@@ -7,8 +7,10 @@ mod term;
 
 use std::path::{Path, PathBuf};
 
-#[cfg(all(target_os = "wasi", not(target_feature = "simd128")))]
+#[cfg(all(target_os = "wasi", not(any(target_feature = "simd128", feature = "scalar"))))]
 compile_error!("The WASM render tests must exercise SIMD. Build from the workspace root.");
+#[cfg(all(feature = "scalar", not(all(target_os = "wasi", not(target_feature = "simd128")))))]
+compile_error!("The `scalar` feature tests the code without SIMD. Build for WASI with an empty RUSTFLAGS.");
 
 fn workspace() -> &'static Path {
     if cfg!(target_os = "wasi") {

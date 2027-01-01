@@ -25,6 +25,7 @@ jobs:
   lint:
     if: inputs.runners != 'macos'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install # rust-toolchain.toml
@@ -34,6 +35,9 @@ jobs:
       - run: rustfmt --edition 2024 --check fuzz/*.rs
       - run: cargo clippy --all-targets --locked --workspace -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked -- -D warnings
+      # The demo ships without the extra encoders (pages.yml).
+      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --no-default-features -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features interruptible -- -D warnings
       # An empty RUSTFLAGS overrides .cargo/config.toml, which turns on simd128.
       - run: RUSTFLAGS="" cargo clippy --target wasm32-unknown-unknown -p ml2drender --locked -- -D warnings
       # Also lint the code behind the optional font-faces feature.
@@ -50,6 +54,7 @@ jobs:
   rust:
     if: inputs.runners != 'macos'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install # rust-toolchain.toml
@@ -119,6 +124,7 @@ jobs:
   js:
     if: inputs.runners != 'macos'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -185,6 +191,7 @@ jobs:
   apple:
     if: inputs.runners != 'other'
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install # rust-toolchain.toml
@@ -208,11 +215,37 @@ jobs:
           name: apple
           path: crates/apple/Ml2drenderFFI.xcframework.zip
 
+  # Whether a pull request can change what the WebGPU tests draw.
+  changes:
+    if: github.event_name == 'pull_request' && inputs.runners != 'macos'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      webgpu: ${{ steps.diff.outputs.webgpu }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - id: diff
+        run: |
+          files=$(git diff --name-only HEAD^1 HEAD)
+          if echo "$files" | grep -qvE '\.md$|^docs/|^crates/(apple|napi|python)/|^packages/ml2drender-|^\.github/workflows/(advisories|bench|cache-replay|ci|fuzz|pages|publish|release|testing)[a-z-]*\.yml$'; then
+            echo webgpu=true >> "$GITHUB_OUTPUT"
+          else
+            echo webgpu=false >> "$GITHUB_OUTPUT"
+          fi
+
   # The WebGPU prototype against the CPU renderer on the GPU of a Mac. Linux runners have none. Releases do not
   # contain the prototype and do not wait for this.
   webgpu:
-    if: inputs.runners == 'macos' || github.event_name == 'pull_request'
+    needs: changes
+    if: ${{ !cancelled() && (inputs.runners == 'macos' || (github.event_name == 'pull_request' && needs.changes.outputs.webgpu != 'false')) }}
     runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      # These modules are only tested, so build them sooner rather than faster.
+      CARGO_PROFILE_WASM_LTO: "false"
+      CARGO_PROFILE_WASM_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -242,6 +275,7 @@ jobs:
           # Pull requests skip Intel Macs, the slowest build on the scarcest runners. main and releases build them.
           - { platform: darwin, arch: "${{ github.event_name == 'pull_request' && 'x64' || 'none' }}" }
     runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-latest","linux-arm64":"ubuntu-24.04-arm","darwin-x64":"macos-15-intel","darwin-arm64":"macos-latest","win32-x64":"windows-latest"}')[format('{0}-{1}', matrix.platform, matrix.arch)] }}
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
