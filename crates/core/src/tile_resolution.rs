@@ -339,8 +339,7 @@ impl Renderer {
             // The tiles are those of a larger view around another center.
             Some(ActiveProjection::Globe { view, warp }) if warp.globeness() == 0. => {
                 let [lng, lat] = view.center;
-                let [x, y] = [tile::mercator_x(lng), tile::mercator_y(lat)].map(|v| v * t.world_size);
-                (*view, [x + ((t.center[0] - x) / t.world_size).round() * t.world_size, y])
+                (*view, [tile::mercator_x(lng), tile::mercator_y(lat)].map(|v| v * t.world_size))
             }
             None => (self.view, t.center),
             _ => return None,
