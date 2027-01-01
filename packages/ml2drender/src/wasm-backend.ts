@@ -457,8 +457,12 @@ export class WasmBackend implements Backend {
     this.assertInstance();
   }
 
+  get crashed(): boolean {
+    return !!this.broken || brokenInstances.has(this.wasm);
+  }
+
   private assertInstance() {
-    if (this.broken || brokenInstances.has(this.wasm)) {
+    if (this.crashed) {
       throw new Error('The renderer crashed earlier; create a new one', { cause: this.broken });
     }
   }

@@ -47,11 +47,22 @@ fn cached_tiles_reserve_one_output_across_requests() {
     r.set_view(tile(4));
     assert!(r.output_space.cell().is_none());
     r.set_view(tile(5));
+    // A cache miss needs a new source tile. Protect the color block even
+    // before the host allocates the input bytes for that response.
     let needs = r.needs();
     assert!(!needs.is_empty());
-    assert!(r.output_space.cell().unwrap().get().is_none());
+    let space = r.output_space.cell().unwrap().get().unwrap();
+    assert_eq!(space.pixels.capacity(), 256 * 256);
+    let ptr = space.pixels.as_ptr().cast::<u8>();
     supply(&mut r);
-    r.set_view(View { pixel_ratio: 1.0, ..tile(5) });
+    let pixels = r.render().unwrap();
+    assert_eq!(pixels.as_ptr(), ptr);
+    drop(pixels);
+
+    r.set_view(tile(6));
+    assert!(r.needs().is_empty());
+    assert!(r.output_space.cell().unwrap().get().is_some());
+    r.set_view(View { pixel_ratio: 1.0, ..tile(6) });
     assert!(r.output_space.cell().is_none());
     assert_eq!(r.render().unwrap().len(), 128 * 128 * 4);
 }

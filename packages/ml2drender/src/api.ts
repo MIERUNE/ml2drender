@@ -549,6 +549,8 @@ export interface RenderDriver {
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** A draw waiting on resources does not delay a later draw on the same backend. */
   readonly concurrentDraws?: boolean;
+  /** Whether a crash made this backend unusable. Every further call fails, except `dispose()`. */
+  readonly crashed?: boolean;
   /** Stop discovering resources for the previous camera until the new revision draws. */
   pauseDiscovery?(): void;
   /** Clear failure backoff for failed background downloads and return whether any can be retried. */

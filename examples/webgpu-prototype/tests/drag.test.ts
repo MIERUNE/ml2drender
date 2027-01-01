@@ -626,6 +626,8 @@ test('buildings on a globe match the flat map close to the ground, and end at th
     assert.equal(state.again, 0);
     // A few pixels at edges can differ.
     assert.ok(state.shown > 50000 && state.far < state.shown * 0.0005, `${state.far} of ${state.shown} pixels differ`);
+    if (state.name.startsWith('pattern')) assert.match(state.refused, /globe extrusion pattern/);
+    else assert.equal(state.refused, '');
     assert.equal(state.cpuWrong, 0, 'CPU and WebGPU hits differ');
     assert.ok(state.cpuFar < state.shown * 0.0005, `${state.cpuFar} pixels differ on the CPU`);
   }
@@ -889,8 +891,8 @@ for (const layers of ['line', 'both'] as const) test(`stages of a change of line
 
 test('no errors were reported', () => assert.deepEqual(errors, []));
 
-for (const building of [false, true]) test(`pitched globe terrain moves ${building ? 'buildings' : 'circles'} and hits together on CPU and WebGPU`, async t => {
-  const states = await run('globeGrid', building);
+for (const kind of ['building', 'circle', 'bridge'] as const) test(`pitched globe terrain moves ${kind}s and hits together on CPU and WebGPU`, async t => {
+  const states = await run('globeGrid', kind);
   for (const state of states) t.diagnostic(JSON.stringify(state));
   for (const { y, gpu, left, right, skipped } of states) {
     assert.deepEqual(skipped, []);
@@ -901,6 +903,24 @@ for (const building of [false, true]) test(`pitched globe terrain moves ${buildi
   for (const zoom of [11, 11.4]) {
     const [level, peak, restored] = states.filter(s => s.zoom === zoom);
     assert.ok(peak!.y + 8 < level!.y);
+    assert.deepEqual(restored, level);
+  }
+});
+
+test('upright terrain labels move with the ground on CPU and WebGPU', async t => {
+  const states = await run('uprightTerrain');
+  for (const state of states) {
+    t.diagnostic(JSON.stringify(state));
+    const { left, right, skipped, cpu, gpu } = state;
+    assert.deepEqual(skipped, []);
+    assert.ok(left.height > 12 && Math.abs(left.height - right.height) <= 2);
+    assert.ok(Math.abs(left.y - right.y) <= 2);
+    assert.deepEqual(cpu, [7]);
+    assert.deepEqual(gpu, cpu);
+  }
+  for (const name of ['mercator', 'globe']) {
+    const [level, peak, restored] = states.filter(s => s.projection === name);
+    assert.ok(peak!.left.y + 8 < level!.left.y);
     assert.deepEqual(restored, level);
   }
 });

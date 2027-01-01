@@ -77,3 +77,26 @@ proptest! {
         prop_assert!(differ <= 40, "{differ} pixels of layer kind {kind} differ");
     }
 }
+
+#[test]
+fn fill_outside_the_view_stays_outside_after_a_turn() {
+    // At zero longitude the clipped polygon doubles back along a tile buffer
+    // across the horizon. Rejoining it around the globe used to paint half the view.
+    let view = View {
+        center: [0., 30.387642692832898],
+        zoom: 2.2058319644754287,
+        bearing: 0.,
+        width: SIZE,
+        height: SIZE,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    let at = [-32.13312374567316, -17.08260380396024];
+    let radii = [8.088186332314073, 23.51025773384109, 5., 5., 5., 23.114394542491183];
+    for turn in [0., 6.9185771111671786] {
+        let pixels = draw(0, view, turn, at, &radii);
+        let count = pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 0).count();
+        assert_eq!(count, 0, "turn = {turn}");
+    }
+}

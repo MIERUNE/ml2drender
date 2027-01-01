@@ -10,7 +10,7 @@ The [terminal map](../../examples/terminal/README.md) is an experimental second 
 
 ## Composing a projection with pitch and terrain
 
-The WebGPU prototype supports explicit PROJJSON viewports at 0–60 degrees of pitch, including elevated GeoJSON lines, extrusions and terrain. The globe uses its own terrain mesh and camera. The [software perspective entry point](../../examples/webgpu-prototype/README.md#software-perspective) supports terrain and buildings in Mercator, explicit PROJJSON, globe and transition views. Its globe camera streams the elevation grids into an output-sized depth buffer and reuses the tilted map for ground color. Roofs and walls reuse that depth buffer and the ground picture for translucent faces. Both backends resample host grids on the globe to keep coarse cells from cutting through the sphere.
+The WebGPU prototype supports explicit PROJJSON viewports at 0–60 degrees of pitch, including elevated GeoJSON lines, extrusions and terrain. The globe uses its own terrain mesh and camera. The [software perspective entry point](../../examples/webgpu-prototype/README.md#software-perspective) supports terrain, elevated GeoJSON lines and buildings in Mercator, explicit PROJJSON, globe and transition views. Its globe camera streams the elevation grids into an output-sized depth buffer and reuses the tilted map for ground color. Roofs and walls reuse that depth buffer and the ground picture for translucent faces. Both backends resample host grids on the globe to keep coarse cells from cutting through the sphere.
 
 The projected camera takes its target from the inverse projection of the output center and samples the DEM there. The Mercator source cover can have a different center, bearing and pixel ratio. The square root of the absolute projection Jacobian determinant gives the local vertical scale in device pixels per meter. This preserves area scale locally even when the two axes have different scales. A target without a valid inverse or height scale cannot support a 3D scene.
 
@@ -18,7 +18,9 @@ The warp applies perspective after bearing. Its inverse mesh covers the tilted f
 
 For 3D surfaces, the camera adds elevation before pitch and clips at the near plane before perspective division. A regular Mercator grid can have irregular spacing in the output CRS. Rust projects its vertices, building faces and elevated lines into the same screen and depth coordinates for WebGPU and queries. The ground texture already shows the tilted map. The fragment shader and point queries use the nearest surface depth to recover an untilted ground position, then project that position into the texture at zero relative height.
 
-Remaining work includes expanding the source cover and texture for terrain relief, clipping triangles at projection boundaries, placing upright labels on the visible surface and projecting ground shadows and ambient occlusion. The current texture covers the footprint of the tilted plane. Steep terrain can bring points outside it into view.
+The globe and transition share a camera for buildings and elevated lines. Both backends place upright text and icons on Mercator and globe terrain. In explicit CRS views, partially visible building and terrain triangles are clipped at the projection boundary before the near plane. This uses four temporary vertices and keeps the one-row terrain traversal. Curved cuts are approximated by chords and a triangle whose vertices all fall outside the domain is omitted.
+
+Remaining work includes expanding the source cover and texture for terrain relief, placing upright labels in explicit CRS views and projecting ground shadows and ambient occlusion. The current texture covers the footprint of the tilted plane. Steep terrain can bring points outside it into view.
 
 ## First experiment — a terminal map
 

@@ -1,0 +1,119 @@
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -2660,0 +2661,6 @@
++}
++
++// Replay-only instrumentation for a single Wasm instance.
++#[link(wasm_import_module = "profile")]
++unsafe extern "C" {
++    fn marker(code: u32, a: u32, b: u32, c: u32) -> u32;
+@@ -2661,0 +2668,11 @@
++
++pub(crate) fn mark(code: u32, a: u32, b: u32, c: u32) -> u32 {
++    unsafe { marker(code, a, b, c) }
++}
++
++pub(crate) fn trace<T>(code: u32, f: impl FnOnce() -> T) -> T {
++    mark(code, 0, 0, 0);
++    let value = f();
++    mark(0, code, 0, 0);
++    value
++}
+--- a/crates/core/src/gpu.rs
++++ b/crates/core/src/gpu.rs
+@@ -730 +730 @@
+-        let result = self.gpu_frame_with_clocks(pitch, now_ms, symbol_time);
++        let result = crate::trace(5, || self.gpu_frame_with_clocks(pitch, now_ms, symbol_time));
+@@ -734,0 +735 @@
++            crate::mark(9, self.sources.values().map(crate::source::Source::cached_bytes).sum::<usize>() as u32, 0, 0);
+@@ -1063 +1064 @@
+-        .then(|| self.place_symbols(label_ctx, &mut frame, true));
++        .then(|| crate::trace(4, || self.place_symbols(label_ctx, &mut frame, true)));
+--- a/crates/core/src/source.rs
++++ b/crates/core/src/source.rs
+@@ -384 +384,5 @@
+-        let evicted = evict_old(self.last_used.get_mut(), keep_since);
++        let limit = crate::mark(10, 0, 0, 0) as usize;
++        let evicted = evict_at(self.last_used.get_mut(), keep_since, limit);
++        for t in &evicted {
++            crate::mark(7, t.z.into(), t.x, t.y);
++        }
+@@ -1295 +1299,7 @@
+-    if last_used.len() <= MAX_CACHED_TILES {
++    evict_at(last_used, keep_since, MAX_CACHED_TILES)
++}
++
++fn evict_at<K: Copy + Ord + std::hash::Hash>(
++    last_used: &mut HashMap<K, u64>, keep_since: u64, limit: usize,
++) -> hash::HashSet<K> {
++    if last_used.len() <= limit {
+@@ -1298 +1308 @@
+-    let excess = last_used.len() - MAX_CACHED_TILES;
++    let excess = last_used.len() - limit;
+--- a/crates/core/src/delivery.rs
++++ b/crates/core/src/delivery.rs
+@@ -150 +150 @@
+-        self.frame_needs().resources
++        crate::trace(6, || self.frame_needs()).resources
+@@ -648 +648,4 @@
+-                                let layers = bytes.map(|b| mvt::decode_selected(b, used));
++                                let layers = bytes.map(|b| {
++                                    crate::mark(11, t.z.into(), t.x, t.y);
++                                    crate::trace(1, || mvt::decode_selected(b, used))
++                                });
+--- a/crates/core/src/render/gpu.rs
++++ b/crates/core/src/render/gpu.rs
+@@ -1006 +1006 @@
+-        let Some(shapes) = bucket(tf) else { continue };
++        let Some(shapes) = crate::trace(2, || bucket(tf)) else { continue };
+@@ -1048 +1048 @@
+-            slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable, editable))
++            slots.unwrap_or_else(|| crate::trace(3, || rebuilt(shapes, &mut scratch, comparable, editable)))
+--- a/crates/core/src/render/bucket.rs
++++ b/crates/core/src/render/bucket.rs
+@@ -756,0 +757,2 @@
++        let id = self.tile.canonical;
++        crate::mark(8, id.z.into(), id.x, id.y);
+--- a/docs/measurements/gl-js-experience/run.ts
++++ b/docs/measurements/gl-js-experience/run.ts
+@@ -19 +19 @@
+-  runs: { type: 'string', default: '3' }, filter: { type: 'string', default: 'phone' }, engines: { type: 'string', default: 'gpu,gpu-latest,maplibre' },
++  runs: { type: 'string', default: '3' }, filter: { type: 'string', default: 'phone' }, engines: { type: 'string', default: 'gpu,gpu16' },
+@@ -72 +72 @@
+-  } else if (pathname === '/prototype.wasm') response.end(readFileSync(join(root, 'examples/webgpu-prototype/public/ml2drender_wasm.wasm')));
++  } else if (pathname === '/prototype.wasm') response.end(readFileSync(join(import.meta.dirname, 'instrumented.wasm')));
+@@ -127,0 +128 @@
++    const traces: Record<string, object[]> = { cold: await page.evaluate(() => window.api.trace()) };
+@@ -157,0 +159 @@
++      traces['leg' + Object.keys(traces).length] = await page.evaluate(() => window.api.trace());
+@@ -164 +166 @@
+-    return { cold, drag, zoomIn, zoomOut, ...repeat, unrecorded: await page.evaluate(() => window.api.unrecorded()), renderer };
++    return { traces, cold, drag, zoomIn, zoomOut, ...repeat, unrecorded: await page.evaluate(() => window.api.unrecorded()), renderer };
+@@ -191 +193 @@
+-      const { unrecorded, renderer: used, labels: _, ...measured } = await replay(device, center, engine, false);
++      const { traces, unrecorded, renderer: used, labels: _, ...measured } = await replay(device, center, engine, false);
+@@ -192,0 +195 @@
++      if (opts.json) writeFileSync(opts.json + '.' + city + '.' + engine + '.' + run, JSON.stringify({traces, measured}));
+--- a/docs/measurements/gl-js-experience/worker.ts
++++ b/docs/measurements/gl-js-experience/worker.ts
+@@ -1,0 +1 @@
++import { install, snapshot, recordRequest } from './profile.ts';
+@@ -14,0 +16 @@
++    recordRequest(url);
+@@ -61 +63,2 @@
+-  send({ id, camera, loading, fading: gpu.pending, bitmap, start, built, submitted, sent: clock(), bytes: gpu.uploaded }, [bitmap]);
++  const stats = snapshot((renderer as any).backend.wasm.memory.buffer.byteLength);
++  send({ stats, id, camera, loading, fading: gpu.pending, bitmap, start, built, submitted, sent: clock(), bytes: gpu.uploaded }, [bitmap]);
+@@ -69,0 +73 @@
++    install(data.limit);
+--- a/docs/measurements/gl-js-experience/page.ts
++++ b/docs/measurements/gl-js-experience/page.ts
+@@ -69,0 +70 @@
++const trace: object[] = [];
+@@ -119,0 +121 @@
++    trace.push({ zoom: d.camera.zoom, loading: d.loading, samples, ...d.stats });
+@@ -128 +130 @@
+-  worker.postMessage({ style, latest, verify: query.has('check') });
++  worker.postMessage({ style, latest, limit: engineName === 'gpu16' ? 16 : 8, verify: query.has('check') });
+@@ -297,0 +300 @@
++  trace: () => trace.splice(0),

@@ -222,6 +222,8 @@ export class WasmResourceLoader {
       } catch (error) {
         this.onCrash(error);
         this.settings.onError?.(error);
+        // A session replaces a crashed renderer on its next draw. A map at rest needs to hear of it.
+        if (brokenInstances.has(this.wasm)) notify();
       }
     };
     if (batch) {
@@ -284,8 +286,8 @@ export class WasmResourceLoader {
         redraw = false;
         return;
       }
-      redraw = !optional;
       markTrap(this.wasm, error);
+      redraw = !optional || brokenInstances.has(this.wasm);
       if (this.isDisposed() || core.retired) return;
       this.postpone(core, key);
       if (!current()) return;

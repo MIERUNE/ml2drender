@@ -195,7 +195,9 @@ export type SessionOptions = InitOptions & SnapshotOptions & {
    * with the default cache, and to `false` with `cache.ttlMs: 0` or a `cache.tiles` other than `"lru"`. */
   progressive?: boolean;
   /** Receive a failed download in progressive mode. Defaults to `console.error`. The session keeps
-   * drawing the resources it has. With `retryPolicy: 'backoff'` (default), later renders request a
+   * drawing the resources it has. Also receives a crash of the renderer, such as running out of
+   * `memoryLimit`, when the session starts a new one and draws again. That happens once per submitted
+   * revision. If it crashes again, `render()` rejects. With `retryPolicy: 'backoff'` (default), later renders request a
    * failed URL again after a growing delay; with `retryPolicy: 'manual'`, retries happen only when
    * the host calls `session.retryFailed()`. */
   onError?: (error: unknown) => void;
@@ -235,5 +237,8 @@ export function createMapSession(options: SessionOptions = {}): MapSession {
         onArrival: invalidate, onInvalidate: progressive ? invalidate : undefined,
       },
     );
-  }, options, !!(options.cache?.shared || options.cache?.reuseStyle));
+  }, options, !!(options.cache?.shared || options.cache?.reuseStyle), error => {
+    const reason = error instanceof Error ? error.message : String(error);
+    onError(new Error(`The renderer crashed and was restarted: ${reason}`, { cause: error }));
+  });
 }

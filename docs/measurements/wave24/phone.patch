@@ -1,0 +1,70 @@
+--- a/docs/measurements/gl-js-experience/run.ts
++++ b/docs/measurements/gl-js-experience/run.ts
+@@ -4,2 +4,2 @@
+-import { execFileSync, fork, type ChildProcess } from 'node:child_process';
+-import { createHash } from 'node:crypto';
++import { fork, type ChildProcess } from 'node:child_process';
++
+@@ -9 +9 @@
+-import { get } from 'node:https';
++
+@@ -16 +16 @@
+-import { gunzipSync } from 'node:zlib';
++
+@@ -36 +36 @@
+-const root = resolve(import.meta.dirname, '../../..');
++const root = process.cwd();
+@@ -40 +40 @@
+-const { output } = await vite.build({
++const build = async (dir: string) => (await vite.build({
+@@ -42 +42 @@
+-  resolve: { alias: { '@src': join(root, 'packages/ml2drender/src') } },
++  resolve: { alias: { '@src': join(dir, 'packages/ml2drender/src') } },
+@@ -44,2 +44,4 @@
+-}) as { output: { fileName: string; isEntry?: boolean; code?: string; source?: string | Uint8Array }[] };
+-const entry = output.find(file => file.isEntry)!.fileName;
++}) as { output: { fileName: string; isEntry?: boolean; code?: string; source?: string | Uint8Array }[] }).output;
++const before = await build(process.env.BASE!);
++const after = await build(root);
++const output = [...before, ...after];
+@@ -48,15 +49,0 @@
+-// The same files as ../map-experience.ts. What a map asks for beyond them is downloaded once.
+-const name = (url: string) => join(recorded, createHash('sha256').update(url).digest('hex').slice(0, 24));
+-const download = (url: string) => new Promise<void>((done, reject) => {
+-  get(new URL(url), { headers: { 'accept-encoding': 'gzip' } }, async response => {
+-    try {
+-      const body = Buffer.concat(await response.toArray()), status = response.statusCode;
+-      if (status !== 200 && status !== 404) throw new Error(`HTTP ${status} for ${url}`);
+-      if (status === 200) writeFileSync(name(url), response.headers['content-encoding'] === 'gzip' ? gunzipSync(body) : body);
+-      writeFileSync(name(url) + '.json', JSON.stringify({ url, status, wire: body.length }));
+-      done();
+-    } catch (error) {
+-      reject(error);
+-    }
+-  }).on('error', reject);
+-});
+@@ -84,0 +72 @@
++    const entry = (searchParams.get('engine') === 'before' ? before : after).find(file => file.isEntry)!.fileName;
+@@ -90,11 +78,2 @@
+-    const url = searchParams.get('url')!;
+-    try {
+-      await download(url);
+-      bundle = undefined;
+-      const { status, wire } = JSON.parse(readFileSync(name(url) + '.json', 'utf8'));
+-      response.writeHead(status === 200 ? 200 : 204, { 'x-wire': wire });
+-      response.end(status === 200 ? readFileSync(name(url)) : undefined);
+-    } catch (error) {
+-      console.error(error);
+-      response.writeHead(502).end();
+-    }
++    console.error('Recording incomplete',searchParams.get('url')?.split('?')[0]);
++    response.writeHead(502).end();
+@@ -184,3 +163 @@
+-    const rss = execFileSync('ps', ['-o', 'rss=', '-p', (await processes()).filter(p => p.type === 'renderer' || p.type === 'GPU').map(p => p.id).join(',')], { encoding: 'utf8' });
+-    const memory = rss.trim().split(/\s+/).reduce((sum, kb) => sum + Number(kb) / 1024, 0);
+-    return { cold, drag, zoomIn, zoomOut, memory: { mib: memory }, unrecorded: await page.evaluate(() => window.api.unrecorded()), renderer };
++    return { cold, drag, zoomIn, zoomOut, unrecorded: await page.evaluate(() => window.api.unrecorded()), renderer };
+@@ -205,0 +183 @@
++      console.log("warm",device,city,engine);
+@@ -210,0 +189 @@
++      console.log("measure",device,city,engine,run);
