@@ -80,6 +80,7 @@ for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'col
     else same(state, far <= 2 ? 300 : 40);
     assert.equal(state.skipped, '[]');
     assert.ok(state.shown > 500, 'the layer shows');
+    if (state.changed !== undefined) assert.ok(state.changed > 500, `${state.name} changed only ${state.changed} pixels`);
     if (state.name === 'again') assert.equal(state.uploaded, 0);
   }
 });
@@ -173,6 +174,7 @@ for (const [name, layout, paint] of [
     t.diagnostic(JSON.stringify(state));
     same(state);
     assert.ok(state.labels > 2000, 'the labels show');
+    if (state.changed !== undefined) assert.ok(state.changed > 100, `${state.name} changed only ${state.changed} pixels`);
   }
 });
 
