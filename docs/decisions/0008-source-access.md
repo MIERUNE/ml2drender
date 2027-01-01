@@ -34,7 +34,7 @@ Keep these concerns independent of each other.
 
 For sources, let the renderer describe the coverage and detail it needs, including effects from outside the visible region. Let each source map that demand to its own retrieval units. A source can answer entirely from memory.
 
-Pass vector geometry and attributes in batches, and raster samples in georeferenced windows. Preserve the coordinate space, coverage and source context needed for styling, clipping and feature identity. Keep format-specific dispatch outside the feature loop. Existing tile batches can keep their masks, zoom and borrowed arrays. A collection without an index can supply all rows in order.
+Pass vector geometry and attributes in batches, and raster samples in georeferenced windows. Preserve the coordinate space, coverage and source context needed for styling, clipping and feature identity. Keep format-specific dispatch outside the feature loop. Identify a batch by its own ID and revision, with a tile as one kind of batch, so that retained GPU meshes and hits do not require a tile address. Existing tile batches can keep their masks, zoom and borrowed arrays. A collection without an index can supply all rows in order.
 
 Keep built-in decoders for formats such as MVT in the core. A host adapter can translate a database result or a file window into the same logical inputs without adding a storage driver to the core. [Bindings](0007-host-bindings.md) can choose different memory layouts and transfer strategies. Borrow immutable buffers only while their owner guarantees their lifetime.
 
@@ -49,8 +49,10 @@ A source may narrow a request using spatial bounds or [style dependencies](0003-
 - **Projection, clipping or simplification in each source.** Results would differ at the antimeridian, the poles and projection seams.
 - **Storage drivers in the core.** They would enlarge every build, limit Wasm portability and hide memory from the host's limits.
 
-Keep the existing GL JS-compatible GeoJSON path. A direct path with higher precision would be an explicit choice.
+Keep the existing GL JS-compatible GeoJSON path. A direct path that does not round coordinates would be an explicit choice. Where only display precision matters, first try [a higher `maxzoom`](../issues/source-abstraction.md#precision-of-tiled-geojson).
 
-An extra batch type adds code and a second path to test. It is justified by inputs the tiled path cannot serve well, such as columnar data, coordinates that need more precision, or grids that are not quadtrees. Measure before assuming that skipping internal tiles makes edits faster.
+The renderer does not transform datums. The host converts coordinates to the datum of the map before passing them in.
+
+An extra batch type adds code and a second path to test. It is justified by inputs the tiled path cannot serve well, such as columnar data, coordinates already in the CRS of the output, or grids that are not quadtrees. Measure before assuming that skipping internal tiles makes edits faster.
 
 Before adoption, work through the [source abstraction issue](../issues/source-abstraction.md) and meet its acceptance criteria. Leave the public API and batch representation open until those checks establish what must be shared.
