@@ -293,6 +293,48 @@ const ANIMATIONS = {
 const geographic = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
 
 const tests = {
+  async globeGrid() {
+    const camera = { ...view(), center: [0, 0] as Point, zoom: 11, width: 256, height: 256, pitch: 45 };
+    const core = new Core(wasm, { version: 8, projection: { type: 'globe' },
+      terrain: { source: 'hills', exaggeration: 1 },
+      sources: { hills: source('hills', 'raster-dem', { tileSize: 256, encoding: 'mapbox' }),
+        dot: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
+          geometry: { type: 'Point', coordinates: [0, 0.012] } } } },
+      layers: [{ id: 'dot', type: 'circle', source: 'dot', paint: {
+        'circle-pitch-alignment': 'map', 'circle-radius': 8, 'circle-color': 'red' } }],
+    }, camera);
+    const e = await gpu();
+    const states = [];
+    for (const zoom of [11, 11.4]) {
+      core.setView({ ...camera, zoom });
+      for (const hill of [false, true, false]) {
+        core.setTerrain(hill ? { bounds: [-0.2, -0.024, 0.2, 0.024], columns: 2, rows: 5,
+          elevations: new Float32Array([0, 0, 1200, 1200, 0, 0, 0, 0, 0, 0]) } : undefined);
+        // Level sea floor when the host grid is removed.
+        core.provide(() => ({ width: 8, height: 8, rgba: Uint8Array.from({ length: 256 },
+          (_, i) => [1, 134, 160, 255][i % 4]!) }));
+        const cpu = hill ? core.renderAt(1000) : core.render();
+        e.prepare(core.gpuFrame());
+        e.present();
+        const middle = (pixels: Uint8Array) => {
+          const rows = [];
+          for (let y = 0; y < 256; y++) {
+            const i = (y * 256 + 128) * 4;
+            if (pixels[i]! > 220 && pixels[i + 1]! < 30 && pixels[i + 3]! > 200) rows.push(y);
+          }
+          return rows[Math.floor(rows.length / 2)] ?? -1;
+        };
+        const y = middle(cpu.bytes);
+        states.push({ zoom, hill, y, gpu: middle(await e.pixels()), skipped: e.skipped,
+          left: cpu.hits.at(128, y), right: e.hits(128, y) });
+        cpu.hits.free();
+      }
+    }
+    core.free();
+    e.destroy();
+    return states;
+  },
+
   async projectedHeights() {
     const crs = { type: 'ProjectedCRS', base_crs: geographic,
       conversion: { method: { name: 'Equal Earth' }, parameters: [] } };
@@ -316,15 +358,21 @@ const tests = {
       // A flat Mapbox DEM at 500 meters. At 3x the absolute line is underground.
       core.provide(() => ({ width: 8, height: 8, rgba: Uint8Array.from({ length: 256 },
         (_, i) => [1, 154, 40, 255][i % 4]!) }));
+      const cpu = core.renderPerspective();
       e.prepare(core.gpuFrame());
       e.present();
       const data = await e.pixels();
       const at = (x: number, y: number) => {
         const i = (512 * y + x) * 4;
-        return { red: data[i] === 255 && data[i + 1] === 0, hits: e.hits(x + 0.5, y + 0.5) };
+        const red = (p: Uint8Array) => p[i] === 255 && p[i + 1] === 0;
+        return [
+          { red: red(data), hits: e.hits(x + 0.5, y + 0.5) },
+          { red: red(cpu.bytes), hits: cpu.hits.at(x + 0.5, y + 0.5) },
+        ];
       };
       states.push({ lift, absolute: at(140, 237), relative: at(372, 218),
         underground: at(140, 274), skipped: e.skipped });
+      cpu.hits.free();
       core.free();
       e.destroy();
     }

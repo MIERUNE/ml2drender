@@ -31,6 +31,7 @@ interface Exports extends MemoryExports {
   renderer_gpu_frame_ms(handle: number, pitch: number, oldest: number, now: number, symbolFade: number): number;
   renderer_render_frame_ms(handle: number, oldest: number, now: number, symbolFade: number): number;
   renderer_render(handle: number, oldest: number): number;
+  renderer_render_pitched(handle: number, pitch: number, now: number, fade: number, lighting: number): number;
   renderer_take_feature_index(handle: number): number;
   feature_index_query(index: number, ptr: number, len: number): number;
   feature_index_free(index: number): void;
@@ -202,13 +203,22 @@ export class Core {
   gpuFrameAt(now: number, symbolFade = 300): Frame {
     return this.#frame(this.#w.renderer_gpu_frame_ms(this.#handle, this.#pitch, 0, now, symbolFade), gpuFrameOutput);
   }
+  /** Software perspective including elevation. Restore the GPU cover after a Mercator draw. */
+  renderPerspective(now = NaN, symbolFade = 300, lighting = 0): Frame {
+    try {
+      return this.#frame(this.#w.renderer_render_pitched(this.#handle, this.#pitch, now, symbolFade, lighting));
+    } finally {
+      this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, this.#pitch);
+    }
+  }
   /** The CPU's frame at a time. */
   renderAt(now: number, symbolFade = 300): Frame {
+    if (!this.#same || this.#terrain) return this.renderPerspective(now, symbolFade);
     return this.#frame(this.#w.renderer_render_frame_ms(this.#handle, 0, now, symbolFade));
   }
   /** Straight-alpha RGBA from the CPU renderer. */
   render(): Frame {
-    if (!this.#same || this.#terrain) throw new Error('The CPU view cannot represent terrain');
+    if (!this.#same || this.#terrain) return this.renderPerspective();
     return this.#frame(this.#w.renderer_render(this.#handle, 0));
   }
   #frame(ok: number, read = output): Frame {

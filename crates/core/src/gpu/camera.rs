@@ -167,8 +167,33 @@ impl HeightField {
         (self.size[0] - 1) * ((self.size[1] - 1) * 6 + caps * 3)
     }
 
-    fn z(&self, x: usize, y: usize) -> f64 {
+    pub(super) fn z(&self, x: usize, y: usize) -> f64 {
         self.samples[y * self.size[0] + x] as f64
+    }
+
+    /// Visit both triangles of each cell with one row of projected vertices.
+    /// The distant grid leaves its central cells to the finer grid.
+    pub(super) fn triangles<T: Copy>(
+        &self,
+        skip: Option<[usize; 4]>,
+        point: impl Fn(usize, usize) -> T,
+        mut emit: impl FnMut([T; 3]),
+    ) {
+        let [cols, rows] = self.size;
+        let mut previous: Vec<_> = (0..cols).map(|x| point(x, 0)).collect();
+        for y in 1..rows {
+            let mut c = point(0, y);
+            let mut a = std::mem::replace(&mut previous[0], c);
+            for (x, above) in previous.iter_mut().enumerate().skip(1) {
+                let d = point(x, y);
+                let b = std::mem::replace(above, d);
+                if !skip.is_some_and(|[l, t, r, b]| x > l && x <= r && y > t && y <= b) {
+                    emit([a, b, d]);
+                    emit([a, d, c]);
+                }
+                (a, c) = (b, d);
+            }
+        }
     }
 
     // One normal per sample, shared across cell diagonals and grid edges.
@@ -254,7 +279,7 @@ impl HeightField {
         indices
     }
 
-    fn light(&self, x: usize, y: usize, dx: f64, dy: f64) -> f64 {
+    pub(super) fn light(&self, x: usize, y: usize, dx: f64, dy: f64) -> f64 {
         let [du, dv] = self.gradient(x, y);
         let (u, v) = (du / dx, dv / dy);
         // Fixed north-west light, scaled so level ground keeps its original color.
@@ -613,6 +638,11 @@ impl<'a> Camera<'a> {
 
     pub(super) fn ground_mesh(&self, need_plane: bool) -> Vec<[u32; 4]> {
         let mut rows = Vec::new();
+        self.ground_vertices(need_plane, |vertex| rows.push(vertex));
+        rows
+    }
+
+    pub(super) fn ground_vertices(&self, need_plane: bool, mut emit: impl FnMut([u32; 4])) {
         let Some(g) = self.grid else {
             if need_plane {
                 // With pitch alone, put the map on a transparent plane at sea level.
@@ -622,14 +652,14 @@ impl<'a> Camera<'a> {
                 });
                 for tri in [[0, 1, 3], [0, 3, 2]] {
                     self.triangle(tri.map(|i| corners[i]), |[x, y, z], _| {
-                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), 0])
+                        emit([x.to_bits(), y.to_bits(), z.to_bits(), 0])
                     });
                 }
             }
-            return rows;
+            return;
         };
         if self.scale == 0. {
-            return rows;
+            return;
         }
         let [dx, dy] = g.step.map(|step| step * self.span);
         let point = |x, y| {
@@ -642,25 +672,12 @@ impl<'a> Camera<'a> {
             let [u, v, w] = self.eye(pos)?;
             Some([u, v, w, g.light(x, y, dx, dy)])
         };
-        // Keep just the previous row. The fourth word carries the light
-        // factor instead of building RGBA. Zero denotes the transparent plane.
-        let mut previous: Vec<_> = (0..g.size[0]).map(|x| point(x, 0)).collect();
-        for y in 1..g.size[1] {
-            let mut c = point(0, y);
-            let mut a = std::mem::replace(&mut previous[0], c);
-            for (x, above) in previous.iter_mut().enumerate().skip(1) {
-                let d = point(x, y);
-                let b = std::mem::replace(above, d);
-                for tri in [[a, b, d], [a, d, c]] {
-                    let [Some(p), Some(q), Some(r)] = tri else { continue };
-                    emit_clipped([p, q, r], self.center, self.focal, false, |[x, y, z], light| {
-                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
-                    });
-                }
-                (a, c) = (b, d);
-            }
-        }
-        rows
+        g.triangles(None, point, |tri| {
+            let [Some(p), Some(q), Some(r)] = tri else { return };
+            emit_clipped([p, q, r], self.center, self.focal, false, |[x, y, z], light| {
+                emit([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
+            });
+        });
     }
 }
 
@@ -1006,7 +1023,7 @@ fn emit_clipped(camera: [[f64; 4]; 3], center: [f64; 2], focal: f64, tiled: bool
     project(camera, center, focal, tiled, |p, v| emit(p, v[3]));
 }
 
-fn project<const N: usize>(
+pub(super) fn project<const N: usize>(
     camera: [[f64; N]; 3],
     center: [f64; 2],
     focal: f64,

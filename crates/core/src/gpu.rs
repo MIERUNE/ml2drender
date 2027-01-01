@@ -166,6 +166,9 @@ impl Meshes {
     /// The grid of the host or the style, and that of the distance.
     pub(crate) fn ground(&self) -> (Option<&Arc<camera::HeightField>>, Option<&FarGrid>) {
         match (&self.host_grid, &self.surface) {
+            (Some(grid), Some(s)) if s.host.as_ref().is_some_and(|h| Arc::ptr_eq(h, grid)) => {
+                (Some(&s.grid), s.far.as_ref())
+            }
             (Some(grid), _) => (Some(grid), None),
             (_, Some(surface)) => (Some(&surface.grid), surface.far.as_ref()),
             _ => (None, None),
@@ -647,6 +650,7 @@ impl Renderer {
         } else {
             Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
+        self.gpu.surface = None;
         // Only without terrain does a tilted map show all that is in view.
         self.refresh_style_projection();
         Ok(())
@@ -690,7 +694,7 @@ impl Renderer {
             }
         }
         let tilted = matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }));
-        (tilted && self.terrain_source().is_none()) || (pitch == 0. && self.transform.reach.is_none())
+        !self.lifts_ground() && (tilted || (pitch == 0. && self.transform.reach.is_none()))
     }
 
     /// Tilt the view by 0 to 60 degrees towards what is at its top.
@@ -768,13 +772,13 @@ impl Renderer {
             let next = meshes.sheet.successor();
             (std::mem::replace(&mut meshes.sheet, next), meshes.sheet_room.take())
         });
-        meshes.surface = self.terrain_surface(meshes.surface.take());
+        meshes.surface = self.terrain_surface(meshes.surface.take(), meshes.host_grid.as_ref());
         let (near, far) = meshes.ground();
         (meshes.grid, meshes.far) = (near.cloned(), far.cloned());
         let old = meshes.bent.take();
         if let Some(ActiveProjection::Globe { view, warp }) = self.projection.active()
             && warp.globeness() > 0.
-            && meshes.host_grid.is_none()
+            && (meshes.host_grid.is_none() || meshes.surface.is_some())
             && let Some(near) = meshes.grid.take()
         {
             let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
@@ -821,8 +825,8 @@ impl Renderer {
     ) -> Result<(GpuFrame, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let globe = match self.projection.active() {
             Some(ActiveProjection::Globe { view, warp }) => {
-                if meshes.host_grid.is_some() {
-                    return unsupported("a globe with terrain");
+                if meshes.host_grid.is_some() && (meshes.bent.is_none() || meshes.surface.is_none()) {
+                    return unsupported("a globe elevation grid outside the supported terrain coverage");
                 }
                 let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
                 Some((View { zoom, ..*view }, warp))

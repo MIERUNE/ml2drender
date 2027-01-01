@@ -17,23 +17,19 @@ fn geographic() -> ProjectedView {
 }
 
 #[test]
-fn projected_gpu_pitch_keeps_the_globe_grid_and_software_guards() {
-    let view = View { zoom: 2., tiled: false, ..View::tile(0, 0, 0, 128) };
+fn both_backends_accept_projected_and_globe_grids() {
+    let view = View { zoom: 5., tiled: false, ..View::tile(0, 0, 0, 128) };
     let mut r =
         crate::Renderer::new(r#"{"version":8,"projection":{"type":"globe"},"sources":{},"layers":[]}"#, view).unwrap();
     for crs in [false, true] {
         if crs {
             r.set_projected_view(&geographic()).unwrap();
         }
-        assert!(matches!(r.render_at_pitch(30.), Err(Error::Unsupported(_))));
+        let level = r.render_at_pitch(30.).unwrap();
         r.gpu_frame_at_pitch(30.).unwrap();
-        r.set_terrain([-2., -2., 2., 2.], [2, 2], vec![20.; 4]).unwrap();
-        assert!(matches!(r.render_at_pitch(0.), Err(Error::Unsupported(_))));
-        if crs {
-            r.gpu_frame_at_pitch(30.).unwrap();
-        } else {
-            assert!(matches!(r.gpu_frame(), Err(Error::Unsupported(_))));
-        }
+        r.set_terrain([-20., -70., 20., 70.], [2, 2], vec![20.; 4]).unwrap();
+        assert_eq!(r.render_at_pitch(30.).unwrap().len(), level.len());
+        r.gpu_frame_at_pitch(30.).unwrap();
         r.set_terrain([0.; 4], [0, 0], vec![]).unwrap();
         r.gpu_frame().unwrap();
         r.render().unwrap();

@@ -3449,6 +3449,87 @@ fn software_perspective_shares_mesh_hits_and_restores_flat_frames() {
 }
 
 #[test]
+fn software_perspective_has_a_scratch_budget() {
+    let v = View { width: 4096, height: 4096, ..view() };
+    let mut r = renderer(&[], &[], v);
+    r.set_terrain([-1., -1., 1., 1.], [2, 2], vec![0.; 4]).unwrap();
+    assert!(matches!(r.render_at_pitch(45.), Err(Error::Unsupported(s)) if s.contains("32 MiB")));
+    r.set_view(view());
+    assert!(!r.set_gpu_pitch(0.));
+    r.gpu_frame_at_pitch(60.).unwrap();
+    assert_eq!(r.render_at_pitch(45.).unwrap().len(), 512 * 512 * 4);
+}
+
+#[test]
+fn software_globe_pitch_and_terrain_move_the_map_and_hits() {
+    let doc = json!({"version":8,"projection":{"type":"globe"},
+       "sources":{"s":{"type":"geojson","data":{"type":"Feature","id":7,"properties":{},
+       "geometry":{"type":"Point","coordinates":[0.,0.012]}}}},
+       "layers":[{"id":"dot","type":"circle","source":"s","paint":{"circle-radius":8,"circle-color":"red"}}]});
+    let mut r =
+        Renderer::new(&doc.to_string(), View { center: [0., 0.], width: 256, height: 256, zoom: 11.4, ..view() })
+            .unwrap();
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    for zoom in [11.4, 11.] {
+        r.set_view(View { center: [0., 0.], width: 256, height: 256, zoom, ..view() });
+        let mut positions = Vec::new();
+        for high in [false, true, false] {
+            if high {
+                r.set_terrain([-0.2, -0.024, 0.2, 0.024], [2, 5], vec![0., 0., 1200., 1200., 0., 0., 0., 0., 0., 0.])
+                    .unwrap();
+            } else {
+                r.set_terrain([0.; 4], [0, 0], vec![]).unwrap();
+            }
+            let pixels = r.render_at_pitch(45.).unwrap();
+            let rows: Vec<_> = (0..256).filter(|y| pixels[(y * 256 + 128) * 4 + 3] > 200).collect();
+            assert!(!rows.is_empty(), "{zoom} {high}");
+            let y = rows[rows.len() / 2];
+            positions.push(y);
+            let query = json!({"bounds":[128,y,128,y]}).to_string();
+            assert!(r.take_feature_index().unwrap().query_json(&query).unwrap().contains("dot"));
+            gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+            assert_eq!(gpu.header["skipped"], json!([]));
+            assert_eq!(gpu.header["bent"].is_array(), high);
+            assert!(r.take_feature_index().unwrap().query_json(&query).unwrap().contains("dot"));
+        }
+        assert!(positions[1] + 8 < positions[0], "{positions:?}");
+        assert_eq!(positions[0], positions[2]);
+    }
+}
+
+#[test]
+fn software_projected_buildings_use_the_output_extent() {
+    let layer = json!({"id":"tower","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-color":"red","fill-extrusion-height":2000}});
+    let mut r = renderer(&[regular(1, [0.044, 0.044], 0.006, 4)], &[layer], view());
+    let mut crs = crate::reproject::ProjectedView::fit(
+        &ml2d_projection::test_crs::geographic(),
+        [0.004, 0.024, 0.084, 0.064],
+        256,
+        2.,
+        0,
+    );
+    crs.bearing = 19.;
+    r.set_projected_view(&crs).unwrap();
+    r.enable_feature_queries();
+    for terrain in [false, true] {
+        if terrain {
+            r.set_terrain([-0.05, -0.05, 0.15, 0.15], [2, 2], vec![300.; 4]).unwrap();
+        }
+        let pixels = r.render_at_pitch(40.).unwrap();
+        assert_eq!(pixels.len(), 512 * 256 * 4);
+        let q = r#"{"bounds":[128,34,128,34]}"#;
+        let offset = (68 * 512 + 256) * 4;
+        assert!(pixels[offset] > pixels[offset + 1]);
+        let hits = r.take_feature_index().unwrap().query_json(q).unwrap();
+        assert!(hits.contains("tower"));
+        r.gpu_frame_at_pitch(40.).unwrap();
+        assert_eq!(r.take_feature_index().unwrap().query_json(q).unwrap(), hits);
+    }
+}
+
+#[test]
 fn software_perspective_samples_style_dem() {
     let doc = json!({"version":8,"terrain":{"source":"h","exaggeration":2},
         "sources":{"h":{"type":"raster-dem","encoding":"terrarium","tiles":["/dem"],"maxzoom":0}},

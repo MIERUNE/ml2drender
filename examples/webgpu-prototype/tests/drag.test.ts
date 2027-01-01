@@ -830,12 +830,28 @@ for (const layers of ['line', 'both'] as const) test(`stages of a change of line
 
 test('no errors were reported', () => assert.deepEqual(errors, []));
 
+test('pitched globe terrain moves pixels and hits together on CPU and WebGPU', async t => {
+  const states = await run('globeGrid');
+  for (const state of states) t.diagnostic(JSON.stringify(state));
+  for (const { y, gpu, left, right, skipped } of states) {
+    assert.deepEqual(skipped, []);
+    assert.ok(y > 0 && Math.abs(y - gpu) <= 2);
+    assert.deepEqual(left, [7]);
+    assert.deepEqual(right, left);
+  }
+  for (const zoom of [11, 11.4]) {
+    const [level, peak, restored] = states.filter(s => s.zoom === zoom);
+    assert.ok(peak!.y + 8 < level!.y);
+    assert.deepEqual(restored, level);
+  }
+});
+
 test('projected layers respect absolute and ground heights on an Equal Earth style DEM', async () => {
   for (const { lift, absolute, relative, underground, skipped } of await run('projectedHeights')) {
     assert.deepEqual(skipped, []);
-    assert.deepEqual(relative, { red: true, hits: [2] });
-    assert.deepEqual(underground, { red: false, hits: [] });
-    assert.deepEqual(absolute, lift === 1 ? { red: true, hits: [1] } : { red: false, hits: [] });
+    for (const p of relative) assert.deepEqual(p, { red: true, hits: [2] });
+    for (const p of underground) assert.deepEqual(p, { red: false, hits: [] });
+    for (const p of absolute) assert.deepEqual(p, lift === 1 ? { red: true, hits: [1] } : { red: false, hits: [] });
   }
 });
 

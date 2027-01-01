@@ -138,9 +138,13 @@ pub(super) enum Terrain {
 
 impl FeatureIndex {
     pub(crate) fn terrain(&mut self, words: &[[u32; 4]], drape: Option<Drape>) {
-        self.drape = drape;
         let triangles =
             words.as_chunks::<3>().0.iter().map(|tri| tri.map(|v| [v[0], v[1], v[2]].map(f32::from_bits))).collect();
+        self.projected_terrain(triangles, drape);
+    }
+
+    pub(crate) fn projected_terrain(&mut self, triangles: Vec<Triangle>, drape: Option<Drape>) {
+        self.drape = drape;
         self.terrain = Some(Terrain::Projected(triangles));
     }
 
