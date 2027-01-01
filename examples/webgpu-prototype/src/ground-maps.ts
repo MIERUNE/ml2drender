@@ -36,7 +36,7 @@ export class GroundMaps {
   readonly #layout: GPUBindGroupLayout;
   #darkness: GPUTextureView[] = [];
   /** What they show, and the meshes of that. */
-  draws = '';
+  draws?: readonly unknown[];
   meshes = new Set<number>();
 
   constructor(device: GPUDevice, layout: GPUBindGroupLayout, count: number, readonly width: number, readonly height: number) {
