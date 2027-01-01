@@ -49,6 +49,20 @@ function difference(actual: Uint8Array, executor: Executor, fresh: Frame, probes
   return { pixels, far, max, hits };
 }
 
+/** Compare two GPU frames at the same camera. Ignore small rounding differences. */
+function changedPixels(a: Uint8Array, b: Uint8Array) {
+  let count = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    for (let k = i; k < i + 4; k++) {
+      if (Math.abs(a[k]! - b[k]!) > 8) {
+        count++;
+        break;
+      }
+    }
+  }
+  return count;
+}
+
 const all = (list: Shape[], ...changed: Shape[]) => list.map(f => changed.find(c => c.id === f.id) ?? f);
 /** One parcel in the background, recognizably changed. */
 const other = (list: Shape[]): Shape => {
@@ -82,7 +96,9 @@ const CASES = {
   raster: [{ type: 'raster' }, source('photo', 'raster', { tileSize: 256 }), [
     { view: { zoom: 12.4 } }, { view: { zoom: 11.6, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, { paint: ['raster-opacity', 0.6] }, { paint: ['raster-hue-rotate', 70] },
     { paint: ['raster-saturation', -0.5] }, { paint: ['raster-saturation', 0.5] }, { paint: ['raster-contrast', 0.3] },
-    { paint: ['raster-brightness-min', 0.2] }, { paint: ['raster-resampling', 'nearest'] }, { view: { zoom: 12.3 } }, ...turns, ...mixed]],
+    { paint: ['raster-brightness-min', 0.2] }, { paint: ['raster-brightness-max', 0.75] },
+    // At integer zoom texel centres can coincide with pixel centres for both filters.
+    { view: { zoom: 12.3 } }, { paint: ['raster-resampling', 'nearest'] }, ...turns, ...mixed]],
   image: [{ type: 'raster' }, corners([80, 90], [400, 60], [430, 350], [110, 380]), [
     { view: { zoom: 11 } }, { view: { zoom: 9 } }, { view: { zoom: 12.5 } }, { paint: ['raster-opacity', 0.5] }, ...turns]],
   'image in perspective': [{ type: 'raster' }, corners([150, 90], [340, 100], [450, 400], [60, 350]), [{ view: { zoom: 11 } }, ...turns]],
@@ -90,10 +106,17 @@ const CASES = {
     { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['hillshade-exaggeration', 0.8] },
     ...['basic', 'combined', 'igor', 'multidirectional'].map(m => ({ paint: ['hillshade-method', m] }) as Step),
     { paint: ['hillshade-illumination-direction', [270, 315, 0, 45]] }, { paint: ['hillshade-highlight-color', ['#fff', '#fc8', '#8cf', '#f8f']] },
-    { paint: ['hillshade-method', 'standard'] }, { paint: ['hillshade-accent-color', '#804'] }, ...turns, ...mixed]],
+    { view: { bearing: 35 } }, { paint: ['hillshade-illumination-anchor', 'map'] },
+    { paint: ['hillshade-illumination-altitude', [20, 45, 60, 80]] }, { paint: ['hillshade-illumination-anchor', 'viewport'] },
+    { paint: ['hillshade-method', 'standard'] }, { paint: ['hillshade-accent-color', '#0ff'] }, ...turns, ...mixed]],
   'color relief': [{ type: 'color-relief', paint: { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], 100, '#036', 300, '#6a4', 500, '#fc8', 700, '#fff'] } },
     source('hills', 'raster-dem', { tileSize: 256 }), [
-      { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['color-relief-opacity', 0.5] }, ...turns, ...mixed]],
+      { view: { zoom: 12.4 } }, { view: { zoom: 12 } },
+      // Distinct stops become a single hard edge at the DEM's 0.1 m precision.
+      { paint: ['color-relief-color', ['interpolate', ['linear'], ['elevation'], 400, '#036', 400.04, '#fc8']] },
+      { paint: ['color-relief-color', ['interpolate', ['linear'], ['elevation'],
+        150, '#124', 210, '#387', 350, 'rgba(80,190,40,0.4)', 550, '#fc8', 650, '#fff']] },
+      { paint: ['color-relief-opacity', 0.5] }, ...turns, ...mixed]],
   heatmap: [{ type: 'heatmap', paint: { 'heatmap-radius': 25 } }, { type: 'geojson', data: { type: 'FeatureCollection', features: points(900) } }, [
     { paint: ['heatmap-intensity', 0.5] }, { paint: ['heatmap-weight', by(0, 1.5)] }, { paint: ['heatmap-radius', by(8, 40)] },
     { paint: ['heatmap-opacity', 0.7] }, { paint: ['heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, '#ffd', 0.4, '#f80', 1, '#400']] },
@@ -340,7 +363,9 @@ const tests = {
     const start = (layers = doc.layers) => new Core(wasm, { ...doc, layers }, camera).supply().provide(answer(missing));
     let core = start();
     const executor = await gpu();
-    const out: (Difference & { name: string; uploaded: number; shown: number; skipped: string })[] = [];
+    const out: (Difference & { name: string; uploaded: number; shown: number; skipped: string; changed?: number })[] = [];
+    const checkPaint = ['hillshade', 'raster', 'color relief', 'heatmap'].includes(name);
+    let previous: Uint8Array | undefined;
     for (const step of [{ name: 'first' }, ...steps, { name: 'again' }].slice(0, count) as Step[]) {
       const kind = step.paint ? 'paint' : 'layout';
       const change = step[kind];
@@ -365,7 +390,9 @@ const tests = {
       const { pixels: shown } = difference(actual, executor, without.render());
       fresh.free();
       without.free();
-      out.push({ name: step.name ?? JSON.stringify(step), uploaded, ...result, shown, skipped: JSON.stringify(skipped) });
+      const changed = step.paint && previous ? changedPixels(actual, previous) : undefined;
+      if (checkPaint) previous = actual;
+      out.push({ name: step.name ?? JSON.stringify(step), uploaded, ...result, shown, changed, skipped: JSON.stringify(skipped) });
     }
     core.free();
     executor.destroy();
@@ -1982,8 +2009,9 @@ const tests = {
     let camera = view();
     const core = new Core(wasm, doc, camera).supply();
     const executor = await gpu();
-    const out: (Difference & { name: string; uploaded: number; labels: number })[] = [];
-    const check = async (name: string) => {
+    const out: (Difference & { name: string; uploaded: number; labels: number; changed?: number })[] = [];
+    let previous: Uint8Array | undefined;
+    const check = async (name: string, paintEdit = false) => {
       const { uploaded } = executor;
       executor.redraw();
       const actual = await executor.pixels();
@@ -1994,13 +2022,15 @@ const tests = {
       const bare = new Core(wasm, { ...doc, layers: doc.layers.filter(l => l.id !== 'labels') }, camera);
       const without = difference(actual, executor, bare.render(), []);
       bare.free();
-      out.push({ name, uploaded, ...result, labels: without.pixels });
+      const changed = paintEdit && previous ? changedPixels(actual, previous) : undefined;
+      previous = actual;
+      out.push({ name, uploaded, ...result, labels: without.pixels, changed });
     };
     const symbols = doc.layers[2] as unknown as { paint: Record<string, unknown>; layout: Record<string, unknown> };
     const edit = async (type: 'paint' | 'layout', property: string, value: unknown) => {
       executor.change(core, () => core.edit([{ type, id: 'labels', property, value }]));
       symbols[type][property] = value;
-      await check(`${property} ${JSON.stringify(value)}`);
+      await check(`${property} ${JSON.stringify(value)}`, type === 'paint');
     };
     executor.change(core, () => {});
     await check('first');
@@ -2009,6 +2039,7 @@ const tests = {
     await edit('paint', 'text-halo-blur', 1);
     await edit('paint', 'text-opacity', 0.6);
     await edit('paint', 'icon-opacity', 0.5);
+    if (symbols.layout['icon-image'] === 'mark') await edit('paint', 'icon-halo-blur', 1);
     await edit('layout', 'text-size', 19);
     for (const [x, y, name] of [[262, 251, 'No 1'], [262.4, 251.7, 'Renamed 1']] as const) {
       const moved = label(1, x, y, name);
@@ -2017,7 +2048,7 @@ const tests = {
       await check(`moved ${x} ${y} ${name}`);
     }
     const [lng, lat] = camera.center;
-    for (const change of [{ center: [lng + 0.01, lat] }, { center: [lng + 0.0123456, lat + 0.0034567] }, { zoom: 12.37 }, { zoom: 11.6 }, { width: 400, zoom: 12.8 }, { pixelRatio: 2 }, { pixelRatio: 1.5, width: 401 }] as const) {
+    for (const change of [{ center: [lng + 0.01, lat] }, { center: [lng + 0.0123456, lat + 0.0034567] }, { zoom: 12.37 }, { zoom: 11.6 }, { width: 400, zoom: 12.8 }, { pixelRatio: 2 }, { pixelRatio: 1.5, width: 401 }, { bearing: 27 }] as const) {
       camera = { ...camera, ...change } as View;
       // Images and glyphs are laid out again for another pixel ratio.
       executor.change(core, () => { core.setView(camera); core.supply(); });
