@@ -3716,6 +3716,8 @@ fn software_projected_buildings_use_the_output_extent() {
     crs.bearing = 19.;
     r.set_projected_view(&crs).unwrap();
     r.enable_feature_queries();
+    assert!(r.set_gpu_pitch(0.));
+    assert!(!r.set_gpu_pitch(40.));
     for terrain in [false, true] {
         if terrain {
             r.set_terrain([-0.05, -0.05, 0.15, 0.15], [2, 2], vec![300.; 4]).unwrap();
@@ -3786,6 +3788,7 @@ fn software_perspective_height_modes_and_camera_filters() {
         crate::CompiledStyle::validate(&doc.to_string()).unwrap();
         let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
         r.enable_feature_queries();
+        assert_eq!(r.set_gpu_pitch(45.), mode == "none");
         r.set_terrain([-0.02, -0.02, 0.1, 0.1], [2, 2], vec![500.; 4]).unwrap();
         let px = r.render_at_pitch(45.).unwrap();
         let y = (0..512).find(|&j| px[(j * 512 + 256) * 4 + 2] > 200).unwrap();

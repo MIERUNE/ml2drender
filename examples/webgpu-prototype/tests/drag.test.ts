@@ -874,6 +874,14 @@ for (const building of [false, true]) test(`pitched globe terrain moves ${buildi
   }
 });
 
+test('projected layers without terrain keep heights in both CPU frame methods', async () => {
+  for (const state of await run('projectedWithoutTerrain')) {
+    assert.deepEqual(state.gpuHits, [42], JSON.stringify(state));
+    assert.deepEqual(state.hits, state.gpuHits, JSON.stringify(state));
+    assert.equal(state.alpha, 255, JSON.stringify(state));
+  }
+});
+
 test('projected layers respect absolute and ground heights on an Equal Earth style DEM', async () => {
   for (const { lift, absolute, relative, underground, skipped } of await run('projectedHeights')) {
     assert.deepEqual(skipped, []);

@@ -338,6 +338,43 @@ const tests = {
     return states;
   },
 
+  async projectedWithoutTerrain() {
+    const camera: View = { ...view(), center: [0, 0], pitch: 45 };
+    const crs = { type: 'ProjectedCRS', base_crs: geographic,
+      conversion: { method: { name: 'Equal Earth' }, parameters: [] } };
+    const out = [];
+    for (const kind of ['tower', 'bridge', 'loaded bridge']) {
+      const tower = kind === 'tower';
+      const geometry = tower
+        ? { type: 'Polygon', coordinates: [[[-0.005, -0.005], [0.005, -0.005], [0.005, 0.005],
+          [-0.005, 0.005], [-0.005, -0.005]]] }
+        : { type: 'LineString', coordinates: [[-0.02, 0, 1000], [0.02, 0, 1000]] };
+      const feature = { type: 'Feature', id: 42, properties: {}, geometry };
+      const core = new Core(wasm, { version: 8,
+        sources: { s: { type: 'geojson', ...(tower ? {} : { heightMode: 'absolute' }),
+          data: kind === 'loaded bridge' ? '/bridge.json' : feature } },
+        layers: [{ id: 'raised', source: 's', type: tower ? 'fill-extrusion' : 'line',
+          paint: tower ? { 'fill-extrusion-color': 'red', 'fill-extrusion-height': 1000 }
+            : { 'line-color': 'red', 'line-width': 10 } }],
+      }, camera);
+      core.setProjectedView(crs, [-5000, -5000, 5000, 5000], camera);
+      core.provide(() => ({ bytes: new TextEncoder().encode(JSON.stringify(feature)) }));
+      const gpuFrame = core.gpuFrame();
+      const at = (frame: Frame) => {
+        const hits = frame.hits.at(256.5, 218.5);
+        frame.hits.free();
+        return hits;
+      };
+      const gpuHits = at(gpuFrame);
+      for (const timed of [false, true]) {
+        const cpu = timed ? core.renderAt(1000) : core.render();
+        out.push({ kind, timed, gpuHits, hits: at(cpu), alpha: cpu.bytes[(218 * 512 + 256) * 4 + 3] });
+      }
+      core.free();
+    }
+    return out;
+  },
+
   async projectedHeights() {
     const crs = { type: 'ProjectedCRS', base_crs: geographic,
       conversion: { method: { name: 'Equal Earth' }, parameters: [] } };

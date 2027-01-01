@@ -687,7 +687,9 @@ impl Renderer {
             if supported && !warp.has_crs_pitch(pitch) {
                 self.set_projected_view(&view.clone()).expect("previously validated projected view");
             }
-            return (pitch == 0. || supported) && !self.lifts_ground();
+            return (pitch == 0. || supported)
+                && !self.lifts_ground()
+                && (!supported || !self.needs_software_surface(pitch != 0.));
         }
         if pitch == previous {
             // An edit can also add terrain to a tilted map or remove it.
@@ -700,14 +702,21 @@ impl Renderer {
             }
         }
         let tilted = matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }));
+        let globe = self.active_warp().is_some_and(|w| w.globeness() > 0.);
+        !self.lifts_ground()
+            && (tilted || (pitch == 0. && self.transform.reach.is_none()))
+            && (self.tiled() || self.transform.identity || !self.needs_software_surface(globe))
+    }
+
+    // The ordinary CPU renderer tilts buildings in Mercator only. Height-mode
+    // lines need the mesh pass even when there is no elevation grid.
+    fn needs_software_surface(&self, project_buildings: bool) -> bool {
         let eval = self.eval_context(self.transform.zoom);
-        let buildings = self.active_warp().is_some_and(|w| w.globeness() > 0.)
-            && self
-                .style
-                .layers
-                .iter()
-                .any(|layer| *layer.layer_type() == LayerType::FillExtrusion && !layer.is_hidden(&eval));
-        !buildings && !self.lifts_ground() && (tilted || (pitch == 0. && self.transform.reach.is_none()))
+        self.style.layers.iter().any(|layer| {
+            ((project_buildings && *layer.layer_type() == LayerType::FillExtrusion)
+                || self.line_height(layer).is_some())
+                && !layer.is_hidden(&eval)
+        })
     }
 
     /// Tilt the view by 0 to 60 degrees towards what is at its top.

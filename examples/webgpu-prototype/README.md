@@ -49,7 +49,7 @@ Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to dark
 
 ### Software perspective
 
-The experimental Rust features `perspective` and `gpu-prototype` include the software camera. Call `prepare_perspective_at_pitch(pitch)` on a viewport, then poll `needs()` and supply resources until settled. For globe terrain, call `settle_gpu_ground()` before each poll so the cover can follow the elevations. Draw with `render_at_pitch(pitch)` or `render_at_pitch_ms`. The prototype's Wasm wrapper exposes `core.renderPerspective()` and uses this path for terrain and visible buildings on the globe in `render()` and `renderAt()`. The regular 2D build is unchanged.
+The experimental Rust features `perspective` and `gpu-prototype` include the software camera. Call `prepare_perspective_at_pitch(pitch)` on a viewport, then poll `needs()` and supply resources until settled. For globe terrain, call `settle_gpu_ground()` before each poll so the cover can follow the elevations. Draw with `render_at_pitch(pitch)` or `render_at_pitch_ms`. The prototype's Wasm wrapper exposes `core.renderPerspective()` and uses this path in `render()` and `renderAt()` for terrain, elevated lines, and visible buildings on the globe or in tilted PROJJSON views. The regular 2D build is unchanged.
 
 | Viewport at 0–60° pitch | Software | WebGPU |
 | --- | --- | --- |

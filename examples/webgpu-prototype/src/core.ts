@@ -135,7 +135,9 @@ export class Core {
     const [w, handle] = [this.#w, this.#handle];
     const send = (url: string, bytes: Uint8Array, found: number) =>
       withText(w, url, (u, ul) => withBytes(w, bytes, (p, l) => w.renderer_provide(handle, u, ul, p, l, found)));
+    let received = false;
     while (w.renderer_needs(handle)) {
+      received = true;
       for (const url of text(output(w)).split('\n')) {
         const found = answer(url);
         if (!found) send(url, new Uint8Array(1), 0);
@@ -146,6 +148,8 @@ export class Core {
         }
       }
     }
+    // A URL-backed GeoJSON source now has its height mode available.
+    if (received) this.#same = !!w.renderer_gpu_pitch(handle, this.#pitch);
     return this;
   }
   setView(view: View) {
