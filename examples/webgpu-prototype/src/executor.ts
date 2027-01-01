@@ -79,7 +79,9 @@ interface Header {
     /** The factor of all weights, for the kernels before a heatmap. */
     intensity?: number;
     /** Segment and polygon strip instances after a heatmap's color ramp. */
-    spans?: number; spanShift?: [number, number] }[];
+    spans?: number; spanShift?: [number, number];
+    /** If those are on a flat map that the shader tilts: the sine and the cosine of the pitch, the focal length, and the middle of that map. */
+    spanTilt?: number[] }[];
   /** Whether buildings hide the circles and labels behind them. */
   hidesMarks: boolean;
   /** New RGBA textures and those that nothing shows any more. */
@@ -1659,7 +1661,7 @@ export class Executor {
           : [...(spanShift?.map((d, k) => d - (k ? region.y : region.x)) ?? onGround ?? [intensity ?? 0, 0]), 0, 0, pixelRatio]))], i * 64);
     });
     const whole = new Uint32Array(data.buffer, data.byteOffset, data.length);
-    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, tilt, light, globe, disk, globeLight, base, lift, upright }, i) => {
+    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, tilt, light, globe, disk, globeLight, base, lift, upright, spanShift, spanTilt }, i) => {
       if (kind === 'terrain') {
         data.set(base ?? GROUND, i * 64 + 44); // SurfaceView.base
         data.set(maps, i * 64 + 48); // SurfaceView.maps
@@ -1679,7 +1681,14 @@ export class Executor {
           data.set([+light.explicitAmbient, light.gradient, 1, 0], i * 64 + 40);
         }
       }
-      if (kind === 'heatmap') data[i * 64 + 26] = 1 / region.scale;
+      if (kind === 'heatmap') {
+        data[i * 64 + 26] = 1 / region.scale;
+        if (spanTilt) {
+          const [sin, cos, focal, x, y] = spanTilt;
+          data.set([spanShift![0] - x!, spanShift![1] - y!], i * 64 + 8);
+          data.set([sin!, cos!, focal!, 0], i * 64 + 16);
+        }
+      }
       if (!turn) return;
       data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);
       data.set(color ?? repeat?.dash ?? [+(picture?.under?.nearest ?? 0)], i * 64 + 20);

@@ -859,6 +859,13 @@ impl Renderer {
             ctx.globe = Some(seen);
             ctx
         });
+        // Heatmaps of lines and areas on a tilted flat map lie on the ground, which the shader tilts.
+        let above = globe.filter(|globe| globe.globeness == 0.).map(|globe| terrain::from_above(&globe.flat, pitch));
+        let above_ctx = above.as_ref().zip(globe).map(|(above, globe)| {
+            let mut ctx = self.ctx_for(above);
+            ctx.globe = Some(globe);
+            ctx
+        });
         // And the circles there, whose shader has the globe.
         let flat_ctx = seen.map(|_| self.ctx_for(transform));
         let eval = self.eval_context(self.transform.zoom);
@@ -1177,7 +1184,7 @@ impl Renderer {
                         if *layer.layer_type() == LayerType::Heatmap {
                             let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                                 // Of a tile behind the globe, each copy has the lines and areas of its own side.
-                                let in_view = hit_ctx.as_ref().map(|ctx| (ctx, tiles));
+                                let in_view = above_ctx.as_ref().or(hit_ctx.as_ref()).map(|ctx| (ctx, tiles));
                                 let once = globe.map(|globe| {
                                     let mut left = resolved.tiles.clone();
                                     globe.once(&mut left);
@@ -1571,6 +1578,11 @@ impl Renderer {
                     let old = old_numbers.remove(&key.0);
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
                     let mut draw = json!({"kind":"heatmap","owner":world_owner,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift});
+                    if let Some(above) = &above {
+                        let [w, h] = above.pixel_size().map(|size| size as f64 / 2.);
+                        let [sin, cos, focal, _] = camera::Camera::new(transform, pitch, None, false).drape().0;
+                        draw["spanTilt"] = json!([sin, cos, focal, w, h]);
+                    }
                     if let Some(globe) = globe.filter(|globe| !globe.covers_view) {
                         on_whole_globe(&mut draw, globe, &self.transform);
                     }
