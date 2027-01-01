@@ -155,6 +155,8 @@ export interface InitOptions extends CommonInitOptions {
    * pending tiles unless they overlap a gap at another zoom. After setStyle or
    * editLayers succeeds, only URLs still needed by the current view can
    * trigger notifications or surface queued errors.
+   * A failed download is requested again after a delay that grows from 1 second to 1 minute,
+   * with a notification when it is time to draw again.
    * Requires retained tiles and a positive TTL. Use one renderer per camera
    * and draw sequentially.
    * @deprecated Draw a map as it loads with {@link createMapSession}. */

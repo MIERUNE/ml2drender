@@ -135,7 +135,7 @@ fn fill_boundaries_share_storage_and_cache_failed_attempts() {
     let expected = first.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap().to_vec();
     assert_eq!(expected.len(), 4);
     assert!(invalid.boundary(&points, &[0, 1, 2, 2, 3, 3], &mut storage, &mut scratch).is_none());
-    assert!(invalid.outline.get().unwrap().is_empty());
+    assert!(matches!(invalid.outline.get(), Some(Outline::Stored(range)) if range.is_empty()));
     second.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap();
     assert_eq!(first.boundary(&points, &triangles, &mut storage, &mut scratch).unwrap(), expected);
     assert_eq!(storage.len(), 8);
@@ -573,5 +573,64 @@ fn shared_mercator_outlines_match_individually_projected_rings() {
         let pixels = shared.render().unwrap();
         assert!(pixels.iter().any(|&v| v != 0));
         assert!(pixels == reference.render().unwrap(), "bearing {bearing}");
+    }
+}
+
+#[test]
+fn lazy_outlines_share_only_matching_edges() {
+    let mut storage = vec![[9, 9]];
+    let mut rings = RingCheck::default();
+    let mut check = |points: &[[f64; 2]], lens: &[usize], shared: bool| {
+        let polygon = FillPolygon::lazy(points, 0..points.len(), 0..lens.len());
+        let mut expected = Vec::new();
+        assert!(rings.outline(points, lens, &mut expected));
+        let start = storage.len();
+        for _ in 0..2 {
+            let edges = polygon
+                .boundary_lazy(
+                    points,
+                    lens,
+                    &mut storage,
+                    &mut Vec::new(),
+                    &mut None,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut rings,
+                )
+                .unwrap();
+            // A convex quad closes at index zero even with a repeated last point.
+            let coords = |edges: &[[u32; 2]]| edges.iter().map(|e| e.map(|i| points[i as usize])).collect::<Vec<_>>();
+            assert_eq!(coords(edges), coords(&expected));
+            let stored = if shared { 0 } else { expected.len() };
+            assert_eq!(polygon.outline.get().unwrap().stored_len(), stored);
+            assert_eq!(storage.len(), start + stored);
+            assert_eq!(storage[0], [9, 9]);
+        }
+    };
+    let mut quad = [[0., 0.], [8., 0.], [8., 8.], [0., 8.], [0., 0.]];
+    let mut concave = [[0., 0.], [8., 0.], [8., 4.], [4., 4.], [4., 8.], [0., 8.], [0., 0.]];
+    for _ in 0..2 {
+        check(&quad, &[5], true);
+        check(&quad[..4], &[4], true);
+        check(&concave, &[7], true);
+        check(&concave[..6], &[6], false);
+        let mut repeated = concave.to_vec();
+        repeated.insert(2, concave[2]);
+        check(&repeated, &[8], false);
+        quad.reverse();
+        concave.reverse();
+    }
+    let hole = [[1., 1.], [1., 3.], [3., 1.], [1., 1.]];
+    check(&[&quad[..], &hole[..]].concat(), &[5, 4], false);
+    for n in [64, 65] {
+        let mut points: Vec<_> = (0..n)
+            .map(|i| {
+                let (s, c) = (i as f64 * std::f64::consts::TAU / n as f64).sin_cos();
+                [(s * 1000.).round(), (c * 1000.).round()]
+            })
+            .collect();
+        points.push(points[0]);
+        check(&points, &[n + 1], n == 64);
     }
 }

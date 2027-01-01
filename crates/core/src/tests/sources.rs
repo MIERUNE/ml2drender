@@ -525,8 +525,9 @@ fn extrusion_only_attribution_follows_supported_views() {
     }
     style["projection"] = serde_json::json!({"type":"globe"});
     r.set_style(&style.to_string()).unwrap();
-    assert!(r.attributions().is_empty());
-    assert!(r.needs().is_empty());
+    // Only WebGPU frames draw buildings on a globe.
+    assert_eq!(r.attributions().is_empty(), !cfg!(feature = "gpu-prototype"));
+    assert_eq!(r.needs().is_empty(), !cfg!(feature = "gpu-prototype"));
 }
 
 #[test]

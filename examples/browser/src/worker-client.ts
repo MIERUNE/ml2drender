@@ -32,6 +32,13 @@ interface Slot {
   initializing?: { resolve: () => void; reject: (error: Error) => void };
 }
 
+/** The GPU renderer failed, as opposed to the style or the network. */
+export class GpuError extends Error {}
+
+function responseError({ message, gpu }: Extract<WorkerResponse, { kind: 'error' }>) {
+  return gpu ? new GpuError(message) : new Error(message);
+}
+
 /** Owns a pool of render workers so the map only deals with images and style changes. */
 export class TileWorker {
   /** Worker messages arrive in order, so the module is available before the first style. */
@@ -47,6 +54,7 @@ export class TileWorker {
   private readonly slots: Slot[] = [];
   private readonly limit: number;
   onInvalidate?: () => void;
+  onDownloadError?: (message: string) => void;
   private generation = 0;
   private nextId = 0;
 
@@ -73,11 +81,13 @@ export class TileWorker {
         }
         if (response.kind === 'invalidate') {
           this.onInvalidate?.();
+        } else if (response.kind === 'download-error') {
+          this.onDownloadError?.(response.message);
         } else if (response.kind === 'ready') {
           slot.initializing?.resolve();
           slot.initializing = undefined;
         } else if (response.kind === 'error' && response.id === undefined) {
-          slot.initializing?.reject(new Error(response.message));
+          slot.initializing?.reject(responseError(response));
           slot.initializing = undefined;
         } else {
           const job = response.id === undefined ? undefined : slot.active.get(response.id);
@@ -89,7 +99,7 @@ export class TileWorker {
           if (job.signal.aborted) {
             if (response.kind === 'image') response.bitmap.close();
           } else if (response.kind === 'error') {
-            job.reject(new Error(response.message));
+            job.reject(responseError(response));
           } else {
             job.resolve(response);
           }

@@ -34,7 +34,10 @@ export type WorkerResponse =
   | { kind: 'ready'; generation: number }
   | ({ kind: 'image'; generation: number; id: number } & TileImage)
   | { kind: 'source'; generation: number; id: number; data: ArrayBuffer; renderMs: number }
-  | { kind: 'error'; generation: number; id?: number; message: string };
+  /** A background download failed. The renderer draws without it and requests it again later. */
+  | { kind: 'download-error'; generation: number; message: string }
+  /** `gpu` marks failures of the GPU renderer itself, which the CPU renderer may not have. */
+  | { kind: 'error'; generation: number; id?: number; message: string; gpu: boolean };
 
 let wasm: WebAssembly.Module | undefined;
 let tracing = false;
@@ -45,6 +48,8 @@ const jobs = new Map<number, AbortController>();
 let renderer: MapRenderer | undefined;
 let gpu: Awaited<ReturnType<typeof import('./gpu.ts').createGpu>> | undefined;
 const worker = self as DedicatedWorkerGlobalScope;
+
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 // The demo assigns a new projection name every time the definition or grid changes.
 let projected: ProjectedRenderer | undefined;
@@ -85,17 +90,24 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     const onInvalidate = request.continuous ? () => {
       if (request.generation === generation) worker.postMessage({ kind: 'invalidate', generation } satisfies WorkerResponse);
     } : undefined;
+    // Otherwise one missing tile would reject the whole frame.
+    const onError = request.continuous ? (error: unknown) => {
+      if (request.generation === generation) worker.postMessage({ kind: 'download-error', generation, message: errorMessage(error) } satisfies WorkerResponse);
+    } : undefined;
+    let startingGpu = false;
     try {
       if (request.gpu && onInvalidate) {
+        startingGpu = true;
         const device = await (await import('./gpu.ts')).createGpu(onInvalidate);
         if (request.generation !== generation) return device.destroy();
         gpu = device;
+        startingGpu = false;
       }
       const loaded = await MapRenderer.init(request.style, {
         // Match the standalone WebGPU prototype. Dense 3D tiles can exceed
         // the CPU default while preparing a replacement vertex buffer.
         memoryLimit: gpu ? 512 << 20 : undefined,
-        wasm: gpu?.wasm ?? wasm, onInvalidate, overlapGlyphs: request.glyphs?.overlap ?? true,
+        wasm: gpu?.wasm ?? wasm, onInvalidate, onError, overlapGlyphs: request.glyphs?.overlap ?? true,
         localIdeographFontFamily: request.glyphs?.local === false ? false : 'sans-serif',
         cache, symbolFadeDuration: request.symbolFadeDuration, loadResource,
       });
@@ -108,7 +120,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
         gpu = undefined;
         shared?.dispose();
         shared = undefined;
-        worker.postMessage({ kind: 'error', generation, message: String(error) } satisfies WorkerResponse);
+        worker.postMessage({ kind: 'error', generation, message: errorMessage(error), gpu: startingGpu } satisfies WorkerResponse);
       }
     }
     return;
@@ -164,7 +176,7 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     }
   } catch (error) {
     if (request.generation === generation) {
-      worker.postMessage({ kind: 'error', generation, id: request.id, message: String(error) } satisfies WorkerResponse);
+      worker.postMessage({ kind: 'error', generation, id: request.id, message: errorMessage(error), gpu: !!gpu } satisfies WorkerResponse);
     }
   } finally {
     jobs.delete(request.id);
