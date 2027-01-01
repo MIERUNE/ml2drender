@@ -6,7 +6,7 @@
   import { createBrowserSession, type BrowserSession } from '@ml2drender/wasm/browser';
   import { flushSync, untrack } from 'svelte';
   import {
-    createInvalidLog, createPresentedState, setMapContext, trackReactive, trackStyle, type MapHandle, type MapProps,
+    createInvalidLog, createPresentedState, setMapContext, createChangeDetector, type MapHandle, type MapProps,
   } from './context.svelte.ts';
 
   /** A failed download is only requested again by a later draw, which a map at rest never makes. */
@@ -151,22 +151,13 @@
     });
   });
 
-  // Track reactive props (including nested `$state` mutations) and schedule one coalesced submission.
+  const viewChanged = createChangeDetector();
+  const declarationChanged = createChangeDetector();
   $effect(() => {
-    void view.center[0];
-    void view.center[1];
-    void view.zoom;
-    void view.bearing;
-    schedule(true);
+    if (viewChanged(undefined, undefined, view.center[0], view.center[1], view.zoom, view.bearing)) schedule(true);
   });
   $effect(() => {
-    trackStyle(style, sourceVersions);
-    trackReactive(slots);
-    trackReactive(images);
-    trackReactive(globalState);
-    trackReactive(featureState);
-    if (sourceVersions) trackReactive(sourceVersions);
-    schedule();
+    if (declarationChanged(style, sourceVersions, slots, images, globalState, featureState)) schedule();
   });
 </script>
 

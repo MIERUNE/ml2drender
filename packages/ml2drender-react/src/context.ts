@@ -69,9 +69,9 @@ export function useMap(): MapHandle {
 /** Shallow entry comparison so inline records and arrays do not force redundant updates. */
 export function sameEntries(a: object | undefined, b: object | undefined): boolean {
   if (a === b) return true;
-  if (!a || !b) return false;
+  if (!a || !b || Array.isArray(a) !== Array.isArray(b)) return false;
   const left = Object.entries(a), right = b as Record<string, unknown>;
-  return left.length === Object.keys(b).length && left.every(([key, value]) => Object.hasOwn(b, key) && right[key] === value);
+  return left.length === Object.keys(b).length && left.every(([key, value]) => Object.hasOwn(b, key) && Object.is(right[key], value));
 }
 
 /** The frame on screen, not the latest requested view. Re-renders the caller on every displayed frame. */
