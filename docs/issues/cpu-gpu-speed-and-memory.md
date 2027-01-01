@@ -26,10 +26,7 @@ For example, processing building shadows and ambient occlusion in strips reduces
 
 ## Checks to add
 
-- **Projected sessions.** Keep two cases from the local replay in the [session suite](../../packages/ml2drender/tests/projected-session.ts). Both passed on Wasm, Node and the worker proxy at `17cae3e7`.
-  - Use the same `360°` grid with [#813](https://github.com/MIERUNE/ml2drender/pull/813)'s EPSG:4326 and the explicit geographic PROJJSON. Center a 200 × 100 CSS px view at [10°, 60°] at zoom 3 and 1.5× density. Draw a four-pixel line with a 16 px offset from [5°, 60°] to [15°, 60°] with `minzoom: 3`. At x = 100 the line must be picked at y = 66 and missed at y = 56⅓. Match the independent renderer's pixels. Prepare zoom 2.99. The visible frame must keep its hit until presentation and lose it afterwards.
-  - With `minzoom: 14`, compare the EPSG:3857 tiles `14/1331/6455` and `14/1332/6455` with sessions centered on the same 512 px squares. Repeat on a grid whose extent is larger by a factor of 1.00000001, which hides the layer. Comparing only neighboring tiles would miss a layer hidden on both sides.
-- **The same cases on WebGPU.** The road in the [projected layer test](../../examples/webgpu-prototype/tests/harness.ts) has width but no offset. Require the expected hit and miss on the WebGPU frame and visible pixels on both sides of the tile boundary. Run again after switching back from an explicit CRS.
+- **Projected lines on WebGPU.** The [session suite](../../packages/ml2drender/tests/projected-session.ts) checks picking beside an offset line and a layer at its `minzoom` on Wasm, Node and the worker proxy. Repeat both on WebGPU. The road in the [projected layer test](../../examples/webgpu-prototype/tests/harness.ts) has width but no offset. Require the expected hit and miss on the WebGPU frame and visible pixels on both sides of the tile boundary. Run again after switching back from an explicit CRS.
 - **Terrain and roofs.** Check occlusion and hit order across a hill and a roof, including a camera change back to a flat view.
 - **Heatmap reuse.** The `heatCache` test calls `present()`. Cover the `change()` path as well, with pixels, upload bytes and density passes after skipped frames and failed uploads.
 - **Default build.** Keep the 2D core covered without `cpu-extrusion`, separately from the shared roof and lighting code.

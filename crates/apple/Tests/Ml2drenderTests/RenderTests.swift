@@ -338,6 +338,38 @@ final class RenderTests: XCTestCase {
         }
     }
 
+    /// Drawn by packages/ml2drender-node/tests/parity.ts. The math library may round differently.
+    func testSharedPixels() async throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/binding-pixels.json")
+        let shared = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        struct Camera: Decodable {
+            let center: [Double]
+            let zoom, bearing, pixelRatio: Double
+            let width, height: Int
+        }
+        let c = try JSONDecoder().decode(Camera.self, from: json(shared["view"]!))
+        let view = View(
+            center: LngLat(c.center[0], c.center[1]), zoom: c.zoom, width: c.width, height: c.height, bearing: c.bearing,
+            pixelRatio: c.pixelRatio
+        )
+        let renderer = try MapRenderer(style: json(shared["style"]!))
+        struct Grid: Decodable {
+            let origin: [Double]
+            let extentAtZoom0: Double
+        }
+        let g = try JSONDecoder().decode(Grid.self, from: json(shared["tileMatrixSet"]!))
+        let grid = TileMatrixSet.quad(originX: g.origin[0], originY: g.origin[1], extentAtZoom0: g.extentAtZoom0)
+        let projected = try renderer.projected(Crs(projjson: json(shared["projjson"]!), tileMatrixSet: grid))
+        let images = [("mercator", try await renderer.renderView(view)), ("projected", try await projected.renderView(view))]
+        for (name, image) in images {
+            let expected = try XCTUnwrap(Data(base64Encoded: XCTUnwrap(shared[name] as? String)))
+            XCTAssertEqual(image.data.count, expected.count, name)
+            let worst = zip(image.data, expected).map { abs(Int($0) - Int($1)) }.max()
+            XCTAssertLessThanOrEqual(try XCTUnwrap(worst), 4, name)
+        }
+    }
+
     func testSourceFilters() async throws {
         let box = LngLatBox(west: 130, south: 32, east: 150, north: 42, size: 64)
         let drawn = try await MapRenderer(style: style, loadResource: loadPoints).render(box)

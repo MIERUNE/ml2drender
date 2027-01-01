@@ -1,6 +1,7 @@
 """python -m unittest discover crates/python/tests (with the wheel installed)."""
 
 import asyncio
+import base64
 import copy
 import json
 import math
@@ -82,6 +83,30 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(request=request), self.assertRaises(ValueError):
                 await renderer.render_tile(request)
         self.assertEqual(ml2drender.ProjectedBox((0, 0, 2, 1), 5, pixel_ratio=1.5).pixels, (8, 5))
+
+    async def test_shared_pixels(self):
+        # Drawn by packages/ml2drender-node/tests/parity.ts. The math library may round differently.
+        path = Path(__file__).resolve().parents[2] / "core/tests/binding-pixels.json"
+        shared = json.loads(path.read_text())
+        camera = shared["view"]
+        view = ml2drender.View(
+            tuple(camera["center"]),
+            camera["zoom"],
+            camera["width"],
+            camera["height"],
+            bearing=camera["bearing"],
+            pixel_ratio=camera["pixelRatio"],
+        )
+        grid = shared["tileMatrixSet"]
+        renderer = ml2drender.MapRenderer(shared["style"])
+        matrix_set = ml2drender.TileMatrixSet(tuple(grid["origin"]), grid["extentAtZoom0"])
+        projected = renderer.projected(ml2drender.Crs(shared["projjson"], matrix_set))
+        for name, drawn in (("mercator", renderer), ("projected", projected)):
+            with self.subTest(name=name):
+                data = (await drawn.render_view(view)).data
+                expected = base64.b64decode(shared[name])
+                self.assertEqual(len(data), len(expected))
+                self.assertLessEqual(max(abs(a - b) for a, b in zip(data, expected, strict=True)), 4)
 
     async def test_box_sizes(self):
         # Sides of exactly n.5 px, which the platform's math library must not decide.

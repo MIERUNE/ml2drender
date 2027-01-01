@@ -15,7 +15,6 @@ scene-capture = []
 gpu-prototype = ["cpu-extrusion", "dep:serde"]
 # Experimental CPU building rendering. Standard 2D builds skip this layer.
 cpu-extrusion = []
-perspective = ["gpu-prototype"]
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
 font-faces = [

@@ -1924,6 +1924,23 @@ mod tests {
         }
     }
 
+    /// A later label in the tile's buffer must not reuse the first one: only tile views keep it.
+    #[test]
+    fn repeated_point_labels_outside_the_tile_are_dropped() {
+        let points = [[2048, 2048], [4100, 2048], [3000, 2048], [-1, 2048], [2048, 4096]]
+            .map(|point| crate::mvt::Feature {
+                id: None,
+                ty: GeomType::Point,
+                properties: Properties::Object(Default::default()),
+                geometry: crate::mvt::Geometry::Point(point),
+            })
+            .into();
+        let bucket = label_bucket("point", points, serde_json::json!(0));
+        let anchors: Vec<_> = bucket.instances.iter().map(|i| i.anchor).collect();
+        assert_eq!(anchors, [[4096., 4096.], [6000., 4096.]]);
+        assert_eq!(bucket.text.len(), 2);
+    }
+
     #[test]
     fn repeated_text_shares_only_quads_with_matching_rotation() {
         let points = [0., 0., 45., 0.]

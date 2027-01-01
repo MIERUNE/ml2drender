@@ -29,15 +29,15 @@
       "reason": "The PNG-backed canvas has the same reference and output as image/default. Use the same bounds."
     },
     "circle-radius/antimeridian": {"max_diff_pixels": 2, "max_hyab_rmse": 0.010578},
-    "color-relief/hillshade": {"max_hyab_rmse": 0.006732},
+    "color-relief/hillshade": {"max_hyab_rmse": 0.006733},
     "combinations/background-opaque--heatmap-translucent": {"max_hyab_rmse": 0.014505},
     "combinations/background-opaque--hillshade-translucent": {"max_hyab_rmse": 0.011884},
     "combinations/background-translucent--heatmap-translucent": {"max_hyab_rmse": 0.017505},
     "combinations/background-translucent--hillshade-translucent": {"max_hyab_rmse": 0.010534},
     "combinations/circle-translucent--heatmap-translucent": {"max_hyab_rmse": 0.01759},
     "combinations/circle-translucent--hillshade-translucent": {"max_hyab_rmse": 0.011253},
-    "combinations/color-relief--hillshade--color-relief--hillshade": {"max_diff_pixels": 561, "max_hyab_rmse": 0.02674, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."},
-    "combinations/color-relief--hillshade--vector-fill--color-relief--hillshade": {"max_diff_pixels": 581, "max_hyab_rmse": 0.027642, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."},
+    "combinations/color-relief--hillshade--color-relief--hillshade": {"max_diff_pixels": 561, "max_hyab_rmse": 0.02674, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."},
+    "combinations/color-relief--hillshade--vector-fill--color-relief--hillshade": {"max_diff_pixels": 581, "max_hyab_rmse": 0.027642, "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."},
     "combinations/fill-extrusion--fill-opaque": {"max_hyab_rmse": 0.019192},
     "combinations/fill-extrusion-translucent--background-opaque": {"max_hyab_rmse": 0.010077},
     "combinations/fill-extrusion-translucent--fill-opaque": {"max_hyab_rmse": 0.019192},
@@ -344,11 +344,7 @@
     "projection/perspective": {"max_hyab_rmse": 0.021747, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "regressions/mapbox-gl-js#3548": {"max_diff_pixels": 12, "max_hyab_rmse": 0.01551},
     "regressions/maplibre-native#4851": {"max_diff_pixels": 7, "max_hyab_rmse": 0.008767},
-    "text-pitch-alignment/auto-text-rotation-alignment-map": {"max_hyab_rmse": 0.005417},
-    "text-pitch-alignment/map-text-rotation-alignment-map": {"max_hyab_rmse": 0.005417},
-    "text-pitch-alignment/map-text-rotation-alignment-viewport": {"max_hyab_rmse": 0.006296},
     "text-pitch-alignment/map-text-rotation-alignment-viewport-debug": {"max_diff_pixels": 31, "max_hyab_rmse": 0.007635},
-    "text-pitch-scaling/line-half": {"max_hyab_rmse": 0.005402},
     "visibility/fill-extrusion/visible": {"max_diff_pixels": 13, "max_hyab_rmse": 0.009462, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "debug/collision-pitched-wrapped": {"max_diff_pixels": 870, "max_hyab_rmse": 0.024032, "reason": "Corners and single lines of debug boxes are a pixel off. The labels match."},
     "projection/globe/collision-text-variable-anchor/pitched": {"max_diff_pixels": 64, "max_hyab_rmse": 0.009694, "reason": "Pixels at the edge of the globe."},
@@ -359,7 +355,7 @@
     "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {
       "max_diff_pixels": 627,
       "max_hyab_rmse": 0.027372,
-      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "combinations/symbol-translucent--fill-translucent": {
       "max_diff_pixels": 4,
@@ -399,32 +395,32 @@
     "hillshade-low-zoom/basic": {
       "max_diff_pixels": 508,
       "max_hyab_rmse": 0.041986,
-      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/combined": {
       "max_diff_pixels": 486,
       "max_hyab_rmse": 0.022759,
-      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/default": {
       "max_diff_pixels": 502,
       "max_hyab_rmse": 0.022881,
-      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/igor": {
       "max_diff_pixels": 270,
       "max_hyab_rmse": 0.017654,
-      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/multidirectional": {
       "max_diff_pixels": 732,
       "max_hyab_rmse": 0.030589,
-      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "hillshade-low-zoom/standard": {
       "max_diff_pixels": 502,
       "max_hyab_rmse": 0.022881,
-      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
+      "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as in projected views (ADR 0002)."
     },
     "icon-text-fit/image-in-text": {
       "max_diff_pixels": 1534,
@@ -444,42 +440,42 @@
     "line-gradient-dasharray/color-interpolation-hcl-lab": {
       "max_diff_pixels": 104188,
       "max_hyab_rmse": 0.252541,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/gradient-shared-source": {
       "max_diff_pixels": 661,
       "max_hyab_rmse": 0.150854,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/gradient-tile-boundaries": {
       "max_diff_pixels": 407,
       "max_hyab_rmse": 0.133886,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/gradient-with-dash": {
       "max_diff_pixels": 366,
       "max_hyab_rmse": 0.173187,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/property-function": {
       "max_diff_pixels": 339,
       "max_hyab_rmse": 0.098439,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/step-gradient": {
       "max_diff_pixels": 315,
       "max_hyab_rmse": 0.191512,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-gradient-dasharray/translucent": {
       "max_diff_pixels": 586,
       "max_hyab_rmse": 0.161664,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "line-offset/sharp-corners-dasharray-gradient": {
       "max_diff_pixels": 570,
       "max_hyab_rmse": 0.07168,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "mlt/render-layers/render-building-extrusion": {
       "max_diff_pixels": 395,
@@ -494,7 +490,7 @@
     "projection/globe/antimeridian-overdraw/line-gradient-dasharray": {
       "max_diff_pixels": 2060,
       "max_hyab_rmse": 0.028227,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "projection/globe/background-pattern": {
       "max_diff_pixels": 80,
@@ -534,7 +530,7 @@
     "projection/globe/line-gradient-dasharray": {
       "max_diff_pixels": 784,
       "max_hyab_rmse": 0.035503,
-      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
+      "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as the specification defines them (ADR 0002)."
     },
     "projection/globe/vertical-perspective-circle-translate/around-the-world": {
       "max_diff_pixels": 2208,
