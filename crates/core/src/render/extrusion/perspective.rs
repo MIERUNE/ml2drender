@@ -264,7 +264,7 @@ impl RadialFootprint {
 fn a_transparent_texel_still_claims_its_depth_in_the_layer() {
     let mut target = Target::new(1, 1);
     target.depth = vec![0.];
-    let mut canvas = Canvas { target: &mut target, colors: vec![[0; 4]] };
+    let mut canvas = Canvas { alpha: 1., target: &mut target, colors: vec![[0; 4]] };
     canvas.put_rgba(0, 0, 1., || [0; 4]);
     canvas.put_rgba(0, 0, 1., || [255; 4]);
     assert_eq!(canvas.colors[0][3], 0);
@@ -274,6 +274,7 @@ fn a_transparent_texel_still_claims_its_depth_in_the_layer() {
 
 struct Canvas<'a> {
     target: &'a mut Target,
+    alpha: f32,
     /// Premultiplied RGBA of the nearest surface. Empty for opaque solid layers.
     colors: Vec<[u8; 4]>,
 }
@@ -305,7 +306,10 @@ impl Canvas<'_> {
             if depth == nearest && *color != [0; 4] {
                 return;
             }
-            let rgba = shade();
+            let mut rgba = shade();
+            if self.alpha != 1. {
+                rgba = rgba.map(|v| (f32::from(v) * self.alpha).round() as u8);
+            }
             // Reserve all-zero for untouched pixels. The compositor skips zero alpha.
             *color = if rgba[3] == 0 { [1, 0, 0, 0] } else { rgba };
         }
@@ -314,7 +318,7 @@ impl Canvas<'_> {
 
     /// `put` for pixels from `from` to `to` that share a depth and a color.
     fn put_run(&mut self, y: usize, from: usize, to: usize, depth: f32, [r, g, b]: [u8; 3]) {
-        if self.target.cull {
+        if self.target.cull || self.alpha != 1. {
             return (from..to).for_each(|x| self.put(x, y, depth, || [r, g, b]));
         }
         let color = u32::from_ne_bytes([r, g, b, 255]);
@@ -437,7 +441,7 @@ pub(super) fn draw(
     tiles: &[TileFeatures],
     buildings: &Buildings,
     light: &LightParams,
-    opacity: f32,
+    opacity: Option<f32>,
     shadows: Option<(&Field, &Grid)>,
     tilt: Option<&Tilt>,
 ) {
@@ -454,8 +458,8 @@ pub(super) fn draw(
         if target.depth.is_empty() {
             target.depth = vec![0.; target.w * target.h];
         }
-        let colors = if patterned || opacity < 1. { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
-        Canvas { target, colors }
+        let colors = if patterned || opacity != Some(1.) { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
+        Canvas { target, colors, alpha: 1. }
     });
 
     let t = ctx.transform;
@@ -485,6 +489,11 @@ pub(super) fn draw(
 
     let mut wall_origins = crate::hash::HashMap::default();
     buildings.visit(|i, building| {
+        if opacity.is_none()
+            && let Some(canvas) = &mut canvas
+        {
+            canvas.alpha = building.opacity;
+        }
         let tile = &tiles[i].tile;
         if placed.as_ref().is_none_or(|&(of, _)| of != i) {
             placed = Some((i, super::tile_to_screen(layer, ctx, tile)));
@@ -737,7 +746,7 @@ pub(super) fn draw(
                     let sunlit_px = [sunlit[0], sunlit[1], sunlit[2], 255];
                     let shaded_px = [shaded[0], shaded[1], shaded[2], 255];
                     let opaque = canvas.colors.is_empty();
-                    let no_cull = !canvas.target.cull;
+                    let no_cull = !canvas.target.cull && canvas.alpha == 1.;
                     let mut cache = StripCache::default();
                     for triangle in triangles {
                         let Some(setup) = raster::Setup::new(clip, triangle.map(|i| top_pts[i as usize])) else {
@@ -951,7 +960,7 @@ pub(super) fn draw(
                             }
                             let Some(canvas) = &mut canvas else { continue };
                             let opaque = canvas.colors.is_empty();
-                            let no_cull = !canvas.target.cull;
+                            let no_cull = !canvas.target.cull && canvas.alpha == 1.;
                             let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
                             let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
                             if let Some(texture) = wall_pattern.as_ref().or(pattern.as_ref()) {
@@ -1197,10 +1206,13 @@ pub(super) fn draw(
         }
     });
 
-    let Some(Canvas { target, colors }) = canvas else { return };
+    let Some(Canvas { target, colors, .. }) = canvas else { return };
+    // Mixed opacities are already premultiplied into each nearest texel.
+    let use_rgba = patterned || opacity.is_none();
+    let opacity = opacity.unwrap_or(1.);
     for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
         let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
-        if patterned {
+        if use_rgba {
             for (px, &src) in pixels.iter_mut().zip(row) {
                 if src[3] != 0 {
                     *px = raster::blend_pixel(*px, src.map(|v| f32::from(v) / 255. * opacity));

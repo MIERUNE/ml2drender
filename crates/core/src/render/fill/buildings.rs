@@ -81,6 +81,7 @@ pub(in crate::render) struct Building<'a> {
     /// Metres above the ground.
     pub(in crate::render) height: f64,
     pub(in crate::render) base: f64,
+    pub(in crate::render) opacity: f32,
     pub(in crate::render) wall: [u8; 3],
     pub(in crate::render) roof: [u8; 3],
     pub(in crate::render) pattern: Option<&'a Rc<StyleImage>>,
@@ -227,6 +228,7 @@ struct Evaluated {
     polygons: std::ops::Range<usize>,
     height: f64,
     base: f64,
+    opacity: f32,
     wall: [u8; 3],
     roof: [u8; 3],
     pattern: Option<Rc<StyleImage>>,
@@ -258,6 +260,12 @@ impl Buildings {
             |key: Paint| layer.paint(key).is_feature_constant() && !ctx.has_paint_transition_key(layer.index, key);
         let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
 
+        let opacity = |v: Value| num(&v).clamp(0., 1.) as f32;
+        let const_opacity = paint_const(Paint::FillExtrusionOpacity)
+            .then(|| opacity(ctx.paint(layer, Paint::FillExtrusionOpacity, None, &dummy)));
+        if const_opacity == Some(0.) {
+            return Self { buckets: Vec::new(), all: Vec::new() };
+        }
         let const_height = paint_const(Paint::FillExtrusionHeight)
             .then(|| num(&ctx.paint(layer, Paint::FillExtrusionHeight, None, &dummy)).max(0.));
         if let Some(h) = const_height
@@ -318,6 +326,11 @@ impl Buildings {
                 let feature = &bucket.features[index];
                 let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
                 let layout = |key| ctx.eval(layer.layout(key), Some(feature), &tf.tile, ctx.transform.zoom);
+                let opacity = const_opacity.unwrap_or_else(|| opacity(paint(Paint::FillExtrusionOpacity)));
+                // Hidden buildings do not take depth, cast shadows or receive hits.
+                if opacity <= 0. {
+                    continue;
+                }
                 let height = const_height.unwrap_or_else(|| num(&paint(Paint::FillExtrusionHeight)).max(0.));
                 if !height.is_finite() {
                     continue;
@@ -353,6 +366,7 @@ impl Buildings {
                 out.all.push(Evaluated {
                     tile,
                     feature: index,
+                    opacity,
                     polygons: polygons.clone(),
                     height,
                     base,
@@ -378,6 +392,11 @@ impl Buildings {
         out
     }
 
+    pub(in crate::render) fn uniform_opacity(&self) -> Option<f32> {
+        let Some(first) = self.all.first() else { return Some(0.) };
+        self.all.iter().all(|b| b.opacity == first.opacity).then_some(first.opacity)
+    }
+
     /// Visit each building with the index of its tile, in drawing order.
     pub(in crate::render) fn visit(&self, mut f: impl FnMut(usize, &Building)) {
         for group in self.all.chunk_by(|a, b| a.tile == b.tile) {
@@ -387,6 +406,7 @@ impl Buildings {
                 let building = Building {
                     feature: &bucket.features[b.feature],
                     height: b.height,
+                    opacity: b.opacity,
                     base: b.base,
                     wall: b.wall,
                     roof: b.roof,
