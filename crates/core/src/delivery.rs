@@ -326,9 +326,9 @@ impl Renderer {
         if self.active_warp().is_some_and(|w| w.is_empty()) {
             return FrameNeeds::default();
         }
-        if !self.keep_buckets {
-            self.reserve_output();
-        }
+        // Claim the previous tile's output before fetching its neighbors. Even
+        // the host's input buffer can split that block before decoding starts.
+        self.reserve_output();
         let mut out: BTreeSet<String> = match self.export {
             Some(_) => BTreeSet::new(),
             None => self.sprites.needs().into_iter().collect(),
@@ -351,11 +351,6 @@ impl Renderer {
             }
         }
         let only_fonts = out.is_empty();
-        // Wait for source data on a cached grid, then claim the previous
-        // image's space before glyph planning slices a parent and splits it.
-        if self.keep_buckets && only_fonts {
-            self.reserve_output();
-        }
         if self.export.is_none() && self.glyphs.store.external() {
             let mut glyphs = self.collect_glyph_needs_by_font(&mut out);
             glyphs.extend(self.local_glyph_needs());

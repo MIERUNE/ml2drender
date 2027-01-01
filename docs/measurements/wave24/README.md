@@ -86,13 +86,37 @@ Each grid run includes initialization once and checks memory after each tile. Al
 
 Node `gzipSync` at level 9 reduced the default download estimate by 252,049 bytes across the interval. The compressed GPU module grew by 24,221 bytes.
 
+## Wave 25 follow-up on tile memory
+
+On Basic z14 the live allocations got smaller while the Wasm heap grew. A diagnostic build wrapped Rust's system allocator and tracked successful allocations, reallocations and frees by address and requested size. The peak requested bytes over four tiles fell from 9.00 MiB at `8cb7d698` to 8.80 MiB at `45823e88`. Both instrumented builds reproduced the stock page counts and RGBA hashes. With `cache.tiles` set to `none`, capacity peaked at 8.625 and 8.5625 MiB respectively.
+
+On the third tile at `45823e88`, the host put the 317,361-byte input for `14/8802/5375` in the previous 4 MiB image's space. By the time `renderer_needs` requested the next image, 925 allocations from `renderer_provide` totaling 301,141 bytes still occupied parts of that space. The allocator grew linear memory by 4.0625 MiB to fit one contiguous image. Traversal order matters. Visiting the four tiles column first also moved the third image in the earlier version.
+
+The [cached grid reservation](../tile-output.md) now starts before the renderer requests source data. A repeated tile size can reuse the color buffer even when the next tile needs a new download. This holds the reservation through the wait for source data. The existing 16 MiB cap, single-renderer check and cancellation rules still apply.
+
+| Grid | Peak MiB at `45823e88` | Peak MiB with earlier reservation |
+| --- | ---: | ---: |
+| Basic z14, 4 tiles at 1,024 px | 13.7500 | 11.0000 |
+| Bright z14–16, 84 tiles at 512 px, 2×, margin 64 | 15.1250 | 14.2500 |
+| Basic z17–14 in reverse, 340 tiles at 512 px, 2×, margin 64 | 10.6875 | 10.5625 |
+| Bright z14, 4 tiles at 512 px, 4× | 39.1250 | 27.1250 |
+
+The five-pair replay compared every pixel on the first pass. All 432 tiles matched. Both four-tile peaks repeated over 15 fresh pairs. Timing was inconclusive. The new build was faster in 9 of 15 Basic pairs and 10 of 15 Bright pairs. For the original row order, Basic capacity after each tile was 8.625, 9.500, 10.5625 and 11.000 MiB. All four images used the same address.
+
+To reproduce these grid results, use the default Wasm build below with `BASE` pointing to `45823e88` and the candidate checkout containing the reservation change. Run the following commands after defining `bench_wave24`.
+
+```sh
+bench_wave24 --samples 5 --tile-grids --pixels
+bench_wave24 --samples 15 --tile-grids --pixels --filter '^basic z14, 4|^bright z14, 4'
+cargo test --release --locked -p ml2drender cached_tiles_reserve_one_output_across_requests
+```
+
 ## Next priorities
 
-1. **Wave 25 — isolate Basic tile memory growth.** Trace Wasm page growth and live allocations across the four tiles. Compare retained tiles with a disabled tile cache, then narrow the interval by revision. Require identical pixels and check the other two grids before adopting a fix.
-2. **Wave 26 — measure WebGPU under phone input.** Replay the worker's network delays and camera changes with the missing glyph range supplied in both builds. Track input p95, positions, frame construction, queue completion and payload separately. Compare pixels and ordered hits against a fresh render at each checkpoint. Focus on Tokyo zoom-out first.
-3. **Wave 27 — isolate slower CPU cases.** Separate first-frame work from redraws for translucent globe fills. Compare repeated and unique labels on the same geometry. Check hillshade against a scalar reference before changing SIMD rounding. The current pixel comparisons measure revision drift and do not establish GL JS render-test conformance.
+1. **Wave 26 — measure WebGPU under phone input.** Replay the worker's network delays and camera changes with the missing glyph range supplied in both builds. Track input p95, positions, frame construction, queue completion and payload separately. Compare pixels and ordered hits against a fresh render at each checkpoint. Focus on Tokyo zoom-out first.
+2. **Wave 27 — isolate slower CPU cases.** Separate first-frame work from redraws for translucent globe fills. Compare repeated and unique labels on the same geometry. Check hillshade against a scalar reference before changing SIMD rounding. The current pixel comparisons measure revision drift and do not establish GL JS render-test conformance.
 
-## Reproduction
+## Wave 24 reproduction
 
 Use two disposable checkouts at the commits above. Copy this directory into `docs/measurements/` in the later one. Set `BASE` to the absolute path of the earlier checkout and `recorded` to the directory containing the original Liberty recording. Start in the later checkout. The recordings are local inputs and are excluded from this report. Another snapshot may change both resource coverage and timings.
 
