@@ -673,27 +673,22 @@ const tests = {
     const areas = Array.from({ length: 400 }, (_, i) => area(i, (i % 20) * 160 - 1344 + 80 * (Math.floor(i / 20) % 2), Math.floor(i / 20) * 160 - 1344));
     const roads = Array.from({ length: 17 }, (_, i) => ({ type: 'Feature', id: 1000 + i, properties: {}, geometry: { type: 'LineString',
       coordinates: [toLngLat(-1400, i * 200 - 1344), toLngLat(1900, i * 200 - 1300)] } }));
-    // Kernels every 10 pixels with a deviation of 20 add up to a line with twice their weight.
-    const along = roads.flatMap((_, i) => Array.from({ length: 331 }, (_, k) => ({ type: 'Feature', id: 2000 + i * 331 + k, properties: {},
-      geometry: { type: 'Point', coordinates: toLngLat(-1400 + k * 10, i * 200 - 1344 + k * 44 / 330) } })));
     const doc = (kind: string, exaggeration: number) => ({ version: 8, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
       sources: { hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }), photo: source('photo', 'raster', { tileSize: 256 }),
-        land: { type: 'geojson', data: { type: 'FeatureCollection', features: areas } }, roads: { type: 'geojson', data: { type: 'FeatureCollection', features: roads } },
-        along: { type: 'geojson', data: { type: 'FeatureCollection', features: along } } },
+        land: { type: 'geojson', data: { type: 'FeatureCollection', features: areas } }, roads: { type: 'geojson', data: { type: 'FeatureCollection', features: roads } } },
       layers: [{ id: 'sky', type: 'background', paint: { 'background-color': '#f4f0e0' } },
         ...(kind === 'photo' ? [{ id: 'photo', type: 'raster', source: 'photo', paint: { 'raster-fade-duration': 0 } }] : []),
         ...(kind === 'land' ? [{ id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': ['match', ['%', ['id'], 3], 0, '#3060c0', 1, '#c04030', '#208040'], 'fill-antialias': false } },
           { id: 'roads', type: 'line', source: 'roads', paint: { 'line-color': '#000', 'line-width': 6 } }] : []),
         ...(kind === 'heat' ? [{ id: 'heat', type: 'heatmap', source: 'land', paint: { 'heatmap-radius': 60 } }] : []),
         ...(kind === 'heat of lines' ? [{ id: 'heat', type: 'heatmap', source: 'roads', layout: { 'heatmap-geometry-mode': 'line' }, paint: { 'heatmap-radius': 60, 'heatmap-weight': 0.6 } }] : []),
-        ...(kind === 'heat of points' ? [{ id: 'heat', type: 'heatmap', source: 'along', paint: { 'heatmap-radius': 60, 'heatmap-weight': 0.3 } }] : []),
         ...(kind === 'dots' ? [{ id: 'dots', type: 'circle', source: 'land', ...(exaggeration && { layout: { 'circle-sort-key': ['id'] } }), paint: { 'circle-radius': 14, 'circle-color': '#c04030', 'circle-pitch-alignment': 'map', 'circle-pitch-scale': 'map' } }] : []),
       ] });
     const out = [];
     for (const kind of ['land', 'photo', 'heat', 'heat of lines', 'dots']) for (const exaggeration of kind === 'land' ? [1e-9, 3] : [1e-9]) {
       const cameras = [{ pitch: 60 }, { pitch: 60, bearing: 45 }, { pitch: 40, bearing: -100 }, { pitch: 0, bearing: 0 }].map(c => ({ ...view(), ...c }));
       // Without terrain, the core gives lines the same width near and far.
-      const cores = [doc(kind, exaggeration), doc(kind === 'heat of lines' ? 'heat of points' : kind, 0)].map(style => new Core(wasm, style, cameras[0]!));
+      const cores = [doc(kind, exaggeration), doc(kind, 0)].map(style => new Core(wasm, style, cameras[0]!));
       const executors = [await gpu(), await gpu()];
       for (const camera of cameras) {
         const shots = [];
@@ -732,6 +727,64 @@ const tests = {
         }
         out.push({ kind, exaggeration, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing }), rows, bare,
           unlike: [got.unlike, right.unlike], wrong: got.ids.filter((id, i) => id !== right.ids[i]).length, asked: [got.asked, right.asked], uploaded: got.uploaded, time: Math.round(got.time), images: [got.image, right.image] });
+      }
+      cores.forEach(core => core.free());
+      executors.forEach(executor => executor.destroy());
+    }
+    return out;
+  },
+
+  /** Heatmaps of lines and areas on a tilted map without terrain, next to level terrain, and after small pans. */
+  async tiltedHeat(show = false) {
+    const roads = Array.from({ length: 17 }, (_, i) => ({ type: 'Feature', id: 100 + i, properties: {}, geometry: { type: 'LineString',
+      coordinates: [toLngLat(-1400, i * 200 - 1344), toLngLat(1900, i * 200 - 1300)] } }));
+    const fields = Array.from({ length: 100 }, (_, i) => {
+      const [x, y] = [(i % 10) * 320 - 1344, Math.floor(i / 10) * 320 - 1344];
+      return { type: 'Feature', id: i, properties: {}, geometry: { type: 'Polygon', coordinates: [[[x, y], [x + 150, y + 20], [x + 130, y + 170], [x - 20, y + 140], [x, y]].map(([x, y]) => toLngLat(x!, y!))] } };
+    });
+    // Around the world, and across the antimeridian.
+    const parallels = Array.from({ length: 9 }, (_, i) => ({ type: 'Feature', id: i, properties: {}, geometry: { type: 'LineString',
+      coordinates: Array.from({ length: 25 }, (_, k) => [k * 15 - 180, i * 18 - 72 + (k % 24 < 12 ? k % 24 : 24 - k % 24)]) } }));
+    const boxes = Array.from({ length: 24 }, (_, i) => {
+      const [x, y] = [(i % 6) * 60 - 195, Math.floor(i / 6) * 32 - 60];
+      return { type: 'Feature', id: i, properties: {}, geometry: { type: 'Polygon', coordinates: [[[x, y], [x + 30, y], [x + 30, y + 16], [x, y + 16], [x, y]]] } };
+    });
+    const doc = (mode: string, terrain: boolean, world: boolean) => ({ version: 8, ...(terrain && { terrain: { source: 'hills', exaggeration: 1e-9 } }),
+      sources: { hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }),
+        shapes: { type: 'geojson', data: { type: 'FeatureCollection', features: mode === 'line' ? world ? parallels : roads : world ? boxes : fields } } },
+      // Terrain that shows whole worlds from the side has no background yet.
+      layers: [...(world ? [] : [{ id: 'sky', type: 'background', paint: { 'background-color': '#f4f0e0' } }]),
+        { id: 'heat', type: 'heatmap', source: 'shapes', layout: { 'heatmap-geometry-mode': mode }, paint: { 'heatmap-radius': world ? 25 : 60, 'heatmap-weight': 0.6 } }] });
+    const out = [];
+    for (const world of [false, true]) for (const mode of ['line', 'polygon']) {
+      const cameras = (world ? [{ center: [170, 10] as Point, zoom: 1, pitch: 60, pixelRatio: 2 }, { center: [172, 9] as Point, zoom: 1, pitch: 60, pixelRatio: 2 }, { center: [-100, 30] as Point, zoom: 0.5, pitch: 60, bearing: 80, pixelRatio: 2 }]
+        : [{ pitch: 60 }, { pitch: 60, center: toLngLat(266, 250) }, { pitch: 60, center: toLngLat(272, 243) }, { pitch: 60, bearing: 45 }, { pitch: 35, bearing: -100, pixelRatio: 2 }, { pitch: 60, pixelRatio: 2 }, { pitch: 60, pixelRatio: 4 }])
+        .map(c => ({ ...view(), ...c }));
+      const cores = [doc(mode, false, world), doc(mode, true, world)].map(style => new Core(wasm, style, cameras[0]!));
+      const executors = [await gpu(), await gpu(), await gpu()];
+      for (const [nth, camera] of cameras.entries()) {
+        const size = 512 * (camera.pixelRatio ?? 1);
+        const fresh = new Core(wasm, doc(mode, false, world), camera);
+        const [got, right, again] = await Promise.all([...cores, fresh].map(async (core, i) => {
+          executors[i]!.change(core, () => {
+            core.setView(camera);
+            core.supply().provide(answer(NONE));
+          });
+          const { uploaded, skipped } = executors[i]!;
+          const pixels = await executors[i]!.pixels();
+          return { uploaded, skipped: JSON.stringify(skipped), pixels, image: show ? url(pixels, size) : '' };
+        }));
+        const off = (a: Uint8Array, b: Uint8Array, most: number) => {
+          const quarters = [0, 0, 0, 0];
+          for (let i = 0; i < a.length; i += 4) {
+            if ([0, 1, 2].some(k => Math.abs(a[i + k]! - b[i + k]!) > most)) quarters[Math.floor(i / a.length * 4)]! += 4 / a.length;
+          }
+          return quarters.map(part => Number((part * 4).toFixed(4)));
+        };
+        out.push({ world, mode, nth, ratio: size / 512, rows: off(got!.pixels, right!.pixels, 40), again: off(got!.pixels, again!.pixels, 3),
+          uploaded: got!.uploaded, whole: again!.uploaded, skipped: got!.skipped, images: [got!.image, right!.image] });
+        fresh.free();
+        executors[2]!.reset();
       }
       cores.forEach(core => core.free());
       executors.forEach(executor => executor.destroy());

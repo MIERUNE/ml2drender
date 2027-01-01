@@ -250,6 +250,23 @@ fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     out
 }
 
+/// The flat map from above, with all that a tilted camera shows of it. Its size comes in steps, so that it does not
+/// change with every pitch.
+pub(crate) fn from_above(flat: &Transform, pitch: f64) -> Transform {
+    const STEP: f64 = 64.;
+    let camera = Camera::new(flat, pitch, None, false);
+    let corners = hull(camera.shown(0.).to_vec());
+    let half = flat.pixel_size().map(|size| size as f64 / 2.);
+    let margin = [0, 1].map(|i| {
+        let most = corners.iter().fold(0_f64, |most, p| most.max(p[i].abs() - half[i]));
+        (most / STEP).ceil() * STEP
+    });
+    let corners = corners.iter().map(|p| [0, 1].map(|i| p[i] + half[i] + margin[i])).collect();
+    let mut above = flat.clone();
+    above.set_reach(Some(Reach { margin, corners }));
+    above
+}
+
 impl Renderer {
     /// What a tilted camera shows of the ground, unless that is within the view from above. The heights are those of
     /// the last grid.
