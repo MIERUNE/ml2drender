@@ -167,6 +167,26 @@ mod tests {
     }
 
     #[test]
+    fn symbol_filters_follow_pitch_and_stay_level_on_tiles() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"geojson","data":{"type":"Point","coordinates":[0,0]}}},
+            "layers":[{"id":"mark","type":"symbol","source":"s","filter":[">",["pitch"],30],
+            "layout":{"icon-image":"dot","icon-allow-overlap":true}}]}"#;
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 256) };
+        let mut r = Renderer::new(style, view).unwrap();
+        r.add_image_rgba("dot", &[255, 0, 0, 255].repeat(64), [8, 8], "{}").unwrap();
+        let painted = |r: &mut Renderer| r.render().unwrap().chunks_exact(4).any(|p| p[3] != 0);
+        assert!(!painted(&mut r));
+        assert!(r.set_pitch(45.));
+        assert!(painted(&mut r));
+        r.set_view(View { tiled: true, ..view });
+        assert!(!painted(&mut r));
+        r.set_view(view);
+        assert!(painted(&mut r));
+        assert!(r.set_pitch(0.));
+        assert!(!painted(&mut r));
+    }
+
+    #[test]
     fn a_tilted_camera_finds_the_ground_again() {
         let view = View { center: [139.5, 35.5], zoom: 3.0, bearing: 37.0, ..View::tile(0, 0, 0, 512) };
         for projection in ["mercator", "vertical-perspective"] {

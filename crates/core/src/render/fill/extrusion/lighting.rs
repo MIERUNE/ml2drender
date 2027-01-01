@@ -43,13 +43,21 @@ impl ExtrusionLight {
     // Tiled meshes store the lit, premultiplied roof color. The fragment
     // shader uses the same default light for perspective meshes.
     pub(super) fn roof(&self, rgb: [f32; 3], cos: f64) -> [f32; 3] {
+        self.shade(rgb, cos, 0., 1.)
+    }
+
+    pub(crate) fn surface(&self, rgb: [f32; 3], normal: Vertex, ao: f64, gradient: f64) -> [f32; 3] {
+        self.shade(rgb, self.incidence(normal), ao as f32, gradient as f32)
+    }
+
+    fn shade(&self, rgb: [f32; 3], cos: f64, ao: f32, gradient: f32) -> [f32; 3] {
         let luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
         let peak = (1. - luminance + self.intensity).max(1.);
         let direct = (peak - (1. - self.intensity)) * (cos * self.radius).clamp(0., 1.) as f32;
         std::array::from_fn(|i| {
             let color = self.direct[i] as f32;
             let minimum = if self.explicit_ambient { 0. } else { 0.3 * (1. - color) };
-            ((rgb[i] + 0.03) * (self.ambient[i] as f32 + color * direct)).clamp(minimum, 1.)
+            ((rgb[i] + 0.03) * (self.ambient[i] as f32 * (1. - ao) + color * direct) * gradient).clamp(minimum, 1.)
         })
     }
 

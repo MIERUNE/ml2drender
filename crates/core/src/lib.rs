@@ -1693,12 +1693,29 @@ impl Renderer {
         ctx
     }
 
+    // The requested pitch survives a switch to tiles or a projected box, but
+    // style expressions must see the camera actually drawing this frame.
+    fn style_pitch(&self) -> f64 {
+        if self.tiled()
+            || self.transform.identity
+            || matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
+        {
+            return 0.;
+        }
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(pitch) = self.gpu.ground_pitch {
+            return pitch;
+        }
+        self.pitch
+    }
+
     fn ctx(&self) -> render::Ctx<'_> {
         self.ctx_for(&self.transform)
     }
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
+        ctx.pitch = self.style_pitch();
         #[cfg(feature = "label-reports")]
         {
             ctx.keep_label_text = self.label_reports;
@@ -2206,6 +2223,12 @@ impl Renderer {
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> =
             self.style.layers.iter().map(|l| self.draws_layer(l) && !l.is_hidden(&visible_ctx)).collect();
+        #[cfg(feature = "gpu-prototype")]
+        if self.gpu.ground_pitch.is_some() {
+            for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
+                *show &= *layer.layer_type() != LayerType::FillExtrusion && self.line_height(layer).is_none();
+            }
+        }
         let candidates = self.take_frame_candidates();
         let view = draw_view::DrawView::new(self, &visible);
         let [w, h] = view.size;

@@ -1054,6 +1054,24 @@ pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {
     })
 }
 
+/// Software camera sharing the grid installed by renderer_gpu_terrain.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_render_pitched(r: u32, pitch: f64, now: f64, fade: f64, lighting: f64) -> u32 {
+    with_renderer(r, |renderer| {
+        renderer.set_ground_lighting(lighting);
+        clear_out();
+        if now.is_finite() {
+            let result = renderer.render_at_pitch_ms(pitch, 0, now, fade);
+            let pending = matches!(result, Ok((_, true)));
+            let ok = encoded(result.map(|(pixels, _)| pixels));
+            if pending && ok != 0 { 2 } else { ok }
+        } else {
+            encoded(renderer.render_at_pitch(pitch))
+        }
+    })
+}
+
 /// Prepare a frame of an animated view (see `Renderer::gpu_frame_ms`). A `now` that is not finite ends all fades.
 #[cfg(feature = "gpu-prototype")]
 #[unsafe(no_mangle)]

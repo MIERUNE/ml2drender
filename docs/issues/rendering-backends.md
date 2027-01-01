@@ -8,6 +8,16 @@ status: draft
 
 The [terminal map](../../examples/terminal/README.md) is an experimental second consumer of the rendering pipeline. The backend interface and recording format are still open questions. The existing CPU renderer remains the default and must continue to work in pure Rust and WebAssembly without a GPU.
 
+## Composing a projection with pitch and terrain
+
+The WebGPU prototype already supports a tilted globe with style terrain. Its globe shader, terrain mesh and mark placement still use their own camera. Explicit PROJJSON output draws at zero pitch. The software perspective entry point currently accepts Mercator viewports.
+
+The shared camera has an internal path for testing projected surfaces. Use an untilted output transform. The source tile cover can have a different center, bearing and pixel ratio. The camera takes its target from the inverse projection of the output center and samples the DEM there. On a planar CRS it derives one local height scale from the square root of the absolute projection Jacobian determinant in device pixels per square meter. This preserves area scale locally even if the two axes have different scales. On a sphere it lifts points along the local radius and interpolates homogeneous coordinates during the transition to Mercator. Apply pitch and near-plane clipping before perspective division.
+
+Lines and terrain triangles use the same eye coordinates. The regular-grid shortcut assumes constant screen steps, so it is disabled for these transforms. A missing inverse at the target gives no surface. Vertices beyond the existing globe horizon are rejected. Triangles that straddle a projection boundary still need subdivision and clipping.
+
+Before enabling pitched PROJJSON output, compute tile coverage for the tilted view, drape textures using per-vertex coordinates, and use the same depth and inverse mapping for picking. The flat ground inverse cannot recover a point on a curved surface. Check labels and collision placement against the visible surface, including the far grid, before enabling that combination in either public API.
+
 ## First experiment — a terminal map
 
 Draw streets and rivers with Unicode Braille dots, use ANSI background colors for land and water, and place readable names and emoji over the map. A Braille cell contains two columns of four dots, so a 160 × 50 cell viewport provides a 320 × 200 dot grid. Use the actual cell aspect ratio when available.

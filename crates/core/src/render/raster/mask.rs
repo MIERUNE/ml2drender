@@ -136,6 +136,15 @@ enum Coverage {
 }
 
 impl Mask {
+    /// Dense projected masks already share a complete tile ownership map.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn owners(&self) -> Option<&[u32]> {
+        match &self.coverage {
+            Coverage::Owner(map, _) => Some(map),
+            _ => None,
+        }
+    }
+
     /// Intersect rectangular coverage with the target clip once per tile.
     /// Other masks still require per-row or per-pixel coverage tests.
     pub(crate) fn rectangle_clip(&self, [left, top, right, bottom]: [usize; 4]) -> Option<[usize; 4]> {

@@ -60,6 +60,9 @@ struct Ground {
 }
 
 // The same vertices back both the GPU upload and a frame's surface hits.
+mod elevated;
+mod output;
+mod software;
 mod surface;
 pub(crate) use surface::{Surface, SurfaceRows};
 
@@ -104,6 +107,8 @@ struct ExtrusionFrame {
 /// What the executor holds, so that a frame can send the difference.
 #[derive(Default)]
 pub(crate) struct Meshes {
+    pub(crate) ground_pitch: Option<f64>,
+    ground_lighting: f64,
     /// The ground of the last frame.
     grid: Option<Arc<camera::HeightField>>,
     // The ground behind the last frame and its building foundations. Several
@@ -735,8 +740,13 @@ impl Renderer {
             return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
         }
         let margin = self.active_warp().map_or(self.view.margin != 0, |warp| warp.margin != 0);
-        if matches!(self.projection.active(), Some(ActiveProjection::Projected(..))) || margin {
-            return unsupported("a projected view or a margin");
+        if margin {
+            return unsupported("a margin");
+        }
+        if matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
+            && (pitch != 0. || self.lifts_ground())
+        {
+            return unsupported("a projected CRS with pitch or terrain");
         }
         // Without a time, show the values that paint transitions lead to.
         self.step_paint_transitions(now_ms);
@@ -831,7 +841,10 @@ impl Renderer {
             None => (seen.as_ref().expect("a globe"), *warp),
         });
         // Shapes are those of a flat map, which the shader puts on the globe. Hits are on the globe already.
-        let transform = globe.as_ref().map_or(&self.transform, |(globe, _)| &globe.flat);
+        let projected =
+            self.active_warp().filter(|_| globe.is_none()).map(|w| self.transform.reprojected(Rc::clone(w)));
+        let transform =
+            projected.as_ref().unwrap_or_else(|| globe.as_ref().map_or(&self.transform, |(globe, _)| &globe.flat));
         let on_globe = globe.as_ref().map(|(_, warp)| self.transform.reprojected(Rc::clone(warp)));
         let hit_ctx = on_globe.as_ref().map(|t| self.ctx_for(t));
         let air = self.active_warp().filter(|_| globe.is_some()).and_then(|warp| self.air(warp, transform.zoom));
@@ -850,12 +863,13 @@ impl Renderer {
         // And the circles there, whose shader has the globe.
         let flat_ctx = seen.map(|_| self.ctx_for(transform));
         let eval = self.eval_context(self.transform.zoom);
-        let mut index = self.queries_enabled.then(|| Box::new(FeatureIndex::new(self.screen_camera())));
+        let mut index = self.new_feature_index();
         if let Some(index) = &mut index {
             index.ground_margin = transform.ground_margin();
             // Only a layer that would be indexed whole is left out, so unlike on the CPU an edit
             // at rest still patches the last hits.
-            index.defer = self.defer_hits && self.keep_buckets && self.paint_transitions.is_empty();
+            index.defer =
+                projected.is_none() && self.defer_hits && self.keep_buckets && self.paint_transitions.is_empty();
         }
         // Something has to stand there.
         let hides_marks = meshes.hides_marks
@@ -1022,6 +1036,12 @@ impl Renderer {
         let mut composites = HashMap::default();
         let shared = Shared::new(&self.feature_state.log, &mut meshes.sheet);
         let mut covers: Vec<Vec<RenderTile>> = Vec::new();
+        let mut out = Writer::default();
+        let mut samples = Vec::new();
+        let world_owner = projected.as_ref().and_then(|t| t.warp()).filter(|w| !w.all_valid).map(|_| {
+            covers.push(Vec::new());
+            [0, 1]
+        });
         // Labels are on the globe or the terrain already. A globe with terrain has both cameras, and the other one is that
         // of the picture of the ground.
         let label_ctx = lift_ctx.as_ref().or(hit_ctx.as_ref()).unwrap_or(&ctx);
@@ -1077,6 +1097,26 @@ impl Renderer {
                     }
                     LayerInput::Features { name, src } => {
                         let resolved = frame.get(self, name, src);
+                        if projected.is_some()
+                            && (self.line_height(layer).is_some() || *layer.layer_type() == LayerType::FillExtrusion)
+                        {
+                            return unsupported("3D geometry in a projected CRS");
+                        }
+                        if let Some(mode) = self.line_height(layer) {
+                            if camera.tiled || globe.is_some_and(|g| g.globeness > 0.) || transform.identity {
+                                return unsupported("elevated lines outside a Mercator viewport");
+                            }
+                            let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                elevated::lines(layer, mode, &ctx, tiles, &camera, index.as_deref_mut())
+                            });
+                            if !rows.is_empty() {
+                                tiles.push((
+                                    (layer.index, render::dummy_tile()),
+                                    Part::Buildings(rows, None, None, [0.; 3], None),
+                                ));
+                            }
+                            return Ok(());
+                        }
                         if *layer.layer_type() == LayerType::FillExtrusion {
                             // A tilted flat map has the same camera as one with terrain, and can keep the same meshes.
                             if let Some(globe) = globe.filter(|globe| globe.globeness > 0.) {
@@ -1166,7 +1206,15 @@ impl Renderer {
                             let all = tiles;
                             let tiles = once.as_deref().unwrap_or(tiles);
                             let shapes = match layer.layer_type() {
-                                LayerType::Fill => render::fill::gpu::prepare(layer, &ctx, tiles, clip, &shared, held)?,
+                                LayerType::Fill => render::fill::gpu::prepare(
+                                    layer,
+                                    &ctx,
+                                    tiles,
+                                    clip,
+                                    &shared,
+                                    held,
+                                    index.as_deref_mut().filter(|_| projected.is_some()),
+                                )?,
                                 LayerType::Circle => {
                                     use render::circle::gpu::{Prepared, on_ground, prepare};
                                     let flat = flat_ctx.as_ref().filter(|_| shrinks.is_some());
@@ -1202,6 +1250,9 @@ impl Renderer {
                                 }
                                 _ => return unsupported("this feature layer type"),
                             };
+                            if projected.is_some() && *layer.layer_type() == LayerType::Fill {
+                                return Ok(shapes);
+                            }
                             if let Some(index) = &mut index {
                                 let old = meshes.hits.get(&layer.index);
                                 let cover = &resolved.tiles;
@@ -1285,6 +1336,64 @@ impl Renderer {
                     LayerInput::Raster | LayerInput::Dem => {
                         let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { return Ok(()) };
                         let animation = clocks.rasters.as_mut().map(|(fades, now)| (&mut **fades, *now));
+                        if let Some(warp) = projected.as_ref().and_then(|t| t.warp()) {
+                            let start = out.len();
+                            let (pictures, numbers, bounds, cover) =
+                                if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
+                                    let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx) else {
+                                        return Ok(());
+                                    };
+                                    let (pictures, bounds) =
+                                        params.projected_image(warp, coordinates, tex, &mut out.payload);
+                                    (pictures, params.numbers(), bounds, Vec::new())
+                                } else {
+                                    let Some((pictures, numbers, cover)) =
+                                        self.gpu_pictures(layer, &ctx, src, (w, h), i, animation)
+                                    else {
+                                        return Ok(());
+                                    };
+                                    if pictures.is_empty() {
+                                        return Ok(());
+                                    }
+                                    let bounds = render::gpu_samples(warp, &cover, &mut out.payload);
+                                    (pictures, numbers, bounds, cover)
+                                };
+                            let kind = match layer.layer_type() {
+                                LayerType::Raster => "raster",
+                                LayerType::Hillshade => "hillshade",
+                                _ => "relief",
+                            };
+                            let pictures: Vec<_> = pictures
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(i, mut p)| {
+                                    let tile = if let Some(owner) = p.owner {
+                                        cover.iter().position(|t| *t == owner)?
+                                    } else {
+                                        i
+                                    };
+                                    let [l, t, r, b] = *bounds.get(tile)?;
+                                    if r <= l || b <= t {
+                                        return None;
+                                    }
+                                    p.vertices = [[l, t], [r, t], [l, b], [l, b], [r, t], [r, b]]
+                                        .map(|[x, y]| [x as f32, y as f32, 0., 0., 1.])
+                                        .into();
+                                    p.flat = None;
+                                    Some((Some([samples.len(), tile + 1]), p))
+                                })
+                                .collect();
+                            if pictures.is_empty() {
+                                out.payload.truncate(start);
+                            } else {
+                                samples.push(json!({"pixels":start,"uv":true}));
+                                tiles.push((
+                                    (layer.index, render::dummy_tile()),
+                                    Part::Pictures(kind, pictures, numbers),
+                                ));
+                            }
+                            return Ok(());
+                        }
                         let Some((pictures, numbers, cover)) =
                             self.gpu_pictures(layer, &ctx, src, (w, h), i, animation)
                         else {
@@ -1352,7 +1461,6 @@ impl Renderer {
         let outside = |part: &Part| matches!(part, Part::Shapes(_, s) if s.outline == Outline::Outside);
         // The rest cannot fail. Only now change what the executor is told to hold.
         meshes.hits = hits;
-        let mut out = Writer::default();
         let (mut creates, mut resizes, mut draws) = (Vec::new(), Vec::new(), Vec::new());
         let mut old = std::mem::take(&mut meshes.live);
         let mut old_grids = std::mem::take(&mut meshes.grid_mesh);
@@ -1443,7 +1551,7 @@ impl Renderer {
                             Err(color) => ("world", color, J::Null),
                         };
                         draws.push(json!({"kind":kind,"mesh":0,"clip":clip,"toScreen":to_screen,"turn":turn,"mark":0,
-                            "pieces":[],"sheet":sheet,"color":color,"repeat":repeat,"globe":globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice)}));
+                            "pieces":[],"sheet":sheet,"color":color,"repeat":repeat,"owner":world_owner,"globe":globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice)}));
                     }
                     continue;
                 }
@@ -1453,7 +1561,7 @@ impl Renderer {
                     }
                     let old = old_numbers.remove(&key.0);
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
-                    let mut draw = json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift});
+                    let mut draw = json!({"kind":"heatmap","owner":world_owner,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift});
                     if let Some(globe) = globe.filter(|globe| !globe.covers_view) {
                         on_whole_globe(&mut draw, globe);
                     }
@@ -1474,6 +1582,7 @@ impl Renderer {
                     meshes.numbers.insert(key.0, (numbers, ncap, rows));
                     let mut first = 0;
                     for (owner, picture) in pictures {
+                        let owner = owner.map(|[i, n]| [if projected.is_some() { i + covers.len() } else { i }, n]);
                         let mut image = |pixels: &Pixels| {
                             let i = images.iter().position(|i| i.pixels.same(pixels)).unwrap_or_else(|| {
                                 meshes.next += 1;
@@ -1496,7 +1605,7 @@ impl Renderer {
                         let (turn, to_screen) = picture.flat.unwrap_or(([1., 0.], [1., 1., 0., 0.]));
                         draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":to_screen,"mark":0,
                             "turn":turn,"owner":owner,"pieces":[[first,count]],"globe":picture.globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice),
-                            "picture":{"image":id_of,
+                            "picture":{"image":id_of,"direct":projected.is_some(),
                             "numbers":numbers,"nearest":picture.nearest,"place":picture.place,"under":under}}));
                         first += count;
                     }
@@ -1748,6 +1857,7 @@ impl Renderer {
                     (
                         id,
                         HeldTile {
+                            projected: ctx.transform.is_projected(),
                             kind: shapes.kind,
                             grid: shapes.grid,
                             revision: shapes.revision,
@@ -1778,6 +1888,7 @@ impl Renderer {
                 draw
             };
             let (kind, outline) = match shapes.repeat {
+                Some(Repeat::Fill { .. }) if projected.is_some() => ("projectedFillPattern", "projectedOutlinePattern"),
                 Some(Repeat::Fill { .. }) => ("fillPattern", "outlinePattern"),
                 Some(Repeat::Line { pattern: true, .. }) => ("linePattern", ""),
                 _ => (shapes.kind, "outline"),
@@ -1850,7 +1961,20 @@ impl Renderer {
             let quad = |i: usize| json!([i + 1, ctx.tile_corners(&cover[i])]);
             order.into_iter().map(quad).collect::<Vec<_>>()
         };
-        let covers: Vec<_> = covers.iter().map(quads).collect();
+        let mut covers: Vec<_> =
+            covers
+                .iter()
+                .map(|tiles| {
+                    if projected.is_some() { output::owners(&mut out, &ctx, tiles, w, h) } else { json!(quads(tiles)) }
+                })
+                .collect();
+        covers.extend(samples);
+        let boundary = projected.as_ref().and_then(|t| t.warp()).filter(|w| !w.all_valid).and_then(|warp| {
+            let pixels = warp.gpu_boundary();
+            let location = [out.len(), pixels.len()];
+            out.payload.extend(pixels.flatten().flat_map(u32::to_le_bytes));
+            (location[1] != 0).then_some(location)
+        });
         let pending = clocks.labels.is_some_and(|(fades, _)| fades.pending)
             || clocks.rasters.is_some_and(|(fades, _)| fades.pending)
             || !self.paint_transitions.is_empty();
@@ -1865,7 +1989,7 @@ impl Renderer {
         let clear = if seen.is_some_and(|seen| !seen.covers_view) { [0; 4] } else { clear };
         let header =
             json!({"width":w - 2 * margin[0],"height":h - 2 * margin[1],"map":map,"drape":drape.map(|d|d.0),"pixelRatio":transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
-            "draws":draws,"drops":drops,"covers":covers,"bent":bent.map(|bent| bent.numbers()),"hidesMarks":hides_marks,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
+            "draws":draws,"drops":drops,"covers":covers,"boundary":boundary,"bent":bent.map(|bent| bent.numbers()),"hidesMarks":hides_marks,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
             .to_string();
         Ok((out.finish(&header), index, inputs))
     }
