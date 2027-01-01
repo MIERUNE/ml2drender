@@ -734,21 +734,24 @@ impl<'a> Camera<'a> {
         if self.scale == 0. {
             return;
         }
-        let [dx, dy] = g.step.map(|step| step * self.span);
-        let point = |x, y| {
-            let pos = [
-                (g.origin[0] + g.step[0] * x as f64) * self.t.world_size,
-                (g.origin[1] + g.step[1] * y as f64) * self.t.world_size,
-                g.z(x, y),
-            ];
-            // Project each grid node once, even when six triangles share it.
-            (pos, g.light(x, y, dx, dy), self.eye(pos))
-        };
-        g.triangles(None, point, |tri| {
-            self.clip_surface(tri, |[x, y, z], light| {
-                emit([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
+        let grids = std::iter::once((g, None)).chain(self.far.map(|(g, skip)| (g, Some(skip))));
+        for (g, skip) in grids {
+            let [dx, dy] = g.step.map(|step| step * self.span);
+            let point = |x, y| {
+                let pos = [
+                    (g.origin[0] + g.step[0] * x as f64) * self.t.world_size,
+                    (g.origin[1] + g.step[1] * y as f64) * self.t.world_size,
+                    g.z(x, y),
+                ];
+                // Project each grid node once, even when six triangles share it.
+                (pos, g.light(x, y, dx, dy), self.eye(pos))
+            };
+            g.triangles(skip, point, |tri| {
+                self.clip_surface(tri, |[x, y, z], light| {
+                    emit([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
+                });
             });
-        });
+        }
     }
 }
 

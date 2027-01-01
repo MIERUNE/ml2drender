@@ -379,7 +379,8 @@ impl Renderer {
         if let Some(idx) = index.as_deref_mut() {
             idx.finish();
             if let (Some(grid), Some(view)) = (grid, camera.grid_view()) {
-                idx.grid_terrain(vec![(grid.clone(), view)], Some(drape));
+                let far = far.and_then(|(grid, _)| Some((grid.clone(), camera.far_view()?)));
+                idx.grid_terrain(std::iter::once((grid.clone(), view)).chain(far).collect(), Some(drape));
             } else if !direct {
                 picks = Some(idx);
             }

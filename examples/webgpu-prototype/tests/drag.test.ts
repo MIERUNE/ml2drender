@@ -569,6 +569,11 @@ test('terrain shows up to the far edge of a tilted view, with hits of what shows
   for (const { images, ...state } of await run('farTerrain')) {
     t.diagnostic(JSON.stringify(state));
     assert.deepEqual(state.unlike[0], 0, 'the color of a point is that of its first hit');
+    // The CPU draws distant heat of lines as wide as the near one.
+    if (state.kind !== 'heat of lines') assert.ok(state.cpu.rows.every(n => n < 65536 * 0.15), `${state.cpu.rows} pixels of each quarter differ on the CPU`);
+    assert.equal(state.cpu.bare, 0, 'the picture of the ground on the CPU ends within the view');
+    if (state.exaggeration === 3 && state.camera.includes('"pitch":0')) assert.ok(state.cpu.wrong < 50, `${state.cpu.wrong} hits differ on the CPU`);
+    else assert.ok(state.cpu.wrong <= 1, `${state.cpu.wrong} hits differ on the CPU`);
     if (state.exaggeration > 1) continue;
     // Pictures of the ground have softer edges than shapes that are drawn tilted.
     // Without terrain, the density has a quarter of the resolution of the output, too coarse for the thin bands of distant lines.
@@ -591,6 +596,19 @@ test('labels and circles stand on terrain, and hills hide those behind them', as
     else if (state.name.includes('hills')) assert.ok(state.far < 200 && state.marks[0]! > 1000, `${state.far} pixels differ`);
     else assert.ok(state.far < (level ? 1 : 10000), `${state.far} pixels differ`);
     if (/level|hills$/.test(state.name)) assert.equal(state.passes, 0, 'there is no picture of the ground');
+    // Seen from above, hills show ground beyond the picture of the CPU. The edges of a road differ, as the GPU reads a level picture.
+    const beyond = level && state.name.includes('hills');
+    assert.ok(state.cpu.wrong <= (beyond ? 20 : 0), `${state.cpu.wrong} hits differ on the CPU`);
+    assert.ok(state.cpu.far <= state.far + (beyond ? 8000 : state.name === 'hills with a road' ? 4000 : 20), `${state.cpu.far} pixels differ on the CPU`);
+  }
+});
+
+test('shadows and occlusion on tilted ground are the same on the CPU and the GPU', async t => {
+  for (const { images, ...state } of await run('groundShadows')) {
+    t.diagnostic(JSON.stringify(state));
+    assert.ok(state.shaded > 30000, `${state.shaded} pixels are dark`);
+    // Only the edges differ, which the GPU reads from a level picture.
+    assert.ok(state.far <= (state.pitch ? 2000 : 0), `${state.far} pixels differ`);
   }
 });
 

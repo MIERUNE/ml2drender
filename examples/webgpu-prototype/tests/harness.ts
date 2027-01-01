@@ -907,15 +907,67 @@ const tests = {
         const [got, right] = shots as [typeof shots[0], typeof shots[0]];
         const rows = [0, 0, 0, 0];
         let bare = 0;
+        // The CPU's view of the same terrain.
+        const cpu = { rows: [0, 0, 0, 0], bare: 0, wrong: 0, time: performance.now() };
+        const frame = cores[0]!.render();
+        cpu.time = Math.round(performance.now() - cpu.time);
+        cpu.wrong = got.ids.filter((id, k) => id !== String(frame.hits.at((k & 63) * 8 + 4.5, (k >> 6) * 8 + 4.5))).length;
+        frame.hits.free();
         for (let i = 0; i < got.pixels.length; i += 4) {
+          if ([0, 1, 2].some(k => Math.abs(got.pixels[i + k]! - frame.bytes[i + k]!) > 40)) cpu.rows[Math.floor(i / 4 / 512 / 128)]!++;
+          cpu.bare += +(frame.bytes[i + 3]! < 255);
           if ([0, 1, 2].some(k => Math.abs(got.pixels[i + k]! - right.pixels[i + k]!) > 40)) rows[Math.floor(i / 4 / 512 / 128)]!++;
           bare += +([0xf4, 0xf0, 0xe0].every((v, k) => got.pixels[i + k] === v) && [0xf4, 0xf0, 0xe0].some((v, k) => right.pixels[i + k] !== v));
         }
-        out.push({ kind, exaggeration, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing }), rows, bare,
-          unlike: [got.unlike, right.unlike], wrong: got.ids.filter((id, i) => id !== right.ids[i]).length, asked: [got.asked, right.asked], uploaded: got.uploaded, time: Math.round(got.time), images: [got.image, right.image] });
+        out.push({ kind, exaggeration, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing }), rows, bare, cpu,
+          unlike: [got.unlike, right.unlike], wrong: got.ids.filter((id, i) => id !== right.ids[i]).length, asked: [got.asked, right.asked], uploaded: got.uploaded, time: Math.round(got.time), images: [got.image, right.image, show ? url(frame.bytes, 512) : ''] });
       }
       cores.forEach(core => core.free());
       executors.forEach(executor => executor.destroy());
+    }
+    return out;
+  },
+
+  /** Shadows and occlusion on tilted ground, as both renderers show them. */
+  async groundShadows(show = false) {
+    const features = Array.from({ length: 49 }, (_, id) => {
+      const [x, y] = [-180 + id % 7 * 130, -250 + Math.floor(id / 7) * 130];
+      const ring = [[x, y], [x + 40, y], [x + 40, y + 30], [x, y + 30], [x, y]].map(([x, y]) => toLngLat(x!, y!));
+      return { type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [ring] } };
+    });
+    const land = { type: 'Feature', properties: {}, geometry: { type: 'Polygon',
+      coordinates: [[[-5000, -7000], [5500, -7000], [5500, 5000], [-5000, 5000], [-5000, -7000]].map(([x, y]) => toLngLat(x!, y!))] } };
+    const doc = (shaded: boolean) => ({ version: 8, light: { anchor: 'map', position: [1.15, 210, 50], 'shadow-intensity': shaded ? 0.6 : 0 },
+      sources: { s: { type: 'geojson', data: { type: 'FeatureCollection', features } }, land: { type: 'geojson', data: land } },
+      layers: [{ id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': '#eee' } },
+        { id: 'b', type: 'fill-extrusion', source: 's', paint: { 'fill-extrusion-height': 700, 'fill-extrusion-color': '#c84',
+          'fill-extrusion-ambient-occlusion-ground-intensity': shaded ? 0.6 : 0, 'fill-extrusion-ambient-occlusion-ground-radius': 300 } }] });
+    const out = [];
+    const edge = [...toLngLat(-4000, 4000), ...toLngLat(4500, -6000)] as [number, number, number, number];
+    for (const pitch of [0, 40, 60]) for (const bearing of [0, 130]) {
+      const camera: View = { ...view(), pitch, bearing };
+      const executor = await gpu();
+      const frames = [];
+      for (const shaded of [true, false]) {
+        const core = new Core(wasm, doc(shaded), camera);
+        executor.reset();
+        executor.change(core, () => core.setTerrain({ bounds: edge, columns: 2, rows: 2, elevations: new Float32Array(4) }));
+        const pixels = await executor.pixels();
+        const cpu = core.render();
+        cpu.hits.free();
+        core.free();
+        frames.push({ pixels, cpu: cpu.bytes });
+      }
+      const [{ pixels, cpu }, bare] = frames as [typeof frames[0], typeof frames[0]];
+      let far = 0, shaded = 0;
+      for (let i = 0; i < pixels.length; i += 4) {
+        // Only the GPU shades buildings by others.
+        if (bare.cpu[i] !== 0xee || bare.cpu[i + 2] !== 0xee) continue;
+        shaded += +(cpu[i]! < 0xe0);
+        far += +(Math.abs(cpu[i]! - pixels[i]!) > 24);
+      }
+      executor.destroy();
+      out.push({ pitch, bearing, far, shaded, images: show ? [url(pixels, 512), url(cpu, 512)] : [] });
     }
     return out;
   },
@@ -1068,10 +1120,15 @@ const tests = {
           shots.push({ pixels, ids, unlike, marks, uploaded: executors[i]!.uploaded, image: show ? url(pixels, size) : '' });
         }
         const [got, right] = shots as [typeof shots[0], typeof shots[0]];
+        const cpu = { far: 0, wrong: 0 };
+        const frame = cores[0]!.render();
+        cpu.wrong = got.ids.filter((id, k) => id !== String(frame.hits.at((k & 63) * 8 + 4.5, (k >> 6) * 8 + 4.5))).length;
+        frame.hits.free();
+        for (let k = 0; k < got.pixels.length; k += 4) cpu.far += +[0, 1, 2].some(c => Math.abs(got.pixels[k + c]! - frame.bytes[k + c]!) > 24);
         let far = 0;
         for (let k = 0; k < got.pixels.length; k += 4) far += +[0, 1, 2].some(c => Math.abs(got.pixels[k + c]! - right.pixels[k + c]!) > 24);
-        out.push({ name, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing, zoom: camera.zoom }), far, marks: [got.marks, right.marks], wrong: got.ids.filter((id, i) => id !== right.ids[i]).length,
-          unlike: [got.unlike, right.unlike], uploaded: [got.uploaded, right.uploaded], passes: executors[0]!.groundPasses, skipped: executors[0]!.skipped, images: [got.image, right.image] });
+        out.push({ name, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing, zoom: camera.zoom }), far, cpu, marks: [got.marks, right.marks], wrong: got.ids.filter((id, i) => id !== right.ids[i]).length,
+          unlike: [got.unlike, right.unlike], uploaded: [got.uploaded, right.uploaded], passes: executors[0]!.groundPasses, skipped: executors[0]!.skipped, images: [got.image, right.image, show ? url(frame.bytes, size) : ''] });
       }
       cores.forEach(core => core.free());
       executors.forEach(executor => executor.destroy());
