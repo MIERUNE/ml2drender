@@ -10,6 +10,8 @@ use super::{
 mod build;
 #[cfg(feature = "cpu-extrusion")]
 mod buildings;
+#[cfg(all(test, feature = "cpu-extrusion"))]
+pub(super) use buildings::ROOF_HEIGHTS;
 #[cfg(feature = "cpu-extrusion")]
 pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall};
 #[cfg(feature = "gpu-prototype")]
