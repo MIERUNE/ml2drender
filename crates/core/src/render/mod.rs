@@ -383,24 +383,29 @@ impl<'a> Ctx<'a> {
         self
     }
 
-    #[inline]
-    pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
+    fn script_check(&self) -> &'a (dyn Fn(&str) -> bool + Sync) {
         #[cfg(feature = "font-faces")]
-        let check = self.script_check;
+        return self.script_check;
         #[cfg(not(feature = "font-faces"))]
-        let check = &crate::symbol::is_supported_script;
-        let env = ex::Environment::at_zoom(zoom)
-            .with_pitch(self.pitch)
-            .with_bearing(self.transform.bearing_deg)
-            .with_supported_script(check);
+        &crate::symbol::is_supported_script
+    }
+
+    fn eval_globals(&self, zoom: f64) -> ex::Globals {
+        let globals = ex::Globals::at_zoom(zoom).with_pitch(self.pitch).with_bearing(self.transform.bearing_deg);
         match self.global_state {
-            Some(state) => env.with_global_state(state.clone()),
-            None => env,
+            Some(state) => globals.with_global_state(state.clone()),
+            None => globals,
         }
     }
 
+    pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
+        ex::Environment::new(self.eval_globals(zoom)).with_supported_script(self.script_check())
+    }
+
+    /// Like `eval_environment(zoom).context()` without copying the environment. This runs for every
+    /// property of every layer in a tile.
     pub(crate) fn eval_context(&self, zoom: f64) -> ex::EvalContext<'a> {
-        self.eval_environment(zoom).context()
+        ex::EvalContext::with_globals(self.eval_globals(zoom)).with_supported_script(self.script_check())
     }
 
     pub(crate) fn layer_feature_states(
