@@ -31,6 +31,8 @@ Both renderers use cached `FillBucket` footprints and parse roof names with [`Ro
 
 The profile still determines the creases and heights. WebGPU models the extra changes of pitch on gambrel, half-hipped and mansard roofs. The CPU approximates those shapes with its gabled and hipped profiles. The two renderers also infer different rises when the style omits the roof height.
 
+Both renderers evaluate `fill-extrusion-opacity` per feature and use the strongest overlapping shadow within a layer. On the CPU, a zero-opacity building contributes no depth, hits, ground AO or shadow. A layer with uniform opacity scales the light once. For mixed opacities the CPU tracks how much light each caster blocks, so a short, dark building can cast a stronger shadow near its base while a taller, translucent one casts a lighter shadow farther away. For grounded flat roofs with two opacities, the SIMD tile path keeps a second height buffer for the more opaque group.
+
 [Lighting](../../crates/core/src/render/light.rs) converts azimuth and polar angle to a light vector and evaluates the wall and ground occlusion settings in metres. CPU shadow sweeps limit the polar angle to 88 degrees. WebGPU uses the full angle and disables shadows at or below the horizon. Each backend retains its projection, shading and cache policy. A CPU frame needs projected heights and normals, while WebGPU can keep wall instances across pans. Sharing the geometry calculations requires no second runtime cache.
 
 ### 2. Frame-level layer dispatch and feature-index wiring

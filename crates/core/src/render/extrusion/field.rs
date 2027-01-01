@@ -92,8 +92,8 @@ impl Grid {
 
 /// Strips of cells along the sunlight. A strip depends on no other one, so a view that moves only adds some.
 pub(super) struct Field {
-    /// Shared caster opacity, or None for per-caster rays.
-    opacity: Option<f32>,
+    /// Mixed casters keep individual ray intervals instead of a single height.
+    weighted: bool,
     /// The width of a strip is a power of two.
     shift: u32,
     /// Metres that sunlight falls from row to row.
@@ -114,13 +114,13 @@ pub(super) struct Field {
 }
 
 struct Strip {
-    rays: Option<Rays>,
     y0: i64,
     y1: i64,
     /// Cells per row, one of them shared with the next strip.
     width: usize,
     /// The top of what stands on the ground, or negative.
     solid: Vec<i16>,
+    rays: Option<Rays>,
     /// All is dark below.
     dark: Vec<i16>,
     /// Maximum `dark` value per 16x16 cell block (`block_w` blocks per row), and across the whole strip.
@@ -262,9 +262,9 @@ pub(super) fn field(
         s.borrow_mut().remove(layer.id());
     }
 
-    let opacity = if casts { super::shadow_opacity(shapes.shapes.iter()) } else { Some(1.) };
+    let weighted = casts && buildings.uniform_opacity().is_none();
     let mut key = FxHasher::default();
-    key.write_u32(opacity.unwrap_or(-1.).to_bits());
+    key.write_u8(u8::from(weighted));
     for v in [grid.size, grid.turn_deg, light.tan_polar, m_per_cell, step, ao.radius_m] {
         key.write_u64(v.to_bits());
     }
@@ -312,7 +312,7 @@ pub(super) fn field(
     let step_inv = 1. / step_f32;
     let drop_steps = drop * step_inv;
     let mut field = Field {
-        opacity,
+        weighted,
         shift,
         drop,
         step: step_f32,
@@ -428,11 +428,11 @@ fn collect(
         // Exact, so a tile puts its buildings at the same place in every view.
         let corner = [f64::from(id.x) + f64::from(tile.wrap) * tiles_across, f64::from(id.y)];
         let mut building = FxHasher::default();
-        building.write_u32(b.opacity.to_bits());
         for v in [b.height, b.base, b.roof_height.unwrap_or(-1.), b.roof_direction.unwrap_or(-1e9)] {
             building.write_u64(v.to_bits());
         }
         building.write_u8(b.shape as u8);
+        building.write_u32(b.opacity.to_bits());
         for v in corner.iter().chain(shift) {
             building.write_u64(v.to_bits());
         }
@@ -469,11 +469,11 @@ fn collect(
             }
             out.triangles.extend_from_slice(footprint.triangles);
             out.shapes.push(FeatureShape {
-                opacity: b.opacity,
                 faces: 0..0,
                 bbox,
                 height: b.height as f32,
                 base: b.base as f32,
+                opacity: b.opacity,
                 eaves: b.height as f32,
                 color: b.roof,
                 roof_shape: b.shape,
@@ -537,7 +537,7 @@ fn build(
     let h = (y1 - top_row) as usize + side;
     let n = w * h;
     let mut solid = vec![-1f32; n];
-    let mut columns = ShadowColumns::for_shadows(n, casts, elevated, field.opacity);
+    let mut columns = ShadowColumns::for_shadows(n, casts, elevated, field.weighted);
     let nothing = RoofWindow { x0: 0, y0: 0, x1: 0, y1: 0 };
     let all = RoofWindow { x0: 0, y0: 0, x1: w, y1: h };
     let mut strengths = AoStrengths::default();
@@ -644,15 +644,14 @@ fn build(
     let mut active = if rays.is_some() { vec![Column::default(); w] } else { Vec::new() };
     let uniform = casts && rays.is_none();
     let bands = uniform && elevated;
-    let alpha = field.opacity.unwrap_or(1.);
     let mut out = Strip {
-        rays: None,
         y0,
         y1,
         width,
-        solid: vec![0; cells],
-        dark: if rays.is_none() { vec![0; cells] } else { Vec::new() },
-        block_max_dark: if rays.is_none() { vec![i16::MIN; block_w * block_h] } else { Vec::new() },
+        solid: if casts { vec![0; cells] } else { Vec::new() },
+        rays: None,
+        dark: if uniform { vec![0; cells] } else { Vec::new() },
+        block_max_dark: if uniform { vec![i16::MIN; block_w * block_h] } else { Vec::new() },
         block_w,
         max_dark: i16::MIN,
         band: if bands { vec![[0; 2]; cells] } else { Vec::new() },
@@ -664,8 +663,8 @@ fn build(
     let steps = 1. / field.step;
     let pack = |v: f32| ((v * steps) as i32).clamp(i16::MIN.into(), i16::MAX.into()) as i16;
     let byte = |v: f32| (v * 255. + 0.5) as i32 as u8;
-    let shadow = |v: f32| byte(((v - 0.05) / drop).clamp(0., 1.) * alpha);
-    let mut dark = vec![LIT; w];
+    let shadow = |v: f32| byte(((v - 0.05) / drop).clamp(0., 1.));
+    let mut dark = if uniform { vec![LIT; w] } else { Vec::new() };
     let mut band = if bands { vec![[LIT; 2]; w] } else { Vec::new() };
     let mut raised = vec![None; band.len()];
     // The rows above, at and below the one whose ground is stored.
@@ -708,13 +707,13 @@ fn build(
                 *a = byte(v);
             }
         }
-        if y >= before && y < h - side {
+        if casts && y >= before && y < h - side {
             let row_idx = y - before;
             let i = row_idx * width;
             for (to, &v) in out.solid[i..i + width].iter_mut().zip(&row[side..]) {
                 *to = pack(v);
             }
-            if rays.is_none() {
+            if uniform {
                 let mut row_max = i16::MIN;
                 let b_row = (row_idx >> 4) * block_w;
                 for (bx, (dst_chunk, src_chunk)) in
@@ -956,7 +955,7 @@ impl Field {
             }
             t
         };
-        let always_sunlit = self.opacity.is_some() && !self.has_band && i32::from(self.max_dark) <= sunlit_max;
+        let always_sunlit = !self.weighted && !self.has_band && i32::from(self.max_dark) <= sunlit_max;
         FlatRoofShadow { z_steps, sunlit_max, shaded_min, always_sunlit }
     }
 
@@ -971,9 +970,6 @@ impl Field {
         max_iy: i64,
         params: &FlatRoofShadow,
     ) -> bool {
-        if self.opacity.is_none() {
-            return false;
-        }
         if params.always_sunlit || self.strips.is_empty() || min_ix > max_ix || min_iy > max_iy {
             return true;
         }
@@ -991,7 +987,7 @@ impl Field {
             let Some(strip) = self.strips[(s - first) as usize].as_deref() else {
                 continue;
             };
-            if !strip.band.is_empty() {
+            if strip.rays.is_some() || !strip.band.is_empty() {
                 return false;
             }
             if i32::from(strip.max_dark) <= params.sunlit_max {
@@ -1067,7 +1063,7 @@ impl Field {
                 return 0.;
             }
             if i32::from(d0.min(d1).min(d2).min(d3)) >= params.shaded_min {
-                return self.opacity.unwrap_or(1.);
+                return 1.;
             }
         }
         self.shadow_slow(strip, i, (x - left) as f32, (y - upper) as f32, params.z_steps)
@@ -1120,7 +1116,7 @@ impl Field {
                 return 0.;
             }
             if f32::from(d0.min(d1).min(d2).min(d3)) - z_steps - near >= drop {
-                return self.opacity.unwrap_or(1.);
+                return 1.;
             }
         }
         self.shadow_slow(strip, i, (x - left) as f32, (y - upper) as f32, z_steps)
@@ -1148,7 +1144,7 @@ impl Field {
                 return 0.;
             }
             if f32::from(d0.min(d1).min(d2).min(d3)) - z_steps - near >= drop {
-                return self.opacity.unwrap_or(1.);
+                return 1.;
             }
         }
         self.shadow_slow(strip, i, (x - left) as f32, (y - upper) as f32, z_steps)
@@ -1169,7 +1165,7 @@ impl Field {
                 let [low, high] = v.map(f32::from);
                 dark = dark.max(((high - z - near).min(z - low + drop) * scale).clamp(0., 1.));
             }
-            dark * self.opacity.unwrap_or(1.)
+            dark
         };
         let (mut sum, mut total) = (0., 0.);
         let weights = [(1. - fx) * (1. - fy), fx * (1. - fy), (1. - fx) * fy, fx * fy];
@@ -1489,7 +1485,7 @@ mod tests {
                 let step_inv = 1.0 / step;
                 let drop_steps = drop * step_inv;
                 let mut field = Field {
-                    opacity: Some(1.),
+                    weighted: false,
                     shift: 6,
                     drop,
                     step,
@@ -1561,7 +1557,7 @@ mod tests {
             causes: Vec::new(),
         };
         let field = Field {
-            opacity: Some(1.),
+            weighted: false,
             shift: 6,
             drop: 1.0,
             step: 1.0,
