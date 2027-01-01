@@ -351,6 +351,7 @@ enum Slopes<'a> {
 }
 
 impl Slopes<'_> {
+    #[cfg(simd)]
     fn is_empty(&self) -> bool {
         matches!(self, Self::Normals(buf) if buf.is_empty())
     }
@@ -7301,6 +7302,45 @@ mod tests {
                         if inside(s) && inside(t) && at(s).1 != at(t).1 {
                             assert!(cuts.iter().any(|c| (s..=t).contains(c)), "{shape:?}: a bend at {s} of wall {i}");
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn domes_are_cut_into_strips_within_each_face() {
+        let ring = [[10., 20.], [90., 30.], [84., 78.], [4., 68.]];
+        let frame = RoofFrame::compute(&ring, None);
+        for (shape, strips) in [(RoofShape::Pyramidal, 1), (RoofShape::Dome, 8)] {
+            let roof = perspective::Roof { shape, frame, radial: None, eaves: 5., rise: 20., m_per_px: 1. };
+            let creases = roof.creases();
+            let mut count = 0;
+            creases.split(&ring, &mut |_| count += 1);
+            assert_eq!(count, 4 * strips, "{shape:?}");
+            // The face and the strip at a point, from its distance to the center along the two axes.
+            let part = |[x, y]: [f64; 2]| {
+                let d = [x - frame.center[0], y - frame.center[1]];
+                let [a, b] = [(frame.u, frame.half_u), (frame.v, frame.half_v)]
+                    .map(|(axis, half)| (d[0] * axis[0] + d[1] * axis[1]) / half);
+                let along = a.abs() > b.abs();
+                let t = if along { a } else { b };
+                let strip = (t.abs().min(1.).asin() / std::f64::consts::FRAC_PI_2 * strips as f64) as usize;
+                (along, t > 0., strip.min(strips - 1))
+            };
+            for i in 0..360 {
+                let (sin, cos) = (f64::from(i) * 0.5_f64).to_radians().sin_cos();
+                let off = f64::from(i * 7 % 50 - 25) * 0.7;
+                let [a, b] = [-60., 60.].map(|t| [47. + t * cos - off * sin, 49. + t * sin + off * cos]);
+                let at = |t: f64| part(crate::render::roof::mix(a, b, t));
+                let mut cuts = creases.cuts(a, b);
+                cuts.sort_by(f64::total_cmp);
+                for &t in &cuts {
+                    assert_ne!(at(t - 1e-7), at(t + 1e-7), "{shape:?}: no bend at {t} of wall {i}");
+                }
+                for ends in [0.].into_iter().chain(cuts).chain([1.]).collect::<Vec<_>>().windows(2) {
+                    if ends[1] - ends[0] > 1e-6 {
+                        assert_eq!(at(ends[0] + 3e-7), at(ends[1] - 3e-7), "{shape:?}: a missing bend of wall {i}");
                     }
                 }
             }
