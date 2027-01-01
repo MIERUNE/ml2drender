@@ -4,8 +4,8 @@ import { test } from 'node:test';
 import { chromium } from 'playwright-core';
 import { preview } from 'vite';
 
-// CI machines have no GPU. Chrome's own software adapter runs the same shaders.
-const GPU_ARGS = ['--enable-unsafe-webgpu', ...(process.env.CI ? ['--enable-features=Vulkan', '--use-webgpu-adapter=swiftshader'] : [])];
+// CI machines have no GPU, except for Macs. Chrome's own software adapter runs the same shaders.
+const GPU_ARGS = ['--enable-unsafe-webgpu', ...(process.env.CI && process.platform === 'linux' ? ['--enable-features=Vulkan', '--use-webgpu-adapter=swiftshader'] : [])];
 
 function buildings() {
   // Stack floors on the same footprints so the upload is large but the source is small.
@@ -61,12 +61,22 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
       throw e;
     }
   };
-  const center = (side: string) => page.locator('#pane-' + side + ' .maplibregl-canvas').evaluate(canvas => {
-    const picture = canvas.previousElementSibling as HTMLCanvasElement;
-    const ctx = document.createElement('canvas').getContext('2d')!;
-    ctx.drawImage(picture, -picture.width / 2, -picture.height / 2);
-    return [...ctx.getImageData(0, 0, 1, 1).data];
-  });
+  // The status is that of one pane, and a slow machine can take longer to show the picture.
+  const shows = async (side: string, color: number[]) => {
+    const read = () => page.locator('#pane-' + side + ' .maplibregl-canvas').evaluate(canvas => {
+      const picture = canvas.previousElementSibling as HTMLCanvasElement;
+      const ctx = document.createElement('canvas').getContext('2d')!;
+      ctx.drawImage(picture, -picture.width / 2, -picture.height / 2);
+      return [...ctx.getImageData(0, 0, 1, 1).data];
+    });
+    const end = performance.now() + 12000;
+    let found = await read();
+    while (String(found) !== String(color) && performance.now() < end) {
+      await page.waitForTimeout(50);
+      found = await read();
+    }
+    assert.deepEqual(found, color, `the center of pane ${side}`);
+  };
   await page.goto(base + '#map=4/0/0&layout=two-up&style=liberty&a=continuous&b=continuous');
   await ready();
   assert.equal(wasm.size, 1);
@@ -74,8 +84,8 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await ready();
   assert.equal(await select.inputValue(), 'webgpu');
   assert.equal(wasm.size, 2);
-  assert.deepEqual(await center('a'), [255, 68, 0, 255]);
-  assert.deepEqual(await center('b'), await center('a'));
+  await shows('a', [255, 68, 0, 255]);
+  await shows('b', [255, 68, 0, 255]);
   // Pan far enough to leave only the background at the center of both panes.
   await page.mouse.move(940, 380);
   await page.mouse.down();
@@ -97,10 +107,10 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await page.locator('#projection [data-value=flat]').click();
   await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('#top-b .engine')?.value === 'webgpu');
   await ready();
-  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  await shows('b', [255, 68, 0, 255]);
   await select.selectOption('continuous');
   await ready();
-  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  await shows('b', [255, 68, 0, 255]);
   await page.goto(base + '?projection#map=4/0/0&layout=single&style=liberty&view=EPSG:8857&b=webgpu');
   await ready();
   assert.equal(await select.inputValue(), 'continuous');
@@ -113,7 +123,7 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await ready();
   assert.equal(await select.inputValue(), 'webgpu', await page.locator('#top-b .stats').innerText());
   // Roofs are a little lighter than their color.
-  assert.deepEqual(await center('b'), [255, 83, 8, 255]);
+  await shows('b', [255, 83, 8, 255]);
   await page.unroute(liberty);
 
   // Simulate a failed download of the separate prototype module.
@@ -123,7 +133,7 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await ready();
   assert.equal(await select.inputValue(), 'continuous');
   assert.match(await page.locator('#top-b .stats').innerText(), /WebGPU unavailable/);
-  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  await shows('b', [255, 68, 0, 255]);
   await page.unroute(gpuUrl);
 
   // A shared URL still works in a browser without WebGPU.
@@ -132,7 +142,7 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await ready();
   assert.equal(await select.inputValue(), 'continuous');
   assert.match(await page.locator('#top-b .stats').innerText(), /WebGPU unavailable: This browser does not support it/);
-  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
+  await shows('b', [255, 68, 0, 255]);
   assert.deepEqual(errors, []);
 });
 

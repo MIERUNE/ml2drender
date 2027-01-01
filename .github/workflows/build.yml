@@ -211,6 +211,27 @@ jobs:
           name: apple
           path: crates/apple/Ml2drenderFFI.xcframework.zip
 
+  # The WebGPU prototype against the CPU renderer on the GPU of a Mac. Linux runners have none.
+  webgpu:
+    if: inputs.runners != 'other'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: rustup toolchain install # rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:wasm && pnpm --filter @ml2drender/wasm build
+      - run: pnpm --filter demo-browser build # with the Wasm of the prototype
+      - name: Compare the prototype with the CPU renderer
+        run: pnpm --filter demo-webgpu-prototype test
+      - name: Test the built demo
+        run: pnpm --filter demo-browser test:gpu
+
   # The Node-API addon and the Python wheel, built and tested on each platform.
   native:
     strategy:
