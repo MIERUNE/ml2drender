@@ -1191,6 +1191,29 @@ fn patterns_on_a_globe_send_only_what_changed() {
 }
 
 #[test]
+fn the_software_globe_leaves_out_buildings_without_their_image() {
+    // The left one has an image, and the right one does not.
+    let block = |id, kind, x: f64| {
+        let mut block = parcel(id, &[[x, 0.03], [x + 0.02, 0.03], [x + 0.02, 0.05], [x, 0.05]]);
+        block["properties"]["kind"] = json!(kind);
+        block
+    };
+    let paint = json!({"fill-extrusion-height":200,"fill-extrusion-opacity":0.5,
+        "fill-extrusion-pattern":["match", ["get", "kind"], 0, "cross", "missing"]});
+    let view = View { center: [0.044, 0.04], ..view() };
+    let mut r = patterned_globe(&[block(1, 0, 0.014), block(2, 1, 0.054)], paint, view);
+    r.enable_feature_queries();
+    let pixels = r.render_at_pitch(30.).unwrap();
+    let index = r.take_feature_index().unwrap();
+    for (x, shows) in [(256 - 114, true), (256 + 114, false)] {
+        let at = (256 * 512 + x) * 4;
+        assert_eq!(pixels[at..at + 4] != pixels[..4], shows, "{x}");
+        let hits = index.query_json(&json!({"bounds":[x,256,x,256]}).to_string()).unwrap();
+        assert_eq!(hits != "[]", shows, "{hits}");
+    }
+}
+
+#[test]
 fn walls_in_two_tiles_have_one_pattern_on_a_globe() {
     let edge = 360. / 4096.;
     let parcel = parcel(1, &[[edge - 0.006, 0.03], [edge + 0.006, 0.03], [edge + 0.006, 0.05], [edge - 0.006, 0.05]]);

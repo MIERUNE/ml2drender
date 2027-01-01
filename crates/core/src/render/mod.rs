@@ -33,7 +33,7 @@ pub(crate) mod line;
 mod line_segment;
 mod paint_extent;
 mod patch;
-mod pattern;
+pub(crate) mod pattern;
 #[cfg(feature = "gpu-prototype")]
 mod point_bucket;
 pub mod raster;
