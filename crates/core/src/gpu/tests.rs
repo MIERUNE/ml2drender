@@ -2586,6 +2586,65 @@ fn map_fixed_buildings_shadows_and_grid_reuse_buffers_across_turns() {
 }
 
 #[test]
+fn static_mesh_keeps_paint_slots_and_rebuilds_when_a_filter_swaps_features() {
+    use crate::expression::{Object, Properties, Value};
+    use crate::mvt::{Feature, FeatureId, GeomType, Geometry, Layer, encode};
+
+    let features = (0..20)
+        .map(|i| {
+            let x = 100 + 180 * i;
+            let ring = vec![[x, 100], [x + 100, 100], [x + 100, 200], [x, 200], [x, 100]];
+            let mut props = Object::default();
+            props.insert("kind".into(), Value::Number((i % 3) as f64));
+            Feature {
+                id: Some(FeatureId::Mvt(i as u64)),
+                ty: GeomType::Polygon,
+                geometry: Geometry::from_paths(vec![ring]),
+                properties: Properties::Object(Arc::new(props)),
+            }
+        })
+        .collect();
+    let tile = encode(&[Layer { name: "l".into(), extent: 4096, features }]);
+    let render = |filter: J, color: J| {
+        let style = json!({"version":8, "sources":{"v":{"type":"vector","tiles":["https://example.test/{z}/{x}/{y}"]}},
+            "layers":[{"id":"f","type":"fill","source":"v","source-layer":"l","filter":filter,
+                "paint":{"fill-antialias":false,"fill-color":color}}]});
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+        for need in r.needs() {
+            r.provide(&need.url, Some(&tile));
+        }
+        r
+    };
+    let first = json!(["<", ["id"], 10]);
+    let second = json!([">=", ["id"], 10]);
+    let classes = json!(["match", ["get", "kind"], 0, "#f00", 1, "#0f0", "#00f"]);
+    // Keep the same attribute dependency so both paints use one slot per feature.
+    let mut r = render(first, json!(["rgb", ["*", ["get", "kind"], 100], 100, 150]));
+    let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame().unwrap());
+    let (id, held) = r.gpu.live.values().next().unwrap();
+    assert!(!held.layout.editable());
+    assert_eq!(held.hashes.capacity(), 0);
+    assert_eq!(gpu.header["creates"][0]["class"], 40);
+    let id = u64::from(*id);
+    r.set_paint_property("f", "fill-color", classes.clone()).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.header["creates"], json!([]));
+    assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["buffer"] != "vertex" && w["buffer"] != "index"));
+    assert_eq!(gpu.meshes[&id]["class0"].len(), 40);
+    let before = gpu.scene();
+
+    r.set_filter("f", second.clone()).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_ne!(gpu.scene(), before);
+    let mut fresh = Gpu::default();
+    fresh.apply(&render(second, classes).gpu_frame().unwrap());
+    assert_eq!(gpu.scene(), fresh.scene());
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(gpu.written, 0);
+}
+
+#[test]
 fn compact_buffers_use_index16_elide_class_buffers_and_switch_modes() {
     // Static vector tile: exact vertex/index sizing (no +1024 padding), uint16 indices,
     // and elided class0 buffer for constant color.

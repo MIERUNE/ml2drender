@@ -332,6 +332,8 @@ pub(crate) trait Shapes {
         }
     }
     fn slots(&self) -> usize;
+    /// Estimated vertex and index counts before clipping or subdivision.
+    fn mesh_size(&self) -> [usize; 2];
     fn feature(&self, slot: usize) -> &BucketFeature;
     fn log(&self) -> &ChangeLog<usize>;
     /// How to cut the triangles that follow, for shapes that are not cut before.
@@ -343,14 +345,12 @@ pub(crate) trait Shapes {
 /// A complete tile in device pixels. Slot ordering and paint channels stay the same.
 pub(crate) struct Projected {
     mesh: Mesh,
-    starts: Vec<[u32; 2]>,
     stride: usize,
 }
 
 impl Projected {
     pub(crate) fn start(&mut self) -> (u32, &mut Mesh) {
         let base = (self.mesh.vertices.len() / self.stride) as u32;
-        self.starts.push([base, self.mesh.indices.len() as u32]);
         (base, &mut self.mesh)
     }
 }
@@ -387,23 +387,23 @@ const MAX_MOVED: usize = 64;
 /// Where a tile's slots are in its buffers.
 #[derive(Clone)]
 pub(crate) struct Layout {
+    /// Paint can address every slot even when the geometry is one contiguous draw.
+    pub(crate) slots: usize,
+    /// The size of the buffers in vertices and indices.
+    pub(crate) capacity: [u32; 2],
+    edits: Option<SlotLayout>,
+}
+
+#[derive(Clone)]
+struct SlotLayout {
     /// Where each slot starts, and the end of the last one. Slots can have room to spare.
     starts: Rc<[[u32; 2]]>,
     /// Slots that outgrew their place, and were appended to the buffers.
     moved: std::collections::BTreeMap<usize, Place>,
     used: [u32; 2],
-    /// The size of the buffers in vertices and indices.
-    pub(crate) capacity: [u32; 2],
 }
 
-impl Layout {
-    fn new(starts: Vec<[u32; 2]>, indexed: bool, editable: bool) -> Self {
-        let used = *starts.last().expect("the end of the last slot");
-        let grow = |n: u32| if editable { n + n / 8 + 1024 } else { n };
-        let capacity = [grow(used[0]), if indexed { grow(used[1]) } else { 0 }];
-        Self { starts: starts.into(), moved: Default::default(), used, capacity }
-    }
-
+impl SlotLayout {
     fn place(&self, slot: usize) -> Place {
         self.moved.get(&slot).copied().unwrap_or_else(|| {
             let (at, end) = (self.starts[slot], self.starts[slot + 1]);
@@ -412,27 +412,37 @@ impl Layout {
     }
 
     /// Move a slot to the end, with `room`. `None` if the tile needs new buffers.
-    fn relocate(&mut self, slot: usize, room: [u32; 2]) -> Option<Place> {
+    fn relocate(&mut self, slot: usize, room: [u32; 2], capacity: [u32; 2]) -> Option<Place> {
         let end = [0, 1].map(|k| self.used[k] + room[k]);
-        if end[0] > self.capacity[0] || end[1] > self.capacity[1] {
+        if end[0] > capacity[0] || end[1] > capacity[1] {
             return None;
         }
         let place = Place { at: std::mem::replace(&mut self.used, end), room };
         self.moved.insert(slot, place);
         (self.moved.len() <= MAX_MOVED).then_some(place)
     }
+}
+
+impl Layout {
+    pub(crate) fn editable(&self) -> bool {
+        self.edits.is_some()
+    }
 
     /// The start and the length of each piece to draw, in the order of the slots: of vertices if `k`
     /// is 0, or of indices if it is 1.
     pub(crate) fn pieces(&self, k: usize) -> Vec<[u32; 2]> {
-        let mut out = Vec::with_capacity(self.moved.len() * 2 + 1);
+        let Some(edits) = &self.edits else {
+            let len = self.capacity[k];
+            return if len == 0 { Vec::new() } else { vec![[0, len]] };
+        };
+        let mut out = Vec::with_capacity(edits.moved.len() * 2 + 1);
         let mut next = 0;
-        for (&slot, place) in &self.moved {
-            out.push([next, self.starts[slot][k] - next]);
+        for (&slot, place) in &edits.moved {
+            out.push([next, edits.starts[slot][k] - next]);
             out.push([place.at[k], place.room[k]]);
-            next = self.starts[slot + 1][k];
+            next = edits.starts[slot + 1][k];
         }
-        out.push([next, self.starts.last().map_or(0, |end| end[k]) - next]);
+        out.push([next, edits.starts.last().unwrap()[k] - next]);
         out.retain(|piece| piece[1] > 0);
         out
     }
@@ -446,7 +456,7 @@ pub(crate) struct HeldTile {
     pub(crate) grid: Grid,
     pub(crate) revision: Revision,
     pub(crate) layout: Layout,
-    /// Of each slot's geometry, to recognize it in a bucket that was built again.
+    /// Only editable tiles compare individual slots after a bucket rebuild.
     pub(crate) hashes: Vec<u64>,
     pub(crate) channels: Vec<HeldShades>,
 }
@@ -475,6 +485,17 @@ pub(crate) struct Mesh {
 }
 
 impl Mesh {
+    fn with_capacity([vertices, indices]: [usize; 2], stride: usize) -> Self {
+        Self { vertices: Vec::with_capacity(vertices * stride), indices: Vec::with_capacity(indices) }
+    }
+
+    /// Immutable and projected tiles never receive individual geometry writes.
+    fn contiguous(self, slots: usize, stride: usize) -> Geometry {
+        let capacity =
+            [self.vertices.len() / stride, self.indices.len()].map(|n| u32::try_from(n).expect("tile too large"));
+        Geometry::All(self, Vec::new(), Layout { slots, capacity, edits: None })
+    }
+
     /// Hash the part from `start`, whose first vertex has the index `base`.
     fn hash(&self, start: [usize; 2], base: u32) -> u64 {
         let mix = |h: u64, v: u64| {
@@ -554,7 +575,6 @@ pub(crate) struct TileShapes {
     pub(crate) globe: Option<[f32; NUMBERS]>,
     pub(crate) stride: usize,
     pub(crate) indexed: bool,
-    pub(crate) editable: bool,
     pub(crate) tile: RenderTile,
     /// Output pixels: [left, top, right, bottom].
     pub(crate) clip: [usize; 4],
@@ -585,9 +605,10 @@ fn replaced<S: Shapes>(
     slots: impl Iterator<Item = usize>,
 ) -> Option<Geometry> {
     let mut layout = held.layout.clone();
+    let edits = layout.edits.as_mut()?;
     let mut out = Vec::new();
     for slot in slots {
-        let mut place = layout.place(slot);
+        let mut place = edits.place(slot);
         let mut mesh = Mesh::default();
         shapes.add(slot, place.at[0], &mut mesh, scratch);
         let hash = mesh.hash([0, 0], place.at[0]);
@@ -596,7 +617,7 @@ fn replaced<S: Shapes>(
         }
         let used = [mesh.vertices.len() / S::STRIDE, mesh.indices.len()].map(|n| n as u32);
         if used[0] > place.room[0] || used[1] > place.room[1] {
-            let old = std::mem::replace(&mut place, layout.relocate(slot, used.map(|n| n * 2))?).at[0];
+            let old = std::mem::replace(&mut place, edits.relocate(slot, used.map(|n| n * 2), layout.capacity)?).at[0];
             mesh.indices.iter_mut().for_each(|i| *i = *i - old + place.at[0]);
         }
         // Triangles without an area hide what is left of a larger feature.
@@ -612,21 +633,34 @@ fn replaced<S: Shapes>(
 /// Every slot. Those that had room to spare, or outgrew it, get some again.
 fn rebuilt<S: Shapes>(shapes: &S, scratch: &mut S::Scratch, held: Option<&HeldTile>, editable: bool) -> Geometry {
     let count = shapes.slots();
-    let (mut mesh, mut starts) = (Mesh::default(), Vec::with_capacity(count + 1));
+    let mut mesh = Mesh::with_capacity(shapes.mesh_size(), S::STRIDE);
+    if !editable {
+        for slot in 0..count {
+            let base = (mesh.vertices.len() / S::STRIDE) as u32;
+            shapes.add(slot, base, &mut mesh, scratch);
+        }
+        return mesh.contiguous(count, S::STRIDE);
+    }
+    let previous = held.and_then(|h| h.layout.edits.as_ref());
+    let mut starts = Vec::with_capacity(count + 1);
     let mut hashes = Vec::with_capacity(count);
     for slot in 0..count {
         let start = [mesh.vertices.len() / S::STRIDE, mesh.indices.len()];
         starts.push(start.map(|v| u32::try_from(v).expect("too many vertices in a tile")));
         shapes.add(slot, start[0] as u32, &mut mesh, scratch);
         hashes.push(mesh.hash([start[0] * S::STRIDE, start[1]], start[0] as u32));
-        let Some(room) = held.map(|h| h.layout.place(slot).room.map(|v| v as usize)) else { continue };
+        let Some(room) = previous.map(|edits| edits.place(slot).room.map(|v| v as usize)) else { continue };
         let used = [mesh.vertices.len() / S::STRIDE - start[0], mesh.indices.len() - start[1]];
         let room = if used[0] > room[0] || used[1] > room[1] { used.map(|v| v * 2) } else { room };
         mesh.vertices.resize((start[0] + room[0]) * S::STRIDE, 0);
         mesh.indices.resize(start[1] + room[1], start[0] as u32);
     }
-    starts.push([(mesh.vertices.len() / S::STRIDE) as u32, mesh.indices.len() as u32]);
-    Geometry::All(mesh, hashes, Layout::new(starts, S::INDEXED, editable))
+    let used = [(mesh.vertices.len() / S::STRIDE) as u32, mesh.indices.len() as u32];
+    starts.push(used);
+    let grow = |n: u32| n + n / 8 + 1024;
+    let capacity = [grow(used[0]), if S::INDEXED { grow(used[1]) } else { 0 }];
+    let edits = SlotLayout { starts: starts.into(), moved: Default::default(), used };
+    Geometry::All(mesh, hashes, Layout { slots: count, capacity, edits: Some(edits) })
 }
 
 /// How one channel of a layer is evaluated in this frame.
@@ -971,7 +1005,8 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         }
         let Some(shapes) = bucket(tf) else { continue };
         let projected = ctx.transform.is_projected();
-        let held = held(tf.tile).filter(|h| !projected && !h.projected);
+        let editable = !projected && shared.editable.get();
+        let held = held(tf.tile).filter(|h| !projected && !h.projected && h.layout.editable() == editable);
         let source = shapes;
         let shapes = &*source;
         let changed = match held.map(|h| shapes.log().since(h.revision)) {
@@ -984,31 +1019,31 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         let comparable = held.filter(|h| {
             h.kind == S::KIND
                 && h.grid == grid
-                && h.hashes.len() == count
+                && h.layout.slots == count
                 && h.channels.len() == channels.len()
                 && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.color == ch.is_color())
         });
         let slots = comparable.and_then(|held| match changed.as_deref() {
+            // A new generation can have different geometry even with the same slot count.
+            Some([]) => Some(Geometry::Slots(Vec::new(), held.layout.clone())),
+            _ if !editable => None,
             Some(changed) => replaced(shapes, &mut scratch, held, changed.iter().copied()),
             // Many small writes cost more than one large one.
             None => replaced(shapes, &mut scratch, held, 0..count)
                 .filter(|new| matches!(new, Geometry::Slots(slots, _) if slots.len() <= count / 4)),
         });
-        let editable = !projected && shared.editable.get();
         let stride = if projected && S::KIND == "fill" && layer.paint_properties().is_set(Paint::FillPattern) {
             5
         } else {
             S::STRIDE
         };
         let geometry = if projected {
-            let mut out = Projected { mesh: Mesh::default(), starts: Vec::with_capacity(count + 1), stride };
+            let mut out = Projected { mesh: Mesh::default(), stride };
             source.project(layer, ctx, tf, clip, &mut out);
-            out.start();
-            debug_assert_eq!(out.starts.len(), count + 1);
             if out.mesh.vertices.is_empty() {
                 continue;
             }
-            Geometry::All(out.mesh, vec![0; count], Layout::new(out.starts, S::INDEXED, false))
+            out.mesh.contiguous(count, stride)
         } else {
             slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable, editable))
         };
@@ -1035,7 +1070,6 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             globe: ctx.globe.map(|globe| globe.numbers(&tf.tile, shift)),
             stride,
             indexed: S::INDEXED,
-            editable,
             tile: tf.tile,
             clip,
             owned,
