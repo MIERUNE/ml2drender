@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import type { BaseMapRenderer } from '../src/api.ts';
 import type { MapSession, StyleSpecification, View, WorkerMapSession } from '../src/index.ts';
 
@@ -22,9 +23,86 @@ function close(actual: number[] | null, expected: number[]) {
   assert.ok(actual && expected.every((v, i) => Math.abs(actual[i] - v) < 1e-7), JSON.stringify({ actual, expected }));
 }
 
+const epsg = (code: number) =>
+  JSON.parse(readFileSync(new URL(`../../../crates/epsg/data/${code}.json`, import.meta.url), 'utf8'));
+type Init = (style: StyleSpecification) => Promise<BaseMapRenderer>;
+
+/** A line beside its geometry is picked where it is drawn, until a frame below its `minzoom` is displayed. */
+async function checkOffsetLine(session: MapSession | WorkerMapSession, init: Init) {
+  const style: StyleSpecification = {
+    version: 8,
+    sources: { l: { type: 'geojson', data: {
+      type: 'Feature', id: 5, properties: {}, geometry: { type: 'LineString', coordinates: [[5, 60], [15, 60]] },
+    } } },
+    layers: [{ id: 'l', type: 'line', source: 'l', minzoom: 3, paint: { 'line-width': 4, 'line-offset': 16 } }],
+  };
+  const view: View = { center: [10, 60], zoom: 3, width: 200, height: 100, pixelRatio: 1.5 };
+  const renderer = await init(style);
+  try {
+    for (const projjson of [epsg(4326), crs.projjson]) {
+      const grid = { ...crs, projjson };
+      assert.equal((await session.submit({ style, crs: grid, view })).status, 'applied');
+      const frame = (await session.render())!;
+      assert.deepEqual(frame.image.data, (await renderer.projected(grid).renderView(view)).data);
+      assert.ok(session.presentFrame(frame, () => {}));
+      const ids = async (y: number) =>
+        (await session.presented.getSnapshot()!.queryRenderedFeatures([100, y])).features.map(f => f.id);
+      const alpha = (y: number) => frame.image.data[4 * (Math.floor(y * 1.5) * frame.width + 150) + 3];
+      assert.deepEqual([await ids(66), await ids(169 / 3)], [[5], []]);
+      assert.deepEqual([alpha(66), alpha(169 / 3)], [255, 0]);
+
+      assert.equal((await session.submitView({ ...view, zoom: 2.99 })).status, 'applied');
+      const hidden = (await session.render())!;
+      assert.ok(hidden.image.data.every(v => v === 0));
+      assert.deepEqual(await ids(66), [5]);
+      assert.ok(session.presentFrame(hidden, () => {}));
+      assert.deepEqual(await ids(66), []);
+    }
+  } finally {
+    renderer.dispose();
+  }
+}
+
+/** Neighboring tiles and sessions over the same squares agree on a layer that starts at their zoom. */
+async function checkMinzoom(session: MapSession | WorkerMapSession, init: Init) {
+  const style: StyleSpecification = {
+    version: 8, sources: {},
+    layers: [{ id: 'bg', type: 'background', minzoom: 14, paint: { 'background-color': '#ff0000' } }],
+  };
+  const renderer = await init(style);
+  const half = 6378137 * Math.PI;
+  const degrees = 180 / Math.PI;
+  try {
+    // The second grid is slightly coarser, so its z14 is below the layer's. Two hidden neighbors also agree
+    // with each other, so check the expected color too.
+    for (const [scale, alpha] of [[1, 255], [1.00000001, 0]]) {
+      const extent = 2 * half * scale;
+      const grid = {
+        projjson: epsg(3857),
+        tileMatrixSet: { origin: [-half * scale, half * scale] as [number, number], extentAtZoom0: extent },
+      };
+      for (const x of [1331, 1332]) {
+        const tile = await renderer.projected(grid).renderTile({ z: 14, x, y: 6455, tileSize: 512 });
+        const east = (x + 0.5) / 2 ** 14 * extent - half * scale;
+        const north = half * scale - 6455.5 / 2 ** 14 * extent;
+        const center: [number, number] = [
+          east / 6378137 * degrees, Math.atan(Math.sinh(north / 6378137)) * degrees,
+        ];
+        const view: View = { center, zoom: 14, width: 512, height: 512 };
+        assert.equal((await session.submit({ style, crs: grid, view })).status, 'applied');
+        const frame = (await session.render())!;
+        assert.equal(tile.data[3], alpha, `tile ${x} at ${scale}`);
+        assert.deepEqual(frame.image.data, tile.data, `session over tile ${x} at ${scale}`);
+      }
+    }
+  } finally {
+    renderer.dispose();
+  }
+}
+
 /** Compare each session to the independent image API and check picking on the displayed frame. */
 export async function checkProjectedSession(
-  session: MapSession | WorkerMapSession, init: (style: StyleSpecification) => Promise<BaseMapRenderer>,
+  session: MapSession | WorkerMapSession, init: Init,
 ) {
   const renderer = await init(style);
   try {
@@ -105,6 +183,9 @@ export async function checkProjectedSession(
     assert.ok(session.presentFrame(flat, () => {}));
     assert.notDeepEqual(session.presented.getSnapshot()!.project(marker), point);
     close(first.project(marker), point);
+
+    await checkOffsetLine(session, init);
+    await checkMinzoom(session, init);
   } finally {
     renderer.dispose();
     session.dispose();

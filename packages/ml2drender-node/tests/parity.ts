@@ -2,7 +2,7 @@
 // and errors.
 // Run: node tests/parity.ts (after pnpm build:native and pnpm build:wasm)
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import { MapRenderer as WasmRenderer } from '../../ml2drender/src/index.ts';
@@ -198,6 +198,29 @@ for (const r of renderers) {
   }
   for (const tile of [{ x: 1 }, { x: 2 ** 32 }, { tileSize: 2 ** 32 }]) {
     await assert.rejects(r.renderTile({ z: 0, x: 0, y: 0, ...tile }), RangeError);
+  }
+}
+
+// The same pictures in the Python and Swift tests. Their math library may round differently, so channels may
+// differ by a few steps. UPDATE_SNAPSHOTS=1 rewrites them.
+{
+  const file = new URL('../../../crates/core/tests/binding-pixels.json', import.meta.url);
+  const shared = JSON.parse(readFileSync(file, 'utf8'));
+  const draw = async (r: WasmRenderer | NodeRenderer) => {
+    const projected = r.projected({ projjson: shared.projjson, tileMatrixSet: shared.tileMatrixSet });
+    return { mercator: await r.renderView(shared.view), projected: await projected.renderView(shared.view) };
+  };
+  const drawn = await draw(await WasmRenderer.init(shared.style, { wasm }));
+  if (process.env.UPDATE_SNAPSHOTS === '1') {
+    for (const key of ['mercator', 'projected'] as const) shared[key] = Buffer.from(drawn[key].data).toString('base64');
+    writeFileSync(file, JSON.stringify(shared, null, 1) + '\n');
+  }
+  for (const images of [drawn, await draw(await NodeRenderer.init(shared.style))]) {
+    for (const key of ['mercator', 'projected'] as const) {
+      const expected = Buffer.from(shared[key], 'base64');
+      assert.equal(images[key].data.length, expected.length, key);
+      assert.ok(images[key].data.every((v, i) => Math.abs(v - expected[i]) <= 4), `${key} pixels`);
+    }
   }
 }
 
