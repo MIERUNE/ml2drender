@@ -971,6 +971,78 @@ fn moved_hits(held: &HeldShades, new: &Shades, reach: &[usize]) -> Option<Vec<us
     }
 }
 
+/// What the consumer holds of some shapes, and how they changed since. Nothing here depends on how the
+/// features were cut into tiles.
+struct Known<'h> {
+    /// Only if its slots mean the same place in the drawing order.
+    held: Option<&'h HeldTile>,
+    /// The slots whose features changed. `None` if any may have.
+    changed: Option<Vec<usize>>,
+}
+
+/// The inputs and the values of each channel, and whether it is a color.
+type Painted = Vec<(PaintInputs, Shades, bool)>;
+
+impl<'h> Known<'h> {
+    fn new<S: Shapes>(shapes: &S, held: Option<&'h HeldTile>, grid: Grid, channels: &[Keys]) -> Self {
+        let changed = match held.map(|h| shapes.log().since(h.revision)) {
+            Some(Changes::Unchanged) => Some(Vec::new()),
+            Some(Changes::Updated(slots)) => Some(slots),
+            Some(Changes::Rebuilt) | None => None,
+        };
+        // Slots mean the same place in the drawing order as long as there are as many of them.
+        let held = held.filter(|h| {
+            h.kind == S::KIND
+                && h.grid == grid
+                && h.layout.slots == shapes.slots()
+                && h.channels.len() == channels.len()
+                && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.color == ch.is_color())
+        });
+        Self { held, changed }
+    }
+
+    /// The slots that differ, or everything if that is less work.
+    fn geometry<S: Shapes>(&self, shapes: &S, scratch: &mut S::Scratch, editable: bool) -> Geometry {
+        let count = shapes.slots();
+        let slots = self.held.and_then(|held| match self.changed.as_deref() {
+            // A new generation can have different geometry even with the same slot count.
+            Some([]) => Some(Geometry::Slots(Vec::new(), held.layout.clone())),
+            _ if !editable => None,
+            Some(changed) => replaced(shapes, scratch, held, changed.iter().copied()),
+            // Many small writes cost more than one large one.
+            None => replaced(shapes, scratch, held, 0..count)
+                .filter(|new| matches!(new, Geometry::Slots(slots, _) if slots.len() <= count / 4)),
+        });
+        slots.unwrap_or_else(|| rebuilt(shapes, scratch, self.held, editable))
+    }
+
+    /// The values of each channel, and the slots whose hits changed. Those are `None` if any may have.
+    fn paint<'a>(
+        self,
+        shapes: &impl Shapes,
+        painters: &mut [Painter<'a, '_>],
+        tile: &RenderTile,
+        env_of: impl Fn(Channel) -> &'a Environment<'a>,
+    ) -> Result<(Painted, Option<Vec<usize>>), Error> {
+        let known = self.held.zip(self.changed.as_deref());
+        let mut hits = self.changed.clone();
+        let mut shades = Vec::with_capacity(painters.len());
+        for (i, painter) in painters.iter_mut().enumerate() {
+            let (ctx, shared, channel) = (painter.ctx, painter.shared, painter.channel);
+            let inputs = painter.plan.map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, channel, shared));
+            let known = known.map(|(held, changed)| (&held.channels[i], changed));
+            let new = painter.paint(shapes, tile, &inputs, env_of(channel), known)?;
+            let reach = channel.reach();
+            if !reach.is_empty() {
+                let moved = known.and_then(|(held, _)| moved_hits(held, &new, reach));
+                hits = hits.zip(moved).map(|(a, b)| [a, b].concat());
+            }
+            shades.push((inputs, new, channel.is_color()));
+        }
+        Ok((shades, hits))
+    }
+}
+
 /// The features of `layer` and how they differ from what is `held`. `bucket` returns `None` for a
 /// tile without any.
 pub(crate) fn tile_shapes<'h, S: Shapes>(
@@ -1019,29 +1091,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         let held = held(tf.tile).filter(|h| !projected && !h.projected && h.layout.editable() == editable);
         let source = shapes;
         let shapes = &*source;
-        let changed = match held.map(|h| shapes.log().since(h.revision)) {
-            Some(Changes::Unchanged) => Some(Vec::new()),
-            Some(Changes::Updated(slots)) => Some(slots),
-            Some(Changes::Rebuilt) | None => None,
-        };
-        // Slots mean the same place in the drawing order as long as there are as many of them.
-        let count = shapes.slots();
-        let comparable = held.filter(|h| {
-            h.kind == S::KIND
-                && h.grid == grid
-                && h.layout.slots == count
-                && h.channels.len() == channels.len()
-                && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.color == ch.is_color())
-        });
-        let slots = comparable.and_then(|held| match changed.as_deref() {
-            // A new generation can have different geometry even with the same slot count.
-            Some([]) => Some(Geometry::Slots(Vec::new(), held.layout.clone())),
-            _ if !editable => None,
-            Some(changed) => replaced(shapes, &mut scratch, held, changed.iter().copied()),
-            // Many small writes cost more than one large one.
-            None => replaced(shapes, &mut scratch, held, 0..count)
-                .filter(|new| matches!(new, Geometry::Slots(slots, _) if slots.len() <= count / 4)),
-        });
+        let known = Known::new(shapes, held, grid, channels);
         let stride = if projected && S::KIND == "fill" && layer.paint_properties().is_set(Paint::FillPattern) {
             5
         } else {
@@ -1053,25 +1103,11 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             if out.mesh.vertices.is_empty() {
                 continue;
             }
-            out.mesh.contiguous(count, stride)
+            out.mesh.contiguous(shapes.slots(), stride)
         } else {
-            slots.unwrap_or_else(|| rebuilt(shapes, &mut scratch, comparable, editable))
+            known.geometry(shapes, &mut scratch, editable)
         };
-        let known = comparable.zip(changed.as_deref());
-        let mut shades = Vec::with_capacity(painters.len());
-        let mut hits = changed.clone();
-        for (i, painter) in painters.iter_mut().enumerate() {
-            let inputs =
-                painter.plan.map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, painter.channel, shared));
-            let known = known.map(|(held, changed)| (&held.channels[i], changed));
-            let new = painter.paint(shapes, &tf.tile, &inputs, env_of(painter.channel), known)?;
-            let reach = painter.channel.reach();
-            if !reach.is_empty() {
-                let moved = known.and_then(|(held, _)| moved_hits(held, &new, reach));
-                hits = hits.zip(moved).map(|(a, b)| [a, b].concat());
-            }
-            shades.push((inputs, new, painter.channel.is_color()));
-        }
+        let (shades, hits) = known.paint(shapes, &mut painters, &tf.tile, env_of)?;
         let shift = ctx.translate(layer, S::LAYER, &tf.tile);
         let (turn, to_screen) = if projected { ([1., 0.], [1., 1., 0., 0.]) } else { placement(ctx, &tf.tile, shift) };
         out.push(TileShapes {
