@@ -303,13 +303,15 @@ fn checked(result: Result<(), ml2drender::Error>) -> u32 {
     }
 }
 
-/// Return a new instance-local style handle, or zero on error.
+/// Return a new instance-local style handle, or zero on error. Renderers of a `fixed` style
+/// reject layer edits. Callers that omit the argument pass zero.
 #[unsafe(no_mangle)]
-pub extern "C" fn style_compile(ptr: *const u8, len: usize) -> u32 {
+pub extern "C" fn style_compile(ptr: *const u8, len: usize, fixed: u32) -> u32 {
     with_inputs([(ptr, len)], |[input]| {
         clear_out();
         let json = String::from_utf8_lossy(input);
-        match CompiledStyle::compile(&json) {
+        let compile = if fixed != 0 { CompiledStyle::compile_fixed } else { CompiledStyle::compile };
+        match compile(&json) {
             Ok(style) => STYLES.with_borrow_mut(|styles| styles.insert(style)),
             Err(e) => {
                 set_out(e.to_string().into_bytes());
@@ -365,6 +367,7 @@ pub extern "C" fn renderer_from_style(
 }
 
 /// Returns a renderer handle, or zero with the error message in the output buffer.
+/// `fixed` is as for `style_compile`.
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_new(
     style_ptr: *const u8,
@@ -378,6 +381,7 @@ pub extern "C" fn renderer_new(
     pixel_ratio: f64,
     margin: u32,
     tiled: u32,
+    fixed: u32,
 ) -> u32 {
     with_inputs([(style_ptr, style_len)], |[style_bytes]| {
         let style = String::from_utf8_lossy(style_bytes);
@@ -386,7 +390,8 @@ pub extern "C" fn renderer_new(
         if !valid_view(&view) {
             return fail(BAD_VIEW);
         }
-        renderer_result(Renderer::new(&style, view))
+        let new = if fixed != 0 { Renderer::new_fixed } else { Renderer::new };
+        renderer_result(new(&style, view))
     })
 }
 
@@ -1443,7 +1448,7 @@ mod tests {
 
     fn new_renderer() -> u32 {
         let p = input(EMPTY);
-        let handle = renderer_new(p, EMPTY.len(), 0., 0., 0., 0., 32, 32, 1., 0, 0);
+        let handle = renderer_new(p, EMPTY.len(), 0., 0., 0., 0., 32, 32, 1., 0, 0, 0);
         dealloc(p, EMPTY.len());
         assert_ne!(handle, 0);
         handle

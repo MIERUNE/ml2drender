@@ -782,10 +782,17 @@ impl Renderer {
         Ok(Self::build(compiled.style, compiled.sources, view))
     }
 
+    /// Like [`Renderer::new`] for a style whose layers are never edited. See [`CompiledStyle::compile_fixed`].
+    pub fn new_fixed(style_json: &str, view: View) -> Result<Self, Error> {
+        let compiled = CompiledStyle::compile_fixed(style_json)?;
+        Ok(Self::build(compiled.style, compiled.sources, view))
+    }
+
     /// Validate and initialize a session base style from one JSON parse.
     /// Ordinary rendering via [`Renderer::new`] remains lenient.
     pub fn new_checked(style_json: &str, view: View) -> Result<Self, Error> {
-        let compiled = CompiledStyle::compile_using(style_json, true, style::Style::parse_with_filters)?;
+        let compiled =
+            CompiledStyle::compile_using(style_json, true, style::Style::parse_with_filters as compiled_style::Parse)?;
         Ok(Self::build(compiled.style, compiled.sources, view))
     }
 
