@@ -216,9 +216,9 @@ impl Renderer {
                 let l = self.source_layer(src, layer, tl.as_ref()).unwrap_or(&empty);
                 let key = self.symbol_key(layer, rt, tl.as_ref());
                 // Use completed symbols but never insert incomplete layouts
-                // into the cache shared by glyph-only previews.
+                // into the cache shared by previews of loaded tiles.
                 let readable = !dynamic
-                    && (!self.glyph_preview
+                    && (!self.preview
                         || (tile_buckets.borrow().get(&key))
                             .and_then(|b| b.downcast_ref::<symbol::layout::SymbolBucket>())
                             .is_some_and(|b| !b.edits.is_stale()));

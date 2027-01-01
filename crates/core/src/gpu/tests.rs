@@ -3368,18 +3368,8 @@ fn wall_ao_edits_update_only_the_target_layers_uniforms_across_tiles() {
     }
 }
 
-#[test]
-fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
-    let vec_style = json!({
-        "version": 8,
-        "sources": {"v": {"type": "vector", "tiles": ["https://example.test/{z}/{x}/{y}.pbf"], "minzoom": 0, "maxzoom": 14}},
-        "layers": [{
-            "id": "f", "type": "fill", "source": "v", "source-layer": "l",
-            "paint": {"fill-color": "#336699", "fill-antialias": false}
-        }]
-    })
-    .to_string();
-    let tile_bytes = crate::mvt::encode(&[crate::mvt::Layer {
+fn polygon_tile() -> Vec<u8> {
+    crate::mvt::encode(&[crate::mvt::Layer {
         name: "l".into(),
         extent: 4096,
         features: vec![crate::mvt::Feature {
@@ -3394,7 +3384,99 @@ fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
             ]]),
             properties: crate::expression::Properties::default(),
         }],
-    }]);
+    }])
+}
+
+#[test]
+fn zoom_out_reuses_child_meshes_until_the_parent_arrives() {
+    let style = json!({
+        "version": 8,
+        "sources": {"v": {"type": "vector", "tiles": ["/{z}/{x}/{y}"]}},
+        "layers": [
+            {"id": "road", "type": "line", "source": "v", "source-layer": "l", "minzoom": 4},
+            {"id": "building", "type": "fill", "source": "v", "source-layer": "l", "maxzoom": 4}
+        ]
+    })
+    .to_string();
+    let tile = polygon_tile();
+    let mut r = Renderer::new(&style, View::tile(4, 4, 4, 512)).unwrap();
+    // Only the line is visible when the child loads. The fill first appears in the preview.
+    assert_eq!(r.needs(), [crate::Resource { url: "/4/4/4".into() }]);
+    r.provide("/4/4/4", Some(&tile));
+    let parent = View::tile(3, 2, 2, 512);
+    r.set_view(parent);
+    assert_eq!(r.needs(), [crate::Resource { url: "/3/2/2".into() }]);
+    let mut gpu = Gpu::default();
+    let preview = |r: &mut Renderer| r.gpu_frame_ms(0., 0, None, 0.).unwrap();
+    gpu.apply(&preview(&mut r));
+    let child = gpu.scene();
+    assert!(!child.is_empty() && gpu.written > 0);
+    gpu.apply(&preview(&mut r));
+    assert_eq!(gpu.written, 0);
+    assert_eq!(gpu.scene(), child);
+
+    r.provide("/3/2/2", Some(&tile));
+    gpu.apply(&preview(&mut r));
+    let mut fresh = Renderer::new(&style, parent).unwrap();
+    assert_eq!(fresh.needs(), [crate::Resource { url: "/3/2/2".into() }]);
+    fresh.provide("/3/2/2", Some(&tile));
+    let mut expected = Gpu::default();
+    expected.apply(&fresh.gpu_frame().unwrap());
+    assert_ne!(gpu.scene(), child);
+    assert_eq!(gpu.scene(), expected.scene());
+}
+
+#[test]
+fn preview_waits_for_sprites_to_cache_geometry_and_for_labels_to_finish() {
+    let style = json!({
+        "version": 8, "sprite": "/sheet", "glyphs": "/{fontstack}/{range}",
+        "sources": {
+            "v": {"type": "vector", "tiles": ["/v/{z}/{x}/{y}"]},
+            "w": {"type": "vector", "tiles": ["/w/{z}/{x}/{y}"]}
+        },
+        "layers": [
+            {"id": "area", "type": "fill", "source": "v", "source-layer": "l"},
+            {"id": "name", "type": "symbol", "source": "v", "source-layer": "l",
+             "layout": {"text-field": "A", "text-font": ["Test Font"]}},
+            {"id": "waiting", "type": "fill", "source": "w", "source-layer": "l"}
+        ]
+    })
+    .to_string();
+    let mut r = Renderer::new(&style, View::tile(2, 1, 1, 512)).unwrap();
+    assert!(r.needs().iter().any(|n| n.url == "/v/2/1/1"));
+    r.provide("/v/2/1/1", Some(&polygon_tile()));
+    let buckets = |r: &Renderer| {
+        let cache = r.sources["v"].buckets().unwrap().borrow();
+        let tile = cache.values().next().unwrap().borrow();
+        (tile.len(), tile.keys().any(|k| matches!(k, crate::render::BucketKey::Symbol { .. })))
+    };
+    r.gpu_frame_ms(0., 0, None, 0.).unwrap();
+    assert_eq!(buckets(&r), (0, false));
+    r.provide("/sheet.json", Some(b"{}"));
+    r.provide("/sheet.png", Some(&crate::encode_png(&[255; 4], 1, 1).unwrap()));
+    r.gpu_frame_ms(0., 0, None, 0.).unwrap();
+    assert_eq!(buckets(&r), (1, false));
+    assert!(r.needs().iter().any(|n| n.url == "/w/2/1/1"));
+    r.provide("/w/2/1/1", None);
+    for resource in r.needs() {
+        r.provide(&resource.url, None);
+    }
+    r.gpu_frame().unwrap();
+    assert_eq!(buckets(&r), (2, true));
+}
+
+#[test]
+fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
+    let vec_style = json!({
+        "version": 8,
+        "sources": {"v": {"type": "vector", "tiles": ["https://example.test/{z}/{x}/{y}.pbf"], "minzoom": 0, "maxzoom": 14}},
+        "layers": [{
+            "id": "f", "type": "fill", "source": "v", "source-layer": "l",
+            "paint": {"fill-color": "#336699", "fill-antialias": false}
+        }]
+    })
+    .to_string();
+    let tile_bytes = polygon_tile();
     let mut r = Renderer::new(&vec_style, View::tile(4, 0, 0, 256)).unwrap();
     for x in 0..12u32 {
         r.set_view(View::tile(4, x, 0, 256));
