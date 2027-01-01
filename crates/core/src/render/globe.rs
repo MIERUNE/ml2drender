@@ -251,8 +251,8 @@ impl GlobeCamera {
 
     /// Where a point of a tile shows that is some meters above the ground: x, y and the depth in the output,
     /// before the division by the fourth value, how far it is below the plane through the horizon, and its height in
-    /// radii. `None` is beyond the end of the flat map. The shader of buildings does the same.
-    pub(crate) fn raise(&self, place: &Place, p: P, height: f64) -> Option<[f64; 6]> {
+    /// radii. Also return the local up vector for lighting. `None` is beyond the end of the flat map.
+    pub(crate) fn raise(&self, place: &Place, p: P, height: f64) -> Option<([f64; 6], [f64; 3])> {
         let g = place.numbers.map(f64::from);
         // Beyond the end of the flat map.
         if (g[28] - p[0]) * g[29] > g[30] {
@@ -278,14 +278,17 @@ impl GlobeCamera {
         let [x, y, z] = [row(0), row(4), row(12)];
         let mix = |flat: f64, round: f64| flat + (round - flat) * g[19];
         let depth = mix(flat[2], z);
-        Some([
-            (mix(flat[0], x) + depth) * w / 2.,
-            (depth - mix(flat[1], y)) * h / 2.,
-            depth - NEAR,
-            depth,
-            -2. * row(8),
-            raised,
-        ])
+        Some((
+            [
+                (mix(flat[0], x) + depth) * w / 2.,
+                (depth - mix(flat[1], y)) * h / 2.,
+                depth - NEAR,
+                depth,
+                -2. * row(8),
+                raised,
+            ],
+            v,
+        ))
     }
 
     fn numbers_at(&self, tile: &RenderTile, lng: f64, shift: [f64; 2]) -> [f32; NUMBERS] {
@@ -719,7 +722,7 @@ mod tests {
                     let ground = on_sphere([at[0] * 360. - 180., mercator_lat(at[1])]);
                     let from_eye: [f64; 3] = mix(1. + height / EARTH, ground, -1., eye);
                     let depth = dot(from_eye, forward);
-                    let raised = camera.raise(&place, p, height).unwrap();
+                    let (raised, _) = camera.raise(&place, p, height).unwrap();
                     // Whether the line from the camera meets the sphere before the point.
                     let (a, b, c) = (dot(from_eye, from_eye), dot(from_eye, eye), dot(eye, eye) - 1.);
                     let root = (b * b - a * c).max(0.).sqrt();

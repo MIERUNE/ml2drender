@@ -30,6 +30,7 @@ interface Header {
   pixelRatio: number;
   /** sin(pitch), cos(pitch), focal length and near distance in device pixels. */
   drape: [number, number, number, number] | null;
+  projectedDrape?: boolean;
   /** The picture of the ground, in whose pixels its layers are, unless it is as large as the view. */
   map: GroundMap | null;
   clear: [number, number, number, number];
@@ -369,6 +370,7 @@ struct Out {
 
 // The same formulas as the CPU's strips (crates/core/src/render/line/strip.rs).
 const LINE = `${COLOR_VIEW}
+${repeats.lineEdge}
 @group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
 /** How far a line reaches from its center, how far its gap does, its soft edge, and its offset. */
 @group(1) @binding(3) var<storage, read> strokes: array<vec4f>;
@@ -381,8 +383,8 @@ fn pickStroke(slot: u32) -> u32 {
 struct Out {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) color: vec4f,
-  @location(1) @interpolate(flat) stroke: vec3f,
-  @location(2) @interpolate(linear) side: vec2f,
+  @location(1) stroke: vec3f,
+  @location(2) side: vec2f,
 }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) flags: u32) -> Out {
   let slot = flags & 0x3fffffff;
@@ -397,8 +399,8 @@ struct Out {
   let width = select(2 * stroke.x - stroke.z, stroke.x - stroke.y, stroke.y > 0);
   let faint = select(1.0, clamp(width / soft, 0, 1), view.smaller > 1);
   let reach = stroke.x + grown;
-  let shift = stroke.w * side.y * extrude.zw + reach * extrude.xy;
-  return Out(moved(p, shift), color * faint, vec3f(reach, stroke.y - grown, soft), side);
+  let edge = lineEdge(p, stroke.w * side.y * extrude.zw, reach * extrude.xy);
+  return Out(edge.position, color * faint, vec3f(reach, stroke.y - grown, soft * edge.squeeze), side);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -503,6 +505,7 @@ const opaque = ({ base }: Header['draws'][number]) => !base || base[3]! >= 1;
 const SURFACE = `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
+  /** terrain is 0 for buildings, 1 for a mesh, 2 for a grid and 3 for a mesh with a tilted ground picture. */
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
   origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
   lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
@@ -803,7 +806,13 @@ const DRAPE = TERRAIN + MAPS + `
   let center = view.size * 0.5;
   let w = select(view.camera.w / (1.0 - in.pos.z), 1.0 / in.pos.w, view.terrain == 2.0);
   let p = (in.pos.xy - center) * (w / view.camera.z);
-  let xy = center + vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
+  let ground = vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
+  var xy = center + ground;
+  if (view.terrain == 3.0) {
+    // Projected ground textures already have pitch, matching Drape::map_point.
+    let scale = view.camera.z / max(view.camera.z - ground.y * view.camera.x, view.camera.z / 64.0);
+    xy = center + vec2f(ground.x, ground.y * view.camera.y) * scale;
+  }
   return illuminate(covered(paintAt(xy), in.color), in.lighting);
 }
 `;
@@ -1786,7 +1795,7 @@ export class Executor {
 
   /** The uniforms of all draws for one picture of the ground, or for the view itself. */
   #place(start: number, region: Region, parts: Region[], ray: number[] | undefined) {
-    const { width, height, draws, drape, map, groups, bent, pixelRatio } = this.#shown!.header;
+    const { width, height, draws, drape, projectedDrape, map, groups, bent, pixelRatio } = this.#shown!.header;
     const data = this.#viewData, whole = this.#viewWords;
     const ratio = pixelRatio * region.scale;
     // Without a draped ground, the shadow masks are in the tilted view.
@@ -1851,7 +1860,7 @@ export class Executor {
         } else if (kind === 'terrain') {
           if (drape) data.set(drape, at + 8);
           data[at + 12] = this.#groundLighting;
-          data[at + 13] = 1;
+          data[at + 13] = projectedDrape ? 3 : 1;
         } else if (globeLight) {
           data.set(globeLight.ambient, at + 8);
           data[at + 12] = +globeLight.explicitAmbient;
@@ -2347,6 +2356,8 @@ export class Executor {
         // Shade the closest sample in one pass. Transparent planes and
         // buildings still need the depth prepass to avoid blending twice.
         const grid = (draws[i]!.grid || draws[i]!.bent) && opaque(draws[i]!);
+        // Bent terrain reads the ground picture in the depth pass too, even
+        // with color writes disabled (transparent style backgrounds).
         if (terrain && this.#ground) surfaceState.bind(1, this.#ground.bind);
         if (!haveRoofs && !grid) {
           if (terrain) draws.forEach((d, j) => { if (d.kind === 'terrain') draw(j, this.#terrainPipeline(samples, 'depth', false), 0); });

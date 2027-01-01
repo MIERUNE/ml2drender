@@ -65,6 +65,7 @@ struct Ground {
 mod elevated;
 mod output;
 mod software;
+pub(crate) use software::GlobeRaster;
 mod surface;
 pub(crate) use surface::{Surface, SurfaceRows};
 
@@ -186,6 +187,9 @@ impl Meshes {
     /// The grid of the host or the style, and that of the distance.
     pub(crate) fn ground(&self) -> (Option<&Arc<camera::HeightField>>, Option<&FarGrid>) {
         match (&self.host_grid, &self.surface) {
+            (Some(grid), Some(s)) if s.host.as_ref().is_some_and(|h| Arc::ptr_eq(h, grid)) => {
+                (Some(&s.grid), s.far.as_ref())
+            }
             (Some(grid), _) => (Some(grid), None),
             (_, Some(surface)) => (Some(&surface.grid), surface.far.as_ref()),
             _ => (None, None),
@@ -702,6 +706,7 @@ impl Renderer {
         } else {
             Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
+        self.gpu.surface = None;
         // Only without terrain does a tilted map show all that is in view.
         self.refresh_style_projection();
         Ok(())
@@ -718,13 +723,22 @@ impl Renderer {
         }
     }
 
-    /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more. The frames of
-    /// the CPU follow. Return whether they show the same as the GPU's, which those with terrain do not.
+    /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more.
+    /// False means the CPU needs the separate software perspective pass.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
         let previous = self.pitch;
         if !self.set_pitch(pitch) {
             return false;
+        }
+        if let Some(ActiveProjection::Projected(view, warp)) = self.projection.active() {
+            let supported = !view.tiled && view.margin == 0;
+            if supported && !warp.has_crs_pitch(pitch) {
+                self.set_projected_view(&view.clone()).expect("previously validated projected view");
+            }
+            return (pitch == 0. || supported)
+                && !self.lifts_ground()
+                && (!supported || !self.needs_software_surface(pitch != 0.));
         }
         if pitch == previous {
             // An edit can also add terrain to a tilted map or remove it.
@@ -737,7 +751,21 @@ impl Renderer {
             }
         }
         let tilted = matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }));
-        (tilted && self.terrain_source().is_none()) || (pitch == 0. && self.transform.reach.is_none())
+        let globe = self.active_warp().is_some_and(|w| w.globeness() > 0.);
+        !self.lifts_ground()
+            && (tilted || (pitch == 0. && self.transform.reach.is_none()))
+            && (self.tiled() || self.transform.identity || !self.needs_software_surface(globe))
+    }
+
+    // The ordinary CPU renderer tilts buildings in Mercator only. Height-mode
+    // lines need the mesh pass even when there is no elevation grid.
+    fn needs_software_surface(&self, project_buildings: bool) -> bool {
+        let eval = self.eval_context(self.transform.zoom);
+        self.style.layers.iter().any(|layer| {
+            ((project_buildings && *layer.layer_type() == LayerType::FillExtrusion)
+                || self.line_height(layer).is_some())
+                && !layer.is_hidden(&eval)
+        })
     }
 
     /// Tilt the view by 0 to 60 degrees towards what is at its top.
@@ -798,10 +826,13 @@ impl Renderer {
         if margin {
             return unsupported("a margin");
         }
-        if matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
-            && (pitch != 0. || self.lifts_ground())
-        {
-            return unsupported("a projected CRS with pitch or terrain");
+        if let Some(ActiveProjection::Projected(view, _)) = self.projection.active() {
+            if view.tiled && self.lifts_ground() {
+                return unsupported("a projected tile with terrain");
+            }
+            if view.tiled && pitch != 0. {
+                return unsupported("a projected tile with pitch");
+            }
         }
         // Without a time, show the values that paint transitions lead to.
         self.step_paint_transitions(now_ms);
@@ -812,13 +843,13 @@ impl Renderer {
             let next = meshes.sheet.successor();
             (std::mem::replace(&mut meshes.sheet, next), meshes.sheet_room.take())
         });
-        meshes.surface = self.terrain_surface(meshes.surface.take());
+        meshes.surface = self.terrain_surface(meshes.surface.take(), meshes.host_grid.as_ref());
         let (near, far) = meshes.ground();
         (meshes.grid, meshes.far) = (near.cloned(), far.cloned());
         let old = meshes.bent.take();
         if let Some(ActiveProjection::Globe { view, warp }) = self.projection.active()
             && warp.globeness() > 0.
-            && meshes.host_grid.is_none()
+            && (meshes.host_grid.is_none() || meshes.surface.is_some())
             && let Some(near) = meshes.grid.take()
         {
             let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
@@ -865,8 +896,8 @@ impl Renderer {
     ) -> Result<(GpuFrame, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let globe = match self.projection.active() {
             Some(ActiveProjection::Globe { view, warp }) => {
-                if meshes.host_grid.is_some() {
-                    return unsupported("a globe with terrain");
+                if meshes.host_grid.is_some() && (meshes.bent.is_none() || meshes.surface.is_none()) {
+                    return unsupported("a globe elevation grid outside the supported terrain coverage");
                 }
                 let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
                 Some((View { zoom, ..*view }, warp))
@@ -969,7 +1000,7 @@ impl Renderer {
             let new = || Warp::lifted(&View { zoom, ..*view }, pitch, Relief::Globe(Arc::clone(bent)));
             Some(held.filter(fits).unwrap_or_else(|| Rc::new(new())))
         } else {
-            let flat = globe.is_none() && !self.tiled() && !self.transform.identity;
+            let flat = globe.is_none() && projected.is_none() && !self.tiled() && !self.transform.identity;
             meshes.grid.as_ref().filter(|_| flat).and_then(|near| {
                 let far = meshes.far.as_ref();
                 let same = |r: &Relief| matches!(r, Relief::Flat(flat) if flat.is_of(transform, pitch, near, far));
@@ -1001,9 +1032,12 @@ impl Renderer {
         let reuse_styles = extrusion_frame.is_some() && extrusion_frame == meshes.extrusion_frame;
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
-        if (globe.is_none() && pitch != 0.) || meshes.grid.is_some() {
+        if (globe.is_none() && projected.is_none() && pitch != 0.) || meshes.grid.is_some() {
             if self.tiled() || self.transform.identity {
-                return unsupported("pitch and terrain require a Mercator viewport");
+                return unsupported("pitch and terrain require a map viewport");
+            }
+            if projected.is_some() && camera.meter() == 0. {
+                return unsupported("terrain without a valid projected center");
             }
             let mut buildings = false;
             for (i, layer) in self.style.layers.iter().enumerate() {
@@ -1017,6 +1051,7 @@ impl Renderer {
                     LayerType::Background if i == 0 && render::background::clear(layer, &ctx, w, h).is_some() => {}
                     LayerType::Background if !buildings => drape = Some(camera.drape()),
                     LayerType::Background => _ = refused.insert(i, "ground layers above extrusions"),
+                    LayerType::Line if self.line_height(layer).is_some() => {}
                     LayerType::FillExtrusion => {
                         buildings = true;
                         if scene_light().shadow > 0.
@@ -1158,11 +1193,16 @@ impl Renderer {
                         if projected.is_some()
                             && (self.line_height(layer).is_some() || *layer.layer_type() == LayerType::FillExtrusion)
                         {
-                            return unsupported("3D geometry in a projected CRS");
+                            if camera.tiled {
+                                return unsupported("3D geometry in a projected tile");
+                            }
+                            if camera.meter() == 0. {
+                                return unsupported("3D geometry without a valid projected center");
+                            }
                         }
                         if let Some(mode) = self.line_height(layer) {
                             if camera.tiled || globe.is_some_and(|g| g.globeness > 0.) || transform.identity {
-                                return unsupported("elevated lines outside a Mercator viewport");
+                                return unsupported("elevated lines require a flat map viewport");
                             }
                             let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                                 elevated::lines(layer, mode, &ctx, tiles, &camera, index.as_deref_mut())
@@ -1181,7 +1221,15 @@ impl Renderer {
                                 let ctx = seen_ctx.as_ref().unwrap_or(&ctx);
                                 let found = self.with_tiles(resolved, ctx, src, layer, (w, h, clip), |tiles| {
                                     let tiles = globe.shown_once(&resolved.tiles, tiles);
-                                    render::globe_extrusions(layer, ctx, &tiles, clip, &camera, index.as_deref_mut())
+                                    render::globe_extrusions(
+                                        layer,
+                                        ctx,
+                                        &tiles,
+                                        clip,
+                                        &camera,
+                                        index.as_deref_mut(),
+                                        None,
+                                    )
                                 })?;
                                 let part =
                                     |b: render::GlobeBuildings| ((layer.index, b.tile), Part::GlobeBuildings(b.into()));
@@ -1217,7 +1265,7 @@ impl Renderer {
                             for render::TileMesh { tile, tilt, mesh: scene, patches, pattern } in scenes {
                                 let [faces, mask, patch] = patches;
                                 if !scene.rows.is_empty() {
-                                    let view = (!camera.tiled).then_some(tilt);
+                                    let view = (!camera.screen_space()).then_some(tilt);
                                     let rows = scene.patterns.clone();
                                     let pattern = pattern.map(|view| Patterned { rows, patch, view }.into());
                                     let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces, pattern);
@@ -1235,7 +1283,7 @@ impl Renderer {
                                     );
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
-                                if !camera.tiled {
+                                if !camera.screen_space() {
                                     extrusions.insert((layer.index, tile), scene);
                                 }
                             }
@@ -1416,26 +1464,47 @@ impl Renderer {
                         let animation = clocks.rasters.as_mut().map(|(fades, now)| (&mut **fades, *now));
                         if let Some(warp) = projected.as_ref().and_then(|t| t.warp()) {
                             let start = out.len();
-                            let (pictures, numbers, bounds, cover) =
-                                if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-                                    let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx) else {
-                                        return Ok(());
-                                    };
-                                    let (pictures, bounds) =
-                                        params.projected_image(warp, coordinates, tex, &mut out.payload);
-                                    (pictures, params.numbers(), bounds, Vec::new())
-                                } else {
-                                    let Some((pictures, numbers, cover)) =
-                                        self.gpu_pictures(layer, &ctx, src, (w, h), i, animation)
-                                    else {
-                                        return Ok(());
-                                    };
-                                    if pictures.is_empty() {
-                                        return Ok(());
-                                    }
-                                    let bounds = render::gpu_samples(warp, &cover, &mut out.payload);
-                                    (pictures, numbers, bounds, cover)
+                            let (pictures, numbers, bounds, cover) = if *layer.layer_type() == LayerType::Raster {
+                                let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx) else {
+                                    return Ok(());
                                 };
+                                let (pictures, bounds) = match &src.data {
+                                    Data::Image { coordinates, texture: Some(Some(tex)), .. } => {
+                                        params.projected_image(warp, coordinates, tex, &mut out.payload)
+                                    }
+                                    Data::Tiled(_) => {
+                                        let (resolved, fades) =
+                                            self.resolve_raster(src, i, params.fade_duration, animation);
+                                        let tiles: Vec<_> = resolved
+                                            .iter()
+                                            .filter_map(|(_, id)| {
+                                                let Some(Some(crate::source::TileData::Raster(tex))) = src.tile(id)
+                                                else {
+                                                    return None;
+                                                };
+                                                Some((*id, tex))
+                                            })
+                                            .collect();
+                                        if tiles.is_empty() {
+                                            return Ok(());
+                                        }
+                                        params.projected_tiles(warp, &tiles, &fades, &mut out.payload)
+                                    }
+                                    _ => return Ok(()),
+                                };
+                                (pictures, params.numbers(), bounds, Vec::new())
+                            } else {
+                                let Some((pictures, numbers, cover)) =
+                                    self.gpu_pictures(layer, &ctx, src, (w, h), i, animation)
+                                else {
+                                    return Ok(());
+                                };
+                                if pictures.is_empty() {
+                                    return Ok(());
+                                }
+                                let bounds = render::gpu_samples(warp, &cover, &mut out.payload);
+                                (pictures, numbers, bounds, cover)
+                            };
                             let kind = match layer.layer_type() {
                                 LayerType::Raster => "raster",
                                 LayerType::Hillshade => "hillshade",
@@ -1658,7 +1727,8 @@ impl Renderer {
                     let mut draw = json!({"kind":"heatmap","owner":world_owner,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift});
                     if let Some(above) = &above {
                         let [w, h] = above.pixel_size().map(|size| size as f64 / 2.);
-                        let [sin, cos, focal, _] = camera::Camera::new(transform, pitch, None, false).drape().0;
+                        let [sin, cos, focal, _] =
+                            camera::Camera::new(transform, pitch, None, false).drape().parameters;
                         draw["spanTilt"] = json!([sin, cos, focal, w, h]);
                     }
                     if let Some(globe) = globe.filter(|globe| !globe.covers_view) {
@@ -1847,12 +1917,12 @@ impl Renderer {
                             draw["shadow"] = json!(scene_light().shadow);
                             draw["sun"] = json!(scene_light().sun().map(|v| v * view.meter));
                             if globe.is_some() {
-                                draw["tilt"] = json!(camera.drape().0);
+                                draw["tilt"] = json!(camera.drape().parameters);
                             }
                         } else {
                             let (dir, ambient, direct) = scene_light().uniforms();
                             draw["heights"] = json!([view.focus, view.scale]);
-                            draw["perspective"] = json!(camera.drape().0);
+                            draw["perspective"] = json!(camera.drape().parameters);
                             draw["light"] = json!({
                                 "dir": dir,
                                 "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
@@ -2149,7 +2219,8 @@ impl Renderer {
             width: w - 2 * margin[0],
             height: h - 2 * margin[1],
             map,
-            drape: drape.map(|d| d.0),
+            drape: drape.map(|d| d.parameters),
+            projected_drape: drape.is_some_and(|d| d.projected),
             pixel_ratio: transform.pixel_ratio,
             clear,
             creates,

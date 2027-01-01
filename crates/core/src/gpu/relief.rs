@@ -89,7 +89,7 @@ impl Flat {
             Some((grid, skip)) => Some((Arc::clone(grid), camera.far_view()?, *skip)),
             None => None,
         };
-        let ([sin, cos, focal, _], [center, middle]) = (camera.drape().0, camera.middles());
+        let ([sin, cos, focal, _], [center, middle]) = (camera.drape().parameters, camera.middles());
         Some(Self {
             t: t.clone(),
             pitch,

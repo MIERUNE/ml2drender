@@ -11,6 +11,7 @@ pub(super) struct Header {
     pub height: usize,
     pub map: Option<Map>,
     pub drape: Option<[f64; 4]>,
+    pub projected_drape: bool,
     pub pixel_ratio: f64,
     pub clear: [u8; 4],
     pub creates: Vec<Create>,

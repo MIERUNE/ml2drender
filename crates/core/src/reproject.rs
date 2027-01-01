@@ -123,6 +123,8 @@ pub struct Warp {
     /// (sin, cos) of the turn of a bearing, from the pixels of `bbox` to the output's (as
     /// `Transform`'s for a Mercator camera).
     turn: Option<(f64, f64)>,
+    /// Tilt of an explicit CRS plane. A globe applies its tilt in the projection itself.
+    perspective: Option<crate::query::Plane>,
     /// Rendered size in device pixels, margins included.
     pub size: [usize; 2],
     /// Full padded size in device pixels (`bbox`, `turn` and `nodes` use this grid).
@@ -239,16 +241,31 @@ pub(crate) struct ScreenFrame {
 }
 
 impl Warp {
-    /// Whether this warp renders MapLibre's globe / vertical-perspective projection.
-    /// The camera of a tilted flat map.
+    /// Only the tilted Mercator shader scales line widths in perspective.
+    /// Explicit CRS strokes keep their screen-space width.
     pub(crate) fn plane(&self) -> Option<crate::query::Plane> {
         let ([sin, cos], ..) = self.proj.tilt().filter(|_| self.globe && self.globeness == 0.)?;
-        let [w, h] = self.size.map(|n| n as f64);
-        Some(crate::query::Plane { center: [w / 2., h / 2.], focal: 1.5 * h, pitch: [sin, cos] })
+        Some(crate::query::Plane::new(self.size, [sin, cos]))
     }
 
+    pub(crate) fn has_crs_pitch(&self, pitch: f64) -> bool {
+        self.perspective.map(|p| p.pitch) == Self::crs_pitch(pitch)
+    }
+
+    fn crs_pitch(pitch: f64) -> Option<[f64; 2]> {
+        (pitch != 0.).then(|| pitch.to_radians().sin_cos().into())
+    }
+
+    /// Whether this warp renders MapLibre's globe / vertical-perspective projection.
     pub fn is_globe(&self) -> bool {
         self.globe
+    }
+
+    /// The shared surface camera applies pitch after adding elevation.
+    /// Its input and local height scale must both be measured before tilt.
+    #[cfg(feature = "gpu-prototype")]
+    fn surface_xy(&self, p: [f64; 2]) -> [f64; 2] {
+        self.crs_to_plane_pixel(self.world_to_crs(p)).map(|x| x - self.offset as f64)
     }
 
     /// The output center can differ from the center of the Mercator source cover.
@@ -271,7 +288,7 @@ impl Warp {
                 let mut b = p;
                 a[i] -= step;
                 b[i] += step;
-                let (a, b) = (self.world_to_screen(a), self.world_to_screen(b));
+                let (a, b) = (self.surface_xy(a), self.surface_xy(b));
                 [b[0] - a[0], b[1] - a[1]]
             };
             let ([xx, xy], [yx, yy]) = (axis(0), axis(1));
@@ -290,7 +307,7 @@ impl Warp {
                 self.proj.globe_surface(p[0] * 360. - 180., tile::mercator_lat(p[1]), elevation / self.pixel_ratio)?;
             (self.crs_to_screen([x, y]), z * self.pixel_ratio)
         } else {
-            (self.world_to_screen(p), elevation)
+            (self.surface_xy(p), elevation)
         };
         let point = [xy[0], xy[1], z];
         point.iter().all(|v| v.is_finite()).then_some(point)
@@ -305,6 +322,7 @@ impl Warp {
             v.to_bits().hash(&mut h);
         }
         self.turn.map(|(s, c)| (s.to_bits(), c.to_bits())).hash(&mut h);
+        self.perspective.map(|p| p.pitch.map(f64::to_bits)).hash(&mut h);
         self.full_size.hash(&mut h);
         self.offset.hash(&mut h);
         h.finish()
@@ -336,7 +354,7 @@ impl Warp {
     /// `None` where geometry is cut depending on the camera: at a globe's limb, or (`fill_limit`)
     /// around the output.
     pub(crate) fn screen_frame(&self) -> Option<ScreenFrame> {
-        if self.globe || self.proj.edge_at_infinity() || self.is_empty() {
+        if self.globe || self.perspective.is_some() || self.proj.edge_at_infinity() || self.is_empty() {
             return None;
         }
         let b = self.bbox;
@@ -578,6 +596,7 @@ impl Warp {
             Some(zoom),
             true,
             globeness,
+            0.,
         );
         warp.planet_scale = planet_scale;
         warp.find_poles(view);
@@ -634,11 +653,15 @@ impl Warp {
     /// units per pixel, covering the whole output. No Mercator view when nothing
     /// of `view` is in the projection's domain (the output is then transparent).
     pub fn new(view: &ProjectedView) -> Result<(Warp, Option<View>), Error> {
-        Self::for_camera(view, None)
+        Self::for_camera(view, None, 0.)
     }
 
     // The caller compares the full PROJJSON before sharing CRS-dependent data.
-    pub(crate) fn for_camera(view: &ProjectedView, previous: Option<&Warp>) -> Result<(Warp, Option<View>), Error> {
+    pub(crate) fn for_camera(
+        view: &ProjectedView,
+        previous: Option<&Warp>,
+        pitch: f64,
+    ) -> Result<(Warp, Option<View>), Error> {
         let proj = match previous {
             Some(warp) => Rc::clone(&warp.proj),
             None => Rc::new(Projection::parse(&view.projjson)?),
@@ -665,7 +688,7 @@ impl Warp {
             h.finish()
         };
         let (mut warp, camera) =
-            Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0);
+            Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0, pitch);
         if let Some(previous) = previous {
             warp.rows = Rc::clone(&previous.rows);
             warp.grids = Rc::clone(&previous.grids);
@@ -695,6 +718,7 @@ impl Warp {
         fixed_zoom: Option<f64>,
         globe: bool,
         globeness: f64,
+        pitch: f64,
     ) -> (Warp, Option<View>) {
         let mut warp =
             Self::frame(proj, crs_key, [x0, y0, x1, y1], bearing, out, margin, pixel_ratio, globe, globeness);
@@ -705,6 +729,8 @@ impl Warp {
         if !globe {
             warp.caps = [1.0, -1.0].map(|side| warp.proj.reaches_pole(side));
         }
+        // The inverse mesh and source cover must see the tilted footprint too.
+        warp.perspective = Self::crs_pitch(pitch).map(|p| crate::query::Plane::new(warp.full_size, p));
         let Some([reference_lng, _]) = warp.reference_point(rows) else {
             return (warp, None);
         };
@@ -817,6 +843,7 @@ impl Warp {
             crs_pixel,
             half_size,
             turn: (bearing % 360.0 != 0.0).then_some((sin, cos)),
+            perspective: None,
             size,
             full_size: size,
             offset: 0,
@@ -864,6 +891,7 @@ impl Warp {
             crs_pixel: self.crs_pixel,
             half_size: self.half_size,
             turn: self.turn,
+            perspective: self.perspective,
             size,
             full_size: self.full_size,
             offset: self.offset + m,
@@ -936,7 +964,14 @@ impl Warp {
 
     #[inline]
     fn pixel_crs(&self, x: f64, y: f64) -> [f64; 2] {
-        let [x, y] = self.unturned([x, y]);
+        let p = match self.perspective {
+            Some(plane) => {
+                let [u, v] = plane.untilted([x, y]);
+                [u + plane.center[0], v + plane.center[1]]
+            }
+            None => [x, y],
+        };
+        let [x, y] = self.unturned(p);
         let b = self.bbox;
         [b[0] + x * self.crs_pixel[0], b[3] - y * self.crs_pixel[1]]
     }
@@ -1135,6 +1170,10 @@ impl Warp {
             }
         }
         self.proj.project_world_rows(points, &self.rows);
+        if self.perspective.is_some() {
+            points.iter_mut().for_each(|p| *p = self.crs_to_screen(*p));
+            return;
+        }
         let [b0, _, _, b3] = self.bbox;
         let [sx, sy] = self.crs_scale;
         let o = self.offset as f64;
@@ -1172,11 +1211,17 @@ impl Warp {
         self.proj.project_world_row(p[0] * 360.0 - 180.0, p[1], &self.rows)
     }
 
-    /// CRS coordinates → device pixel of `full_size`, as `Warp::merc` takes them.
     #[inline]
-    fn crs_to_full_pixel(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+    fn crs_to_plane_pixel(&self, [x, y]: [f64; 2]) -> [f64; 2] {
         let b = self.bbox;
         self.turned([(x - b[0]) * self.crs_scale[0], (b[3] - y) * self.crs_scale[1]])
+    }
+
+    /// CRS coordinates → device pixel of `full_size`, as `Warp::merc` takes them.
+    #[inline]
+    fn crs_to_full_pixel(&self, crs: [f64; 2]) -> [f64; 2] {
+        let p = self.crs_to_plane_pixel(crs);
+        self.perspective.map_or(p, |plane| plane.project(p))
     }
 
     /// CRS coordinates → output device pixel.

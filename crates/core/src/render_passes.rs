@@ -510,7 +510,7 @@ impl Renderer {
     }
 
     /// Both raster paths need the same visible and departing tiles for the current frame.
-    fn resolve_raster(
+    pub(crate) fn resolve_raster(
         &self,
         src: &Source,
         layer_index: usize,

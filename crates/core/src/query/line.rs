@@ -9,7 +9,7 @@ pub(super) struct Line {
 }
 
 /// The camera of a tilted flat map. Its lines are as wide as on the map, and so thinner in the distance.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Plane {
     /// The middle of the output.
     pub(crate) center: Point,
@@ -20,8 +20,23 @@ pub(crate) struct Plane {
 }
 
 impl Plane {
-    /// Where a point of the output is without the pitch.
-    fn untilted(&self, [x, y]: Point) -> Point {
+    pub(crate) fn new(size: [usize; 2], pitch: [f64; 2]) -> Self {
+        let center = size.map(|n| n as f64 / 2.);
+        Self { center, focal: 3. * center[1], pitch }
+    }
+
+    /// Tilt a ground point after applying bearing. Keep vertices beyond the
+    /// eye on the near side of the viewport instead of folding them into it.
+    pub(crate) fn project(&self, [x, y]: Point) -> Point {
+        let [cx, cy] = self.center;
+        let [sin, cos] = self.pitch;
+        let dy = y - cy;
+        let scale = self.focal / (self.focal - dy * sin).max(self.focal / 64.);
+        [cx + (x - cx) * scale, cy + dy * cos * scale]
+    }
+
+    /// Ground position relative to the center, before applying pitch.
+    pub(crate) fn untilted(&self, [x, y]: Point) -> Point {
         let [u, v] = [x - self.center[0], y - self.center[1]];
         let [sin, cos] = self.pitch;
         let part = 1. / (1. + v * sin / cos / self.focal);

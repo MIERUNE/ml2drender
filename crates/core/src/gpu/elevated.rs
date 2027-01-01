@@ -171,7 +171,12 @@ pub(super) fn lines(
                         [u + tr[0], v + tr[1], z]
                     });
                     let relative = mode == HeightMode::Ground;
-                    let steps = if relative { camera.ground_steps(a, b) } else { 1 };
+                    let mut steps = if relative { camera.ground_steps(a, b) } else { 1 };
+                    if ctx.transform.is_projected() {
+                        // Even an absolute-height segment can bend in the output CRS.
+                        let span = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
+                        steps = steps.max((span * 360. / ctx.transform.world_size).ceil() as usize);
+                    }
                     let mut last = a;
                     for j in 1..=steps {
                         let next = if j == steps { b } else { interpolate(a, b, j as f64 / steps as f64) };

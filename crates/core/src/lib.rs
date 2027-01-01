@@ -336,9 +336,10 @@ impl ProjectionState {
     fn take_suspended(
         &mut self,
         view: &reproject::ProjectedView,
+        pitch: f64,
     ) -> Option<(reproject::ProjectedView, Rc<reproject::Warp>, View)> {
         let views = self.suspended.as_mut()?;
-        let index = views.iter().position(|(v, _, _)| v == view)?;
+        let index = views.iter().position(|(v, warp, _)| v == view && warp.has_crs_pitch(pitch))?;
         Some(views.remove(index))
     }
 
@@ -1432,11 +1433,13 @@ impl Renderer {
     /// rendered directly into the projected output; image sources are rendered in Mercator and
     /// warped. Call `needs()` again afterwards.
     pub fn set_projected_view(&mut self, view: &reproject::ProjectedView) -> Result<(), Error> {
-        if matches!(self.projection.active(), Some(ActiveProjection::Projected(v, _)) if v == view) {
+        let pitch = self.projected_pitch(view);
+        if matches!(self.projection.active(), Some(ActiveProjection::Projected(v, warp)) if v == view && warp.has_crs_pitch(pitch))
+        {
             return Ok(());
         }
         let tiled = self.tiled();
-        let cached = self.projection.take_suspended(view);
+        let cached = self.projection.take_suspended(view, pitch);
         let (next, mercator) = if let Some((v, warp, camera)) = cached {
             (ActiveProjection::Projected(v, warp), Some(camera))
         } else {
@@ -1444,7 +1447,7 @@ impl Renderer {
                 Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
                 _ => None,
             };
-            let (warp, camera) = reproject::Warp::for_camera(view, previous)?;
+            let (warp, camera) = reproject::Warp::for_camera(view, previous, pitch)?;
             (ActiveProjection::Projected(view.clone(), Rc::new(warp)), camera)
         };
         self.projection.suspend_current(view, self.view);
@@ -1647,7 +1650,7 @@ impl Renderer {
                 || !self.active_warp().is_some_and(|w| w.is_globe() && w.globeness() > 0.))
     }
 
-    /// Whether the source of a layer is needed. WebGPU frames also draw the buildings that the CPU leaves out on a globe.
+    /// Whether the source of a layer is needed. Perspective frames draw globe buildings separately from the base map.
     fn loads_layer(&self, layer: &style::Layer) -> bool {
         self.draws_layer(layer) || (cfg!(feature = "gpu-prototype") && layer_traits::traits(layer.layer_type()).drawn)
     }
@@ -1693,13 +1696,23 @@ impl Renderer {
         ctx
     }
 
+    // Only the experimental perspective API tilts explicit CRS viewports.
+    fn projected_pitch(&self, view: &reproject::ProjectedView) -> f64 {
+        #[cfg(feature = "gpu-prototype")]
+        if self.gpu_view && !view.tiled && view.margin == 0 {
+            return self.pitch;
+        }
+        let _ = view;
+        0.
+    }
+
     // The requested pitch survives a switch to tiles or a projected box, but
     // style expressions must see the camera actually drawing this frame.
     fn style_pitch(&self) -> f64 {
-        if self.tiled()
-            || self.transform.identity
-            || matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
-        {
+        if let Some(ActiveProjection::Projected(view, _)) = self.projection.active() {
+            return self.projected_pitch(view);
+        }
+        if self.tiled() || self.transform.identity {
             return 0.;
         }
         #[cfg(feature = "gpu-prototype")]

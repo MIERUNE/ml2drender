@@ -167,8 +167,33 @@ impl HeightField {
         (self.size[0] - 1) * ((self.size[1] - 1) * 6 + caps * 3)
     }
 
-    fn z(&self, x: usize, y: usize) -> f64 {
+    pub(super) fn z(&self, x: usize, y: usize) -> f64 {
         self.samples[y * self.size[0] + x] as f64
+    }
+
+    /// Visit both triangles of each cell with one row of projected vertices.
+    /// The distant grid leaves its central cells to the finer grid.
+    pub(super) fn triangles<T: Copy>(
+        &self,
+        skip: Option<[usize; 4]>,
+        point: impl Fn(usize, usize) -> T,
+        mut emit: impl FnMut([T; 3]),
+    ) {
+        let [cols, rows] = self.size;
+        let mut previous: Vec<_> = (0..cols).map(|x| point(x, 0)).collect();
+        for y in 1..rows {
+            let mut c = point(0, y);
+            let mut a = std::mem::replace(&mut previous[0], c);
+            for (x, above) in previous.iter_mut().enumerate().skip(1) {
+                let d = point(x, y);
+                let b = std::mem::replace(above, d);
+                if !skip.is_some_and(|[l, t, r, b]| x > l && x <= r && y > t && y <= b) {
+                    emit([a, b, d]);
+                    emit([a, d, c]);
+                }
+                (a, c) = (b, d);
+            }
+        }
     }
 
     // One normal per sample, shared across cell diagonals and grid edges.
@@ -254,7 +279,7 @@ impl HeightField {
         indices
     }
 
-    fn light(&self, x: usize, y: usize, dx: f64, dy: f64) -> f64 {
+    pub(super) fn light(&self, x: usize, y: usize, dx: f64, dy: f64) -> f64 {
         let [du, dv] = self.gradient(x, y);
         let (u, v) = (du / dx, dv / dy);
         // Fixed north-west light, scaled so level ground keeps its original color.
@@ -292,18 +317,28 @@ impl HeightField {
 
 /// Inverse of the camera rotation and perspective division. Also sent to
 /// the fragment shader so that a point query samples the same map position.
-/// The second part is what the picture of the ground has more than the view on each side.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Drape(pub(crate) [f64; 4], pub(crate) [f64; 2]);
+pub(crate) struct Drape {
+    pub(super) parameters: [f64; 4],
+    /// Extra pixels of the ground picture on each side of the view.
+    margin: [f64; 2],
+    /// Explicit CRS pictures already include the perspective of the flat plane.
+    pub(super) projected: bool,
+}
 
 impl Drape {
     pub(crate) fn map_point(self, center: [f64; 2], screen: [f64; 2], depth: f64) -> Option<[f64; 2]> {
-        let [sin, cos, focal, near] = self.0;
+        let [sin, cos, focal, near] = self.parameters;
         let w = near / (1. - depth);
         let u = (screen[0] - center[0]) * (w / focal) + center[0];
         let v = (screen[1] - center[1]) * (w / focal) * cos + (focal - w) * sin + center[1];
-        let p = [u + self.1[0], v + self.1[1]];
-        (0..2).all(|i| (0.0..(center[i] + self.1[i]) * 2.).contains(&p[i])).then_some(p)
+        // A PROJJSON ground picture already includes the camera pitch. Match DRAPE in executor.ts.
+        let p = if self.projected {
+            crate::query::Plane { center, focal, pitch: [sin, cos] }.project([u, v])
+        } else {
+            [u + self.margin[0], v + self.margin[1]]
+        };
+        (0..2).all(|i| (0.0..(center[i] + self.margin[i]) * 2.).contains(&p[i])).then_some(p)
     }
 }
 
@@ -387,6 +422,11 @@ impl<'a> Camera<'a> {
         Self { far, ..self }
     }
 
+    /// Only Mercator viewports can apply a single affine tile transform on the GPU.
+    pub(crate) fn screen_space(&self) -> bool {
+        self.tiled || self.t.is_projected()
+    }
+
     pub(super) fn ground_steps(&self, a: Point, b: Point) -> usize {
         let Some(g) = self.grid else { return 1 };
         let cells = |i: usize| (b[i] - a[i]).abs() / (self.t.world_size * g.step[i]);
@@ -401,6 +441,9 @@ impl<'a> Camera<'a> {
                 return None;
             }
             let world = [x / self.t.world_size, y / self.t.world_size];
+            if !warp.is_globe() && !warp.within_branch(world[0]) {
+                return None;
+            }
             let [u, v, z] = warp.surface_point(world, h * self.scale)?;
             [u, v, z - self.focus_z * self.scale]
         } else {
@@ -414,15 +457,35 @@ impl<'a> Camera<'a> {
 
     /// Clip before perspective division, including when one end is behind the camera.
     pub(super) fn line_segment(&self, ends: [Point; 2], relative: bool) -> Option<[Point; 2]> {
-        let [a, b] = ends.map(|[x, y, height]| {
+        let project = |[x, y, height]: Point| {
             let ground = if relative {
                 self.grid.map_or(0., |g| self.sample(g, [x / self.t.world_size, y / self.t.world_size]))
             } else {
                 0.
             };
             self.eye([x, y, height + ground])
-        });
-        let mut camera = [a?, b?];
+        };
+        let mut camera = match ends.map(project) {
+            [Some(a), Some(b)] => [a, b],
+            [None, None] => return None,
+            pair if self.t.is_projected() => {
+                // Approach the projection cut from the visible end, preserving the altitude.
+                let inside = usize::from(pair[0].is_none());
+                let (mut a, mut b) = (ends[inside], ends[1 - inside]);
+                let mut clipped = [pair[inside]?; 2];
+                for _ in 0..20 {
+                    let m = std::array::from_fn(|i| (a[i] + b[i]) * 0.5);
+                    if let Some(p) = project(m) {
+                        a = m;
+                        clipped[1 - inside] = p;
+                    } else {
+                        b = m;
+                    }
+                }
+                clipped
+            }
+            _ => return None,
+        };
         let near = self.focal * 0.01;
         if camera.iter().all(|p| p[2] < near) {
             return None;
@@ -524,7 +587,11 @@ impl<'a> Camera<'a> {
     }
 
     pub(super) fn drape(&self) -> Drape {
-        Drape([self.sin, self.cos, self.focal, self.focal * 0.01], self.t.ground_margin())
+        Drape {
+            parameters: [self.sin, self.cos, self.focal, self.focal * 0.01],
+            margin: self.t.ground_margin(),
+            projected: self.t.warp().is_some_and(|w| !w.is_globe()),
+        }
     }
 
     // Keep the origin relative to the view in f64 until the last step.
@@ -571,6 +638,11 @@ impl<'a> Camera<'a> {
 
     pub(super) fn ground_mesh(&self, need_plane: bool) -> Vec<[u32; 4]> {
         let mut rows = Vec::new();
+        self.ground_vertices(need_plane, |vertex| rows.push(vertex));
+        rows
+    }
+
+    pub(super) fn ground_vertices(&self, need_plane: bool, mut emit: impl FnMut([u32; 4])) {
         let Some(g) = self.grid else {
             if need_plane {
                 // With pitch alone, put the map on a transparent plane at sea level.
@@ -580,14 +652,14 @@ impl<'a> Camera<'a> {
                 });
                 for tri in [[0, 1, 3], [0, 3, 2]] {
                     self.triangle(tri.map(|i| corners[i]), |[x, y, z], _| {
-                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), 0])
+                        emit([x.to_bits(), y.to_bits(), z.to_bits(), 0])
                     });
                 }
             }
-            return rows;
+            return;
         };
         if self.scale == 0. {
-            return rows;
+            return;
         }
         let [dx, dy] = g.step.map(|step| step * self.span);
         let point = |x, y| {
@@ -596,26 +668,16 @@ impl<'a> Camera<'a> {
                 (g.origin[1] + g.step[1] * y as f64) * self.t.world_size,
                 g.z(x, y),
             ];
-            (pos, g.light(x, y, dx, dy))
+            // Project each grid node once, even when six triangles share it.
+            let [u, v, w] = self.eye(pos)?;
+            Some([u, v, w, g.light(x, y, dx, dy)])
         };
-        // Keep just the previous row. The fourth word carries the light
-        // factor instead of building RGBA. Zero denotes the transparent plane.
-        let mut previous: Vec<_> = (0..g.size[0]).map(|x| point(x, 0)).collect();
-        for y in 1..g.size[1] {
-            let mut c = point(0, y);
-            let mut a = std::mem::replace(&mut previous[0], c);
-            for (x, above) in previous.iter_mut().enumerate().skip(1) {
-                let d = point(x, y);
-                let b = std::mem::replace(above, d);
-                for tri in [[a, b, d], [a, d, c]] {
-                    self.clip_triangle(tri, |[x, y, z], light| {
-                        rows.push([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
-                    });
-                }
-                (a, c) = (b, d);
-            }
-        }
-        rows
+        g.triangles(None, point, |tri| {
+            let [Some(p), Some(q), Some(r)] = tri else { return };
+            emit_clipped([p, q, r], self.center, self.focal, false, |[x, y, z], light| {
+                emit([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
+            });
+        });
     }
 }
 
@@ -636,7 +698,7 @@ pub(crate) struct GridView {
 
 impl GridView {
     pub(super) fn uniforms(self) -> serde_json::Value {
-        serde_json::json!({"camera":self.camera.0, "focus":self.focus, "scale":self.scale,
+        serde_json::json!({"camera":self.camera.parameters, "focus":self.focus, "scale":self.scale,
             "origin":self.origin,"x":self.x,"y":self.y})
     }
 
@@ -658,7 +720,7 @@ impl GridView {
         {
             return false;
         }
-        let [sin, cos, focal, near] = self.camera.0;
+        let [sin, cos, focal, near] = self.camera.parameters;
         let [cx, cy] = self.center.map(|p| p + 1.);
         let mut outside = 31u8;
         for i in [block.start[0], block.end[0]] {
@@ -703,13 +765,13 @@ impl GridView {
     // coordinates all three components are affine in this parameter. Clip
     // against row strips so only cells under the ray need triangle tests.
     pub(crate) fn depth(self, g: &HeightField, screen: [f64; 2]) -> Option<f64> {
-        let [_, _, focal, near] = self.camera.0;
+        let [_, _, focal, near] = self.camera.parameters;
         self.meets(g, screen, f64::INFINITY).map(|first| 1. - near / (focal * first))
     }
 
     /// The distance, in focal lengths, at which the ray through a pixel meets the ground first, if it is below `upto`.
     pub(super) fn meets(self, g: &HeightField, screen: [f64; 2], upto: f64) -> Option<f64> {
-        let [sin, cos, focal, near] = self.camera.0;
+        let [sin, cos, focal, near] = self.camera.parameters;
         let [u, v] = [screen[0] - self.center[0], screen[1] - self.center[1]];
         let component = |[x, y]: [f64; 2]| {
             let norm = x * x + y * y;
@@ -885,7 +947,7 @@ impl Tilt {
     fn transform(&self, [x, y, z]: Point) -> Point {
         let [c, s, dx, dy] = self.rotation;
         let z = f64::from((z as f32 - self.focus) * self.scale);
-        let [sin, cos, focal, _] = self.drape.0;
+        let [sin, cos, focal, _] = self.drape.parameters;
         let v = x * s + y * c + dy;
         [x * c - y * s + dx, v * cos - z * sin, focal - v * sin - z * cos]
     }
@@ -894,7 +956,7 @@ impl Tilt {
     // If it intersects the near plane, leave rejection to triangle clipping.
     pub(crate) fn bounds(&self, [lo, hi]: [[f32; 3]; 2]) -> [f64; 4] {
         let [cx, cy] = self.center;
-        let [sin, _, focal, near] = self.drape.0;
+        let [sin, _, focal, near] = self.drape.parameters;
         // Looking straight down with north up, x and y each increase along
         // their own axis. Only the two endpoint elevations change the scale.
         if sin == 0. && self.rotation[1] == 0. && self.rotation[0] > 0. {
@@ -917,7 +979,7 @@ impl Tilt {
 
     fn corner_bounds(&self, [lo, hi]: [[f32; 3]; 2]) -> [f64; 4] {
         let [cx, cy] = self.center;
-        let [_, _, focal, near] = self.drape.0;
+        let [_, _, focal, near] = self.drape.parameters;
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for x in [lo[0], hi[0]] {
             for y in [lo[1], hi[1]] {
@@ -945,7 +1007,7 @@ impl Tilt {
             let [x, y, w] = self.transform(points[i].map(f64::from));
             [x, y, w, f64::from(i == 0), f64::from(i == 1)]
         });
-        project(camera, self.center, self.drape.0[2], false, |p, v| emit(p, [v[3], v[4], 1. - v[3] - v[4]]));
+        project(camera, self.center, self.drape.parameters[2], false, |p, v| emit(p, [v[3], v[4], 1. - v[3] - v[4]]));
     }
 
     pub(crate) fn clip(&self, points: [[f32; 3]; 3], mut emit: impl FnMut([f32; 3])) {
@@ -953,7 +1015,7 @@ impl Tilt {
             let [x, y, w] = self.transform(p.map(f64::from));
             [x, y, w, 0.]
         });
-        emit_clipped(camera, self.center, self.drape.0[2], false, |p, _| emit(p));
+        emit_clipped(camera, self.center, self.drape.parameters[2], false, |p, _| emit(p));
     }
 }
 
@@ -961,7 +1023,7 @@ fn emit_clipped(camera: [[f64; 4]; 3], center: [f64; 2], focal: f64, tiled: bool
     project(camera, center, focal, tiled, |p, v| emit(p, v[3]));
 }
 
-fn project<const N: usize>(
+pub(super) fn project<const N: usize>(
     camera: [[f64; N]; 3],
     center: [f64; 2],
     focal: f64,

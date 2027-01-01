@@ -82,9 +82,9 @@ export function fromHash(hash: string, styles: readonly string[], crss: readonly
   return state;
 }
 
-/** Keep the user's flat-map preference while visiting another projection. */
-export function activeEngine(engine: Engine, globe: boolean, projected: boolean, hasGpu: boolean): Engine {
-  if (engine === 'webgpu' && (globe || projected || !hasGpu)) return 'continuous';
+/** Keep the preferred engine in the URL when the device or view requires a fallback. */
+export function activeEngine(engine: Engine, globe: boolean, hasGpu: boolean): Engine {
+  if (engine === 'webgpu' && !hasGpu) return 'continuous';
   if (engine === 'tiles' && globe) return 'continuous';
   return engine;
 }

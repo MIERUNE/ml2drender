@@ -1,6 +1,6 @@
 // Loaded only by a worker drawing a WebGPU pane. Keep the prototype Wasm
 // and the executor together so the private frame format always matches.
-import type { MapRenderer, View } from '@ml2drender/wasm';
+import type { Crs, MapRenderer, View } from '@ml2drender/wasm';
 import { renderGpuFrame } from '../../../packages/ml2drender/src/wasm-backend.ts';
 import { Executor } from '../../webgpu-prototype/src/executor.ts';
 import url from '../../webgpu-prototype/public/ml2drender_wasm.wasm?url';
@@ -24,9 +24,9 @@ export async function createGpu(invalidate: () => void) {
     return {
       wasm: await module,
       destroy: () => gpu.destroy(),
-      async render(renderer: MapRenderer, view: View, signal: AbortSignal) {
+      async render(renderer: MapRenderer, view: View, signal: AbortSignal, crs?: Crs) {
         if (lost) throw new Error(`The GPU device was lost. ${lost.message}`.trim());
-        const { bytes, loading } = await renderer[renderGpuFrame](view, signal);
+        const { bytes, loading } = await renderer[renderGpuFrame](view, signal, crs);
         signal.throwIfAborted();
         gpu.prepare({ bytes });
         gpu.present();

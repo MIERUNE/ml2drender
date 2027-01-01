@@ -31,6 +31,7 @@ interface Exports extends MemoryExports {
   renderer_gpu_frame_ms(handle: number, pitch: number, oldest: number, now: number, symbolFade: number): number;
   renderer_render_frame_ms(handle: number, oldest: number, now: number, symbolFade: number): number;
   renderer_render(handle: number, oldest: number): number;
+  renderer_render_pitched(handle: number, pitch: number, now: number, fade: number, lighting: number): number;
   renderer_take_feature_index(handle: number): number;
   feature_index_query(index: number, ptr: number, len: number): number;
   feature_index_free(index: number): void;
@@ -134,7 +135,9 @@ export class Core {
     const [w, handle] = [this.#w, this.#handle];
     const send = (url: string, bytes: Uint8Array, found: number) =>
       withText(w, url, (u, ul) => withBytes(w, bytes, (p, l) => w.renderer_provide(handle, u, ul, p, l, found)));
+    let received = false;
     while (w.renderer_needs(handle)) {
+      received = true;
       for (const url of text(output(w)).split('\n')) {
         const found = answer(url);
         if (!found) send(url, new Uint8Array(1), 0);
@@ -145,6 +148,8 @@ export class Core {
         }
       }
     }
+    // A URL-backed GeoJSON source now has its height mode available.
+    if (received) this.#same = !!w.renderer_gpu_pitch(handle, this.#pitch);
     return this;
   }
   setView(view: View) {
@@ -152,13 +157,13 @@ export class Core {
     this.#tilt(view);
   }
   setProjectedView(projjson: object, bbox: [number, number, number, number], view: View) {
-    if (view.pitch || this.#terrain) throw new Error('Projected views require zero pitch and no terrain');
+    if (view.pitch !== undefined && !(view.pitch >= 0 && view.pitch <= 60)) throw new Error('GPU pitch must be in 0..=60 degrees');
     const [ok, out] = call(this.#w, JSON.stringify(projjson), (p, n) => this.#w.renderer_set_projected_view(
       this.#handle, p, n, ...bbox, view.bearing ?? 0, view.width, view.height, view.pixelRatio ?? 1, 0, 0));
     if (!ok) throw new Error(text(out));
     this.#tilt(view);
   }
-  /** A tilted globe needs other tiles, so this comes before `provide`. */
+  /** A tilted view needs other tiles, so this comes before `provide`. */
   #tilt({ pitch = 0 }: View) {
     this.#pitch = pitch;
     this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, pitch);
@@ -182,11 +187,13 @@ export class Core {
     const [ok, out] = call(this.#w, JSON.stringify(edits),
       (p, n) => this.#w.renderer_apply_layer_edits(this.#handle, p, n));
     if (!ok) throw new Error(text(out));
+    this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, this.#pitch);
   }
   setGlobalState(state: Record<string, unknown>) {
     const [ok, out] = call(this.#w, JSON.stringify(state),
       (p, n) => this.#w.renderer_set_global_state(this.#handle, p, n));
     if (!ok) throw new Error(text(out));
+    this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, this.#pitch);
   }
   /** Replace all feature states. */
   setStates(states: { source: string; id: number; state: object }[]) {
@@ -202,13 +209,22 @@ export class Core {
   gpuFrameAt(now: number, symbolFade = 300): Frame {
     return this.#frame(this.#w.renderer_gpu_frame_ms(this.#handle, this.#pitch, 0, now, symbolFade), gpuFrameOutput);
   }
+  /** Software perspective including elevation. Restore the GPU cover after a Mercator draw. */
+  renderPerspective(now = NaN, symbolFade = 300, lighting = 0): Frame {
+    try {
+      return this.#frame(this.#w.renderer_render_pitched(this.#handle, this.#pitch, now, symbolFade, lighting));
+    } finally {
+      this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, this.#pitch);
+    }
+  }
   /** The CPU's frame at a time. */
   renderAt(now: number, symbolFade = 300): Frame {
+    if (!this.#same || this.#terrain) return this.renderPerspective(now, symbolFade);
     return this.#frame(this.#w.renderer_render_frame_ms(this.#handle, 0, now, symbolFade));
   }
   /** Straight-alpha RGBA from the CPU renderer. */
   render(): Frame {
-    if (!this.#same || this.#terrain) throw new Error('The CPU view cannot represent terrain');
+    if (!this.#same || this.#terrain) return this.renderPerspective();
     return this.#frame(this.#w.renderer_render(this.#handle, 0));
   }
   #frame(ok: number, read = output): Frame {

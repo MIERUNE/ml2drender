@@ -350,6 +350,43 @@ fn neutral_scanlines_match_generic_quad_with_masks_and_occlusion() {
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
+#[test]
+fn projected_raster_selects_child_and_parent_mips_along_the_tilt() {
+    use crate::render::gpu::picture::Pixels;
+    use crate::reproject::{ProjectedView, Warp};
+    use std::rc::Rc;
+
+    // All three probes are inside one tile. Its parent has half the
+    // resolution on the ground, including where both use linear filtering.
+    let view = ProjectedView::fit(&ml2d_projection::test_crs::geographic(), [40., 19., 60., 39.], 128, 1., 0);
+    let (warp, _) = Warp::for_camera(&view, None, 55.).unwrap();
+    let texture = || Rc::new(Texture::from_premultiplied(512, 512, vec![[255; 4]; 512 * 512], true));
+    let tile = TileId { z: 1, x: 1, y: 0 };
+    let child = texture();
+    let fade = ParentFade { tex: texture(), parent_id: tile.parent_at(0), t: 0.5 };
+    let mut bytes = Vec::new();
+    let mut params = RasterParams::default_paint();
+    params.mag = Filter::Nearest;
+    let (pictures, clips) =
+        params.projected_tiles(&warp, &[(tile, &child)], &[(tile, fade)].into_iter().collect(), &mut bytes);
+    let at = |y: usize| {
+        let i = (y * 128 + 64) * 8;
+        let id = u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize - 1;
+        let [left, top, right, bottom] = clips[id];
+        assert!((left..right).contains(&64) && (top..bottom).contains(&y));
+        let p = &pictures[id];
+        let under = p.under.as_ref().unwrap();
+        assert_eq!(under.place, [0.5, 0.5, 0., 0.5]);
+        let (Pixels::Image(_, level), Pixels::Image(_, parent)) = (&p.pixels, &under.pixels) else { unreachable!() };
+        (*level, *parent, p.nearest, under.nearest)
+    };
+    assert_eq!(at(127), (0, 0, true, true));
+    assert_eq!(at(64), (0, 0, true, true));
+    let (child, parent, mag, parent_mag) = at(20);
+    assert!(child >= 1 && child == parent + 1 && !mag && !parent_mag);
+}
+
 #[test]
 fn direct_image_matches_scalar_sampling_across_odd_rows() {
     let view =

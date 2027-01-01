@@ -50,7 +50,7 @@ function styleText(): Promise<string> {
 
 /** Why a side that should use WebGPU draws on the CPU for now. */
 const gpuError: Partial<Record<Side, string>> = {};
-const engineOf = (side: Side) => activeEngine(state[side], state.globe, !!crs, !!navigator.gpu && !gpuError[side]);
+const engineOf = (side: Side) => activeEngine(state[side], state.globe, !!navigator.gpu && !gpuError[side]);
 const ms = (value: number) => value < 1000 ? `${value.toFixed(0)} ms` : `${(value / 1000).toFixed(1)} s`;
 function showReport(side: Side, { message, error, skipped, missing, loadedMs, frameMs }: Report) {
   const output = $('.stats', $(`#top-${side}`));
@@ -66,8 +66,8 @@ function showReport(side: Side, { message, error, skipped, missing, loadedMs, fr
   if (!parts.length) parts.push(message);
   if (skipped?.length) parts.push(' · Skipped ' + skipped.length + (skipped.length === 1 ? ' layer' : ' layers'));
   if (!error && state[side] === 'webgpu' && engineOf(side) !== 'webgpu') {
-    const reason = gpuError[side] ?? (navigator.gpu ? undefined : 'This browser does not support it');
-    parts.push(reason ? ` · WebGPU unavailable: ${reason}` : ' · CPU for this projection');
+    const reason = gpuError[side] ?? 'This browser does not support it';
+    parts.push(` · WebGPU unavailable: ${reason}`);
   }
   if (missing) parts.push(' · Some downloads failed, retrying');
   output.title = missing ?? skipped?.join('\n') ?? '';
@@ -249,8 +249,8 @@ function sync() {
     $(`#pane-${side}`).classList.toggle('globe', state.globe);
     $<HTMLSelectElement>('.engine', bar).value = engine;
     const gpu = $<HTMLOptionElement>('option[value=webgpu]', bar);
-    gpu.disabled = activeEngine('webgpu', state.globe, !!crs, !!navigator.gpu) !== 'webgpu';
-    gpu.textContent = !navigator.gpu ? 'WebGPU unavailable' : gpu.disabled ? 'WebGPU · Web Mercator only' : 'WebGPU · preview';
+    gpu.disabled = !navigator.gpu;
+    gpu.textContent = gpu.disabled ? 'WebGPU unavailable' : 'WebGPU · preview';
     $<HTMLOptionElement>('option[value=tiles]', bar).disabled = state.globe;
     bar.dataset.engine = engine;
     $('.side', bar).textContent = badge(side);
