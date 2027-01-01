@@ -41,6 +41,16 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Camera filters are evaluated at each placed symbol's anchor. A line
+    /// feature may produce several labels at different depths.
+    pub(crate) fn placement_filter(&self) -> Option<&ex::Expression> {
+        use ex::analysis::Dependencies as D;
+        if *self.layer_type() != ex::style::LayerType::Symbol {
+            return None;
+        }
+        self.filter().map(AsRef::as_ref).filter(|f| f.dependencies().intersects(D::PITCH | D::DISTANCE_FROM_CAMERA))
+    }
+
     pub(crate) fn prepare(
         index: usize,
         spec: ex::style::Layer,

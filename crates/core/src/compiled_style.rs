@@ -129,8 +129,9 @@ impl CompiledStyle {
                 map.retain(|_, v| v.is_string());
             }
             // A checked session can move the parsed source straight into its index.
+            let height = crate::geojson::HeightMode::read(&src);
             let parsed = if checked { edits::check_source(&id, src)? } else { VmSource::from_json(src) };
-            let (source, promote) = CompiledSource::from_source(parsed, identity_proj, script_check);
+            let (source, promote) = CompiledSource::from_source_height(parsed, identity_proj, script_check, height);
             if let Some(promote) = promote {
                 promote_ids.insert(id.clone(), promote);
             }

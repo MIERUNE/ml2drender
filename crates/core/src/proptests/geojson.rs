@@ -17,6 +17,7 @@ pub(super) fn index(data: &serde_json::Value) -> GeoJsonIndex {
             promote_id: None,
             layer_promote_id: None,
             line_metrics: false,
+            height_mode: Default::default(),
             cluster: None,
             identity: false,
         },

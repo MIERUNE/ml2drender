@@ -184,7 +184,7 @@ impl FeatureIndex {
             .layers
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.info.kind == "fill-extrusion")
+            .filter(|(_, l)| !l.buildings.is_empty())
             .filter_map(|(i, l)| l.front_building(bounds).map(|(record, z)| (i, record, z)))
             .min_by(|a, b| a.2.total_cmp(&b.2))?;
         if ground.is_some_and(|d| d < z) {

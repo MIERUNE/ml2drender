@@ -288,7 +288,11 @@ impl Renderer {
     /// The URL of a tile, recorded for `provide()`.
     fn request_tile(&self, id: &str, tj: &TileJson, t: TileId) -> String {
         let hidpi = tj.uses_ratio && self.view.pixel_ratio > 1.0;
-        let url = tile::tile_url(&tj.tiles, t, tj.tms, hidpi);
+        let url = if self.transform.identity {
+            tile::tile_url_in(&tj.tiles, t, tj.tms, hidpi, true)
+        } else {
+            tile::tile_url(&tj.tiles, t, tj.tms, hidpi)
+        };
         let mut requested = self.requested.borrow_mut();
         let targets = requested.entry(url.clone()).or_default();
         if !targets.iter().any(|(s, u, dense)| s == id && *u == t && *dense == hidpi) {

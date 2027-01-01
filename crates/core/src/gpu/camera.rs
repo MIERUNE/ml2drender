@@ -376,6 +376,52 @@ impl<'a> Camera<'a> {
         Self { far, ..self }
     }
 
+    pub(super) fn ground_steps(&self, a: Point, b: Point) -> usize {
+        let Some(g) = self.grid else { return 1 };
+        let cells = |i: usize| (b[i] - a[i]).abs() / (self.t.world_size * g.step[i]);
+        ((cells(0).max(cells(1)) * 2.).ceil() as usize).clamp(1, 512)
+    }
+
+    /// World CSS pixels and absolute meters -> eye x, y and forward distance,
+    /// all in device pixels. Leave perspective division until after clipping.
+    fn eye(&self, [x, y, h]: Point) -> Option<Point> {
+        let [u, v] = self.t.world_to_screen([x, y]);
+        let z = self.elevation(h);
+        let dy = v - self.middle[1];
+        let point = [u - self.middle[0], dy * self.cos - z * self.sin, self.focal - dy * self.sin - z * self.cos];
+        point.iter().all(|v| v.is_finite()).then_some(point)
+    }
+
+    /// Clip before perspective division, including when one end is behind the camera.
+    pub(super) fn line_segment(&self, ends: [Point; 2], relative: bool) -> Option<[Point; 2]> {
+        let [a, b] = ends.map(|[x, y, height]| {
+            let ground = if relative {
+                self.grid.map_or(0., |g| self.sample(g, [x / self.t.world_size, y / self.t.world_size]))
+            } else {
+                0.
+            };
+            self.eye([x, y, height + ground])
+        });
+        let mut camera = [a?, b?];
+        let near = self.focal * 0.01;
+        if camera.iter().all(|p| p[2] < near) {
+            return None;
+        }
+        for i in 0..2 {
+            let a = camera[i];
+            if a[2] < near {
+                let b = camera[1 - i];
+                let t = (near - a[2]) / (b[2] - a[2]);
+                camera[i] = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), near];
+            }
+        }
+        Some(camera.map(|[x, y, w]| {
+            let scale = self.focal / w;
+            // Bias prevents a line at ground level disappearing into its own terrain.
+            [self.center[0] + x * scale, self.center[1] + y * scale, (1. - 0.01 * scale - 2e-7).max(0.)]
+        }))
+    }
+
     fn sample(&self, near: &HeightField, xy: [f64; 2]) -> f64 {
         self.far.map(|(far, _)| far).filter(|far| !near.covers(xy) && far.covers(xy)).unwrap_or(near).sample(xy)
     }
@@ -870,6 +916,16 @@ impl Tilt {
         bounds.map(|v| f64::from(v as f32))
     }
 
+    /// Near-plane clipping keeps the barycentric coordinates of the original
+    /// triangle so newly introduced vertices also interpolate their colors.
+    pub(super) fn shaded(&self, points: [[f32; 3]; 3], mut emit: impl FnMut([f32; 3], [f64; 3])) {
+        let camera = std::array::from_fn(|i| {
+            let [x, y, w] = self.transform(points[i].map(f64::from));
+            [x, y, w, f64::from(i == 0), f64::from(i == 1)]
+        });
+        project(camera, self.center, self.drape.0[2], false, |p, v| emit(p, [v[3], v[4], 1. - v[3] - v[4]]));
+    }
+
     pub(crate) fn clip(&self, points: [[f32; 3]; 3], mut emit: impl FnMut([f32; 3])) {
         let camera = points.map(|p| {
             let [x, y, w] = self.transform(p.map(f64::from));
@@ -880,8 +936,18 @@ impl Tilt {
 }
 
 fn emit_clipped(camera: [[f64; 4]; 3], center: [f64; 2], focal: f64, tiled: bool, mut emit: impl FnMut([f32; 3], f64)) {
+    project(camera, center, focal, tiled, |p, v| emit(p, v[3]));
+}
+
+fn project<const N: usize>(
+    camera: [[f64; N]; 3],
+    center: [f64; 2],
+    focal: f64,
+    tiled: bool,
+    mut emit: impl FnMut([f32; 3], [f64; N]),
+) {
     let near = focal * 0.01;
-    let mut clipped = [[0.; 4]; 4];
+    let mut clipped = [[0.; N]; 4];
     let mut count = 0;
     let mut last = camera[2];
     for p in camera {
@@ -898,7 +964,8 @@ fn emit_clipped(camera: [[f64; 4]; 3], center: [f64; 2], focal: f64, tiled: bool
     }
     for i in 2..count {
         let tri = [clipped[0], clipped[i - 1], clipped[i]];
-        let screen = tri.map(|[x, y, w, _]| {
+        let screen = tri.map(|v| {
+            let [x, y, w] = [v[0], v[1], v[2]];
             let (s, depth) = if tiled { (1., 1. - w / 100_000.) } else { (focal / w, 1. - near / w) };
             [(x * s + center[0]) as f32, (y * s + center[1]) as f32, depth.clamp(0., 1.) as f32]
         });
@@ -906,7 +973,7 @@ fn emit_clipped(camera: [[f64; 4]; 3], center: [f64; 2], focal: f64, tiled: bool
             continue;
         }
         for (vertex, p) in screen.into_iter().zip(tri) {
-            emit(vertex, p[3]);
+            emit(vertex, p);
         }
     }
 }
