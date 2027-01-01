@@ -95,7 +95,7 @@ The two triangles in each cell and the elevation sampler share the same diagonal
 
 ### Ground fills and roads
 
-For scenes with a height grid, use a solid background first, then ground layers (`fill`, `line`, `raster`, `hillshade`, `color-relief` and `heatmap`), then `fill-extrusion` layers. Check `executor.skipped` for unsupported combinations after presentation.
+For scenes with a height grid, use ground layers (`background`, `fill`, `line`, `raster`, `hillshade`, `color-relief` and `heatmap`) first, then `fill-extrusion` layers. Check `executor.skipped` for unsupported combinations after presentation.
 
 Labels, icons and circles stand on the terrain and face the viewer, unless `text-pitch-alignment`, `icon-pitch-alignment` or `circle-pitch-alignment` is `map`. They are as large as the distance to their point makes them, as on [a tilted flat map](#tilted-flat-map), and draw in the order of the style, also over buildings. What lies on the ground stays below them all, wherever its layer is, and hits list it last. A mark hides as a whole when the ground covers the place 3 CSS pixels above its point. A hidden label leaves its room to others and fades like any label that finds no place, and hits leave hidden marks out. Buildings hide marks [only if asked](#labels-and-circles-behind-buildings), which is the same without terrain.
 

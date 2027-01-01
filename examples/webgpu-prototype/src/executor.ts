@@ -2079,6 +2079,7 @@ export class Executor {
         // Shade the closest sample in one pass. Transparent planes and
         // buildings still need the depth prepass to avoid blending twice.
         const grid = (draws[i]!.grid || draws[i]!.bent) && opaque(draws[i]!);
+        if (terrain && this.#ground) scene.setBindGroup(1, this.#ground.bind);
         if (!haveRoofs && !grid) {
           if (terrain) draws.forEach((d, j) => { if (d.kind === 'terrain') draw(j, this.#terrainPipeline(samples, 'depth', false), 0); });
           else {
@@ -2092,7 +2093,6 @@ export class Executor {
         const ground = !terrain ? undefined : draws[i]!.bent ? this.#bentPipeline(samples, how, false) : this.#terrainPipeline(samples, how, !!this.#ground);
         if (!terrain) scene.setStencilReference(2);
         else if (!grid) scene.setStencilReference(1);
-        if (terrain && this.#ground) scene.setBindGroup(1, this.#ground.bind);
         for (; i < end; i = next(i + 1)) draw(i, ground);
       }
       scene.end();

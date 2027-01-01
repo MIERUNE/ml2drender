@@ -752,8 +752,7 @@ const tests = {
     const doc = (mode: string, terrain: boolean, world: boolean) => ({ version: 8, ...(terrain && { terrain: { source: 'hills', exaggeration: 1e-9 } }),
       sources: { hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }),
         shapes: { type: 'geojson', data: { type: 'FeatureCollection', features: mode === 'line' ? world ? parallels : roads : world ? boxes : fields } } },
-      // Terrain that shows whole worlds from the side has no background yet.
-      layers: [...(world ? [] : [{ id: 'sky', type: 'background', paint: { 'background-color': '#f4f0e0' } }]),
+      layers: [{ id: 'sky', type: 'background', paint: { 'background-color': '#f4f0e0' } },
         { id: 'heat', type: 'heatmap', source: 'shapes', layout: { 'heatmap-geometry-mode': mode }, paint: { 'heatmap-radius': world ? 25 : 60, 'heatmap-weight': 0.6 } }] });
     const out = [];
     for (const world of [false, true]) for (const mode of ['line', 'polygon']) {
@@ -788,6 +787,41 @@ const tests = {
       }
       cores.forEach(core => core.free());
       executors.forEach(executor => executor.destroy());
+    }
+    return out;
+  },
+
+  /** Backgrounds of level terrain, next to those of the same map without terrain. */
+  async terrainBackgrounds(show = false) {
+    const pictures = labelStyle([]);
+    const land = { type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [[[-170, -60], [170, -60], [170, 60], [-170, 60], [-170, -60]]] } } };
+    const fill = { id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': '#40a060' } };
+    const bg = (paint: object, id = 'bg') => ({ id, type: 'background', paint });
+    const cases = { 'only land': [fill], solid: [bg({ 'background-color': '#f4f0e0' })], 'below land': [bg({ 'background-color': '#f4f0e0' }), fill],
+      translucent: [bg({ 'background-color': '#c04030', 'background-opacity': 0.5 })], pattern: [bg({ 'background-pattern': 'dot' })],
+      'above land': [bg({ 'background-color': '#f4f0e0' }), fill, bg({ 'background-color': '#2040c0', 'background-opacity': 0.4 }, 'tint')] };
+    const cameras = [{ center: [20, 10] as Point, zoom: 1, pitch: 60 }, { center: [20, 10] as Point, zoom: 2, pitch: 60, bearing: 40 }, { center: [20, 70] as Point, zoom: 2, pitch: 0 }, { center: [20, 58] as Point, zoom: 5, pitch: 50, bearing: 200, pixelRatio: 2 }];
+    const out = [];
+    for (const projection of ['mercator', 'vertical-perspective']) for (const [name, layers] of Object.entries(cases)) for (const [nth, camera] of cameras.entries()) {
+      const full = { ...view(), pixelRatio: 1, ...camera }, size = 512 * full.pixelRatio;
+      const shots = await Promise.all([1e-9, 0].map(async exaggeration => {
+        const core = new Core(wasm, { ...pictures, projection: { type: projection }, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
+          sources: { hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }), land }, layers }, full);
+        const executor = await gpu();
+        executor.change(core, () => core.supply().provide(answer(NONE)));
+        const pixels = await executor.pixels(), skipped = JSON.stringify(executor.skipped);
+        core.free();
+        executor.destroy();
+        return { pixels, skipped };
+      }));
+      const [got, right] = shots as [typeof shots[0], typeof shots[0]];
+      let far = 0, shown = 0;
+      for (let k = 0; k < got.pixels.length; k += 4) {
+        far += +[0, 1, 2, 3].some(c => Math.abs(got.pixels[k + c]! - right.pixels[k + c]!) > 24);
+        shown += +(right.pixels[k + 3]! > 0);
+      }
+      out.push({ projection, name, nth, far: far / size / size, shown: shown / size / size, skipped: got.skipped,
+        images: show ? [got, right].map(({ pixels }) => url(pixels, size)) : [] });
     }
     return out;
   },
