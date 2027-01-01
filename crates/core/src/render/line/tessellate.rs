@@ -313,7 +313,11 @@ impl Builder {
         self.scaled_distance = 0.0;
         self.total_distance = 0.0;
         if let Some(c) = self.clip {
-            self.clips.push(c);
+            // The current 1-based ramp index is clips.len(). Consecutive paths
+            // often cover the same [0, 1] interval and can share the last row.
+            if self.clips.last() != Some(&c) {
+                self.clips.push(c);
+            }
             self.total_distance = vertices.windows(2).map(|w| dist(w[0], w[1])).sum();
             self.update_scaled_distance();
             self.max_line_length = self.max_line_length.max(self.total_distance);
