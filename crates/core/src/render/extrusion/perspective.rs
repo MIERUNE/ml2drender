@@ -1031,9 +1031,7 @@ pub(super) fn draw(
                     }
                     let normal = [dy / length * turn, -dx / length * turn];
                     let facing = light.facing([normal[0] as f32, normal[1] as f32, 0.]);
-                    // GL JS darkens no walls that run straight north, by their encoded normal.
-                    let graded = gradient && ring[i][0] != ring[j][0];
-                    let [from, to] = if graded { [low, high] } else { [1.; 2] };
+                    let [from, to] = if gradient { [low, high] } else { [1.; 2] };
                     let [from, to] = [from, to].map(|v| light.surface(building.wall, facing, v, 0.));
                     let flat = (from == to).then(|| round(from));
                     // How much of the light remains with a shadow and near the ground.

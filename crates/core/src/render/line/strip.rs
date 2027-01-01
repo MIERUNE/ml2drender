@@ -3,13 +3,14 @@
 use super::atlas::{Dash, Gradient};
 use super::solid::{SolidStrip, solid_line_mask};
 use super::style::{LinePaint, LineStyle};
-use super::tessellate::{EXTRUDE_SCALE, LineSlice, P, Vertex, offset_distances_into};
+use super::tessellate::{EXTRUDE_SCALE, LineSlice, P, Vertex, mag, offset_distances_into, sub};
 use super::tile::LineTile;
 use super::warped::edge_anchored_into;
 use crate::render::line_segment::Blender;
 use crate::render::raster::{self, Mask, Rgba, Target};
 use crate::render::{
     BENT_MIN, BucketFeature, EXTENT, RotationGrid, SMOOTH_BUFFER, bent, coordinates, outside_clip_padded, pattern,
+    tilted,
 };
 #[cfg(simd)]
 use crate::render::{v128::*, x4};
@@ -22,6 +23,8 @@ pub(super) struct VertexScratch {
     screen: Vec<P>,
     /// Tile x of each vertex once extruded, for tiles cut at the antimeridian.
     extruded_x: Vec<f32>,
+    /// The vertices of a view from a tilted camera.
+    tilted: Vec<TiltedVertex>,
     // Tile position, projected position and distance along the projected line in device pixels.
     pub(super) points: Vec<(P, P, f64)>,
     starts: Vec<usize>,
@@ -89,6 +92,17 @@ pub(super) fn shifted_point(c: P, [ox, oy]: P, (sin, cos): (f64, f64), [tx, ty]:
     [c[0] + (ox * cos - oy * sin + tx) * dpr, c[1] + (ox * sin + oy * cos + ty) * dpr]
 }
 
+/// A vertex of a strip that gets closer to the camera along its way.
+#[derive(Clone, Copy)]
+struct TiltedVertex {
+    /// In front of the division by w.
+    clip: [f64; 3],
+    /// Positive in front of the horizon and in front of the camera.
+    inside: [f64; 2],
+    /// How many times longer the stroke is on the map than on the screen (`v_gamma_scale`).
+    squeeze: f64,
+}
+
 /// The stroke of a feature, in pixels from its centre line.
 pub(super) struct Stroke {
     pub(super) offset: f64,
@@ -122,10 +136,16 @@ impl Stroke {
     /// How far a vertex is from the centre line.
     #[inline(always)]
     fn extrude(&self, v: &Vertex) -> P {
-        let normal_y = if v.up() { 1.0 } else { -1.0 };
+        let [nx, ny] = self.shift(v);
         let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
-        let [nx, ny] = v.offset.map(|o| o as f64 / EXTRUDE_SCALE);
-        [self.offset * nx * normal_y + self.outset * ex, self.offset * ny * normal_y + self.outset * ey]
+        [nx + self.outset * ex, ny + self.outset * ey]
+    }
+
+    /// How far the middle of the stroke is from the centre line at a vertex.
+    #[inline(always)]
+    fn shift(&self, v: &Vertex) -> P {
+        let normal_y = if v.up() { 1.0 } else { -1.0 };
+        v.offset.map(|o| self.offset * (o as f64 / EXTRUDE_SCALE) * normal_y)
     }
 }
 
@@ -497,22 +517,19 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let scratch = &*scratch;
         // A part far along a `lineMetrics` line leaves too few bits of f32 for the position in a repeat.
         let repeats = if b.vertices.is_empty() { 0.0 } else { (b.linesofar(0) * texture.scale_x).floor() };
-        self.fill(
-            target,
-            &stroke,
-            &paint,
-            &texture,
-            b,
-            |i| {
-                let x = if has_along {
-                    scratch.along[scratch.point_of[i] as usize]
-                } else {
-                    b.linesofar(i) * texture.scale_x - repeats
-                };
-                (x - if has_dash_shift { scratch.dash_shift[i] } else { 0.0 }) as f32
-            },
-            scratch,
-        );
+        let texture_x = |i: usize| {
+            let x = if has_along {
+                scratch.along[scratch.point_of[i] as usize]
+            } else {
+                b.linesofar(i) * texture.scale_x - repeats
+            };
+            (x - if has_dash_shift { scratch.dash_shift[i] } else { 0.0 }) as f32
+        };
+        if scratch.tilted.is_empty() {
+            self.fill(target, &stroke, &paint, &texture, b, texture_x, scratch);
+        } else {
+            self.fill_tilted(target, &stroke, &paint, &texture, b, texture_x, scratch);
+        }
     }
 
     // Both backends need the same extruded vertices, discontinuities and dash phase.
@@ -525,6 +542,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         texture: &Texture,
     ) -> Option<(bool, bool)> {
         let LineStyle { ctx, dpr, .. } = *self.style;
+        scratch.tilted.clear();
         let projected = warped.is_some();
         let all_near = projected && self.tile.smooth && b.vertices.iter().all(|v| near_tile(v.pos));
         match (warped, self.globe) {
@@ -532,7 +550,9 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                 self.project_warped(stroke, b, rotations, crs, texture.scale_x != 0.0, all_near, scratch)
             }
             (None, Some(warp)) => {
-                if !self.project_globe(stroke, b, warp, scratch) {
+                if warp.tilt().is_some() {
+                    self.project_tilted(stroke, b, warp, scratch);
+                } else if !self.project_globe(stroke, b, warp, scratch) {
                     return None;
                 }
             }
@@ -732,6 +752,45 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         true
     }
 
+    /// The same for a tilted camera, which may have a part of a triangle behind it.
+    fn project_tilted(&self, stroke: &Stroke, b: LineSlice<'_>, warp: &Warp, scratch: &mut VertexScratch) {
+        let VertexScratch { screen, extruded_x, tilted, .. } = scratch;
+        let ctx = self.style.ctx;
+        let tr = self.tile.tr;
+        let clip_x = self.world_x.is_some();
+        let ws = ctx.transform.world_size;
+        let tile_px = ctx.tile_px(&self.tile.tf.tile);
+        let flat = warp.globeness() == 0.0;
+        // The vertices on both sides of a line have the same middle.
+        let mut last = None;
+        extruded_x.clear();
+        screen.clear();
+        for v in b.vertices {
+            let w = (self.to_world)(v.pos);
+            let adj = if flat { 1.0 } else { warp.globe_pitched_correction([0.5, (w[1] / ws).clamp(0.0, 1.0)]) };
+            let at = |[x, y]: P| {
+                let p = [(w[0] + x * adj + tr[0]) / ws, (w[1] + y * adj + tr[1]) / ws];
+                warp.globe_clip_at(p).unwrap_or(([0.0, 0.0, 1.0], [-1.0; 2]))
+            };
+            let (to, from) = (stroke.extrude(v), stroke.shift(v));
+            let (clip, inside) = at(to);
+            let middle = match last {
+                Some((pos, offset, middle)) if (pos, offset) == (v.pos, from) => middle,
+                _ => at(from).0,
+            };
+            last = Some((v.pos, from, middle));
+            // The square root of the squares: `hypot` takes a software `fma` in WebAssembly.
+            let long = mag(sub(to, from));
+            let seen = mag([clip[0] - middle[0], clip[1] - middle[1]]) / clip[2];
+            let squeeze = if long > 0.0 && seen > 0.0 { long / seen } else { 1.0 };
+            tilted.push(TiltedVertex { clip, inside, squeeze });
+            screen.push(if inside.iter().all(|&d| d > 0.0) { warp.globe_clip_to_screen(clip) } else { [f64::NAN; 2] });
+            if clip_x {
+                extruded_x.push((v.pos[0] + (to[0] * adj + tr[0]) * EXTENT / tile_px) as f32);
+            }
+        }
+    }
+
     /// Other projections: project the centre line and extrude it on the screen.
     #[allow(clippy::too_many_arguments)]
     fn project_warped(
@@ -843,6 +902,63 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                 };
                 screen.push(shifted_point(c, stroke.extrude(v), turn, translation, dpr));
             }
+        }
+    }
+
+    /// `fill` for a tilted camera: what is behind it or past the horizon is cut off, and what varies along a
+    /// triangle does so on the map, not on the screen.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_tilted(
+        &self,
+        target: &mut Target,
+        stroke: &Stroke,
+        paint: &LinePaint,
+        texture: &Texture,
+        b: LineSlice<'_>,
+        texture_x: impl Fn(usize) -> f32,
+        VertexScratch { extruded_x, tilted, .. }: &VertexScratch,
+    ) {
+        let Some(warp) = self.globe else { return };
+        let gradient = self.gradient.as_ref();
+        let Texture { pattern, dash, .. } = *texture;
+        let (c, opacity) = (paint.c, paint.opacity as f32);
+        let (outset, inset, blur) = (stroke.outset as f32, stroke.inset as f32, stroke.blur as f32);
+        for t in b.triangles() {
+            let corners = t.map(|i| {
+                let v = &b.vertices[i];
+                let TiltedVertex { clip, inside, squeeze } = tilted[i];
+                let (round, up) = (if v.round() { 1.0 } else { 0.0 }, if v.up() { 1.0 } else { -1.0 });
+                let [phase, progress, x] =
+                    [texture_x(i), b.gradient(i).0, extruded_x.get(i).copied().unwrap_or(0.0)].map(f64::from);
+                tilted::Corner { clip, inside, vary: [round, up, phase, progress, squeeze, x] }
+            });
+            // Leave out what is past the antimeridian. `cut` is set if the triangle crosses it.
+            let xs = corners.map(|c| c.vary[5] as f32);
+            let mut cut = None;
+            if let Some([lo, hi]) = self.world_x {
+                if xs.iter().all(|&x| x < lo) || xs.iter().all(|&x| x > hi) {
+                    continue;
+                }
+                cut = xs.iter().any(|x| !(lo..=hi).contains(x)).then_some([lo, hi]);
+            }
+            // All three vertices of a triangle share the split row.
+            let split = b.gradient(t[0]).1 as usize;
+            let shader = Fragment { outset, inset, blur, c, opacity, pattern, dash, gradient, split };
+            tilted::clip(&corners, |tri| {
+                let screen = tri.map(|c| warp.globe_clip_to_screen(c.clip));
+                #[cfg(feature = "render-tests")]
+                if target.counting_fragments() {
+                    target.count_triangle(self.tile.tf.mask, screen);
+                    return;
+                }
+                let vary = tri.map(|c| {
+                    let scale = 1.0 / c.clip[2];
+                    let [round, up, phase, progress, squeeze, x] = c.vary;
+                    [round * scale, up * scale, phase * scale, progress * scale, squeeze * scale, x * scale, scale]
+                        .map(|v| v as f32)
+                });
+                shader.triangle_in_perspective(target, (self.tile.tf.mask, self.solid_mask), screen, vary, cut);
+            });
         }
     }
 
@@ -995,20 +1111,60 @@ impl Fragment<'_> {
     fn triangle(&self, target: &mut Target, mask: Option<&Mask>, tri: [P; 3], vary: [[f32; 4]; 3]) {
         let mut shade = |v: &[f32; 4]| self.shade(v);
         #[cfg(simd)]
-        if self.pattern.is_some() || self.gradient.is_some() || self.dash.is_some() {
-            // Short cap and join triangles rarely have a full group of four pixels.
-            let [a, b, c] = tri.map(|p| p[0]);
-            if a.max(b).max(c) - a.min(b).min(c) >= 4.0 {
-                x4::triangle(target, mask, tri, vary, &mut shade, &mut |v, k| self.shade4(v, k));
-                return;
-            }
+        if (self.pattern.is_some() || self.gradient.is_some() || self.dash.is_some()) && Self::is_wide(tri) {
+            x4::triangle(target, mask, tri, vary, &mut shade, &mut |v, k| self.shade4(v, k));
+            return;
         }
         raster::triangle(target, mask, tri, vary, &mut shade);
     }
 
+    /// The same for a tilted camera. The last of the values is 1 / w, and the others are multiplied by it:
+    /// those of `triangle`, how much softer the edge is, and the tile x, which `cut` limits.
+    fn triangle_in_perspective(
+        &self,
+        target: &mut Target,
+        (mask, solid_mask): (&Mask, Option<&Mask>),
+        tri: [P; 3],
+        vary: [[f32; 7]; 3],
+        cut: Option<[f32; 2]>,
+    ) {
+        let mut shade = |&[round, up, phase, progress, squeeze, x, scale]: &[f32; 7]| {
+            if cut.is_some_and(|[lo, hi]| !(lo..=hi).contains(&(x / scale))) {
+                return None;
+            }
+            let [round, up, phase, progress, squeeze] = [round, up, phase, progress, squeeze].map(|v| v / scale);
+            self.shade_soft(&[round, up, phase, progress], self.blur * squeeze)
+        };
+        #[cfg(simd)]
+        if cut.is_none() && Self::is_wide(tri) {
+            let blur = self.blur;
+            x4::triangle(target, solid_mask, tri, vary, &mut shade, &mut |v, k| {
+                let &[round, up, phase, progress, squeeze, _, scale] = v;
+                let [round, up, phase, progress, squeeze] =
+                    [round, up, phase, progress, squeeze].map(|v| f32x4_div(v, scale));
+                self.shade4_soft(&[round, up, phase, progress], f32x4_mul(f32x4_splat(blur), squeeze), k)
+            });
+            return;
+        }
+        let mask = if cut.is_some() { Some(mask) } else { solid_mask };
+        raster::triangle(target, mask, tri, vary, &mut shade);
+    }
+
+    /// Short cap and join triangles rarely have a full group of four pixels.
+    #[cfg(simd)]
+    fn is_wide(tri: [P; 3]) -> bool {
+        let [a, b, c] = tri.map(|p| p[0]);
+        a.max(b).max(c) - a.min(b).min(c) >= 4.0
+    }
+
     #[inline]
-    fn shade(&self, &[round, up, phase, progress]: &[f32; 4]) -> Option<Rgba> {
-        let mut alpha = edge_alpha(round, up, self.outset, self.inset, self.blur);
+    fn shade(&self, v: &[f32; 4]) -> Option<Rgba> {
+        self.shade_soft(v, self.blur)
+    }
+
+    #[inline]
+    fn shade_soft(&self, &[round, up, phase, progress]: &[f32; 4], blur: f32) -> Option<Rgba> {
+        let mut alpha = edge_alpha(round, up, self.outset, self.inset, blur);
         if alpha <= 0.0 {
             return None;
         }
@@ -1030,12 +1186,18 @@ impl Fragment<'_> {
 
     #[cfg(simd)]
     #[inline]
-    fn shade4(&self, &[round, up, phase, progress]: &[v128; 4], k: &x4::K) -> x4::Shaded {
+    fn shade4(&self, v: &[v128; 4], k: &x4::K) -> x4::Shaded {
+        self.shade4_soft(v, f32x4_splat(self.blur), k)
+    }
+
+    #[cfg(simd)]
+    #[inline]
+    fn shade4_soft(&self, &[round, up, phase, progress]: &[v128; 4], blur: v128, k: &x4::K) -> x4::Shaded {
         let skip = x4::Shaded { draw: k.zero, c: [k.zero; 4], uniform: None };
         let outset = f32x4_splat(self.outset);
         let d = f32x4_mul(f32x4_sqrt(f32x4_add(f32x4_mul(round, round), f32x4_mul(up, up))), outset);
-        let edge = x4::min(f32x4_sub(d, f32x4_splat(self.inset - self.blur)), f32x4_sub(outset, d));
-        let mut alpha = f32x4_clamp01(f32x4_div(edge, f32x4_splat(self.blur)), k.zero, k.one);
+        let edge = x4::min(f32x4_sub(d, f32x4_sub(f32x4_splat(self.inset), blur)), f32x4_sub(outset, d));
+        let mut alpha = f32x4_clamp01(f32x4_div(edge, blur), k.zero, k.one);
         if let Some((dash, gamma)) = self.dash {
             let sdf = dash.sample4(phase, up, k);
             let coverage = x4::Smoothstep::new(0.5 - gamma, 0.5 + gamma).eval(sdf, k);

@@ -40,7 +40,7 @@ use warped::edge_anchored;
 
 use super::coordinates::TilePoints;
 use super::raster::Target;
-use super::{BucketFeature, BucketKey, Ctx, EXTENT, Subset, TileFeatures, num, subset_in_tile};
+use super::{BucketFeature, BucketKey, Ctx, EXTENT, Subset, TileFeatures, num, subset_in_tile, tilted};
 use crate::expression::{
     Value,
     style::{Layout, Paint},
@@ -580,7 +580,7 @@ impl<'a> CapturePaths<'a> {
             }));
             return;
         }
-        out.push(path.map(|(p, delta)| {
+        let place = |(p, delta): (P, P)| {
             let w = to_world(p);
             let shift = if let Some(warp) = globe
                 && delta != [0., 0.]
@@ -590,10 +590,28 @@ impl<'a> CapturePaths<'a> {
             } else {
                 add(tr, delta)
             };
-            if !inside(p, shift[0]) {
-                return None;
-            }
-            transform.on_map(add(w, shift))
+            inside(p, shift[0]).then(|| add(w, shift))
+        };
+        let Some(warp) = globe.filter(|warp| warp.tilt().is_some()) else {
+            out.push(path.map(|p| transform.on_map(place(p)?)));
+            return;
+        };
+        // A segment that goes on behind a tilted camera or the horizon shows up to there.
+        let mut last: Option<tilted::Corner<0>> = None;
+        out.push(path.flat_map(|p| {
+            let world = place(p);
+            let corner = world.and_then(|w| {
+                let (clip, inside) = warp.globe_clip_at(mult(w, 1. / transform.world_size))?;
+                Some(tilted::Corner { clip, inside, vary: [] })
+            });
+            let end = last.zip(corner).and_then(|(a, b)| match (a.shows(), b.shows()) {
+                (true, false) => a.last_shown(&b),
+                (false, true) => b.last_shown(&a),
+                _ => None,
+            });
+            last = corner;
+            let end = end.map(|c| Some(warp.globe_clip_to_screen(c.clip)));
+            end.into_iter().chain([world.and_then(|w| transform.on_map(w))])
         }));
     }
 

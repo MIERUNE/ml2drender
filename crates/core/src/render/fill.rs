@@ -10,6 +10,7 @@ use super::{
 mod build;
 #[cfg(feature = "cpu-extrusion")]
 mod buildings;
+mod cap;
 mod cpu;
 #[cfg(all(test, feature = "cpu-extrusion"))]
 pub(super) use buildings::ROOF_HEIGHTS;
@@ -562,7 +563,6 @@ struct FillScratch {
     earcut_holes: Vec<u32>,
     earcut_indices: Vec<u32>,
     checked: CheckedEdges,
-    pole_screen: Vec<Option<[f64; 2]>>,
     pole_edges: Vec<(usize, usize, bool)>,
     vary: Vec<[f32; 2]>,
 }

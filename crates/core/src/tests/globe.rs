@@ -697,3 +697,134 @@ fn hits_of_fills_in_transition_are_where_the_ground_is() {
     // Masks of tiles have small gaps near a pole.
     assert!(wrong.len() <= 5, "{wrong:?}");
 }
+
+/// A view of a tilted camera, and the features found at each pixel that has one.
+fn draw_tilted(style: &serde_json::Value, view: View, pitch: f64) -> (Vec<[u8; 4]>, crate::FeatureIndex) {
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    assert!(r.set_pitch(pitch));
+    r.enable_feature_queries();
+    assert!(r.needs().is_empty());
+    let pixels = r.render().unwrap().as_chunks::<4>().0.to_vec();
+    r.settle_hits();
+    let mut index = r.take_feature_index().unwrap();
+    index.complete();
+    (pixels, *index)
+}
+
+fn hits_at(index: &crate::FeatureIndex, x: usize, y: usize) -> Vec<serde_json::Value> {
+    let [x, y] = [x, y].map(|v| v as f64 + 0.5);
+    serde_json::from_str(&index.query_json(&serde_json::json!({"bounds": [x, y, x, y]}).to_string()).unwrap()).unwrap()
+}
+
+#[test]
+fn lines_that_go_on_behind_a_tilted_camera_show_up_to_it() {
+    // Both ends are far away, and the overzoomed tile has no point of the line in between.
+    let line = |coordinates| {
+        serde_json::json!({"type": "Feature", "properties": {},
+            "geometry": {"type": "LineString", "coordinates": coordinates}})
+    };
+    for (projection, bearing, paint) in [
+        ("mercator", 0., serde_json::json!({})),
+        ("mercator", 50., serde_json::json!({})),
+        ("mercator", -130., serde_json::json!({"line-gradient": ["step", ["line-progress"], "red", 2, "blue"]})),
+        ("vertical-perspective", 0., serde_json::json!({})),
+        ("vertical-perspective", 140., serde_json::json!({})),
+    ] {
+        let mut paint = paint;
+        paint["line-width"] = 12.into();
+        paint["line-color"] = "red".into();
+        let style = serde_json::json!({
+            "version": 8,
+            "projection": {"type": projection},
+            "sources": {"s": {"type": "geojson", "maxzoom": 14, "lineMetrics": true,
+                "data": line(serde_json::json!([[50.001, -1.], [50.001, 1.]]))}},
+            "layers": [{"id": "l", "type": "line", "source": "s", "paint": paint}],
+        });
+        let view = View {
+            center: [50.001, -0.0006],
+            zoom: 18.,
+            bearing,
+            width: 128,
+            height: 128,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let (pixels, index) = draw_tilted(&style, view, 60.);
+        // Through the middle and out of the view on both sides, without a gap.
+        let (sin, cos) = bearing.to_radians().sin_cos();
+        for step in -60..=60 {
+            // On the screen the map is half as high, and the line is straight.
+            let (dx, dy) = (-sin, -cos * 0.5);
+            let k = f64::from(step) / dx.abs().max(dy.abs());
+            let (x, y) = ((64. + k * dx) as usize, (64. + k * dy) as usize);
+            assert_eq!(pixels[y * 128 + x], [255, 0, 0, 255], "{projection} {bearing} {x} {y}");
+            assert_eq!(hits_at(&index, x, y).len(), 1, "{projection} {bearing} {x} {y}");
+        }
+    }
+}
+
+#[test]
+fn fills_reach_the_pole_next_to_a_tilted_camera() {
+    let sector = |i: usize| {
+        let [w, e] = [i, i + 1].map(|i| -180. + 22.5 * i as f64);
+        serde_json::json!({"type": "Feature", "properties": {"i": i, "c": if i.is_multiple_of(2) { "red" } else { "blue" }},
+            "geometry": {"type": "Polygon",
+                "coordinates": [[[w, 60.], [e, 60.], [e, 85.051129], [w, 85.051129], [w, 60.]]]}})
+    };
+    let style = serde_json::json!({
+        "version": 8,
+        "projection": {"type": "globe"},
+        "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection",
+            "features": (0..16).map(sector).collect::<Vec<_>>()}}},
+        "layers": [
+            {"id": "b", "type": "background", "paint": {"background-color": "lime"}},
+            {"id": "l", "type": "fill", "source": "s", "paint": {"fill-color": ["get", "c"], "fill-antialias": false}},
+        ],
+    });
+    // At 8 the edge of Mercator is far behind the camera.
+    for (lat, zoom, bearing, pitch) in
+        [(85., 3., 0., 60.), (89.9, 8., 0., 60.), (89.9, 8., 180., 60.), (89., 4., 40., 50.), (89., 4., 0., 0.)]
+    {
+        let view = View {
+            center: [30., lat],
+            zoom,
+            bearing,
+            width: 128,
+            height: 256,
+            pixel_ratio: 1.,
+            margin: 0,
+            tiled: false,
+        };
+        let warp = crate::reproject::Warp::new_tilted_globe(&view, 1., pitch).0;
+        let (pixels, index) = draw_tilted(&style, view, pitch);
+        let mut ground = Vec::new();
+        for y in 0..256 {
+            let mut row = Vec::new();
+            warp.fill_inner_world_row(y, &mut row);
+            ground.extend(row);
+        }
+        let (mut seen, mut wrong) = (0, 0);
+        for (i, px) in pixels.iter().enumerate() {
+            let (x, y) = (i % 128, i / 128);
+            let lng = ground[i][0];
+            if lng.is_nan() {
+                continue;
+            }
+            assert_ne!(*px, [0, 255, 0, 255], "{lat} {zoom} {bearing} {pitch}: {x} {y}");
+            // Away from the sides, which meet at the pole.
+            let along = lng.rem_euclid(1.) * 16.;
+            if !(0.1..0.9).contains(&along.fract()) {
+                continue;
+            }
+            seen += 1;
+            let sector = along as usize;
+            let color = if sector.is_multiple_of(2) { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            let found = i % 11 != 0
+                || hits_at(&index, x, y).iter().any(|hit| hit["properties"]["i"].as_f64() == Some(sector as f64));
+            wrong += usize::from(*px != color || !found);
+        }
+        assert!(seen > 10_000, "{seen}");
+        assert!(wrong < 30, "{wrong} at {lat} {zoom} {bearing} {pitch}");
+    }
+}

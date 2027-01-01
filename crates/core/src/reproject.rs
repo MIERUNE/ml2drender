@@ -485,19 +485,42 @@ impl Warp {
         self.proj.globe_rotate_clip(p[0] * 360.0 - 180.0, tile::mercator_lat(p[1]), ax, ay)
     }
 
+    /// The same for a longitude and latitude, which can be past the edge of Mercator, with the distances in
+    /// front of the horizon and in front of a tilted camera.
+    pub(crate) fn globe_clip(&self, [lng, lat]: [f64; 2]) -> Option<([f64; 3], [f64; 2])> {
+        self.proj.globe_rotate_clip_limits(lng, lat, 0.0, 0.0)
+    }
+
+    /// The same for Mercator `p` (world = 1).
+    pub(crate) fn globe_clip_at(&self, p: [f64; 2]) -> Option<([f64; 3], [f64; 2])> {
+        self.proj.flat_clip(p).or_else(|| self.globe_clip([p[0] * 360.0 - 180.0, tile::mercator_lat(p[1])]))
+    }
+
+    /// Whether Mercator `p` (world = 1) is too close to a tilted camera to show, or behind it.
+    pub(crate) fn behind_camera(&self, p: [f64; 2]) -> bool {
+        self.proj.behind_camera(p[0] * 360.0 - 180.0, tile::mercator_lat(p[1]))
+    }
+
+    /// How far in output pixels a short arc of a globe, in radians, rises above its chord.
+    pub(crate) fn globe_arc_height(&self, angle: f64) -> f64 {
+        self.globe_radius_px() * self.pixel_ratio * angle * angle / 8.0
+    }
+
+    /// Width and height in pixels, with the margin.
+    pub(crate) fn output_size(&self) -> [usize; 2] {
+        self.size
+    }
+
+    /// Whether fills go on from Mercator's edge to the north (`side` 1) or south (-1) pole of a globe:
+    /// it is in front of the horizon, even if it is behind a tilted camera.
+    pub(crate) fn has_pole(&self, side: f64) -> bool {
+        let pole = if side > 0.0 { self.north_pole } else { self.south_pole };
+        pole.is_some() || self.globeness > 0.98 && self.proj.behind_camera(self.proj.center()[0], side * 90.0)
+    }
+
     /// Convert clip-space `[x_clip, y_clip, w_clip]` from `globe_rotate_clip` to output device pixels.
     pub fn globe_clip_to_screen(&self, [xc, yc, wc]: [f64; 3]) -> [f64; 2] {
         self.crs_to_screen([xc / wc, yc / wc])
-    }
-
-    /// Screen device pixel of the north pole if visible on a globe.
-    pub fn north_pole(&self) -> Option<[f64; 2]> {
-        self.north_pole
-    }
-
-    /// Screen device pixel of the south pole if visible on a globe.
-    pub fn south_pole(&self) -> Option<[f64; 2]> {
-        self.south_pole
     }
 
     // The analytic projection also serves pointer and marker queries without
