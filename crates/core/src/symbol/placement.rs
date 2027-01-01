@@ -438,7 +438,7 @@ impl TileProjection {
         let quad = ctx
             .transform
             .warp()
-            .filter(|w| !w.is_globe() && w.world_range(tile).is_none())
+            .filter(|w| !w.perspective_marks() && w.world_range(tile).is_none())
             .and_then(|_| ctx.tile_screen_quad(tile));
         TileProjection {
             padding,
@@ -486,7 +486,7 @@ impl TileProjection {
     /// On a globe: `(dist_ratio, perspective_ratio, occluded, pitched_correction)` at tile point `p`.
     #[inline(always)]
     fn globe_perspective(&self, p: P) -> Option<(f64, f64, bool, f64)> {
-        let warp = self.transform.warp().filter(|w| w.is_globe())?;
+        let warp = self.transform.warp().filter(|w| w.perspective_marks())?;
         let w = self.world(p);
         let m = [w[0] / self.transform.world_size, w[1] / self.transform.world_size];
         let (dist_ratio, occluded, corr) = warp.globe_perspective_info(m);
@@ -911,7 +911,7 @@ fn can_skip_far(ctx: &Ctx, layers: &[LayerBuckets], plans: &[Plan], queries: &[V
         return false;
     }
     queries.is_empty()
-        && !ctx.transform.warp().is_some_and(|w| w.is_globe())
+        && !ctx.transform.warp().is_some_and(|w| w.perspective_marks())
         && layers.iter().zip(plans).all(|(l, plan)| {
             let follows_line = plan.as_ref().is_some_and(|(res, _)| res.placement == "line-center");
             !l.debug && !(follows_line && l.buckets.iter().any(|b| !b.instances.is_empty()))

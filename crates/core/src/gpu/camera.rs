@@ -398,7 +398,7 @@ pub(crate) struct Camera<'a> {
     center: [f64; 2],
     /// The middle of the picture of the ground, which has the same place in the world.
     middle: [f64; 2],
-    focus_z: f64,
+    pub(super) focus_z: f64,
     /// Output pixels per meter in the middle of the view.
     scale: f64,
     /// Meters around the world at the latitude of the middle of the view.

@@ -25,7 +25,7 @@ use crate::{
     retained::MAX_QUERY_DELTA,
     source::Data,
     style::Layer,
-    symbol::draw::gpu::{Ground as LabelGround, HeldLabels, Sheet, TileLabels, gpu_labels, lies_on_ground},
+    symbol::draw::gpu::{Ground as LabelGround, HeldLabels, Sheet, TileLabels, gpu_labels, has_symbol_pass},
     tile::{RenderTile, Transform},
     tile_resolution::FrameTiles,
 };
@@ -703,6 +703,18 @@ fn runs(n: usize, changed: impl Fn(usize) -> bool) -> Vec<std::ops::Range<usize>
 }
 
 impl Renderer {
+    fn has_terrain_marks(&self, ctx: &render::Ctx) -> bool {
+        let eval = self.eval_context(self.transform.zoom);
+        self.style.layers.iter().any(|layer| {
+            !layer.is_hidden(&eval)
+                && match layer.layer_type() {
+                    LayerType::Circle => !render::circle::gpu::on_ground(layer, ctx)[0],
+                    LayerType::Symbol => has_symbol_pass(layer, ctx, false),
+                    _ => false,
+                }
+        })
+    }
+
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
     /// render. A layer that it cannot draw is left out of both, and listed with the reason in the
     /// header's `skipped`.
@@ -1014,12 +1026,24 @@ impl Renderer {
             .with_far(meshes.far.as_ref().map(|(grid, skip)| (&**grid, *skip)));
         // The camera of labels and circles that stand on terrain. Those that lie on it are in the picture of the ground.
         let held = meshes.lifted.take();
+        let mut projected_ground = None;
         let relief = if let (Some(bent), Some(ActiveProjection::Globe { view, .. })) = (&bent, self.projection.active())
         {
             let fits = |warp: &Rc<Warp>| matches!(warp.relief(), Some(Relief::Globe(old)) if Arc::ptr_eq(old, bent));
             let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
             let new = || Warp::lifted(&View { zoom, ..*view }, pitch, Relief::Globe(Arc::clone(bent)));
             Some(held.filter(fits).unwrap_or_else(|| Rc::new(new())))
+        } else if let (Some(t), Some(grid)) = (&projected, &meshes.grid)
+            && !self.tiled()
+            && self.has_terrain_marks(&ctx)
+        {
+            let same = |r: &Relief| matches!(r, Relief::Flat(flat) if flat.is_of(t, pitch, grid, None));
+            held.filter(|warp| warp.relief().is_some_and(same)).or_else(|| {
+                // Share the projected triangles with the terrain upload and hit index.
+                let rows = projected_ground.insert(camera.ground_mesh(false));
+                let flat = relief::Flat::projected(t, pitch, grid, Some(rows))?;
+                Some(Rc::new(t.warp()?.with_relief(Relief::Flat(Box::new(flat)))))
+            })
         } else {
             let flat = globe.is_none() && projected.is_none() && !self.tiled() && !self.transform.identity;
             meshes.grid.as_ref().filter(|_| flat).and_then(|near| {
@@ -1085,7 +1109,7 @@ impl Renderer {
                     // Surface marks (`circle`, `symbol`) use the same depth-tested ground and
                     // inverse projection as roads, even when listed after a building.
                     LayerType::Circle if relief.is_some() && !render::circle::gpu::on_ground(layer, &ctx)[0] => {}
-                    LayerType::Symbol if relief.is_some() && !lies_on_ground(layer, &ctx) => {}
+                    LayerType::Symbol if relief.is_some() && !has_symbol_pass(layer, &ctx, true) => {}
                     _ if layer_traits.drawn && !layer_traits.surface => drape = Some(camera.drape()),
                     _ if layer_traits.clipped_to_tiles && !buildings => drape = Some(camera.drape()),
                     _ if layer_traits.clipped_to_tiles => _ = refused.insert(i, "ground layers above extrusions"),
@@ -1114,7 +1138,7 @@ impl Renderer {
                     idx.grid_terrain(grids, drape);
                 }
             } else {
-                let ground = camera.ground_mesh(drape.is_some());
+                let ground = projected_ground.unwrap_or_else(|| camera.ground_mesh(drape.is_some()));
                 if let Some(idx) = &mut index {
                     idx.terrain(&ground, drape);
                 }

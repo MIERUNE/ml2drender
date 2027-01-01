@@ -645,7 +645,9 @@ impl<'a> Ctx<'a> {
     #[cfg(feature = "gpu-prototype")]
     pub(crate) fn scale_at(&self, world: [f64; 2]) -> f64 {
         let t = self.transform;
-        t.warp().filter(|w| w.is_globe()).map_or(1., |w| w.globe_perspective_scale(world.map(|v| v / t.world_size)))
+        t.warp()
+            .filter(|w| w.perspective_marks())
+            .map_or(1., |w| w.globe_perspective_scale(world.map(|v| v / t.world_size)))
     }
 
     pub fn tile_mask(&self, tile: &RenderTile, w: usize, h: usize) -> Mask {
@@ -671,6 +673,10 @@ impl<'a> Ctx<'a> {
             return masks;
         }
         let masks = Rc::new(match warp {
+            // Upright markers are owned by their anchors. They never read tile
+            // masks, and computing those would build another inverse pixel grid.
+            #[cfg(feature = "gpu-prototype")]
+            Some(world) if world.relief().is_some() => tiles.iter().map(|_| Mask::empty()).collect(),
             Some(world) => projected_masks(tiles, w, h, world, self.transform.central_x()),
             None => self.quad_masks(tiles, w, h),
         });

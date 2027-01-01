@@ -444,7 +444,7 @@ fn collect_pass_items(
         layer.layout(key).evaluate(zoom_ctx.as_ref().expect("line zoom context")).is_truthy()
     };
     let has_sort_key = !layer.layout(crate::expression::style::Layout::SymbolSortKey).is_constant();
-    let globe_warp = t.warp().filter(|w| w.is_globe());
+    let globe_warp = t.warp().filter(|w| w.perspective_marks());
     let mut sort_by_key = false;
     // Screen angle of the tile x axis (`u_rotate_symbol` / rotate-with-map label planes).
     let map_angle = t.bearing_rad;
@@ -1135,7 +1135,7 @@ pub(super) fn symbol_font_scale(size: f64, is_text: bool) -> f64 {
 /// How much the distance of a label's anchor on a globe changes its size.
 fn globe_size(ctx: &Ctx, bucket: &SymbolBucket, sym: &PlacedSymbol, item: &Item, pitch_with_map: bool) -> f64 {
     let t = ctx.transform;
-    let Some(warp) = t.warp().filter(|w| w.is_globe()) else { return 1. };
+    let Some(warp) = t.warp().filter(|w| w.perspective_marks()) else { return 1. };
     let world =
         ctx.tile_to_world(&bucket.tile)([sym.anchor[0] + item.translation[0], sym.anchor[1] + item.translation[1]]);
     let dr = warp.globe_perspective_scale(world.map(|v| v / t.world_size));
@@ -1171,7 +1171,7 @@ fn draw_symbol(
 ) {
     let t = ctx.transform;
     let (sym, mut size) = item.symbol_and_size(bucket, m.is_text, t.zoom);
-    let globe_warp = t.warp().filter(|w| w.is_globe());
+    let globe_warp = t.warp().filter(|w| w.perspective_marks());
     let to_world = ctx.tile_to_world(&bucket.tile);
     if !is_offset {
         size *= globe_size(ctx, bucket, sym, item, pitch_with_map);

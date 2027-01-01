@@ -44,7 +44,7 @@ fn follows_map(layer: &Layer, ctx: &Ctx) -> [bool; 2] {
 
 impl<'a> OnGlobe<'a> {
     fn new(layer: &Layer, ctx: &Ctx<'a>) -> Option<Self> {
-        let warp = ctx.transform.warp().filter(|w| w.is_globe())?;
+        let warp = ctx.transform.warp().filter(|w| w.perspective_marks())?;
         let [flat_on_ground, shrinks] = follows_map(layer, ctx);
         Some(Self { warp, world_size: ctx.transform.world_size, flat_on_ground, shrinks })
     }
