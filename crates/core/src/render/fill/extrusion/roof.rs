@@ -74,7 +74,8 @@ impl Roof {
             height.unwrap_or_else(|| RoofShape::default_rise(half[0].min(half[1]) * meters)).clamp(0., top - base);
         // As in the CPU profile, hips run along the longer axis even
         // when the style direction makes u longer than v.
-        if shape == RoofShape::Hipped && half[0] > half[1] {
+        let hipped = matches!(shape, RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Mansard);
+        if hipped && half[0] > half[1] {
             axes.swap(0, 1);
             half.swap(0, 1);
         }
@@ -94,18 +95,14 @@ impl Roof {
                 Profile::Gable(ridge)
             }
             RoofShape::Gambrel => {
-                for k in [-0.65, 0., 0.65] {
+                for k in [-RoofShape::PITCH_BREAK, 0., RoofShape::PITCH_BREAK] {
                     cut(1., 0., k);
                 }
                 Profile::Gambrel
             }
             RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Pyramidal | RoofShape::Mansard => {
-                let aspect = match shape {
-                    RoofShape::Pyramidal => 1.,
-                    RoofShape::Hipped => half[1] / half[0],
-                    _ => (half[1] / half[0]).clamp(1.2, 100.),
-                };
-                let end = if shape == RoofShape::HalfHipped { 0.5 } else { 0. };
+                let aspect = if hipped { half[1] / half[0] } else { 1. };
+                let end = if shape == RoofShape::HalfHipped { RoofShape::HALF_HIP } else { 0. };
                 let mansard = shape == RoofShape::Mansard;
                 cut(1., 0., 0.);
                 for sign in [-1., 1.] {
@@ -113,8 +110,8 @@ impl Roof {
                         cut(sign, -aspect * side, aspect + end - 1.);
                     }
                     if mansard {
-                        cut(1., 0., sign * 0.65);
-                        cut(0., aspect, sign * (aspect - 0.35));
+                        cut(1., 0., sign * RoofShape::PITCH_BREAK);
+                        cut(0., aspect, sign * (aspect - 1. + RoofShape::PITCH_BREAK));
                     }
                 }
                 Profile::Hip { aspect, end, mansard }
@@ -190,7 +187,7 @@ impl Roof {
             let h = if self.curved() { (1. - t * t).max(0.).sqrt() } else { 1. - t };
             return [p[0], p[1], self.top - self.rise * (1. - h)];
         }
-        let broken = |r: f64| if r < 0.65 { 1. - 0.3 * r / 0.65 } else { 2. * (1. - r) };
+        let broken = |r| RoofShape::two_pitches(r).0;
         let h = match self.profile {
             Profile::Flat => 1.,
             Profile::Skillion => (1. - u) * 0.5,
@@ -287,6 +284,16 @@ impl Roof {
 mod tests {
     use super::*;
     const RING: [Point; 4] = [[-2., -4.], [2., -4.], [2., 4.], [-2., 4.]];
+
+    #[test]
+    fn roofs_have_the_heights_of_the_cpu() {
+        let ring = [[-20., -40.], [20., -40.], [20., 40.], [-20., 40.]];
+        for (shape, p, expected) in crate::render::fill::ROOF_HEIGHTS {
+            let roof = Roof::new(shape, &ring, None, Some(10.), 15., 0., 1.);
+            let height = (roof.vertex(p)[2] - 5.) / 10.;
+            assert!((height - expected).abs() < 1e-9, "{shape:?} at {p:?}: {height}");
+        }
+    }
 
     #[test]
     fn curved_normals_follow_the_surface_in_metric_space() {

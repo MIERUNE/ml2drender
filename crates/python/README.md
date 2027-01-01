@@ -125,11 +125,13 @@ The standard build skips `fill-extrusion` layers. Unknown layer types are skippe
 
 A `style` that is not a JSON-serializable `dict` with a `layers` list raises `TypeError`; out-of-range arguments raise `ValueError` (the JavaScript packages' `RangeError`); rendering errors raise `RuntimeError`. Type hints and docstrings ship with the package (inline Python annotations, `_native.pyi` and `py.typed`). The sans-IO steps (`needs` / `provide` / `render`) stay in `ml2drender._native.Renderer`, which is not a public API.
 
-In a projected CRS, vector layers are drawn with projected vertices; raster, hillshade and color-relief are rendered in Web Mercator and warped:
+`Crs.epsg(code, tile_matrix_set=None)` takes an integer and returns a fresh CRS named e.g. `EPSG:32654`. `Crs.epsg_codes()` lists the available codes. A missing code raises `ValueError`. The offline catalog uses the [EPSG Geodetic Parameter Dataset](https://epsg.org/terms-of-use.html) v13.108, © IOGP. The renderer uses east, north coordinates without datum transformations.
+
+In a projected CRS, the renderer projects vector vertices directly and warps raster, hillshade and color-relief layers from Web Mercator.
 
 ```python
-# utm54n: PROJJSON of EPSG:32654, as a dict
-utm = renderer.projected(ml2drender.Crs(utm54n, ml2drender.TileMatrixSet((-2_000_000, 6_000_000), 4_000_000)))
+grid = ml2drender.TileMatrixSet((-2_000_000, 6_000_000), 4_000_000)
+utm = renderer.projected(ml2drender.Crs.epsg(32654, tile_matrix_set=grid))
 
 # a box in CRS units
 box = ml2drender.ProjectedBox((300_000, 3_900_000, 500_000, 4_100_000), size=512)

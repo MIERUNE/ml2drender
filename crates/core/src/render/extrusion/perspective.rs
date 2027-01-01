@@ -136,7 +136,10 @@ impl Roof {
         let mut out = Vec::new();
         match self.shape {
             RoofShape::Flat | RoofShape::Skillion => {}
-            RoofShape::Gabled | RoofShape::Gambrel => out.push(line(1., 0., 0.)),
+            RoofShape::Gabled => out.push(line(1., 0., 0.)),
+            RoofShape::Gambrel => {
+                out.extend([-1., 0., 1.].map(|k| line(1., 0., k * RoofShape::PITCH_BREAK * half_u)));
+            }
             RoofShape::Saltbox => out.push(line(1., 0., -RoofShape::SALTBOX_RIDGE * half_u)),
             RoofShape::Round => {
                 out.push(line(1., 0., 0.));
@@ -144,11 +147,16 @@ impl Roof {
             }
             RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Mansard => {
                 let along = half_v >= half_u;
-                let ridge = (half_v - half_u).abs();
+                let (ridge, short_h) = ((half_v - half_u).abs(), half_u.min(half_v));
+                let lower = if self.shape == RoofShape::HalfHipped { RoofShape::HALF_HIP * short_h } else { 0. };
                 let line = |long: f64, short: f64, c| if along { line(short, long, c) } else { line(long, short, c) };
                 out.push(line(0., 1., 0.));
                 for s in [-1., 1.] {
-                    out.extend([-1., 1.].map(|t| line(s, t, -ridge)));
+                    out.extend([-1., 1.].map(|t| line(s, t, -ridge - lower)));
+                    if self.shape == RoofShape::Mansard {
+                        out.push(line(0., 1., s * RoofShape::PITCH_BREAK * short_h));
+                        out.push(line(1., 0., s * (ridge + RoofShape::PITCH_BREAK * short_h)));
+                    }
                 }
             }
             RoofShape::Pyramidal | RoofShape::Dome if self.radial.is_none() => {

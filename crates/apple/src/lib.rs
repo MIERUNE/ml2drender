@@ -86,6 +86,29 @@ pub unsafe extern "C" fn ml2d_bytes_free(b: Ml2dBytes) {
     }
 }
 
+/// Offline PROJJSON for one EPSG code.
+#[unsafe(no_mangle)]
+pub extern "C" fn ml2d_epsg(code: u32) -> Ml2dBytes {
+    bytes_result(|| {
+        ml2d_epsg::epsg(code)
+            .map(String::into_bytes)
+            .ok_or_else(|| ml2drender::Error::Unsupported(format!("EPSG:{code} is not in the offline catalog")))
+    })
+}
+
+#[repr(C)]
+pub struct Ml2dEpsgCodes {
+    pub ptr: *const u32,
+    pub len: usize,
+}
+
+/// The sorted code list is borrowed for the lifetime of the library.
+#[unsafe(no_mangle)]
+pub extern "C" fn ml2d_epsg_codes() -> Ml2dEpsgCodes {
+    let codes = ml2d_epsg::EPSG_CODES;
+    Ml2dEpsgCodes { ptr: codes.as_ptr(), len: codes.len() }
+}
+
 /// A renderer of the style (JSON text), or null on error. Set a view before `needs`.
 ///
 /// # Safety

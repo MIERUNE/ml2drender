@@ -1363,7 +1363,7 @@ impl Renderer {
                     let [x, y, z] = globe.expect("a globe").in_tile(&tile, direction);
                     draws.push(json!({"kind":"extrusion","mesh":id,"clip":clip,"toScreen":place.to_screen,"turn":place.turn,
                         "mark":0,"pieces":[[0,rows.len()]],"globe":place.numbers.as_slice(),
-                        "globeLight":{"ambient":[r,g,b,intensity],"direct":direct,"onGlobe":[x,y,z],"onMap":direction}}));
+                        "globeLight":{"explicitAmbient":scene_light().explicit_ambient,"ambient":[r,g,b,intensity],"direct":direct,"onGlobe":[x,y,z],"onMap":direction}}));
                     meshes.globe_buildings.insert(key, (id, cap, rows));
                     continue;
                 }

@@ -1,9 +1,12 @@
-use super::{Ellipsoid, hypot_fast};
+use super::{Ellipsoid, Meridian, hypot_fast};
 use crate::trig::FastSinCos;
 use std::f64::consts::FRAC_PI_2;
 
 /// PROJ's bound on a transverse Mercator's η.
 const TMERC_ETA_MAX: f64 = 2.623395162778;
+
+/// Limit the drawing series to squared eccentricities typical of Earth ellipsoids.
+const DRAWING_MAX_E2: f64 = 0.007;
 
 /// Ellipsoidal transverse Mercator: Krüger's series to n⁶ (Karney 2011, as PROJ's default tmerc).
 /// Its domain is PROJ's, |η| ≤ 2.623395162778 (where the series still converge), within 90° of the
@@ -17,6 +20,8 @@ pub(super) struct Tmerc {
     k0a: f64,
     alpha: [f64; 6],
     beta: [f64; 6],
+    /// Conformal to geodetic latitude for the drawing inverse.
+    geographic: [f64; 4],
     /// ξ of the origin latitude.
     xi0: f64,
 }
@@ -45,7 +50,18 @@ impl Tmerc {
         // Evaluate the rectifying radius as a polynomial in n² before applying the scale.
         let radius_ratio = (1.0 + n2 * (0.25 + n2 * (1.0 / 64.0 + n2 / 256.0))) / (1.0 + n);
         let k0a = el.a * radius_ratio * k_0;
-        let mut t = Tmerc { el, k0a, alpha, beta, xi0: 0.0 };
+        // Snyder eq. 3-5, through e⁸. Use only for Earth-like flattenings.
+        let e2 = el.e2;
+        let e4 = e2 * e2;
+        let e6 = e4 * e2;
+        let e8 = e4 * e4;
+        let geographic = [
+            e2 / 2. + 5. * e4 / 24. + e6 / 12. + 13. * e8 / 360.,
+            7. * e4 / 48. + 29. * e6 / 240. + 811. * e8 / 11520.,
+            7. * e6 / 120. + 81. * e8 / 1120.,
+            4279. * e8 / 161280.,
+        ];
+        let mut t = Tmerc { el, k0a, alpha, beta, geographic, xi0: 0.0 };
         t.xi0 = t.xi_eta_taup(t.conformal_tan(lat_0.to_radians()), 0.0)[0];
         t
     }
@@ -95,23 +111,45 @@ impl Tmerc {
         [self.k0a * eta, self.k0a * (xi - self.xi0)]
     }
 
-    pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+    #[inline]
+    fn normalized(&self, [x, y]: [f64; 2]) -> Option<[f64; 2]> {
         let (xi, eta) = (y / self.k0a + self.xi0, x / self.k0a);
         // Allow rounding when removing a false northing and restoring the origin latitude.
-        // Longitude is undefined at a pole, so return the central meridian.
         if eta == 0.0 && (xi.abs() - FRAC_PI_2).abs() <= 2.0 * f64::EPSILON {
-            return [0.0, FRAC_PI_2.copysign(xi)];
+            return Some([FRAC_PI_2.copysign(xi), 0.]);
         }
         // 90° from the central meridian is ξ = ±π/2 before and after the series.
-        if xi.abs() > FRAC_PI_2 || eta.abs() > TMERC_ETA_MAX {
+        (xi.abs() <= FRAC_PI_2 && eta.abs() <= TMERC_ETA_MAX).then_some([xi, eta])
+    }
+
+    pub(super) fn contains(&self, xy: [f64; 2]) -> bool {
+        if self.el.e2 <= DRAWING_MAX_E2 {
+            self.normalized(xy).is_some()
+        } else {
+            self.inverse(xy, false).iter().all(|v| v.is_finite())
+        }
+    }
+
+    #[inline]
+    pub(super) fn inverse(&self, xy: [f64; 2], drawing: bool) -> [f64; 2] {
+        let Some([xi, eta]) = self.normalized(xy) else {
             return [f64::NAN; 2];
+        };
+        // Longitude is undefined at a pole, so return the central meridian.
+        if eta == 0. && xi.abs() == FRAC_PI_2 {
+            return [0., xi];
         }
         let [dxi, deta] = sin_series(&self.beta, xi, eta);
         let (xi1, eta1) = (xi - dxi, eta - deta);
         let sh = eta1.sinh();
         let (sxi, cxi) = xi1.fast_sin_cos();
         let taup = sxi / hypot_fast(sh, cxi);
-        [sh.atan2(cxi), self.el.tau(taup).atan()]
+        let phi = if drawing && self.el.e2 <= DRAWING_MAX_E2 {
+            Meridian::series(&self.geographic, taup.atan())
+        } else {
+            self.el.tau(taup).atan()
+        };
+        [sh.atan2(cxi), phi]
     }
 }
 

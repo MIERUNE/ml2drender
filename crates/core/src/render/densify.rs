@@ -150,7 +150,7 @@ pub(super) fn mid(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 /// Keep the along-chord error too, since dashes and gradients depend on progress.
 pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
     let mut out = Vec::with_capacity(line.len());
-    densify_into(&mut out, line.iter().copied(), Split::Even(max), tol, (0.0, 0.0), None, project);
+    densify_into(&mut out, line.iter().copied(), Split::Even(max), tol, DensifyBounds::default(), project);
     out
 }
 
@@ -159,21 +159,24 @@ pub fn densify(line: &[[f64; 2]], max: f64, tol: f64, project: impl Fn([f64; 2])
 /// edge. Its segments are drawn straight however much they bend.
 #[cfg(test)]
 pub fn densify_grid(line: &[[f64; 2]], cell: f64, unit: f64, project: impl Fn([f64; 2]) -> [f64; 2]) -> Vec<[f64; 2]> {
-    densify_grid_bounded(line, cell, unit, (0.0, 0.0), project)
+    densify_grid_bounded(line, cell, unit, (0.0, 0.0), None, project)
 }
 
 /// Like `densify_grid`, with `(safe_r2, safe_d2)` certifying that any segment of squared length
 /// at most `safe_d2` with both projected endpoints inside squared radius `safe_r2` cannot cross
-/// the horizon.
+/// the horizon, and optional `visible_y` skipping intermediate grid crossings and bend probes on
+/// segments strictly on one hidden side of a pure globe's horizon.
 pub(crate) fn densify_grid_bounded(
     line: &[[f64; 2]],
     cell: f64,
     unit: f64,
     safe_disk: (f64, f64),
+    visible_y: Option<[f64; 2]>,
     project: impl Fn([f64; 2]) -> [f64; 2],
 ) -> Vec<[f64; 2]> {
     let mut out = Vec::with_capacity(line.len());
-    densify_into(&mut out, line.iter().copied(), Split::Grid { cell, unit }, f64::INFINITY, safe_disk, None, project);
+    let bounds = DensifyBounds { safe_disk, ortho: None, visible_y, skip_hidden_split: visible_y.is_some() };
+    densify_into(&mut out, line.iter().copied(), Split::Grid { cell, unit }, f64::INFINITY, bounds, project);
     out
 }
 
@@ -346,16 +349,35 @@ impl PathSink for Vec<[f64; 2]> {
     fn project_last(&mut self, _: [f64; 2]) {}
 }
 
+/// Geometric fast-path bounds for [`densify_into`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct DensifyBounds<'a> {
+    pub(super) safe_disk: (f64, f64),
+    pub(super) ortho: Option<&'a OrthoChords>,
+    /// Source `y` range `[min_y, max_y]` outside which every point is hidden behind a pure globe's horizon.
+    pub(super) visible_y: Option<[f64; 2]>,
+    /// Skip `Split` intermediate points on segments staying strictly on one hidden side of `visible_y`.
+    pub(super) skip_hidden_split: bool,
+}
+
 // Each call starts a new path, even when the destination already contains other paths.
 pub(super) fn densify_into<S: PathSink>(
     out: &mut S,
     line: impl Iterator<Item = [f64; 2]>,
     split: Split,
     tol: f64,
-    safe_disk: (f64, f64),
-    ortho: Option<&OrthoChords>,
+    bounds: DensifyBounds<'_>,
     project: impl Fn([f64; 2]) -> [f64; 2],
 ) {
+    let DensifyBounds { safe_disk, ortho, visible_y, skip_hidden_split } = bounds;
+    let y_hidden = |y: f64| visible_y.is_some_and(|[lo, hi]| y < lo || y > hi);
+    let both_y_hidden = |a: [f64; 2], b: [f64; 2], pad: f64| {
+        visible_y.is_some_and(|[lo, hi]| (a[1] < lo - pad && b[1] < lo - pad) || (a[1] > hi + pad && b[1] > hi + pad))
+    };
+    let split_pad = match split {
+        Split::Grid { unit, .. } => unit,
+        Split::Even(_) => 0.0,
+    };
     type P = ([f64; 2], [f64; 2]);
     #[allow(clippy::too_many_arguments)]
     fn bend(
@@ -444,25 +466,32 @@ pub(super) fn densify_into<S: PathSink>(
     let mut push = |p: [f64; 2], out: &mut S| {
         let mut projected = None;
         if let Some((a, pa)) = prev {
-            let skip = ortho.is_some_and(|o| {
-                if !(0.0..=o.max_d2).contains(&dist2(a, p)) {
-                    return false;
+            if both_y_hidden(a, p, 0.0) {
+                if pa.is_none() {
+                    out.project_last([f64::NAN; 2]);
                 }
-                if dist2(a, center) >= r2 {
-                    center = a;
-                    r2 = o.clearance2(a);
-                }
-                dist2(p, center) < r2
-            });
-            if !skip {
-                let qa = pa.unwrap_or_else(|| {
-                    let q = project(a);
-                    out.project_last(q);
-                    q
+                projected = Some([f64::NAN; 2]);
+            } else {
+                let skip = ortho.is_some_and(|o| {
+                    if !(0.0..=o.max_d2).contains(&dist2(a, p)) {
+                        return false;
+                    }
+                    if dist2(a, center) >= r2 {
+                        center = a;
+                        r2 = o.clearance2(a);
+                    }
+                    dist2(p, center) < r2
                 });
-                let qp = project(p);
-                bend((a, qa), (p, qp), BEND_DEPTH, tol, safe_disk, None, &project, out);
-                projected = Some(qp);
+                if !skip {
+                    let qa = pa.unwrap_or_else(|| {
+                        let q = if y_hidden(a[1]) { [f64::NAN; 2] } else { project(a) };
+                        out.project_last(q);
+                        q
+                    });
+                    let qp = if y_hidden(p[1]) { [f64::NAN; 2] } else { project(p) };
+                    bend((a, qa), (p, qp), BEND_DEPTH, tol, safe_disk, None, &project, out);
+                    projected = Some(qp);
+                }
             }
         }
         out.add(p, projected.unwrap_or(UNPROJECTED));
@@ -470,7 +499,9 @@ pub(super) fn densify_into<S: PathSink>(
     };
     let mut previous = None::<[f64; 2]>;
     for p in line {
-        if let Some(a) = previous.replace(p) {
+        if let Some(a) = previous.replace(p)
+            && !(skip_hidden_split && both_y_hidden(a, p, split_pad))
+        {
             match split {
                 Split::Even(max) => {
                     let n = (((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt() / max).ceil() as usize;
