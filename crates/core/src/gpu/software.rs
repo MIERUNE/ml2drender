@@ -62,6 +62,19 @@ impl Renderer {
                 "perspective requires a Mercator viewport without margins and pitch in 0..=60".into(),
             ));
         }
+        // Ordinary Mercator views use the same projected geometry, patterned
+        // buildings, shadow field and hit tests as set_pitch + render.
+        // Only terrain and elevated lines need the software mesh pass.
+        if self.active_warp().is_some_and(|w| w.globeness() > 0.) {
+            return Err(Error::Unsupported("software perspective requires Mercator".into()));
+        }
+        if !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some()) {
+            let previous = self.pitch;
+            self.set_pitch(pitch);
+            let result = self.software_pixels(clock);
+            self.set_pitch(previous);
+            return result;
+        }
         self.prepare_perspective();
         if self.active_warp().is_some() {
             return Err(Error::Unsupported("software perspective requires Mercator".into()));
@@ -72,10 +85,7 @@ impl Renderer {
         // the other. Keep tile and symbol buckets across both kinds of frame.
         self.invalidate_frame();
         self.gpu.ground_pitch = Some(pitch);
-        let flat = match clock {
-            Some((oldest, now, fade)) => self.render_frame_ms(oldest, Some(now), fade),
-            None => self.render().map(|bytes| (bytes, false)),
-        };
+        let flat = self.software_pixels(clock);
         self.gpu.ground_pitch = None;
         self.invalidate_frame();
         let (mut bytes, pending) = flat?;
@@ -83,6 +93,13 @@ impl Renderer {
         let out = self.perspective(pitch, bytes.as_chunks_mut::<4>().0, index.as_deref_mut())?;
         self.feature_index = index;
         Ok((out.into_flattened(), pending))
+    }
+
+    fn software_pixels(&mut self, clock: Option<(u64, f64, f64)>) -> Result<(Vec<u8>, bool), Error> {
+        match clock {
+            Some((oldest, now, fade)) => self.render_frame_ms(oldest, Some(now), fade),
+            None => self.render().map(|bytes| (bytes, false)),
+        }
     }
 
     fn perspective(

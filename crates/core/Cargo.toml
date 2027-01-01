@@ -13,7 +13,7 @@ render-tests = []
 scene-capture = []
 # Private experiment: fills as buffers and draws for a WebGPU executor.
 gpu-prototype = ["cpu-extrusion"]
-# Experimental zero-pitch building rendering. Standard 2D builds skip this layer.
+# Experimental CPU building rendering. Standard 2D builds skip this layer.
 cpu-extrusion = []
 perspective = ["gpu-prototype"]
 # Opt-in reports of why labels do or do not show (CLI `explain`).

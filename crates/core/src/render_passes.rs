@@ -575,7 +575,6 @@ impl Renderer {
             .collect();
         let identity = !direct && self.transform.identity;
         // Like GL JS, keep the borders next to a parent that fills in as they are. Of a tilted view it is a part.
-        #[cfg(feature = "gpu-prototype")]
         let mixed = !direct && self.middle_zoom(src).is_some();
         resolved
             .iter()
@@ -599,13 +598,8 @@ impl Renderer {
                     }
                 }
                 let cache_key = (t.canonical, t.wrap);
-                let ids = neighbors.map(|entry| [entry.map(|(_, id, _, _)| id), None]);
-                #[cfg(feature = "gpu-prototype")]
-                let (ids, others) = {
-                    let mut ids = ids;
-                    let others = if mixed { Self::other_neighbors(resolved, t, &raw, &mut ids) } else { Vec::new() };
-                    (ids, others)
-                };
+                let mut ids = neighbors.map(|entry| [entry.map(|(_, id, _, _)| id), None]);
+                let others = if mixed { Self::other_neighbors(resolved, t, &raw, &mut ids) } else { Vec::new() };
                 let dem_key: source::DemTileKey = (*data_id, ids, identity, direct);
                 if self.keep_buckets
                     && let Some(dem_tiles) = src.dem_tiles()
@@ -616,7 +610,6 @@ impl Renderer {
                 }
                 let neighbors = neighbors.into_iter().flatten();
                 let neighbors = neighbors.filter_map(|(j, _, dx, dy)| Some((Rc::clone(raw[j]?), dx, dy))).collect();
-                #[cfg(feature = "gpu-prototype")]
                 let borders = others.into_iter().filter_map(|(j, side)| {
                     let u = &resolved[j].0;
                     let scale = 2f64.powi(i32::from(t.canonical.z) - i32::from(u.canonical.z));
@@ -626,7 +619,6 @@ impl Renderer {
                     Some((Rc::clone(raw[j]?), side, [u * scale - x, v * scale - y], scale))
                 });
                 let tile = render::dem::DemTile::new(Rc::clone(center), neighbors);
-                #[cfg(feature = "gpu-prototype")]
                 let tile = tile.with_borders(borders.collect());
                 let tile = Rc::new(tile);
                 if self.keep_buckets
@@ -640,7 +632,6 @@ impl Renderer {
     }
 
     /// The tiles of other zooms next to `t` where none of its own is, up to twice as fine, and their sides.
-    #[cfg(feature = "gpu-prototype")]
     fn other_neighbors(
         resolved: &[(RenderTile, TileId)],
         t: &RenderTile,
