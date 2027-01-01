@@ -26,6 +26,7 @@ use crate::render::{BucketFeature, Ctx, EXTENT, Edits, TileFeatures, num, num2};
 use crate::style::{Layer, PropertyValue};
 use crate::tile::RenderTile;
 
+pub(in crate::symbol) use bucket::overlap_mode_in;
 #[cfg(test)]
 pub(super) use bucket::to_i16;
 pub use bucket::{
@@ -184,39 +185,62 @@ struct LayoutInputs<'a> {
 
 impl<'a> LayoutInputs<'a> {
     fn new(layer: &'a Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
+        use crate::expression::style::Layout as K;
         let zoom = tile.overscaled_z as f64;
-        let bind = |name: crate::expression::style::Layout, z| {
+        let names = ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let zoom_ctx = ctx.eval_context(zoom).with_image_lookup(&lookup);
+        let bind = |name: K, eval_ctx: &crate::expression::EvalContext, z| {
             let prop = layer.layout(name);
             if prop.is_feature_constant() {
-                LayoutInput::Shared(ctx.eval(prop, None, tile, z))
+                LayoutInput::Shared(prop.evaluate(eval_ctx))
             } else {
                 LayoutInput::Dynamic(prop, z)
             }
         };
+        let text = layer.layout(K::TextSize);
+        let icon = layer.layout(K::IconSize);
+        let text_size = bind(K::TextSize, &zoom_ctx, zoom);
+        let bind_at = |prop: &'a PropertyValue, z: f64, at_zoom: Option<&LayoutInput<'a>>| {
+            if !prop.is_feature_constant() {
+                LayoutInput::Dynamic(prop, z)
+            } else if prop.is_constant() {
+                match at_zoom {
+                    Some(LayoutInput::Shared(v)) => LayoutInput::Shared(v.clone()),
+                    _ => LayoutInput::Shared(prop.evaluate(&zoom_ctx)),
+                }
+            } else {
+                let eval_ctx = ctx.eval_context(z).with_image_lookup(&lookup);
+                LayoutInput::Shared(prop.evaluate(&eval_ctx))
+            }
+        };
+        let next_text = bind_at(text, zoom + 1.0, Some(&text_size));
+        let next_icon = bind_at(icon, zoom + 1.0, None);
+        let max_text = bind_at(text, 18.0, Some(&text_size));
         Self {
-            text: layer.layout(crate::expression::style::Layout::TextSize),
-            icon: layer.layout(crate::expression::style::Layout::IconSize),
-            text_size: bind(crate::expression::style::Layout::TextSize, zoom),
-            text_line_height: bind(crate::expression::style::Layout::TextLineHeight, zoom),
-            text_letter_spacing: bind(crate::expression::style::Layout::TextLetterSpacing, zoom),
-            text_anchor: bind(crate::expression::style::Layout::TextAnchor, zoom),
-            text_radial_offset: bind(crate::expression::style::Layout::TextRadialOffset, zoom),
-            text_offset: bind(crate::expression::style::Layout::TextOffset, zoom),
-            text_justify: bind(crate::expression::style::Layout::TextJustify, zoom),
-            text_max_width: bind(crate::expression::style::Layout::TextMaxWidth, zoom),
-            icon_offset: bind(crate::expression::style::Layout::IconOffset, zoom),
-            icon_anchor: bind(crate::expression::style::Layout::IconAnchor, zoom),
-            symbol_spacing: bind(crate::expression::style::Layout::SymbolSpacing, zoom),
-            text_padding: bind(crate::expression::style::Layout::TextPadding, zoom),
-            icon_padding: bind(crate::expression::style::Layout::IconPadding, zoom),
-            text_max_angle: bind(crate::expression::style::Layout::TextMaxAngle, zoom),
-            icon_text_fit: bind(crate::expression::style::Layout::IconTextFit, zoom),
-            text_rotate: bind(crate::expression::style::Layout::TextRotate, zoom),
-            icon_rotate: bind(crate::expression::style::Layout::IconRotate, zoom),
-            keep_upright: ctx.layout(layer, crate::expression::style::Layout::TextKeepUpright, None, tile).is_truthy(),
-            next_text: bind(crate::expression::style::Layout::TextSize, zoom + 1.0),
-            next_icon: bind(crate::expression::style::Layout::IconSize, zoom + 1.0),
-            max_text: bind(crate::expression::style::Layout::TextSize, 18.0),
+            text,
+            icon,
+            text_size,
+            text_line_height: bind(K::TextLineHeight, &zoom_ctx, zoom),
+            text_letter_spacing: bind(K::TextLetterSpacing, &zoom_ctx, zoom),
+            text_anchor: bind(K::TextAnchor, &zoom_ctx, zoom),
+            text_radial_offset: bind(K::TextRadialOffset, &zoom_ctx, zoom),
+            text_offset: bind(K::TextOffset, &zoom_ctx, zoom),
+            text_justify: bind(K::TextJustify, &zoom_ctx, zoom),
+            text_max_width: bind(K::TextMaxWidth, &zoom_ctx, zoom),
+            icon_offset: bind(K::IconOffset, &zoom_ctx, zoom),
+            icon_anchor: bind(K::IconAnchor, &zoom_ctx, zoom),
+            symbol_spacing: bind(K::SymbolSpacing, &zoom_ctx, zoom),
+            text_padding: bind(K::TextPadding, &zoom_ctx, zoom),
+            icon_padding: bind(K::IconPadding, &zoom_ctx, zoom),
+            text_max_angle: bind(K::TextMaxAngle, &zoom_ctx, zoom),
+            icon_text_fit: bind(K::IconTextFit, &zoom_ctx, zoom),
+            text_rotate: bind(K::TextRotate, &zoom_ctx, zoom),
+            icon_rotate: bind(K::IconRotate, &zoom_ctx, zoom),
+            keep_upright: layer.layout(K::TextKeepUpright).evaluate(&zoom_ctx).is_truthy(),
+            next_text,
+            next_icon,
+            max_text,
         }
     }
 }
@@ -387,28 +411,32 @@ impl<'a> ZoomLayout<'a> {
         use crate::expression::style::Layout;
         let (layer, ctx) = (builder.layer, builder.ctx);
         let zoom = tile.overscaled_z as f64;
-        let resolved = Resolved::new(layer, ctx, tile);
-        let can_overlap = overlap_mode(layer, ctx, tile, "text") != "never"
-            || overlap_mode(layer, ctx, tile, "icon") != "never"
-            || builder.lay(Layout::TextIgnorePlacement, None, tile).is_truthy()
-            || builder.lay(Layout::IconIgnorePlacement, None, tile).is_truthy();
+        let names = ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let eval_ctx = ctx.eval_context(zoom).with_image_lookup(&lookup);
+        let resolved = Resolved::eval_in(layer, ctx, &eval_ctx);
+        let can_overlap = overlap_mode_in(layer, &eval_ctx, Layout::TextOverlap) != "never"
+            || overlap_mode_in(layer, &eval_ctx, Layout::IconOverlap) != "never"
+            || layer.layout(Layout::TextIgnorePlacement).evaluate(&eval_ctx).is_truthy()
+            || layer.layout(Layout::IconIgnorePlacement).evaluate(&eval_ctx).is_truthy();
         let modes = if resolved.placement == "point" {
-            writing_modes(builder.lay(Layout::TextWritingMode, None, tile))
+            writing_modes(layer.layout(Layout::TextWritingMode).evaluate(&eval_ctx))
         } else {
             &[]
         };
         let vertical = modes.contains(&WritingMode::Vertical);
         #[cfg(feature = "scene-capture")]
         let vertical = vertical && ctx.cells.is_none();
+        let next_ctx = ctx.eval_context(zoom + 1.0);
         Self {
             zoom: tile.overscaled_z,
             resolved,
             can_overlap,
             writing_modes: modes,
             vertical,
-            text_size: SizeData::new(layer.layout(Layout::TextSize), zoom, ctx),
-            icon_size: SizeData::new(layer.layout(Layout::IconSize), zoom, ctx),
-            icons: IconInput::new(layer, ctx, tile),
+            text_size: SizeData::new_in(layer.layout(Layout::TextSize), zoom, ctx, &next_ctx),
+            icon_size: SizeData::new_in(layer.layout(Layout::IconSize), zoom, ctx, &next_ctx),
+            icons: IconInput::new_in(layer, ctx, &eval_ctx),
             labels: None,
             inputs: None,
         }
@@ -854,7 +882,7 @@ impl Builder<'_> {
             box_scale: text_max_box_scale,
         };
         let first_instance = bucket.instances.len();
-        match res.placement.as_str() {
+        match res.placement {
             "line" => {
                 let lines =
                     preclipped.unwrap_or_else(|| anchors::clip_line(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT));

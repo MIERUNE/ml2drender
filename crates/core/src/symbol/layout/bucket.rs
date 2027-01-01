@@ -41,11 +41,16 @@ pub enum SizeData {
 }
 
 impl SizeData {
-    pub(super) fn new(p: &PropertyValue, tile_zoom: f64, ctx: &Ctx) -> SizeData {
+    pub(super) fn new_in(
+        p: &PropertyValue,
+        tile_zoom: f64,
+        ctx: &Ctx,
+        next_ctx: &crate::expression::EvalContext,
+    ) -> SizeData {
         let crate::expression::analysis::ZoomCurve { kind, stops, interpolation: interp, .. } = p.curve();
         let eval = |z: f64| num(&p.evaluate(&ctx.eval_context(z)));
         match kind {
-            Kind::Constant => SizeData::Constant(eval(tile_zoom + 1.0)),
+            Kind::Constant => SizeData::Constant(num(&p.evaluate(next_ctx))),
             Kind::Source => SizeData::Source,
             Kind::Composite => {
                 let mut lower = 0;
@@ -64,7 +69,7 @@ impl SizeData {
                     interp,
                 }
             }
-            Kind::Camera if stops.is_empty() => SizeData::Constant(eval(tile_zoom + 1.0)),
+            Kind::Camera if stops.is_empty() => SizeData::Constant(num(&p.evaluate(next_ctx))),
             Kind::Camera => {
                 let sizes = stops
                     .iter()
@@ -72,7 +77,7 @@ impl SizeData {
                         eval(if z == f64::NEG_INFINITY { stops.get(1).copied().unwrap_or(tile_zoom) - 1.0 } else { z })
                     })
                     .collect();
-                SizeData::Camera { stops: stops.into_owned(), sizes, layout_size: eval(tile_zoom + 1.0), interp }
+                SizeData::Camera { stops: stops.into_owned(), sizes, layout_size: num(&p.evaluate(next_ctx)), interp }
             }
         }
     }
@@ -615,57 +620,84 @@ impl SymbolBucket {
 /// Layout properties with `auto` resolved (`SymbolStyleLayer.recalculate`).
 #[derive(PartialEq)]
 pub struct Resolved {
-    pub placement: String,
-    pub text_rotation_alignment: String,
-    pub text_pitch_alignment: String,
-    pub icon_rotation_alignment: String,
-    pub icon_pitch_alignment: String,
-    pub z_order: String,
+    pub placement: &'static str,
+    pub text_rotation_alignment: &'static str,
+    pub text_pitch_alignment: &'static str,
+    pub icon_rotation_alignment: &'static str,
+    pub icon_pitch_alignment: &'static str,
+    pub z_order: &'static str,
     pub sort_by_key: bool,
 }
 
 impl Resolved {
-    pub fn new(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Resolved {
-        Self::at_zoom(layer, ctx, tile, tile.overscaled_z as f64)
-    }
-
     /// Placement and drawing use the current camera even when reusing a tile bucket.
-    pub fn for_view(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Resolved {
-        Self::at_zoom(layer, ctx, tile, ctx.transform.zoom)
+    pub fn for_view(layer: &Layer, ctx: &Ctx, _tile: &RenderTile) -> Resolved {
+        Self::at_zoom(layer, ctx, ctx.transform.zoom)
     }
 
-    fn at_zoom(layer: &Layer, ctx: &Ctx, tile: &RenderTile, zoom: f64) -> Resolved {
-        let s = |n: crate::expression::style::Layout| {
-            ctx.eval(layer.layout(n), None, tile, zoom).as_str().unwrap_or("").to_string()
+    fn at_zoom(layer: &Layer, ctx: &Ctx, zoom: f64) -> Resolved {
+        let names = ctx.images.names();
+        let lookup = |name: &str| names.contains(name);
+        let eval_ctx = ctx.eval_context(zoom).with_image_lookup(&lookup);
+        Self::eval_in(layer, ctx, &eval_ctx)
+    }
+
+    pub(in crate::symbol) fn eval_in(layer: &Layer, _ctx: &Ctx, eval_ctx: &crate::expression::EvalContext) -> Resolved {
+        use crate::expression::style::Layout as K;
+        let eval = |n: K| layer.layout(n).evaluate(eval_ctx);
+        let placement = match eval(K::SymbolPlacement).as_str().unwrap_or("") {
+            "point" => "point",
+            "line" => "line",
+            "line-center" => "line-center",
+            _ => "",
         };
-        let placement = s(crate::expression::style::Layout::SymbolPlacement);
-        let auto = |v: String| {
-            if v == "auto" { if placement != "point" { "map".into() } else { "viewport".into() } } else { v }
+        let auto = |v: &str| match v {
+            "auto" => {
+                if placement != "point" {
+                    "map"
+                } else {
+                    "viewport"
+                }
+            }
+            "map" => "map",
+            "viewport" => "viewport",
+            "viewport-glyph" => "viewport-glyph",
+            _ => "",
         };
-        let text_rotation_alignment = auto(s(crate::expression::style::Layout::TextRotationAlignment));
-        let icon_rotation_alignment =
-            if layer.layout(crate::expression::style::Layout::IconRotationAlignment).is_feature_constant() {
-                auto(s(crate::expression::style::Layout::IconRotationAlignment))
-            } else {
-                auto("auto".into())
-            };
-        let pitch = |v: String, rot: &str| {
-            if v == "auto" { if rot == "map" { "map".into() } else { "viewport".into() } } else { v }
+        let text_rotation_alignment = auto(eval(K::TextRotationAlignment).as_str().unwrap_or(""));
+        let icon_rotation_alignment = if layer.layout(K::IconRotationAlignment).is_feature_constant() {
+            auto(eval(K::IconRotationAlignment).as_str().unwrap_or(""))
+        } else {
+            auto("auto")
         };
-        let text_pitch_alignment =
-            pitch(s(crate::expression::style::Layout::TextPitchAlignment), &text_rotation_alignment);
-        let icon_pitch_alignment =
-            pitch(s(crate::expression::style::Layout::IconPitchAlignment), &icon_rotation_alignment);
+        let pitch = |v: &str, rot: &str| match v {
+            "auto" => {
+                if rot == "map" {
+                    "map"
+                } else {
+                    "viewport"
+                }
+            }
+            "map" => "map",
+            "viewport" => "viewport",
+            _ => "",
+        };
+        let text_pitch_alignment = pitch(eval(K::TextPitchAlignment).as_str().unwrap_or(""), text_rotation_alignment);
+        let icon_pitch_alignment = pitch(eval(K::IconPitchAlignment).as_str().unwrap_or(""), icon_rotation_alignment);
         // Character cells can neither turn nor follow a line.
         #[cfg(feature = "scene-capture")]
-        let (text_rotation_alignment, text_pitch_alignment) = if ctx.cells.is_some() {
-            ("viewport".to_owned(), "viewport".to_owned())
+        let (text_rotation_alignment, text_pitch_alignment) = if _ctx.cells.is_some() {
+            ("viewport", "viewport")
         } else {
             (text_rotation_alignment, text_pitch_alignment)
         };
-        let z_order = s(crate::expression::style::Layout::SymbolZOrder);
-        let sort_by_key =
-            z_order != "viewport-y" && !layer.layout(crate::expression::style::Layout::SymbolSortKey).is_constant();
+        let z_order = match eval(K::SymbolZOrder).as_str().unwrap_or("") {
+            "auto" => "auto",
+            "viewport-y" => "viewport-y",
+            "source" => "source",
+            _ => "",
+        };
+        let sort_by_key = z_order != "viewport-y" && !layer.layout(K::SymbolSortKey).is_constant();
         Resolved {
             placement,
             text_rotation_alignment,
@@ -682,6 +714,15 @@ impl Resolved {
     }
 }
 
+/// `getOverlapMode` reusing an existing `EvalContext`.
+pub(in crate::symbol) fn overlap_mode_in(
+    layer: &Layer,
+    eval_ctx: &crate::expression::EvalContext,
+    key: crate::expression::style::Layout,
+) -> &'static str {
+    layer.layout_properties().overlap_mode(key, eval_ctx).unwrap_or("never")
+}
+
 /// `getOverlapMode`.
 pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> &'static str {
     use crate::expression::style::Layout as K;
@@ -689,5 +730,5 @@ pub fn overlap_mode(layer: &Layer, ctx: &Ctx, tile: &RenderTile, kind: &str) -> 
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
     let eval_ctx = ctx.eval_context(tile.overscaled_z as f64).with_image_lookup(&lookup);
-    layer.layout_properties().overlap_mode(key, &eval_ctx).unwrap_or("never")
+    overlap_mode_in(layer, &eval_ctx, key)
 }
