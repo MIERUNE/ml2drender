@@ -10,7 +10,7 @@ struct PreparedOutlines<'a, F> {
 }
 
 /// Half-open antimeridian clip for a single outline edge (matching GL JS `clipAntimeridian()`).
-fn clip_outline_edge_z0(
+pub(super) fn clip_outline_edge_z0(
     [lo, hi]: [f64; 2],
     [pa, pb]: [[f64; 2]; 2],
     [sa, sb]: [[f64; 2]; 2],

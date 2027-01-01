@@ -317,7 +317,10 @@ pub(crate) struct Camera<'a> {
     /// The middle of the picture of the ground, which has the same place in the world.
     middle: [f64; 2],
     focus_z: f64,
+    /// Output pixels per meter in the middle of the view.
     scale: f64,
+    /// Meters around the world at the latitude of the middle of the view.
+    span: f64,
     focal: f64,
     sin: f64,
     cos: f64,
@@ -354,9 +357,16 @@ impl GroundChange<'_> {
 impl<'a> Camera<'a> {
     pub(super) fn new(t: &'a Transform, pitch: f64, grid: Option<&'a HeightField>, tiled: bool) -> Self {
         let (sin, cos) = pitch.to_radians().sin_cos();
-        let scale = t.world_size * t.pixel_ratio * ((0.5 - t.center[1] / t.world_size) * std::f64::consts::TAU).cosh()
-            / CIRCUMFERENCE;
-        let focus_z = grid.map_or(0., |g| g.sample(t.center.map(|v| v / t.world_size)));
+        let (focus, scale) = if let Some(warp) = t.warp().filter(|_| !tiled) {
+            // A CRS may have no inverse at the center. No surface is valid then.
+            warp.surface_focus(CIRCUMFERENCE).unwrap_or(([0.; 2], 0.))
+        } else {
+            let focus = t.center.map(|v| v / t.world_size);
+            let scale =
+                t.world_size * t.pixel_ratio * ((0.5 - focus[1]) * std::f64::consts::TAU).cosh() / CIRCUMFERENCE;
+            (focus, scale)
+        };
+        let focus_z = grid.map_or(0., |g| g.sample(focus));
         Self {
             t,
             grid,
@@ -365,6 +375,7 @@ impl<'a> Camera<'a> {
             middle: t.pixel_size().map(|d| d as f64 * 0.5),
             focus_z,
             scale,
+            span: CIRCUMFERENCE / ((0.5 - focus[1]) * std::f64::consts::TAU).cosh(),
             focal: 1.5 * t.viewport_size[1] * t.pixel_ratio,
             sin,
             cos,
@@ -385,8 +396,17 @@ impl<'a> Camera<'a> {
     /// World CSS pixels and absolute meters -> eye x, y and forward distance,
     /// all in device pixels. Leave perspective division until after clipping.
     fn eye(&self, [x, y, h]: Point) -> Option<Point> {
-        let [u, v] = self.t.world_to_screen([x, y]);
-        let z = self.elevation(h);
+        let [u, v, z] = if let Some(warp) = self.t.warp().filter(|_| !self.tiled) {
+            if self.scale == 0. {
+                return None;
+            }
+            let world = [x / self.t.world_size, y / self.t.world_size];
+            let [u, v, z] = warp.surface_point(world, h * self.scale)?;
+            [u, v, z - self.focus_z * self.scale]
+        } else {
+            let [u, v] = self.t.world_to_screen([x, y]);
+            [u, v, (h - self.focus_z) * self.scale]
+        };
         let dy = v - self.middle[1];
         let point = [u - self.middle[0], dy * self.cos - z * self.sin, self.focal - dy * self.sin - z * self.cos];
         point.iter().all(|v| v.is_finite()).then_some(point)
@@ -465,15 +485,11 @@ impl<'a> Camera<'a> {
     // Clip before dividing by w. Interpolate the wall elevation or ground
     // lighting at every new vertex on the near plane.
     pub(crate) fn clip_triangle(&self, points: [(Point, f64); 3], emit: impl FnMut([f32; 3], f64)) {
-        let camera = points.map(|([x, y, h], value)| {
-            let [u, v] = self.t.world_to_screen([x, y]);
-            let dy = v - self.middle[1];
-            let z = (h - self.focus_z) * self.scale;
-            // Orthographic tiles use elevation for depth. Keep the
-            // interpolated attribute independent of the depth in both views.
-            let depth = if self.tiled { h } else { self.focal - dy * self.sin - z * self.cos };
-            [u - self.middle[0], dy * self.cos - z * self.sin, depth, value]
-        });
+        let mut camera = [[0.; 4]; 3];
+        for (v, (p, value)) in camera.iter_mut().zip(points) {
+            let Some([x, y, w]) = self.eye(p) else { return };
+            *v = [x, y, if self.tiled { p[2] } else { w }, value];
+        }
         emit_clipped(camera, self.center, self.focal, self.tiled, emit);
     }
 
@@ -524,6 +540,10 @@ impl<'a> Camera<'a> {
     }
 
     fn view_of(&self, g: &HeightField, skip: Option<[usize; 4]>) -> Option<GridView> {
+        // A regular Mercator grid no longer has constant screen-space steps.
+        if self.t.is_projected() {
+            return None;
+        }
         let [u, v] = self.t.world_to_screen(g.origin.map(|p| p * self.t.world_size));
         let origin = [u - self.middle[0], v - self.middle[1]];
         let [dx, dy] = g.step.map(|p| p * self.t.world_size * self.t.pixel_ratio);
@@ -566,8 +586,10 @@ impl<'a> Camera<'a> {
             }
             return rows;
         };
-        let dx = g.step[0] * self.t.world_size * self.t.pixel_ratio / self.scale;
-        let dy = g.step[1] * self.t.world_size * self.t.pixel_ratio / self.scale;
+        if self.scale == 0. {
+            return rows;
+        }
+        let [dx, dy] = g.step.map(|step| step * self.span);
         let point = |x, y| {
             let pos = [
                 (g.origin[0] + g.step[0] * x as f64) * self.t.world_size,
@@ -993,3 +1015,6 @@ fn north_up_building_bounds_match_all_eight_corners() {
         }
     }
 }
+
+#[cfg(test)]
+mod surface_tests;

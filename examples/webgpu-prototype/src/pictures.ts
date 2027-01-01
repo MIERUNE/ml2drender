@@ -17,6 +17,10 @@ ${globe ? `@vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
 }` : `@vertex fn vertex(@location(0) p: vec2f, @location(1) uvq: vec3f) -> Out {
   return Out(project(p), uvq);
 }`}
+fn pictureUV(in: Out) -> vec2f {
+  if (view.dash.w != 0) { return unpack2x16unorm(textureLoad(owners, vec2i(in.position.xy), 0).y); }
+  return in.uvq.xy / in.uvq.z;
+}
 fn sampled(uv: vec2f) -> vec4f {
   if (view.dash.x != 0) { return textureSampleLevel(image, nearestSampler, uv, 0.0); }
   return textureSampleLevel(image, linearSampler, uv, 0.0);
@@ -44,7 +48,7 @@ fn belowAt(uv: vec2f) -> vec4f {
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
-  let uv = in.uvq.xy / in.uvq.z;
+  let uv = pictureUV(in);
   var t: vec4f;
   if (view.color.y != 0 && view.dash.x == 0) { t = bilinear(image, uv); }
   else { t = sampled(uv); }
@@ -87,10 +91,10 @@ fn lit(shade: f32, l: Light) -> vec4f {
   if (foreign(in.position)) { discard; }
   // The texture has one texel more on each side than the tile.
   let size = vec2f(textureDimensions(image));
-  var slope = (sampled((in.uvq.xy * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
+  var slope = (sampled((pictureUV(in) * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
   // How long a Mercator unit is on the ground.
   if (view.dash.z > 0) {
-    slope *= cosh(PI * (1 - 2 * (view.dash.y + in.uvq.y * view.dash.z)));
+    slope *= cosh(PI * (1 - 2 * (view.dash.y + pictureUV(in).y * view.dash.z)));
     let middle = numbers[10 + 12 * u32(numbers[5])];
     if (middle >= 0) { slope *= exp2(gain(round(-log2(view.dash.z))) - gain(middle)); }
   }
@@ -135,7 +139,7 @@ export const relief = (view: string, globe = false) => `${picture(view, globe)}
   if (foreign(in.position)) { discard; }
   // The texture has two texels more on each side than the tile.
   let size = vec2f(textureDimensions(image));
-  let bytes = sampled((in.uvq.xy * (size - 4) + 2) / size).rgb * 255;
+  let bytes = sampled((pictureUV(in) * (size - 4) + 2) / size).rgb * 255;
   let height = bytes.r * numbers[0] + bytes.g * numbers[1] + bytes.b * numbers[2] - numbers[3];
   let count = u32(numbers[5]);
   var low = 0u;
@@ -223,7 +227,7 @@ fn ramp(i: i32) -> vec4f {
   return vec4f(numbers[at], numbers[at + 1], numbers[at + 2], numbers[at + 3]);
 }
 @fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  if (view.along > 0 && !onSphere(position.xy)) { discard; }
+  if (foreign(position) || (view.along > 0 && !onSphere(position.xy))) { discard; }
   let d = textureSampleLevel(density, linearSampler, position.xy / view.size, 0.0).r;
   let t = min(d, 2) * 256 - 0.5;
   return mix(ramp(i32(floor(t))), ramp(i32(floor(t)) + 1), fract(t)) * numbers[0];

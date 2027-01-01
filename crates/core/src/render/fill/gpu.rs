@@ -114,6 +114,142 @@ impl Shapes for FillBucket {
     const CLEARS: bool = true;
     type Scratch = Shaper;
 
+    fn project(
+        self: &Rc<Self>,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        clip: [usize; 4],
+        out: &mut super::super::gpu::Projected,
+    ) {
+        let warp = ctx.transform.warp().unwrap();
+        let tr = ctx.translate(layer, "fill", &tf.tile);
+        let lp = FillLayerPaint::new(layer, ctx, std::slice::from_ref(tf), Pass::All).unwrap();
+        let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
+        let tile = fill_tile(ctx, tf, |_| self.clone(), tr, clip, None, pattern);
+        let mut screen = Vec::new();
+        let mut scratch = FillScratch::default();
+        let mut triangles = self.triangles.borrow_mut();
+        for (slot, (feature, polygons)) in self.groups.iter().enumerate() {
+            let (mut base, mesh) = out.start();
+            let size = if lp.has_pattern {
+                let Some(fill) = lp.feature(layer, ctx, tf, &self.features[*feature], &mut None, Pass::All) else {
+                    continue;
+                };
+                fill.paint.pattern_size()
+            } else {
+                None
+            };
+            let mut emit = |p: [f64; 2], uv: [f32; 2], edge| {
+                mesh.vertices.extend(p.map(|x| (x as f32).to_bits()));
+                mesh.vertices.push(slot as u32 | if edge { EDGE } else { 0 });
+                if lp.has_pattern {
+                    mesh.vertices.extend(uv.map(f32::to_bits));
+                }
+            };
+            for i in polygons.clone() {
+                let Some(shape) = tile.shape(i, clip) else { continue };
+                let points = shape.points;
+                // Keep original ring edges separate from the triangles. A cut made by
+                // the projection (or its horizon) must never gain an outline.
+                tile.project(&shape, points.len(), &mut screen);
+                if lp.antialias {
+                    let mut start = 0;
+                    for &n in shape.ring_lens {
+                        for a in start..start + n {
+                            let b = if a + 1 == start + n { start } else { a + 1 };
+                            if points[a] == points[b] {
+                                continue;
+                            }
+                            let project = |p| tile.to_screen(p);
+                            let xy = [points[a], points[b]];
+                            let s = [screen[a], screen[b]];
+                            let uv = [a, b].map(|k| {
+                                tile.pattern
+                                    .as_ref()
+                                    .zip(size)
+                                    .map_or([0.; 2], |(tp, sz)| tp.pos(sz, points[k], screen[k]))
+                            });
+                            let (xy, s, uv) = match tile.projection.clip_z0 {
+                                Some(range) => {
+                                    let Some(edge) = super::cpu::clip_outline_edge_z0(range, xy, s, uv, &project)
+                                    else {
+                                        continue;
+                                    };
+                                    edge
+                                }
+                                None => (xy, s, uv),
+                            };
+                            if !s.iter().flatten().all(|x| x.is_finite())
+                                || bent(project, xy[0], xy[1], s[0], s[1], BENT_MIN)
+                            {
+                                continue;
+                            }
+                            if shape.edge
+                                && !warp.is_globe()
+                                && xy[0][1] == xy[1][1]
+                                && !(0. < xy[0][1] && xy[0][1] < EXTENT)
+                            {
+                                continue;
+                            }
+                            emit(s[0], uv[0], true);
+                            emit(s[1], uv[1], false);
+                            base += 2;
+                        }
+                        start += n;
+                    }
+                }
+                let edge = shape.edge.then(|| {
+                    tile::edge_triangles(
+                        ctx,
+                        &tile.to_world,
+                        tf,
+                        warp,
+                        points,
+                        shape.ring_lens,
+                        scratch.earcut.get_or_insert_with(earcut::Earcut::new),
+                        &mut scratch.earcut_holes,
+                        &mut scratch.earcut_indices,
+                    )
+                });
+                let (active, indices) = match &edge {
+                    Some((p, t)) => (p.as_slice(), Some(t.as_slice())),
+                    None => (screen.as_slice(), None),
+                };
+                update_vary(
+                    &mut scratch.vary,
+                    tile.pattern.as_ref(),
+                    size,
+                    if shape.edge { active } else { points },
+                    active,
+                );
+                let mut triangle = |p: [[f64; 2]; 3], uv: [[f32; 2]; 3]| {
+                    if p.iter().flatten().all(|v| v.is_finite()) {
+                        for k in 0..3 {
+                            emit(p[k], uv[k], false);
+                        }
+                        mesh.indices.extend([base, base + 1, base + 2]);
+                        base += 3;
+                    }
+                };
+                interior::draw_triangles(
+                    true,
+                    size.is_some(),
+                    &tile,
+                    &shape,
+                    active,
+                    indices,
+                    &mut triangles,
+                    &mut scratch,
+                    &mut triangle,
+                );
+                if warp.is_globe() {
+                    interior::draw_globe_poles(size, warp, &tile, &shape, &triangles, &mut scratch, triangle);
+                }
+            }
+        }
+    }
+
     fn slots(&self) -> usize {
         self.groups.len()
     }
@@ -180,7 +316,11 @@ pub(crate) fn prepare<'a>(
     clip: [usize; 4],
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
+    mut index: Option<&mut crate::FeatureIndex>,
 ) -> Result<Vec<TileShapes>, Error> {
+    if let Some(idx) = &mut index {
+        idx.begin_layer(layer, clip);
+    }
     let Some(lp) = FillLayerPaint::new(layer, ctx, tiles, Pass::All) else { return Ok(Vec::new()) };
     let outline = match (lp.antialias, lp.outline_hidden) {
         (false, _) => Outline::None,
@@ -191,6 +331,29 @@ pub(crate) fn prepare<'a>(
         Some(fill_bucket_for_tile(layer, ctx, tf, lp.rounding)).filter(|bucket| !bucket.groups.is_empty())
     })?;
     for shapes in &mut shapes {
+        if let Some(idx) = &mut index {
+            // Hit-test the clipped output triangles, including holes and the projection rim.
+            let tf = tiles.iter().find(|tf| tf.tile == shapes.tile).unwrap();
+            let bucket = fill_bucket_for_tile(layer, ctx, tf, lp.rounding);
+            idx.begin_tile(tf.mask);
+            let super::super::gpu::Geometry::All(mesh, _, _) = &shapes.geometry else { unreachable!() };
+            let mut previous = None;
+            for tri in mesh.indices.as_chunks::<3>().0 {
+                let slot = mesh.vertices[tri[0] as usize * shapes.stride + 2] as usize;
+                if let Some(last) = previous.replace(slot)
+                    && slot != last
+                {
+                    idx.finish_feature(tf, bucket.feature(last));
+                }
+                idx.fill_triangle(tri.map(|v| {
+                    let at = v as usize * shapes.stride;
+                    [0, 1].map(|i| f32::from_bits(mesh.vertices[at + i]) as f64)
+                }));
+            }
+            if let Some(slot) = previous {
+                idx.finish_feature(tf, bucket.feature(slot));
+            }
+        }
         shapes.outline = outline;
         shapes.repeat = lp.has_pattern.then(|| {
             let pattern = pattern::TilePattern::new(ctx, &shapes.tile);
