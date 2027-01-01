@@ -735,8 +735,14 @@ impl<'a> Ctx<'a> {
             "fill-extrusion" => (K::FillExtrusionTranslate, K::FillExtrusionTranslateAnchor),
             _ => return [0.0, 0.0],
         };
+        if !layer.paint_properties().is_set(translate) && !self.has_paint_transition_key(layer.index, translate) {
+            return [0.0, 0.0];
+        }
         let zoom = self.transform.zoom;
         let t = num2(&self.paint(layer, translate, None, tile));
+        if t == [0.0, 0.0] {
+            return t;
+        }
         let anchor = self.eval_paint(layer, layer.paint(anchor), None, tile, zoom);
         if anchor.as_str() == Some("viewport") {
             // Screen-aligned: undo the map rotation.

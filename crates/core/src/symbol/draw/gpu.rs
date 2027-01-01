@@ -257,7 +257,7 @@ pub(crate) enum Ground<'a> {
 pub(crate) fn lies_on_ground(layer: &Layer, ctx: &Ctx) -> bool {
     let res = Resolved::for_view(layer, ctx, &dummy_tile());
     let shows = |is_text: bool, pitch: &str| pitch == "map" && pass_shows(layer, ctx, &dummy_tile(), is_text);
-    shows(true, &res.text_pitch_alignment) || shows(false, &res.icon_pitch_alignment)
+    shows(true, res.text_pitch_alignment) || shows(false, res.icon_pitch_alignment)
 }
 
 /// List what [`draw_symbol_layer`] draws. Where an old label fades below a new one, both only get their opacity, so
@@ -287,7 +287,7 @@ pub(crate) fn gpu_labels(
         if !pass_shows(layer, ctx, &first.tile, is_text) {
             continue;
         }
-        let pitch = if is_text { &res.text_pitch_alignment } else { &res.icon_pitch_alignment };
+        let pitch = if is_text { res.text_pitch_alignment } else { res.icon_pitch_alignment };
         let which = shown.map_or(Which::All, |shown| Which::Listed(shown));
         let (items, sorted) = collect_pass_items(layer, ctx, 0., &res, buckets, placements, &order, is_text, which);
         #[cfg(test)]
@@ -313,12 +313,12 @@ pub(crate) fn gpu_labels(
         };
         let scale = on_terrain.map_or(scale, |(_, scale)| scale);
         let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
-        let rotation = if is_text { &res.text_rotation_alignment } else { &res.icon_rotation_alignment };
+        let rotation = if is_text { res.text_rotation_alignment } else { res.icon_rotation_alignment };
         // Labels of one tile can lie between those of another. On the ground each tile has its own units, so that
         // these are draws of their own.
         let across = ground.is_none() && sorted && items.iter().any(|item| item.bucket != items[0].bucket);
         let mut pass = PassPaint::new(layer, is_text, ctx, &buckets[0], &env);
-        let style = PassStyle::new(layer, ctx, is_text, pitched, pass.halo_const);
+        let style = PassStyle::new(layer, &env.context(), is_text, pitched, pass.halo_const);
         for items in items.chunk_by(|a, b| across || a.bucket == b.bucket) {
             let bucket = &buckets[items[0].bucket];
             let mut modes = style.modes(bucket).peekable();
