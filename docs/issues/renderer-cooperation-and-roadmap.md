@@ -22,7 +22,7 @@ For strict sessions, **accept unknown root fields** and keep any lint warning ad
 | Extra vector or raster field | Allow TileJSON extensions. Check raster DEM separately because the reference validator rejects the tested field and the VM currently omits that warning. |
 | Numeric `promoteId`, reversed source zoom bounds or non-object state entry | Accept with advisory lint findings. Reject a `promoteId` map containing a non-string value. |
 | Unrecognized source type such as `wat` | Reject if the host does not support it. A valid video declaration can also yield `Source::Unsupported`, so check the actual kind. |
-| VM error or invalid inline geometry | Reject before publication. Preserve the [overlay exception](interactive-map-api.md#why-scopes-precede-feature-picking) for a layer awaiting its local source. Continue checking that layer's expressions. |
+| VM error or invalid inline geometry | Reject before publication. Preserve the [overlay exception](../map-sessions.md#scoped-overlays) for a layer awaiting its local source. Continue checking that layer's expressions. |
 
 ### Prioritize reuse of compiled layers
 

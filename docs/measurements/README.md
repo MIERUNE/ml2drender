@@ -5,7 +5,7 @@ title: ml2drender reports and tools
 
 # ml2drender reports and tools
 
-Start with [Proposed TypeScript session contract](../issues/interactive-map-api.md) for the renderer API and its relationship to the style evaluator. These reports cover the [ml2drender source at b8b9f02](https://github.com/MIERUNE/ml2drender/tree/b8b9f02dd619a5f69e3ce8ae1738e495489f1db0) and the earlier revisions named in individual reports.
+Start with [What a map session guarantees](../map-sessions.md) for the session API. These reports cover the [ml2drender source at b8b9f02](https://github.com/MIERUNE/ml2drender/tree/b8b9f02dd619a5f69e3ce8ae1738e495489f1db0) and the earlier revisions named in individual reports.
 
 See [VM integration](integration/README.md) for the renderer roadmap and frame measurements.
 
@@ -45,6 +45,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Live layer, source and image render tests](live-layer-edits.md)
 - [Inline style replacement](set-style.md)
 - [Static map CPU time through PNG encoding](static-request.md)
+- [First static render and optimizations that did not pay off](first-static-render.md)
 - [Memory budgets for compiled Wasm styles](style-cache.md)
 - [Overlapping glyph requests with slow tiles](glyph-waterfall.md)
 - [Caches for short-lived renderers on random city tiles](short-lived-caches.md)
@@ -63,6 +64,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Pixel reuse and feature counts during a pan](pan-regions.md)
 - [Spatial candidates and moving a point](spatial-candidates.md)
 - [Editing one point of a large collection](edit-in-place.md)
+- [Untiled fills and lines on WebGPU](untiled-batches.md)
 - [Replacing one polygon in a fill bucket](fill-bucket-patches.md)
 - [Continuous symbol fades](continuous-fades.md)
 - [Stationary symbol fades](stationary-fades.md)

@@ -6,7 +6,7 @@ status: deprecated
 
 # Adoption questions for ADR 0004
 
-This issue is closed. [ADR 0004](../decisions/0004-reactivity.md) was accepted on 2026-12-30. The text below keeps the evidence and the reasoning. Current status is in the [workflow roadmap](interactive-map-roadmap.md) and the [draft contract](interactive-map-api.md).
+This issue is closed. [ADR 0004](../decisions/0004-reactivity.md) was accepted on 2026-12-30. The text below keeps the evidence and the reasoning. Current status is in the [workflow roadmap](interactive-map-roadmap.md) and the [session guide](../map-sessions.md).
 
 ## Outcome
 
@@ -49,11 +49,11 @@ This issue is closed. [ADR 0004](../decisions/0004-reactivity.md) was accepted o
 
 The session changes in #345, #347 and #348 addressed partial delivery, strict validation and in-place refresh. Test cache expiry with a controlled cache clock while holding animation time fixed. Advancing animation time alone must leave cache freshness schedules unchanged.
 
-For the host boundary, see [controlled camera and time](interactive-map-api.md#controlled-camera-and-time). Compare React and Svelte behavior against the [session measurements](../measurements/map-session/README.md), including a rapid zoom while downloads are outstanding.
+For the host boundary, see [controlled camera and time](../map-sessions.md#camera-and-time). Compare React and Svelte behavior against the [session measurements](../measurements/map-session/README.md), including a rapid zoom while downloads are outstanding.
 
 ## When should the host draw again?
 
-A slow tile and a fading label can coexist. Polling on every animation frame until the tile arrives wastes CPU. Waiting only for the tile freezes the fade. The [session contract](interactive-map-api.md#public-contract) separates resource notifications from animation ticks. A failed progressive download also needs a retry opportunity.
+A slow tile and a fading label can coexist. Polling on every animation frame until the tile arrives wastes CPU. Waiting only for the tile freezes the fade. The [session contract](../map-sessions.md#who-owns-what) separates resource notifications from animation ticks. A failed progressive download also needs a retry opportunity.
 
 | Event | Host action | What a click uses |
 | --- | --- | --- |
