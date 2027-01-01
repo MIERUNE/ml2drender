@@ -103,7 +103,7 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   assert.equal(await select.inputValue(), 'continuous');
   assert.match(await page.locator('#top-b .stats').innerText(), /CPU for this projection/);
 
-  // The initial upload alone needs more Wasm memory than the 128 MiB CPU default.
+  // Many buildings at once.
   // A fallback can still produce the right pixels, so check the selected engine too.
   const liberty = 'https://tiles.openfreemap.org/styles/liberty';
   await page.route(liberty, route => route.fulfill({ json: buildings() }));
