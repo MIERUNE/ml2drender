@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { sameInputs } from '../src/frame-inputs.ts';
-import { PassState } from '../src/pass-state.ts';
+import { sameInputs } from '../../../packages/ml2drender/src/webgpu/frame-inputs.ts';
+import { PassState } from '../../../packages/ml2drender/src/webgpu/pass-state.ts';
 
 test('cache inputs compare nested frame values and preserve draw order', () => {
   const frame = [

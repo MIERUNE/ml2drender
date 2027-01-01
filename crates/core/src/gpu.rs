@@ -184,6 +184,12 @@ type FarGrid = (Arc<camera::HeightField>, [usize; 4]);
 /// `HeightField::shape`.
 type GridShape = ([usize; 2], [bool; 2]);
 
+/// What the host has set, without anything that the executor holds.
+fn gpu_settings(old: Meshes) -> Meshes {
+    let Meshes { ground_pitch, ground_lighting, host_grid, globe_relief, hides_marks, .. } = old;
+    Meshes { ground_pitch, ground_lighting, host_grid, globe_relief, hides_marks, ..Default::default() }
+}
+
 impl Meshes {
     /// The grid of the host or the style, and that of the distance.
     pub(crate) fn ground(&self) -> (Option<&Arc<camera::HeightField>>, Option<&FarGrid>) {
@@ -711,6 +717,13 @@ impl Renderer {
         // Only without terrain does a tilted map show all that is in view.
         self.refresh_style_projection();
         Ok(())
+    }
+
+    /// Forget what the executor holds, so that the next frame is complete. Call it when the device is lost, when a
+    /// frame could not be uploaded, or before another executor takes over. Tiles, labels and fades stay.
+    pub fn reset_gpu(&mut self) {
+        self.settle_hits();
+        self.gpu = gpu_settings(std::mem::take(&mut self.gpu));
     }
 
     /// Whether buildings hide the circles and labels that stand behind them in layers above. In GL JS, and by default,

@@ -1030,6 +1030,13 @@ pub extern "C" fn renderer_gpu_frame(r: u32) -> u32 {
     })
 }
 
+/// Make the next frame complete (see `Renderer::reset_gpu`).
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_reset(r: u32) {
+    with_renderer(r, |renderer| renderer.reset_gpu());
+}
+
 /// See `Renderer::hide_marks_behind_buildings`.
 #[cfg(feature = "gpu-prototype")]
 #[unsafe(no_mangle)]

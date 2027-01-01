@@ -5,6 +5,7 @@ import {
 import { createBackend } from './create-backend.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { type CacheOptions, type SharedCache, WasmCache } from './shared-cache.ts';
+import { type GpuPainter, openPainter, type PainterOption } from './gpu-painter.ts';
 import type { WasmBackend } from './wasm-backend.ts';
 import { packCodepoints, sharedWasm } from './wasm-bridge.ts';
 import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
@@ -227,18 +228,41 @@ export function createMapSession(options: SessionOptions = {}): MapSession {
   } = options;
   if (typeof reusePixelBuffer !== 'boolean') throw new TypeError('reusePixelBuffer must be a boolean');
   if (retryPolicy !== 'backoff' && retryPolicy !== 'manual') throw new TypeError("retryPolicy must be 'backoff' or 'manual'");
-  return createSession(async (style, invalidate) => {
+  const open = (options as PainterOption)[openPainter];
+  let opening: Promise<GpuPainter | string> | undefined;
+  let painter: GpuPainter | undefined;
+  let disposed = false;
+  let redraw = () => {};
+  const session = createSession(async (style, invalidate) => {
+    // A later style can have a core of its own, but the session has one device.
+    redraw = invalidate;
+    opening ??= open?.(() => redraw()).then(
+      opened => {
+        if (disposed) opened.dispose();
+        return painter = opened;
+      },
+      error => error instanceof Error ? error.message : String(error),
+    );
+    const gpu = await opening;
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
     return createBackend(
       style,
-      { ...options, localIdeographFontFamily, onResourceError },
+      { ...options, ...(typeof gpu === 'object' && { wasm: gpu.module }), localIdeographFontFamily, onResourceError },
       {
         queryable, reusePixelBuffer, retryPolicy, symbolFadeDuration: options.symbolFadeDuration, onError,
-        onArrival: invalidate, onInvalidate: progressive ? invalidate : undefined,
+        onArrival: invalidate, onInvalidate: progressive ? invalidate : undefined, painter: gpu,
       },
     );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle), error => {
     const reason = error instanceof Error ? error.message : String(error);
     onError(new Error(`The renderer crashed and was restarted: ${reason}`, { cause: error }));
   });
+  return open ? {
+    ...session,
+    dispose() {
+      disposed = true;
+      session.dispose();
+      painter?.dispose();
+    },
+  } : session;
 }

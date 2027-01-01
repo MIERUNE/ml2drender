@@ -1,5 +1,5 @@
 import { Core, Hits, loadCore, type Frame, type View } from '../src/core.ts';
-import { Executor } from '../src/executor.ts';
+import { Executor } from '../../../packages/ml2drender/src/webgpu/executor.ts';
 import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Point, type Shape } from '../src/scene.ts';
 
 import { label, labelStyle, points } from '../src/labels.ts';

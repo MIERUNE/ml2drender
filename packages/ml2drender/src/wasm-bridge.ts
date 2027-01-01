@@ -61,6 +61,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
     rgbaPtr: number, rgbaLen: number, width: number, height: number): void;
   renderer_provide_part?(handle: number, urlPtr: number, urlLen: number, dataPtr: number, dataLen: number, total: number): void;
   renderer_render_frame(handle: number, oldest: number, time: number): number;
+  renderer_gpu_reset?(handle: number): void;
   renderer_gpu_frame_ms?(handle: number, pitch: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderer_render_frame_ms?(handle: number, oldest: number, nowMs: number, symbolFadeDuration: number): number;
   renderInterruptible?(flag: Int32Array, handle: number, oldest: number, nowMs: number, duration: number): number;
@@ -122,23 +123,26 @@ export const MAX_RETRY_MS = 60_000;
 /** The bundled module, compiled once. */
 let bundled: Promise<WebAssembly.Module> | undefined;
 
+export async function compileWasm(url: string): Promise<WebAssembly.Module> {
+  const response = await fetch(url);
+  if (!response.ok) {
+    await response.body?.cancel();
+    if (response.status === 404) throw new Error(`WASM not found: ${url}`);
+    throw new Error(`Resource fetch failed: HTTP ${response.status} ${url}`);
+  }
+  if (response.headers.get('content-type') === 'application/wasm' && WebAssembly.compileStreaming) {
+    return WebAssembly.compileStreaming(response);
+  }
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+
 export async function loadWasm(module: WebAssembly.Module | undefined, limit: number): Promise<WasmExports> {
   if (!module) {
     // Vite bundles this asset for browsers. Workers supply their imported module and
     // never fetch or compile WASM at runtime. Fetched directly: `loadResource` serves the style.
     if (!bundled) {
       const url = new URL('../wasm/ml2drender_wasm.wasm', import.meta.url).href;
-      bundled = fetch(url).then(async (response) => {
-        if (!response.ok) {
-          await response.body?.cancel();
-          if (response.status === 404) throw new Error(`WASM not found: ${url}`);
-          throw new Error(`Resource fetch failed: HTTP ${response.status} ${url}`);
-        }
-        if (response.headers.get('content-type') === 'application/wasm' && WebAssembly.compileStreaming) {
-          return WebAssembly.compileStreaming(response);
-        }
-        return WebAssembly.compile(await response.arrayBuffer());
-      });
+      bundled = compileWasm(url);
       // A failed load is retried by the next call.
       bundled.catch(() => { bundled = undefined; });
     }

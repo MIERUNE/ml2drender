@@ -7,7 +7,7 @@ title: Why ml2drender
 
 Suppose you move a road on a map in a browser. You want its casing, name and selection area to follow the new line. Later, a server needs to produce a high-resolution image of that same road network in a local coordinate system. With ml2drender, the application can use the same MapLibre style and edited data for both jobs. The server needs no GPU.
 
-The CPU renderer supports interactive maps and independent images in the same projected view, and aims not to give up on MapLibre Style Spec visual features without a GPU. The next goal is to preserve that agreement when a GPU draws the interactive map.
+The CPU renderer supports interactive maps and independent images in the same projected view, and aims not to give up on MapLibre Style Spec visual features without a GPU. The goal is to preserve that agreement when a GPU draws the interactive map.
 
 ## From an edit to an image
 
@@ -25,7 +25,7 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 | Interactive CPU maps | JavaScript sessions support Web Mercator, zero-pitch globe views and explicit CRSs. The Rust CPU core also tilts flat maps and globes through `Renderer::set_pitch`. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
 | Buildings on the CPU | Opt-in `cpu-extrusion` experiment on flat and tilted maps and tiles; globe buildings, terrain and elevated lines run on the CPU through the [software perspective](issues/software-perspective.md) pass. |
 | Terminal map | [Experimental example](../examples/terminal/README.md) |
-| Interactive WebGPU maps | [Prototype](../examples/webgpu-prototype/README.md) outside the public API |
+| Interactive WebGPU maps | [Experimental option](../README.md#draw-with-webgpu) of `createBrowserMap` for flat maps in Web Mercator and explicit CRSs. Globes, tilt and terrain are in the [prototype](../examples/webgpu-prototype/README.md) only. |
 | Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates and feature queries. Browser controls follow the projected grid. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
 | SVG export | [Design proposal](issues/rendering-backends.md#candidate-svg-export) |
 

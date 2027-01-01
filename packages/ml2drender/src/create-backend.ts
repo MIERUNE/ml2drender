@@ -11,7 +11,7 @@ import { encoder, wasmLimit } from './wasm-memory.ts';
 
 /** What independent images do without. `onArrival` marks a session. */
 export type FrameSettings = Partial<Pick<BackendSettings,
-  'queryable' | 'reusePixelBuffer' | 'retryPolicy' | 'onArrival' | 'onInvalidate' | 'onError'>> & { symbolFadeDuration?: number };
+  'queryable' | 'reusePixelBuffer' | 'retryPolicy' | 'onArrival' | 'onInvalidate' | 'onError' | 'painter'>> & { symbolFadeDuration?: number };
 
 /** `frames` draws a changing view: a session's, or that of the demo's renderer (`internal/continuous.ts`). */
 export async function createBackend(
@@ -20,6 +20,7 @@ export async function createBackend(
 ): Promise<WasmBackend> {
   const {
     queryable = false, reusePixelBuffer = false, retryPolicy = 'backoff', onArrival, onInvalidate, onError, symbolFadeDuration = 0,
+    painter,
   } = frames;
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
@@ -98,5 +99,6 @@ export async function createBackend(
     onResourceError: options.onResourceError,
     retryPolicy,
     onArrival,
+    painter,
   }, wasm, input, snapshot, sourceFilters);
 }

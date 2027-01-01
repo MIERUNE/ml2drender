@@ -867,6 +867,39 @@ fn a_failed_frame_loses_no_change() {
     assert_eq!(scene.show(), 2 * mesh_bytes(4));
 }
 
+/// What another executor needs after the first one is lost.
+#[test]
+fn a_reset_makes_the_next_frame_complete() {
+    let line = json!({"id":"edges","type":"line","source":"s","paint":{"line-width":3}});
+    let layers = [fill(&json!({"fill-color":"#a00"}), &json!({})), line, circle(), labels().remove(1)];
+    let features = parcels();
+    let mut r = renderer(&features, &layers, view());
+    r.enable_feature_queries();
+    let mut first = Gpu::default();
+    first.apply(&r.gpu_frame().unwrap());
+    let shown = r.take_feature_index().unwrap();
+    first.apply(&r.gpu_frame().unwrap());
+    assert_eq!(first.written, 0, "nothing changed");
+
+    r.reset_gpu();
+    let mut second = Gpu::default();
+    second.apply(&r.gpu_frame().unwrap());
+    let mut fresh = renderer(&features, &layers, view());
+    fresh.enable_feature_queries();
+    let mut expected = Gpu::default();
+    expected.apply(&fresh.gpu_frame().unwrap());
+    assert!(second.written > 0);
+    assert_eq!(second.written, expected.written);
+    assert_eq!(second.meshes, expected.meshes);
+
+    // The hits on screen still answer, like those of the new frame.
+    let index = fresh.take_feature_index().unwrap();
+    let expected = hits(&mut fresh, index);
+    assert_hits(&mut r, shown, &expected);
+    let index = r.take_feature_index().unwrap();
+    assert_hits(&mut r, index, &expected);
+}
+
 #[test]
 fn a_rebuilt_bucket_uploads_what_differs() {
     let mut scene = Scene::new(json!({"fill-sort-key":["-",0,["get","key"]]}));

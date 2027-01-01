@@ -1,6 +1,6 @@
 # WebGPU rendering prototype
 
-A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The code may be discarded. The frame format is private.
+A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The frame format is private. The executor is part of `@ml2drender/wasm`, where [`createBrowserMap`](../../README.md#draw-with-webgpu) uses it for flat maps.
 
 ## Compare with the CPU renderer
 
@@ -415,7 +415,7 @@ Terrain lighting changes write only the per-draw uniforms. The map texture, terr
 
 ## How it works
 
-`Renderer::gpu_frame` (Cargo feature `gpu-prototype`) returns draws, the bytes that changed and a hit index. [The executor](src/executor.ts) queues prepared frames. Presenting applies their writes in order, draws the newest one and switches the hits in the same synchronous step.
+`Renderer::gpu_frame` (Cargo feature `gpu-prototype`) returns draws, the bytes that changed and a hit index. [The executor](../../packages/ml2drender/src/webgpu/executor.ts) queues prepared frames. Presenting applies their writes in order, draws the newest one and switches the hits in the same synchronous step.
 
 Each fill and line bucket has a revision and logs which features changed. The frame asks for the changes since the revision it last used, and reads only those features to update triangles, colors and hits. Asking does not clear the log, so a frame that fails loses nothing and several consumers can follow one bucket. A bucket that was built again has a new generation. The frame then compares a 64-bit hash for each feature and uploads those that differ.
 
@@ -532,7 +532,7 @@ An orthographic tile output and a PROJJSON view leave such a layer out, and the 
 
 ### Opacity and blending of whole layers
 
-A layer with `*-layer-opacity` or `*-layer-blend` is drawn into a texture of its own and then put on the layers below. The formulas of [composite.ts](src/composite.ts) are those of the CPU. `normal`, `plus-lighter` and `screen` use fixed blending, and the others read a copy of what is below. A change of either property uploads nothing. The errors of one step that rounding leaves in the layers below can become two or three, and more with `color-burn`, which divides by the color of the layer.
+A layer with `*-layer-opacity` or `*-layer-blend` is drawn into a texture of its own and then put on the layers below. The formulas of [composite.ts](../../packages/ml2drender/src/webgpu/composite.ts) are those of the CPU. `normal`, `plus-lighter` and `screen` use fixed blending, and the others read a copy of what is below. A change of either property uploads nothing. The errors of one step that rounding leaves in the layers below can become two or three, and more with `color-burn`, which divides by the color of the layer.
 
 ### Changes in time
 

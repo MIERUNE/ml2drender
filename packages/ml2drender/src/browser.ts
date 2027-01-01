@@ -182,8 +182,18 @@ export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresente
     }
     displayed = update?.token;
   }
+  function drawBitmap(bitmap: ImageBitmap) {
+    reset();
+    if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
+    if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
+    ctx!.globalCompositeOperation = 'copy'; // A translucent picture replaces the last one.
+    ctx!.drawImage(bitmap, 0, 0);
+    ctx!.globalCompositeOperation = 'source-over';
+  }
   function present(frame: DisplayFrame, commit: (draw: () => void) => boolean): Promise<boolean> | boolean {
     if (disposed) return false;
+    const { bitmap } = frame;
+    if (bitmap) return commit(() => drawBitmap(bitmap));
     if ('image' in frame) {
       const image = (frame as MapFrame).image;
       return commit(() => draw(image));
