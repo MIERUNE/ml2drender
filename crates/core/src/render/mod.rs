@@ -58,7 +58,9 @@ use crate::tile::{RenderTile, Transform};
 pub(crate) use bucket::cache_bytes;
 pub use bucket::{BucketFeature, TileBuckets, TileFeatures, classify_ring_indices, classify_rings};
 pub(crate) use bucket::{BucketInputs, BucketKey, GeometryBucket, HostShape, StoredShape, bucket_inputs, keep_edited};
-use bucket::{BucketPaths, Rounding, classify_paths, geometry_type, point_bounds, signed_area};
+use bucket::{
+    BucketPaths, Rounding, append_packed_scaled, classify_paths, geometry_type, point_bounds, scale_point, signed_area,
+};
 use coordinates::CrsOffsets;
 pub(crate) use densify::SMOOTH_BUFFER;
 #[cfg(test)]

@@ -321,7 +321,10 @@ impl FillPolygon {
     }
 
     fn bounds_of(points: &[[f64; 2]]) -> [f32; 4] {
-        let bounds = super::point_bounds(points.iter());
+        Self::bounds_from(super::point_bounds(points.iter()))
+    }
+
+    fn bounds_from(bounds: [f64; 4]) -> [f32; 4] {
         // Round outwards even when a tile coordinate is beyond exact f32 integers.
         let [l, t, r, b] = bounds.map(|v| v as f32);
         [l.next_down(), t.next_down(), r.next_up(), b.next_up()]

@@ -117,6 +117,28 @@ pub(super) fn scale_point(p: &[i32; 2], scale: f64) -> [f64; 2] {
     if scale.trunc() == scale { q } else { q.map(f64::round) }
 }
 
+/// Decode a packed MVT geometry into `points` and `offsets`, returning raw `[min, max]` bounds.
+/// Shared by `BucketPaths::load_with_loader` and `FillBucket::build` so `tinymvt`'s path decoder
+/// is only monomorphized once.
+pub(super) fn append_packed_scaled(
+    packed: &mvt::PackedGeometry,
+    points: &mut Vec<[f64; 2]>,
+    offsets: &mut Vec<u32>,
+    scale: f64,
+) -> ([i32; 2], [i32; 2]) {
+    let int_scale = scale.trunc() == scale;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    let _ = packed.raw().append_paths_with_transform(points, offsets, |p| {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+        let q = [p[0] as f64 * scale, p[1] as f64 * scale];
+        if int_scale { q } else { q.map(f64::round) }
+    });
+    ([min_x, min_y], [max_x, max_y])
+}
+
 #[derive(Default)]
 pub(super) struct Rounding {
     pub(super) distance: f64,
@@ -248,9 +270,7 @@ impl BucketPaths {
             && packed.cached().is_none()
         {
             // The decoder rolls both buffers back on malformed geometry.
-            let _ = packed
-                .raw()
-                .append_paths_with_transform(&mut self.points, &mut self.offsets, |p| scale_point(&p, scale));
+            append_packed_scaled(packed, &mut self.points, &mut self.offsets, scale);
             if loader.projection.is_none() {
                 return;
             }

@@ -1,11 +1,13 @@
 //! Builds a tile's `FillBucket`: joins rings to polygons, and shapes them for the projection.
 
 use super::{FillBucket, FillPolygon, RingCheck, bent_short_edge, folded, projected_ring_outline, triangle_outline};
+use crate::mvt;
 use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
 use crate::render::patch::Edits;
 use crate::render::{
     BucketPaths, CrsOffsets, Ctx, EXTENT, GeomType, Granularity, Layer, RefCell, RenderTile, Rounding, SMOOTH_BUFFER,
-    Split, TileFeatures, UNPROJECTED, bent, bounds_overlap, classify_paths, rounded, signed_area,
+    Split, TileFeatures, UNPROJECTED, append_packed_scaled, bent, bounds_overlap, classify_paths, rounded, scale_point,
+    signed_area,
 };
 use crate::reproject::Warp;
 use std::cell::OnceCell;
@@ -29,7 +31,10 @@ impl FillBucket {
         let per_feature = selection.per_feature();
         let count = selection.len();
         let projection = if count == 0 { None } else { MeshProjection::new(layer, ctx, &tf.tile) };
-        let loader = (count > 0).then(|| BucketPaths::loader(ctx, tf, Granularity::Fill));
+        let loader = (count > 0 && (projection.is_some() || rounding.is_some()))
+            .then(|| BucketPaths::loader(ctx, tf, Granularity::Fill));
+        let scale = EXTENT / tf.layer.extent as f64;
+        let int_scale = scale.trunc() == scale;
         let mut rings = BucketPaths::default();
         let mut mesh = MeshBuilder::default();
         let mut groups = Vec::new();
@@ -40,8 +45,24 @@ impl FillBucket {
                 continue;
             }
             representative.get_or_insert(i);
-            rings.load_with_loader(tf, index, rounding.as_mut(), loader.as_ref().unwrap());
             let first = mesh.polygons.len();
+            if loader.is_none()
+                && mesh.try_add_single_mercator_ring(
+                    &tf.layer.features[index].geometry,
+                    scale,
+                    int_scale,
+                    area,
+                    &mut rings,
+                )
+            {
+                if per_feature {
+                    groups.push((i, first..mesh.polygons.len()));
+                }
+                continue;
+            }
+            if let Some(loader) = loader.as_ref() {
+                rings.load_with_loader(tf, index, rounding.as_mut(), loader);
+            }
             // A single feature can hold thousands of disjoint buildings.
             // Reserve the full input only when keeping all its polygons.
             if projection.is_none() && area.is_none() && rings.iter().len() > 1 {
@@ -350,6 +371,82 @@ struct MeshBuilder {
 }
 
 impl MeshBuilder {
+    /// Decode a Mercator polygon feature directly into `self.points`, handling single-ring
+    /// features in place with O(1) bounds from raw coordinates. Multi-ring features are moved
+    /// into `rings` and return `false` so the caller runs `classify_paths`.
+    fn try_add_single_mercator_ring(
+        &mut self,
+        geometry: &mvt::Geometry,
+        scale: f64,
+        int_scale: bool,
+        area: Option<[f32; 4]>,
+        rings: &mut BucketPaths,
+    ) -> bool {
+        let start = self.points.len();
+        rings.offsets.clear();
+        rings.offsets.push(u32::try_from(start).expect("too many bucket vertices"));
+        let (min_x, min_y, max_x, max_y) = if let mvt::Geometry::Packed(packed) = geometry
+            && packed.cached().is_none()
+        {
+            let ([lx, ly], [hx, hy]) = append_packed_scaled(packed, &mut self.points, &mut rings.offsets, scale);
+            (lx, ly, hx, hy)
+        } else {
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for line in geometry.iter() {
+                self.points.reserve(line.len());
+                for &p in line {
+                    min_x = min_x.min(p[0]);
+                    min_y = min_y.min(p[1]);
+                    max_x = max_x.max(p[0]);
+                    max_y = max_y.max(p[1]);
+                    let q = [p[0] as f64 * scale, p[1] as f64 * scale];
+                    self.points.push(if int_scale { q } else { q.map(f64::round) });
+                }
+                rings.offsets.push(u32::try_from(self.points.len()).expect("too many bucket vertices"));
+            }
+            (min_x, min_y, max_x, max_y)
+        };
+        match rings.offsets.len() {
+            // Empty or malformed geometry: match `classify_paths`'s empty polygon entry.
+            0 | 1 => {
+                self.points.truncate(start);
+                let ring_start = self.ring_lens.len();
+                self.polygons.push(self.polygon_with_bounds(start, ring_start, FillPolygon::bounds_of(&[])));
+                true
+            }
+            // Common single-ring feature: points are already in place and bounds are known.
+            2 => {
+                let bounds = if min_x <= max_x {
+                    let [l, t] = scale_point(&[min_x, min_y], scale);
+                    let [r, b] = scale_point(&[max_x, max_y], scale);
+                    FillPolygon::bounds_from([l, t, r, b])
+                } else {
+                    FillPolygon::bounds_of(&[])
+                };
+                if area.is_some_and(|a| !bounds_overlap(bounds, a)) {
+                    self.points.truncate(start);
+                    return true;
+                }
+                let ring_start = self.ring_lens.len();
+                self.ring_lens.push(self.points.len() - start);
+                self.polygons.push(self.polygon_with_bounds(start, ring_start, bounds));
+                true
+            }
+            // Multi-ring feature: hand decoded points back to `rings` for `classify_paths`.
+            _ => {
+                rings.points.clear();
+                rings.crs.clear();
+                rings.points.extend_from_slice(&self.points[start..]);
+                self.points.truncate(start);
+                let base = start as u32;
+                for o in &mut rings.offsets {
+                    *o -= base;
+                }
+                false
+            }
+        }
+    }
+
     /// A Mercator polygon without holes. Check the source slice before copying it.
     fn add_ring(&mut self, ring: &[[f64; 2]], area: Option<[f32; 4]>) {
         let bounds = FillPolygon::bounds_of(ring);
@@ -571,5 +668,95 @@ impl MeshBuilder {
             return (edge, None);
         }
         (false, Some(first..self.outline.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_mesh(geoms: &[mvt::Geometry], scale: f64, area: Option<[f32; 4]>) -> MeshBuilder {
+        let mut mesh = MeshBuilder::default();
+        let mut rings = BucketPaths::default();
+        for geom in geoms {
+            rings.points.clear();
+            rings.crs.clear();
+            rings.offsets.clear();
+            rings.offsets.push(0);
+            for line in geom.iter() {
+                rings.points.extend(line.iter().map(|p| scale_point(p, scale)));
+                rings.offsets.push(rings.points.len() as u32);
+            }
+            classify_paths(rings.iter(), 500, |polygon| {
+                if let [(_, i)] = polygon {
+                    mesh.add_ring(rings.path(*i), area);
+                } else {
+                    mesh.add(
+                        &rings,
+                        polygon.iter().map(|&(_, i)| i),
+                        None::<&MeshProjection<fn([f64; 2]) -> [f64; 2]>>,
+                    );
+                }
+            });
+        }
+        mesh
+    }
+
+    fn direct_mesh(geoms: &[mvt::Geometry], scale: f64, area: Option<[f32; 4]>) -> MeshBuilder {
+        let mut mesh = MeshBuilder::default();
+        let int_scale = scale.trunc() == scale;
+        let mut rings = BucketPaths::default();
+        for geom in geoms {
+            if !mesh.try_add_single_mercator_ring(geom, scale, int_scale, area, &mut rings) {
+                classify_paths(rings.iter(), 500, |polygon| {
+                    if let [(_, i)] = polygon {
+                        mesh.add_ring(rings.path(*i), area);
+                    } else {
+                        mesh.add(
+                            &rings,
+                            polygon.iter().map(|&(_, i)| i),
+                            None::<&MeshProjection<fn([f64; 2]) -> [f64; 2]>>,
+                        );
+                    }
+                });
+            }
+        }
+        mesh
+    }
+
+    fn assert_meshes_identical(a: &MeshBuilder, b: &MeshBuilder) {
+        assert_eq!(a.points, b.points);
+        assert_eq!(a.ring_lens, b.ring_lens);
+        assert_eq!(a.polygons.len(), b.polygons.len());
+        for (pa, pb) in a.polygons.iter().zip(&b.polygons) {
+            assert_eq!(pa.points, pb.points);
+            assert_eq!(pa.ring_lens, pb.ring_lens);
+            assert_eq!(pa.bounds, pb.bounds);
+        }
+    }
+
+    #[test]
+    fn mercator_direct_decode_matches_reference_across_ring_shapes_and_culling() {
+        let sq = |x: i32, y: i32, s: i32| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+        let hole = |x: i32, y: i32, s: i32| sq(x, y, s).into_iter().rev().collect::<Vec<_>>();
+        let zero = vec![[0, 0], [10, 0], [0, 0]];
+        let mut many_holes = vec![sq(0, 0, 2000)];
+        for i in 0..505 {
+            many_holes.push(hole(10 + (i % 40) * 40, 10 + (i / 40) * 40, 5 + (i % 7)));
+        }
+        let geoms = vec![
+            mvt::Geometry::from_paths(vec![]),
+            mvt::Geometry::from_paths(vec![sq(0, 0, 20)]),
+            mvt::Geometry::from_paths(vec![sq(500, 500, 30)]),
+            mvt::Geometry::from_paths(vec![sq(0, 0, 100), zero.clone(), hole(10, 10, 20), sq(200, 0, 40), zero]),
+            mvt::Geometry::from_paths(many_holes),
+        ];
+        for scale in [2.0, 8192.0 / 3000.0] {
+            for area in [None, Some([-10.0, -10.0, 300.0, 300.0])] {
+                let expected = reference_mesh(&geoms, scale, area);
+                let actual = direct_mesh(&geoms, scale, area);
+                assert_meshes_identical(&expected, &actual);
+            }
+        }
     }
 }
