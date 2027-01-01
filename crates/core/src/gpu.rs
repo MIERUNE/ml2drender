@@ -1944,6 +1944,12 @@ impl Renderer {
                 })
                 .collect();
         covers.extend(samples);
+        let boundary = projected.as_ref().and_then(|t| t.warp()).filter(|w| !w.all_valid).and_then(|warp| {
+            let pixels = warp.gpu_boundary();
+            let location = [out.len(), pixels.len()];
+            out.payload.extend(pixels.flatten().flat_map(u32::to_le_bytes));
+            (location[1] != 0).then_some(location)
+        });
         let pending = clocks.labels.is_some_and(|(fades, _)| fades.pending)
             || clocks.rasters.is_some_and(|(fades, _)| fades.pending)
             || !self.paint_transitions.is_empty();
@@ -1958,7 +1964,7 @@ impl Renderer {
         let clear = if seen.is_some_and(|seen| !seen.covers_view) { [0; 4] } else { clear };
         let header =
             json!({"width":w - 2 * margin[0],"height":h - 2 * margin[1],"map":map,"drape":drape.map(|d|d.0),"pixelRatio":transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
-            "draws":draws,"drops":drops,"covers":covers,"bent":bent.map(|bent| bent.numbers()),"hidesMarks":hides_marks,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
+            "draws":draws,"drops":drops,"covers":covers,"boundary":boundary,"bent":bent.map(|bent| bent.numbers()),"hidesMarks":hides_marks,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
             .to_string();
         Ok((out.finish(&header), index, inputs))
     }

@@ -331,7 +331,7 @@ const tests = {
       e.prepare(core.gpuFrame());
       e.present();
       const data = await e.pixels();
-      let changed = 0, circle = 0, fill = 0, road = 0, text = 0;
+      let changed = 0, far = 0, circle = 0, fill = 0, road = 0, text = 0;
       for (let i = 0; i < data.length; i += 4) {
         const [r, g, b] = [data[i]!, data[i + 1]!, data[i + 2]!];
         if (r > 230 && g < 10) circle++;
@@ -339,11 +339,13 @@ const tests = {
         if (g > 230 && r < 20) road++;
         if (r > 200 && g > 200 && b > 200) text++;
         const alpha = cpu.bytes[i + 3]! / 255;
-        if ([0, 1, 2, 3].some(k => Math.abs(data[i + k]! - cpu.bytes[i + k]! * (k === 3 ? 1 : alpha)) > 6)) changed++;
+        const error = Math.max(...[0, 1, 2, 3].map(k => Math.abs(data[i + k]! - cpu.bytes[i + k]! * (k === 3 ? 1 : alpha))));
+        if (error > 6) changed++;
+        if (error > 32) far++;
       }
       const probes = [[192, 96], [192, 104], [192, 109], [112, 96], [192, 115]];
       const hits = probes.map(([x, y]) => [cpu.hits.at(x!, y!), e.hits(x!, y!)]);
-      stats.push({ stage, changed, circle, fill, road, text, hits, skipped: e.skipped, length: data.length });
+      stats.push({ stage, changed, far, circle, fill, road, text, hits, skipped: e.skipped, length: data.length });
       cpu.hits.free();
     }
     core.free();

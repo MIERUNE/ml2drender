@@ -1,3 +1,4 @@
+import { ProjectedBoundary } from './output.ts';
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
 import { SceneMSAA } from './msaa.ts';
 import { Composites, type Group } from './composite.ts';
@@ -85,6 +86,7 @@ interface Header {
   images: { image: number; start: number; width: number; height: number }[];
   unusedImages: number[];
   /** Tiles with their number and corners. Later ones own the pixels that they share with earlier ones. */
+  boundary?: [number, number] | null;
   covers: (Cover[] | { pixels: number; uv?: boolean })[];
   /** Bent::numbers in crates/core/src/gpu/bent.rs, if a globe has terrain. */
   bent: number[] | null;
@@ -1188,6 +1190,7 @@ export class Executor {
   /** Of pictures on a globe, which need no vertices. */
   readonly #globePictures: Partial<Record<Kind, GPURenderPipeline>>;
   /** By size and tiles. */
+  readonly #boundary: ProjectedBoundary;
   #projectedCovers = new Map<number, GPUTexture>();
   #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer; places: GPUBuffer }>();
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
@@ -1199,6 +1202,7 @@ export class Executor {
 
   private constructor(device: GPUDevice, canvas: HTMLCanvasElement | OffscreenCanvas) {
     this.#device = device;
+    this.#boundary = new ProjectedBoundary(device);
     this.#composites = new Composites(device, 'rgba8unorm');
     const context = canvas.getContext('webgpu');
     if (!context || !('configure' in context)) throw new Error('WebGPU canvas is unavailable');
@@ -1499,6 +1503,7 @@ export class Executor {
         const bytesPerRow = cover.uv ? width * 8 : Math.ceil(width / 2) * 4;
         this.#device.queue.writeTexture({ texture }, payload, { offset: cover.pixels, bytesPerRow }, [width, height]);
       });
+      this.#boundary.prepare(header, payload);
       this.uploaded += payload.byteLength;
       this.#shown?.hits?.free();
       this.#shown = { header, hits };
@@ -1990,6 +1995,7 @@ export class Executor {
     }
     if (!painted) pass = begin('clear');
     pass?.end();
+    this.#boundary.smooth(encoder, canvasTexture);
     this.#device.queue.submit([encoder.finish()]);
   }
 
