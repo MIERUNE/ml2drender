@@ -91,7 +91,7 @@ test('projected renders and exports run alone, including across failures', async
   assert.equal(posted.length, 1);
   finish(1);
   assert.equal(posted.length, 2);
-  reply({ kind: 'error', generation: 0, id: 2, message: 'projection error' });
+  reply({ kind: 'error', generation: 0, id: 2, message: 'projection error', gpu: false });
   assert.equal(posted.length, 3);
   reply({ kind: 'source', generation: 0, id: 3, data: new ArrayBuffer(0), renderMs: 0 });
   assert.equal(posted.length, 4);

@@ -34,6 +34,8 @@ export interface Core {
   backgroundErrors?: Map<string, unknown>;
   /** When to request a failed background download again. */
   retries?: Map<string, { failures: number; at: number }>;
+  /** The redraw that makes the earliest of those requests. */
+  retryRedraw?: ReturnType<typeof setTimeout>;
   uses: number;
   pending: Requests;
   pendingGlyphs: GlyphRequests;
@@ -238,10 +240,10 @@ export class WasmResourceLoader {
     pendingGlyphs.clear();
   }
 
-  /** Download in the background and notify. An optional download leaves the picture as it is
-   * when it fails, and later renders request it again per `retryPolicy`. */
+  /** Download in the background and notify. Renders request a failed download again per `retryPolicy`.
+   * An optional one leaves the picture as it is when it fails. Others notify when it is time to retry. */
   follow(core: Core, url: string, ticket: number, notify: () => void, optional: boolean): void {
-    if (optional && this.postponed(core, url)) return;
+    if (this.postponed(core, url)) return optional ? undefined : this.scheduleRetry(core, notify);
     const existing = core.pending.get(url);
     const sub = existing && core.subscriptions?.get(existing);
     if (existing && sub) {
@@ -285,9 +287,12 @@ export class WasmResourceLoader {
       redraw = !optional;
       markTrap(this.wasm, error);
       if (this.isDisposed() || core.retired) return;
-      if (optional) this.postpone(core, key);
+      this.postpone(core, key);
       if (!current()) return;
-      if (!optional) this.pauseDiscovery();
+      if (!optional) {
+        this.pauseDiscovery();
+        this.scheduleRetry(core, notify);
+      }
       if (this.settings.onError) this.settings.onError(error);
       else if (optional) console.error(error);
       else (core.backgroundErrors ??= new Map()).set(key, error);
@@ -313,7 +318,18 @@ export class WasmResourceLoader {
     else core.glyphRedraw ??= setTimeout(fire, wait);
   }
 
+  /** Without this, a map at rest would never ask for a failed download again. */
+  private scheduleRetry(core: Core, notify: () => void): void {
+    const now = this.settings.clock();
+    const next = Math.min(...[...core.retries!.values()].map(({ at }) => at).filter(at => at > now));
+    clearTimeout(core.retryRedraw);
+    core.retryRedraw = Number.isFinite(next) ? setTimeout(() => {
+      if (!this.isDisposed() && !core.retired) notify();
+    }, next - now) : undefined;
+  }
+
   detachAll(core: Core): void {
+    clearTimeout(core.retryRedraw);
     const subscriptions = core.subscriptions;
     if (!subscriptions?.size) return;
     const reason = new DOMException('Renderer retired.', 'AbortError');
@@ -443,7 +459,7 @@ export class WasmResourceLoader {
   ): void {
     const fonts = requests.map(r => r.font);
     const key = `glyphs:${fonts.join('\0')}`;
-    if (optional && this.postponed(core, key)) return;
+    if (this.postponed(core, key)) return optional ? undefined : this.scheduleRetry(core, notify);
     for (const batch of this.acquireGlyphBatches(core, requests)) {
       const existing = core.subscriptions?.get(batch);
       if (existing) {
