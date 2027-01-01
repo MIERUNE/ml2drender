@@ -10,10 +10,10 @@ let module: Promise<WebAssembly.Module> | undefined;
 export async function createGpu(invalidate: () => void) {
   const canvas = new OffscreenCanvas(1, 1);
   const gpu = await Executor.create(canvas);
-  let lost = false;
+  let lost: GPUDeviceLostInfo | undefined;
   void gpu.lost.then(info => {
     if (info.reason === 'destroyed') return;
-    lost = true;
+    lost = info;
     invalidate();
   });
   try {
@@ -25,7 +25,7 @@ export async function createGpu(invalidate: () => void) {
       wasm: await module,
       destroy: () => gpu.destroy(),
       async render(renderer: MapRenderer, view: View, signal: AbortSignal) {
-        if (lost) throw new Error('WebGPU device lost');
+        if (lost) throw new Error(`The GPU device was lost. ${lost.message}`.trim());
         const { bytes, loading } = await renderer[renderGpuFrame](view, signal);
         signal.throwIfAborted();
         gpu.prepare({ bytes });
