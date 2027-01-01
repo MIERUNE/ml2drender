@@ -5,8 +5,24 @@ import { serve, type Metrics } from './worker.ts';
 import type { MapRenderer } from '@ml2drender/wasm';
 
 const current = new AsyncLocalStorage<Metrics>();
-type Exports = { memory: WebAssembly.Memory; renderer_prepare_base(h: number): number; renderer_render(h: number, t: number): number };
+type Encode = (ptr: number, len: number, width: number, height: number) => number;
+type Exports = {
+  memory: WebAssembly.Memory;
+  renderer_prepare_base(h: number): number;
+  renderer_render(h: number, t: number): number;
+  encode_png: Encode;
+  encode_webp: Encode;
+};
 const observed = new WeakMap<Exports, Exports>();
+
+// renderEncoded includes both stages. Time the split only in the local probe.
+function timedEncoder(encode: Encode): Encode {
+  return (...args) => {
+    const metrics = current.getStore();
+    if (metrics) metrics.encodeStart = performance.now();
+    return encode(...args);
+  };
+}
 
 function observe(renderer: MapRenderer) {
   const backend = (renderer as unknown as { backend: { wasm: Exports } }).backend;
@@ -15,6 +31,8 @@ function observe(renderer: MapRenderer) {
   if (!wrapper) {
     wrapper = {
       ...w,
+      encode_png: timedEncoder(w.encode_png),
+      encode_webp: timedEncoder(w.encode_webp),
       renderer_prepare_base(handle) {
         const start = performance.now();
         const ok = w.renderer_prepare_base(handle);

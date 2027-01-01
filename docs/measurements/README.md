@@ -87,6 +87,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 ## Tiles, sources and memory
 
+- [Direct file output in Wasm and a local Worker](static-worker.md)
 - [Wasm function sizes and symbol sorting](wasm-functions.md)
 - [Cache replay](cache-replay.md)
 - [Reading inline GeoJSON collections](inline-geojson.md)

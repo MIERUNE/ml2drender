@@ -32,6 +32,13 @@ export async function test(url: string, mock: Awaited<ReturnType<typeof upstream
     assert.equal(data.readUInt32BE(20), h);
     assert.equal(data.toString('ascii', data.length - 8, data.length - 4), 'IEND');
   }
+  function checkTiming(headers: Headers) {
+    const trace = JSON.parse(headers.get('X-Trace')!) as [string, number, number][];
+    const render = trace.find(([name]) => name === 'render');
+    const encode = trace.find(([name]) => name === 'encode');
+    assert(render && encode && Math.abs(render[1] + render[2] - encode[1]) < 0.003);
+    assert.match(headers.get('Server-Timing')!, /render;dur=[\d.]+, encode;dur=[\d.]+/);
+  }
   const base = tile + '.png?';
   for (const control of ['cache=off','overlap=0','glyphs=batch','trace=1']) {
     assert.throws(() => parse(new URL(url + base + control), false, false), /Invalid render/);
@@ -54,6 +61,7 @@ export async function test(url: string, mock: Awaited<ReturnType<typeof upstream
     assert(second.read('Isolate-Draws') > first.read('Isolate-Draws'));
     assert(first.read('Wasm-Memory-MiB') > 0);
     assert.match(first.headers.get('X-Trace')!, /final render/);
+    checkTiming(first.headers);
     assert(!second.headers.has('X-Trace'));
     if (batch) assert.deepEqual(mock.requested.toSorted((a,b) => a-b), [65, 12354]);
   }
@@ -63,13 +71,16 @@ export async function test(url: string, mock: Awaited<ReturnType<typeof upstream
   assert(high.equals((await get(base + 'ratio=2')).bytes));
   for (const params of cases) assert(high.equals((await get(tile + '@2x.png?' + params)).bytes));
   for (const ratio of [1,2]) {
-    const { bytes, headers } = await get(tile + '.webp?ratio=' + ratio);
+    const { bytes, headers } = await get(tile + '.webp?trace=1&ratio=' + ratio);
+    checkTiming(headers);
     assert.equal(headers.get('content-type'), 'image/webp');
     assert.equal(bytes.toString('ascii', 8, 16), 'WEBPVP8L');
     assert.equal((bytes.readUInt32LE(21) & 16383) + 1, 512 * ratio);
     assert.equal(((bytes.readUInt32LE(21) >> 14) & 16383) + 1, 512 * ratio);
   }
-  png((await get('/static?bbox=139,35,140,36&width=300&height=150&bearing=15&ratio=2')).bytes, 600, 300);
+  const box = await get('/static?bbox=139,35,140,36&width=300&height=150&bearing=15&ratio=2&trace=1');
+  png(box.bytes, 600, 300);
+  checkTiming(box.headers);
   const view = '/static?center=0,0&zoom=0&width=160&height=160';
   const original = (await get(view)).bytes;
   png(original, 160, 160);
