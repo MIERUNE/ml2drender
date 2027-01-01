@@ -151,6 +151,39 @@ fn projected_line_stops_at_the_cut_from_either_direction() {
 }
 
 #[test]
+fn projected_faces_clip_at_the_cut_and_share_the_interpolated_edge() {
+    use ml2d_projection::test_crs::{WGS84, projected as crs};
+    let view = ProjectedView::fit(&crs("Equal Earth", WGS84, &[]), [-18e6, -9e6, 18e6, 9e6], 512, 1., 0);
+    let t = projected(Warp::new(&view).unwrap().0);
+    let camera = Camera::new(&t, 40., None, false);
+    let a = point(&t, 179., 1., 0.);
+    let b = point(&t, 181., 1., 2000.);
+    let c = point(&t, 181., -1., 2000.);
+    let d = point(&t, 179., -1., 0.);
+    let face = |tri| {
+        let mut out = Vec::new();
+        camera.triangle(tri, |p, v| out.push((p, v)));
+        out
+    };
+    let one = face([a, b, c]);
+    let two = face([a, c, d]);
+    assert_eq!((one.len(), two.len()), (3, 6));
+    assert!(two.contains(&one[2]));
+    for &(p, h) in &one[1..] {
+        assert!((h - 1000.).abs() < 0.01);
+        assert!(p[0] > 490. && p[0] < 530.);
+    }
+    let grid = HeightField::on(
+        [[mercator_x(179.), mercator_y(1.)], [2. / 360., mercator_y(-1.) - mercator_y(1.)]],
+        [2, 2],
+        vec![0., 2000., 0., 2000.],
+    );
+    let mesh = Camera::new(&t, 40., Some(&grid), false).ground_mesh(true);
+    assert_eq!(mesh.len(), 9);
+    assert!(mesh.iter().flatten().all(|v| f32::from_bits(*v).is_finite()));
+}
+
+#[test]
 fn projected_ground_queries_return_to_the_pitched_picture() {
     for pitch in [0., 35., 60.] {
         let t = projected(Warp::for_camera(&geographic(), None, pitch).unwrap().0);

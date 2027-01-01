@@ -6,6 +6,27 @@ use crate::{
 };
 
 type Point = [f64; 3];
+
+/// Approach a projection cut or horizon from the visible endpoint. Use the
+/// same direction on adjacent faces so their shared boundary stays closed.
+pub(super) fn boundary<T>(
+    mut inside: Point,
+    mut outside: Point,
+    mut last: T,
+    mut project: impl FnMut(Point, f64) -> Option<T>,
+) -> T {
+    let (mut lo, mut hi) = (0., 1.);
+    for _ in 0..20 {
+        let mid = std::array::from_fn(|i| (inside[i] + outside[i]) * 0.5);
+        let t = (lo + hi) * 0.5;
+        if let Some(p) = project(mid, t) {
+            (inside, lo, last) = (mid, t, p);
+        } else {
+            (outside, hi) = (mid, t);
+        }
+    }
+    last
+}
 const CIRCUMFERENCE: f64 = 2. * std::f64::consts::PI * 6_371_008.8;
 
 /// Row-major samples on a regular Mercator grid. Bounds denote the outermost
@@ -455,33 +476,25 @@ impl<'a> Camera<'a> {
         point.iter().all(|v| v.is_finite()).then_some(point)
     }
 
+    pub(super) fn altitude_at(&self, [x, y, height]: Point, relative: bool) -> f64 {
+        if relative {
+            height + self.grid.map_or(0., |g| self.sample(g, [x / self.t.world_size, y / self.t.world_size]))
+        } else {
+            height
+        }
+    }
+
     /// Clip before perspective division, including when one end is behind the camera.
     pub(super) fn line_segment(&self, ends: [Point; 2], relative: bool) -> Option<[Point; 2]> {
-        let project = |[x, y, height]: Point| {
-            let ground = if relative {
-                self.grid.map_or(0., |g| self.sample(g, [x / self.t.world_size, y / self.t.world_size]))
-            } else {
-                0.
-            };
-            self.eye([x, y, height + ground])
-        };
+        let project = |p: Point| self.eye([p[0], p[1], self.altitude_at(p, relative)]);
         let mut camera = match ends.map(project) {
             [Some(a), Some(b)] => [a, b],
             [None, None] => return None,
             pair if self.t.is_projected() => {
                 // Approach the projection cut from the visible end, preserving the altitude.
                 let inside = usize::from(pair[0].is_none());
-                let (mut a, mut b) = (ends[inside], ends[1 - inside]);
                 let mut clipped = [pair[inside]?; 2];
-                for _ in 0..20 {
-                    let m = std::array::from_fn(|i| (a[i] + b[i]) * 0.5);
-                    if let Some(p) = project(m) {
-                        a = m;
-                        clipped[1 - inside] = p;
-                    } else {
-                        b = m;
-                    }
-                }
+                clipped[1 - inside] = boundary(ends[inside], ends[1 - inside], clipped[inside], |m, _| project(m));
                 clipped
             }
             _ => return None,
@@ -548,12 +561,42 @@ impl<'a> Camera<'a> {
     // Clip before dividing by w. Interpolate the wall elevation or ground
     // lighting at every new vertex on the near plane.
     pub(crate) fn clip_triangle(&self, points: [(Point, f64); 3], emit: impl FnMut([f32; 3], f64)) {
-        let mut camera = [[0.; 4]; 3];
-        for (v, (p, value)) in camera.iter_mut().zip(points) {
-            let Some([x, y, w]) = self.eye(p) else { return };
-            *v = [x, y, if self.tiled { p[2] } else { w }, value];
+        self.clip_surface(points.map(|(p, value)| (p, value, self.eye(p))), emit);
+    }
+
+    // Retain the original coordinates until projection-domain clipping is
+    // complete. The near plane is a separate cut in eye space.
+    fn clip_surface(&self, tri: [(Point, f64, Option<Point>); 3], mut emit: impl FnMut([f32; 3], f64)) {
+        let projected =
+            tri.map(|(p, value, eye)| eye.map(|[x, y, w]| [x, y, if self.tiled { p[2] } else { w }, value]));
+        if let [Some(a), Some(b), Some(c)] = projected {
+            return emit_clipped([a, b, c], self.center, self.focal, self.tiled, emit);
         }
-        emit_clipped(camera, self.center, self.focal, self.tiled, emit);
+        if !self.t.is_projected() || self.tiled || projected.iter().all(Option::is_none) {
+            return;
+        }
+        let mut poly = [[0.; 4]; 4];
+        let mut count = 0;
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            if let Some(v) = projected[i] {
+                poly[count] = v;
+                count += 1;
+            }
+            let (a, b, first) = match (projected[i], projected[j]) {
+                (Some(v), None) => (i, j, v),
+                (None, Some(v)) => (j, i, v),
+                _ => continue,
+            };
+            poly[count] = boundary(tri[a].0, tri[b].0, first, |p, t| {
+                let [x, y, w] = self.eye(p)?;
+                Some([x, y, w, tri[a].1 + (tri[b].1 - tri[a].1) * t])
+            });
+            count += 1;
+        }
+        for i in 2..count {
+            emit_clipped([poly[0], poly[i - 1], poly[i]], self.center, self.focal, false, &mut emit);
+        }
     }
 
     /// How the view shows buildings, whose vertices are units of a tile and meters above sea level. No
@@ -669,12 +712,10 @@ impl<'a> Camera<'a> {
                 g.z(x, y),
             ];
             // Project each grid node once, even when six triangles share it.
-            let [u, v, w] = self.eye(pos)?;
-            Some([u, v, w, g.light(x, y, dx, dy)])
+            (pos, g.light(x, y, dx, dy), self.eye(pos))
         };
         g.triangles(None, point, |tri| {
-            let [Some(p), Some(q), Some(r)] = tri else { return };
-            emit_clipped([p, q, r], self.center, self.focal, false, |[x, y, z], light| {
+            self.clip_surface(tri, |[x, y, z], light| {
                 emit([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
             });
         });

@@ -2334,9 +2334,15 @@ impl Renderer {
             Vec::new()
         };
         let placement_margin = view.placement.as_deref().map_or(0.0, Transform::margin);
+        #[cfg(feature = "gpu-prototype")]
+        let label_ctx = self.gpu.software_labels.as_ref().map(|labels| self.ctx_for(&labels.camera));
+        #[cfg(feature = "gpu-prototype")]
+        let placement_ctx = label_ctx.as_ref().unwrap_or(out_ctx);
+        #[cfg(not(feature = "gpu-prototype"))]
+        let placement_ctx = out_ctx;
         let placed = self.prepare_frame_symbols(
             &view,
-            out_ctx,
+            placement_ctx,
             &mut frame,
             prepare.is_some(),
             animation.as_mut().map(|(f, t)| (&mut **f, *t)),
@@ -2548,6 +2554,8 @@ impl Renderer {
         if let Some(idx) = &mut index {
             idx.finish();
         }
+        #[cfg(feature = "gpu-prototype")]
+        let retain_after = retain_after && self.gpu.software_labels.is_none();
         let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
             retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(&self.style.layers))).flatten();
@@ -2571,6 +2579,10 @@ impl Renderer {
             ));
             FrameOutput::Retained(pixels, None)
         } else {
+            #[cfg(feature = "gpu-prototype")]
+            if let Some(labels) = &mut self.gpu.software_labels {
+                labels.placed = placed;
+            }
             FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
         };
         self.keep_hit_inputs(hit_inputs);

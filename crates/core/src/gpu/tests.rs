@@ -3438,6 +3438,42 @@ fn a_ridge_hides_the_marks_behind_it_with_their_hits() {
 }
 
 #[test]
+fn software_terrain_labels_share_ridge_visibility_and_hits() {
+    for mixed in [false, true] {
+        let mut layer = labels().remove(1);
+        if mixed {
+            layer["layout"]["text-pitch-alignment"] = json!("map");
+        }
+        let mut scene = Ridge::new(&[layer], 2500.);
+        let query = |r: &mut Renderer| {
+            let mut index = r.take_feature_index().unwrap();
+            r.settle_hits();
+            index.complete();
+            let mut hits = Vec::new();
+            for y in (0..512).step_by(2) {
+                for x in [256, 262] {
+                    let query = json!({"bounds":[x,y,x,y]}).to_string();
+                    let found = index.query_json(&query).unwrap();
+                    if found != "[]" {
+                        let parsed: Vec<J> = serde_json::from_str(&found).unwrap();
+                        assert!(parsed.iter().all(|f| f["id"].as_f64() == Some(1.)), "{found}");
+                        hits.push((x, y, found));
+                    }
+                }
+            }
+            hits
+        };
+        let still = scene.r.render_at_pitch(60.).unwrap();
+        let cpu = query(&mut scene.r);
+        assert!(!cpu.is_empty());
+        assert!(scene.r.render_at_pitch_ms(60., 0, 100., 0.).unwrap().0 == still);
+        assert_eq!(query(&mut scene.r), cpu);
+        scene.r.gpu_frame_at_pitch(60.).unwrap();
+        assert_eq!(query(&mut scene.r), cpu);
+    }
+}
+
+#[test]
 fn marks_that_lie_on_terrain_are_in_the_picture_of_the_ground() {
     let mut flat = circle();
     flat["paint"]["circle-pitch-alignment"] = json!("map");
@@ -3718,6 +3754,40 @@ fn software_globe_pitch_and_terrain_move_the_map_and_hits() {
         }
         assert!(positions[1] + 8 < positions[0], "{positions:?}");
         assert_eq!(positions[0], positions[2]);
+    }
+}
+
+#[test]
+fn software_globe_lines_follow_altitude_and_terrain() {
+    for zoom in [11., 11.5, 12.] {
+        let [ground, absolute] = ["ground", "absolute"].map(|mode| {
+            let doc = json!({"version":8,"projection":{"type":"globe"},
+                "sources":{"s":{"type":"geojson","heightMode":mode,"data":{
+                    "type":"LineString","coordinates":[[-0.02,0.002,1200.],[0.02,0.002,1200.]]}}},
+                "layers":[{"id":"bridge","type":"line","source":"s","paint":{"line-color":"red","line-width":8}}]});
+            let mut r =
+                Renderer::new(&doc.to_string(), View { center: [0., 0.], width: 256, height: 256, zoom, ..view() })
+                    .unwrap();
+            r.enable_feature_queries();
+            r.set_terrain([-0.2, -0.2, 0.2, 0.2], [2, 2], vec![600.; 4]).unwrap();
+            let pixels = r.render_at_pitch(45.).unwrap();
+            let y = (0..256)
+                .find(|y| {
+                    let i = (y * 256 + 130) * 4;
+                    pixels[i] > 220 && pixels[i + 1] < 30
+                })
+                .unwrap()
+                + 3;
+            let q = json!({"bounds":[130,y,130,y]}).to_string();
+            let hits = r.take_feature_index().unwrap().query_json(&q).unwrap();
+            assert!(hits.contains("bridge"), "{zoom} {mode} {y} {hits}");
+            let mut gpu = Gpu::default();
+            gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+            assert_eq!(gpu.header["skipped"], json!([]));
+            assert_eq!(r.take_feature_index().unwrap().query_json(&q).unwrap(), hits);
+            y
+        });
+        assert!(ground + 6 < absolute, "{zoom} {ground} {absolute}");
     }
 }
 

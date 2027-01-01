@@ -293,15 +293,20 @@ const ANIMATIONS = {
 const geographic = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
 
 const tests = {
-  async globeGrid(building = false) {
+  async globeGrid(kind: 'building' | 'circle' | 'bridge') {
+    const building = kind === 'building';
     const camera = { ...view(), center: [0, 0] as Point, zoom: 11, width: 256, height: 256, pitch: 45 };
     const core = new Core(wasm, { version: 8, projection: { type: 'globe' },
       terrain: { source: 'hills', exaggeration: 1 },
       sources: { hills: source('hills', 'raster-dem', { tileSize: 256, encoding: 'mapbox' }),
-        dot: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
-          geometry: building ? { type: 'Polygon', coordinates: [[[-0.003, 0.009], [0.003, 0.009],
+        dot: { type: 'geojson', ...(kind === 'bridge' && { heightMode: 'ground' }),
+          data: { type: 'Feature', id: 7, properties: {},
+          geometry: kind === 'bridge' ? { type: 'LineString', coordinates: [[-0.02, 0.012, 400], [0.02, 0.012, 400]] }
+          : building ? { type: 'Polygon', coordinates: [[[-0.003, 0.009], [0.003, 0.009],
             [0.003, 0.015], [-0.003, 0.015], [-0.003, 0.009]]] } : { type: 'Point', coordinates: [0, 0.012] } } } },
-      layers: [building ? { id: 'tower', type: 'fill-extrusion', source: 'dot',
+      layers: [kind === 'bridge' ? { id: 'bridge', type: 'line', source: 'dot',
+        paint: { 'line-color': 'red', 'line-width': 8 } }
+      : building ? { id: 'tower', type: 'fill-extrusion', source: 'dot',
         paint: { 'fill-extrusion-color': 'red', 'fill-extrusion-height': 500 } }
       : { id: 'dot', type: 'circle', source: 'dot', paint: {
         'circle-pitch-alignment': 'map', 'circle-radius': 8, 'circle-color': 'red' } }],
@@ -336,6 +341,46 @@ const tests = {
     core.free();
     e.destroy();
     return states;
+  },
+
+  async uprightTerrain() {
+    const out = [];
+    const e = await gpu();
+    for (const projection of ['mercator', 'globe']) {
+      const camera: View = { ...view(), center: [0, 0], zoom: 11.4, width: 256, height: 256, pitch: 50, bearing: 0 };
+      const core = new Core(wasm, { version: 8, projection: { type: projection }, glyphs: '/{fontstack}/{range}',
+        sources: { s: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
+          geometry: { type: 'Point', coordinates: [0, 0.012] } } } },
+        layers: [{ id: 'label', type: 'symbol', source: 's', layout: { 'text-field': 'A', 'text-size': 32,
+          'text-font': ['Shapes'], 'text-pitch-alignment': 'viewport' }, paint: { 'text-color': 'red' } }],
+      }, camera);
+      for (const high of [false, true, false]) {
+        const z = high ? 900 : 0;
+        core.setTerrain({ bounds: [-0.2, -0.024, 0.2, 0.024], columns: 2, rows: 5,
+          elevations: new Float32Array([0, 0, z, z, 0, 0, 0, 0, 0, 0]) });
+        core.supply();
+        const cpu = high ? core.renderAt(1000) : core.render();
+        e.prepare(core.gpuFrame());
+        e.present();
+        const extent = (pixels: Uint8Array) => {
+          let top = 256, bottom = -1;
+          for (let i = 0; i < pixels.length; i += 4) if (pixels[i]! > 220 && pixels[i + 1]! < 90 && pixels[i + 3]! > 128) {
+            const y = Math.floor(i / 1024);
+            top = Math.min(top, y);
+            bottom = Math.max(bottom, y);
+          }
+          return { y: Math.round((top + bottom) / 2), height: bottom - top + 1 };
+        };
+        const left = extent(cpu.bytes);
+        const right = extent(await e.pixels());
+        out.push({ projection, high, left, right, skipped: e.skipped,
+          cpu: cpu.hits.at(128, left.y), gpu: e.hits(128, left.y) });
+        cpu.hits.free();
+      }
+      core.free();
+    }
+    e.destroy();
+    return out;
   },
 
   async projectedWithoutTerrain() {

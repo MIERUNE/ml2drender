@@ -111,6 +111,7 @@ struct ExtrusionFrame {
 #[derive(Default)]
 pub(crate) struct Meshes {
     pub(crate) ground_pitch: Option<f64>,
+    pub(crate) software_labels: Option<Box<software::Labels>>,
     ground_lighting: f64,
     /// The ground of the last frame.
     grid: Option<Arc<camera::HeightField>>,
@@ -1019,6 +1020,7 @@ impl Renderer {
         // The positions of the layers whose hits are in the pixels of that camera.
         let mut lifted_hits = Vec::new();
         let mut drape = None;
+        let mut line_rows = elevated::GLOBE_ROWS;
         // The layers that this frame leaves out, by their position, and why.
         let mut refused: HashMap<usize, &str> = HashMap::default();
         let mut effects = Vec::new();
@@ -1201,12 +1203,27 @@ impl Renderer {
                             }
                         }
                         if let Some(mode) = self.line_height(layer) {
-                            if camera.tiled || globe.is_some_and(|g| g.globeness > 0.) || transform.identity {
-                                return unsupported("elevated lines require a flat map viewport");
+                            if camera.tiled || transform.identity {
+                                return unsupported("elevated lines require a map viewport");
                             }
-                            let rows = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                                elevated::lines(layer, mode, &ctx, tiles, &camera, index.as_deref_mut())
-                            });
+                            let ctx = seen_ctx.as_ref().unwrap_or(&ctx);
+                            let [width, height] = ctx.transform.pixel_size();
+                            let bounds = (width, height, [0, 0, width, height]);
+                            let rows = self.with_tiles(resolved, ctx, src, layer, bounds, |tiles| {
+                                let once = ctx
+                                    .globe
+                                    .filter(|g| g.globeness > 0.)
+                                    .map(|g| g.shown_once(&resolved.tiles, tiles));
+                                elevated::lines(
+                                    layer,
+                                    mode,
+                                    ctx,
+                                    once.as_deref().unwrap_or(tiles),
+                                    &camera,
+                                    index.as_deref_mut(),
+                                    &mut line_rows,
+                                )
+                            })?;
                             if !rows.is_empty() {
                                 tiles.push((
                                     (layer.index, render::dummy_tile()),

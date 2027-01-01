@@ -262,6 +262,7 @@ pub(crate) fn collect_dirty_rects(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_symbol_layer(
     target: &mut Target,
     layer: &Layer,
@@ -269,6 +270,8 @@ pub fn draw_symbol_layer(
     placement_margin: f64,
     buckets: &[Rc<SymbolBucket>],
     placements: &[Vec<InstancePlacement>],
+    // On terrain split icons and text independently, even within one layer.
+    upright: Option<bool>,
     #[cfg(feature = "scene-capture")] scene: Option<&mut crate::Scene>,
 ) {
     let Some(first) = buckets.first() else { return };
@@ -284,12 +287,14 @@ pub fn draw_symbol_layer(
     if !has_icon && !has_text && !has_cells && !has_fallback {
         return;
     }
-    let show_icon = has_icon && pass_shows(layer, ctx, &first.tile, false);
-    let show_text = (has_text || has_fallback) && pass_shows(layer, ctx, &first.tile, true);
+    let res = Resolved::for_view(layer, ctx, &first.tile);
+    let draws = |alignment: &str| upright.is_none_or(|standing| standing == (alignment != "map"));
+    let show_icon = has_icon && draws(&res.icon_pitch_alignment) && pass_shows(layer, ctx, &first.tile, false);
+    let show_text =
+        (has_text || has_fallback) && draws(&res.text_pitch_alignment) && pass_shows(layer, ctx, &first.tile, true);
     if !show_icon && !show_text && !has_cells {
         return;
     }
-    let res = Resolved::for_view(layer, ctx, &first.tile);
     let mut stack_order = [0usize; 8];
     let mut heap_order = Vec::new();
     let order: &mut [usize] = if buckets.len() <= stack_order.len() {
