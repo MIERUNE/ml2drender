@@ -7,7 +7,7 @@ title: Why ml2drender
 
 Suppose you move a road on a map in a browser. You want its casing, name and selection area to follow the new line. Later, a server needs to produce a high-resolution image of that same road network in a local coordinate system. With ml2drender, the application can use the same MapLibre style and edited data for both jobs. The server needs no GPU.
 
-The CPU renderer supports interactive maps and independent images in the same projected view. The next goal is to preserve that agreement when a GPU draws the interactive map.
+The CPU renderer supports interactive maps and independent images in the same projected view, and aims not to give up on MapLibre Style Spec visual features without a GPU. The next goal is to preserve that agreement when a GPU draws the interactive map.
 
 ## From an edit to an image
 
@@ -22,8 +22,8 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 | Output | Availability |
 | --- | --- |
 | CPU images and tiles, including [projected output](../README.md#projected-coordinate-reference-systems) | JavaScript, Python and Swift |
-| Interactive CPU maps | JavaScript sessions support Web Mercator, zero-pitch globe views and explicit CRSs. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
-| Buildings at zero pitch | Opt-in `cpu-extrusion` experiment on flat maps and tiles |
+| Interactive CPU maps | JavaScript sessions support Web Mercator, zero-pitch globe views and explicit CRSs. The Rust CPU core also tilts flat maps and globes through `Renderer::set_pitch`. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
+| Buildings on the CPU | Opt-in `cpu-extrusion` experiment on flat and tilted maps and tiles; globe buildings, terrain and elevated lines run on the CPU through the [software perspective](issues/software-perspective.md) pass. |
 | Terminal map | [Experimental example](../examples/terminal/README.md) |
 | Interactive WebGPU maps | [Prototype](../examples/webgpu-prototype/README.md) outside the public API |
 | Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates and feature queries. Browser controls follow the projected grid. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
@@ -32,6 +32,8 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 ## What should agree across outputs
 
 The [MapLibre GL JS render tests](../README.md#conformance) provide a reference for supported styles. We document [intentional differences](decisions/0002-gl-js-compatible-rendering.md). For outputs without a reference image, the goal is to share the rules that determine the result and let each backend choose how to execute them.
+
+In principle, the CPU renderer does not give up on MapLibre Style Spec visual features. Tilted cameras, buildings, terrain, sky and lighting should remain renderable without a GPU so that headless servers, tests and projected exports can render the same styles as interactive GPU maps. Whether a feature ships in the standard Wasm build is decided by binary size and its cost on flat 2D maps, not by drawing a permanent boundary between 2D and 3D (see [ADR 0009](decisions/0009-pitched-views.md#alternatives-and-consequences)).
 
 For example, a GPU can keep a road mesh between frames and evaluate a color expression in a shader. It should compute the same color, widen the road in the same direction and draw it above the same features as the CPU. Both backends should use the same label placement and agree on which feature a click selects. Small differences at antialiased edges are acceptable.
 
