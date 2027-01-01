@@ -52,7 +52,7 @@ pub(crate) fn globe_extrusions(
 ) -> Result<Vec<GlobeBuildings>, Error> {
     let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
     // The software renderer reads the images themselves instead of a sheet.
-    let sheet = shared.filter(|_| patterned);
+    let sheet = shared.filter(|_| patterned).map(|shared| shared as &dyn PatternImages);
     let globe = ctx.globe.expect("a globe");
     let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
     let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
@@ -70,7 +70,7 @@ pub(crate) fn globe_extrusions(
     for tf in tiles {
         let flat = fill_bucket_for_tile(layer, ctx, tf, None);
         let styles = Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group, sheet));
-        if sheet.is_some_and(Shared::is_full) {
+        if sheet.is_some_and(|sheet| sheet.is_full()) {
             return Err(Error::Unsupported(format!("GPU prototype: too many patterns in {}", layer.id())));
         }
         let rounded =

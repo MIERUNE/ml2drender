@@ -1265,7 +1265,7 @@ impl Renderer {
                                         previous_ground.as_ref(),
                                         scene_light(),
                                         reuse_styles,
-                                        Some(&shared),
+                                        &shared,
                                         |tile| {
                                             let key = (layer.index, *tile);
                                             // Keep the last successful frame intact while later layers can fail.

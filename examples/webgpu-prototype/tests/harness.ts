@@ -2400,11 +2400,35 @@ const tests = {
       const edge = [toLngLat(-1900, 1900), toLngLat(2400, -2900)];
       fresh.setTerrain({ bounds: [...edge[0]!, ...edge[1]!] as [number, number, number, number], columns: 2, rows: 2, elevations: new Float32Array(4) });
       const ground = await again();
+      // The CPU on level ground, and on a slope. Its picture of the ground does not reach the edges of a tilted view.
+      const empty = new Core(wasm, { ...doc, layers: doc.layers.slice(0, 2) }, camera);
+      empty.supply();
+      const software = (gpu: Uint8Array, elevations: number[]) => {
+        empty.setTerrain({ bounds: [...edge[0]!, ...edge[1]!] as [number, number, number, number], columns: 2, rows: 2, elevations: new Float32Array(elevations) });
+        const frame = fresh.render(), land = empty.render();
+        const covered = (i: number) => land.bytes[4 * i] === 0xee && land.bytes[4 * i + 2] === 0xee;
+        const hits = found(frame.hits), right = found({ at: (x, y) => other.hits(x, y) });
+        frame.hits.free();
+        land.hits.free();
+        let pixels = 0, compared = 0;
+        for (let i = 0; i < width * width; i++) {
+          if (!covered(i)) continue;
+          compared++;
+          pixels += +[0, 1, 2].some(k => Math.abs(gpu[4 * i + k]! - frame.bytes[4 * i + k]!) > 24);
+        }
+        const wrong = hits.filter((id, i) => { const [x, y] = at(i); return covered(Math.floor(y) * width + Math.floor(x)) && id !== right[i]; }).length;
+        return { pixels, compared, wrong, bytes: frame.bytes };
+      };
+      const level = software(ground, [0, 0, 0, 0]);
+      const heights = [0, 3000, 1500, 0];
+      fresh.setTerrain({ bounds: [...edge[0]!, ...edge[1]!] as [number, number, number, number], columns: 2, rows: 2, elevations: new Float32Array(heights) });
+      const slope = software(await again(), heights);
       fresh.free();
-      out.push({ name, uploaded, whole, skipped, cpu: apart(pixels, cpu.bytes, 24), anew: apart(pixels, anew, 1), onGround: apart(pixels, ground, 24),
+      empty.free();
+      out.push({ name, uploaded, whole, skipped, level: level.pixels, slope: slope.pixels, compared: Math.min(level.compared, slope.compared), wrongOnTerrain: level.wrong + slope.wrong, cpu: apart(pixels, cpu.bytes, 24), anew: apart(pixels, anew, 1), onGround: apart(pixels, ground, 24),
         textured: apart(pixels, without, 24), changed: last?.length === pixels.length ? apart(pixels, last, 8) : 0,
         wrong: ids.filter((id, i) => id !== right[i]).length, hit: ids.filter(id => /[1-9]/.test(id)).length,
-        images: show ? [url(pixels, width), url(cpu.bytes, width), url(ground, width)] : [] });
+        images: show ? [url(pixels, width), url(cpu.bytes, width), url(ground, width), url(level.bytes, width), url(slope.bytes, width)] : [] });
       last = pixels;
     }
     for (const executor of [held, other, bare]) executor.destroy();

@@ -33,7 +33,7 @@ pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall, on_boundar
 pub(crate) use cpu::draw;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use extrusion::{
-    ExtrusionLight, ExtrusionMesh, GlobeBuildings, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
+    ExtrusionLight, ExtrusionMesh, GlobeBuildings, ImageList, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
 };
 use interior::{BucketCaches, FillPainter, draw_polygon};
 use paint::{FillLayerPaint, FillPaint};
