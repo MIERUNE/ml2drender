@@ -165,7 +165,7 @@ impl Camera {
                 let mut guess = *self;
                 guess.anchor_point_at_px(vp, ScreenProjection::Mercator, anchor_ll, target_px);
                 for _ in 0..4 {
-                    let cam = ScreenCamera { view: guess.view(vp), projection, pitch: 0. };
+                    let cam = ScreenCamera { view: guess.view(vp), projection, pitch: 0., roll: 0. };
                     let Some(projected) = cam.project(anchor_ll) else { break };
                     let err_x = projected[0] - target_px[0];
                     let err_y = projected[1] - target_px[1];

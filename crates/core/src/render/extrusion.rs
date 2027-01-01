@@ -96,7 +96,7 @@ impl LightParams {
         Self {
             dir: dir.map(|v| v as f32),
             shadow_xy: sun.towards.map(|v| -v),
-            azimuth_deg: parsed.azimuth_deg + if parsed.anchor_map { 0. } else { ctx.transform.bearing_deg },
+            azimuth_deg: parsed.azimuth_deg + if parsed.anchor_map { 0. } else { ctx.transform.heading_deg() },
             tan_polar: polar.tan(),
             color,
             intensity,
@@ -644,7 +644,7 @@ fn ground_and_tilt<'a>(
     level: Option<&'a (crate::tile::Transform, [f64; 2])>,
 ) -> (Option<Ctx<'a>>, Option<perspective::Tilt>) {
     match level {
-        Some((t, pitch)) => (Some(ctx.seen_by(t)), Some(perspective::Tilt::new(t, *pitch))),
+        Some((t, pitch)) => (Some(ctx.seen_by(t)), Some(perspective::Tilt::new(t, *pitch, t.roll_deg))),
         None => (None, None),
     }
 }
@@ -849,7 +849,7 @@ pub fn draw_fill_extrusion(
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
             field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
                 if let Some(tilt) = tilt {
-                    return tilt.receivers([target.w, target.h].map(|v| v as f64)).to_vec();
+                    return tilt.receivers([target.w, target.h].map(|v| v as f64));
                 }
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
                 let (x, y) = ([cx0 as f64 - l, cx1 as f64 + r], [cy0 as f64 - t, cy1 as f64 + b]);
@@ -879,6 +879,15 @@ pub fn draw_fill_extrusion(
             let step = field::Field::row_step(grid);
             let shade = |x: usize, y: usize, px: &mut [[u8; 4]]| {
                 let Some(tilt) = tilt else { return field.shade_row(grid, step, &shades, x, y, px) };
+                if !tilt.keeps_rows() {
+                    for (i, px) in px.iter_mut().enumerate() {
+                        let p = [(x + i) as f64 + 0.5, y as f64 + 0.5];
+                        if tilt.sees_ground(p) {
+                            field.shade_line(grid, tilt.ground(p).0, [0; 2], &shades, std::slice::from_mut(px));
+                        }
+                    }
+                    return;
+                }
                 // A row of the output is one of the ground, farther away.
                 let (from, scale) = tilt.ground([x as f64 + 0.5, y as f64 + 0.5]);
                 let step = [grid.x[0], grid.y[0]].map(|v| (v * scale * 65536.).round() as i64);
@@ -6995,7 +7004,7 @@ mod tests {
     fn a_tilt_finds_the_places_that_it_shows() {
         let level = crate::tile::Transform::new([10., 50.], 15., 20., 300., 200., 1.5);
         let pitch = 52f64.to_radians();
-        let tilt = perspective::Tilt::new(&level, [pitch.sin(), pitch.cos()]);
+        let tilt = perspective::Tilt::new(&level, [pitch.sin(), pitch.cos()], 0.);
         tilt.check();
     }
 

@@ -224,6 +224,22 @@ for (const r of renderers) {
   }
 }
 
+// Global and feature state for one draw. The Python and Swift tests draw the same picture.
+{
+  const { style, view, globalState, featureState, rgba } = JSON.parse(
+    readFileSync(new URL('../../../crates/core/tests/binding-state.json', import.meta.url), 'utf8'));
+  for (const renderer of [await WasmRenderer.init(style, { wasm }), await NodeRenderer.init(style)]) {
+    const base = await renderer.renderView(view);
+    const image = await renderer.renderView(view, { globalState, featureState });
+    const expected = Buffer.from(rgba, 'base64');
+    assert.equal(image.data.length, expected.length);
+    assert.ok(image.data.every((v, i) => Math.abs(v - expected[i]) <= 4), 'state pixels');
+    assert.notDeepEqual(image.data, base.data);
+    assert.deepEqual((await renderer.renderView(view)).data, base.data);
+    renderer.dispose();
+  }
+}
+
 // In 14/8802/5375 this rectangle has edges at y=100 and 400. Moving the
 // center by one ULP changes their antialiasing. Match the original JS view.
 {

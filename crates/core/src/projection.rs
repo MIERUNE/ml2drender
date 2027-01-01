@@ -92,6 +92,14 @@ impl Projection {
         Some([crate::tile::mercator_x(g.lon_0) * w + east, g.center_my * w - north, w])
     }
 
+    /// The least third value of `flat_inverse` where the map shows.
+    pub(crate) fn flat_end(&self) -> f64 {
+        match &self.0 {
+            Method::Globe(Globe { tilt: Some(tilt), dist, .. }) => dist * map_end([tilt.sin, tilt.cos]),
+            _ => 0.0,
+        }
+    }
+
     /// For a tilted camera of a globe: the sine and cosine of the pitch, those of the angle between its
     /// axis and the center of the globe, and its distance from there in radii.
     pub(crate) fn tilt(&self) -> Option<([f64; 2], [f64; 2], f64)> {
@@ -746,6 +754,36 @@ struct Globe {
     tilt: Option<Tilt>,
 }
 
+/// How steeply a camera of this pitch (as its sine and cosine) looks down where the flat map ends, which is somewhat
+/// below the horizon (`getMercatorHorizon`). It is the sine of the angle, over the cosine of that from the middle.
+pub(crate) fn map_end([sin, cos]: [f64; 2]) -> f64 {
+    const LAST_ANGLE: f64 = 89.25 * PI / 180.0;
+    (0.15 * cos).max(cos - sin * (LAST_ANGLE - sin.atan2(cos)).tan())
+}
+
+/// The corners of the part of a view, whose own corners are given in order, that shows the flat map. `steepness` is that
+/// of `map_end` at a point, and has to be linear.
+pub(crate) fn below_horizon(
+    corners: [[f64; 2]; 4],
+    pitch: [f64; 2],
+    steepness: impl Fn([f64; 2]) -> f64,
+) -> Vec<[f64; 2]> {
+    let end = map_end(pitch);
+    let mut shown = Vec::with_capacity(5);
+    for (i, &p) in corners.iter().enumerate() {
+        let q = corners[(i + 1) % 4];
+        let [a, b] = [p, q].map(|p| steepness(p) - end);
+        if a >= 0. {
+            shown.push(p);
+        }
+        if (a < 0.) != (b < 0.) {
+            let part = a / (a - b);
+            shown.push([0, 1].map(|k| p[k] + (q[k] - p[k]) * part));
+        }
+    }
+    shown
+}
+
 /// The camera turned around the center of the view, away from straight down.
 #[derive(Clone, Copy, Debug)]
 struct Tilt {
@@ -793,8 +831,9 @@ impl Globe {
         self
     }
 
-    /// How far a point must be in front of the camera. Nothing closer shows, since the ground in view is at least
-    /// 0.6 times as far away as the center for a pitch of up to 60 degrees.
+    /// How far a point must be in front of the camera. Nothing closer shows: for a pitch of up to 60 degrees, the ground
+    /// in view is at least 0.6 times as far away as the center, or with a roll still farther than this unless the view
+    /// is 15 times as wide as it is high.
     fn least_w(&self) -> f64 {
         if self.tilt.is_some() { 0.1 * self.dist } else { 1e-12 }
     }
@@ -1127,7 +1166,7 @@ impl Globe {
             if let Some(tilt) = &self.tilt {
                 // Where the ray meets the flat map.
                 let [dx, dy, dz] = tilt.ray(xy, self.dist);
-                if dz >= 0.0 {
+                if -dz <= self.dist * map_end([tilt.sin, tilt.cos]) {
                     return [f64::NAN; 2];
                 }
                 let (t, back) = (self.dist * tilt.cos / -dz, self.dist * tilt.sin);

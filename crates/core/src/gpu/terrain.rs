@@ -299,7 +299,7 @@ impl Renderer {
         let mut flat = Transform::new(view.center, view.zoom, view.bearing, w, h, view.pixel_ratio);
         flat.set_reach(self.reach_of(&flat));
         let [w, h] = flat.viewport_size.map(|css| (css * flat.pixel_ratio).round());
-        let plane = crate::query::Plane::new([w as usize, h as usize], self.pitch.to_radians().sin_cos().into());
+        let plane = crate::query::Plane::new([w as usize, h as usize], self.pitch.to_radians().sin_cos().into(), 0.);
         let margin = flat.ground_margin();
         let mut more = [0_f64; 4];
         for [x, y] in flat.reach.iter().flat_map(|reach| &reach.corners) {

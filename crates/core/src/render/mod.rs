@@ -397,7 +397,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn eval_globals(&self, zoom: f64) -> ex::Globals {
-        let globals = ex::Globals::at_zoom(zoom).with_pitch(self.pitch).with_bearing(self.transform.bearing_deg);
+        let globals = ex::Globals::at_zoom(zoom).with_pitch(self.pitch).with_bearing(self.transform.heading_deg());
         match self.global_state {
             Some(state) => globals.with_global_state(state.clone()),
             None => globals,
@@ -759,8 +759,8 @@ impl<'a> Ctx<'a> {
         }
         let anchor = self.eval_paint(layer, layer.paint(anchor), None, tile, zoom);
         if anchor.as_str() == Some("viewport") {
-            // Screen-aligned: undo the map rotation.
-            let a = -self.transform.bearing_rad;
+            // Undo the bearing. GL JS does not undo the roll.
+            let a = -self.transform.heading_rad();
             let (s, c) = a.sin_cos();
             [t[0] * c - t[1] * s, t[0] * s + t[1] * c]
         } else {

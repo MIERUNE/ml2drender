@@ -67,6 +67,9 @@ impl Renderer {
         }
         let direct =
             !projected && !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some());
+        if !direct && self.turns_screen() {
+            return Err(Error::Unsupported("roll with terrain, elevated lines or the perspective of a globe".into()));
+        }
         // Otherwise the flat map is drawn in perspective too, and laid on the ground or under what stands above it.
         self.gpu.drapes = !projected && !direct;
         self.tilt(pitch);
@@ -334,7 +337,7 @@ impl Renderer {
                     let plane = draped.map(|d| {
                         let [sin, cos, focal, _] = drape.parameters;
                         let center = [w as f64 * 0.5 + d.more[0], h as f64 * 0.5 + d.more[1]];
-                        Plane { center, focal, pitch: [sin, cos] }
+                        Plane { center, focal, pitch: [sin, cos], roll: [0., 1.] }
                     });
                     ground_effects(picture, &mut mask, &mesh, tilt, &light, ao, plane);
                 }

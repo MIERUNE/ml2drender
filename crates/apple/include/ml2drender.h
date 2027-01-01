@@ -38,6 +38,9 @@ bool ml2d_renderer_set_projected_view(Ml2dRenderer *r, const uint8_t *projjson, 
                                       uint32_t height, double pixel_ratio, uint32_t margin, bool tiled);
 // The source ml2d_renderer_export_tile returns; empty for none. False on error.
 bool ml2d_renderer_set_export_source(Ml2dRenderer *r, const uint8_t *source, size_t len);
+// Global JSON object and feature-state JSON array. Zero length clears the respective state.
+bool ml2d_renderer_set_state(Ml2dRenderer *r, const uint8_t *global, size_t global_len,
+                             const uint8_t *features, size_t features_len);
 void ml2d_renderer_set_keep_buckets(Ml2dRenderer *r, bool keep);
 // Break labels into lines like GL JS instead of by UAX #14.
 void ml2d_renderer_set_gl_js_line_breaks(Ml2dRenderer *r, bool enabled);
@@ -80,6 +83,9 @@ bool ml2d_tile_matrix(const uint8_t *projjson, size_t projjson_len, const uint8_
                       uint32_t x, uint32_t y, double *out);
 // (lng, lat) in degrees in the CRS projjson into out[2]; NaN where the CRS has no point. False for an unsupported CRS.
 bool ml2d_project(const uint8_t *projjson, size_t len, double lng, double lat, double *out);
+
+// CRS coordinates to longitude and latitude in degrees. NaN where the inverse has no point.
+bool ml2d_unproject(const uint8_t *projjson, size_t len, double x, double y, double *out);
 
 Ml2dBytes ml2d_encode_png(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height);
 Ml2dBytes ml2d_encode_webp(const uint8_t *rgba, size_t len, uint32_t width, uint32_t height);
