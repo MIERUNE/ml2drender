@@ -55,14 +55,18 @@ impl Warp {
             geom = crate::union(geom).into_iter().flatten().collect();
         }
         if let Some(c) = self.central_x {
-            let cut = ty == GeomType::Polygon && geom.iter().flatten().any(|p| (p[0] - c).abs() > 0.5);
+            let polygon = ty == GeomType::Polygon;
+            let cut = polygon && geom.iter().flatten().any(|p| (p[0] - c).abs() > 0.5);
             clip_if_needed(&mut geom, ty, c - 0.5, c + 0.5, 0);
             // `clip_axis` joins a ring's crossings in ring order, so a ring that crosses the
             // antimeridian several times runs back and forth along it. Multi-ring tile polygons
             // (outer + holes clipped to the same tile edge) also share opposite-direction border
             // segments that cause `rejoin` to produce self-overlapping rings across the limb.
-            // Dissolve both into simple non-overlapping polygons before densifying and rejoining.
-            if cut || (ty == GeomType::Polygon && geom.len() > 1) {
+            // A single ring can also double back on a tile buffer edge. The two crossings
+            // of the horizon then differ by roundoff and can trace the entire globe.
+            if polygon
+                && (cut || geom.len() > 1 || self.globe && geom.first().is_some_and(|ring| retraces_border(ring)))
+            {
                 geom = crate::union(geom).into_iter().flatten().collect();
             }
             // Points on the antimeridian, a hair inside it: its two sides can project to the same line
@@ -420,6 +424,26 @@ pub(crate) fn clip_if_needed(paths: &mut Vec<Vec<[f64; 2]>>, ty: mvt::GeomType, 
     *paths = mvt::clip_axis(paths, ty, lo, hi, axis);
 }
 
+/// Whether a closed ring reverses along a horizontal or vertical clip edge.
+/// Ignore repeated vertices, including at the join between the last and first edges.
+fn retraces_border(ring: &[[f64; 2]]) -> bool {
+    let Some((&first, rest)) = ring.split_first() else { return false };
+    let Some(&last) = rest.iter().rev().find(|&&p| p != first) else { return false };
+    let (mut a, mut b) = (last, first);
+    for &c in rest {
+        if b == c {
+            continue;
+        }
+        if (a[0] == b[0] && b[0] == c[0] && (a[1] < b[1]) == (c[1] < b[1]))
+            || (a[1] == b[1] && b[1] == c[1] && (a[0] < b[0]) == (c[0] < b[0]))
+        {
+            return true;
+        }
+        (a, b) = (b, c);
+    }
+    false
+}
+
 /// Polygon rings in MVT order, each outer ring (positive area in y-down coordinates) followed by
 /// the holes it contains, which readers tell apart by that order (vector-tile-js `classifyRings`).
 /// Holes in no outer ring and rings without area are left out. Before clipping: rings clipped to
@@ -499,4 +523,16 @@ fn winding(ring: &[[f64; 2]], p: [f64; 2]) -> i32 {
             }
         })
         .sum()
+}
+
+#[test]
+fn retraced_clip_edges_can_cross_the_ring_join() {
+    let a = [0., 0.];
+    let b = [2., 0.];
+    let c = [1., 0.];
+    let d = [1., 1.];
+    assert!(retraces_border(&[b, b, c, d, a, b, b]));
+    assert!(retraces_border(&[a, c, d, d, c, a]));
+    assert!(!retraces_border(&[a, c, c, b, d, a]));
+    assert!(!retraces_border(&[a, a, a]));
 }
