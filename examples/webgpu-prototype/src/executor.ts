@@ -516,8 +516,10 @@ struct SurfaceView {
   shadowRay: vec4f,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
+// A later pass draws only where the depth is equal. Without @invariant, another
+// entry point or pipeline may round the same position differently and leave holes.
 struct Surface {
-  @builtin(position) pos: vec4f, @location(0) @interpolate(linear) color: vec4f,
+  @builtin(position) @invariant pos: vec4f, @location(0) @interpolate(linear) color: vec4f,
   @location(1) lighting: vec2f,
 }
 fn perspective(xy: vec2f, h: f32) -> vec4f {
@@ -574,7 +576,7 @@ const DEPTH = `
 @fragment fn depthFs() -> @location(0) vec4f { return vec4f(); }
 `;
 const PLANE = TERRAIN + SHADE_SURFACE + DEPTH + `
-@vertex fn depthVs(@location(0) p: vec3f, @location(1) word: u32) -> @builtin(position) vec4f {
+@vertex fn depthVs(@location(0) p: vec3f, @location(1) word: u32) -> @builtin(position) @invariant vec4f {
   return surfacePosition(p, word);
 }
 `;
@@ -584,7 +586,7 @@ const building = (patterned: boolean, onRoof = patterned ? ', imageOf(patterns[f
 @group(1) @binding(0) var<storage> faces: array<array<vec4u, 3>>;
 @group(2) @binding(0) var casterHeight: texture_2d<f32>;
 struct BuildingOut {
-  @builtin(position) pos: vec4f,
+  @builtin(position) @invariant pos: vec4f,
   @location(0) @interpolate(linear) tiledColor: vec4f,
   @location(1) @interpolate(flat) baseColor: vec4f,
   @location(2) @interpolate(flat) flatInfo: vec4f,
@@ -611,7 +613,7 @@ fn buildingVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
   }
   return v;
 }
-@vertex fn depthVs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+@vertex fn depthVs(@builtin(vertex_index) index: u32) -> @builtin(position) @invariant vec4f {
   let face = index / 6u;
   let v = buildingVertex(index % 6u, faces[face][0], faces[face][1], faces[face][2]);
   return surfacePosition(bitcast<vec3f>(v.xyz), v.w);
@@ -875,7 +877,7 @@ ${SINES}
 ${MAPS}
 @group(2) @binding(0) var<uniform> bent: Bent;
 ${BENT}
-struct Ground { @builtin(position) position: vec4f, @location(0) above: vec3f, @location(1) light: f32 }
+struct Ground { @builtin(position) @invariant position: vec4f, @location(0) above: vec3f, @location(1) light: f32 }
 fn ground(p: vec3f, word: u32, step: vec4f, size: vec4f) -> Ground {
   let row = word >> 16u;
   let pole = select(0.0, 1.0, row == 0xffffu) - select(0.0, 1.0, row == 0xfffeu);
