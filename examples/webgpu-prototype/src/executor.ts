@@ -1351,7 +1351,8 @@ export class Executor {
         // Only what faces away from the camera.
         primitive: { frontFace: 'cw', cullMode: 'front' },
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
-        fragment: { module, targets: [] },
+        // Globe fragments clip at the horizon. Flat depth needs no shading or shadow texture.
+        ...(globe ? { fragment: { module, targets: [] } } : {}),
       });
     })();
     this.#bentPipeline = (count, mode, far) => {
