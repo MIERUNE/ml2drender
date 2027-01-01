@@ -232,7 +232,7 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
         FillPaint::Pattern { .. } => None,
     };
     let globe_outline = if tile.projection.pure_globe_untranslated && polygon.ring_outline && color.is_some() {
-        polygon.outline.get().cloned()
+        polygon.outline.get()
     } else {
         None
     };
@@ -286,10 +286,10 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
     let scanned = if painter.fill.draws_interior && !painter.target.counting_fragments() {
         match painter.fill.paint {
             FillPaint::Color(c) => {
-                let boundary = if let Some(range) = &globe_outline {
-                    Some(&caches.outline[range.clone()])
+                let boundary = if let Some(outline) = globe_outline {
+                    Some(outline.edges(&caches.outline))
                 } else if shape.rings() {
-                    polygon.outline.get().map(|range| &caches.outline[range.clone()])
+                    polygon.outline.get().map(|outline| outline.edges(&caches.outline))
                 } else if !painter.is_projected || smooth {
                     polygon.boundary_lazy(
                         points,

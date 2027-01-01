@@ -56,9 +56,9 @@ impl FillBucket {
         let (points, unused_points) = replace(&mut self.points, old.points.clone(), count, new);
         let lens = polygon.iter().map(|&j| rings.path(j).len());
         let (ring_lens, unused_lens) = replace(&mut self.ring_lens, old.ring_lens.clone(), polygon.len(), lens);
-        let mesh = |cell: &std::cell::OnceCell<std::ops::Range<usize>>| cell.get().map_or(0, |r| r.len());
         self.edits.unused += unused_points + unused_lens;
-        self.unused_mesh += mesh(&old.triangles) + mesh(&old.outline);
+        self.unused_mesh += old.triangles.get().map_or(0, |r| r.len());
+        self.unused_mesh += old.outline.get().map_or(0, super::Outline::stored_len);
         if let Some(all) = self.bounds.get_mut() {
             let [l, t, r, b] = point_bounds(self.points[points.clone()].iter());
             *all = [all[0].min(l), all[1].min(t), all[2].max(r), all[3].max(b)];

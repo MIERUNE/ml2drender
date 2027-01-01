@@ -66,14 +66,64 @@ pub(super) struct FillBucket {
     unused_mesh: usize,
 }
 
+/// Indices are local to a polygon. A closed ring with no skipped edges can
+/// use a prefix of one chain, ending at the repeated first point.
+enum Outline {
+    Stored(std::ops::Range<usize>),
+    Shared(&'static [[u32; 2]]),
+}
+
+impl Outline {
+    // A 1 KiB table covers both directions for up to 64 edges.
+    fn chain(n: usize, positive: bool) -> Option<&'static [[u32; 2]]> {
+        const fn edges(positive: bool) -> [[u32; 2]; 64] {
+            let mut result = [[0; 2]; 64];
+            let mut i = 0;
+            while i < result.len() {
+                let a = i as u32;
+                result[i] = if positive { [a, a + 1] } else { [a + 1, a] };
+                i += 1;
+            }
+            result
+        }
+        static FORWARD: [[u32; 2]; 64] = edges(true);
+        static BACKWARD: [[u32; 2]; 64] = edges(false);
+        let path = if positive { &FORWARD } else { &BACKWARD };
+        path.get(..n)
+    }
+
+    fn edges<'a>(&self, storage: &'a [[u32; 2]]) -> &'a [[u32; 2]] {
+        match self {
+            Self::Stored(range) => &storage[range.clone()],
+            Self::Shared(edges) => edges,
+        }
+    }
+
+    fn stored_len(&self) -> usize {
+        match self {
+            Self::Stored(range) => range.len(),
+            Self::Shared(_) => 0,
+        }
+    }
+}
+
+#[cfg(test)]
+fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> bool {
+    let Some(outline) = convex_outline(points, out) else { return false };
+    if let Outline::Shared(edges) = outline {
+        out.extend_from_slice(edges);
+    }
+    true
+}
+
 /// A single convex ring is already the boundary left by cancelling the interior
 /// edges of its triangulation. Keep lone triangles on the direct draw path.
-fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> bool {
+fn convex_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> Option<Outline> {
     const LIMIT: f64 = (1 << 24) as f64;
     let m = points.len() - usize::from(points.len() >= 2 && points.first() == points.last());
     let ring = &points[..m];
     if !(4..=(1 << 31)).contains(&m) || !ring.iter().flatten().all(|v| v.fract() == 0.0 && v.abs() < LIMIT) {
-        return false;
+        return None;
     }
     if let &[a, b, c, d] = ring {
         // Four strict turns of one sign imply a simple convex quad. A
@@ -84,23 +134,27 @@ fn convex_ring_outline(points: &[[f64; 2]], out: &mut Vec<[u32; 2]>) -> bool {
         } else if turns.iter().all(|&v| v < 0.) {
             false
         } else {
-            return false;
+            return None;
         };
-        out.extend_from_slice(if positive {
+        // Scan::quad recognizes the cycle through index 0, including on open rings.
+        return Some(Outline::Shared(if positive {
             &[[0, 1], [1, 2], [2, 3], [3, 0]]
         } else {
             &[[1, 0], [2, 1], [3, 2], [0, 3]]
-        });
-        return true;
+        }));
     }
-    let Some(positive) = convex_winding(ring) else {
-        return false;
-    };
+    let positive = convex_winding(ring)?;
+    if points.len() > m
+        && let Some(edges) = Outline::chain(m, positive)
+    {
+        return Some(Outline::Shared(edges));
+    }
+    let start = out.len();
     for i in 0..m {
         let (a, b) = (i as u32, ((i + 1) % m) as u32);
         out.push(if positive { [a, b] } else { [b, a] });
     }
-    true
+    Some(Outline::Stored(start..out.len()))
 }
 
 #[inline]
@@ -195,7 +249,7 @@ struct FillPolygon {
     crs: u32,
     ring_lens: std::ops::Range<usize>,
     triangles: std::cell::OnceCell<std::ops::Range<usize>>,
-    outline: std::cell::OnceCell<std::ops::Range<usize>>,
+    outline: std::cell::OnceCell<Outline>,
     /// Around the points, in tile units: [left, top, right, bottom].
     bounds: [f32; 4],
     /// Whether a ring leaves the projected output's map (e.g. through an azimuthal projection's
@@ -333,8 +387,8 @@ impl FillPolygon {
         &storage[range.clone()]
     }
 
-    // Build only on the first visible, solid draw. Un-triangulated polygons whose rings neither
-    // touch nor cross emit their oriented boundary directly without calling `earcut` or sorting edges.
+    // Build only on the first visible, solid draw. Rings that pass the intersection
+    // check emit their oriented boundary directly without calling `earcut` or sorting edges.
     #[allow(clippy::too_many_arguments)]
     fn boundary_lazy<'a>(
         &self,
@@ -348,7 +402,7 @@ impl FillPolygon {
         edges: &mut Vec<u64>,
         rings: &mut RingCheck,
     ) -> Option<&'a [[u32; 2]]> {
-        let range = self.outline.get_or_init(|| {
+        let outline = self.outline.get_or_init(|| {
             let start = storage.len();
             if self.triangles.get().is_none() && ring_lens.len() == 1 {
                 let m = if points.len() >= 2 && points[0] == points[points.len() - 1] {
@@ -357,14 +411,24 @@ impl FillPolygon {
                     points.len()
                 };
                 if m <= 3 {
-                    return start..start;
+                    return Outline::Stored(start..start);
                 }
-                if convex_ring_outline(points, storage) {
-                    return start..storage.len();
+                if let Some(outline) = convex_outline(points, storage) {
+                    return outline;
                 }
             }
             if self.triangles.get().is_none() && rings.outline(points, ring_lens, storage) {
-                return start..storage.len();
+                // Match the actual indices. Holes and skipped zero-length edges can
+                // break the chain even when the first and last points coincide.
+                let added = &storage[start..];
+                if let Some(first) = added.first()
+                    && let Some(edges) = Outline::chain(added.len(), first[0] == 0)
+                    && added == edges
+                {
+                    storage.truncate(start);
+                    return Outline::Shared(edges);
+                }
+                return Outline::Stored(start..storage.len());
             }
             // A solid scan reuses the outline. Keep Mercator indices in scratch
             // until a pattern or triangle fallback actually needs them.
@@ -384,9 +448,10 @@ impl FillPolygon {
                     let _ = self.triangles.set(base..triangles_storage.len());
                 }
             }
-            start..storage.len()
+            Outline::Stored(start..storage.len())
         });
-        (!range.is_empty()).then(|| &storage[range.clone()])
+        let edges = outline.edges(storage);
+        (!edges.is_empty()).then_some(edges)
     }
 
     // Build only on the first visible, solid, non-projected draw. A lone
@@ -402,12 +467,13 @@ impl FillPolygon {
         if triangles.len() <= 3 {
             return None;
         }
-        let range = self.outline.get_or_init(|| {
+        let outline = self.outline.get_or_init(|| {
             let start = storage.len();
             triangle_outline(points, triangles, storage, edges);
-            start..storage.len()
+            Outline::Stored(start..storage.len())
         });
-        (!range.is_empty()).then(|| &storage[range.clone()])
+        let edges = outline.edges(storage);
+        (!edges.is_empty()).then_some(edges)
     }
 }
 
