@@ -404,9 +404,9 @@ test('source edits refresh TileJSON URLs without treating images as tile documen
   const snapshot = new StyleSnapshot(withImage);
   assert.equal(snapshot.isTileDocument('image'), false);
   assert.equal(snapshot.isTileDocument('a'), false);
-  snapshot.record(JSON.stringify([{type: 'add-source', id: 'extra', source: {type: 'vector', url: 'meta'}}]));
+  snapshot.record([{type: 'add-source', id: 'extra', source: {type: 'vector', url: 'meta'}}]);
   assert.equal(snapshot.isTileDocument('meta'), true);
-  snapshot.record(JSON.stringify([{type: 'remove-source', id: 'extra'}]));
+  snapshot.record([{type: 'remove-source', id: 'extra'}]);
   assert.equal(snapshot.isTileDocument('meta'), false);
 });
 

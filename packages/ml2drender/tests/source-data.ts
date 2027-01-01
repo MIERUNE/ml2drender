@@ -91,7 +91,7 @@ function checkReplay() {
     const edits = planEdits(before, next)!;
     const json = serializeStylePatch(edits, snapshot.revision);
     assert.deepEqual(JSON.parse(json).edits, [{ type: 'update-source-data', id: 's', data: point(i, 0) }]);
-    snapshot.record(json, edits);
+    snapshot.record(edits);
     before = next;
   }
   const replay = JSON.parse(snapshot.replay!);
@@ -117,13 +117,13 @@ function checkFeatureDiff() {
   const patch = serializeStylePatch(edits, 0);
   assert.deepEqual(JSON.parse(patch).edits, [{ type: 'update-geojson', id: 's', upsert: [point(7, 20)], remove: [] }]);
   const log = new StyleSnapshot(before);
-  log.record(patch, edits);
+  log.record(edits);
   data.features.shift();
   data.features.push(point(10000, 10));
   const more = planEdits(next, capture(style, next) as StyleSpecification)!;
   const json = serializeStylePatch(more, 1);
   assert.deepEqual(JSON.parse(json).edits, [{ type: 'update-geojson', id: 's', upsert: [point(10000, 10)], remove: ['0'] }]);
-  log.record(json, more);
+  log.record(more);
   assert.deepEqual(JSON.parse(log.replay!).edits, [{ type: 'update-source-data', id: 's', data }]);
 
   const wire = (a: unknown[], b: unknown[], options: object = {}) => {

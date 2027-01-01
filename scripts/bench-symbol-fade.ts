@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {MapRenderer, type StyleSpecification} from '../packages/ml2drender/src/index.ts';
+import {ContinuousRenderer} from '../packages/ml2drender/internal/continuous.ts';
+import {type StyleSpecification} from '../packages/ml2drender/src/index.ts';
 import {shift, tokyoNames, tokyoView} from './bench-labels.ts';
 
 // Reuse the Japanese benchmark grid with normal collision detection. Change
@@ -33,7 +34,7 @@ for (const rows of [4, 32]) {
       'text-field': ['step', ['zoom'], ['get', 'a'], 14, ['get', 'b']], 'text-font': ['NotoCJK'], 'text-size': 12,
     }, paint: {'text-halo-width': 1, 'text-halo-color': 'white'}}],
   };
-  const r = await MapRenderer.init(style, {wasm, loadResource, symbolFadeDuration: 200});
+  const r = await ContinuousRenderer.init(style, {wasm, loadResource, symbolFadeDuration: 200});
   const samples = new Map<number, number[]>();
   for (let round = 0; round < 24; round++) {
     time += 250;

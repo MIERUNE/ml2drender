@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification } from '../src/index.ts';
-import { serializeStylePatch, StyleSnapshot } from '../src/api.ts';
+import { StyleSnapshot } from '../src/api.ts';
 import { symbolResources } from './symbol-resources.ts';
 import { capture, planEdits, planStructure } from '../src/snapshot.ts';
 
@@ -28,7 +28,7 @@ function checkReplay() {
     const next = capture(style, current) as StyleSpecification;
     const edits = planEdits(current, next);
     assert.ok(edits);
-    log.record(serializeStylePatch(edits, log.revision), edits);
+    log.record(edits);
     current = next;
     return JSON.parse(log.replay!).edits;
   };

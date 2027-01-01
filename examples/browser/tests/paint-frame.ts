@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { createMapSession, getFrameUpdate, MapRenderer } from '@ml2drender/wasm';
+import { createMapSession, getFrameUpdate } from '@ml2drender/wasm';
+import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 import { canvasPresenter } from '../src/paint-frame.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
 
 test('progressive vector pans expose the exact scroll, strip and predecessor', async () => {
-  const map = await MapRenderer.init({
+  const map = await ContinuousRenderer.init({
     version: 8, sources: { p: {type: 'geojson', data: {type: 'Point', coordinates: [0, 0]}} },
     layers: [{id: 'dot', source: 'p', type: 'circle'}],
   }, {wasm, cache: {ttlMs: Infinity}, onInvalidate() {}, symbolFadeDuration: 180});
@@ -38,7 +39,7 @@ test('progressive vector pans expose the exact scroll, strip and predecessor', a
 test('the worker can skip HiDPI pan samples and settle at the same logical center', async () => {
   const origin: [number, number] = [13.405, 52.52];
   const zoom = 15.25, pixelRatio = 2, scale = 512 * 2 ** zoom * pixelRatio;
-  const create = () => MapRenderer.init({
+  const create = () => ContinuousRenderer.init({
     version: 8, sources: { p: {type: 'geojson', data: {type: 'Point', coordinates: origin}} },
     layers: [{id: 'dot', source: 'p', type: 'circle'}],
   }, {wasm, cache: {ttlMs: Infinity}, onInvalidate() {}, symbolFadeDuration: 180});

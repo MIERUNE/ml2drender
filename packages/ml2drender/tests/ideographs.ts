@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createCache, createMapSession, type InitOptions, MapRenderer, type SessionOptions, type StyleSpecification } from '../src/index.ts';
+import { ContinuousRenderer } from '../internal/continuous.ts';
 import { cssFont, Ideographs } from '../src/ideographs.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -80,7 +81,7 @@ test('without the option or a canvas, ideographs are downloaded', async () => {
 });
 
 test('progressive views draw ideographs before downloads finish', () => withCanvas(Canvas, async () => {
-  const renderer = await MapRenderer.init(style('か', 'Live'), {
+  const renderer = await ContinuousRenderer.init(style('か', 'Live'), {
     wasm, localIdeographFontFamily: 'sans-serif', onInvalidate() {}, loadResource: async () => assert.fail('no download expected'),
   });
   const { data } = await renderer.renderView({ center: [0, 0], zoom: 0, width: 64, height: 64 });

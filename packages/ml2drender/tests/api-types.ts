@@ -3,7 +3,7 @@ import {
   attachMapCanvas, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
   FeatureSet, fitMercatorBounds, MapRenderer, transformMercatorView,
   type ClusterFeature, type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult,
-  type FeatureState, type InitOptions, type LayerEdit, type MapImage, type OverlayCollector, type OverlayRegistration,
+  type FeatureState, type InitOptions, type MapImage, type OverlayCollector, type OverlayRegistration,
   type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View, type WorkerMapSession,
 } from '../src/index';
 import wasm from '@ml2drender/wasm/renderer.wasm';
@@ -170,28 +170,9 @@ void bufferLoader;
 const resourceErrors: InitOptions = {
   onResourceError: ({ url, kind, message }) => { const text: string = url + message; const raster: boolean = kind === 'raster'; void [text, raster]; },
 };
-const progressiveOptions: InitOptions = {
-  wasm,
-  cache: { ttlMs: Infinity, tiles: 'lru' },
-  symbolFadeDuration: 300,
-  onInvalidate: () => {},
-  onError: (err) => { void err; },
-};
-void [customResourceLoader, missingResourceLoader, resourceErrors, progressiveOptions];
+void [customResourceLoader, missingResourceLoader, resourceErrors];
 
 async function ergonomicsApi(renderer: MapRenderer, signal: AbortSignal) {
-  const edits: LayerEdit[] = [
-    { type: 'paint', id: 'bg', property: 'background-color', value: '#000' },
-    { type: 'layout', id: 'bg', property: 'visibility', value: 'visible' },
-    { type: 'filter', id: 'fill', filter: null },
-    { type: 'zoom-range', id: 'fill', min: 0, max: 14 },
-  ];
-  await renderer.editLayers(edits);
-  await renderer.setPaintProperty('bg', 'background-color', '#fff');
-  await renderer.setLayoutProperty('bg', 'visibility', 'none');
-  await renderer.setFilter('fill', ['==', ['get', 'k'], 1]);
-  await renderer.setLayerZoomRange('fill', 2, null);
-  await renderer.setStyle({ version: 8, sources: {}, layers: [] });
   const proj = renderer.projected(crs);
   const xy: [number, number] | null = proj.project([139.76, 35.68]);
   const ll: [number, number] | null = xy ? proj.unproject(xy) : null;

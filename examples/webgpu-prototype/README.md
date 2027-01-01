@@ -65,7 +65,7 @@ Globe lines with GeoJSON `heightMode` set to `absolute` or `ground` follow the c
 
 The software globe uses one tilted map at output resolution. The rasterizer streams triangles from a row of grid nodes and depth-tests them against the nearer hills. Feature queries intersect the retained height grids. The original map remains visible where the ground picture runs out, including at the horizon. Steep slopes and silhouettes can differ from the WebGPU result.
 
-The software globe projects roofs and walls with the WebGPU globe camera. It streams each triangle directly into the rasterizer and uses the same horizon clipping for drawing and picking. A building on terrain takes its foundation height from the grid. Both backends interpolate normals before lighting curved roofs. Globe buildings have no shadows or ambient occlusion on the ground, and the software globe does not draw those with [patterns](#patterns-of-buildings).
+The software globe projects roofs and walls with the WebGPU globe camera. It streams each triangle directly into the rasterizer and uses the same horizon clipping for drawing and picking. A building on terrain takes its foundation height from the grid. Both backends interpolate normals before lighting curved roofs. Globe buildings have no shadows or ambient occlusion on the ground. [Patterns](#patterns-of-buildings) have the same places and light as with WebGPU.
 
 With `projection.type` set to `globe`, the camera transitions to Mercator between zooms 11 and 12. Buildings with `minzoom: 14` therefore use the Mercator path. Use `vertical-perspective` to keep the spherical camera at street level.
 
@@ -532,7 +532,7 @@ Only a layer with a pattern has a second buffer, with 16 bytes for each face: wh
 
 On a globe, each triangle has such a record, and how far around the footprint a vertex is fits in two bytes that its 24 had to spare. The test of [buildings on a globe](#globe) compares patterns there with the flat map.
 
-An orthographic tile output and a PROJJSON view leave such a layer out, and the software globe rejects it. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
+An orthographic tile output and a PROJJSON view leave such a layer out. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
 
 ### Opacity and blending of whole layers
 

@@ -1,17 +1,12 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  BaseMapRenderer, cacheClock, cacheTiles, cacheTtl, coreBox, coreView, fetchResource, projectedGrid,
-  type InitOptions as CommonInitOptions, renderedImage, sourceFiltersJson, prepareStyle, glJsLineBreaks,
-  type Crs, type View, warnFailure,
+  BaseMapRenderer, cacheTiles, cacheTtl, type InitOptions as CommonInitOptions, warnFailure,
 } from './api.ts';
+import { createBackend } from './create-backend.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
-import { canDrawIdeographs, defaultLang, loadIdeographs } from './ideographs.ts';
-import { HostImages } from './host-images.ts';
 import { type CacheOptions, type SharedCache, WasmCache } from './shared-cache.ts';
-import { renderGpuFrame, type SessionSettings, WasmBackend } from './wasm-backend.ts';
-import {
-  isLocalStyle, loadWasm, packCodepoints, packGlyphs, type PixelPan, sharedWasm,
-} from './wasm-bridge.ts';
+import type { WasmBackend } from './wasm-backend.ts';
+import { packCodepoints, sharedWasm } from './wasm-bridge.ts';
 import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
 
 export { FeatureSet } from './feature-set.ts';
@@ -57,7 +52,7 @@ export type {
 } from './query.ts';
 
 export type {
-  Crs, FeatureState, ImageFormat, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
+  Crs, FeatureState, ImageFormat, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, QuadTileMatrixSet,
   ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet, TileRetention, View,
 } from './api.ts';
 
@@ -127,8 +122,7 @@ export interface InitOptions extends CommonInitOptions {
    * Other draws continue loading and paint normally when ready.
    * Painting pauses at the first visible symbol layer, skipping icon-only layers
    * whose filters have already ruled out every feature on every tile.
-   * With `onInvalidate`, also start dependent tile and glyph requests between draws.
-   * Progressive MapSession views do this automatically.
+   * Progressive MapSession views also start dependent tile and glyph requests between draws, regardless of this option.
    */
   overlapGlyphs?: boolean;
   /** Precompiled WASM (required on Cloudflare Workers). Defaults to the bundled asset in browsers. */
@@ -145,26 +139,6 @@ export interface InitOptions extends CommonInitOptions {
   imageDecoder?: 'auto' | 'host' | 'wasm';
   /** Snapshot local graphemes at init. Requires a font-faces build. */
   localGlyphs?: readonly LocalGlyph[];
-  /** Fade text and icons between sequential non-tiled views over this many milliseconds.
-   * Default: 0 (static). Requires a positive cache TTL. Render again while isFading is true.
-   * @deprecated Animate a map with {@link createMapSession}, which has the same option. */
-  symbolFadeDuration?: number;
-  /** Opt into progressive non-tiled views. Redraw on notification to pick up
-   * loaded resources or receive a background error. Glyphs that arrive close
-   * together share a notification. Panning away silences
-   * pending tiles unless they overlap a gap at another zoom. After setStyle or
-   * editLayers succeeds, only URLs still needed by the current view can
-   * trigger notifications or surface queued errors.
-   * A failed download is requested again after a delay that grows from 1 second to 1 minute,
-   * with a notification when it is time to draw again.
-   * Requires retained tiles and a positive TTL. Use one renderer per camera
-   * and draw sequentially.
-   * @deprecated Draw a map as it loads with {@link createMapSession}. */
-  onInvalidate?: () => void;
-  /** Receive background resource-fetch failures triggered in `onInvalidate` mode immediately,
-   * instead of surfacing them on the next `renderView()` call.
-   * @deprecated Draw a map as it loads with {@link createMapSession}, which has the same option. */
-  onError?: (error: unknown) => void;
 }
 
 /** Create a cache for renderers with `cache.ttlMs: 0`. Share one only when loaders return the same
@@ -200,129 +174,17 @@ export class MapRenderer extends BaseMapRenderer {
     this.backend = backend;
   }
 
-  /** Whether the last completed view needs another render to advance symbol or raster fades.
-   * @deprecated Animate a map with {@link createMapSession} and read `needsRedraw` of its frames. */
-  get isFading(): boolean { return this.backend.isFading; }
-
-  /** Whether the last rendered view was missing resources.
-   * @deprecated Draw a map as it loads with {@link createMapSession} and read `isLoading` of its frames. */
-  get isLoading(): boolean { return this.backend.isLoading; }
-
-  /** @internal Private command stream for the WebGPU demo, requiring a prototype Wasm build. */
-  [renderGpuFrame](view: View, signal: AbortSignal, crs?: Crs) {
-    if (!crs) return this.backend.gpuFrame(coreView(view, false), signal);
-    const { projjson, cameraBox } = projectedGrid(this.backend, crs);
-    return this.backend.gpuFrame(coreBox(projjson, cameraBox(view)), signal);
-  }
-
-  /** @internal Browser experiment. Use the logical view for unsupported cameras or older Wasm builds. */
-  async renderPixelPan(view: View, pan: PixelPan, signal?: AbortSignal) {
-    const sample = coreView(view, false);
-    const { origin: [lng, lat], dx, dy } = pan;
-    if (sample.bearing || sample.margin || !Number.isFinite(lng) || !Number.isFinite(lat)
-        || dx !== (dx | 0) || dy !== (dy | 0)) return this.renderView(view, { signal });
-    // Snapshot the anchor too. Other draws may use the same instance between resource arrivals.
-    const input = { ...sample, pan: { origin: [lng, lat] as View['center'], dx, dy } };
-    return renderedImage(this.backend, input, await this.backend.render(input, undefined, signal));
-  }
-
   /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
   static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
     return new MapRenderer(await createBackend(style, options));
   }
 }
 
-async function createBackend(
-  style: StyleSpecification, options: InitOptions,
-  session?: SessionSettings,
-): Promise<WasmBackend> {
-  const { queryable = false, reusePixelBuffer = false, retryPolicy = 'backoff', onArrival } = session ?? {};
-  const ttlMs = cacheTtl(options);
-  const tiles = cacheTiles(options);
-  if (options.onInvalidate && (!ttlMs || tiles !== 'lru')) {
-    throw new RangeError('onInvalidate requires a positive cache.ttlMs and LRU tile retention');
-  }
-  const duration = options.symbolFadeDuration ?? 0;
-  if (!Number.isFinite(duration) || duration < 0) throw new RangeError('symbolFadeDuration must be finite and non-negative');
-  if (duration && !ttlMs) throw new RangeError('symbolFadeDuration requires a positive cache.ttlMs');
-  const decoder = options.imageDecoder ?? 'auto';
-  if (!['auto', 'host', 'wasm'].includes(decoder)) throw new TypeError("imageDecoder must be 'auto', 'host' or 'wasm'");
-  const loadResource = options.loadResource ?? fetchResource;
-  if (options.loadGlyphs !== undefined && typeof options.loadGlyphs !== 'function') {
-    throw new TypeError('loadGlyphs must be a function');
-  }
-  if (options.overlapGlyphs !== undefined && typeof options.overlapGlyphs !== 'boolean') {
-    throw new TypeError('overlapGlyphs must be a boolean');
-  }
-  const family = options.localIdeographFontFamily;
-  if (family !== undefined && family !== false && (typeof family !== 'string' || !family.trim())) {
-    throw new TypeError('localIdeographFontFamily must be a CSS font family or false');
-  }
-  const shared = options.cache?.shared;
-  if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
-  // Renderers that keep resources have a WASM instance of their own.
-  if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
-  const glJsBreaks = glJsLineBreaks(options);
-  const module = options.wasm;
-  const limit = wasmLimit(module, options.memoryLimit);
-  const sourceFilters = sourceFiltersJson(options);
-  const [prepared, snapshot] = prepareStyle(style, sourceFilters, session ? 'session' : undefined);
-  const reuseStyle = shared ? shared.reuseStyle && options.cache?.reuseStyle !== false : !!options.cache?.reuseStyle;
-  const input = options.localGlyphs?.length
-    ? {json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol()}
-    : reuseStyle ? prepared : encoder.encode(prepared);
-  const instance = ttlMs === 0 ? sharedWasm(module, limit) : loadWasm(module, limit);
-  const wasm = await instance;
-  shared?.assertOpen();
-  if (queryable && !wasm.renderer_enable_feature_queries) {
-    throw new Error('This WASM build does not support rendered feature queries');
-  }
-  if (options.loadGlyphs && (!wasm.renderer_set_external_glyphs || !wasm.renderer_glyph_needs || !wasm.renderer_provide_glyphs)) {
-    throw new Error('This WASM build does not support loadGlyphs');
-  }
-  if (family && !wasm.renderer_set_local_ideographs) {
-    throw new Error('This WASM build does not support localIdeographFontFamily');
-  }
-  if (glJsBreaks && !wasm.renderer_set_gl_js_line_breaks) {
-    throw new Error("This WASM build does not support lineBreaking: 'gl-js'");
-  }
-  if (isLocalStyle(input) && (!wasm.style_compile_with_local_glyphs || !wasm.renderer_set_compiled_style)) {
-    throw new Error('Local glyphs require a WASM build with font-faces');
-  }
-  const ideographs = family && canDrawIdeographs()
-    ? { font: { family, lang: options.localIdeographLang ?? defaultLang() }, glyphs: await loadIdeographs() }
-    : undefined;
-  return new WasmBackend({
-    module,
-    instance,
-    loadResource,
-    loadGlyphs: options.loadGlyphs,
-    overlapGlyphs: options.overlapGlyphs ?? false,
-    ideographs,
-    glJsBreaks,
-    hostImages: decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'),
-    ttlMs,
-    tiles,
-    clock: cacheClock(options),
-    shared,
-    reuseStyle,
-    reuseSprites: options.cache?.reuseSprites ?? true,
-    fadeDuration: duration,
-    queryable,
-    reusePixelBuffer,
-    onInvalidate: options.onInvalidate,
-    onError: options.onError,
-    onResourceError: options.onResourceError,
-    retryPolicy,
-    onArrival,
-  }, wasm, input, snapshot, sourceFilters);
-}
-
 /** How a progressive session handles failed background downloads. */
 export type RetryPolicy = 'backoff' | 'manual';
 
 /** Options for a declarative map session. */
-export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError' | 'symbolFadeDuration'> & SnapshotOptions & {
+export type SessionOptions = InitOptions & SnapshotOptions & {
   /** Fade text and icons between views over this many milliseconds. Default: 0 (static).
    * Requires a positive cache TTL. Render again while `needsRedraw` of the frame is true. */
   symbolFadeDuration?: number;
@@ -335,7 +197,7 @@ export type SessionOptions = Omit<InitOptions, 'onInvalidate' | 'onError' | 'sym
   /** Receive a failed download in progressive mode. Defaults to `console.error`. The session keeps
    * drawing the resources it has. Also receives a crash of the renderer, such as running out of
    * `memoryLimit`, when the session starts a new one and draws again. That happens once per submitted
-   * revision. If it crashes again, `render()` rejects. With `retryPolicy: 'backoff'` (default), later renders request a
+   * revision. If it crashes again, `render()` rejects until the next revision. With `retryPolicy: 'backoff'` (default), later renders request a
    * failed URL again after a growing delay; with `retryPolicy: 'manual'`, retries happen only when
    * the host calls `session.retryFailed()`. */
   onError?: (error: unknown) => void;
@@ -369,8 +231,11 @@ export function createMapSession(options: SessionOptions = {}): MapSession {
     const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
     return createBackend(
       style,
-      { ...options, localIdeographFontFamily, onInvalidate: progressive ? invalidate : undefined, onError, onResourceError },
-      { queryable, reusePixelBuffer, retryPolicy, onArrival: invalidate },
+      { ...options, localIdeographFontFamily, onResourceError },
+      {
+        queryable, reusePixelBuffer, retryPolicy, symbolFadeDuration: options.symbolFadeDuration, onError,
+        onArrival: invalidate, onInvalidate: progressive ? invalidate : undefined,
+      },
     );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle), error => {
     const reason = error instanceof Error ? error.message : String(error);

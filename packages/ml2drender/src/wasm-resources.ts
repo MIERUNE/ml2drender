@@ -9,7 +9,7 @@ import type { BackendSettings } from './wasm-backend.ts';
 import {
   MAX_RETRY_MS, packCodepoints, PART_BYTES, readGlyphNeeds, type WasmExports, WOFF2_SIGNATURE,
 } from './wasm-bridge.ts';
-import { brokenInstances, encoder, markTrap, outputText, withBytes, withText } from './wasm-memory.ts';
+import { brokenInstances, encoder, outputText, withBytes, withText } from './wasm-memory.ts';
 
 // A CJK view needs over a hundred glyph ranges. Each one can move every label,
 // so drawing for each costs seconds on a slow device without helping the reader.
@@ -221,9 +221,11 @@ export class WasmResourceLoader {
         }
       } catch (error) {
         this.onCrash(error);
-        this.settings.onError?.(error);
-        // A session replaces a crashed renderer on its next draw. A map at rest needs to hear of it.
-        if (brokenInstances.has(this.wasm)) notify();
+        // A session replaces a crashed renderer on its next draw, which also reports the crash.
+        // A map at rest needs to hear of it.
+        const crashed = brokenInstances.has(this.wasm);
+        if (!crashed || !this.settings.onArrival) this.settings.onError?.(error);
+        if (crashed) notify();
       }
     };
     if (batch) {
@@ -286,7 +288,7 @@ export class WasmResourceLoader {
         redraw = false;
         return;
       }
-      markTrap(this.wasm, error);
+      this.onCrash(error);
       redraw = !optional || brokenInstances.has(this.wasm);
       if (this.isDisposed() || core.retired) return;
       this.postpone(core, key);
@@ -295,6 +297,7 @@ export class WasmResourceLoader {
         this.pauseDiscovery();
         this.scheduleRetry(core, notify);
       }
+      if (optional && error instanceof WebAssembly.RuntimeError) return; // The next draw reports it.
       if (this.settings.onError) this.settings.onError(error);
       else if (optional) console.error(error);
       else (core.backgroundErrors ??= new Map()).set(key, error);

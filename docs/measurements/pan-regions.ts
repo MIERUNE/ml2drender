@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { MapRenderer } from '../../packages/ml2drender/src/index.ts';
+import { ContinuousRenderer } from '../../packages/ml2drender/internal/continuous.ts';
 import { center } from '../../examples/browser/replay/trajectory.ts';
 
 const wasm = await WebAssembly.compile(readFileSync('target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm'));
@@ -24,7 +24,7 @@ async function berlin(background: boolean) {
   const style = JSON.parse(readFileSync(join(assets, 'styles/bright-v9.json'), 'utf8'));
   style.sources.maplibre = { type: 'vector', tiles: ['local://tiles/{z}-{x}-{y}.mvt'], maxzoom: 14 };
   if (background) style.layers = style.layers.slice(0, style.layers.findIndex((l: {type: string}) => l.type === 'symbol'));
-  const r = await MapRenderer.init(style, {
+  const r = await ContinuousRenderer.init(style, {
     ...options,
     async loadResource(url) {
       assert(url.startsWith('local://'));
@@ -103,7 +103,7 @@ const points = Array.from({ length: 100_000 }, () => {
 async function scene(width: number, features: typeof points) {
   const layer = Buffer.concat([Buffer.from([120, 2, 10, 1, 112, 40, ...varint(8192)]), ...features.map(p => p.bytes)]);
   const tile = Buffer.concat([Buffer.from([26, ...varint(layer.length)]), layer]);
-  const renderer = await MapRenderer.init({
+  const renderer = await ContinuousRenderer.init({
     version: 8, sources: { s: { type: 'vector', tiles: ['local://{z}/{x}/{y}.pbf'], maxzoom: 14 } },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': '#eeeeee' } },
