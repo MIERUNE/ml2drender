@@ -31,25 +31,7 @@ jobs:
       - run: rustup toolchain install # rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      - run: cargo fmt --check
-      - run: rustfmt --edition 2024 --check fuzz/*.rs
-      - run: cargo clippy --all-targets --locked --workspace -- -D warnings
-      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked -- -D warnings
-      # The demo ships without the extra encoders (pages.yml).
-      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --no-default-features -- -D warnings
-      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features interruptible -- -D warnings
-      # An empty RUSTFLAGS overrides .cargo/config.toml, which turns on simd128.
-      - run: RUSTFLAGS="" cargo clippy --target wasm32-unknown-unknown -p ml2drender --locked -- -D warnings
-      # Also lint the code behind the optional font-faces feature.
-      - run: cargo clippy --all-targets --locked -p ml2drender -p ml2drender-cli --features font-faces -- -D warnings
-      - run: cargo clippy --locked -p ml2drender --features word-breaks -- -D warnings
-      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features font-faces -- -D warnings
-      - run: cargo clippy --locked -p ml2drender --lib --tests --features gpu-prototype -- -D warnings
-      - run: cargo clippy --locked -p ml2drender --lib --tests --features cpu-extrusion -- -D warnings
-      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features gpu-prototype -- -D warnings
-      - run: cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked --features cpu-extrusion -- -D warnings
-      - run: uv run --project crates/python --only-group dev ruff check crates/python
-      - run: uv run --project crates/python --only-group dev ruff format --check crates/python
+      - run: sh scripts/lint.sh
 
   rust:
     if: inputs.runners != 'macos'
