@@ -1320,7 +1320,8 @@ to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter
 The `wasm-render` job runs the same Rust CLI and quality checks with SIMD
 under Node's WASI runtime. It always checks renderer reuse. Run
 `pnpm test:render:wasm filter/bearing` for one case. The `wasm-render-report`
-artifact contains the reports and diagnostic images. The separate
+artifact contains the reports and diagnostic images. The job then repeats the
+suite with a build without SIMD. The separate
 `pnpm test:parity` exercises the published JavaScript API.
 
 The `test-summary` artifact includes the per-case verdicts and hashes in

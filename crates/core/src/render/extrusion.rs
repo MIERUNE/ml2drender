@@ -351,6 +351,7 @@ enum Slopes<'a> {
 }
 
 impl Slopes<'_> {
+    #[cfg(simd)]
     fn is_empty(&self) -> bool {
         matches!(self, Self::Normals(buf) if buf.is_empty())
     }
