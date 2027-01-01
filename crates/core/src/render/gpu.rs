@@ -73,23 +73,18 @@ impl Channel {
         matches!(self, Self::Image | Self::Dash)
     }
 
-    /// Whether values are premultiplied RGBA colors in `[0, 1]`, packed as 4-byte RGBA8 on the GPU.
+    /// Only line and fill palettes without translucent colors can use RGBA8.
+    /// Circle fill and stroke retain float precision through blur and AA.
     pub(crate) fn is_color(self) -> bool {
-        matches!(self, Self::Color | Self::Faint)
+        matches!(self, Self::Color)
     }
 }
 
-type Keys = (Channel, &'static [Paint]);
-
-const CIRCLE: &[Keys] = &[
-    (Channel::Faint, &[Paint::CircleOpacity, Paint::CircleColor]),
-    (Channel::Disk, &[Paint::CircleRadius, Paint::CircleStrokeWidth, Paint::CircleBlur]),
-    (Channel::Faint, &[Paint::CircleStrokeOpacity, Paint::CircleStrokeColor]),
-];
+pub(super) type Keys = (Channel, &'static [Paint]);
 
 /// The paint of a layer, by channel. A fill has a second color only if its outline has its own, and a
 /// circle only if it can have a stroke.
-fn channels(layer: &Layer) -> &'static [Keys] {
+fn channels(layer: &Layer, ctx: Option<&Ctx>) -> &'static [Keys] {
     const FILL: &[Keys] = &[
         (Channel::Color, &[Paint::FillOpacity, Paint::FillColor]),
         (Channel::Color, &[Paint::FillOpacity, Paint::FillOutlineColor]),
@@ -110,8 +105,7 @@ fn channels(layer: &Layer) -> &'static [Keys] {
     const HEATMAP: &[Keys] = &[(Channel::Kernel, &[Paint::HeatmapWeight, Paint::HeatmapRadius])];
     match layer.layer_type() {
         LayerType::Heatmap => HEATMAP,
-        LayerType::Circle if set(Paint::CircleStrokeWidth) => CIRCLE,
-        LayerType::Circle => &CIRCLE[..2],
+        LayerType::Circle => circle::gpu::channels(layer, ctx),
         LayerType::Fill if set(Paint::FillPattern) && set(Paint::FillOutlineColor) => OUTLINED_PATTERN,
         LayerType::Fill if set(Paint::FillPattern) => FILL_PATTERN,
         LayerType::Fill if set(Paint::FillOutlineColor) => FILL,
@@ -136,12 +130,12 @@ pub(crate) fn unedited_plans<'a>(
 ) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 4] {
     let mut plans = std::mem::take(&mut layer.gpu_plans);
     // An unused channel would not notice the edits that concern it.
-    plans[channels(layer).len()..GRADIENT_PLAN].iter_mut().for_each(|plan| drop(plan.take()));
+    plans[channels(layer, None).len()..GRADIENT_PLAN].iter_mut().for_each(|plan| drop(plan.take()));
     for name in changed {
         if name == Paint::LineGradient.name() {
             plans[GRADIENT_PLAN].take();
         }
-        for (plan, (_, keys)) in plans.iter_mut().zip(channels(layer)) {
+        for (plan, (_, keys)) in plans.iter_mut().zip(channels(layer, None)) {
             if keys.iter().any(|key| key.name() == name) {
                 plan.take();
             }
@@ -449,6 +443,9 @@ pub(crate) struct HeldShades {
     pub(crate) shades: Vec<Shade>,
     /// The rule that chose a shade for each slot.
     pub(crate) classes: Option<(Rule, Vec<u32>)>,
+    pub(crate) color: bool,
+    /// Number of semi-transparent colors, updated only for changed slots.
+    pub(crate) translucent: usize,
     /// Whether this channel is uploaded as 4-byte RGBA8 (`unpack4x8unorm`) instead of `vec4f`.
     pub(crate) packed: bool,
 }
@@ -918,7 +915,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     clip: [usize; 4],
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
-    bucket: impl Fn(&TileFeatures) -> Option<Rc<S>>,
+    mut bucket: impl FnMut(&TileFeatures) -> Option<Rc<S>>,
 ) -> Result<Vec<TileShapes>, Error> {
     let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id())));
     let names = ctx.images.names();
@@ -926,14 +923,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
     let floor_env = ctx.eval_environment(ctx.transform.zoom.floor()).with_image_lookup(&lookup);
     let env_of = |channel| if matches!(channel, Channel::DashWidth | Channel::Dash) { &floor_env } else { &env };
-    let stroke = [Paint::CircleStrokeWidth, Paint::CircleStrokeColor, Paint::CircleStrokeOpacity];
-    let channels = if *layer.layer_type() == LayerType::Circle
-        && stroke.iter().any(|&key| ctx.has_paint_transition_key(layer.index, key))
-    {
-        CIRCLE
-    } else {
-        channels(layer)
-    };
+    let channels = channels(layer, Some(ctx));
     let mut painters: Vec<_> = channels
         .iter()
         .zip(&layer.gpu_plans)
@@ -965,7 +955,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             h.kind == S::KIND
                 && h.hashes.len() == count
                 && h.channels.len() == channels.len()
-                && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.packed == ch.is_color())
+                && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.color == ch.is_color())
         });
         let slots = comparable.and_then(|held| match changed.as_deref() {
             Some(changed) => replaced(shapes, &mut scratch, held, changed.iter().copied()),

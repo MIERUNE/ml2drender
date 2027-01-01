@@ -16,7 +16,11 @@ fn rgb(y: u8, u: i32, v: i32) -> Pixel {
 
 #[cfg(not(all(
     feature = "simd",
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
 )))]
 // Each pair of adjacent chroma samples spans two output pixels. Keep
 // the vertical sum unrounded until after the horizontal interpolation.
@@ -36,7 +40,11 @@ fn row(plane: &Plane, y: usize) -> &[u8] {
 
 #[cfg(all(
     feature = "simd",
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
 ))]
 pub(super) fn rgba([luma, u, v]: &[Plane; 3], width: usize, height: usize, pixels: &mut Vec<Pixel>) {
     use fearless_simd::{i32x4, prelude::*, u8x16, u16x8, u32x4, u64x2};
@@ -127,7 +135,11 @@ pub(super) fn rgba([luma, u, v]: &[Plane; 3], width: usize, height: usize, pixel
 
 #[cfg(not(all(
     feature = "simd",
-    any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+    any(
+        all(target_arch = "wasm32", target_feature = "simd128"),
+        all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )
 )))]
 pub(super) fn rgba([luma, u, v]: &[Plane; 3], width: usize, height: usize, pixels: &mut Vec<Pixel>) {
     for y in 0..height {
@@ -210,49 +222,53 @@ fn downsample(rows: [&[Pixel; 8]; 2], luma: [&mut [u8; 8]; 2], u: &mut [u8; 4], 
     any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
 ))]
 #[inline(always)]
-fn downsample(rows: [&[Pixel; 8]; 2], luma: [&mut [u8; 8]; 2], u: &mut [u8; 4], v: &mut [u8; 4]) {
+fn downsample_simd<S: fearless_simd::Simd>(
+    simd: S,
+    rows: [&[Pixel; 8]; 2],
+    luma: [&mut [u8; 8]; 2],
+    u: &mut [u8; 4],
+    v: &mut [u8; 4],
+) {
     use fearless_simd::{i32x4, prelude::*, u8x16, u16x8, u32x4};
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-        let mask = u32x4::splat(simd, 255);
-        let yr = i32x4::splat(simd, 16839);
-        let yg = i32x4::splat(simd, 33059);
-        let yb = i32x4::splat(simd, 6420);
-        let ybias = i32x4::splat(simd, (16 << 16) + 32768);
+    let mask = u32x4::splat(simd, 255);
+    let yr = i32x4::splat(simd, 16839);
+    let yg = i32x4::splat(simd, 33059);
+    let yb = i32x4::splat(simd, 6420);
+    let ybias = i32x4::splat(simd, (16 << 16) + 32768);
 
-        let mut sums = [[i32x4::splat(simd, 0); 3]; 2];
-        for (src, dst) in rows.into_iter().zip(luma) {
-            let bytes = src.as_flattened();
-            let luma4 = |chunk: &[u8], acc: &mut [i32x4<_>; 3]| -> i32x4<_> {
-                let w = u32x4::from_bytes(u8x16::from_slice(simd, chunk).to_bytes());
-                let r = i32x4::from_bytes((w & mask).to_bytes());
-                let g = i32x4::from_bytes(((w >> 8) & mask).to_bytes());
-                let b = i32x4::from_bytes(((w >> 16) & mask).to_bytes());
-                acc[0] += r;
-                acc[1] += g;
-                acc[2] += b;
-                (r * yr + g * yg + b * yb + ybias) >> 16
-            };
-            let a = luma4(&bytes[..16], &mut sums[0]);
-            let b = luma4(&bytes[16..], &mut sums[1]);
-            // Each lane is in 16..=235; even u16 lanes hold the values directly.
-            let y16 = u16x8::from_bytes(a.to_bytes()).unzip_low(u16x8::from_bytes(b.to_bytes()));
-            let y8 = y16.narrow(y16).to_array();
-            dst.copy_from_slice(&y8[..8]);
-        }
-        let pair_sum = |a: i32x4<_>, b: i32x4<_>| a.unzip_low(b) + a.unzip_high(b);
-        let r = pair_sum(sums[0][0], sums[1][0]);
-        let g = pair_sum(sums[0][1], sums[1][1]);
-        let b = pair_sum(sums[0][2], sums[1][2]);
-        let bias = i32x4::splat(simd, (128 << 18) + (1 << 17));
-        let u4 = (r * i32x4::splat(simd, -9719) + g * i32x4::splat(simd, -19081) + b * i32x4::splat(simd, 28800) + bias)
-            >> 18;
-        let v4 = (r * i32x4::splat(simd, 28800) + g * i32x4::splat(simd, -24116) + b * i32x4::splat(simd, -4684) + bias)
-            >> 18;
-        let uv16 = u16x8::from_bytes(u4.to_bytes()).unzip_low(u16x8::from_bytes(v4.to_bytes()));
-        let uv8 = uv16.narrow(uv16).to_array();
-        u.copy_from_slice(&uv8[..4]);
-        v.copy_from_slice(&uv8[4..8]);
-    });
+    let mut sums = [[i32x4::splat(simd, 0); 3]; 2];
+    for (src, dst) in rows.into_iter().zip(luma) {
+        let bytes = src.as_flattened();
+        let luma4 = |chunk: &[u8], acc: &mut [i32x4<_>; 3]| -> i32x4<_> {
+            let w = u32x4::from_bytes(u8x16::from_slice(simd, chunk).to_bytes());
+            let r = i32x4::from_bytes((w & mask).to_bytes());
+            let g = i32x4::from_bytes(((w >> 8) & mask).to_bytes());
+            let b = i32x4::from_bytes(((w >> 16) & mask).to_bytes());
+            acc[0] += r;
+            acc[1] += g;
+            acc[2] += b;
+            (r * yr + g * yg + b * yb + ybias) >> 16
+        };
+        let a = luma4(&bytes[..16], &mut sums[0]);
+        let b = luma4(&bytes[16..], &mut sums[1]);
+        // Each lane is in 16..=235; even u16 lanes hold the values directly.
+        let y16 = u16x8::from_bytes(a.to_bytes()).unzip_low(u16x8::from_bytes(b.to_bytes()));
+        let y8 = y16.narrow(y16).to_array();
+        dst.copy_from_slice(&y8[..8]);
+    }
+    let pair_sum = |a: i32x4<_>, b: i32x4<_>| a.unzip_low(b) + a.unzip_high(b);
+    let r = pair_sum(sums[0][0], sums[1][0]);
+    let g = pair_sum(sums[0][1], sums[1][1]);
+    let b = pair_sum(sums[0][2], sums[1][2]);
+    let bias = i32x4::splat(simd, (128 << 18) + (1 << 17));
+    let u4 =
+        (r * i32x4::splat(simd, -9719) + g * i32x4::splat(simd, -19081) + b * i32x4::splat(simd, 28800) + bias) >> 18;
+    let v4 =
+        (r * i32x4::splat(simd, 28800) + g * i32x4::splat(simd, -24116) + b * i32x4::splat(simd, -4684) + bias) >> 18;
+    let uv16 = u16x8::from_bytes(u4.to_bytes()).unzip_low(u16x8::from_bytes(v4.to_bytes()));
+    let uv8 = uv16.narrow(uv16).to_array();
+    u.copy_from_slice(&uv8[..4]);
+    v.copy_from_slice(&uv8[4..8]);
 }
 
 #[cfg(not(all(
@@ -285,7 +301,29 @@ fn downsample(rows: [&[Pixel; 8]; 2], luma: [&mut [u8; 8]; 2], u: &mut [u8; 4], 
     }
 }
 
-pub(super) fn yuv(pixels: &[Pixel], w: usize, h: usize, [luma, u, v]: &mut [Plane; 3]) {
+pub(super) fn yuv(pixels: &[Pixel], w: usize, h: usize, planes: &mut [Plane; 3]) {
+    #[cfg(all(
+        feature = "simd",
+        any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+    ))]
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        yuv_with(pixels, w, h, planes, |input, luma, u, v| downsample_simd(simd, input, luma, u, v));
+    });
+    #[cfg(not(all(
+        feature = "simd",
+        any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+    )))]
+    yuv_with(pixels, w, h, planes, downsample);
+}
+
+#[inline(always)]
+fn yuv_with(
+    pixels: &[Pixel],
+    w: usize,
+    h: usize,
+    [luma, u, v]: &mut [Plane; 3],
+    mut block: impl FnMut([&[Pixel; 8]; 2], [&mut [u8; 8]; 2], &mut [u8; 4], &mut [u8; 4]),
+) {
     for (y, lines) in luma.data.chunks_exact_mut(2 * luma.stride).enumerate() {
         let (top, bottom) = lines.split_at_mut(luma.stride);
         let src = |i: usize| &pixels[i.min(h - 1) * w..][..w];
@@ -302,7 +340,7 @@ pub(super) fn yuv(pixels: &[Pixel], w: usize, h: usize, [luma, u, v]: &mut [Plan
                 padded = rows.map(|r| std::array::from_fn(|i| r[(x + i).min(w - 1)]));
                 padded.each_ref()
             };
-            downsample(
+            block(
                 input,
                 [top[x..].first_chunk_mut().unwrap(), bottom[x..].first_chunk_mut().unwrap()],
                 u[x / 2..].first_chunk_mut().unwrap(),

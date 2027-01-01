@@ -22,6 +22,31 @@ pub(in crate::render) enum RoofShape {
 }
 
 impl RoofShape {
+    /// Position along the downhill axis, in units of half the footprint width.
+    pub(in crate::render) const SALTBOX_RIDGE: f64 = -0.35;
+
+    pub(in crate::render) fn default_rise(half_width_m: f64) -> f64 {
+        0.7 * half_width_m
+    }
+
+    /// Use the first longest edge, including the closing edge. The sign matters
+    /// for skillion and saltbox roofs. Tile and screen coordinates both point down.
+    pub(in crate::render) fn default_axis(ring: &[[f64; 2]]) -> [f64; 2] {
+        let mut best = 0.;
+        let mut normal = [0., 1.];
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            // Opposite walls can differ slightly after a rotation.
+            if len2 > best * (1. + 1e-6) {
+                let len = len2.sqrt();
+                normal = [-dy / len, dx / len];
+                best = len2;
+            }
+        }
+        normal
+    }
+
     pub(super) fn parse(s: Option<&str>) -> Self {
         match s {
             Some("skillion") => Self::Skillion,
@@ -63,6 +88,104 @@ pub(in crate::render) struct Footprint<'a> {
     pub(in crate::render) triangles: &'a [u32],
 }
 
+// Clip one triangle in tile x/y and metres above ground, before projection. Only the original ring edges become walls, never the cut edges.
+pub(in crate::render) fn clip_roof(points: &[[f64; 3]; 3], sides: [bool; 4], mut emit: impl FnMut([[f64; 3]; 3])) {
+    let mut a = [[0.; 3]; 8];
+    let mut b = a;
+    a[..3].copy_from_slice(points);
+    let mut n = 3;
+    let boundaries = [(0, 0., 1.), (0, EXTENT, -1.), (1, 0., 1.), (1, EXTENT, -1.)];
+    for ((axis, edge, sign), cut) in boundaries.into_iter().zip(sides) {
+        if !cut {
+            continue;
+        }
+        if n < 3 {
+            return;
+        }
+        let mut prev = a[n - 1];
+        let mut out = 0;
+        for &p in &a[..n] {
+            let inside = (p[axis] - edge) * sign >= 0.;
+            if inside != ((prev[axis] - edge) * sign >= 0.) {
+                let t = (edge - prev[axis]) / (p[axis] - prev[axis]);
+                b[out] = std::array::from_fn(|i| prev[i] + (p[i] - prev[i]) * t);
+                b[out][axis] = edge;
+                out += 1;
+            }
+            if inside {
+                b[out] = p;
+                out += 1;
+            }
+            prev = p;
+        }
+        n = out;
+        std::mem::swap(&mut a, &mut b);
+    }
+    for i in 2..n {
+        emit([a[0], a[i - 1], a[i]]);
+    }
+}
+
+// Clip a vertical wall segment `c -> d` against the tile's `[0, EXTENT]` square.
+// Because the walls are vertical, the clip parameter depends only on `(x, y)` and
+// always yields at most one quad.
+pub(in crate::render) fn clip_wall(c: [f64; 3], d: [f64; 3], foot: f64) -> Option<[[f64; 3]; 4]> {
+    let (mut t0, mut t1) = (0_f64, 1_f64);
+    for axis in 0..2 {
+        let delta = d[axis] - c[axis];
+        if delta == 0. {
+            if c[axis] < 0. || c[axis] > EXTENT {
+                return None;
+            }
+        } else {
+            let (lo, hi) = if delta > 0. {
+                ((0. - c[axis]) / delta, (EXTENT - c[axis]) / delta)
+            } else {
+                ((EXTENT - c[axis]) / delta, (0. - c[axis]) / delta)
+            };
+            t0 = t0.max(lo);
+            t1 = t1.min(hi);
+            if t0 >= t1 {
+                return None;
+            }
+        }
+    }
+    let at = |t: f64| std::array::from_fn(|i| c[i] + (d[i] - c[i]) * t);
+    let c = if t0 == 0. { c } else { at(t0) };
+    let d = if t1 == 1. { d } else { at(t1) };
+    Some([[c[0], c[1], foot], [d[0], d[1], foot], c, d])
+}
+
+impl Footprint<'_> {
+    /// Keep the complete buffered ring for the roof profile and for real
+    /// wall edges. Only triangles owned by this tile may cover the map.
+    pub(in crate::render) fn roof_triangles<'a>(
+        &'a self,
+        screen: &mut Vec<[f64; 2]>,
+        project: &impl Fn([f64; 2]) -> [f64; 2],
+        sides: [bool; 4],
+        scratch: &'a mut Vec<[u32; 3]>,
+    ) -> &'a [[u32; 3]] {
+        let triangles = self.triangles.as_chunks::<3>().0;
+        if !sides.contains(&true) || self.points.as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v)) {
+            return triangles;
+        }
+        scratch.clear();
+        for tri in triangles {
+            let points = tri.map(|i| {
+                let [x, y] = self.points[i as usize];
+                [x, y, 0.]
+            });
+            clip_roof(&points, sides, |part| {
+                let first = screen.len() as u32;
+                screen.extend(part.map(|[x, y, _]| project([x, y])));
+                scratch.push([first, first + 1, first + 2]);
+            });
+        }
+        scratch
+    }
+}
+
 impl Building<'_> {
     /// Whether it has a roof. Lines only have walls.
     pub(in crate::render) fn is_area(&self) -> bool {
@@ -102,12 +225,75 @@ impl Buildings {
     pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Self {
         let paint_set = |key| layer.paint_properties().is_set(key);
         let layout_set = |key| layer.layout_properties().is_set(key);
-        let roof_color = paint_set(Paint::FillExtrusionRoofColor);
-        let roof_height = paint_set(Paint::FillExtrusionRoofHeight);
-        let roof_shape = layout_set(Layout::FillExtrusionRoofShape);
-        let roof_direction = layout_set(Layout::FillExtrusionRoofDirection);
+        let has_base =
+            paint_set(Paint::FillExtrusionBase) || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionBase);
+        let has_color = paint_set(Paint::FillExtrusionColor)
+            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionColor);
+        let has_roof_color = paint_set(Paint::FillExtrusionRoofColor)
+            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionRoofColor);
+        let has_roof_height = paint_set(Paint::FillExtrusionRoofHeight)
+            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionRoofHeight);
+        let has_roof_shape = layout_set(Layout::FillExtrusionRoofShape);
+        let has_roof_direction = layout_set(Layout::FillExtrusionRoofDirection);
         let rounding = layout_set(Layout::FillExtrusionRoundedCornerDistance)
             .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
+
+        let dummy = dummy_tile();
+        let paint_const =
+            |key: Paint| layer.paint(key).is_feature_constant() && !ctx.has_paint_transition_key(layer.index, key);
+        let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
+
+        let const_height = paint_const(Paint::FillExtrusionHeight)
+            .then(|| num(&ctx.paint(layer, Paint::FillExtrusionHeight, None, &dummy)).max(0.));
+        if let Some(h) = const_height
+            && !h.is_finite()
+        {
+            return Self { buckets: Vec::new(), all: Vec::new() };
+        }
+        let const_base = if !has_base {
+            Some(0.0)
+        } else if paint_const(Paint::FillExtrusionBase) {
+            Some(num(&ctx.paint(layer, Paint::FillExtrusionBase, None, &dummy)).max(0.))
+        } else {
+            None
+        };
+        let const_wall = (!has_color || paint_const(Paint::FillExtrusionColor))
+            .then(|| rgb(&ctx.paint(layer, Paint::FillExtrusionColor, None, &dummy)).unwrap_or_default());
+        let const_roof = if !has_roof_color {
+            const_wall
+        } else if paint_const(Paint::FillExtrusionRoofColor) {
+            match rgb(&ctx.paint(layer, Paint::FillExtrusionRoofColor, None, &dummy)) {
+                Some(c) => Some(c),
+                None => const_wall,
+            }
+        } else {
+            None
+        };
+        let const_shape = if !has_roof_shape {
+            Some(RoofShape::Flat)
+        } else if layer.layout(Layout::FillExtrusionRoofShape).is_feature_constant() {
+            Some(RoofShape::parse(
+                ctx.eval(layer.layout(Layout::FillExtrusionRoofShape), None, &dummy, ctx.transform.zoom).as_str(),
+            ))
+        } else {
+            None
+        };
+        let const_roof_height = if !has_roof_height {
+            Some(None)
+        } else if paint_const(Paint::FillExtrusionRoofHeight) {
+            let v = ctx.paint(layer, Paint::FillExtrusionRoofHeight, None, &dummy);
+            Some((!matches!(v, Value::Null)).then(|| num(&v).max(0.)))
+        } else {
+            None
+        };
+        let const_roof_direction = if !has_roof_direction {
+            Some(None)
+        } else if layer.layout(Layout::FillExtrusionRoofDirection).is_feature_constant() {
+            Some(ctx.eval(layer.layout(Layout::FillExtrusionRoofDirection), None, &dummy, ctx.transform.zoom).as_f64())
+        } else {
+            None
+        };
+
         let (mut earcut, mut holes, mut scratch) = (None, Vec::new(), Vec::new());
         let mut out = Self { buckets: Vec::with_capacity(tiles.len()), all: Vec::new() };
         for (tile, tf) in tiles.iter().enumerate() {
@@ -117,14 +303,15 @@ impl Buildings {
                 let feature = &bucket.features[index];
                 let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
                 let layout = |key| ctx.eval(layer.layout(key), Some(feature), &tf.tile, ctx.transform.zoom);
-                let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
-                let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
+                let height = const_height.unwrap_or_else(|| num(&paint(Paint::FillExtrusionHeight)).max(0.));
                 if !height.is_finite() {
                     continue;
                 }
-                let base = num(&paint(Paint::FillExtrusionBase)).max(0.).min(height);
-                let wall = rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default();
-                let roof = roof_color.then(|| rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall);
+                let base = const_base.unwrap_or_else(|| num(&paint(Paint::FillExtrusionBase)).max(0.)).min(height);
+                let wall = const_wall.unwrap_or_else(|| rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default());
+                let roof = const_roof.unwrap_or_else(|| {
+                    has_roof_color.then(|| rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall)
+                });
                 if feature.ty == GeomType::Polygon {
                     for p in &bucket.polygons[polygons.clone()] {
                         let points = &bucket.points[p.points.clone()];
@@ -140,18 +327,17 @@ impl Buildings {
                     base,
                     wall,
                     roof,
-                    shape: if roof_shape {
-                        RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str())
-                    } else {
-                        RoofShape::Flat
-                    },
-                    roof_height: roof_height
-                        .then(|| paint(Paint::FillExtrusionRoofHeight))
-                        .filter(|v| !matches!(v, Value::Null))
-                        .map(|v| num(&v).max(0.)),
-                    roof_direction: roof_direction
-                        .then(|| layout(Layout::FillExtrusionRoofDirection).as_f64())
-                        .flatten(),
+                    shape: const_shape
+                        .unwrap_or_else(|| RoofShape::parse(layout(Layout::FillExtrusionRoofShape).as_str())),
+                    roof_height: const_roof_height.unwrap_or_else(|| {
+                        has_roof_height
+                            .then(|| paint(Paint::FillExtrusionRoofHeight))
+                            .filter(|v| !matches!(v, Value::Null))
+                            .map(|v| num(&v).max(0.))
+                    }),
+                    roof_direction: const_roof_direction.unwrap_or_else(|| {
+                        has_roof_direction.then(|| layout(Layout::FillExtrusionRoofDirection).as_f64()).flatten()
+                    }),
                 });
             }
             drop(triangles);

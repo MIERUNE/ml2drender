@@ -252,8 +252,15 @@ fn transform_plain(s: Arc<str>, transform: Option<&str>) -> Arc<str> {
     if s.is_empty() {
         return s;
     }
+    if s.is_ascii() {
+        return match transform {
+            Some("uppercase") if s.bytes().any(|b| b.is_ascii_lowercase()) => Arc::from(s.to_ascii_uppercase()),
+            Some("lowercase") if s.bytes().any(|b| b.is_ascii_uppercase()) => Arc::from(s.to_ascii_lowercase()),
+            _ => s,
+        };
+    }
     let case_transform = matches!(transform, Some("uppercase" | "lowercase"));
-    let needs_arabic = !s.is_ascii() && s.chars().any(unicode::is_arabic);
+    let needs_arabic = unicode::has_arabic(&s);
     if !case_transform && !needs_arabic {
         return s;
     }
@@ -262,7 +269,7 @@ fn transform_plain(s: Arc<str>, transform: Option<&str>) -> Arc<str> {
         Some("lowercase") => s.to_lowercase(),
         _ => s.to_string(),
     };
-    if let Cow::Owned(shaped) = arabic::shape(&text) {
+    if needs_arabic && let Cow::Owned(shaped) = arabic::shape(&text) {
         text = shaped;
     }
     Arc::from(text)
@@ -272,13 +279,20 @@ fn transform_plain_owned(mut text: String, transform: Option<&str>, empty_str: &
     if text.is_empty() {
         return Arc::clone(empty_str);
     }
+    if text.is_ascii() {
+        match transform {
+            Some("uppercase") => text.make_ascii_uppercase(),
+            Some("lowercase") => text.make_ascii_lowercase(),
+            _ => {}
+        }
+        return Arc::from(text);
+    }
     match transform {
         Some("uppercase") => text = text.to_uppercase(),
         Some("lowercase") => text = text.to_lowercase(),
         _ => {}
     }
-    if !text.is_ascii()
-        && text.chars().any(unicode::is_arabic)
+    if unicode::has_arabic(&text)
         && let Cow::Owned(shaped) = arabic::shape(&text)
     {
         text = shaped;
@@ -293,7 +307,7 @@ fn transform_formatted(
     transform: Option<&str>,
 ) -> Arc<Formatted> {
     let case_transform = matches!(transform, Some("uppercase" | "lowercase"));
-    let needs_arabic = || text.sections.iter().any(|s| !s.text.is_ascii() && s.text.chars().any(unicode::is_arabic));
+    let needs_arabic = || text.sections.iter().any(|s| unicode::has_arabic(&s.text));
     if text_tokens || case_transform || needs_arabic() {
         let formatted = Arc::make_mut(&mut text);
         if text_tokens {
@@ -307,7 +321,9 @@ fn transform_formatted(
                 Some("lowercase") => s.text = s.text.to_lowercase(),
                 _ => {}
             }
-            if let Cow::Owned(shaped) = arabic::shape(&s.text) {
+            if unicode::has_arabic(&s.text)
+                && let Cow::Owned(shaped) = arabic::shape(&s.text)
+            {
                 s.text = shaped;
             }
         }

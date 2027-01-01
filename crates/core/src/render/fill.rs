@@ -8,8 +8,10 @@ use super::{
 };
 
 mod build;
+#[cfg(feature = "cpu-extrusion")]
 mod buildings;
-pub(super) use buildings::{Building, Buildings, RoofShape};
+#[cfg(feature = "cpu-extrusion")]
+pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall};
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
 #[cfg(feature = "gpu-prototype")]
@@ -551,7 +553,9 @@ fn fill_bucket_for_tile(
     if meters > 0. {
         let crs = ctx.transform.crs_key();
         let key = BucketKey::RoundedFill { layout: layer.bucket_id, crs, meters: meters.to_bits() };
-        tf.bucket_keyed(key, || FillBucket::new(layer, ctx, tf, meters))
+        tf.cached_bucket(key)
+            .and_then(|bucket| updated_bucket(bucket, key, layer, ctx, tf, meters))
+            .unwrap_or_else(|| tf.store_bucket(key, FillBucket::new(layer, ctx, tf, meters)))
     } else {
         let (step, smooth) = if ctx.shares_globe_buckets(&tf.tile) {
             (ctx.globe_fill_step(&tf.tile), ctx.smooth_tile(&tf.tile))
@@ -564,18 +568,28 @@ fn fill_bucket_for_tile(
 
 /// The bucket without rounded corners, with the edits since it was last used.
 fn fill_geometry(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, step: f64, smooth: bool) -> Rc<FillBucket> {
-    if let Some(bucket) = tf.cached_geometry::<FillBucket>(layer, ctx, step, smooth) {
-        if !bucket.edits.is_stale() {
-            return bucket;
-        }
-        drop(bucket);
-        // Only buckets under this key are kept for edits.
-        let key = BucketKey::geometry(layer, ctx);
-        if let Some(bucket) = tf.take_bucket::<FillBucket>(key).and_then(|b| b.patched(layer, ctx, tf)) {
-            return tf.return_bucket(key, bucket);
-        }
+    if let Some(bucket) = tf.cached_geometry(layer, ctx, step, smooth)
+        && let Some(bucket) = updated_bucket(bucket, BucketKey::geometry(layer, ctx), layer, ctx, tf, 0.)
+    {
+        return bucket;
     }
     tf.store_geometry(layer, ctx, step, smooth, FillBucket::new(layer, ctx, tf, 0.0))
+}
+
+fn updated_bucket(
+    bucket: Rc<FillBucket>,
+    key: BucketKey,
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    meters: f64,
+) -> Option<Rc<FillBucket>> {
+    if !bucket.edits.is_stale() {
+        return Some(bucket);
+    }
+    drop(bucket);
+    let patched = tf.take_bucket::<FillBucket>(key)?.patched(layer, ctx, tf, meters)?;
+    Some(tf.return_bucket(key, patched))
 }
 
 /// Half-open antimeridian clip for a single outline edge (matching GL JS `clipAntimeridian()`).
@@ -844,6 +858,12 @@ pub fn draw_fill(
     let capturing = index.is_some() || scene.is_some();
     #[cfg(not(feature = "scene-capture"))]
     let capturing = index.is_some();
+    // The opaque pass already drew the interiors. Only outlines and
+    // feature/scene capture can still need a bucket in the second pass.
+    if pass == Pass::Translucent && !lp.antialias && !capturing {
+        return false;
+    }
+    let hide_self = pass == Pass::Translucent && lp.outline_hidden;
     let is_projected = ctx.transform.is_projected();
     // The layer's opaque interior hides its own outline (the depth test). In `Pass::All`,
     // `covered` records the interior (tile masks are disjoint, so one buffer serves all tiles);
@@ -875,7 +895,7 @@ pub fn draw_fill(
     for tf in tiles {
         let rect = tf.mask.rectangle_clip(target.clip);
         let clip = if capturing { target.clip } else { rect.unwrap_or_else(|| tf.mask.bounding_clip(target.clip)) };
-        if !capturing && (clip[0] >= clip[2] || clip[1] >= clip[3]) {
+        if !capturing && (clip[0] >= clip[2] || clip[1] >= clip[3] || target.clip_hidden(clip, hide_self)) {
             continue;
         }
         let tr = ctx.translate(layer, "fill", &tf.tile);

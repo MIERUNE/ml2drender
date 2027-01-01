@@ -7,14 +7,16 @@
 use crate::{
     Error, FeatureIndex, HashMap, Renderer,
     expression::style::LayerType,
+    layer_draw::LayerInput,
     query::{LayerIndex, deferred},
     render::{
         self,
+        circle::gpu::CircleRow,
         gpu::{
             Classes, Geometry, HeldShades, HeldTile, Outline, PaintInputs, Repeat, Replaced, Rule, Shade, Shades,
             Shared, TileShapes,
         },
-        heatmap::gpu::{Heat, gpu_heatmap},
+        heatmap::gpu::{Heat, SpanCache, gpu_heatmap},
         raster::LayerBlend,
         raster_layer::gpu::{Picture, Pixels},
     },
@@ -53,11 +55,25 @@ struct Ground {
 }
 
 // The same vertices back both the GPU upload and a frame's surface hits.
-pub(crate) type Surface = Arc<Vec<[u32; 4]>>;
+mod surface;
+pub(crate) use surface::{Surface, SurfaceRows};
+
+/// Ranges are valid only against the exact surface used to prepare the patch.
+pub(crate) struct SurfacePatch {
+    base: Weak<SurfaceRows>,
+    pub(crate) ranges: Vec<std::ops::Range<usize>>,
+}
+
+impl SurfacePatch {
+    pub(crate) fn new(base: &Surface) -> Self {
+        Self { base: Arc::downgrade(base), ranges: Vec::new() }
+    }
+}
 
 // An extrusion instance occupies three rows. A triangle holds its three
 // vertices. A wall holds opposite corners A and D, then the height and
 // color of C. B is directly below D and shares A's height and color.
+// In a viewport D carries the wall height in its last word.
 // The tag occupies a coordinate slot (0xffffffff is not a finite f32).
 // Keep instances in paint order, including ties in the depth prepass.
 pub(crate) const WALL_TAG: u32 = u32::MAX;
@@ -85,7 +101,9 @@ struct ExtrusionFrame {
 pub(crate) struct Meshes {
     grid: Option<Arc<camera::HeightField>>,
     grid_mesh: Option<(u32, [usize; 2])>,
-    grid_changed: bool,
+    // The grid behind the last frame and its building foundations. Several
+    // set_gpu_terrain calls can precede the next successful frame.
+    scene_grid: Option<Arc<camera::HeightField>>,
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
     sheet: Sheet,
@@ -94,8 +112,8 @@ pub(crate) struct Meshes {
     /// By layer and tile, and whether they are text.
     /// Those of a tile that fade out are apart from the others, so a key also counts.
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
-    /// By layer, those that `needs_pixels`: `(mesh_id, capacity_rows, rows)`.
-    circles: HashMap<usize, (u32, usize, Vec<[u32; 7]>)>,
+    /// By layer, circles sorted across tiles: `(mesh_id, capacity_rows, rows)`.
+    circles: HashMap<usize, (u32, usize, Vec<CircleRow>)>,
     /// And whether they darken the ground.
     buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
@@ -103,6 +121,7 @@ pub(crate) struct Meshes {
     /// By layer, the triangles of rasters, and the numbers of their paint.
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
+    heatmaps: HashMap<usize, SpanCache>,
     images: Vec<Image>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
@@ -110,9 +129,9 @@ pub(crate) struct Meshes {
 
 enum Part {
     Grid(camera::GridView),
-    Circles(Vec<[u32; 7]>),
+    Circles(Vec<CircleRow>),
     /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3]),
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3], Option<SurfacePatch>),
     Background([f32; 4]),
     /// A background with a pattern, or one that ends with the world.
     Sheets(Vec<render::Sheeted>),
@@ -122,7 +141,7 @@ enum Part {
     /// The pipeline, and the cover and the number of the tiles that do not own all of their pixels.
     Pictures(&'static str, Vec<(Option<[usize; 2]>, Picture)>, Vec<f32>),
     /// Follows the kernels of its tiles.
-    Heatmap(Vec<f32>),
+    Heatmap(Heat),
 }
 
 /// A texture that the executor holds.
@@ -167,7 +186,7 @@ impl Meshes {
 }
 
 enum Run {
-    Surface(Surface, Range<usize>),
+    Surface(Arc<Vec<[u32; 4]>>, Range<usize>),
     Words(Vec<u32>),
 }
 
@@ -180,10 +199,49 @@ impl Run {
     }
 }
 
+/// A frame for the executor: the length of the header, the header, and its payload. The payload stays in
+/// the vectors that it was made in, as a second copy could take as much memory as all tiles.
+pub struct GpuFrame {
+    head: Vec<u8>,
+    payload: Vec<u8>,
+    /// What to insert at which places of `payload`.
+    runs: Vec<(usize, Run)>,
+}
+
+/// A piece of a [`GpuFrame`]. Words are little-endian in the frame.
+pub enum GpuFramePart<'a> {
+    Bytes(&'a [u8]),
+    Words(&'a [u32]),
+}
+
+impl GpuFrame {
+    /// The pieces that make up the frame, one after the other.
+    pub fn parts(&self) -> impl Iterator<Item = GpuFramePart<'_>> {
+        let mut cursor = 0;
+        let runs = self.runs.iter().flat_map(move |(at, run)| {
+            let before = &self.payload[std::mem::replace(&mut cursor, *at)..*at];
+            [GpuFramePart::Bytes(before), GpuFramePart::Words(run.words())]
+        });
+        let rest = self.runs.last().map_or(0, |(at, _)| *at);
+        std::iter::once(GpuFramePart::Bytes(&self.head)).chain(runs).chain([GpuFramePart::Bytes(&self.payload[rest..])])
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in self.parts() {
+            match part {
+                GpuFramePart::Bytes(bytes) => out.extend_from_slice(bytes),
+                GpuFramePart::Words(words) => out.extend(words.iter().flat_map(|w| w.to_le_bytes())),
+            }
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 struct Writer {
     // Small writes and images are copied as they arrive. Surfaces and new meshes
-    // are whole vectors already, so splice them in only when the header size is known.
+    // are whole vectors already, so they stay where they are.
     payload: Vec<u8>,
     runs: Vec<(usize, Run)>,
     run_bytes: usize,
@@ -195,18 +253,18 @@ impl Writer {
         self.payload.len() + self.run_bytes
     }
 
-    fn surface(&mut self, mesh: u32, rows: &Surface, run: Range<usize>) {
+    fn surface(&mut self, mesh: u32, rows: &Arc<Vec<[u32; 4]>>, run: Range<usize>) {
         let start = self.len();
         let offset = run.start * size_of::<[u32; 4]>();
         self.run(Run::Surface(Arc::clone(rows), run));
         self.record(mesh, "vertex", offset, start);
     }
 
-    /// Fill a new buffer.
-    fn whole(&mut self, mesh: u32, buffer: &str, words: Vec<u32>) {
+    /// Keep the original allocation, including for partial terrain updates.
+    fn owned_words(&mut self, mesh: u32, buffer: &str, at: usize, words: Vec<u32>) {
         let start = self.len();
         self.run(Run::Words(words));
-        self.record(mesh, buffer, 0, start);
+        self.record(mesh, buffer, at * 4, start);
     }
 
     fn run(&mut self, run: Run) {
@@ -214,20 +272,13 @@ impl Writer {
         self.runs.push((self.payload.len(), run));
     }
 
-    fn finish(self, header: &[u8]) -> Vec<u8> {
+    fn finish(self, header: &str) -> GpuFrame {
         let size = header.len().next_multiple_of(4);
-        let mut bytes = Vec::with_capacity(4 + size + self.len());
-        bytes.extend_from_slice(&(size as u32).to_le_bytes());
-        bytes.extend_from_slice(header);
-        bytes.resize(4 + size, b' ');
-        let mut cursor = 0;
-        for (at, run) in self.runs {
-            bytes.extend_from_slice(&self.payload[cursor..at]);
-            bytes.extend(run.words().iter().flat_map(|w| w.to_le_bytes()));
-            cursor = at;
-        }
-        bytes.extend_from_slice(&self.payload[cursor..]);
-        bytes
+        let mut head = Vec::with_capacity(4 + size);
+        head.extend_from_slice(&(size as u32).to_le_bytes());
+        head.extend_from_slice(header.as_bytes());
+        head.resize(4 + size, b' ');
+        GpuFrame { head, payload: self.payload, runs: self.runs }
     }
 
     /// Write to `offset` of a buffer. `offset` and the length are multiples of four.
@@ -303,6 +354,10 @@ const GAP: usize = 4;
 /// A stencil value that no interior leaves.
 const NO_MARK: u32 = 255;
 
+fn translucent(shade: &Shade) -> bool {
+    shade[3] > 0. && shade[3] < 1.
+}
+
 /// Write how a channel changed.
 fn update(
     out: &mut Writer,
@@ -312,10 +367,24 @@ fn update(
     new: Shades,
     slots: usize,
 ) {
-    let packed = held.packed;
+    // Keep the compact format for opaque palettes. A translucent color must
+    // reach the shader unrounded until after it is multiplied by coverage.
+    let count = if held.color {
+        match &new {
+            Shades::Slots(changes) => changes.iter().fold(held.translucent, |count, &(slot, shade)| {
+                count + usize::from(translucent(&shade)) - usize::from(translucent(&held.shades[slot]))
+            }),
+            Shades::All(values) | Shades::Palette(_, values, _) => values.iter().filter(|v| translucent(v)).count(),
+        }
+    } else {
+        0
+    };
+    let packed = held.color && count == 0;
+    let same_format = packed == held.packed;
     let stride = if packed { 4 } else { 16 };
+    held.translucent = count;
     match new {
-        Shades::Slots(mut changed) => {
+        Shades::Slots(mut changed) if same_format => {
             changed.sort_unstable_by_key(|&(slot, _)| slot);
             let mut dirty = Vec::new();
             for (slot, shade) in changed {
@@ -336,7 +405,7 @@ fn update(
                 out.shades(id, k, start, &held.shades[start..end], packed);
             }
         }
-        Shades::Palette(rule, shades, Classes::Slots(mut changed)) => {
+        Shades::Palette(rule, shades, Classes::Slots(mut changed)) if same_format => {
             if !matches!(rule, Rule::Shared) {
                 let (old, of) = held.classes.as_mut().expect("some classes are held");
                 changed.sort_unstable_by_key(|&(slot, _)| slot);
@@ -365,7 +434,7 @@ fn update(
             held.shades = shades;
         }
         all => {
-            let new = complete(PaintInputs::Unknown, all, packed, None);
+            let new = complete(PaintInputs::Unknown, all, held.color, Some(held));
             let old_mode = class_mode(&held.classes);
             let new_mode = class_mode(&new.classes);
             if new_mode != old_mode {
@@ -385,12 +454,12 @@ fn update(
                     out.words(id, CLASS[k], run.start, &classes);
                 }
             }
-            if new.shades.len() == held.shades.len() {
+            if same_format && new.shades.len() == held.shades.len() {
                 for run in runs(new.shades.len(), |i| !shade_eq(new.shades[i], held.shades[i], packed)) {
                     out.shades(id, k, run.start, &new.shades[run], packed);
                 }
             } else {
-                resizes.push(json!({"mesh":id,"channel":k,"size":new.shades.len() * stride}));
+                resizes.push(json!({"mesh": id, "channel": k, "size": new.shades.len() * stride, "packed": packed}));
                 out.shades(id, k, 0, &new.shades, packed);
             }
             *held = new;
@@ -408,8 +477,10 @@ fn vertex_buffer<const N: usize>(
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
 ) -> (u32, usize) {
-    write_vertices(next, creates, drops, old, rows, |id, run| {
-        out.words(id, "vertex", run.start * N, rows[run].as_flattened());
+    write_vertices(next, creates, drops, old, rows, |id, _, previous| {
+        for run in changed_records(previous, rows) {
+            out.words(id, "vertex", run.start * N, rows[run].as_flattened());
+        }
     })
 }
 
@@ -419,15 +490,13 @@ fn write_vertices<const N: usize>(
     drops: &mut Vec<u32>,
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
-    mut write: impl FnMut(u32, Range<usize>),
+    write: impl FnOnce(u32, usize, &[[u32; N]]),
 ) -> (u32, usize) {
     let mut prev_cap = 0;
     if let Some((id, cap, previous)) = old {
         let previous = previous.as_ref();
         if rows.len() <= cap && rows.len() * 4 >= cap {
-            for run in changed_records(previous, rows) {
-                write(id, run);
-            }
+            write(id, cap, previous);
             return (id, cap);
         }
         prev_cap = cap;
@@ -436,7 +505,7 @@ fn write_vertices<const N: usize>(
     let cap = if prev_cap > 0 && rows.len() > prev_cap { rows.len().max(prev_cap + prev_cap / 2) } else { rows.len() };
     *next += 1;
     creates.push(json!({"mesh":*next,"vertices":cap * std::mem::size_of::<[u32; N]>()}));
-    write(*next, 0..rows.len());
+    write(*next, cap, &[]);
     (*next, cap)
 }
 
@@ -448,6 +517,9 @@ fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: 
 }
 
 fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Range<usize>> {
+    if old.is_empty() {
+        return (!new.is_empty()).then_some(0..new.len()).into_iter().collect();
+    }
     let mut runs = runs(new.len(), |i| old.get(i) != Some(&new[i]));
     runs.dedup_by(|b, a| {
         let near = b.start - a.end < GAP;
@@ -460,7 +532,7 @@ fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Ra
 }
 
 /// All values of a channel, those that did not change from `held`.
-fn complete(inputs: PaintInputs, new: Shades, packed: bool, held: Option<&HeldShades>) -> HeldShades {
+fn complete(inputs: PaintInputs, new: Shades, color: bool, held: Option<&HeldShades>) -> HeldShades {
     let (shades, classes) = match new {
         Shades::All(shades) => (shades, None),
         Shades::Palette(rule, shades, Classes::All(of)) => (shades, Some((rule, of))),
@@ -475,7 +547,8 @@ fn complete(inputs: PaintInputs, new: Shades, packed: bool, held: Option<&HeldSh
             (shades, None)
         }
     };
-    HeldShades { inputs, shades, classes, packed }
+    let translucent = if color { shades.iter().filter(|v| translucent(v)).count() } else { 0 };
+    HeldShades { inputs, shades, classes, color, translucent, packed: color && translucent == 0 }
 }
 
 /// Which value each slot has: that of its class, or its own.
@@ -503,7 +576,7 @@ impl Renderer {
     /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
     /// render. A layer that it cannot draw is left out of both, and listed with the reason in the
     /// header's `skipped`.
-    pub fn gpu_frame(&mut self) -> Result<Vec<u8>, Error> {
+    pub fn gpu_frame(&mut self) -> Result<GpuFrame, Error> {
         self.gpu_frame_at_pitch(0.)
     }
 
@@ -516,13 +589,11 @@ impl Renderer {
         } else {
             Some(Arc::new(camera::HeightField::new(bounds, size, samples)?))
         };
-        self.gpu.grid_changed = true;
-        self.gpu.extrusions.clear();
         Ok(())
     }
 
     /// Tilt a north-up building scene towards the north by 0 to 60 degrees.
-    pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<Vec<u8>, Error> {
+    pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<GpuFrame, Error> {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -544,7 +615,7 @@ impl Renderer {
         oldest: u64,
         now_ms: Option<f64>,
         symbol_fade_duration: f64,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<GpuFrame, Error> {
         let now_ms = now_ms.filter(|t| t.is_finite());
         let symbol_time =
             now_ms.map(|t| t / symbol_fade_duration).filter(|t| t.is_finite() && symbol_fade_duration > 0.);
@@ -567,7 +638,7 @@ impl Renderer {
         pitch: f64,
         now_ms: Option<f64>,
         symbol_time: Option<f64>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<GpuFrame, Error> {
         if !(0.0..=60.).contains(&pitch) {
             return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
         }
@@ -616,7 +687,7 @@ impl Renderer {
         old_sheet: Option<u32>,
         pitch: f64,
         mut clocks: Clocks,
-    ) -> Result<(Vec<u8>, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
+    ) -> Result<(GpuFrame, Option<Box<FeatureIndex>>, Option<deferred::Inputs>), Error> {
         let [w, h] = self.transform.pixel_size();
         let clip = [0, 0, w, h];
         let ctx = self.ctx();
@@ -632,6 +703,16 @@ impl Renderer {
         let mut tiles = Vec::new();
         let mut hits = HashMap::default();
         let camera = camera::Camera::new(&self.transform, pitch, meshes.grid.as_deref(), self.tiled());
+        let (grid_patch, same_layout) = match (&meshes.scene_grid, &meshes.grid) {
+            (Some(old), Some(new)) if Arc::ptr_eq(old, new) => (None, true),
+            (Some(old), Some(new)) if old.size == new.size => (new.changes(old), new.same_layout(old)),
+            (None, None) => (None, true),
+            _ => (None, false),
+        };
+        let previous_ground = (!same_layout || grid_patch.is_some()).then(|| camera::GroundChange {
+            before: camera::Camera::new(&self.transform, pitch, meshes.scene_grid.as_deref(), self.tiled()),
+            patch: grid_patch.filter(|_| same_layout),
+        });
         let mut drape = None;
         // The layers that this frame leaves out, by their position, and why.
         let mut refused: HashMap<usize, &str> = HashMap::default();
@@ -695,7 +776,7 @@ impl Renderer {
                 if !ground.is_empty() {
                     tiles.push((
                         (TERRAIN, render::dummy_tile()),
-                        Part::Buildings(Arc::new(ground), None, None, [0.; 3]),
+                        Part::Buildings(Surface::new(ground.into()), None, None, [0.; 3], None),
                     ));
                 }
             }
@@ -736,8 +817,9 @@ impl Renderer {
                 if let Some(what) = refused.get(&i) {
                     return unsupported(what);
                 }
-                match layer.layer_type() {
-                    LayerType::Background => {
+                let Some(input) = self.layer_input(layer, placed.as_ref()) else { return Ok(()) };
+                match input {
+                    LayerInput::Background => {
                         if i == 0
                             && let Some(color) = render::background_clear(layer, &ctx, w, h)
                         {
@@ -753,10 +835,7 @@ impl Renderer {
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
                     }
-                    LayerType::Fill | LayerType::Line | LayerType::Circle | LayerType::FillExtrusion => {
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            return Ok(());
-                        };
+                    LayerInput::Features { name, src } => {
                         let resolved = frame.get(self, name, src);
                         if *layer.layer_type() == LayerType::FillExtrusion {
                             let (scenes, ao, wall) =
@@ -767,22 +846,23 @@ impl Renderer {
                                         tiles,
                                         clip,
                                         &camera,
+                                        previous_ground.as_ref(),
                                         scene_light(),
                                         reuse_styles,
-                                        |tile| meshes.extrusions.get(&(layer.index, *tile)),
+                                        |tile| meshes.extrusions.remove(&(layer.index, *tile)),
                                         index.as_deref_mut(),
                                     )
                                 })?;
-                            for (tile, tilt, scene) in scenes {
+                            for (tile, tilt, scene, [faces, mask]) in scenes {
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
-                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall);
+                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces);
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
                                     let part =
-                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3]);
+                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3], mask);
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !camera.tiled {
@@ -793,24 +873,41 @@ impl Renderer {
                         }
                         let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
                         shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
-                        let max_zoom = match &src.data {
-                            Data::Tiled(tiles) => tiles.maxzoom,
-                            Data::GeoJson { index, .. } => index.maxzoom(),
-                            _ => 22,
-                        };
+                        if *layer.layer_type() == LayerType::Heatmap {
+                            let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
+                                let previous = meshes
+                                    .heatmaps
+                                    .get(&layer.index)
+                                    .zip(meshes.numbers.get(&layer.index).map(|(_, _, words)| words.as_slice()));
+                                gpu_heatmap(layer, &ctx, tiles, clip, &shared, held, previous)
+                            })?;
+                            let Some((mut shapes, heat)) = heat else { return Ok(()) };
+                            shapes.iter_mut().for_each(|s| s.intensity = Some(heat.intensity));
+                            tiles.extend(
+                                shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))),
+                            );
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(heat)));
+                            return Ok(());
+                        }
                         let mut in_pixels = Vec::new();
                         let shapes = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
                             let shapes = match layer.layer_type() {
                                 LayerType::Fill => render::gpu_fills(layer, &ctx, tiles, clip, &shared, held)?,
-                                LayerType::Circle if render::needs_pixels(layer, &ctx, tiles) => {
-                                    in_pixels = render::gpu_circles(layer, &ctx, tiles, clip, index.as_deref_mut());
-                                    return Ok(Vec::new());
+                                LayerType::Circle => {
+                                    use render::circle::gpu::{Prepared, prepare};
+                                    match prepare(layer, &ctx, tiles, clip, &shared, held, index.as_deref_mut())? {
+                                        Prepared::Tiles(shapes) => shapes,
+                                        Prepared::Pixels(rows) => {
+                                            in_pixels = rows;
+                                            return Ok(Vec::new());
+                                        }
+                                    }
                                 }
-                                LayerType::Circle => render::gpu_points(layer, &ctx, tiles, clip, &shared, held)?,
-                                _ => {
-                                    let max_zooms = (max_zoom, self.max_zoom);
+                                LayerType::Line => {
+                                    let max_zooms = (src.line_maxzoom().unwrap_or(22), self.max_zoom);
                                     render::gpu_lines(layer, &ctx, tiles, clip, &shared, held, max_zooms)?
                                 }
+                                _ => return unsupported("this feature layer type"),
                             };
                             if let Some(index) = &mut index {
                                 let old = meshes.hits.get(&layer.index);
@@ -837,9 +934,7 @@ impl Renderer {
                             shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(owner(&s), s.into()))),
                         );
                     }
-                    LayerType::Symbol => {
-                        let placed = placed.as_ref().expect("labels are placed");
-                        let Some(group) = placed.leaders[layer.layout_zoom_group_index()] else { return Ok(()) };
+                    LayerInput::Symbols { placed, group } => {
                         if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
                             return unsupported("collision boxes");
                         }
@@ -849,14 +944,11 @@ impl Renderer {
                         let places = (&placed.placements[group][..], shown);
                         let labels = gpu_labels(layer, &ctx, (w, h), buckets, places, &mut shared.sheet.borrow_mut())?;
                         tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l))));
-                        if let (Some(index), Some((name, src))) =
-                            (&mut index, layer.source().and_then(|s| self.sources.get_key_value(s)))
-                        {
-                            let resolved = frame.get(self, name, src);
-                            self.index_symbols(index, layer, &ctx, src, resolved, placed, ((w, h), clip));
+                        if let Some(index) = &mut index {
+                            self.index_symbols(index, layer, &ctx, &mut frame, (placed, group), ((w, h), clip));
                         }
                     }
-                    LayerType::Raster | LayerType::Hillshade | LayerType::ColorRelief => {
+                    LayerInput::Raster | LayerInput::Dem => {
                         let Some(src) = layer.source().and_then(|s| self.sources.get(s)) else { return Ok(()) };
                         let animation = clocks.rasters.as_mut().map(|(fades, now)| (&mut **fades, *now));
                         let Some((pictures, numbers, cover)) =
@@ -880,22 +972,7 @@ impl Renderer {
                         let pictures = pictures.into_iter().map(|p| (owner(&p), p)).collect();
                         tiles.push(((layer.index, render::dummy_tile()), Part::Pictures(kind, pictures, numbers)));
                     }
-                    LayerType::Heatmap => {
-                        let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
-                            return Ok(());
-                        };
-                        let resolved = frame.get(self, name, src);
-                        let held = |tile| meshes.live.get(&(layer.index, tile)).map(|(_, held)| held);
-                        shared.editable.set(matches!(src.data, Data::GeoJson { .. }));
-                        let heat = self.with_tiles(resolved, &ctx, src, layer, (w, h, clip), |tiles| {
-                            gpu_heatmap(layer, &ctx, tiles, clip, &shared, held)
-                        })?;
-                        let Some((mut shapes, Heat { intensity, numbers })) = heat else { return Ok(()) };
-                        shapes.iter_mut().for_each(|s| s.intensity = Some(intensity));
-                        tiles.extend(shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))));
-                        tiles.push(((layer.index, render::dummy_tile()), Part::Heatmap(numbers)));
-                    }
-                    _ => return unsupported("this layer type"),
+                    LayerInput::Unsupported => return unsupported("this layer type"),
                 }
                 Ok(())
             };
@@ -919,6 +996,7 @@ impl Renderer {
                 .unwrap_or(tiles.len());
             tiles.splice(first..first, effects);
         }
+        meshes.scene_grid = meshes.grid.clone();
         meshes.extrusions = extrusions;
         meshes.extrusion_frame = extrusion_frame;
         let inputs = index.as_mut().and_then(|index| {
@@ -943,6 +1021,7 @@ impl Renderer {
         let mut old_buildings = std::mem::take(&mut meshes.buildings);
         let mut old_circles = std::mem::take(&mut meshes.circles);
         let mut old_pictures = std::mem::take(&mut meshes.pictures);
+        meshes.heatmaps.clear();
         let mut old_numbers = std::mem::take(&mut meshes.numbers);
         let mut images = std::mem::take(&mut meshes.images);
         images.iter_mut().for_each(|image| image.used = false);
@@ -1007,12 +1086,14 @@ impl Renderer {
                     }
                     continue;
                 }
-                Part::Heatmap(numbers) => {
-                    let numbers: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
+                Part::Heatmap(Heat { numbers, spans, shift, pieces, cache, .. }) => {
+                    if let Some(cache) = cache {
+                        meshes.heatmaps.insert(key.0, cache);
+                    }
                     let old = old_numbers.remove(&key.0);
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
                     draws.push(
-                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[]}),
+                        json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift}),
                     );
                     meshes.numbers.insert(key.0, (id, cap, numbers));
                     continue;
@@ -1073,8 +1154,8 @@ impl Renderer {
                     let grid = meshes.grid.as_ref().unwrap();
                     let [cols, rows] = grid.size;
                     let count = (cols - 1) * (rows - 1) * 6;
-                    let id = if old_grid.is_some_and(|(_, size)| size == grid.size) {
-                        old_grid.take().unwrap().0
+                    let (id, update) = if old_grid.is_some_and(|(_, size)| size == grid.size) {
+                        (old_grid.take().unwrap().0, grid_patch)
                     } else {
                         meshes.next += 1;
                         let index16 = cols * rows <= 65535;
@@ -1091,33 +1172,45 @@ impl Renderer {
                         if index16 {
                             out.words_u16(meshes.next, "index", 0, &indices);
                         } else {
-                            out.words(meshes.next, "index", 0, &indices);
+                            out.owned_words(meshes.next, "index", 0, indices);
                         }
-                        meshes.grid_changed = true;
-                        meshes.next
+                        (meshes.next, Some(camera::GridPatch::full(grid.size)))
                     };
-                    if meshes.grid_changed {
-                        out.words(id, "vertex", 0, grid.vertices().as_flattened());
-                        meshes.grid_changed = false;
+                    if let Some(update) = update {
+                        update.vertex_ranges(grid.size, |range| {
+                            out.owned_words(id, "vertex", range.start * 4, grid.vertices(range).into_flattened());
+                        });
                     }
                     meshes.grid_mesh = Some((id, grid.size));
                     draws.push(json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],
                         "mark":0,"pieces":view.pieces(grid),"grid":view.uniforms()}));
                     continue;
                 }
-                Part::Buildings(rows, view, ground, wall) => {
+                Part::Buildings(rows, view, ground, wall, patch) => {
                     let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
                     let old = old_buildings.remove(&slot);
-                    let (id, cap) = match &old {
-                        Some((id, cap, prev)) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
-                        _ => write_vertices(
-                            &mut meshes.next,
-                            &mut creates,
-                            &mut drops,
-                            old.as_ref().map(|(id, cap, v)| (*id, *cap, v.as_slice())),
-                            &rows,
-                            |id, run| out.surface(id, &rows, run),
-                        ),
+                    let (id, cap) = match (&old, patch) {
+                        (Some((id, cap, prev)), _) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
+                        (Some((id, cap, prev)), Some(patch)) if patch.base.as_ptr() == Arc::as_ptr(prev) => {
+                            for range in patch.ranges {
+                                let new = rows.section(&range);
+                                for run in changed_records(prev.section(&range), new) {
+                                    out.words(*id, "vertex", (range.start + run.start) * 4, new[run].as_flattened());
+                                }
+                            }
+                            (*id, *cap)
+                        }
+                        _ => {
+                            let vertices = rows.packed();
+                            write_vertices(
+                                &mut meshes.next,
+                                &mut creates,
+                                &mut drops,
+                                old.as_ref().map(|(id, cap, v)| (*id, *cap, v.packed())),
+                                &vertices,
+                                |id, cap, prev| out.update_surface(id, cap, prev, &vertices, &rows.base),
+                            )
+                        }
                     };
                     let kind = match key.0 {
                         TERRAIN => "terrain",
@@ -1142,6 +1235,7 @@ impl Renderer {
                                 "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
                                 "direct": [direct[0], direct[1], direct[2], wall[1]],
                                 "gradient": wall[2],
+                                "explicitAmbient": scene_light().explicit_ambient,
                             });
                         }
                     }
@@ -1224,13 +1318,14 @@ impl Renderer {
                         "index16": index16,
                         "class": hashes.len() * 4,
                         "modes": modes,
+                        "packed": channels.iter().map(|c| c.packed).collect::<Vec<_>>(),
                         "shades": sizes,
                     }));
-                    out.whole(id, "vertex", mesh.vertices);
+                    out.owned_words(id, "vertex", 0, mesh.vertices);
                     if index16 {
                         out.words_u16(id, "index", 0, &mesh.indices);
                     } else {
-                        out.whole(id, "index", mesh.indices);
+                        out.owned_words(id, "index", 0, mesh.indices);
                     }
                     for (k, channel) in channels.iter().enumerate() {
                         if modes[k] == CLASS_INDEXED {
@@ -1313,7 +1408,7 @@ impl Renderer {
             json!({"width":w,"height":h,"drape":drape.map(|d|d.0),"pixelRatio":self.transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
             "draws":draws,"drops":drops,"covers":covers,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
             .to_string();
-        Ok((out.finish(header.as_bytes()), index, inputs))
+        Ok((out.finish(&header), index, inputs))
     }
 }
 

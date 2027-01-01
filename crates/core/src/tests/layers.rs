@@ -240,6 +240,39 @@ fn overlapping_fills_match_with_and_without_opaque_pass() {
 }
 
 #[test]
+fn opaque_cover_skips_hidden_fill_buckets_but_preserves_queries() {
+    use serde_json::json;
+
+    let source = json!({"type": "geojson", "maxzoom": 2, "data": {
+        "type": "Polygon", "coordinates": [[[-179,-80],[179,-80],[179,80],[-179,80],[-179,-80]]]
+    }});
+    let style = json!({
+        "version": 8, "sources": {"base": source, "cover": source},
+        "layers": [
+            {"id":"base", "type":"fill", "source":"base", "paint":{"fill-color":"red"}},
+            {"id":"cover", "type":"fill", "source":"cover", "paint":{"fill-color":"blue"}}
+        ]
+    });
+    let view = View::tile(2, 1, 1, 512);
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    let has_bucket = |r: &Renderer| {
+        let key = render::BucketKey::Geometry { layout: r.style.layers[0].layout_group_index(), crs: None };
+        r.sources["base"].buckets().unwrap().borrow().values().any(|b| b.borrow().contains_key(&key))
+    };
+    let pixels = r.render().unwrap();
+    assert!(pixels.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]));
+    assert!(!has_bucket(&r));
+    r.enable_feature_queries();
+    let (queried, _) = r.render_frame(0, None).unwrap();
+    assert!(pixels == queried);
+    assert!(has_bucket(&r));
+    let index = r.take_feature_index().unwrap();
+    let hits = index.query_json(r#"{"bounds":[256,256,256,256]}"#).unwrap();
+    let hits: Vec<serde_json::Value> = serde_json::from_str(&hits).unwrap();
+    assert!(hits.iter().any(|hit| hit["layer"] == "base"));
+}
+
+#[test]
 fn margin_builds_no_fill_or_line_buckets_for_tiles_with_no_pixel_inside() {
     // A polygon over the whole world, drawn as fill and line (and circles, which are not clipped
     // to tiles): the tiles read only for the margin get no fill or line buckets, and the
@@ -352,6 +385,27 @@ fn line_metrics_leave_dashes_in_units_of_the_line_width() {
         let runs: Vec<usize> = row.chunk_by(|a, b| a == b).map(<[bool]>::len).collect();
         assert!(runs.len() > 28, "zoom {zoom}: {runs:?}");
         assert!(runs[1..runs.len() - 1].iter().all(|n| (15..=17).contains(n)), "zoom {zoom}: {runs:?}");
+    }
+}
+
+#[test]
+fn image_sources_follow_projection_wrapping() {
+    // The viewport spans three worlds, each 128 pixels wide.
+    let view = View { width: 384, height: 64, tiled: false, ..View::tile(0, 0, 0, 128) };
+    let png = encode_png(&[255; 4 * 4 * 4], 4, 4).unwrap();
+    for (projection, expected) in [("identity", [0, 255, 0]), ("mercator", [255; 3])] {
+        let style = serde_json::json!({
+            "version": 8,
+            "projection": {"type": projection},
+            "sources": {"i": {"type": "image", "url": "/i.png",
+                "coordinates": [[-45, 45], [45, 45], [45, -45], [-45, -45]]}},
+            "layers": [{"id": "image", "type": "raster", "source": "i"}]
+        });
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.provide("/i.png", Some(&png));
+        let pixels = r.render().unwrap();
+        let alpha = [64, 192, 320].map(|x| pixels[(32 * 384 + x) * 4 + 3]);
+        assert_eq!(alpha, expected, "{projection}");
     }
 }
 

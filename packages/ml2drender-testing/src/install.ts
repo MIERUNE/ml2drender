@@ -558,11 +558,25 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   compile().then((module) => {
     // Match the default memory in the Wasm binding. This script runs without imports.
     const initial = WebAssembly.Module.exports(module).some(e => e.name === 'style_compile_with_local_glyphs') ? 32 : 24;
-    return WebAssembly.instantiate(module, {
-      env: { memory: new WebAssembly.Memory({ initial, maximum: 2048 }) },
-      // Without `Intl.Segmenter`: labels in Thai and similar scripts stay on one line.
-      ml2drender: { word_starts: () => 0 },
-    });
+    const memory = new WebAssembly.Memory({ initial, maximum: 2048 });
+    // This classic script cannot import markWordStarts from the Wasm binding.
+    let segmenter: Intl.Segmenter | undefined;
+    function word_starts(ptr: number, len: number) {
+      try {
+        if (typeof Intl !== 'object' || !Intl.Segmenter) return 0;
+        segmenter ??= new Intl.Segmenter('und', { granularity: 'word' });
+        const units = new Uint16Array(memory.buffer, ptr >>> 0, len);
+        let text = '';
+        for (const unit of units) text += String.fromCharCode(unit);
+        const starts = Array.from(segmenter.segment(text), s => s.index);
+        units.fill(0);
+        for (const start of starts) units[start] = 1;
+        return 1;
+      } catch {
+        return 0;
+      }
+    }
+    return WebAssembly.instantiate(module, { env: { memory }, ml2drender: { word_starts } });
   }).then((instance) => {
     if (removed) return;
     wasm = instance.exports as unknown as Wasm;

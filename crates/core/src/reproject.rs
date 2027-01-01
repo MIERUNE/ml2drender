@@ -519,7 +519,7 @@ impl Warp {
     fn build(
         proj: Rc<Projection>,
         crs_key: u64,
-        b: [f64; 4],
+        [x0, y0, x1, y1]: [f64; 4],
         bearing: f64,
         out: [usize; 2],
         margin: usize,
@@ -531,9 +531,9 @@ impl Warp {
         // The Mercator camera's rotation (`Transform::new`), and the Mercator view below has it too.
         let (sin, cos) = (-bearing.to_radians()).sin_cos();
         let size = [out[0] + 2 * margin, out[1] + 2 * margin];
-        let (ux, uy) = ((b[2] - b[0]) / out[0] as f64, (b[3] - b[1]) / out[1] as f64);
+        let (ux, uy) = ((x1 - x0) / out[0] as f64, (y1 - y0) / out[1] as f64);
         let m = margin as f64;
-        let b = [b[0] - m * ux, b[1] - m * uy, b[2] + m * ux, b[3] + m * uy];
+        let b = [x0 - m * ux, y0 - m * uy, x1 + m * ux, y1 + m * uy];
         let (cols, rows) = (size[0].div_ceil(GRID) + 1, size[1].div_ceil(GRID) + 1);
         let css_size = [size[0] as f64 / pixel_ratio, size[1] as f64 / pixel_ratio];
         let crs_scale = [size[0] as f64 / (b[2] - b[0]), size[1] as f64 / (b[3] - b[1])];
@@ -590,7 +590,15 @@ impl Warp {
         // Mercator at the equator (OGC scale denominators), so all tiles of a grid level share it
         // wherever they are. A local scale would change across the view and seam neighboring tiles.
         let zoom = fixed_zoom
-            .unwrap_or_else(|| (warp.proj.units_per_turn() / (512.0 * (ux * uy).sqrt() * pixel_ratio)).log2())
+            .unwrap_or_else(|| {
+                let z = (warp.proj.units_per_turn() / (512.0 * (ux * uy).sqrt() * pixel_ratio)).log2();
+                // Subtracting rounded bbox edges can put neighbors on opposite sides of minzoom.
+                // Estimate the relative error of each span before adding the margin.
+                let error = |lo: f64, hi: f64| f64::EPSILON * lo.abs().max(hi.abs()) / (hi - lo);
+                let tolerance = error(x0, x1) + error(y0, y1) + f64::EPSILON * (4.0 + z.abs());
+                let nearest = z.round();
+                if (z - nearest).abs() <= tolerance.min(1e-6) { nearest } else { z }
+            })
             .max(tile::MIN_ZOOM);
         let px_per_world = 512.0 * 2f64.powf(zoom);
         warp.nodes = Rc::new(warp.mesh(rows, px_per_world * pixel_ratio));
@@ -804,6 +812,11 @@ impl Warp {
         }
     }
 
+    /// A smooth projection can still fold buffered labels onto another world.
+    pub(crate) fn within_branch(&self, x: f64) -> bool {
+        self.central_x.is_none_or(|c| (x - c).abs() <= 0.5)
+    }
+
     /// Whether a Mercator point (world = 1) is on the map: within 180° of the central meridian
     /// (not a world copy past the antimeridian) and projectable.
     pub fn in_domain(&self, p: [f64; 2]) -> bool {
@@ -812,7 +825,7 @@ impl Warp {
 
     /// `world_to_screen` of a Mercator point that is `in_domain`.
     pub fn on_map(&self, p: [f64; 2]) -> Option<[f64; 2]> {
-        if self.central_x.is_some_and(|c| (p[0] - c).abs() > 0.5) {
+        if !self.within_branch(p[0]) {
             return None;
         }
         Some(self.world_to_screen(p)).filter(|s| s[0].is_finite())
@@ -840,6 +853,7 @@ impl Warp {
     }
 
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
@@ -855,6 +869,7 @@ impl Warp {
     }
 
     /// Metres of an output pixel at the center of the view, on the sphere of Web Mercator. `None` off the map.
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn meters_per_pixel(&self) -> Option<f64> {
         const STEP: f64 = 1e-6;
         let b = self.bbox;

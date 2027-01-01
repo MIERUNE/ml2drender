@@ -5,14 +5,20 @@ use crate::gpu::{
     Surface,
     camera::{Drape, GridView, HeightField, Tilt},
 };
-use std::sync::Arc;
+use crate::hash::HashMap;
+use std::{ops::Range, sync::Arc};
 
-type Triangle = [[f32; 3]; 3];
+use super::surface::{Triangle, depth};
 type Extent = [[f32; 3]; 2];
 
 /// Immutable records in draw order. A frame can outlive the mesh and
 /// can be queried on another thread.
 pub(crate) struct BuildingTile {
+    base: Arc<BuildingBase>,
+    changes: HashMap<usize, (Arc<Record>, Extent)>,
+}
+
+struct BuildingBase {
     records: Vec<Record>,
     extents: Vec<Extent>,
     tree: Option<Tree>,
@@ -24,30 +30,38 @@ pub(super) struct Placement {
     tilt: Option<Tilt>,
 }
 
+type Building<'a> = (&'a BucketFeature, Range<usize>, Extent);
+
 impl BuildingTile {
-    pub(crate) fn new(capacity: usize) -> Self {
-        Self { records: Vec::with_capacity(capacity), extents: Vec::with_capacity(capacity), tree: None }
+    pub(crate) fn new<'a>(tf: &TileFeatures, wire_id: bool, buildings: impl Iterator<Item = Building<'a>>) -> Self {
+        let (records, extents): (Vec<_>, Vec<_>) =
+            buildings.map(|(feature, rows, extent)| (Record::new(tf, feature, wire_id, rows), extent)).unzip();
+        let tree = (records.len() > LEAF).then(|| Tree::new(&extents));
+        Self { base: Arc::new(BuildingBase { records, extents, tree }), changes: HashMap::default() }
     }
 
-    pub(crate) fn push(
-        &mut self,
+    // A partial upload preserves every range. Nonempty ranges start at
+    // distinct offsets in paint order, even with clipped copies in between.
+    pub(crate) fn patched<'a>(
+        &self,
         tf: &TileFeatures,
-        feature: &BucketFeature,
         wire_id: bool,
-        rows: std::ops::Range<usize>,
-        extent: Extent,
-    ) {
-        self.records.push(Record::new(tf, feature, wire_id, rows));
-        self.extents.push(extent);
+        buildings: impl Iterator<Item = Building<'a>>,
+    ) -> Option<Self> {
+        let mut changes = self.changes.clone();
+        for (feature, rows, extent) in buildings {
+            let id = self.base.records.binary_search_by_key(&rows.start, |r| r.shapes.start).ok()?;
+            debug_assert_eq!(self.base.records[id].shapes, rows);
+            changes.insert(id, (Arc::new(Record::new(tf, feature, wire_id, rows)), extent));
+            if changes.len() > crate::retained::MAX_QUERY_DELTA {
+                return None;
+            }
+        }
+        Some(Self { base: self.base.clone(), changes })
     }
 
-    pub(crate) fn finish(mut self) -> Arc<Self> {
-        self.records.shrink_to_fit();
-        self.extents.shrink_to_fit();
-        if self.records.len() > LEAF {
-            self.tree = Some(Tree::new(&self.extents));
-        }
-        Arc::new(self)
+    fn record(&self, id: usize) -> &Record {
+        self.changes.get(&id).map_or(&self.base.records[id], |(record, _)| record)
     }
 }
 
@@ -165,14 +179,6 @@ impl FeatureIndex {
     }
 }
 
-fn depth(tri: Triangle, x: f64, y: f64) -> Option<f64> {
-    let [[ax, ay, az], [bx, by, bz], [cx, cy, cz]] = tri.map(|p| p.map(f64::from));
-    let det = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-    let b = ((x - ax) * (cy - ay) - (y - ay) * (cx - ax)) / det;
-    let c = ((bx - ax) * (y - ay) - (by - ay) * (x - ax)) / det;
-    (b >= 0. && c >= 0. && b + c <= 1.).then_some(az + (bz - az) * b + (cz - az) * c)
-}
-
 impl Placement {
     fn any_candidate(&self, bounds: Bounds, mut test: impl FnMut(usize) -> bool) -> bool {
         let overlaps = |extent: Extent| {
@@ -184,11 +190,15 @@ impl Placement {
             overlaps(screen, bounds)
         };
         let tile = &self.tile;
-        let mut check = |id: usize| overlaps(tile.extents[id]) && test(id);
-        match &tile.tree {
+        // A moved building can lie outside its original subtree. Test
+        // replacements separately, preserving IDs for depth and order.
+        let base = &tile.base;
+        let mut check = |id: usize| overlaps(base.extents[id]) && !tile.changes.contains_key(&id) && test(id);
+        let found = match &base.tree {
             Some(tree) => tree.any(&tree.order, 1, &overlaps, &mut check),
-            None => (0..tile.records.len()).any(check),
-        }
+            None => (0..base.records.len()).any(check),
+        };
+        found || tile.changes.iter().any(|(&id, (_, extent))| overlaps(*extent) && test(id))
     }
 
     fn candidates(&self, bounds: Bounds, mut visit: impl FnMut(usize)) {
@@ -199,7 +209,7 @@ impl Placement {
     }
 
     fn triangles(&self, id: usize) -> impl Iterator<Item = Triangle> {
-        triangles(&self.surface[self.tile.records[id].shapes.clone()]).flat_map(|tri| {
+        triangles(self.surface.section(&self.tile.record(id).shapes)).flat_map(|tri| {
             // At most two triangles survive clipping against the near plane.
             let mut pair = [tri, tri];
             let mut count = 0;
@@ -229,31 +239,27 @@ impl Placement {
         // Reverse paint order, including for duplicate features across wraps.
         hits.sort_unstable();
         for id in hits.into_iter().rev() {
-            emit(&self.tile.records[id])?;
+            emit(self.tile.record(id))?;
         }
         Ok(())
     }
 
-    fn intersects(&self, id: usize, [x, y, r, b]: Bounds) -> bool {
-        // Separating axes of the box and of each triangle.
-        self.triangles(id).any(|tri| {
-            let p = tri.map(|[x, y, _]| [f64::from(x), f64::from(y)]);
-            let edge = |i: usize| {
-                let [x, y] = p[i];
-                let [u, v] = p[(i + 1) % 3];
-                [y - v, u - x]
-            };
-            [[1., 0.], [0., 1.], edge(0), edge(1), edge(2)].into_iter().all(|[u, v]| {
-                let m = (x + r) * 0.5 * u + (y + b) * 0.5 * v;
-                let radius = (r - x) * 0.5 * u.abs() + (b - y) * 0.5 * v.abs();
-                let proj = p.map(|[x, y]| x * u + y * v - m);
-                proj.iter().any(|&f| f <= radius) && proj.iter().any(|&f| f >= -radius)
-            })
-        })
+    fn intersects(&self, id: usize, bounds: Bounds) -> bool {
+        self.triangles(id).any(|tri| super::surface::intersects(tri, bounds))
     }
 }
 
 impl LayerIndex {
+    #[cfg(test)]
+    pub(crate) fn building_base(&self) -> *const () {
+        Arc::as_ptr(&self.buildings[0].tile.base).cast()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_building_changes(&self) -> bool {
+        self.buildings.iter().any(|p| !p.tile.changes.is_empty())
+    }
+
     fn front_building(&self, bounds: Bounds) -> Option<(&Record, f64)> {
         self.buildings
             .iter()
@@ -272,7 +278,7 @@ impl LayerIndex {
                         best = Some((id, z));
                     }
                 });
-                best.map(|(id, z)| (&placement.tile.records[id], z))
+                best.map(|(id, z)| (placement.tile.record(id), z))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }

@@ -12,7 +12,9 @@ render-tests = []
 # Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
 scene-capture = []
 # Private experiment: fills as buffers and draws for a WebGPU executor.
-gpu-prototype = []
+gpu-prototype = ["cpu-extrusion"]
+# Experimental zero-pitch building rendering. Standard 2D builds skip this layer.
+cpu-extrusion = []
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
 font-faces = [

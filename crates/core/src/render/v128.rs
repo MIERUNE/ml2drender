@@ -532,7 +532,7 @@ mod imp {
     pub(crate) fn u64x2(a: u64, b: u64) -> v128 {
         unsafe { v128(_mm_set_epi64x(b as i64, a as i64)) }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "cpu-extrusion"))]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn u8x16(
@@ -649,7 +649,7 @@ mod imp {
     }
 
     // Shuffles & swizzle
-    #[cfg(test)]
+    #[cfg(any(test, feature = "cpu-extrusion"))]
     #[inline(always)]
     pub(crate) fn u8x16_swizzle(a: v128, idx: v128) -> v128 {
         #[cfg(target_feature = "ssse3")]

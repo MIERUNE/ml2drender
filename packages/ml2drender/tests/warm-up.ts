@@ -24,7 +24,12 @@ globalThis.fetch = () => { throw new Error('warmUp made a request'); };
 // The picture is dropped, so look at it on its way out.
 const { renderTile } = MapRenderer.prototype;
 let image: Awaited<ReturnType<typeof renderTile>> | undefined;
-MapRenderer.prototype.renderTile = async function (...args) { return image = await renderTile.apply(this, args); };
+const memory = (r: MapRenderer) => (r as unknown as { backend: { wasm: { memory: WebAssembly.Memory } } }).backend.wasm.memory;
+let temporary: WebAssembly.Memory | undefined;
+MapRenderer.prototype.renderTile = async function (...args) {
+  temporary = memory(this);
+  return image = await renderTile.apply(this, args);
+};
 const wasm = await WebAssembly.compile(bytes);
 try {
   await warmUp({ wasm });
@@ -33,6 +38,10 @@ try {
   MapRenderer.prototype.renderTile = renderTile;
 }
 assert.ok(image);
+assert.ok(temporary);
+const shared = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } });
+assert.notEqual(temporary, memory(shared), 'warmUp leaves the shared instance untouched');
+shared.dispose();
 const pixels = new Uint32Array(image.data.buffer, image.data.byteOffset, image.width * image.height);
 const at = (lng: number, lat: number) => {
   const y = 0.5 - Math.asinh(Math.tan(lat * Math.PI / 180)) / (2 * Math.PI);
@@ -40,6 +49,7 @@ const at = (lng: number, lat: number) => {
 };
 const white = 0xffffffff;
 assert.equal(at(-170, 0), white);
+assert.equal(pixels[32 * image.width + 34], 0xff000000, 'the vector tile circle');
 assert.notEqual(at(-50, -45), white, 'the polygon');
 assert.notEqual(at(-118, 0.8), white, 'the road');
 // The label hangs below its anchor, over the polygon.

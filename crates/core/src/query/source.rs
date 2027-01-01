@@ -22,7 +22,7 @@ pub(crate) struct SourceSnapshot {
     pub(crate) promote_id: Option<PromoteId>,
     /// Loaded canonical tiles covering the frame, deduplicated by data tile:
     /// `(data_id, overscaled_z, layers)`.
-    pub(crate) tiles: Vec<(TileId, u8, Arc<Vec<mvt::Layer>>)>,
+    pub(crate) tiles: Vec<(TileId, u8, Arc<mvt::CachedLayers>)>,
     pub(crate) cluster: Option<Arc<ClusterIndex>>,
 }
 
@@ -479,6 +479,34 @@ mod tests {
         .unwrap();
         assert_eq!(raw_roads.len(), 1);
         assert_eq!(raw_roads[0]["id"], ((1u64 << 54) + 7).to_string());
+    }
+
+    #[test]
+    fn identity_clusters_keep_boundary_points_without_wrapping() {
+        let style = json!({
+            "version": 8, "projection": {"type": "identity"},
+            "sources": {"pts": {"type": "geojson", "cluster": true, "data": {
+                "type": "GeometryCollection", "geometries": [
+                    {"type": "Point", "coordinates": [90, 90]},
+                    {"type": "Point", "coordinates": [0, 91]},
+                    {"type": "MultiPoint", "coordinates": [[-90, -90], [-90, -90], [-90, -91], [-91, -90]]}
+                ]
+            }}},
+            "layers": [{"id": "dots", "type": "circle", "source": "pts"}]
+        });
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 512)).unwrap();
+        r.enable_feature_queries();
+        r.render().unwrap();
+        let idx = r.take_feature_index().unwrap();
+        let hits: Vec<Value> =
+            serde_json::from_str(&idx.query_json(r#"{"op":"source","source":"pts"}"#).unwrap()).unwrap();
+
+        // Only the two occupied corners are present. Points outside the square
+        // must not affect the cluster even when they fall within its radius.
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["geometry"]["coordinates"], json!([90.0, 90.0]));
+        assert_eq!(hits[1]["geometry"]["coordinates"], json!([-90.0, -90.0]));
+        assert_eq!(hits[1]["properties"]["point_count"], 2.0);
     }
 
     #[test]

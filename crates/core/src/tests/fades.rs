@@ -637,6 +637,11 @@ fn raster_zoom_out_does_not_evict_children_before_the_fade() {
         for resource in r.needs() {
             r.provide(&resource.url, Some(&red));
         }
+        // No departing child has been stamped at this zoom yet. Cancelling
+        // here must leave even the oldest ones available for the retry.
+        let count = r.sources["r"].tiles().unwrap().len();
+        assert!(r.render_frame_ms_until(0, Some(90.), 0., Some(&|| true)).unwrap().is_none());
+        assert_eq!(r.sources["r"].tiles().unwrap().len(), count);
         let (first, pending) = r.render_frame_ms(0, Some(100.), 0.).unwrap();
         assert!(pending);
         let center = |pixels: &[u8]| pixels.as_chunks::<4>().0[160 * 320 + 160];

@@ -31,6 +31,9 @@ thread_local! {
     static SPRITES: RefCell<Handles<SpriteCache>> = const { RefCell::new(Handles::new()) };
     static INDEXES: RefCell<Handles<(u32, Box<ml2drender::FeatureIndex>)>> = const { RefCell::new(Handles::new()) };
     static OUT: RefCell<FrameOutput> = const { RefCell::new(FrameOutput::Owned(Vec::new())) };
+    /// The frame whose pieces OUT lists.
+    #[cfg(feature = "gpu-prototype")]
+    static GPU_FRAME: RefCell<Option<ml2drender::GpuFrame>> = const { RefCell::new(None) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
     static LAST_TILE_MATRIX: RefCell<Option<(String, String, TileMatrixSet)>> = const { RefCell::new(None) };
@@ -237,6 +240,8 @@ pub extern "C" fn feature_index_query(handle: u32, ptr: *const u8, len: usize) -
 }
 
 fn set_out(bytes: Vec<u8>) {
+    #[cfg(feature = "gpu-prototype")]
+    GPU_FRAME.with(|f| *f.borrow_mut() = None);
     OUT.with(|o| *o.borrow_mut() = FrameOutput::Owned(bytes));
 }
 
@@ -981,14 +986,37 @@ pub extern "C" fn renderer_apply_layer_edits(r: u32, ptr: *const u8, len: usize)
     })
 }
 
-/// Prepare a frame for the WebGPU prototype (see `Renderer::gpu_frame`). On success, take its hits with
-/// `renderer_take_feature_index`.
+/// Return a frame without another copy of it: the output lists the address and length of each piece as
+/// little-endian u32 pairs. They stay valid as long as the output.
+#[cfg(feature = "gpu-prototype")]
+fn gpu_frame(result: Result<ml2drender::GpuFrame, ml2drender::Error>) -> u32 {
+    let frame = match result {
+        Ok(frame) => frame,
+        Err(error) => return encoded(Err(error)),
+    };
+    let list = frame
+        .parts()
+        .map(|part| match part {
+            ml2drender::GpuFramePart::Bytes(bytes) => (bytes.as_ptr() as usize, bytes.len()),
+            ml2drender::GpuFramePart::Words(words) => (words.as_ptr() as usize, size_of_val(words)),
+        })
+        .filter(|&(_, len)| len > 0)
+        .flat_map(|(at, len)| [at as u32, len as u32])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    set_out(list);
+    GPU_FRAME.with(|f| *f.borrow_mut() = Some(frame));
+    1
+}
+
+/// Prepare a frame for the WebGPU prototype (see `Renderer::gpu_frame`), listed in pieces. On success, take
+/// its hits with `renderer_take_feature_index`.
 #[cfg(feature = "gpu-prototype")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_gpu_frame(r: u32) -> u32 {
     with_renderer(r, |renderer| {
         clear_out();
-        encoded(renderer.gpu_frame())
+        gpu_frame(renderer.gpu_frame())
     })
 }
 
@@ -998,7 +1026,7 @@ pub extern "C" fn renderer_gpu_frame(r: u32) -> u32 {
 pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {
     with_renderer(r, |renderer| {
         clear_out();
-        encoded(renderer.gpu_frame_at_pitch(pitch))
+        gpu_frame(renderer.gpu_frame_at_pitch(pitch))
     })
 }
 
@@ -1008,7 +1036,7 @@ pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {
 pub extern "C" fn renderer_gpu_frame_ms(r: u32, pitch: f64, oldest: f64, now: f64, symbol_fade: f64) -> u32 {
     with_renderer(r, |renderer| {
         clear_out();
-        encoded(renderer.gpu_frame_ms(pitch, oldest as u64, Some(now), symbol_fade))
+        gpu_frame(renderer.gpu_frame_ms(pitch, oldest as u64, Some(now), symbol_fade))
     })
 }
 

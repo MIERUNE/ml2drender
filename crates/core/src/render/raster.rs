@@ -192,6 +192,33 @@ impl Target {
         !self.cull || self.occ[i] <= self.layer
     }
 
+    /// Can a nonempty tile clip be discarded before preparing its geometry?
+    /// An opaque fill's implicit outline also fails at its own depth. The
+    /// topmost such layer may have culling disabled, but still hides itself.
+    pub(super) fn clip_hidden(&self, [l, t, r, b]: [usize; 4], hide_self: bool) -> bool {
+        // With culling off only equal depths may be rejected. For the
+        // top layer (255) this is equivalent to rejecting depths above 254.
+        if !(self.cull || hide_self && self.layer == u8::MAX) || self.occ.is_empty() {
+            return false;
+        }
+        let threshold = self.layer.saturating_sub(u8::from(hide_self));
+        // Most tiles have a visible corner. Only scan the rectangle if all
+        // four fail the depth test, including every pixel of irregular masks.
+        for y in [t, b - 1] {
+            if self.occ[y * self.w + l] <= threshold || self.occ[y * self.w + r - 1] <= threshold {
+                return false;
+            }
+        }
+        (t..b).all(|y| {
+            let row = &self.occ[y * self.w + l..y * self.w + r];
+            cfg_select! {
+                simd => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    super::simd::hidden_run(simd, row, threshold)),
+                _ => row.iter().all(|&d| d > threshold),
+            }
+        })
+    }
+
     /// Opaque pass: draw `c` (alpha 1, so it replaces whatever is below) and record the
     /// current layer as the pixel's occluder, unless a layer above already covers it.
     pub fn cover(&mut self, i: usize, c: Rgba) {
@@ -442,6 +469,24 @@ mod tests {
     }
 
     #[test]
+    fn scan_groups_coincident_cuts_by_column_before_changing_coverage() {
+        // Two adjacent rectangles and one overlapping both. The opposite
+        // edges at x=6 cancel. Clipping merges the other cuts at each end.
+        let mut points = Vec::new();
+        let mut outline = Vec::new();
+        for (left, right) in [(0., 6.), (6., 12.), (2., 10.)] {
+            let i = points.len() as u32;
+            points.extend([[left, 0.], [right, 0.], [right, 1.], [left, 1.]]);
+            outline.extend([[i, i + 1], [i + 1, i + 2], [i + 2, i + 3], [i + 3, i]]);
+        }
+        let mut runs = Vec::new();
+        assert!(Scan::default().runs([3, 0, 9, 1], &points, &outline, |y, left, right, count| {
+            runs.push((y, left, right, count));
+        }));
+        assert_eq!(runs, [(0, 3, 9, 2)]);
+    }
+
+    #[test]
     fn scan_batches_track_crossings_expirations_and_gaps() {
         // Two strips cross while all four edges stay active. A third starts
         // as the first ends, then the last rectangle follows a gap.
@@ -596,6 +641,36 @@ mod tests {
         for y in 1..7 {
             assert_eq!(t.px[y * 8 + 3], [255, 255, 255, 255], "row {y} col 3");
             assert_eq!(t.px[y * 8 + 4], [0, 0, 0, 0], "row {y} col 4");
+        }
+    }
+
+    #[test]
+    fn composite_respects_clip_and_occlusion() {
+        use LayerBlend::*;
+        let backdrop = [41, 72, 94, 120];
+        let mut layer = Target::new(9, 4);
+        for (i, pixel) in layer.px.iter_mut().enumerate() {
+            *pixel = [3 * i as u8, 80, 20, 128];
+        }
+        let modes = [Normal, PlusLighter, Screen, Multiply, Overlay, HardLight, Difference, Exclusion, Darken, Lighten];
+        for mode in modes {
+            let mut full = Target::cleared(layer.w, layer.h, backdrop);
+            full.composite(&layer, 0.5, mode);
+            assert!(full.px.iter().all(|p| p[3] > backdrop[3]), "{mode:?}");
+
+            // Each clipped row has four SIMD lanes and three scalar pixels, with occlusion in both.
+            let mut clipped = Target::cleared(layer.w, layer.h, backdrop);
+            clipped.clip = [1, 1, 8, 3];
+            clipped.cull = true;
+            clipped.layer = 1;
+            clipped.occ = (0..layer.px.len()).map(|i| (i % 4) as u8).collect();
+            clipped.composite(&layer, 0.5, mode);
+            for (i, &pixel) in clipped.px.iter().enumerate() {
+                let (x, y) = (i % layer.w, i / layer.w);
+                let visible = (1..8).contains(&x) && (1..3).contains(&y) && clipped.occ[i] <= clipped.layer;
+                let expected = if visible { full.px[i] } else { backdrop };
+                assert_eq!(pixel, expected, "{mode:?} at ({x}, {y})");
+            }
         }
     }
 
@@ -959,6 +1034,35 @@ mod tests {
             assert_eq!(t.px, expected);
             assert_eq!(t.occ, [0, 3, 1, 2, 5, 2, 0, 9]);
             assert!(!t.opaque.any());
+        }
+    }
+
+    #[test]
+    fn hidden_clip_respects_depth_ties_and_single_pixel_holes() {
+        let mut target = Target::new(43, 7);
+        let clip = [2, 1, 41, 6];
+        target.occ = vec![0; 43 * 7];
+        for y in 1..6 {
+            target.occ[y * 43 + 2..y * 43 + 41].fill(255);
+        }
+        target.layer = 255;
+        assert!(target.clip_hidden(clip, true));
+        assert!(!target.clip_hidden(clip, false));
+        target.layer = 254;
+        assert!(!target.clip_hidden(clip, false));
+        target.cull = true;
+        assert!(target.clip_hidden(clip, false));
+        // Both full SIMD chunks, their scalar tail, and every row.
+        for y in 1..6 {
+            for x in 2..41 {
+                let i = y * 43 + x;
+                target.occ[i] = 254;
+                assert!(!target.clip_hidden(clip, false));
+                assert!(target.clip_hidden(clip, true));
+                target.occ[i] = 253;
+                assert!(!target.clip_hidden(clip, true));
+                target.occ[i] = 255;
+            }
         }
     }
 

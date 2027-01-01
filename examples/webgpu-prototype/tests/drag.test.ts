@@ -62,19 +62,37 @@ for (const layers of ['line', 'both'] as const) test(`styles of lines match the 
   }
 });
 
-for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'color relief', 'heatmap', 'fill', 'line', 'fill pattern', 'line pattern', 'dashes by feature', 'gradient', 'background pattern', 'end of the world',
+for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'color relief', 'heatmap', 'heatmap geometry', 'fill', 'line', 'fill pattern', 'line pattern', 'dashes by feature', 'gradient', 'background pattern', 'end of the world',
   'fill as a whole', 'line as a whole', 'raster as a whole', 'see through'] as const) test(`a layer matches the CPU through changes and turns (${name})`, async t => {
   const states = await run('layer', name);
   states.forEach(state => t.diagnostic(JSON.stringify(state)));
   for (const state of states) {
     // Rounding shifts soft ends of dashes and edges of patterns by a few steps.
-    const { name, far, max } = state;
+    const { far, max } = state;
+    // Overlapping segments and strips accumulate in R16Float. The default
+    // color ramp amplifies rounding differences where several lines cross.
+    const overlap = name === 'heatmap geometry' && !['one line', 'one outline', 'vertices'].includes(state.name);
     // A blend can double an error of one step in what is below, and burning divides it by the color of the layer.
-    if (/layer-blend/.test(name) && (/burn/.test(name) ? far < 700 : max <= 3)) assert.ok(state.hits, 'ordered hits differ');
+    if (overlap) {
+      assert.equal(far, 0, `geometry heatmap differs by up to ${max}`);
+      assert.ok(state.hits, 'ordered hits differ');
+    } else if (/layer-blend/.test(state.name) && (/burn/.test(state.name) ? far < 700 : max <= 3)) assert.ok(state.hits, 'ordered hits differ');
     else same(state, far <= 2 ? 300 : 40);
     assert.equal(state.skipped, '[]');
     assert.ok(state.shown > 500, 'the layer shows');
     if (state.name === 'again') assert.equal(state.uploaded, 0);
+  }
+});
+
+test('heatmaps reuse density only while the inputs match', async t => {
+  const states = await run('heatCache');
+  for (const state of states) {
+    t.diagnostic(JSON.stringify(state));
+    assert.ok(state.max <= 1, state.name);
+    const unchanged = ['color', 'still'].includes(state.name);
+    const oneLayer = ['skipped span write', 'skipped point write', 'uniform'].includes(state.name);
+    assert.equal(state.passes, unchanged ? 0 : oneLayer ? 1 : 2, state.name);
+    if (state.name === 'pan 2') assert.equal(state.uploaded, 0);
   }
 });
 
@@ -135,7 +153,8 @@ test('terrain reuses both buffers during camera motion and indices during elevat
   const states = await run('residentGrid');
   t.diagnostic(JSON.stringify(states));
   const vertices = 5 * 3 * 16, mesh = vertices + 4 * 2 * 6 * 2;
-  assert.deepEqual(states.map(s => s.uploaded), [mesh, 0, 0, 0, 0, vertices, mesh, 0, mesh]);
+  const peakEdit = 5 * 16; // The center height and four adjacent slopes.
+  assert.deepEqual(states.map(s => s.uploaded), [mesh, 0, 0, 0, 0, peakEdit, mesh, 0, mesh]);
   assert.equal(states.at(-1)!.hash, states[0]!.hash);
   assert.equal(new Set(states.map(s => s.hash)).size, states.length - 1);
 });
@@ -225,8 +244,8 @@ test('layer opacity survives a move between flat, draped and multisampled ground
   }
 });
 
-test('panning flat buildings changes the picture and hits without uploading the mesh', async () => {
-  const frames = await run('buildingPan');
+for (const ao of [false, true]) test(`panning flat buildings ${ao ? 'with wall AO ' : ''}changes the picture and hits without uploading the mesh`, async () => {
+  const frames = await run('buildingPan', ao);
   for (const [i, frame] of frames.entries()) {
     if (i === 0) assert.ok(frame.uploaded > 0);
     else assert.equal(frame.uploaded, 0);
@@ -251,7 +270,7 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
       assert.deepEqual(overlap.hits, [stage === 'swap' ? 2 : 1]);
       if (stage === 'lower') assert.ok(overlap.color[0]! > overlap.color[1]!);
       else {
-        const expected = stage === 'swap' ? [128,128,255,255] : [255,128,128,255];
+        const expected = stage === 'swap' ? [133,133,255,255] : [255,132,132,255];
         expected.forEach((v,i) => assert.ok(Math.abs(overlap.color[i]! - v) <= 1));
       }
     }
@@ -259,10 +278,49 @@ test('pitch, shared depth and a foreground ridge agree with visible building hit
   assert.notDeepEqual(states[0]!.south.color, states[1]!.south.color);
 });
 
+test('scattered wall colors survive a skipped frame', async () => {
+  assert.deepEqual(await run('skippedWallColors', false), { changed: true, equal: true, uploaded: true, scattered: true });
+});
+
+test('wall AO survives a skipped frame without a mesh upload', async () => {
+  assert.deepEqual(await run('skippedWallColors', true), { changed: true, equal: true, uploaded: false, scattered: false });
+});
+
+test('height edits restore unchanged ground AO and skipped uploads invalidate it', async () => {
+  const states = await run('effectEdits');
+  for (const s of states) {
+    assert.ok(s.equal && s.hits, s.stage);
+  }
+  assert.equal(states[2]!.restores, 1);
+  assert.equal(states[3]!.passes, states[2]!.passes);
+  assert.ok(states[4]!.passes > states[3]!.passes);
+});
+
 test('two layers share one ground mask with independent AO strengths and radii', async () => {
   const [both, short, long] = await run('sharedGroundMask');
   assert.ok(short![0]! < long![0]! && short![1] === 255 && long![1]! < 255);
   assert.deepEqual(both, [short![0], long![1]]);
+});
+
+test('a taller building shadows a lower roof without shadowing itself or changing hits', async t => {
+  const frames = await run('roofShadows');
+  t.diagnostic(JSON.stringify(frames));
+  assert.deepEqual(frames[0], frames[5]);
+  assert.deepEqual(frames[1], frames[2]);
+  // Lowering the caster to the same height clears the shadow, even though
+  // the ground mask still contains a shadow and the receiver did not move.
+  assert.deepEqual(frames[0], frames[3]);
+  assert.deepEqual(frames[1], frames[4]);
+  for (const frame of frames) {
+    assert.deepEqual(frame.hits, [2]);
+    frame.gpu.forEach((v, i) => assert.ok(Math.abs(v - frame.cpu[i]!) <= 1));
+  }
+  for (const key of ['cpu', 'gpu'] as const) {
+    const before = frames[0]![key], after = frames[1]![key];
+    assert.equal(after[0], before[0]);
+    assert.ok(after[1]! < before[1]! - 50);
+    assert.equal(after[2], before[2]);
+  }
 });
 
 test('roof styles, rounding, wall AO and ground shadows survive edits', async t => {
@@ -277,7 +335,7 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.ok(at('eastLight').west < 200);
   assert.equal(at('eastLight').far, 255);
   assert.equal(at('ambient').far, 255);
-  assert.deepEqual(at('ambient').rise, [215, 215]);
+  assert.deepEqual(at('ambient').rise, [223, 223]);
   assert.deepEqual(at('tinted').rise, [0, 0]);
   assert.ok(at('shadow').far < 200);
   assert.deepEqual(at('shadow').east, []);
@@ -302,6 +360,16 @@ test('roof styles, rounding, wall AO and ground shadows survive edits', async t 
   assert.equal(at('gableAgain').hash, at('gabled').hash);
   assert.notEqual(at('rotated').hash, at('gabled').hash);
   assert.notEqual(at('pitch').hash, at('wall').hash);
+  for (const name of ['wall', 'wallHalf', 'wallAgain', 'wallOff', 'wallOn', 'wallNarrow', 'wallZeroRadius', 'wallRestored']) {
+    assert.equal(at(name).bytes, 0, name);
+    assert.deepEqual(at(name).center, at('pitch').center, name);
+  }
+  for (const name of ['wall', 'pitch'] as const) assert.notEqual(at('wallHalf').hash, at(name).hash);
+  for (const name of ['wallAgain', 'wallOn', 'wallRestored'] as const) assert.equal(at(name).hash, at('wall').hash);
+  assert.equal(at('wallOff').hash, at('pitch').hash);
+  assert.equal(at('wallZeroRadius').hash, at('pitch').hash);
+  assert.notEqual(at('wallNarrow').hash, at('wall').hash);
+  assert.notEqual(at('wallNarrow').hash, at('pitch').hash);
   assert.notEqual(at('wall').hash, at('draped').hash);
   assert.equal(at('wall').hash, at('noShadow').hash);
   assert.deepEqual(at('hidden').center, []);
@@ -323,7 +391,8 @@ test('4x MSAA smooths the silhouette without double blending or changing hits', 
     assert.equal(on!.ground, off!.ground);
     assert.ok(on!.partial > off!.partial + 100);
     assert.deepEqual(on!.color, off!.color);
-    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 127) <= 1 && Math.abs(on!.color[2]! - 127) <= 1);
+    // White ambient light adds 0.03 to red's two empty channels before blending.
+    assert.ok(on!.color[0]! >= 254 && Math.abs(on!.color[1]! - 131) <= 1 && Math.abs(on!.color[2]! - 131) <= 1);
   }
 });
 
@@ -331,6 +400,7 @@ test('extrusions use depth for drawing and picking and blend a translucent layer
   const white = { color: [255, 255, 255, 255], hits: [] };
   for (const f of await run('buildings')) {
     t.diagnostic(JSON.stringify(f));
+    assert.deepEqual(f.cpuHits, [f.overlap.hits, f.roof.hits, f.wall.hits, f.hole.hits]);
     if (f.stage === 'hid') {
       assert.deepEqual(f.cpuRoof, [255, 255, 255]);
       for (const p of [f.overlap, f.roof, f.wall, f.hole, f.seam, f.outer]) assert.deepEqual(p, white);
@@ -340,9 +410,9 @@ test('extrusions use depth for drawing and picking and blend a translucent layer
     const tint = (rgb: number[], expected: number[]) => expected.forEach((v,i) => assert.ok(Math.abs(rgb[i]! - v) <= 1));
     assert.deepEqual(f.overlap.hits, [front]);
     assert.ok(front === 1 ? f.cpuRoof[0]! > f.cpuRoof[2]! : f.cpuRoof[2]! > f.cpuRoof[0]!);
-    tint(f.overlap.color, front === 1 ? [255,128,128,255] : [128,128,255,255]);
+    tint(f.overlap.color, [...f.cpuRoof, 255]);
     assert.deepEqual(f.roof.hits, [3]);
-    tint(f.roof.color, [128,255,128,255]);
+    tint(f.roof.color, [131,255,131,255]);
     assert.deepEqual(f.seam, f.roof);
     assert.deepEqual(f.outer, f.roof);
     assert.deepEqual(f.hole, white);
@@ -399,6 +469,13 @@ for (const layers of ['line', 'both'] as const) test(`changes that are shown at 
   assert.equal(uploaded, 0);
   assert.match(invalidPitch, /pitch/);
   assert.match(asked, /given up/);
+});
+
+test('a failed upload releases the rejected and queued hit indexes', async () => {
+  const result = await run('failedUpload');
+  assert.equal(result.failed, true);
+  assert.deepEqual(result.released, [true, true]);
+  assert.ok(Array.isArray(result.hits));
 });
 
 test('a pan and a turn upload no geometry', async t => {
