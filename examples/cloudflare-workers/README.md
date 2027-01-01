@@ -28,6 +28,8 @@ Static sizes are CSS pixels. Each physical dimension is capped at 2048. Styles a
 
 ## Offline experiments
 
+Both routes use `renderEncoded()` so only the finished file crosses from Wasm into JavaScript. The [paired measurements](../../docs/measurements/static-worker.md) compare it with returning RGBA and then encoding the file.
+
 ```sh
 TILES_MS=5 DEM_MS=15 GLYPHS_MS=25 SPRITES_MS=2 ROUNDS=20 pnpm bench:workers
 ```
@@ -47,7 +49,7 @@ The runner writes two local files under `examples/cloudflare-workers/dist/`.
 - `bench.json` reports client p50, p95 and mean times, first and last completion per group, errors, fetch counts, payload bytes, server timings and linear memory samples. A first draw per isolate and a first draw per condition are identified by separate counters. These are observations of the running process. A warm request may still miss an asset. A missing series is reported as null. Inspect the memory history across long runs for growth.
 - `trace.json` contains Chrome Trace events for the first round of each local case. Open the file in a trace viewer such as Perfetto. Relative Worker offsets are aligned to the client request start, so cross-request timing is approximate. The local harness observes synchronous Wasm calls using an instance-stable wrapper and async context. Base painting only occurs on eligible tiles during an outstanding glyph request. Final rendering includes symbol work and any remaining layers. The public API cannot time symbols alone. A zero duration can reflect timer resolution.
 
-`X-Glyph-Wait` counts draws that requested glyphs even if other work covered all the latency. `X-Upstream-Bytes` counts response payload bytes read by the loader. `Server-Timing` reports summed upstream durations, which can overlap, and total elapsed time. Local render time includes I/O. `X-Wasm-Memory-MiB` is available only with the local probe. The cache size estimate overlaps with linear memory. JS heap and in-flight buffers also count toward the [128 MB per-isolate limit](https://developers.cloudflare.com/workers/platform/limits/). Local concurrency tests cannot certify production memory usage.
+`X-Glyph-Wait` counts draws that requested glyphs even if other work covered all the latency. `X-Upstream-Bytes` counts response payload bytes read by the loader. `Server-Timing` reports summed upstream durations, which can overlap, and total elapsed time. The local probe splits `render` and `encode` at the Wasm encoder entry. Render time includes I/O. Encode time includes the copy of the finished file. Without this probe the optional trace records a combined `render_encoded` span. `X-Wasm-Memory-MiB` is available only with the local probe. The cache size estimate overlaps with linear memory. JS heap and in-flight buffers also count toward the [128 MB per-isolate limit](https://developers.cloudflare.com/workers/platform/limits/). Local concurrency tests cannot certify production memory usage.
 
 ## Private deployment (Cloudflare Workers Builds)
 
