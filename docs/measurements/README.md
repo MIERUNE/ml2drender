@@ -30,6 +30,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 - [Map experience baseline](map-experience.md)
 - [Loading and moving a map compared with MapLibre GL JS](gl-js-experience.md)
+- [Wave 2 CPU and WebGPU results, phone zoom response and next priorities](wave24/README.md)
 - [Zoom response in Tokyo and Berlin after the projection and cache fixes](zoom-response.md)
 - [Retained frames and partial redraws](vector-draw.md)
 - [Reactive map updates and React and Svelte bindings](reactive-map/README.md)

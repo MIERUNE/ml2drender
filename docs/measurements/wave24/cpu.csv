@@ -1,0 +1,69 @@
+group,case,before_ms,after_ms,paired_change_pct,after_faster,pairs,spread_pct,rgba
+cpu,bright z14,7.6,7.3,-1.8,7,9,5.3,Identical
+cpu,"bright z14, cold start",10.1,10.1,-0.6,5,9,8.4,Identical
+cpu,bright z15,8.4,8.4,1.6,4,9,4.7,Identical
+cpu,bright z16.5 bearing 17°,5.7,6.0,3.7,3,9,5.2,Identical
+cpu,basic z14,8.0,7.8,-2.4,5,9,5.9,Identical
+cpu,basic z15,5.8,5.9,1.7,4,9,6.2,Identical
+cpu,"bright z16.5 bearing 17°, parent",5.0,5.1,1.6,3,9,2.7,Identical
+cpu,"basic z15, parent",5.2,5.3,3.7,4,9,5.8,Identical
+cpu,hillshade + color-relief,9.1,9.7,6.3,1,9,3.8,Changed
+cpu,"hillshade + color-relief, margin 64",9.3,9.8,5.9,0,9,2.7,Changed
+cpu,"bright tile 15/17605/10749, margin 64",4.6,4.8,-1.9,5,9,7.5,Identical
+cpu,"bright tile 15/17605/10749 bearing 17°, margin 64",5.2,5.5,0.9,4,9,8.1,Identical
+cpu,bright LAEA Europe z15,15.0,15.4,4.2,2,9,4.3,Identical
+cpu,"bright LAEA Europe z15, margin 64",4.6,4.7,2.0,4,9,5.9,Identical
+cpu,globe world pole z-0.5,7.3,6.7,-10.6,9,9,4.1,Identical
+cpu,globe world pole z-0.5 (reuse),2.6,2.2,-14.5,9,9,3.6,Identical
+cpu,raster 1:1,0.2,0.2,-0.6,6,9,14.2,Identical
+cpu,"raster 1:1, four clipped tiles",0.9,0.9,-1.4,6,9,6.9,Identical
+cpu,"raster tile 12/758/1608, margin 64",0.9,0.9,-0.3,6,9,4.2,Identical
+cpu,"raster Conus Albers, margin 128",0.7,0.7,-1.0,6,9,7.1,Identical
+cpu,raster,4.2,4.3,1.4,4,9,6.3,Identical
+cpu,"bright z14, neighboring data tiles",3.5,3.5,0.7,4,9,6.4,Identical
+cpu,"bright z15, 4 tiles of one data tile (reuse)",0.9,1.0,5.6,1,9,8.1,Identical
+cpu,real-world/bangkok,5.5,5.6,0.4,4,9,3.1,Identical
+cpu,real-world/chicago,2.2,2.3,6.2,4,9,7.0,Identical
+cpu,real-world/nepal,2.9,3.0,4.3,3,9,5.8,Identical
+cpu,real-world/norway,0.7,0.7,10.0,3,9,12.6,Identical
+cpu,real-world/sanfrancisco,4.2,4.0,-2.5,6,9,5.9,Identical
+cpu,real-world/uruguay,1.1,1.1,-4.6,5,9,19.9,Identical
+cpu,bright fill only z14,6.7,6.4,-4.0,6,9,5.7,Identical
+cpu,bright fill only z15 (reuse),2.3,2.4,1.9,4,9,4.0,Identical
+cpu,bright line only z14,4.8,4.6,-4.4,6,9,3.6,Identical
+cpu,bright line only z15 (reuse),1.6,1.7,5.2,0,9,3.6,Identical
+cpu,"MVT road lengths, 12 layers",1.8,1.9,5.2,1,9,6.2,Identical
+cpu,globe translucent fills z1,2.3,2.6,14.6,0,9,2.8,Identical
+cpu,globe translucent fills z1 (reuse),0.2,0.2,-2.0,5,9,4.9,Identical
+cpu,"bright fills z14, half covered",5.1,5.1,-0.7,6,9,9.0,Identical
+cpu,GeoJSON comb fill,1.5,1.5,-2.1,6,9,2.3,Identical
+cpu,"GeoJSON lines, 8 layers",1.5,1.6,4.1,1,9,6.4,Identical
+cpu,GeoJSON repeated line labels,1.3,1.3,4.3,0,9,2.3,Identical
+cpu,GeoJSON 10k labels,5.2,4.8,-7.5,9,9,3.6,Identical
+cpu,GeoJSON 10k unique labels,4.9,5.2,6.4,1,9,1.6,Identical
+cpu,Tokyo 512 Japanese labels,1.7,1.6,-1.8,6,9,5.0,Identical
+cpu,Tokyo 512 Japanese labels (reuse),1.2,1.2,4.3,3,9,5.2,Identical
+cpu,GeoJSON 1024 icons,1.1,1.2,3.5,3,9,2.3,Identical
+cpu,GeoJSON 1024 icons (reuse),0.8,0.8,2.2,1,9,3.3,Identical
+cpu,"GeoJSON lines, 8 layers, neighboring data tiles",0.5,0.6,2.9,2,9,2.1,Identical
+cpu,"GeoJSON lines, 32 layers, neighboring data tiles",0.6,0.6,5.4,0,9,2.6,Identical
+cpu,"GeoJSON 10k labels, 4 tiles (reuse)",0.3,0.3,1.8,2,9,2.5,Identical
+tiles,"basic z14, 4 XYZ, 1024 px",4.7,4.9,-0.6,4,5,15.2,Identical
+tiles,"bright z14–16, 84 XYZ, 512 px @2x, margin 64",3.1,3.2,3.6,0,5,6.2,Identical
+tiles,"bright z14, 4 XYZ, 512 px @4x",14.2,14.2,-1.1,3,5,5.2,Identical
+recheck,hillshade + color-relief,9.0,9.4,5.8,1,15,3.8,Changed
+recheck,"hillshade + color-relief, margin 64",8.9,9.3,5.9,2,15,3.7,Changed
+recheck,globe world pole z-0.5,7.3,6.6,-9.7,15,15,3.8,Identical
+recheck,globe world pole z-0.5 (reuse),2.4,2.0,-15.7,15,15,4.7,Identical
+recheck,"bright z15, 4 tiles of one data tile (reuse)",1.0,1.0,5.3,2,15,10.6,Identical
+recheck,bright line only z14,4.8,4.8,-0.3,8,15,5.8,Identical
+recheck,bright line only z15 (reuse),1.6,1.6,6.0,3,15,5.6,Identical
+recheck,"MVT road lengths, 12 layers",1.7,1.8,5.0,4,15,7.6,Identical
+recheck,globe translucent fills z1,2.1,2.4,13.7,0,15,2.3,Identical
+recheck,globe translucent fills z1 (reuse),0.2,0.2,-0.4,8,15,7.1,Identical
+recheck,GeoJSON 10k labels,5.3,4.9,-8.9,15,15,3.9,Identical
+recheck,GeoJSON 10k unique labels,4.8,5.0,5.2,0,15,6.3,Identical
+recheck,"GeoJSON lines, 32 layers, neighboring data tiles",0.6,0.6,5.4,2,15,7.0,Identical
+recheck,"GeoJSON 10k labels, 4 tiles (reuse)",0.3,0.3,0.3,5,15,5.3,Identical
+memory,"basic z14, 4 XYZ, 1024 px",4.7,4.6,1.2,4,9,8.6,Identical
+memory,"bright z14, 4 XYZ, 512 px @4x",15.2,15.2,-0.6,5,9,3.9,Identical
