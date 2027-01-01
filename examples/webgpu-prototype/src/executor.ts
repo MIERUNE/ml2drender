@@ -601,10 +601,20 @@ fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(x
 @fragment fn fs(in: BuildingOut) -> @location(0) vec4f {
   var sun = 1.;
   let p = in.receiver;
-  if (view.shadowRay.z > 0. && all(p.xy >= vec2f(0.)) && all(p.xy < view.size)) {
-    let h = textureLoad(casterHeight, vec2i(p.xy), 0).r;
+  var at = p.xy;
+  // How many pixels of the map a texel of the mask covers.
+  var texel = 1.;
+  if (view.wallParams.w != 0.) {
+    // The mask is tilted, as in GroundEffects.
+    let d = p.xy - view.size * 0.5;
+    let w = 1. - d.y * view.camera.x / view.camera.z;
+    at = select(vec2f(-1.), view.size * 0.5 + vec2f(d.x, d.y * view.camera.y) / w, w > 0.);
+    texel = max(w, w * w / view.camera.y);
+  }
+  if (view.shadowRay.z > 0. && all(at >= vec2f(0.)) && all(at < view.size)) {
+    let h = textureLoad(casterHeight, vec2i(at), 0).r;
     // Allow for half-float height quantization and a texel of slope.
-    let bias = max(0.01, abs(p.z) * 0.001) + view.shadowRay.w * (1. - in.flatInfo.z);
+    let bias = max(0.01, abs(p.z) * 0.001) + view.shadowRay.w * texel * (1. - in.flatInfo.z);
     if (h > p.z + bias) { sun -= view.shadowRay.z; }
   }
   if (view.wallParams.z == 0.0) { return vec4f(in.tiledColor.rgb * sun, in.tiledColor.a); }
@@ -1645,6 +1655,8 @@ export class Executor {
   #place(data: Float32Array, region: Region, parts: Region[], ray: number[] | undefined) {
     const { width, height, draws, drape, map, groups } = this.#shown!.header;
     const pixelRatio = this.#shown!.header.pixelRatio * region.scale;
+    // Without a draped ground, the shadow masks are in the tilted view.
+    const shadowsTilt = draws.some(d => d.kind === 'effects' && d.tilt);
     const maps = parts.flatMap(({ x, y, scale }) => [x - (map?.margin[0] ?? 0), y - (map?.margin[1] ?? 0), scale, 1]);
     draws.forEach(({ kind, toScreen, repeat, label, picture, intensity, spanShift, grid, perspective, rotation, globe, air, onGround, tilt, globeLight, upright, lift }, i) => {
       // Surfaces are in the view already.
@@ -1676,7 +1688,7 @@ export class Executor {
           data.set(light.dir, i * 64 + 28);
           data.set(light.ambient, i * 64 + 32);
           data.set(light.direct, i * 64 + 36);
-          data.set([+light.explicitAmbient, light.gradient, 1, 0], i * 64 + 40);
+          data.set([+light.explicitAmbient, light.gradient, 1, +shadowsTilt], i * 64 + 40);
         }
       }
       if (kind === 'heatmap') data[i * 64 + 26] = 1 / region.scale;
