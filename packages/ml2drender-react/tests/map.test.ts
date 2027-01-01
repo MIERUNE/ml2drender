@@ -310,3 +310,37 @@ test('changing onViewChange after mount keeps canvas attributes aligned with mou
   assert.deepEqual(await canvas(), { takesWheel: false, touchAction: 'auto', tabIndex: -1 });
   assert.deepEqual(errors, []);
 });
+
+test('crs prop forwards projected views, avoids redundant inline resubmits, and switches back to Mercator', async () => {
+  await set({ dot: true, markerLng: 180 });
+  await color('#ff00ff');
+  // In Mercator the far side of the world still has a finite projected coordinate.
+  assert.equal(await page.evaluate(() => window.harness.hasMarker()), true);
+
+  await set({ crs: 'ortho', markerLng: 180 });
+  await settle();
+  await color('#ff00ff');
+  // In Orthographic centered at [0, 0], [180, 0] is on the back hemisphere so Marker hides it.
+  assert.equal(await page.evaluate(() => window.harness.hasMarker()), false);
+
+  // Equivalent inline crs objects on unrelated re-renders must not resubmit.
+  const before = await stats();
+  await set({ tick: 1 });
+  await set({ tick: 2 });
+  await settle();
+  const after = await stats();
+  assert.equal(after.submitted.length, before.submitted.length);
+  assert.equal(after.viewSubmitted, before.viewSubmitted);
+
+  // Wheel gestures work on the projected grid once presented.
+  const zoomBefore = await page.evaluate(() => window.harness.camera().zoom);
+  await page.evaluate(() => window.harness.wheel(-150));
+  await settle();
+  assert.ok((await page.evaluate(() => window.harness.camera().zoom)) > zoomBefore);
+
+  // Switching crs back to undefined restores Mercator.
+  await set({ crs: 'none', markerLng: 180 });
+  await settle();
+  assert.equal(await page.evaluate(() => window.harness.hasMarker()), true);
+  assert.deepEqual(errors, []);
+});

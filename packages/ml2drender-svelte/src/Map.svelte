@@ -1,19 +1,19 @@
 <script lang="ts">
   import {
-    attachMapCanvas, attachMapPicking, createOverlayCollector,
-    type MapCanvasController, type MapCanvasSession, type View, type ViewportSize,
+    createOverlayCollector, type MapCanvasController, type View, type ViewportSize,
   } from '@ml2drender/wasm';
-  import { createBrowserSession, type BrowserSession } from '@ml2drender/wasm/browser';
+  import {
+    createBrowserSession, createInvalidLog, mountFrameworkMapHost,
+    type BrowserSession, type FrameworkMapHost,
+  } from '@ml2drender/wasm/browser';
   import { flushSync, untrack } from 'svelte';
   import {
-    createInvalidLog, createPresentedState, setMapContext, createChangeDetector, type MapHandle, type MapProps,
+    createPresentedState, setMapContext, createChangeDetector, type MapHandle, type MapProps,
   } from './context.svelte.ts';
-
-  /** A failed download is only requested again by a later draw, which a map at rest never makes. */
-  const LOADING_REDRAW_MS = 5000;
 
   let {
     style,
+    crs,
     view,
     projection = 'mercator',
     sourceVersions,
@@ -37,6 +37,7 @@
   const presented = createPresentedState();
   let session: BrowserSession | undefined;
   let controller: MapCanvasController | undefined;
+  let host: FrameworkMapHost | undefined;
 
   // Also reachable with `bind:this`.
   export const flyTo: MapHandle['flyTo'] = target => controller?.flyTo(target);
@@ -82,16 +83,42 @@
         return { center: [center[0], center[1]], zoom, bearing, ...size };
       };
 
-      const current = submit = () => {
+      const mounted = host = mountFrameworkMapHost({
+        canvas,
+        session: own,
+        collector,
+        connectPresented: target => presented.connect(target),
+        interactive,
+        initialCrs: crs !== undefined,
+        projection: () => projection,
+        getView: fullView,
+        onViewChange({ center, zoom, bearing }) {
+          flushSync(() => onViewChange?.({ center, zoom, bearing }));
+        },
+        onResize(next) {
+          size = next;
+          schedule(true);
+        },
+        onCollectorChange: () => schedule(),
+        pickLayers: () => pickLayers,
+        onClick: () => onClick,
+        onHover: () => onHover,
+        onError: () => sessionOptions?.onError,
+      });
+      controller = mounted.controller;
+
+      submit = () => {
         const nextView = fullView();
         if (!nextView) return;
+        if (!accepted && crs !== undefined) mounted.markCrsChanged();
         const submission = declare
           ? own.submit({
-            style, sourceVersions, slots, images, globalState, featureState,
+            style, crs, sourceVersions, slots, images, globalState, featureState,
             overlays: collector.getSnapshot(),
             view: nextView,
           })
           : own.submitView(nextView);
+        mounted.trackSubmission(submission);
         declare = false;
         void submission.then(outcome => {
           if (outcome.status === 'applied') accepted = true;
@@ -100,61 +127,33 @@
           if (outcome.status !== 'disposed') (onSubmit ?? logInvalid)(outcome);
         });
       };
-
-      let retry: ReturnType<typeof setTimeout> | undefined;
-      const drawn: MapCanvasSession = {
-        ...own,
-        async render(nowMs, hints) {
-          clearTimeout(retry);
-          const frame = await own.render(nowMs, hints);
-          clearTimeout(retry);
-          if (frame?.isLoading && submit === current) {
-            retry = setTimeout(() => canvasController.scheduleDraw(), LOADING_REDRAW_MS);
-          }
-          return frame;
-        },
-      };
-      const canvasController = controller = attachMapCanvas(drawn, canvas, {
-        projection: () => projection,
-        getView: fullView,
-        onViewChange: interactive
-          ? ({ center, zoom, bearing }) => {
-              flushSync(() => onViewChange?.({ center, zoom, bearing }));
-            }
-          : undefined,
-        onResize(next) {
-          size = next;
-          schedule(true);
-        },
-      });
-      const disconnect = presented.connect(own);
-      const unsubscribe = collector.subscribe(() => schedule());
-      const detachPicking = attachMapPicking(own, canvas, {
-        get layers() { return pickLayers; },
-        get onClick() { return onClick; },
-        get onHover() { return onHover; },
-        get onError() { return sessionOptions?.onError; },
-      });
       schedule();
 
       return () => {
         submit = undefined;
         session = undefined;
         controller = undefined;
-        clearTimeout(retry);
-        unsubscribe();
-        disconnect();
-        detachPicking();
-        canvasController.dispose();
-        own.dispose();
+        host = undefined;
+        mounted.dispose();
       };
     });
   });
 
   const viewChanged = createChangeDetector();
+  const crsChanged = createChangeDetector();
   const declarationChanged = createChangeDetector();
+  let crsInitialized = false;
   $effect(() => {
     if (viewChanged(undefined, undefined, view.center[0], view.center[1], view.zoom, view.bearing)) schedule(true);
+  });
+  $effect(() => {
+    if (crsChanged(undefined, undefined, crs)) {
+      if (crsInitialized) {
+        host?.markCrsChanged();
+        schedule();
+      }
+      crsInitialized = true;
+    }
   });
   $effect(() => {
     if (declarationChanged(style, sourceVersions, slots, images, globalState, featureState)) schedule();

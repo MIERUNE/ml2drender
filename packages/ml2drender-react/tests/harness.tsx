@@ -1,5 +1,5 @@
 // Page driven by map.test.ts. It counts sessions and submissions around the real renderer.
-import { type MapSnapshot, type StyleSpecification, type SubmitOutcome } from '@ml2drender/wasm';
+import { type Crs, type MapSnapshot, type StyleSpecification, type SubmitOutcome } from '@ml2drender/wasm';
 import { createBrowserSession } from '@ml2drender/wasm/browser';
 import { Activity, memo, StrictMode, Suspense, use, useLayoutEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
@@ -31,10 +31,25 @@ const remoteSources: OverlayProps['sources'] = { area: { type: 'geojson', data: 
 const dotSources: OverlayProps['sources'] = { at: { type: 'geojson', data: { type: 'Point', coordinates: [...POINT] } } };
 const dotLayers: OverlayProps['layers'] = [
   { id: 'dot', type: 'circle', source: 'at', paint: { 'circle-radius': 6, 'circle-color': '#ff00ff' } }];
+const makeOrtho = (): Crs => ({
+  projjson: {
+    type: 'ProjectedCRS',
+    base_crs: { datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } },
+    conversion: {
+      method: { name: 'Orthographic' },
+      parameters: [
+        { name: 'Latitude of natural origin', value: 0 },
+        { name: 'Longitude of natural origin', value: 0 },
+      ],
+    },
+  },
+  tileMatrixSet: { origin: [-2e7, 2e7] as [number, number], extentAtZoom0: 4e7 },
+});
 
 export interface HarnessState {
   mounted: boolean;
   base: keyof typeof styles;
+  crs: 'none' | 'ortho';
   overlays: { id: string; color?: string; order?: number; slot?: string }[];
   dot: boolean;
   suspended: boolean;
@@ -52,7 +67,7 @@ export interface HarnessState {
 
 const stats = { requests: 0, offline: false, created: 0, disposed: 0, bystander: 0, viewSubmitted: 0, submitted: [] as string[][], outcomes: [] as SubmitOutcome[] };
 let state: HarnessState = {
-  mounted: true, base: 'white', overlays: [], dot: false, suspended: false, hidden: false, locked: false, still: false, plain: false, retain: false, remote: false, markerLng: 0, tick: 0,
+  mounted: true, base: 'white', crs: 'none', overlays: [], dot: false, suspended: false, hidden: false, locked: false, still: false, plain: false, retain: false, remote: false, markerLng: 0, tick: 0,
 };
 let update: (state: HarnessState) => void;
 let camera: Camera;
@@ -97,7 +112,7 @@ function CameraMap({ state }: { state: HarnessState }) {
   return (
     <>
       <Bystander />
-      <Map style={styles[state.base]} slots={{ belowLabel: 'label' }} view={view} createSession={state.plain ? undefined : createSession}
+      <Map style={styles[state.base]} crs={state.crs === 'ortho' ? makeOrtho() : undefined} slots={{ belowLabel: 'label' }} view={view} createSession={state.plain ? undefined : createSession}
         projection={state.base === 'globe' ? 'globe' : 'mercator'}
         onViewChange={state.still ? undefined : next => { if (!state.locked) setView(next); }}
         onSubmit={state.plain ? undefined : outcome => stats.outcomes.push(outcome)} canvasStyle={{ width: 400, height: 300 }}>

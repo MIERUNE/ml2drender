@@ -245,3 +245,30 @@ test('changing onViewChange after mount keeps canvas attributes aligned with mou
   assert.deepEqual(await canvas(), { takesWheel: false, touchAction: 'auto', tabIndex: -1 });
   assert.deepEqual(errors, []);
 });
+
+test('crs prop forwards projected views, avoids redundant resubmits, and switches back to Mercator', async () => {
+  await set({ dot: true, markerLng: 180 });
+  await color('#ff00ff');
+  assert.equal(await page.evaluate(() => window.harness.hasMarker()), true);
+
+  await set({ crs: 'ortho', markerLng: 180 });
+  await settle();
+  await color('#ff00ff');
+  assert.equal(await page.evaluate(() => window.harness.hasMarker()), false);
+
+  const before = await stats();
+  await set({ crs: 'ortho' });
+  await settle();
+  const after = await stats();
+  assert.equal(after.submitted.length, before.submitted.length);
+
+  const zoomBefore = await page.evaluate(() => window.harness.camera().zoom);
+  await page.evaluate(() => window.harness.wheel(-150));
+  await settle();
+  assert.ok((await page.evaluate(() => window.harness.camera().zoom)) > zoomBefore);
+
+  await set({ crs: 'none', markerLng: 180 });
+  await settle();
+  assert.equal(await page.evaluate(() => window.harness.hasMarker()), true);
+  assert.deepEqual(errors, []);
+});
