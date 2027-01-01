@@ -6791,6 +6791,26 @@ mod tests {
     }
 
     #[test]
+    fn projected_roof_stripes_repeat_on_the_output_grid() {
+        let feature = rect_feature(-0.0006, -0.0006, 0.0006, 0.0006, json!({"h":0}));
+        let style = blocks(vec![feature], json!({"fill-extrusion-pattern":"stripe"}));
+        let params = [("Scale factor at natural origin", 1.)];
+        let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 0.)).unwrap();
+        let row = [&[255u8, 0, 0, 255].repeat(4)[..], &[0, 0, 255, 255].repeat(4)[..]].concat();
+        r.add_image_rgba("stripe", &row.repeat(8), [8, 8], "{}").unwrap();
+        for bearing in [0., 90.] {
+            r.set_projected_view(&projected("Transverse Mercator", &params, [0., 0.], 0.85, bearing)).unwrap();
+            let image = r.render().unwrap();
+            let stride = if bearing == 0. { 1 } else { 256 };
+            let red = |i: usize| image[4 * (128 * 256 + 128 + i * stride)];
+            assert!((0..8).any(|i| red(i) != red(i + 4)));
+            for i in 0..24 {
+                assert_eq!(red(i), red(i + 8));
+            }
+        }
+    }
+
+    #[test]
     fn patterned_buildings_do_not_fall_back_to_solid_pickable_roofs() {
         let feature = rect_feature(-0.0004, -0.0004, 0.0004, 0.0004, json!({"h":30,"c":"#f00"}));
         let style = blocks(vec![feature], json!({"fill-extrusion-pattern":"hatch"}));

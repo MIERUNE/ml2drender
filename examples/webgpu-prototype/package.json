@@ -6,7 +6,7 @@
     "build:wasm": "cargo rustc --locked -p ml2drender-wasm --features gpu-prototype --target wasm32-unknown-unknown --profile wasm --target-dir ../../target/gpu-prototype && mkdir -p public && cp ../../target/gpu-prototype/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm public/",
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/terrain.test.ts tests/drag.test.ts"
+    "test": "node --test tests/terrain.test.ts tests/ground-effects.test.ts tests/drag.test.ts"
   },
   "devDependencies": {
     "@types/node": "24.19.2",
