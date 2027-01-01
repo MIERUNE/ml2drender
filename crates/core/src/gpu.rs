@@ -1244,6 +1244,7 @@ impl Renderer {
                                         &tiles,
                                         clip,
                                         &camera,
+                                        Some(&shared),
                                         index.as_deref_mut(),
                                         None,
                                     )
@@ -1953,9 +1954,18 @@ impl Renderer {
                     continue;
                 }
                 Part::GlobeBuildings(buildings) => {
-                    let render::GlobeBuildings { tile, place, rows } = *buildings;
+                    let render::GlobeBuildings { tile, place, rows, patterns } = *buildings;
                     let old = old_globe_buildings.remove(&key);
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
+                    let pattern = patterns.map(|patterns| {
+                        let slot = (key, Rows::Patterns);
+                        let old = old_buildings.remove(&slot);
+                        let rows = Surface::new(patterns.into());
+                        let held = write_rows(&mut out, &mut meshes.next, &mut creates, &mut drops, old, rows, None);
+                        let mesh = held.0;
+                        meshes.buildings.insert(slot, held);
+                        header::GlobePattern { mesh }
+                    });
                     let ([dx, dy, dz, intensity], [r, g, b], direct) = scene_light().uniforms();
                     let direction = [dx, dy, dz].map(f64::from);
                     let [x, y, z] = globe.expect("a globe").in_tile(&tile, direction);
@@ -1975,6 +1985,8 @@ impl Renderer {
                             on_globe: [x, y, z],
                             on_map: direction,
                         },
+                        sheet: if pattern.is_some() { sheet } else { None },
+                        pattern,
                     });
                     meshes.globe_buildings.insert(key, (id, cap, rows));
                     continue;

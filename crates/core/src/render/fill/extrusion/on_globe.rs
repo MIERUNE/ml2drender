@@ -4,13 +4,20 @@ use crate::gpu::GlobeRaster;
 use crate::render::globe::{self, Grid, Place};
 
 /// The buildings of a tile on a globe. Each vertex has its place in tile units, its height in meters, its color
-/// without light, its normal as [east, south, up], and the vertical gradient, the occlusion, and whether the surface
-/// is curved. None of that depends on the camera or the light.
+/// without light, its normal as [east, south, up], the vertical gradient, the occlusion, and how far around the
+/// footprint it is if it is on a wall with a pattern (`Reach::at`). None of that depends on the camera or the light.
 pub(crate) struct GlobeBuildings {
     pub(crate) tile: RenderTile,
     pub(crate) place: Place,
     pub(crate) rows: Vec<[u32; 6]>,
+    /// For a layer with a pattern, the numbers of `PatternView` in two records, and then one for each triangle: its
+    /// `Image`, and the height of the ground. Bits 24 and 25 of the size are those of `ExtrusionMesh::patterns`, and
+    /// bit 26 tells that it is on a wall.
+    pub(crate) patterns: Option<Vec<[u32; 4]>>,
 }
+
+/// If a face is that of a wall, where it is in the pattern, if there is one.
+type Wall<'a> = Option<Option<&'a Reach>>;
 
 /// Cut a surface where the grid does, and keep each new corner on it.
 fn cut(tri: [Vertex; 3], grid: Grid, buffers: &mut [Vec<[f64; 2]>; 4], mut each: impl FnMut([Vertex; 3])) {
@@ -32,18 +39,23 @@ fn cut(tri: [Vertex; 3], grid: Grid, buffers: &mut [Vec<[f64; 2]>; 4], mut each:
 }
 
 /// `tiles` has each tile once.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn globe_extrusions(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
     bounds: [usize; 4],
     camera: &Camera,
+    shared: Option<&Shared>,
     mut index: Option<&mut FeatureIndex>,
     mut raster: Option<&mut GlobeRaster>,
 ) -> Result<Vec<GlobeBuildings>, Error> {
-    if layer.paint_properties().is_set(Paint::FillExtrusionPattern) {
+    // The software renderer has no sheet.
+    let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
+    if patterned && shared.is_none() {
         return Err(Error::Unsupported(format!("globe extrusion pattern in {}", layer.id())));
     }
+    let patterned = shared.filter(|_| patterned);
     let globe = ctx.globe.expect("a globe");
     let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
     let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
@@ -60,7 +72,11 @@ pub(crate) fn globe_extrusions(
     }
     for tf in tiles {
         let flat = fill_bucket_for_tile(layer, ctx, tf, None);
-        let styles = Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group, None));
+        let styles =
+            Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group, patterned));
+        if patterned.is_some_and(Shared::is_full) {
+            return Err(Error::Unsupported(format!("GPU prototype: too many patterns in {}", layer.id())));
+        }
         let rounded =
             rounding.filter(|_| styles.flat > 0).map(|radius| fill_bucket_for_tile(layer, ctx, tf, Some(radius)));
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
@@ -68,11 +84,12 @@ pub(crate) fn globe_extrusions(
         let grid = globe.grid(&tf.tile);
         let meter = tile_meter(&tf.tile);
         let mut rows = Vec::new();
+        let mut patterns = patterned.map(|_| PatternView::new(ctx, &tf.tile).records().to_vec());
         let mut picks = Vec::new();
         let mut overflow = false;
         let sun = raster.as_ref().map(|r| globe.in_tile(&tf.tile, r.light.direction()));
         let mut records = index.is_some().then(Vec::new);
-        for Style { group, height, base, opacity, wall, roof, shape, direction, rise, .. } in
+        for Style { group, height, base, opacity, wall, roof, shape, direction, rise, image } in
             styles.rows.iter().copied()
         {
             let bucket = if shape == RoofShape::Flat { rounded.as_ref().unwrap_or(&flat) } else { &flat };
@@ -89,7 +106,8 @@ pub(crate) fn globe_extrusions(
                 let profile = roof::Roof::new(shape, &points[..outer], direction, rise, height, base, 1. / meter);
                 let (low, anchor) = camera.foundation(points, &tf.tile);
                 let foot = if base == 0. && height > 0. { low - anchor } else { base };
-                let mut face = |tri: [Vertex; 3], color: [f32; 3], normal: Option<Vertex>, wall_side: bool| {
+                let mut face = |tri: [Vertex; 3], color: [f32; 3], normal: Option<Vertex>, wall: Wall| {
+                    let (wall_side, reach) = (wall.is_some(), wall.flatten());
                     // The vertical gradient and the occlusion at a height above the ground.
                     let shade = |height_there: f64| {
                         let above = (height_there - foot).max(0.);
@@ -114,13 +132,14 @@ pub(crate) fn globe_extrusions(
                                 let n = normal.unwrap_or_else(|| profile.smooth_normal([x, y], meter));
                                 let [e, s, u] = n.map(|v| (v * 127.).round() as i8 as u8);
                                 let (grad, ao) = shade(h);
+                                let [near, far] = reach.map_or(0, |reach| reach.at([x, y])).to_le_bytes();
                                 [
                                     (x as f32).to_bits(),
                                     (y as f32).to_bits(),
                                     ((anchor + h) as f32).to_bits(),
                                     color,
                                     u32::from_le_bytes([e, s, u, 0]),
-                                    u32::from_le_bytes([byte(grad), byte(ao), byte(normal.is_none().into()), 0]),
+                                    u32::from_le_bytes([byte(grad), byte(ao), near, far]),
                                 ]
                             });
                             if records.is_some() || raster.is_some() {
@@ -144,6 +163,10 @@ pub(crate) fn globe_extrusions(
                                         }
                                     });
                                 }
+                            }
+                            if let (Some(patterns), Some([at, size, ratio])) = (&mut patterns, image) {
+                                let wall = reach.map_or(0, |reach| (4 | reach.first) << 24);
+                                patterns.push([at, size | wall, ratio, (anchor as f32).to_bits()]);
                             }
                             if raster.is_none() {
                                 rows.extend(vertices);
@@ -171,7 +194,7 @@ pub(crate) fn globe_extrusions(
                         let up = (b[0] - a[0]) * (c[1] - a[1]) >= (b[1] - a[1]) * (c[0] - a[0]);
                         let facet = if up { [a, b, c] } else { [a, c, b] };
                         let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
-                        face(facet, roof, normal, false);
+                        face(facet, roof, normal, None);
                     });
                 }
                 if foot == height {
@@ -180,6 +203,7 @@ pub(crate) fn globe_extrusions(
                 let mut offset = 0;
                 let mut corners = Vec::new();
                 for &len in lens {
+                    let mut around = Around::default();
                     let ring = &points[offset..offset + len];
                     offset += len;
                     for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
@@ -189,12 +213,13 @@ pub(crate) fn globe_extrusions(
                             continue;
                         }
                         let normal = [dy / len, -dx / len, 0.];
+                        let reach = image.map(|_| around.wall(p, q, len));
                         let mut wall_of = |c: Vertex, d: Vertex| {
                             let a = [c[0], c[1], foot];
                             let b = [d[0], d[1], foot];
                             let mut quad = |a, b, c, d| {
-                                face([a, b, d], wall, Some(normal), true);
-                                face([a, d, c], wall, Some(normal), true);
+                                face([a, b, d], wall, Some(normal), Some(reach.as_ref()));
+                                face([a, d, c], wall, Some(normal), Some(reach.as_ref()));
                             };
                             // Add a horizontal break so AO fades over meters, not the entire facade.
                             if wall_ao > 0. && wall_radius > 0. && foot + wall_radius < c[2].max(d[2]) {
@@ -246,7 +271,7 @@ pub(crate) fn globe_extrusions(
             index.buildings(&Surface::new(picks.into()), &Arc::new(tile), None);
         }
         if !rows.is_empty() {
-            found.push(GlobeBuildings { tile: tf.tile, place, rows });
+            found.push(GlobeBuildings { tile: tf.tile, place, rows, patterns });
         }
     }
     Ok(found)
