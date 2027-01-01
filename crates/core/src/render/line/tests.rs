@@ -199,6 +199,20 @@ fn degenerate_paths_do_not_poison_line_distances() {
 }
 
 #[test]
+fn consecutive_equal_clips_share_their_gradient_row() {
+    let mut b = Builder::default();
+    for (clip, split) in [((0., 1.), 1), ((0., 1.), 1), ((0.25, 0.75), 2), ((0.25, 0.75), 2), ((0., 1.), 3)] {
+        let start = b.vertices.len();
+        b.clip = Some(clip);
+        b.add_line(&[[0., 0.], [120., 10.]], false, "miter", "butt", 2., 1., 1.);
+        assert!(b.gradients[start..].iter().all(|&(_, row)| row == split));
+        assert_eq!(b.clips[split as usize - 1], clip);
+    }
+    assert_eq!(b.clips.len(), 3);
+    assert_eq!(b.line_scales.len(), 5);
+}
+
+#[test]
 fn large_line_metrics_linesofar_spills_to_exact_f64_table() {
     let mut b = Builder::default();
     // First path has small inline distances; second spills past the 29-bit inline half-distance.
@@ -226,6 +240,35 @@ fn degenerate_gradient_coordinates_sample_the_clip_start() {
         assert_eq!(gradient.sample(f32::NAN, 1), [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(gradient.sample(f32::MAX, 1), [0.0, 0.0, 1.0, 1.0]);
         assert_eq!(gradient.sample(0.5, 1), if nearest { [0.0, 0.0, 1.0, 1.0] } else { [0.5, 0.0, 0.5, 1.0] });
+    }
+}
+
+#[cfg(simd)]
+#[test]
+fn four_lane_line_samples_match_clip_and_repeat_boundaries() {
+    use crate::render::{v128::f32x4, x4};
+    let k = x4::K::new();
+    for nearest in [false, true] {
+        let gradient = Gradient { width: 2, rows: vec![vec![[255, 0, 0, 255], [0, 0, 255, 255]]], nearest };
+        for u in [f32x4(f32::NAN, -1., 0., f32::MAX), f32x4(0.5f32.next_down(), 0.5, 0.5f32.next_up(), 1.)] {
+            for split in [0, 1, 2] {
+                let actual = gradient.sample4(u, split, &k).map(x4::lanes);
+                let expected = x4::lanes(u).map(|v| gradient.sample(v, split));
+                for i in 0..4 {
+                    assert_eq!(actual[i], expected.map(|c| c[i]));
+                }
+            }
+        }
+    }
+    for round in [false, true] {
+        let dash = make_dash(&[1.2, 2.8], round);
+        let up = f32x4(-1.25, -0.23, 0.86, 1.0);
+        for phase in [f32x4(-0.001, 0., 0.999, 1.001), f32x4(-1e12, 0.21, 4e6, 1e24)] {
+            let actual = x4::lanes(dash.sample4(phase, up, &k));
+            let expected =
+                std::array::from_fn(|i| dash.sample(x4::lanes(phase)[i], dash.n as f32 * (1. - x4::lanes(up)[i])));
+            assert_eq!(actual, expected);
+        }
     }
 }
 

@@ -11,6 +11,8 @@ use crate::render::raster::{self, Mask, Rgba, Target};
 use crate::render::{
     BENT_MIN, BucketFeature, EXTENT, RotationGrid, SMOOTH_BUFFER, bent, coordinates, outside_clip_padded, pattern,
 };
+#[cfg(simd)]
+use crate::render::{v128::*, x4};
 use crate::reproject::Warp;
 use crate::sprite::StyleImage;
 
@@ -849,39 +851,47 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
                     continue;
                 }
                 dashed.flush(target);
+                // Small round caps have few full four-pixel groups. At a single
+                // phase only the two edge coordinates need interpolation.
+                if cut.is_none()
+                    && outset <= 4.0
+                    && let Some((d, gamma)) = dash
+                {
+                    let [phase, phase1, phase2] = t.map(&texture_x);
+                    if phase.is_finite() && phase == phase1 && phase == phase2 {
+                        raster::triangle(target, self.solid_mask, tri, sides, &mut |&[round, up]| {
+                            let edge = edge_alpha(round, up, outset, inset, blur);
+                            if edge <= 0.0 {
+                                return None;
+                            }
+                            let alpha = edge * d.coverage(phase, up, gamma);
+                            (alpha > 0.0).then(|| c.map(|v| v * alpha))
+                        });
+                        continue;
+                    }
+                }
             }
             let vary = [0, 1, 2].map(|k| {
                 let [round, up] = sides[k];
-                [round, up, texture_x(t[k]), b.gradient(t[k]).0, tx[k]]
+                [round, up, texture_x(t[k]), b.gradient(t[k]).0]
             });
             // All three vertices of a triangle share the split row.
             let split = b.gradient(t[0]).1 as usize;
-            raster::triangle(target, Some(mask), tri, vary, &mut |v: &[f32; 5]| {
-                if let Some([lo, hi]) = cut
-                    && !(lo..=hi).contains(&v[4])
-                {
-                    return None;
-                }
-                let d = (v[0] * v[0] + v[1] * v[1]).sqrt() * outset;
-                let mut alpha = ((d - (inset - blur)).min(outset - d) / blur).clamp(0.0, 1.0);
-                if alpha <= 0.0 {
-                    return None;
-                }
-                if let Some((dash, gamma)) = dash {
-                    alpha *= dash.coverage(v[2], v[1], gamma);
-                    if alpha <= 0.0 {
+            let shader = Fragment { outset, inset, blur, c, opacity, pattern, dash, gradient, split };
+            if let Some([lo, hi]) = cut {
+                let clipped = [0, 1, 2].map(|i| {
+                    let [round, up, phase, progress] = vary[i];
+                    [round, up, phase, progress, tx[i]]
+                });
+                raster::triangle(target, Some(mask), tri, clipped, &mut |&[round, up, phase, progress, x]| {
+                    if !(lo..=hi).contains(&x) {
                         return None;
                     }
-                }
-                if let Some(img) = pattern {
-                    let color = pattern::sample_line(img, v[2] - v[2].floor(), 0.5 * v[1] + 0.5);
-                    return Some(color.map(|k| k * alpha * opacity));
-                }
-                match gradient {
-                    Some(g) => Some(g.sample(v[3], split).map(|k| k * alpha * opacity)),
-                    None => Some(c.map(|k| k * alpha)),
-                }
-            });
+                    shader.shade(&[round, up, phase, progress])
+                });
+            } else {
+                shader.triangle(target, self.solid_mask, tri, vary);
+            }
         }
         if let Some(solid) = &mut solid {
             solid.flush(target);
@@ -892,10 +902,172 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     }
 }
 
+#[inline]
+fn edge_alpha(round: f32, up: f32, outset: f32, inset: f32, blur: f32) -> f32 {
+    let d = (round * round + up * up).sqrt() * outset;
+    ((d - (inset - blur)).min(outset - d) / blur).clamp(0.0, 1.0)
+}
+
+/// Pattern and gradient triangles, plus rounded ends that cannot use the straight dash strip.
+struct Fragment<'a> {
+    outset: f32,
+    inset: f32,
+    blur: f32,
+    c: Rgba,
+    opacity: f32,
+    pattern: Option<&'a StyleImage>,
+    dash: Option<(&'a Dash, f32)>,
+    gradient: Option<&'a Gradient>,
+    split: usize,
+}
+
+impl Fragment<'_> {
+    fn triangle(&self, target: &mut Target, mask: Option<&Mask>, tri: [P; 3], vary: [[f32; 4]; 3]) {
+        let mut shade = |v: &[f32; 4]| self.shade(v);
+        #[cfg(simd)]
+        if self.pattern.is_some() || self.gradient.is_some() || self.dash.is_some() {
+            // Short cap and join triangles rarely have a full group of four pixels.
+            let [a, b, c] = tri.map(|p| p[0]);
+            if a.max(b).max(c) - a.min(b).min(c) >= 4.0 {
+                x4::triangle(target, mask, tri, vary, &mut shade, &mut |v, k| self.shade4(v, k));
+                return;
+            }
+        }
+        raster::triangle(target, mask, tri, vary, &mut shade);
+    }
+
+    #[inline]
+    fn shade(&self, &[round, up, phase, progress]: &[f32; 4]) -> Option<Rgba> {
+        let mut alpha = edge_alpha(round, up, self.outset, self.inset, self.blur);
+        if alpha <= 0.0 {
+            return None;
+        }
+        if let Some((dash, gamma)) = self.dash {
+            alpha *= dash.coverage(phase, up, gamma);
+            if alpha <= 0.0 {
+                return None;
+            }
+        }
+        let color = if let Some(img) = self.pattern {
+            pattern::sample_line(img, phase - phase.floor(), 0.5 * up + 0.5)
+        } else if let Some(g) = self.gradient {
+            g.sample(progress, self.split)
+        } else {
+            return Some(self.c.map(|v| v * alpha));
+        };
+        Some(color.map(|v| v * alpha * self.opacity))
+    }
+
+    #[cfg(simd)]
+    #[inline]
+    fn shade4(&self, &[round, up, phase, progress]: &[v128; 4], k: &x4::K) -> x4::Shaded {
+        let skip = x4::Shaded { draw: k.zero, c: [k.zero; 4], uniform: None };
+        let outset = f32x4_splat(self.outset);
+        let d = f32x4_mul(f32x4_sqrt(f32x4_add(f32x4_mul(round, round), f32x4_mul(up, up))), outset);
+        let edge = x4::min(f32x4_sub(d, f32x4_splat(self.inset - self.blur)), f32x4_sub(outset, d));
+        let mut alpha = f32x4_clamp01(f32x4_div(edge, f32x4_splat(self.blur)), k.zero, k.one);
+        if let Some((dash, gamma)) = self.dash {
+            let sdf = dash.sample4(phase, up, k);
+            let coverage = x4::Smoothstep::new(0.5 - gamma, 0.5 + gamma).eval(sdf, k);
+            alpha = f32x4_mul(alpha, coverage);
+        }
+        let draw = v128_not(f32x4_le(alpha, k.zero));
+        if !v128_any_true(draw) {
+            return skip;
+        }
+        let color = if let Some(img) = self.pattern {
+            let u = f32x4_sub(phase, f32x4_floor(phase));
+            let v = f32x4_add(f32x4_mul(k.half, up), k.half);
+            // Line patterns span the wrapped padding. Normalize before interpolation,
+            // in the same order as Texture::sample_level.
+            let level = (img.pattern().mip_level(0), crate::image::Filter::Linear);
+            let Some(c) = x4::sample_icon(level, u, v, k) else {
+                return skip;
+            };
+            c
+        } else if let Some(g) = self.gradient {
+            g.sample4(progress, self.split, k)
+        } else {
+            let c = self.c.map(|v| f32x4_mul(f32x4_splat(v), alpha));
+            return x4::Shaded { draw, c, uniform: None };
+        };
+        let opacity = f32x4_splat(self.opacity);
+        let c = color.map(|v| f32x4_mul(f32x4_mul(v, alpha), opacity));
+        x4::Shaded { draw, c, uniform: None }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::line::atlas::make_dash;
+
+    #[cfg(simd)]
+    #[test]
+    fn textured_triangles_match_scalar_pixels() {
+        let data = (0..35u8).flat_map(|i| [i * 7, 255 - i, i.rotate_left(3), i.wrapping_mul(17)]).collect();
+        let image = StyleImage::rgba_for_test(7, 5, data, 1.);
+        let masks = Mask::from_owners(37, 23, 2, (0..37 * 23).map(|i| u32::from(i % 7 == 1)));
+        let mut gradient = Gradient {
+            width: 4,
+            rows: vec![vec![[0; 4]; 4], vec![[255, 0, 0, 255], [0, 97, 12, 113], [0; 4], [20, 23, 205, 212]]],
+            nearest: false,
+        };
+        let tri = [[-3., 1.], [41., -2.], [32., 29.]];
+        // Round, side, pattern or dash phase, progress. Cover both texture
+        // boundaries and pass through a partially transparent part of the ramp.
+        let vary = [[0., -1., -1.5, -0.2], [0., -1., 2.7, 1.2], [1., 1., 0.75, 0.6]];
+        for round in [false, true] {
+            let atlas = make_dash(&[2., 1.5], round);
+            let dash = Some((&atlas, 0.08));
+            for nearest in [false, true] {
+                gradient.nearest = nearest;
+                for (pattern, gradient, dash) in [
+                    (Some(image.as_ref()), None, None),
+                    (None, Some(&gradient), None),
+                    (None, Some(&gradient), dash),
+                    (None, None, dash),
+                ] {
+                    let shader = Fragment {
+                        outset: 7.5,
+                        inset: 1.25,
+                        blur: 1.75,
+                        c: [0.18, 0.3, 0.5, 0.68],
+                        opacity: 0.73,
+                        pattern,
+                        dash,
+                        gradient,
+                        split: 2,
+                    };
+                    for mask in [None, Some(&masks[0])] {
+                        let blank = || {
+                            let mut t = Target::cleared(37, 23, [41, 76, 9, 110]);
+                            t.clip = [1, 2, 37, 23];
+                            if mask.is_some() {
+                                t.cull = true;
+                                t.occ = (0..37 * 23).map(|i| u8::from(i % 5 == 2)).collect();
+                            }
+                            t
+                        };
+                        let (mut got, mut expected) = (blank(), blank());
+                        shader.triangle(&mut got, mask, tri, vary);
+                        raster::triangle(&mut expected, mask, tri, vary, &mut |v| shader.shade(v));
+                        assert!(expected.px.iter().any(|p| *p != [41, 76, 9, 110]));
+                        for (i, (actual, want)) in got.px.iter().zip(&expected.px).enumerate() {
+                            assert_eq!(
+                                actual,
+                                want,
+                                "pixel {i}, round={round}, nearest={nearest}, pattern={}, gradient={}, dash={}",
+                                pattern.is_some(),
+                                gradient.is_some(),
+                                dash.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn dash_strip_matches_triangle_rasterizer() {
