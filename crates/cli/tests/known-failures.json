@@ -77,7 +77,7 @@
     "debug/collision-icon-text-point-translate": {"max_diff_pixels": 4},
     "debug/collision-overscaled": {"max_diff_pixels": 29},
     "extent/1024-line": {"max_diff_pixels": 1},
-    "fill-extrusion-rounded-corner-distance/meter-scale": {"max_diff_pixels": 229, "max_hyab_rmse": 0.021551, "reason": "The reference predates the rule that leaves cut corners sharp: the copy of the largest triangle in the buffer of the next tile fills its corners. GL JS 6.22 draws the same sharp corners."},
+    "fill-extrusion-rounded-corner-distance/meter-scale": {"max_diff_pixels": 29, "max_hyab_rmse": 0.007316},
     "fill-layer-blend/color-burn": {"max_diff_pixels": 3},
     "fill-layer-blend/color-dodge": {"max_diff_pixels": 2},
     "fill-layer-blend/difference": {"max_diff_pixels": 6},
@@ -286,7 +286,7 @@
     "debug/collision-text-translate/rotation-alignment-map/pitch-alignment-map/text-translate-anchor-map": {"max_diff_pixels": 1},
     "debug/collision-text-translate/rotation-alignment-map/pitch-alignment-map/text-translate-anchor-viewport": {"max_diff_pixels": 1},
     "debug/collision-text-translate/rotation-alignment-viewport/pitch-alignment-map/text-translate-anchor-map": {"max_diff_pixels": 1},
-    "feature-state/promote-id-fill-extrusion": {"max_diff_pixels": 2},
+    "feature-state/promote-id-fill-extrusion": {"max_diff_pixels": 2, "max_hyab_rmse": 0.017854, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "fill-extrusion-base/default": {"max_diff_pixels": 12, "max_hyab_rmse": 0.011521},
     "fill-extrusion-base/function": {"max_diff_pixels": 27, "max_hyab_rmse": 0.017108},
     "fill-extrusion-base/literal": {"max_diff_pixels": 27, "max_hyab_rmse": 0.015561},
@@ -305,27 +305,37 @@
     "fill-extrusion-height/zoom-and-property-function": {"max_diff_pixels": 2},
     "fill-extrusion-multiple/interleaved-layers": {"max_diff_pixels": 36, "max_hyab_rmse": 0.01026},
     "fill-extrusion-multiple/multiple": {"max_diff_pixels": 36, "max_hyab_rmse": 0.01003},
-    "fill-extrusion-opacity/default": {"max_diff_pixels": 10, "max_hyab_rmse": 0.018606},
-    "fill-extrusion-opacity/literal": {"max_diff_pixels": 30, "max_hyab_rmse": 0.019875},
-    "fill-extrusion-opacity/property-function": {"max_diff_pixels": 5, "max_hyab_rmse": 0.006005},
+    "fill-extrusion-opacity/default": {"max_diff_pixels": 10, "max_hyab_rmse": 0.018642, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "fill-extrusion-opacity/literal": {"max_diff_pixels": 28, "max_hyab_rmse": 0.019901, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "fill-extrusion-opacity/property-function": {"max_diff_pixels": 5, "max_hyab_rmse": 0.005013},
     "fill-extrusion-opacity/property-function-pattern": {"max_diff_pixels": 5, "max_hyab_rmse": 0.006035},
     "fill-extrusion-pattern/@2x": {"max_diff_pixels": 33, "max_hyab_rmse": 0.00751},
     "fill-extrusion-pattern/global-state": {"max_diff_pixels": 172, "max_hyab_rmse": 0.01213},
     "fill-extrusion-rounded-corner-distance/clamped": {"max_diff_pixels": 46, "max_hyab_rmse": 0.011595},
-    "fill-extrusion-rounded-corner-distance/hole": {"max_diff_pixels": 32, "max_hyab_rmse": 0.009534},
+    "fill-extrusion-rounded-corner-distance/hole": {"max_diff_pixels": 33, "max_hyab_rmse": 0.011316, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "fill-extrusion-rounded-corner-distance/spikes": {"max_diff_pixels": 251, "max_hyab_rmse": 0.02587},
     "fill-extrusion-rounded-corner-distance/zero": {"max_diff_pixels": 26, "max_hyab_rmse": 0.007674},
-    "fill-extrusion-translate-anchor/map": {"max_diff_pixels": 6, "max_hyab_rmse": 0.00902},
-    "fill-extrusion-translate-anchor/viewport": {"max_diff_pixels": 6, "max_hyab_rmse": 0.00937},
+    "fill-extrusion-translate-anchor/map": {"max_diff_pixels": 6, "max_hyab_rmse": 0.009166, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "fill-extrusion-translate-anchor/viewport": {"max_diff_pixels": 6, "max_hyab_rmse": 0.009478, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "fill-extrusion-translate/function": {"max_diff_pixels": 16, "max_hyab_rmse": 0.009061},
-    "fill-extrusion-translate/literal": {"max_diff_pixels": 10, "max_hyab_rmse": 0.006208},
+    "fill-extrusion-translate/literal": {"max_diff_pixels": 10, "max_hyab_rmse": 0.006239, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "fill-extrusion-translate/literal-opacity": {"max_diff_pixels": 8},
     "filter/pitch": {"max_diff_pixels": 2, "max_hyab_rmse": 0.007095},
     "heatmap-radius/pitch30": {"max_hyab_rmse": 0.011866},
-    "line-layer-opacity/pitched": {"max_hyab_rmse": 0.010144},
-    "line-pitch/pitch15": {"max_diff_pixels": 1, "max_hyab_rmse": 0.009621},
-    "line-pitch/pitch30": {"max_diff_pixels": 9, "max_hyab_rmse": 0.02322},
-    "line-pitch/pitchAndBearing": {"max_diff_pixels": 9, "max_hyab_rmse": 0.0229},
+    "light/anchor/default": {"max_hyab_rmse": 0.038253, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/anchor/function": {"max_hyab_rmse": 0.033103, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/anchor/global-state": {"max_hyab_rmse": 0.033103, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/color/default": {"max_hyab_rmse": 0.038253, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/color/function": {"max_hyab_rmse": 0.023197, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/color/global-state": {"max_hyab_rmse": 0.030291, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/intensity/default": {"max_hyab_rmse": 0.038253, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/intensity/function": {"max_hyab_rmse": 0.013621, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/position/default": {"max_hyab_rmse": 0.038253, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/position/function": {"max_hyab_rmse": 0.026789, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "light/position/global-state": {"max_hyab_rmse": 0.026789, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "line-pattern/pitch": {"max_diff_pixels": 2},
+    "line-pitch/pitch15": {"max_diff_pixels": 1},
+    "line-pitch/pitch30": {"max_diff_pixels": 1},
     "projection/globe/circle-pitch-alignment/map-scale-map": {"max_diff_pixels": 2},
     "projection/globe/circle-pitch-alignment/map-scale-viewport": {"max_diff_pixels": 2, "max_hyab_rmse": 0.005862},
     "projection/globe/circle-pitch-alignment/viewport-scale-map": {"max_diff_pixels": 2},
@@ -333,24 +343,22 @@
     "projection/globe/collision-text-variable-anchor/pitched-and-rotated": {"max_diff_pixels": 64, "max_hyab_rmse": 0.009535},
     "projection/globe/fill-translate": {"max_diff_pixels": 37},
     "projection/globe/line-translate": {"max_diff_pixels": 37},
+    "projection/globe/pole-cap": {"max_hyab_rmse": 0.01603},
     "projection/globe/text-pitched-rotated": {"max_diff_pixels": 7, "max_hyab_rmse": 0.006707},
     "projection/globe/text-variable-anchor/pitched-and-rotated": {"max_diff_pixels": 64, "max_hyab_rmse": 0.009535},
+    "projection/perspective": {"max_hyab_rmse": 0.021747, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "regressions/mapbox-gl-js#3548": {"max_diff_pixels": 12, "max_hyab_rmse": 0.01551},
-    "regressions/maplibre-native#4851": {"max_diff_pixels": 9, "max_hyab_rmse": 0.012493},
+    "regressions/maplibre-native#4851": {"max_diff_pixels": 7, "max_hyab_rmse": 0.008767},
     "text-keep-upright/line-placement-true-pitched": {"max_hyab_rmse": 0.008937},
-    "text-pitch-alignment/auto-text-rotation-alignment-map": {"max_hyab_rmse": 0.008271},
-    "text-pitch-alignment/auto-text-rotation-alignment-viewport": {"max_hyab_rmse": 0.006739},
-    "text-pitch-alignment/auto-text-rotation-alignment-viewport-glyph": {"max_hyab_rmse": 0.006664},
-    "text-pitch-alignment/map-text-rotation-alignment-map": {"max_hyab_rmse": 0.008271},
-    "text-pitch-alignment/map-text-rotation-alignment-viewport": {"max_hyab_rmse": 0.008836},
-    "text-pitch-alignment/map-text-rotation-alignment-viewport-debug": {"max_diff_pixels": 31, "max_hyab_rmse": 0.009825},
-    "text-pitch-alignment/viewport-text-rotation-alignment-map": {"max_hyab_rmse": 0.0066},
-    "text-pitch-alignment/viewport-text-rotation-alignment-viewport": {"max_hyab_rmse": 0.006739},
-    "text-pitch-scaling/line-half": {"max_hyab_rmse": 0.007748},
+    "text-pitch-alignment/auto-text-rotation-alignment-map": {"max_hyab_rmse": 0.005417},
+    "text-pitch-alignment/map-text-rotation-alignment-map": {"max_hyab_rmse": 0.005417},
+    "text-pitch-alignment/map-text-rotation-alignment-viewport": {"max_hyab_rmse": 0.006296},
+    "text-pitch-alignment/map-text-rotation-alignment-viewport-debug": {"max_diff_pixels": 31, "max_hyab_rmse": 0.007635},
+    "text-pitch-scaling/line-half": {"max_hyab_rmse": 0.005402},
     "text-translate-anchor/rotation-alignment-map/pitch-alignment-map/text-translate-anchor-map": {"max_diff_pixels": 1},
     "text-translate-anchor/rotation-alignment-map/pitch-alignment-map/text-translate-anchor-viewport": {"max_diff_pixels": 1},
     "text-translate-anchor/rotation-alignment-viewport/pitch-alignment-map/text-translate-anchor-map": {"max_diff_pixels": 1},
-    "visibility/fill-extrusion/visible": {"max_diff_pixels": 13, "max_hyab_rmse": 0.009458}
+    "visibility/fill-extrusion/visible": {"max_diff_pixels": 13, "max_hyab_rmse": 0.009462, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."}
   },
   "known_failures": {
     "background-pattern/pitch": {
@@ -401,11 +409,11 @@
     "fill-extrusion-color/no-alpha-no-multiply": {
       "max_diff_pixels": 38584,
       "max_hyab_rmse": 0.163375,
-      "reason": "Buildings are lighter than upstream. Check how the alpha of fill-extrusion-color is applied."
+      "reason": "The specification ignores the alpha of fill-extrusion-color. GL JS darkens the building by it before the light. We draw the specified color (ADR 0002)."
     },
     "fill-extrusion-opacity/function": {
-      "max_diff_pixels": 49,
-      "max_hyab_rmse": 0.022089,
+      "max_diff_pixels": 47,
+      "max_hyab_rmse": 0.0221,
       "reason": "The edges of the tilted fill below the buildings differ."
     },
     "fill-extrusion-rounded-corner-distance/grid-snapping": {
@@ -414,14 +422,14 @@
       "reason": "One wall edge is off by about a pixel. Upstream snaps rounded corners to the tile grid."
     },
     "fill-extrusion-rounded-corner-distance/smooth-shading": {
-      "max_diff_pixels": 7534,
-      "max_hyab_rmse": 0.012321,
+      "max_diff_pixels": 4706,
+      "max_hyab_rmse": 0.011128,
       "reason": "CPU walls have one normal per face. Upstream shades rounded corners smoothly."
     },
     "fill-extrusion-vertical-gradient/east-wall": {
-      "max_diff_pixels": 516,
-      "max_hyab_rmse": 0.055677,
-      "reason": "The CPU leaves the vertical gradient out of walls that run north."
+      "max_diff_pixels": 2,
+      "max_hyab_rmse": 0.009314,
+      "reason": "Two pixels on the edges of the building differ."
     },
     "fill-layer-opacity/pitched": {
       "max_diff_pixels": 32,
@@ -463,11 +471,6 @@
       "max_hyab_rmse": 0.022881,
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
     },
-    "icon-offset/pitched-offset": {
-      "max_diff_pixels": 1347,
-      "max_hyab_rmse": 0.05307,
-      "reason": "The dashes of the tilted lines differ. The icons match."
-    },
     "icon-pitch-alignment/viewport-rotation-alignment-map": {
       "max_diff_pixels": 3,
       "max_hyab_rmse": 0.009831,
@@ -492,11 +495,6 @@
       "max_diff_pixels": 624,
       "max_hyab_rmse": 0.145556,
       "reason": "Complex-script layout and local glyph availability."
-    },
-    "light/intensity/global-state": {
-      "max_diff_pixels": 432,
-      "max_hyab_rmse": 0.050324,
-      "reason": "The building is lighter than upstream. Check the vertical gradient of the walls."
     },
     "line-gradient-dasharray/color-interpolation-hcl-lab": {
       "max_diff_pixels": 104188,
@@ -538,19 +536,14 @@
       "max_hyab_rmse": 0.07168,
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
     },
-    "line-pattern/pitch": {
-      "max_diff_pixels": 2432,
-      "max_hyab_rmse": 0.029951,
-      "reason": "The pattern has shifted along some of the tilted lines."
-    },
     "mlt/render-layers/render-building-extrusion": {
-      "max_diff_pixels": 391,
-      "max_hyab_rmse": 0.034433,
+      "max_diff_pixels": 395,
+      "max_hyab_rmse": 0.034485,
       "reason": "Buildings at the far edge of the view differ."
     },
     "mlt/render-layers/render-building-extrusion-untessellated": {
-      "max_diff_pixels": 391,
-      "max_hyab_rmse": 0.03444,
+      "max_diff_pixels": 395,
+      "max_hyab_rmse": 0.034492,
       "reason": "Buildings at the far edge of the view differ."
     },
     "projection/globe/antimeridian-overdraw/line-gradient-dasharray": {
@@ -603,11 +596,6 @@
       "max_hyab_rmse": 0.035503,
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
     },
-    "projection/globe/pole-cap": {
-      "max_diff_pixels": 951,
-      "max_hyab_rmse": 0.046305,
-      "reason": "The background shows through thin gaps in the fill around the pole."
-    },
     "projection/globe/text-variable-anchor/pitched": {
       "max_diff_pixels": 109,
       "max_hyab_rmse": 0.01074,
@@ -616,7 +604,7 @@
     "projection/globe/vertical-perspective-circle-translate/around-the-world": {
       "max_diff_pixels": 2208,
       "max_hyab_rmse": 0.130032,
-      "reason": "Circles are about twice as large as upstream. Check their scale on a tilted vertical-perspective globe."
+      "reason": "GL JS halves circles on a globe with each zoom level past that of their tile, so they are half the specified size. We draw the specified size (ADR 0002)."
     },
     "raster-anisotropic-filtering/pitch-45": {
       "max_diff_pixels": 985,
@@ -677,16 +665,6 @@
       "max_diff_pixels": 40,
       "max_hyab_rmse": 0.016507,
       "reason": "Antialiased edges of the tilted line differ."
-    },
-    "text-pitch-alignment/viewport-overzoomed": {
-      "max_diff_pixels": 1100,
-      "max_hyab_rmse": 0.042662,
-      "reason": "Line labels near the camera are missing on overzoomed tiles."
-    },
-    "text-pitch-alignment/viewport-overzoomed-single-glyph": {
-      "max_diff_pixels": 152,
-      "max_hyab_rmse": 0.022854,
-      "reason": "The edges of single glyphs differ."
     },
     "text-pitch-alignment/viewport-text-depthtest": {
       "max_diff_pixels": 41,

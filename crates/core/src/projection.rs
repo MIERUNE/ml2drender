@@ -307,6 +307,18 @@ impl Projection {
         if w > 1e-12 { g.dist / w } else { 1.0 }
     }
 
+    /// Whether a point is too close to a tilted camera to show, or behind it.
+    pub(crate) fn behind_camera(&self, lng: f64, lat: f64) -> bool {
+        let Method::Globe(g) = &self.0 else { return false };
+        if g.tilt.is_none() {
+            return false;
+        }
+        let (lam, phi) = (g.lam(lng), lat.to_radians());
+        let w = |part: f64, w: f64| if part == 0.0 { 0.0 } else { part * w };
+        let flat = w(1.0 - g.globeness, g.flat_camera(g.flat(lam, phi)).1);
+        flat + w(g.globeness, g.forward_vp(lam, phi).1) <= g.least_w()
+    }
+
     /// Project a map-aligned symbol corner and keep the camera distance divided by clip w.
     pub(crate) fn globe_symbol_vertex(&self, lng: f64, y: f64, cache: &LatitudeCache) -> ([f64; 2], f64) {
         if let Method::Globe(g) = &self.0
@@ -433,11 +445,36 @@ impl Projection {
         })
     }
 
+    /// `globe_rotate_clip_limits` of Mercator `p` (world = 1) on a flat map, without its trigonometry.
+    pub(crate) fn flat_clip(&self, [x, y]: [f64; 2]) -> Option<([f64; 3], [f64; 2])> {
+        let Method::Globe(g) = &self.0 else { return None };
+        if g.globeness != 0.0 || g.tilt.is_none() {
+            return None;
+        }
+        let east = (x - 0.5 - g.lon_0 / 360.0) * g.world_size;
+        let ([x, y], w) = g.flat_camera([east, (g.center_my - y.clamp(0.0, 1.0)) * g.world_size]);
+        Some(([x * g.dist, y * g.dist, w], [1.0, (w - g.least_w()) / g.dist]))
+    }
+
     /// For a `Globe` projection: rotate the surface unit vector at `(lng, lat)` along its local
     /// east/south tangent frame by angles `(ax, ay)` (radians, matching GL JS `globeRotateVector`)
     /// and return `([x_clip, y_clip, w_clip], clip_dist)` where `[x_clip / w_clip, y_clip / w_clip]`
     /// is CRS CSS pixels and `clip_dist >= 0.0` is in front of the globe horizon.
     pub(crate) fn globe_rotate_clip(&self, lng: f64, lat: f64, ax: f64, ay: f64) -> Option<([f64; 3], f64)> {
+        let (clip, [horizon, ahead]) = self.globe_rotate_clip_limits(lng, lat, ax, ay)?;
+        // Nothing next to a tilted camera or behind it shows either.
+        Some((clip, horizon.min(ahead)))
+    }
+
+    /// The same with the distance in front of the horizon and in front of a tilted camera apart. Without a
+    /// tilt everything is in front of it.
+    pub(crate) fn globe_rotate_clip_limits(
+        &self,
+        lng: f64,
+        lat: f64,
+        ax: f64,
+        ay: f64,
+    ) -> Option<([f64; 3], [f64; 2])> {
         let Method::Globe(g) = &self.0 else { return None };
         let phi = lat.clamp(-90.0, 90.0).to_radians();
         let lam = g.lam(lng);
@@ -472,12 +509,10 @@ impl Projection {
         let zp = ny * g.sinph0 + nz * g.cosph0;
         let ([x, y], gw, facing) = g.camera([xp, yp], 1.0 - zp);
         let zp = if g.tilt.is_some() { facing } else { zp };
-        // Nothing next to a tilted camera or behind it shows either.
-        let ahead =
-            |w: f64, clip_d: f64| if g.tilt.is_some() { clip_d.min((w - g.least_w()) / g.dist) } else { clip_d };
+        let ahead = |w: f64| if g.tilt.is_some() { (w - g.least_w()) / g.dist } else { f64::MAX };
         let round = [x * g.dist, y * g.dist, gw];
         if g.globeness >= 0.9999 {
-            return Some((round, ahead(gw, zp - g.horizon_z)));
+            return Some((round, [zp - g.horizon_z, ahead(gw)]));
         }
         // The transition blends in the point at the same distance on the flat map, as `forward` does.
         let [x, y] = g.flat(lam, phi);
@@ -485,7 +520,7 @@ impl Projection {
         let flat = [x * g.dist, y * g.dist, w];
         let clip_d = if g.globeness > 0.2 { zp - g.horizon_z } else { 1.0 };
         let at: [f64; 3] = std::array::from_fn(|i| flat[i] + (round[i] - flat[i]) * g.globeness);
-        Some((at, ahead(at[2], clip_d)))
+        Some((at, [clip_d, ahead(at[2])]))
     }
 
     /// For a `Globe` projection: rotate the surface unit vector at `(lng, lat)` along its local

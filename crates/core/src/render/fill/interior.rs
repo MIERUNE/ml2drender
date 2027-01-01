@@ -542,18 +542,14 @@ pub(super) fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
     mut triangle: impl FnMut([[f64; 2]; 3], [[f32; 2]; 3]),
 ) {
     let (FillShape { polygon, points, .. }, canonical) = (*shape, tile.tf.tile.canonical);
-    let north = (canonical.y == 0 && f64::from(polygon.bounds[1]) <= 0.0).then(|| warp.north_pole()).flatten();
-    let south = (canonical.y == (1u32 << canonical.z) - 1 && f64::from(polygon.bounds[3]) >= EXTENT)
-        .then(|| warp.south_pole())
-        .flatten();
-    if north.is_none() && south.is_none() {
+    let north = canonical.y == 0 && f64::from(polygon.bounds[1]) <= 0.0 && warp.has_pole(1.0);
+    let south =
+        canonical.y == (1u32 << canonical.z) - 1 && f64::from(polygon.bounds[3]) >= EXTENT && warp.has_pole(-1.0);
+    if !north && !south {
         return;
     }
     let pattern = tile.pattern.as_ref().zip(pattern_size);
     let tile_tris = &triangles_buf[polygon.triangles.get().cloned().unwrap_or(0..0)];
-    // Triangles around a vertex share it, so project each vertex once.
-    scratch.pole_screen.clear();
-    scratch.pole_screen.resize(points.len(), None);
     // Only edges on the outline of the part beyond the tile edge: an inner edge is shared
     // by two triangles, and the triangles to the pole from both cover the same pixels
     // that the outline's cover (GL JS clips to the tile and extends only its edge).
@@ -562,10 +558,10 @@ pub(super) fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
         for i in 0..3 {
             let (ia, ib) = (t[i] as usize, t[(i + 1) % 3] as usize);
             let (a, b) = (points[ia], points[ib]);
-            if north.is_some() && a[1] <= 0.0 && b[1] <= 0.0 {
+            if north && a[1] <= 0.0 && b[1] <= 0.0 {
                 scratch.pole_edges.push((ia, ib, true));
             }
-            if south.is_some() && a[1] >= EXTENT && b[1] >= EXTENT {
+            if south && a[1] >= EXTENT && b[1] >= EXTENT {
                 scratch.pole_edges.push((ia, ib, false));
             }
         }
@@ -581,19 +577,22 @@ pub(super) fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
         }
         if j - i == 1 {
             let (ia, ib, is_north) = scratch.pole_edges[i];
-            if let Some(pole) = if is_north { north } else { south } {
-                let (a, b) = (points[ia], points[ib]);
-                let sa = *scratch.pole_screen[ia].get_or_insert_with(|| tile.to_screen(a));
-                let sb = *scratch.pole_screen[ib].get_or_insert_with(|| tile.to_screen(b));
-                if sa[0].is_finite() && sb[0].is_finite() {
-                    let p = [sa, sb, pole];
+            let (a, b) = (points[ia], points[ib]);
+            super::cap::triangles(
+                warp,
+                [a, b].map(|p| tile.to_mercator(p)),
+                if is_north { 1.0 } else { -1.0 },
+                |corners| {
                     let v = match pattern {
-                        Some((tp, sz)) => [tp.pos(sz, a, sa), tp.pos(sz, b, sb), tp.pos(sz, a, pole)],
+                        Some((tp, size)) => corners.map(|(p, along)| {
+                            let at = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * along);
+                            tp.pos(size, at, p)
+                        }),
                         None => [[0.0; 2]; 3],
                     };
-                    triangle(p, v);
-                }
-            }
+                    triangle(corners.map(|(p, _)| p), v);
+                },
+            );
         }
         i = j;
     }

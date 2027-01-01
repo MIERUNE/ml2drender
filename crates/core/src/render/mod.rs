@@ -42,6 +42,7 @@ mod rounded;
 #[cfg(simd)]
 mod simd;
 mod tile_warp;
+mod tilted;
 #[cfg(simd)]
 pub(crate) mod v128;
 #[cfg(simd)]

@@ -6924,11 +6924,10 @@ mod tests {
         assert!(blue(&picture) < blue(&draw(vec![low])));
         let red: std::collections::HashSet<_> =
             picture.as_chunks::<4>().0.iter().filter(|p| p[0] > 40 && p[1] < 40 && p[2] < 40).collect();
-        // The wall runs straight north, so it has one shade.
-        assert_eq!(red.len(), 2, "a wall and a roof");
+        assert!(red.len() > 10, "a wall that runs north gets darker towards the ground");
         let turned = render_geojson(blocks(vec![tall], json!({})), camera_view([0.0004, -0.0004], 0.0));
         let shades: std::collections::HashSet<_> = turned.as_chunks::<4>().0.iter().collect();
-        assert!(shades.len() > 10, "a wall gets darker towards the ground");
+        assert!(shades.len() > 10, "so does one that runs east");
     }
 
     fn tilted(style: &serde_json::Value, view: View, pitch: f64) -> Vec<u8> {
