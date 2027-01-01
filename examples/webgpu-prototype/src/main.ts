@@ -1,6 +1,6 @@
 // Drag any corner of the blue parcel.
 import { Core, loadCore } from './core.ts';
-import { Executor } from './executor.ts';
+import { Executor } from '../../../packages/ml2drender/src/webgpu/executor.ts';
 import { features, middle, MIDDLE, replace, style, toLngLat, view } from './scene.ts';
 
 const canvas = document.querySelector('canvas')!;

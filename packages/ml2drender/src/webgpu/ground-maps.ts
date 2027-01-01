@@ -34,12 +34,16 @@ export class GroundMaps {
   readonly views: GPUTextureView[];
   bind!: GPUBindGroup;
   readonly #layout: GPUBindGroupLayout;
+  readonly width: number;
+  readonly height: number;
   #darkness: GPUTextureView[] = [];
   /** What they show, and the meshes of that. */
   draws?: readonly unknown[];
   meshes = new Set<number>();
 
-  constructor(device: GPUDevice, layout: GPUBindGroupLayout, count: number, readonly width: number, readonly height: number) {
+  constructor(device: GPUDevice, layout: GPUBindGroupLayout, count: number, width: number, height: number) {
+    this.width = width;
+    this.height = height;
     this.#device = device;
     this.#layout = layout;
     const mipLevelCount = Math.min(LEVELS, 1 + Math.floor(Math.log2(Math.max(width, height))));

@@ -166,6 +166,9 @@ overrides:
   typedoc>minimatch: ^11.0.25
   miniflare>ws: ^8.23.4
 
+patchedDependencies:
+  typedoc@0.28.20: 8e1b0a6936b005f58f37a7aa455df0e83f1081c195c1e6dfc4fa3d97a0748322
+
 importers:
 
   .:
@@ -361,7 +364,7 @@ importers:
         version: 26.4.4
       typedoc:
         specifier: 0.28.20
-        version: 0.28.20(typescript@6.0.3)
+        version: 0.28.20(patch_hash=8e1b0a6936b005f58f37a7aa455df0e83f1081c195c1e6dfc4fa3d97a0748322)(typescript@6.0.3)
       typescript:
         specifier: 6.0.3
         version: 6.0.3
@@ -3340,7 +3343,7 @@ snapshots:
   tslib@2.9.1:
     optional: true
 
-  typedoc@0.28.20(typescript@6.0.3):
+  typedoc@0.28.20(patch_hash=8e1b0a6936b005f58f37a7aa455df0e83f1081c195c1e6dfc4fa3d97a0748322)(typescript@6.0.3):
     dependencies:
       '@gerrit0/mini-shiki': 3.23.0
       lunr: 2.3.9

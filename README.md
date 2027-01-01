@@ -1,6 +1,6 @@
 # ml2drender
 
-**ml2drender is a 2D map renderer for MapLibre styles.** It generates independent still images and supports [declarative interactive maps](#declarative-map-sessions) in JavaScript. The default renderer is pure Rust software that runs without a GPU. An experimental [WebGPU prototype](https://github.com/MIERUNE/ml2drender/blob/main/examples/webgpu-prototype/README.md) for interactive maps is outside the public API.
+**ml2drender is a 2D map renderer for MapLibre styles.** It generates independent still images and supports [declarative interactive maps](#declarative-map-sessions) in JavaScript. The default renderer is pure Rust software that runs without a GPU. Interactive maps in browsers can [draw with WebGPU](#draw-with-webgpu) as an experimental option.
 
 ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Deno and Node.js. Node-API, Python and Swift (iOS, macOS) bindings are also included.
 
@@ -451,6 +451,21 @@ start, `onError` receives the error.
 If your framework owns the camera, use `createBrowserSession` with `attachMapCanvas` instead. In a worker,
 `session.presented` gives coordinates at once and feature queries as promises, so `await` the queries in either case.
 `createMapSession` always draws on the calling thread.
+
+#### Draw with WebGPU
+
+Pass `renderer: 'webgpu'` to draw a flat map with the GPU. The option is experimental, and `'cpu'` stays the default.
+
+```ts
+const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12, renderer: 'webgpu' });
+map.session.presented.subscribe(frame => console.log(frame?.renderer, frame?.fallback));
+```
+
+Edits, feature queries, `crs` and the other options work as on the CPU. The pictures agree except for small rounding differences at edges. Pans, zooms and edits of detailed maps on large screens [take less time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/browser-map-webgpu.md), while a map uses more memory and its first frame comes about 0.1 seconds later. The browser downloads a larger Wasm module (2.4 MB instead of 1.9 MB compressed) and no other module. Maps on the CPU do not load any of it.
+
+The CPU draws a frame that WebGPU cannot: in a browser without WebGPU, while a lost GPU device is replaced, for a globe, and for a style with `terrain`. `fallback` of the presented map then gives the reason. Buildings (`fill-extrusion`) appear with this module, although the standard one skips them.
+
+A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draws it. Reading `image` or calling `readImage()` copies the picture back from the GPU, which is slow, and works until a newer frame is presented. To supply the module yourself, pass `@ml2drender/wasm/webgpu.wasm` as `wasm`.
 
 #### Clicks, hover and camera moves
 

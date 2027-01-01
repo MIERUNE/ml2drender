@@ -23,7 +23,7 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 | --- | --- | --- | --- | --- |
 | `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof profiles and shading can differ between orthographic CPU and pitched GPU views. |
 | Frame layer dispatch and hit wiring | Medium | [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) | `gpu.rs` (`build_gpu_frame`) | New layer types, compositing rules, or query hooks can be added to one loop and missed in the other. |
-| Fragment/vertex shading math in WGSL | Structural | `render/line/`, `render/raster_layer/`, `render/dem/`, `symbol/draw/sdf.rs` | `examples/webgpu-prototype/src/executor.ts`, `pictures.ts` | Unavoidable across Rust and WGSL; needs parity tests rather than shared source. |
+| Fragment/vertex shading math in WGSL | Structural | `render/line/`, `render/raster_layer/`, `render/dem/`, `symbol/draw/sdf.rs` | `packages/ml2drender/src/webgpu/executor.ts`, `pictures.ts` | Unavoidable across Rust and WGSL; needs parity tests rather than shared source. |
 
 ### 1. `fill-extrusion` roofs, lighting, and property evaluation
 
@@ -58,7 +58,7 @@ The `fill`, `line` and `circle` modules each expose `draw` for CPU rendering, `q
 
 ### 5. WGSL shaders vs CPU rasterizers
 
-`examples/webgpu-prototype/src/executor.ts` and `pictures.ts` re-implement CPU shading formulas in WGSL: 1 px outline pixel selection (`line_solid`), line gap/blur/dash coverage, circle smoothstep, SDF halo/gamma, all five hillshade methods, color-relief stop binary search, raster brightness/contrast/saturation/hue-rotate, and heatmap kernels. Because Rust and WGSL cannot share source directly, treat these as guarded by automated CPU-vs-GPU image and picking parity tests rather than attempting shader code generation.
+`packages/ml2drender/src/webgpu/executor.ts` and `pictures.ts` re-implement CPU shading formulas in WGSL: 1 px outline pixel selection (`line_solid`), line gap/blur/dash coverage, circle smoothstep, SDF halo/gamma, all five hillshade methods, color-relief stop binary search, raster brightness/contrast/saturation/hue-rotate, and heatmap kernels. Because Rust and WGSL cannot share source directly, treat these as guarded by automated CPU-vs-GPU image and picking parity tests rather than attempting shader code generation.
 
 ## Browser coverage
 

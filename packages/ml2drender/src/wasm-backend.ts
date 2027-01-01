@@ -1,3 +1,4 @@
+import type { GpuPainter } from './gpu-painter.ts';
 import {
   type Backend, type CameraMath, type CoreBox, type CoreState, type CoreView,
   type FeatureIndex, type FrameOptions, type ImageFormat, pixelSize, type RenderResult, type ScreenCamera, interruptedFrame,
@@ -34,7 +35,9 @@ function encodePixels(w: WasmExports, ptr: number, len: number, width: number, h
   return w.encode_jpeg(ptr, len, width, height, format.jpeg);
 }
 
-type Finish = (handle: number, oldest: number) => number;
+/** Returns the status of a draw, or `painted` if its picture is not in the output. */
+type Finish = (handle: number, oldest: number, core: object) => number | typeof painted;
+const painted = Symbol('painted');
 
 /** What a backend is created with. None of it changes afterwards. */
 export interface BackendSettings {
@@ -61,6 +64,8 @@ export interface BackendSettings {
   retryPolicy: RetryPolicy;
   /** Set for a session. A failed download then neither asks for a redraw nor fails one. */
   onArrival?: () => void;
+  /** Draws with WebGPU if it can, or says why not. */
+  painter?: GpuPainter | string;
 }
 
 /** The core in WASM, with resources fetched once for overlapping renders. */
@@ -135,12 +140,18 @@ export class WasmBackend implements Backend {
 
   async render(view: CoreView | CoreBox, state?: CoreState, signal?: AbortSignal, frame?: FrameOptions, format?: ImageFormat): Promise<RenderResult> {
     const nowMs = frame?.nowMs;
-    if (frame?.panOrigin && this.wasm.renderer_screen_center && this.wasm.renderer_set_pixel_pan && !('projjson' in view)) {
+    const { painter } = this.settings;
+    const gpu = !format && !view.tiled && typeof painter === 'object' ? painter : undefined;
+    let fallback = typeof painter === 'string' ? painter : painter && frame?.software;
+    let bitmap: ImageBitmap | undefined;
+    // A GPU draws the exact center as fast as a center on whole pixels.
+    if ((!gpu || fallback) && frame?.panOrigin && this.wasm.renderer_screen_center && this.wasm.renderer_set_pixel_pan && !('projjson' in view)) {
       view = panView(view, frame.panOrigin);
     }
     let attributions: RenderResult['attributions'] = [];
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;
+    const { wasm, coordinates, settings: { queryable } } = this;
     let fading = false;
     let loading = false;
     const bytes = await this.run(
@@ -152,7 +163,7 @@ export class WasmBackend implements Backend {
         loading = isLoading;
         this.isLoading = isLoading;
       },
-      (handle, oldest) => {
+      (handle, oldest, core) => {
         // Read metadata before render replaces the shared output buffer with RGBA.
         if (!format && this.wasm.renderer_attributions) {
           const len = this.wasm.renderer_attributions(handle);
@@ -160,6 +171,20 @@ export class WasmBackend implements Backend {
         }
         const { onInvalidate, fadeDuration } = this.settings;
         let result: number;
+        if (gpu && !fallback) {
+          const { width, height } = pixelSize(view);
+          const picture = gpu.paint(core, width, height, () => this.wasm.renderer_gpu_reset!(handle), () => {
+            check(this.wasm, this.wasm.renderer_gpu_frame_ms!(handle, 0, oldest, nowMs ?? performance.now(), fadeDuration));
+            return gpuFrameOutput(this.wasm);
+          });
+          if ('bitmap' in picture) {
+            ({ bitmap, pending: fading } = picture);
+            this.isFading = fading;
+            describe();
+            return painted;
+          }
+          fallback = picture.refused;
+        }
         if (view.tiled || (!onInvalidate && !fadeDuration && nowMs === undefined)) {
           result = this.wasm.renderer_render(handle, oldest);
         } else if (frame?.interrupt && onInvalidate && this.wasm.renderInterruptible) {
@@ -171,14 +196,17 @@ export class WasmBackend implements Backend {
         }
         fading = result === 2;
         this.isFading = fading;
-        if (result && frame) camera = 'projjson' in view
-          ? projectedCamera(view, this.coordinates) : screenCamera(this.wasm, handle, view);
-        if (result && this.settings.queryable) index = takeFeatureIndex(this.wasm, handle);
+        if (result) describe();
         return result;
+
+        function describe() {
+          if (frame) camera = 'projjson' in view ? projectedCamera(view, coordinates) : screenCamera(wasm, handle, view);
+          if (queryable) index = takeFeatureIndex(wasm, handle);
+        }
       },
       format,
     );
-    return { bytes, isLoading: loading, isFading: fading, camera, index, attributions };
+    return { bytes, isLoading: loading, isFading: fading, camera, index, attributions, bitmap, fallback };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -640,10 +668,12 @@ export class WasmBackend implements Backend {
       // Link successive outputs in actual draw order, even if a caller drops a frame.
       const previous = core.previousOutput;
       core.previousOutput = undefined;
-      check(w, finish(core.handle, oldest));
+      const status = finish(core.handle, oldest, core);
+      check(w, status);
       if (notify) {
         this.resources.markDrawn(core, ticket, this.isLoading);
       }
+      if (status === painted) return new Uint8Array();
       if (format) {
         // OUT owns the pixels. Reclaim tiles before allocating encoder scratch
         // space, but only if this is the last draw of a disposable renderer.

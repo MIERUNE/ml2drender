@@ -1,3 +1,4 @@
+import { FrameBitmaps, readBitmap } from './frame-bitmaps.ts';
 import {
   coreView, resourceBytes, type Attribution, type CameraState, type ScreenCamera, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
@@ -44,6 +45,10 @@ export interface WorkerPresentedMap {
   readonly attributions: readonly Attribution[];
   /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
   readonly isLoading: boolean;
+  /** What drew this frame. */
+  readonly renderer: 'cpu' | 'webgpu';
+  /** Why the CPU drew a frame of a session that asked for WebGPU. */
+  readonly fallback?: string;
   /** Degrees to CSS pixels from the top left. Offscreen points are valid. Hidden globe points return null.
    * Computed on the calling thread, so that markers can move in step with the frame. */
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
@@ -161,7 +166,10 @@ interface WireFrame {
   readonly view: Required<ReadonlyView>;
   readonly width: number;
   readonly height: number;
-  readonly data: Uint8ClampedArray<ArrayBuffer>;
+  /** The pixels, unless there is a `bitmap`. */
+  readonly data?: Uint8ClampedArray<ArrayBuffer>;
+  readonly bitmap?: ImageBitmap;
+  readonly fallback?: string;
   readonly attributions: readonly Attribution[];
   readonly isLoading: boolean;
   readonly isFading: boolean;
@@ -498,6 +506,7 @@ export function createWorkerSession(
   const loaders = new Map<number, AbortController>();
   const symbols = new Map<symbol, string>();
   const seqToToken = new Map<number, symbol>();
+  const bitmaps = new FrameBitmaps();
   const frames = new WeakMap<DisplayFrame, { revision: number; sequence: number; camera?: ScreenCamera }>();
 
   let nextId = 0;
@@ -649,7 +658,7 @@ export function createWorkerSession(
   }
 
   function makePresented(frame: DisplayFrame, camera?: ScreenCamera): WorkerPresentedMap {
-    const { revision, sequence, view, attributions, isLoading } = frame;
+    const { revision, sequence, view, attributions, isLoading, renderer, fallback } = frame;
     const knownCamera = () => {
       if (!camera) throw new Error('The worker did not send the camera of this frame');
       return camera;
@@ -665,6 +674,8 @@ export function createWorkerSession(
       view,
       attributions,
       isLoading,
+      renderer,
+      ...(fallback !== undefined && { fallback }),
       project: lngLat => knownCamera().project(...lngLat),
       unproject: point => knownCamera().unproject(...point),
       async queryRenderedFeatures(geometry, queryOptions) {
@@ -692,20 +703,23 @@ export function createWorkerSession(
 
   function materializeFrame(wire: WireFrame, camera?: ScreenCamera): MapFrame {
     if (wire.revision > latestRevision) latestRevision = wire.revision;
-    if (wire.update) {
+    const { bitmap, fallback, data } = wire;
+    if (bitmap) bitmaps.add(wire.sequence, bitmap);
+    if (wire.update && data) {
       const prevToken = wire.update.previousSequence !== undefined
         ? seqToToken.get(wire.update.previousSequence)
         : undefined;
-      const token = recordUpdate(wire.data.buffer, wire.update, prevToken);
+      const token = recordUpdate(data.buffer, wire.update, prevToken);
       seqToToken.set(wire.sequence, token);
       for (const seq of seqToToken.keys()) {
         if (seq < wire.sequence - 16) seqToToken.delete(seq);
       }
     }
+    let pixels = data;
     const image: RenderedImage = {
       width: wire.width,
       height: wire.height,
-      data: wire.data,
+      get data() { return pixels ??= readBitmap(bitmap!); },
       attributions: wire.attributions,
       isLoading: wire.isLoading,
       isFading: wire.isFading,
@@ -722,8 +736,14 @@ export function createWorkerSession(
       attributions: wire.attributions,
       isLoading: wire.isLoading,
       needsRedraw: wire.needsRedraw,
+      renderer: bitmap ? 'webgpu' : 'cpu',
+      ...(fallback !== undefined && { fallback }),
+      ...(bitmap && { bitmap }),
       image,
-      readImage: () => Promise.resolve(image),
+      readImage: async () => {
+        void image.data; // Read a bitmap while it is open.
+        return image;
+      },
     };
     frames.set(frame, { revision: wire.revision, sequence: wire.sequence, camera });
     return frame;
@@ -731,14 +751,14 @@ export function createWorkerSession(
 
   async function finishDraw(id: number, frame?: WireFrame) {
     const entry = pending.get(id);
-    if (!entry) return;
+    if (!entry) return frame?.bitmap?.close();
     try {
       const state = frame?.camera;
       let camera: ScreenCamera | undefined;
       if (state && 'projjson' in state) {
         // Keep the RPC pending during the first host load so disposal can cancel it.
         const w = await sharedWasm(wasm, wasmLimit(wasm));
-        if (!pending.has(id)) return;
+        if (!pending.has(id)) return frame?.bitmap?.close();
         camera = projectedCamera(state, wasmCoordinates(w));
       } else if (state) {
         camera = {
@@ -951,6 +971,7 @@ export function createWorkerSession(
         }
         if (disposed) return false;
         send({ type: 'present', sequence: meta.sequence });
+        bitmaps.closeBefore(meta.sequence);
         displayed = makePresented(frame, meta.camera);
         rememberPlane(displayed, meta.camera);
         canYield = true;
@@ -1017,6 +1038,7 @@ export function createWorkerSession(
     dispose() {
       if (disposed) return;
       disposed = true;
+      bitmaps.closeBefore(Infinity);
       try { send({ type: 'dispose' }); } catch { /* endpoint already closed */ }
       endpoint.removeEventListener('message', onMessage);
       endpoint.removeEventListener('error', onEndpointError);
@@ -1208,12 +1230,18 @@ export function serveWorkerSession(
               if (prev.revision < frame.revision) pendingFrames.delete(seq);
             }
             pendingFrames.set(frame.sequence, frame);
-            const rawData = frame.image.data;
-            const owned = rawData.byteOffset === 0 && rawData.byteLength === rawData.buffer.byteLength;
-            const data = transfer && !owned ? rawData.slice() : rawData;
+            const { bitmap, fallback } = frame;
             const transfers: Transferable[] = [];
-            if (transfer) transfers.push(data.buffer);
-            const hint = getFrameUpdate(frame.image);
+            let data: WireFrame['data'];
+            if (bitmap) {
+              if (transfer) transfers.push(bitmap);
+            } else {
+              const rawData = frame.image.data;
+              const owned = rawData.byteOffset === 0 && rawData.byteLength === rawData.buffer.byteLength;
+              data = transfer && !owned ? rawData.slice() : rawData;
+              if (transfer) transfers.push(data.buffer);
+            }
+            const hint = bitmap ? undefined : getFrameUpdate(frame.image);
             let update: WireUpdate | undefined;
             if (hint) {
               tokenToSeq.set(hint.token, frame.sequence);
@@ -1239,6 +1267,8 @@ export function serveWorkerSession(
               width: frame.width,
               height: frame.height,
               data,
+              bitmap,
+              fallback,
               attributions: frame.attributions,
               isLoading: frame.isLoading,
               isFading: frame.image.isFading,

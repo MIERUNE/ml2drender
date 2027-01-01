@@ -7,7 +7,8 @@ import type { OverlayCollector } from './collector.ts';
 import { defaultLang } from './ideographs.ts';
 import { createMapSession, type GlyphLoader, type SessionOptions } from './index.ts';
 import { BROWSER_MEMORY_LIMIT, supportsMemoryLimit } from './wasm-memory.ts';
-import type { WorkerReady, WorkerStart } from './map-worker.ts';
+import { openPainter, type PainterOption } from './gpu-painter.ts';
+import type { WorkerReady, WorkerStart } from './map-worker-start.ts';
 import { attachMapPicking, type MapPickingOptions, type MapPointerEvent } from './picking.ts';
 import type { MapSession, MapSnapshot, SubmitOutcome } from './session.ts';
 import { createWorkerSession, type WorkerMapSession } from './worker-session.ts';
@@ -209,6 +210,15 @@ export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer' | 'm
   /** Where the map is drawn. `'worker'` (default) starts a worker of its own and keeps the page responsive.
    * `'main'` draws on the calling thread, such as where workers are not allowed. Never chosen automatically. */
   execution?: 'worker' | 'main';
+  /**
+   * What draws the map. `'cpu'` (default) gives the same picture everywhere. `'webgpu'` draws flat maps with the
+   * GPU and downloads a larger Wasm module. Where it cannot, such as in a browser without WebGPU, after the device
+   * is lost, or for a globe, a style with terrain or an unsupported layer, the CPU draws the frame. Read `renderer`
+   * and `fallback` of the presented map to see which one did and why. With `'webgpu'`, `wasm` must be the module
+   * `@ml2drender/wasm/webgpu.wasm`. Buildings (`fill-extrusion`) show only with that module.
+   * @experimental
+   */
+  renderer?: 'cpu' | 'webgpu';
 };
 
 /**
@@ -216,16 +226,24 @@ export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer' | 'm
  * `loadResource` and `loadGlyphs` keep running on the calling thread. `cache.shared` requires `execution: 'main'`.
  * If the worker cannot start, `onError` receives the error and the session is disposed.
  */
-export function createBrowserSession({ execution = 'worker', ...options }: BrowserSessionOptions = {}): BrowserSession {
+export function createBrowserSession({ execution = 'worker', renderer = 'cpu', ...options }: BrowserSessionOptions = {}): BrowserSession {
+  if (renderer !== 'cpu' && renderer !== 'webgpu') throw new TypeError("renderer must be 'cpu' or 'webgpu'");
   if (options.memoryLimit === undefined && supportsMemoryLimit(options.wasm)) {
     options.memoryLimit = BROWSER_MEMORY_LIMIT;
   }
-  if (execution === 'main') return createMapSession(options);
+  if (execution === 'main') {
+    const gpu: PainterOption = renderer === 'webgpu' ? {
+      [openPainter]: async invalidate => (await import('./webgpu/painter.ts')).createPainter(invalidate, options.wasm),
+    } : {};
+    return createMapSession({ ...options, ...gpu });
+  }
   if (execution !== 'worker') throw new TypeError("execution must be 'worker' or 'main'");
   const { loadResource, loadGlyphs, onError, onResourceError, immutable, ...rest } = options;
   if (options.cache?.shared) throw new TypeError("cache.shared requires execution: 'main'");
-  // Bundlers look for exactly this expression. The package build renames the file to .js.
-  const worker = new Worker(new URL('./map-worker.ts', import.meta.url), { type: 'module' });
+  // Bundlers look for exactly these expressions. The package build renames the file to .js.
+  const worker = renderer === 'webgpu'
+    ? new Worker(new URL('./map-worker-webgpu.ts', import.meta.url), { type: 'module' })
+    : new Worker(new URL('./map-worker.ts', import.meta.url), { type: 'module' });
   const glyphs = loadGlyphs && serveGlyphs(loadGlyphs);
   // A worker cannot see the lang of the page.
   const start: WorkerStart = {

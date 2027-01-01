@@ -440,6 +440,8 @@ export interface FrameOptions {
   panOrigin?: ReadonlyView;
   /** Private to the worker proxy. A flag belongs to one refresh only. */
   interrupt?: Int32Array;
+  /** Why a session that asked for WebGPU draws this style on the CPU. */
+  software?: string;
 }
 
 export const interruptedFrame = Symbol('interrupted frame');
@@ -480,6 +482,10 @@ export interface RenderResult {
   bytes: Uint8Array<ArrayBuffer>;
   isLoading: boolean;
   isFading: boolean;
+  /** The picture in GPU memory. `bytes` is then empty. */
+  bitmap?: ImageBitmap;
+  /** Why WebGPU, although asked for, did not draw this frame. */
+  fallback?: string;
   camera?: ScreenCamera;
   index?: FeatureIndex;
 }

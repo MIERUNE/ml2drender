@@ -156,10 +156,16 @@ jobs:
       # The hillshade's four-lane libm against std's on wasm32 (a toolchain update may change them).
       - run: pnpm test:libm4
       - run: pnpm typecheck
-      # Exercise the optional executor separately from the package's production Wasm.
+      # Also the module that createBrowserMap loads with renderer: 'webgpu'.
       - run: pnpm --filter demo-webgpu-prototype build:wasm
       - run: node --test examples/webgpu-prototype/tests/terrain.test.ts
       - run: node --test examples/browser/tests/*.ts
+      # The runner has no GPU, and Chrome's software adapter gives empty pictures. The map has to show all the same.
+      # The webgpu job compares WebGPU with the CPU.
+      - name: Show a browser map where WebGPU may not work
+        run: node --test --test-name-pattern "whichever renderer" examples/webgpu-prototype/tests/browser-map.test.ts
+        env:
+          SOFTWARE_GPU: 1
       - name: Test on Node.js
         run: pnpm --filter @ml2drender/wasm test
       # In the runner's Chrome, drawing in a worker and on the page's thread.

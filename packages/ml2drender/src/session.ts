@@ -1,3 +1,4 @@
+import { FrameBitmaps, readBitmap } from './frame-bitmaps.ts';
 import {
   type Attribution, type Backend, type CoreState, type CoreView, type CoreBox, type Crs, type FeatureState, type ImageEncoder,
   type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type ScreenCamera, type StyleSpecification, type View,
@@ -95,13 +96,19 @@ export interface DisplayFrame {
   readonly isLoading: boolean;
   /** Whether animation needs a follow-up frame. */
   readonly needsRedraw: boolean;
+  /** What drew this frame. */
+  readonly renderer: 'cpu' | 'webgpu';
+  /** Why the CPU drew a frame of a session that asked for WebGPU. */
+  readonly fallback?: string;
+  /** The picture of a WebGPU frame, to draw on a canvas. It closes once a newer frame is presented. */
+  readonly bitmap?: ImageBitmap;
   /** Obtain this frame's RGBA image without presenting it. May share mutable pixels across calls. */
   readImage(): Promise<RenderedImage>;
 }
 
 /** Software frame with synchronous access to the same image returned by readImage(). */
 export interface MapFrame extends DisplayFrame {
-  /** The frame's RGBA image. */
+  /** The frame's RGBA image. Reading that of a WebGPU frame waits for the GPU and copies the picture. Draw `bitmap` instead. */
   readonly image: RenderedImage;
 }
 
@@ -115,6 +122,10 @@ export interface PresentedMap {
   readonly attributions: readonly Attribution[];
   /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
   readonly isLoading: boolean;
+  /** What drew this frame. */
+  readonly renderer: 'cpu' | 'webgpu';
+  /** Why the CPU drew a frame of a session that asked for WebGPU. */
+  readonly fallback?: string;
   /** Degrees to CSS pixels from the top left. Offscreen points are valid. Hidden globe points return null. */
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
@@ -446,13 +457,22 @@ function softwareFrame(backend: ImageEncoder, input: CoreView, drawn: CoreView, 
   const center = Object.freeze([lng, lat] as const);
   const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
   let image: RenderedImage | undefined;
-  const pixels = () => image ??= renderedImage(backend, drawn, result);
+  const { bitmap, fallback } = result;
+  const pixels = () => image ??= renderedImage(backend, drawn, bitmap ? { ...result, bytes: new Uint8Array(readBitmap(bitmap).buffer) } : result);
   return Object.freeze({
     revision, sequence, view, ...pixelSize(drawn), attributions: result.attributions,
     isLoading: result.isLoading, needsRedraw: result.isFading,
+    renderer: bitmap ? 'webgpu' : 'cpu', ...(fallback !== undefined && { fallback }), ...(bitmap && { bitmap }),
     get image() { return pixels(); },
     async readImage() { return pixels(); },
   });
+}
+
+/** What WebGPU would draw differently from the CPU, or with other coordinates than `project`. */
+function cpuOnly(style: StyleSpecification): string | undefined {
+  const { projection, terrain } = style;
+  if (projection && projection.type !== 'mercator') return 'WebGPU draws flat maps only';
+  if (terrain) return 'WebGPU draws maps without terrain only';
 }
 
 const cameras = new WeakMap<DisplayFrame, CameraState>();
@@ -463,9 +483,9 @@ export function frameCamera(frame: DisplayFrame): CameraState | undefined {
 }
 
 function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQuery): PresentedMap {
-  const { revision, sequence, view, attributions, isLoading } = frame;
+  const { revision, sequence, view, attributions, isLoading, renderer, fallback } = frame;
   return Object.freeze<PresentedMap>({
-    revision, sequence, view, attributions, isLoading,
+    revision, sequence, view, attributions, isLoading, renderer, ...(fallback !== undefined && { fallback }),
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
     queryRenderedFeatures: query?.query ?? disabled,
@@ -497,6 +517,7 @@ export function createSession(
   let presenting = false;
   let lastTime = -Infinity;
   const frames = new WeakMap<DisplayFrame, { camera: ScreenCamera; query?: FrameQuery }>();
+  const bitmaps = new FrameBitmaps();
   const pendingQueries = new Map<number, WeakRef<FrameQuery>>();
   let shownQuery: FrameQuery | undefined;
 
@@ -941,12 +962,13 @@ export function createSession(
       // Let the new draw join downloads before cancelling older draws.
       const target = active.box ? { ...active.box, pixelRatio: view.pixelRatio } : view;
       const drawing = backend.render(target, active.state, controller.signal, {
-        nowMs, panOrigin, interrupt: hints?.[interruptFlag],
+        nowMs, panOrigin, interrupt: hints?.[interruptFlag], software: cpuOnly(active.style),
       });
       if (active === current) abortSuperseded();
       const result = await drawing;
       if (active !== current) {
         result.index?.dispose();
+        result.bitmap?.close();
         return undefined;
       }
       if (!result.camera) {
@@ -962,6 +984,7 @@ export function createSession(
       }
       active.loading = result.isLoading;
       const frame = softwareFrame(backend, active.view, view, result, active.revision, ticket);
+      if (result.bitmap) bitmaps.add(ticket, result.bitmap);
       let query: FrameQuery | undefined;
       if (result.index) {
         if (displayed && ticket <= displayed.sequence) {
@@ -999,6 +1022,7 @@ export function createSession(
       if (disposed) return false;
       pendingQueries.delete(frame.sequence);
       retireBefore(frame.sequence);
+      bitmaps.closeBefore(frame.sequence);
       shownQuery?.dispose();
       shownQuery = captured.query;
       displayed = presentation(frame, captured.camera, shownQuery);
@@ -1046,6 +1070,7 @@ export function createSession(
       if (disposed) return;
       disposed = true;
       retireBefore(Infinity);
+      bitmaps.closeBefore(Infinity);
       shownQuery?.dispose();
       shownQuery = undefined;
       immutable = undefined;

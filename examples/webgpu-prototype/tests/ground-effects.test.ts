@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { SceneMSAA } from '../src/msaa.ts';
-import { GroundEffects } from '../src/ground-effects.ts';
+import { SceneMSAA } from '../../../packages/ml2drender/src/webgpu/msaa.ts';
+import { GroundEffects } from '../../../packages/ml2drender/src/webgpu/ground-effects.ts';
 
 function mockTextureUsage(t: TestContext) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'GPUTextureUsage');

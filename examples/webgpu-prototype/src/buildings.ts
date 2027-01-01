@@ -1,7 +1,7 @@
 // A synthetic district at the equator. Local drawing coordinates are CSS pixels at zoom 17.
 import { Core, loadCore } from './core.ts';
 import { terrainFromTiles } from './terrain.ts';
-import { Executor } from './executor.ts';
+import { Executor } from '../../../packages/ml2drender/src/webgpu/executor.ts';
 import { toLngLat, view } from './scene.ts';
 
 const canvas = document.querySelector('canvas')!;
