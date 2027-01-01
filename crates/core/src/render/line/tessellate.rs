@@ -124,6 +124,7 @@ pub(super) struct LineSlice<'a> {
     pub(super) linesofar_f64: &'a [f64],
     pub(super) line_starts: &'a [u32],
     pub(super) line_scales: &'a [f64],
+    pub(super) bounds: [i16; 4],
 }
 
 pub(super) fn path_ranges(starts: &[u32], len: usize) -> impl Iterator<Item = Range<usize>> + Clone + '_ {
@@ -196,6 +197,7 @@ impl Builder {
             linesofar_f64: &self.linesofar_f64,
             line_starts: &self.line_starts,
             line_scales: &self.line_scales,
+            bounds: [i16::MIN, i16::MIN, i16::MAX, i16::MAX],
         }
     }
 
