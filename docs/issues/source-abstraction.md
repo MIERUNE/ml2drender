@@ -18,12 +18,27 @@ The drawing code itself depends less on the quadtree than its input type suggest
 
 Two parts of the current code matter for hierarchical sources. A [`Resource`](../../crates/core/src/lib.rs) is identified only by its URL, and `provide` matches responses by URL, so two byte ranges of one file cannot be told apart. `Renderer::resolve` already draws the nearest loaded ancestor when a raster or sparse vector tile is confirmed missing, and previews can use resident ancestors while tiles load.
 
+### What makes the tile assumption harder to remove
+
+Checked at `d1d65741`. None of this blocks untiled input today, but each further optimization on top of it adds code to change later.
+
+| Area | Current unit | Direction that keeps the option open |
+| --- | --- | --- |
+| [WebGPU meshes](../../crates/core/src/gpu.rs) | The key is `(layer index, RenderTile)`. Retained meshes, patches and hits follow it. | Key new code by batch. A tile is one kind of batch. |
+| [Drawing input](../../crates/core/src/render/bucket.rs) | `TileFeatures` always carries a tile, a mask and an `mvt::Layer`. The extent of 8192 also appears in fill, line, symbol and projection code. | Pass the local transform and an optional mask separately from the tile address. |
+| [GeoJSON edits](../../crates/core/src/geojson.rs) | Large edited tiles keep row ordinals and are patched in place. | Describe the change by feature ID and revision, and let each consumer map it to its own storage. `FeatureSet` in the JavaScript package already edits by ID. |
+| Public results | The GPU frame format is private. Source queries return geometry cut and rounded by tiles. | Keep the frame format private until an untiled batch has passed through it. Document that applications look up the original geometry by ID. |
+
+The Sans-IO boundary, style evaluation and projection formulas do not depend on tiles. GPU positions are `f32` values relative to the tile, so an untiled batch with its own origin can use the same vertex format.
+
 ## Constraints on a batch
 
 1. **Dispatch once per batch.** A frame visits few batches per layer. Choose the format and coordinate space outside the feature loop, with no dynamic call per feature.
 2. **Leave `mvt::Layer` alone.** Do not copy decoded tiles into a general feature type. Keep compact integer geometry and shared attribute tables for MVT, and give external sources their own contiguous layout. Both can expose the same light row accessor to [style evaluation](../decisions/0003-style-evaluation-boundary.md).
 3. **Make masks and buckets optional.** Tiled sources need clip masks so that translucent fills and strokes do not blend twice at borders, and they cache buckets by tile. An untiled chunk has no mask and caches by revision.
 4. **Keep XYZ addressing in the XYZ source.** Each source can select data at the detail needed for a view. Its retrieval keys remain opaque to the drawing code.
+5. **Identify a batch without a tile.** A batch has an ID, a revision, an origin with a transform to its coordinate space, and an optional mask.
+6. **State the coordinate space.** Data in the CRS of the output should reach the screen without a round trip through longitude and latitude or Web Mercator. Datum transformation stays in the host. Input in another datum is converted before it reaches the renderer.
 
 ## Hierarchical sources
 
@@ -61,10 +76,26 @@ These experiments leave [3D rendering](rendering-backends.md) and the existing 2
 
 ## Traps to test
 
-- **Precision.** Tile coordinates stay exact in `f32` at high zoom. Longitude, latitude and projected meters do not. Subtract a batch or view origin in `f64` before producing `f32` values.
+- **Precision of a batch.** Tile coordinates stay exact in `f32` at high zoom. Longitude, latitude and projected meters do not. Subtract a batch or view origin in `f64` before producing `f32` values.
 - **Order and duplicates.** Chunks of an untiled source can overlap without clipping. Each feature must belong to one chunk, and batches must paint in a fixed order that does not depend on arrival.
-- **GeoJSON compatibility.** Styles that rely on `geojson-vt` simplification, buffers and clustering keep the internal tiles. Even with `tolerance: 0` that path rounds coordinates to an extent of 8192, so a precise editing path must be a separate, explicit choice.
+- **GeoJSON compatibility.** Styles that rely on `geojson-vt` simplification, buffers and clustering keep the internal tiles. Even with `tolerance: 0` that path rounds coordinates to an extent of 8192, so an exact path must be a separate, explicit choice. [A higher `maxzoom`](#precision-of-tiled-geojson) makes the rounding smaller.
 - **Queries after an update.** The frame on screen keeps the shapes and features it needs. Releasing or replacing the source must not change its answers.
+
+## Precision of tiled GeoJSON
+
+Display precision alone may not need an untiled path. `GeoJsonIndex` keeps the source coordinates as `f64` and rounds them when it cuts a tile. Above the source's `maxzoom` the renderer enlarges the rounded tile instead of cutting a finer one. The spacing of the grid is the width of a tile divided by 8192.
+
+| Source `maxzoom` | Grid spacing at the equator | At 35.7° north | CSS pixels at map zoom 22 |
+| ---: | ---: | ---: | ---: |
+| 18 (default) | 18.7 mm | 15.2 mm | 1 |
+| 22 | 1.2 mm | 0.9 mm | 1/16 |
+
+The values follow from the circumference of Web Mercator, 40,075,017 m. They are calculated, not measured. Two options need no new input type.
+
+- **Raise `maxzoom` on sources that are edited.** This works today. Measure tile cutting, edit time and memory on a large collection before changing a default, because more zoom levels then have their own tiles.
+- **Cut from the source coordinates at the zoom of the view.** This removes the limit for every GeoJSON source, but it departs from the zoom at which GL JS stops cutting tiles. Check styles that read `line-gradient`, dashes and labels across the change.
+
+Vector tiles cannot gain precision this way. Their coordinates were rounded when the tiles were made.
 
 ## Prototypes
 
@@ -78,7 +109,7 @@ Each candidate should fail in a way that tells us something.
 | Tile grid that is not a quadtree | Use scales that are not powers of two or a projected CRS. | Tile borders show seams, or buckets are not reused. |
 | Windowed raster | Split a reference image into windows with the neighboring samples the filter needs. | Resampling shows the storage boundaries. |
 
-Start with an untiled vector layer drawn between MVT layers in one renderer. Its purpose is to test coordinate precision, columnar input and draw order. Do not assume that it will speed up edits, which [spatial invalidation](spatial-invalidation.md) tracks for the existing path. Compare it with a full scan at the same precision, and compare the GeoJSON path separately with its own tiled reference.
+Start with an untiled vector layer drawn between MVT layers in one renderer. Use one batch of fills and lines on the WebGPU path, and carry an edit through upload, presentation and picking. Leave symbols out at first, since their layout and placement depend most on tiles. Do this before connecting the WebGPU prototype to `MapSession`, which would carry the tile keys into the session. The prototype tests coordinate precision, columnar input and draw order. Do not assume that it will speed up edits, which [spatial invalidation](spatial-invalidation.md) tracks for the existing path. Compare it with a full scan at the same precision, and compare the GeoJSON path separately with its own tiled reference.
 
 Then feed the same ordered batch to Wasm and to a native host. Try contiguous coordinates with offsets for parts and features, stable IDs, and attribute columns that distinguish missing values from nulls. Validate lengths and offsets once per batch. Compare an edit of one feature, keyed by ID and base revision, with replacing the whole batch. A patch against the wrong revision should trigger resynchronization. Connections, byte ranges, cancellation and scheduling stay in the host.
 

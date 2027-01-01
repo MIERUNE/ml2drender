@@ -237,6 +237,16 @@ impl<'a> Shared<'a> {
         at as f32
     }
 
+    /// Whether the frame needs more room in the sheet than a channel can tell.
+    pub(crate) fn is_full(&self) -> bool {
+        self.full.get()
+    }
+
+    /// Differs if the sheet or a name got another image, so that places from before may be wrong.
+    pub(crate) fn places(&self, ctx: &Ctx) -> [u64; 2] {
+        [self.sheet.borrow().generation, self.images(ctx)]
+    }
+
     /// `Channel::Image`, if the opacity is not below `least`.
     pub(crate) fn image(&self, ctx: &Ctx, name: &Value, opacity: f64, least: f64) -> Shade {
         let image = pattern::image_name(name).and_then(|name| ctx.images.get(name));

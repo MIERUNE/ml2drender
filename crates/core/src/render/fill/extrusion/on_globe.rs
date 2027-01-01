@@ -60,7 +60,7 @@ pub(crate) fn globe_extrusions(
     }
     for tf in tiles {
         let flat = fill_bucket_for_tile(layer, ctx, tf, None);
-        let styles = Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group));
+        let styles = Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group, None));
         let rounded =
             rounding.filter(|_| styles.flat > 0).map(|radius| fill_bucket_for_tile(layer, ctx, tf, Some(radius)));
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
@@ -76,7 +76,9 @@ pub(crate) fn globe_extrusions(
         let mut overflow = false;
         let sun = raster.as_ref().map(|r| globe.in_tile(&tf.tile, r.light.direction()));
         let mut records = index.is_some().then(Vec::new);
-        for Style { group, height, base, opacity, wall, roof, shape, direction, rise } in styles.rows.iter().copied() {
+        for Style { group, height, base, opacity, wall, roof, shape, direction, rise, .. } in
+            styles.rows.iter().copied()
+        {
             let bucket = if shape == RoofShape::Flat { rounded.as_ref().unwrap_or(&flat) } else { &flat };
             let polys = &bucket.groups[group].1;
             let start = picks.len();

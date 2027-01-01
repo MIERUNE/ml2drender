@@ -265,6 +265,11 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
         self.projection.transform.world_to_screen((self.to_world)(p))
     }
 
+    /// The position in a world of size 1.
+    pub(super) fn to_mercator(&self, p: [f64; 2]) -> [f64; 2] {
+        (self.to_world)(p).map(|v| v / self.projection.transform.world_size)
+    }
+
     /// Reserve whole polygons in bucket order. Both passes skip culled polygons,
     /// so the outline pass can consume this prefix until it runs out of vertices.
     /// Small clips rarely visit enough polygons to justify a tile-sized allocation.

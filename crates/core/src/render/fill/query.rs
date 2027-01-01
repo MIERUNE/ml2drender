@@ -37,10 +37,11 @@ pub(in crate::render) fn query(
         index.begin_tile(tf.mask);
         let (y, last) = (tf.tile.canonical.y, (1u32 << tf.tile.canonical.z) - 1);
         type Beyond = fn(f64) -> bool;
-        let poles: [(Option<[f64; 2]>, Beyond); 2] = [
-            (globe.filter(|_| y == 0).and_then(|warp| warp.north_pole()), |y| y <= 0.),
-            (globe.filter(|_| y == last).and_then(|warp| warp.south_pole()), |y| y >= EXTENT),
-        ];
+        let poles: [(bool, f64, Beyond); 2] = [(y == 0, 1.0, |y| y <= 0.), (y == last, -1.0, |y| y >= EXTENT)];
+        let poles = poles.map(|(at_edge, side, beyond)| {
+            let warp = globe.filter(|warp| at_edge && warp.has_pole(side))?;
+            Some((warp, side, beyond))
+        });
         let tr = ctx.translate(layer, "fill", &tf.tile);
         let world = ctx.tile_to_world(&tf.tile);
         let to_world = move |p| {
@@ -71,14 +72,16 @@ pub(in crate::render) fn query(
                 screen.clear();
                 extend_screen(&mut screen, ctx.transform, points, &to_world, to_screen);
                 // A polygon at the end of the world goes on to the pole.
-                for (pole, beyond) in poles.iter().filter_map(|(pole, beyond)| Some(((*pole)?, beyond))) {
+                for &(warp, side, beyond) in poles.iter().flatten() {
                     let mut start = 0;
                     for &len in ring_lens {
                         for i in start..(start + len).saturating_sub(1) {
-                            let corners = [screen[i], screen[i + 1], pole];
-                            if beyond(points[i][1]) && beyond(points[i + 1][1]) {
-                                // Without an end behind the horizon, which is not finite.
-                                index.fill_triangle(corners);
+                            let edge = [points[i], points[i + 1]];
+                            if edge[0] != edge[1] && edge.iter().all(|p| beyond(p[1])) {
+                                let world = edge.map(|p| to_world(p).map(|v| v / ctx.transform.world_size));
+                                cap::triangles(warp, world, side, |corners| {
+                                    index.fill_triangle(corners.map(|(p, _)| p));
+                                });
                             }
                         }
                         start += len;

@@ -113,7 +113,7 @@ The two triangles in each cell and the elevation sampler share the same diagonal
 
 ### Ground fills and roads
 
-For scenes with a height grid, use a solid background first, then ground layers (`fill`, `line`, `raster`, `hillshade`, `color-relief` and `heatmap`), then `fill-extrusion` layers. Check `executor.skipped` for unsupported combinations after presentation.
+For scenes with a height grid, use ground layers (`background`, `fill`, `line`, `raster`, `hillshade`, `color-relief` and `heatmap`) first, then `fill-extrusion` layers. Check `executor.skipped` for unsupported combinations after presentation.
 
 Labels, icons and circles stand on the terrain and face the viewer, unless `text-pitch-alignment`, `icon-pitch-alignment` or `circle-pitch-alignment` is `map`. They are as large as the distance to their point makes them, as on [a tilted flat map](#tilted-flat-map), and draw in the order of the style, also over buildings. What lies on the ground stays below them all, wherever its layer is, and hits list it last. A mark hides as a whole when the ground covers the place 3 CSS pixels above its point. A hidden label leaves its room to others and fades like any label that finds no place, and hits leave hidden marks out. Buildings hide marks [only if asked](#labels-and-circles-behind-buildings), which is the same without terrain.
 
@@ -172,7 +172,7 @@ Projected viewports accept GeoJSON lines with `heightMode` set to `absolute` or 
 
 The ground picture covers the tilted plane. Steep slopes can expose untextured ground at the edges, and triangles crossing a projection boundary can leave gaps. Circles and labels lie on the ground picture. Projected extrusion layers with patterns, cast shadows or ground ambient occlusion are reported in `skipped`. Wall shading and vertical gradients are evaluated per vertex.
 
-A host-supplied terrain grid uses longitude and latitude bounds for every projection. The same Wasm instance can also render orthographic extrusions on the CPU on flat Mercator maps and tiles. Extrusion patterns are unsupported. Heights and bases below zero clamp to ground level. A Mercator viewport stores building vertices and ground effects in units of their tile, with heights in meters. The shader moves, scales and rotates both, casts the shadows and applies perspective to buildings. No vertex depends on the camera, so a pan, a zoom, a tilt or a turn reuses the buffers. Viewport-anchored light changes the lighting uniforms on a turn. Orthographic tile output still uses CPU-projected roofs.
+A host-supplied terrain grid uses longitude and latitude bounds for every projection. The same Wasm instance can also render orthographic extrusions on the CPU on flat Mercator maps and tiles. Heights and bases below zero clamp to ground level. A Mercator viewport stores building vertices and ground effects in units of their tile, with heights in meters. The shader moves, scales and rotates both, casts the shadows and applies perspective to buildings. No vertex depends on the camera, so a pan, a zoom, a tilt or a turn reuses the buffers. Viewport-anchored light changes the lighting uniforms on a turn. Orthographic tile output still uses CPU-projected roofs.
 
 In a Mercator viewport, each visible building layer retains one mesh per tile. A pan uploads newly visible tiles and [reuses evaluated styles](../../docs/measurements/building-styles.md) when the tile revision, camera scale, bearing and tracked state are unchanged. Zooming can change the source tiles or the evaluated paint. With the same zoom and feature-only inputs, a local GeoJSON edit uses the bucket change log to evaluate only the affected groups. Changes to feature state or global state and active paint transitions can require a full evaluation. Rounded and plain footprints track edits independently.
 
@@ -435,7 +435,7 @@ Circles are points in tile units, 12 bytes each, with a slot for each feature. T
 
 Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another. Each visible point then supplies one 32-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
-Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Extrusion patterns and collision boxes remain unsupported. Terrain requires the layer order described above, and is left out on a globe that is seen from so far away that heights hardly show. The demo has no automatic CPU fallback.
+Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Patterns of buildings on a globe and collision boxes remain unsupported. Terrain requires the layer order described above, and is left out on a globe that is seen from so far away that heights hardly show. The demo has no automatic CPU fallback.
 
 
 ### Clipping, pictures and heatmaps
@@ -515,6 +515,14 @@ One picture has to hold all that shows. If the camera is so far away or so close
 ### Patterns, gradients and dashes by feature
 
 The sheet of the labels also holds the images of patterns, rows of dashes and the colors of gradients, so a layer needs one more buffer whatever its features choose. Each feature has a class that says where its image or dashes are. A change of `fill-pattern` to an image that is already there sends classes and no pixels. When most of the sheet is no longer used, a new one replaces it.
+
+### Patterns of buildings
+
+`fill-extrusion-pattern` repeats an image over roofs and around walls, at the same places as on the CPU. The image moves with a translated building, a building without its image does not show, and the light multiplies the image, while the color of the building has no effect. The vertical gradient and the occlusion near the ground are those of plain buildings.
+
+Only a layer with a pattern has a second buffer, with 16 bytes for each face: where its image is, its size and pixel ratio, and how far around the footprint the two ends of a wall are. Plain buildings keep their 48 bytes for each face and their shader. An edit sends the faces and the records of the buildings that it changes, and a pan, a turn or a translation sends none. A wall in two tiles takes its place in the pattern from the first of them, so that it has no seam, unless the building reaches beyond the buffer of a tile and is cut there.
+
+A globe and an orthographic tile output leave such a layer out. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
 
 ### Opacity and blending of whole layers
 

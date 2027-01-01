@@ -8,7 +8,7 @@ status: draft
 
 ## Context
 
-Camera pitch started out of scope, and the CPU renderer on main still has none. Views there already draw buildings in perspective with a depth buffer, and hold their shadows on the map, so a tilted camera can read them. The [WebGPU prototype](../../examples/webgpu-prototype/README.md#buildings-and-terrain) accepts 0 to 60 degrees.
+Camera pitch started out of scope, and the CPU renderer on main had none when this record was written. Views there already drew buildings in perspective with a depth buffer, and held their shadows on the map, so a tilted camera can read them. The [WebGPU prototype](../../examples/webgpu-prototype/README.md#buildings-and-terrain) accepts 0 to 60 degrees.
 
 By 2027-01-01, three unmerged lines of work had each added more. None of them was pushed. This comparison comes from their code and notes, not from new measurements.
 
@@ -23,6 +23,10 @@ The three have separate cameras and entry points. Merging them one by one would 
 A flat picture also limits quality. To cover the far edge at 60 degrees, it needs 11.2 times the pixels of the output, or 47 MB for 1024 × 1024. At 45 degrees it needs 3.2 times. At the top edge the same factor gives the rows of the picture per row of the output, and bilinear sampling reads only two of them, so distant thin lines can break up. A picture as large as the view avoids the memory but leaves the far ground empty. These factors follow from the camera of GL JS, 1.5 view heights from the center, without margins for filtering.
 
 The render tests skip 287 cases for their pitch. At least 189 of these use flat Web Mercator without terrain, and 159 of those stay within 60 degrees without roll or sky.
+
+## Progress
+
+[#841](https://github.com/MIERUNE/ml2drender/pull/841) put the shared camera on main. The standard CPU build tilts flat maps and globes through `Renderer::set_pitch`, which stands in for a `pitch` field on `View`. The render tests cover 165 more tilted views, and 42 of them are listed in `known-failures.json`. The JavaScript, Node.js, Python and Swift APIs do not expose pitch yet. This record stays a draft until the [adoption checks](#before-adoption) are recorded.
 
 ## Proposed decision
 
@@ -67,7 +71,19 @@ Until step 2 is merged, new pitch work should start from A. Work on B and C can 
 - **Keep all three behind features.** Nobody has to change course now. Every later change to labels, tiles or hits would then have to be made and tested three times.
 - **Tilt only on WebGPU.** Servers without a GPU could not draw what a browser shows, and tests without WebGL could not cover tilted maps.
 
-Fast paths that assume an affine view, such as moving kept pixels when panning, must switch off when the view is tilted. The size of the Wasm binary counts against this feature, since users who never tilt a map download it too.
+Fast paths that assume an affine view, such as moving kept pixels when panning, must switch off when the view is tilted.
+
+**Size of the standard build.** Users who never tilt a map download this code too. Since 2027-01-01 the standard build may take such features as long as the Wasm module stays reasonably small and flat maps keep their output and speed. Consider a Cargo feature, a separate module or a plugin when one feature adds more than 10% to the gzipped module, or when the total passes 2.5 MB. By that rule the tilted camera stays in the standard build.
+
+At `4ddb5c60`, built with the options of `pnpm build:wasm` and compressed with `gzip -9`:
+
+| Build | Raw bytes | Gzip bytes | Gzip against standard |
+| --- | ---: | ---: | ---: |
+| Standard, with the tilted camera | 4,952,014 | 1,875,804 | |
+| With `cpu-extrusion` | 5,282,079 | 2,008,333 | +7.1% |
+| With `gpu-prototype`, which includes `cpu-extrusion` | 6,180,172 | 2,362,102 | +25.9% |
+
+Buildings fit the size limit. They stay behind `cpu-extrusion` for now because they would change the picture and the drawing time of existing styles with a building layer. Measure that before moving them.
 
 ## Before adoption
 
