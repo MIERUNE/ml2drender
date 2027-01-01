@@ -1595,9 +1595,7 @@ impl Renderer {
 
     fn draws_layer(&self, layer: &style::Layer) -> bool {
         layer_traits::traits(layer.layer_type()).drawn
-            && (*layer.layer_type() != LayerType::FillExtrusion
-                || (!self.active_warp().is_some_and(|w| w.is_globe())
-                    && !layer.paint_properties().is_set(expression::style::Paint::FillExtrusionPattern)))
+            && (*layer.layer_type() != LayerType::FillExtrusion || !self.active_warp().is_some_and(|w| w.is_globe()))
     }
 
     /// Sources referenced by layers visible at the current zoom.

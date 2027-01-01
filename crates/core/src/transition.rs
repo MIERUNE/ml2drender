@@ -13,6 +13,7 @@ pub fn is_transitionable(key: Paint) -> bool {
         Paint::BackgroundPattern
             | Paint::FillAntialias
             | Paint::FillLayerBlend
+            | Paint::FillExtrusionPattern
             | Paint::FillPattern
             | Paint::FillTranslateAnchor
             | Paint::FillRoundedCornerDistance
