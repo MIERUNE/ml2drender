@@ -743,6 +743,7 @@ pub fn draw_fill_extrusion(
     ctx: &Ctx,
     tiles: &[TileFeatures],
     perspective: bool,
+    partial: bool,
     mut index: Option<&mut crate::FeatureIndex>,
 ) {
     if let Some(hits) = &mut index {
@@ -773,13 +774,13 @@ pub fn draw_fill_extrusion(
     }
     if perspective {
         let buildings = Buildings::new(layer, ctx, tiles);
-        let field = (ao_radius_px > 0.0 || light.shadow_intensity > 0.0).then(|| {
+        let casts_shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4;
+        let field = (ao_radius_px > 0.0 || casts_shadows).then(|| {
             let ao = field::Ao {
                 intensity: if ao_radius_px > 0.0 { ao_intensity * opacity } else { 0.0 },
                 radius_m: ao_radius_m,
             };
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
-            let partial = target.clip != [0, 0, target.w, target.h];
             field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
                 [[cx0 as f64 - l, cy0 as f64 - t], [cx1 as f64 + r, cy1 as f64 + b]]
@@ -787,7 +788,7 @@ pub fn draw_fill_extrusion(
         });
         let field = field.flatten();
         // Without a shadow, only the ground needs the field.
-        let seen = field.as_ref().filter(|_| light.shadow_intensity > 0.).map(|(f, g)| (f, g));
+        let seen = field.as_ref().filter(|_| casts_shadows).map(|(f, g)| (f, g));
         // Opaque buildings leave less ground to darken.
         let opaque = opacity >= 1.0;
         if opaque {
@@ -1606,11 +1607,16 @@ impl AoEmitter {
         }
         if let Self::Indexed { palette, weak_rows, .. } = self {
             let code = (palette.partition_point(|&v| v < strength) + 1) as u8;
-            if code < palette.len() as u8 && !weak_rows.is_empty() {
-                let bx0 = ((bbox[0] - origin_x).floor() as isize - 1).max(ao_win.x0 as isize) as usize;
-                let bx1 = ((bbox[2] - origin_x).ceil() as isize + 1).clamp(0, ao_win.x1 as isize) as usize;
-                let by0 = ((bbox[1] - origin_y).floor() as isize - 1).max(ao_win.y0 as isize) as usize;
-                let by1 = ((bbox[3] - origin_y).ceil() as isize + 1).clamp(0, ao_win.y1 as isize) as usize;
+            if code < palette.len() as u8
+                && !weak_rows.is_empty()
+                && ao_win.x0 < ao_win.x1
+                && ao_win.y0 < ao_win.y1
+                && bbox.iter().all(|v| v.is_finite())
+            {
+                let bx0 = ((bbox[0] - origin_x).floor() - 1.0).clamp(ao_win.x0 as f64, ao_win.x1 as f64) as usize;
+                let bx1 = ((bbox[2] - origin_x).ceil() + 1.0).clamp(ao_win.x0 as f64, ao_win.x1 as f64) as usize;
+                let by0 = ((bbox[1] - origin_y).floor() - 1.0).clamp(ao_win.y0 as f64, ao_win.y1 as f64) as usize;
+                let by1 = ((bbox[3] - origin_y).ceil() + 1.0).clamp(ao_win.y0 as f64, ao_win.y1 as f64) as usize;
                 if bx0 < bx1 && by0 < by1 {
                     let lx0 = bx0 - ao_win.x0;
                     let lx1 = bx1 - ao_win.x0;
@@ -4632,8 +4638,8 @@ fn ray_step_bounds(start: isize, slope: f64, steps: usize, limit: isize) -> (usi
     let a = (-0.5 - start as f64) / slope;
     let b = (limit as f64 - 0.5 - start as f64) / slope;
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let s0 = (lo.floor() as isize - 1).max(0) as usize;
-    let s1 = ((hi.ceil() as isize + 2).min(steps as isize)).max(0) as usize;
+    let s0 = (lo.floor() - 1.0).clamp(0.0, steps as f64) as usize;
+    let s1 = (hi.ceil() + 2.0).clamp(0.0, steps as f64) as usize;
     (s0, s1)
 }
 
@@ -6612,5 +6618,90 @@ mod tests {
             reused += r.shadow_strips.borrow().shared(&before).1;
         }
         assert!(reused > 0);
+    }
+
+    #[test]
+    fn heatmap_margin_and_horizontal_jump_do_not_grow_shadow_strips_unboundedly() {
+        let mut style = bridges(None);
+        style["sources"]["pts"] = json!({
+            "type": "geojson",
+            "data": {"type": "FeatureCollection", "features": []}
+        });
+        style["layers"].as_array_mut().unwrap().push(json!({
+            "id": "heat",
+            "type": "heatmap",
+            "source": "pts"
+        }));
+        let base = View { margin: 16, ..camera_view([0.0, 0.0], 0.0) };
+        let mut r = Renderer::new(&style.to_string(), base).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        let initial_slots = r.shadow_strips.borrow().slot_count();
+        assert!(initial_slots > 0);
+
+        // Jump horizontally at the same zoom/latitude with a building at the destination:
+        // a full frame with margin must not be misclassified as a partial dirty-rect repaint.
+        let mut style2 = style.clone();
+        style2["sources"]["b"]["data"]["features"].as_array_mut().unwrap().push(rect_feature(
+            2.0,
+            0.0,
+            2.0005,
+            0.0005,
+            json!({"h": 25.0, "c": "#cba"}),
+        ));
+        let mut r2 = Renderer::new(&style2.to_string(), base).unwrap();
+        r2.render().unwrap();
+        r2.set_view(View { center: [2.00025, 0.00025], ..base });
+        r2.render().unwrap();
+        let after_jump_slots = r2.shadow_strips.borrow().slot_count();
+        assert!(after_jump_slots <= initial_slots * 2 + 4, "slots grew to {after_jump_slots} (was {initial_slots})");
+    }
+
+    #[test]
+    fn shadow_strips_are_cleared_on_empty_view_layer_removal_and_style_switch() {
+        let view = camera_view([0.0, 0.0], 0.0);
+        let style = bridges(None);
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+
+        // Panning to an empty ocean drops the layer's cached strips.
+        r.set_view(View { center: [10.0, 10.0], ..view });
+        r.render().unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+
+        // Repopulate, then remove the extrusion layer via style edit.
+        r.set_view(view);
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+        let ext_id = style["layers"][1]["id"].as_str().unwrap();
+        r.apply_layer_edits([crate::LayerEdit::remove_layer(ext_id)]).unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+
+        // Repopulate, then replace style with one that has no extrusion layers.
+        r.set_style(&style.to_string()).unwrap();
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+        let plain = r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"}]}"#;
+        r.set_style(plain).unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+    }
+
+    #[test]
+    fn ao_emitter_and_ray_bounds_do_not_overflow_on_huge_coordinates() {
+        let ao_win = super::RoofWindow { x0: 4, y0: 6, x1: 20, y1: 18 };
+        let mut emitter = super::AoEmitter::Indexed {
+            buf: vec![0; 16 * 12],
+            palette: vec![0.25, 0.75],
+            weak_rows: vec![(usize::MAX, 0); 12],
+        };
+        let code = emitter.code_for(0.25, [-1e15, -1e15, 1e15, 1e15], (0.0, 0.0), ao_win);
+        assert_eq!(code, 1);
+        let super::AoEmitter::Indexed { weak_rows, .. } = &emitter else { panic!("expected indexed emitter") };
+        assert!(weak_rows.iter().all(|&(lo, hi)| lo == 0 && hi == 16));
+
+        // Near-zero slope must not overflow 32-bit isize bounds.
+        assert_eq!(super::ray_step_bounds(0, 1e-8, 256, 1000), (0, 256));
+        assert_eq!(super::ray_step_bounds(0, -1e-8, 256, 1000), (0, 256));
     }
 }

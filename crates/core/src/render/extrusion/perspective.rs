@@ -446,21 +446,25 @@ pub(super) fn draw(
                     let outer = &screen[..footprint.ring_lens[0]];
                     let (mut gx0, mut gy0, mut gx1, mut gy1) =
                         (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                    let mut all_finite = !outer.is_empty();
                     for &p in outer {
                         let gx = (g.x[0] * p[0] + g.x[1] * p[1]) + g.origin[0] - 0.5;
                         let gy = (g.y[0] * p[0] + g.y[1] * p[1]) + g.origin[1] - 0.5;
+                        all_finite &= gx.is_finite() && gy.is_finite();
                         gx0 = gx0.min(gx);
                         gy0 = gy0.min(gy);
                         gx1 = gx1.max(gx);
                         gy1 = gy1.max(gy);
                     }
-                    if f.box_sunlit(
-                        gx0.floor() as i64 - 1,
-                        gy0.floor() as i64 - 1,
-                        gx1.floor() as i64 + 1,
-                        gy1.floor() as i64 + 1,
-                        &params,
-                    ) {
+                    if all_finite
+                        && f.box_sunlit(
+                            (gx0.floor() as i64).saturating_sub(1),
+                            (gy0.floor() as i64).saturating_sub(1),
+                            (gx1.floor() as i64).saturating_add(1),
+                            (gy1.floor() as i64).saturating_add(1),
+                            &params,
+                        )
+                    {
                         return None;
                     }
                     Some((f, g, params))
@@ -487,13 +491,15 @@ pub(super) fn draw(
                             let gy_a = (g.y[0] * px0 + ry_y) + g.origin[1] - 0.5;
                             let gx_b = (g.x[0] * px1 + ry_x) + g.origin[0] - 0.5;
                             let gy_b = (g.y[0] * px1 + ry_y) + g.origin[1] - 0.5;
-                            if f.box_sunlit(
-                                gx_a.min(gx_b).floor() as i64,
-                                gy_a.min(gy_b).floor() as i64,
-                                gx_a.max(gx_b).floor() as i64,
-                                gy_a.max(gy_b).floor() as i64,
-                                &params,
-                            ) {
+                            if [gx_a, gy_a, gx_b, gy_b].iter().all(|v| v.is_finite())
+                                && f.box_sunlit(
+                                    gx_a.min(gx_b).floor() as i64,
+                                    gy_a.min(gy_b).floor() as i64,
+                                    gx_a.max(gx_b).floor() as i64,
+                                    gy_a.max(gy_b).floor() as i64,
+                                    &params,
+                                )
+                            {
                                 canvas.put_run(y, from, to, depth, sunlit);
                                 return;
                             }
@@ -567,7 +573,7 @@ pub(super) fn draw(
                 }
                 let turn = if building.is_area() && super::clockwise(ring) != (k == 0) { -1. } else { 1. };
                 // A line has no wall from its end to its start.
-                let walls = if building.is_area() { len } else { len - 1 };
+                let walls = if building.is_area() { len } else { len.saturating_sub(1) };
                 for i in 0..walls {
                     let j = (i + 1) % len;
                     let clipped_wall = ![ring[i], ring[j]].as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v));
@@ -591,6 +597,9 @@ pub(super) fn draw(
                     }
                     // Not `hypot`, which is slow without a fused multiply-add as in Wasm.
                     let length = (dx * dx + dy * dy).sqrt();
+                    if length == 0. || !length.is_finite() {
+                        continue;
+                    }
                     let normal = [dy / length * turn, -dx / length * turn];
                     let facing = light.facing([normal[0] as f32, normal[1] as f32, 0.]);
                     // GL JS darkens no walls that run straight north, by their encoded normal.

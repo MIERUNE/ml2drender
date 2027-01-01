@@ -230,6 +230,8 @@ impl Renderer {
                         }
                     }
                     _ => {
+                        #[cfg(feature = "cpu-extrusion")]
+                        let partial = full.is_none();
                         #[cfg(feature = "scene-capture")]
                         let mut scene = None;
                         let (index, pad) = match full.as_mut() {
@@ -253,6 +255,8 @@ impl Renderer {
                             if opaque { render::Pass::Translucent } else { render::Pass::All },
                             index,
                             pad,
+                            #[cfg(feature = "cpu-extrusion")]
+                            partial,
                             #[cfg(feature = "scene-capture")]
                             scene,
                         );
@@ -290,6 +294,7 @@ impl Renderer {
         pass: render::Pass,
         index: Option<&mut FeatureIndex>,
         pad: Option<render::PaintPadHint<'_>>,
+        #[cfg(feature = "cpu-extrusion")] partial: bool,
         #[cfg(feature = "scene-capture")] scene: Option<&mut Scene>,
     ) {
         match layer.layer_type() {
@@ -307,7 +312,7 @@ impl Renderer {
             }
             #[cfg(feature = "cpu-extrusion")]
             LayerType::FillExtrusion => {
-                render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled(), index);
+                render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled(), partial, index);
             }
             LayerType::Line => {
                 let paint = layer.paint_properties();
