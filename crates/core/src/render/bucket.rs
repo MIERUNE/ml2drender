@@ -420,6 +420,12 @@ impl BucketInputs {
     // Spatial filters borrow the tile only during selection. Later property reads
     // still need owned geometry for every member of the shared bucket.
     pub(super) fn retains_geometry(layer: &ex::style::Layer) -> bool {
+        use ex::analysis::Dependencies as D;
+        if layer.needs_geometry()
+            && layer.filter().is_some_and(|f| f.dependencies().intersects(D::PITCH | D::DISTANCE_FROM_CAMERA))
+        {
+            return true;
+        }
         layer.needs_geometry()
             && layer
                 .layout_properties()
