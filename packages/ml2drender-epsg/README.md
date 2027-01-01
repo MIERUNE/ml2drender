@@ -1,6 +1,6 @@
 # @ml2drender/epsg
 
-Resolve an EPSG code offline for `@ml2drender/wasm` or `@ml2drender/node`. The catalog is a separate workspace package. Neither renderer imports it. It has no runtime dependencies and makes no network requests.
+Resolve an EPSG code offline for `@ml2drender/wasm` or `@ml2drender/node`. The catalog is a private workspace package and is not published to npm. Neither renderer imports it. It has no runtime dependencies and makes no network requests.
 
 ```ts
 import { epsg, epsgCodes } from '@ml2drender/epsg';
@@ -28,8 +28,8 @@ The definitions come from the [EPSG Geodetic Parameter Dataset](https://epsg.org
 
 The JS and [Rust](../../crates/epsg) builds read the same [PROJJSON files](../../crates/epsg/data), one per EPSG code. To add or change a definition, edit the corresponding file. For example, [6677.json](../../crates/epsg/data/6677.json) defines EPSG:6677. Both builds discover codes from the directory and check each file name against the CRS identifier.
 
-Run `node build.js` in this directory before using the package from a fresh checkout. It writes the compressed dictionary and records to `dist/catalog.js`. Packing and testing run the build automatically. The npm package includes the compressed catalog and needs no build step on installation. Lookup parses only the requested definition.
+Run `pnpm build` in this directory before using the package from a fresh checkout. It generates `src/catalog.ts` and compiles the package into `dist/`. Packing, testing and type checking run the build automatically. Lookup parses only the requested definition.
 
 After building the WASM and Node renderers, run `pnpm test` here to compare all definitions with their sources and exercise both renderers. Ordinary builds and tests work offline without PROJ.
 
-For a data update, `node generate.js 6677` exports that code from a local `projinfo` and replaces its JSON file. Without arguments it refreshes all existing files. Review the resulting JSON changes and check the dataset version before committing.
+For a data update, `node generate.ts 6677` exports that code from a local `projinfo` and replaces its JSON file. Without arguments it refreshes all existing files. Review the resulting JSON changes and check the dataset version before committing.

@@ -1193,6 +1193,42 @@ fn shade_body_span_masked(
     }
 }
 
+/// Advance as if adding `step` once per pixel, including f32 rounding.
+/// Within one sign and exponent the spacing is constant. After the first
+/// addition even a halfway tie has settled on an even significand, so the
+/// second addition gives the exact stride until the next power of two.
+fn advance_perp(mut value: f32, step: f32, mut count: usize) -> f32 {
+    const FRACTION: u32 = (1 << 23) - 1;
+    while count >= 32 {
+        let first = value + step;
+        let second = first + step;
+        let (a, b) = (first.to_bits(), second.to_bits());
+        if a == b {
+            return second;
+        }
+        if ((value.to_bits() ^ a) | (a ^ b)) & !FRACTION == 0 {
+            // Leave the boundary itself to scalar addition: the spacing
+            // immediately below it can be half as large.
+            let fraction = a & FRACTION;
+            let room = if b > a { FRACTION - fraction } else { fraction.saturating_sub(1) };
+            let steps = (room / a.abs_diff(b)) as usize;
+            if steps > 1 {
+                let n = steps.min(count - 1);
+                let stride = b as i32 - a as i32;
+                value = f32::from_bits(a.wrapping_add_signed(stride * n as i32));
+                count -= n + 1;
+                continue;
+            }
+        }
+        value = second;
+        count -= 2;
+    }
+    for _ in 0..count {
+        value += step;
+    }
+    value
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn shade_body_span<const CULL: bool>(
@@ -1226,34 +1262,30 @@ fn shade_body_span<const CULL: bool>(
             // The reference loop accumulates f32 steps. On long shallow lines its
             // endpoints can differ from the analytical intersection. The steps
             // are monotone, so checking both endpoints covers the entire run.
-            let mut first = perp;
-            for _ in 0..c0 {
-                first += p_step;
-            }
-            let mut last = first;
-            for _ in c0 + 1..c1 {
-                last += p_step;
-            }
-            if first.abs() <= inner_r && last.abs() <= inner_r {
-                shade_body_fringe::<CULL>(
-                    &mut row_px[..c0],
-                    if CULL { &row_occ[..c0] } else { &[] },
-                    layer,
-                    perp,
-                    p_step,
-                    paint,
-                );
+            let first = shade_body_fringe::<CULL>(
+                &mut row_px[..c0],
+                if CULL { &row_occ[..c0] } else { &[] },
+                layer,
+                perp,
+                p_step,
+                paint,
+            );
+            let last = advance_perp(first, p_step, c1 - c0 - 1);
+            let (end, next) = if first.abs() <= inner_r && last.abs() <= inner_r {
                 fill_core_span::<CULL>(&mut row_px[c0..c1], if CULL { &row_occ[c0..c1] } else { &[] }, layer, paint);
-                shade_body_fringe::<CULL>(
-                    &mut row_px[c1..],
-                    if CULL { &row_occ[c1..] } else { &[] },
-                    layer,
-                    last + p_step,
-                    p_step,
-                    paint,
-                );
-                return;
-            }
+                (c1, last + p_step)
+            } else {
+                (c0, first)
+            };
+            shade_body_fringe::<CULL>(
+                &mut row_px[end..],
+                if CULL { &row_occ[end..] } else { &[] },
+                layer,
+                next,
+                p_step,
+                paint,
+            );
+            return;
         }
     }
     shade_body_fringe::<CULL>(row_px, row_occ, layer, perp, p_step, paint);
@@ -1267,7 +1299,7 @@ fn shade_body_fringe<const CULL: bool>(
     mut perp: f32,
     p_step: f32,
     paint: &SegPaint,
-) {
+) -> f32 {
     let outset_f = paint.outset_f;
     let inner_r = paint.inner_r;
     let inv_blur = paint.inv_blur;
@@ -1319,6 +1351,7 @@ fn shade_body_fringe<const CULL: bool>(
             }
         }
     }
+    perp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1883,6 +1916,23 @@ mod tests {
                     for y in 0..32 {
                         let span = y * 512 + x..(y + 1) * 512;
                         assert_eq!(full[span.clone()], clipped[span], "c={c:?} path={path:?} clip at {x}, row {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn skipping_core_steps_preserves_rounding_across_exponents_and_ties() {
+        for start in [0., 1., 1.0000001, 1.9999999, 8., -3.125, f32::MIN_POSITIVE] {
+            for step in [0.0002, 0.01, f32::EPSILON * 1.5, f32::EPSILON * 2.5, 1e-25, 1e-41] {
+                for step in [step, -step] {
+                    let mut expected = start;
+                    for count in 1..=8192 {
+                        expected += step;
+                        if matches!(count, 31 | 32 | 33 | 129 | 1024 | 8192) {
+                            assert_eq!(advance_perp(start, step, count), expected, "{start} {step} {count}");
+                        }
                     }
                 }
             }
