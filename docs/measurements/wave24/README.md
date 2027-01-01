@@ -8,7 +8,24 @@ status: stable
 
 The Wasm worker painted the first map earlier than GL JS in both cities. Zooming out still took **5.5× as long at p95 in Tokyo and 3.2× in Berlin**. The WebGPU prototype finished individual frames quickly in a separate test with local resources. Measuring it under the same input, CPU and network constraints is the next step.
 
-This Wave 24 replay compares [#800 at `8cb7d698`](https://github.com/MIERUNE/ml2drender/commit/8cb7d698df713ffc5376412afd887c04ee1109e0) with [#869 at `45823e88`](https://github.com/MIERUNE/ml2drender/commit/45823e8809c491695b73e3731690ba5bb189d6a3). The 63 first-parent commits include the [Wave 2 work](../../issues/cpu-gpu-speed-and-memory.md#wave-2-implementation-status), [Wasm inlining changes](https://github.com/MIERUNE/ml2drender/pull/622), [rendering fixes](https://github.com/MIERUNE/ml2drender/pull/802) and other changes. These comparisons describe the whole interval. They cannot isolate any one PR.
+This Wave 24 replay compares [#800 at `8cb7d698`](https://github.com/MIERUNE/ml2drender/commit/8cb7d698df713ffc5376412afd887c04ee1109e0) with [#869 at `45823e88`](https://github.com/MIERUNE/ml2drender/commit/45823e8809c491695b73e3731690ba5bb189d6a3). The 63 first-parent commits include the [Wave 2 work](#wave-2-implementation-status), [Wasm inlining changes](https://github.com/MIERUNE/ml2drender/pull/622), [rendering fixes](https://github.com/MIERUNE/ml2drender/pull/802) and other changes. These comparisons describe the whole interval. They cannot isolate any one PR.
+
+## Wave 2 implementation status
+
+These changes landed before the later build. See the [roadmap](../../issues/cpu-gpu-speed-and-memory.md) for open checks. The replays below cover selected workloads.
+
+| Items | Merge | Scope |
+| --- | --- | --- |
+| B1 | [#828](https://github.com/MIERUNE/ml2drender/pull/828) | Thin lines and pan reuse |
+| B2, B3, B8 | [#803](https://github.com/MIERUNE/ml2drender/pull/803) | PNG and WebP paths |
+| B4 | [#851](https://github.com/MIERUNE/ml2drender/pull/851) | Pattern, gradient and round dash strips |
+| B5, B6 | [#823](https://github.com/MIERUNE/ml2drender/pull/823) | Direct DEM and warp compositing |
+| B7 | [#848](https://github.com/MIERUNE/ml2drender/pull/848) | Raster sampling. Translucent nearest-neighbor draws still use the general path. |
+| H1 | [#853](https://github.com/MIERUNE/ml2drender/pull/853) | Typed frame headers and shared texture uploads. Specialized pass descriptors still use JSON values. |
+| H2–H5 | [#858](https://github.com/MIERUNE/ml2drender/pull/858) | Tile masks, depth, labels and submission. Globe passes retain horizon clipping. |
+| H6 | [#860](https://github.com/MIERUNE/ml2drender/pull/860) | Static tile meshes and textured lines |
+| H7 | [#806](https://github.com/MIERUNE/ml2drender/pull/806) | Repeating patterns and strip culling |
+| H8 | [#862](https://github.com/MIERUNE/ml2drender/pull/862) | Ground effects, single-resolve transient MSAA and 16-bit indices for up to 65,536 terrain vertices |
 
 ## Phone zoom response
 

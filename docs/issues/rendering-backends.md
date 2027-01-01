@@ -237,6 +237,10 @@ A Metal executor can be added later for the same commands. Reasons to do so woul
 - GPU output differs between devices and from the CPU renderer. Judge it by the render-test tolerances. Hashes and snapshots stay specific to the CPU renderer.
 - The CPU renderer remains the default. Many serverless hosts have no GPU.
 
+### Editing speed
+
+Pursue fast editing on this backend. Retained buffers let an edit upload only what changed, and a [prototype without tiles](../measurements/untiled-batches.md) prepared an edit of one polygon among 100,000 in 0.02 ms. The CPU renderer has to draw and pick an edit correctly. Work on still images also makes it faster in motion, which is welcome but not a goal of its own.
+
 ### First prototype
 
 Draw solid fills and plain lines in a flat view with WebGPU in the browser. Use the [fill experiment](#follow-up-experiment-on-fills-without-a-framebuffer) to decide where core hands over geometry. Then run the same buffers, commands and WGSL on Metal through `wgpu`.

@@ -516,6 +516,17 @@ test('heatmaps of lines and areas lie on a tilted flat map as on level terrain, 
   }
 });
 
+test('level terrain shows every kind of background as a map without terrain does', async t => {
+  for (const { images, ...state } of await run('terrainBackgrounds')) {
+    t.diagnostic(JSON.stringify(state));
+    const { projection, name, nth, far, shown, skipped } = state;
+    if (projection === 'mercator' || nth) assert.equal(skipped, '[]');
+    assert.ok(shown > 0.15, 'the map shows');
+    // A picture of the ground has softer edges, and a pattern is full of them.
+    assert.ok(far < (name === 'pattern' ? 0.4 * shown : 0.005), `${far} of all pixels differ`);
+  }
+});
+
 test('the terrain of a style agrees with a grid of the same hills', async t => {
   const { states, others, parents, nothing, zero } = await run('styleTerrain');
   for (const { images, ...state } of states) {
@@ -725,6 +736,26 @@ test('buildings that a pan or a zoom keeps look like new ones', async t => {
     assert.ok(f.hits <= 2, `${f.hits} of 400 hits differ`);
     assert.ok(f.pixels <= 600, `${f.pixels} pixels differ`);
     if (f.step !== 'start') assert.ok(f.uploaded < f.whole / 100, `${f.uploaded} of ${f.whole} bytes`);
+  }
+});
+
+test('patterned buildings match the CPU and level terrain, and edits send only what changed', async t => {
+  const states = await run('patternedBuildings');
+  for (const { images, ...state } of states) {
+    t.diagnostic(JSON.stringify(state));
+    const { name } = state;
+    assert.equal(state.skipped, '[]');
+    assert.equal(state.anew, 0, 'a new renderer shows something else');
+    assert.equal(state.wrong, 0, 'hits differ');
+    assert.ok(state.hit > 50);
+    assert.ok(state.onGround < 50, `${state.onGround} pixels differ on level terrain`);
+    if (name !== 'no pattern') assert.ok(state.textured > 50000, 'the pattern shows');
+    // At higher zooms, a building that reaches beyond the buffer of its tiles has the seams of other tiles than on the CPU.
+    // The gradient is that of plain buildings.
+    if (!['a whole zoom', 'dense pixels', 'a gradient'].includes(name)) assert.ok(state.cpu < 900, `${state.cpu} pixels differ from the CPU`);
+    if (['again', 'a pan', 'a translation', 'wall shade', 'walls in the dark', 'a gradient'].includes(name)) assert.equal(state.uploaded, 0);
+    if (['an image', 'a height'].includes(name)) assert.ok(state.uploaded < state.whole / 5, `${state.uploaded} of ${state.whole} bytes`);
+    if (['an image', 'a height', 'a missing image', 'an image again', 'a translation', 'an opacity', 'a pattern', 'walls in the dark', 'a gradient'].includes(name)) assert.ok(state.changed > 1000);
   }
 });
 

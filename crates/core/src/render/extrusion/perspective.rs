@@ -6,7 +6,7 @@ use super::{
     meters_per_pixel, raster,
 };
 use crate::expression::style::Paint;
-use crate::render::fill::Buildings;
+use crate::render::fill::{Buildings, on_boundary};
 use crate::render::light::Occlusion;
 use crate::render::roof::{Space, crossings, mix, side};
 use crate::render::{EXTENT, dummy_tile};
@@ -510,11 +510,6 @@ fn pack(rgba: [f32; 4]) -> [u8; 4] {
 fn round(rgb: [f32; 3]) -> [u8; 3] {
     // Colors are not negative, so this rounds like `round`, which Wasm has no instruction for.
     rgb.map(|c| (c * 255. + 0.5) as u8)
-}
-
-/// GL JS leaves out walls where a tile cut the footprint.
-fn on_boundary([a, b]: [[f64; 2]; 2]) -> bool {
-    (0..2).any(|k| a[k] == b[k] && !(0. ..=EXTENT).contains(&a[k]))
 }
 
 fn entirely_outside(ring: &[[f64; 2]]) -> bool {
@@ -1031,9 +1026,7 @@ pub(super) fn draw(
                     }
                     let normal = [dy / length * turn, -dx / length * turn];
                     let facing = light.facing([normal[0] as f32, normal[1] as f32, 0.]);
-                    // GL JS darkens no walls that run straight north, by their encoded normal.
-                    let graded = gradient && ring[i][0] != ring[j][0];
-                    let [from, to] = if graded { [low, high] } else { [1.; 2] };
+                    let [from, to] = if gradient { [low, high] } else { [1.; 2] };
                     let [from, to] = [from, to].map(|v| light.surface(building.wall, facing, v, 0.));
                     let flat = (from == to).then(|| round(from));
                     // How much of the light remains with a shadow and near the ground.

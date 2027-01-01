@@ -5,7 +5,7 @@ import { basename } from 'node:path';
 
 const NEEDS = {
   background: [], fill: [], line: [], circle: [], heatmap: [], hillshade: [], 'color-relief': [], raster: [], symbol: [],
-  'fill-extrusion': ['fill-extrusion-pattern'],
+  'fill-extrusion': [],
 };
 const all = new Map();
 let layers = 0, drawn = 0;

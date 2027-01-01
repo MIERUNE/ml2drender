@@ -144,8 +144,8 @@ pub(crate) struct Meshes {
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
     /// By layer, circles sorted across tiles: `(mesh_id, capacity_rows, rows)`.
     circles: HashMap<usize, (u32, usize, Vec<CircleRow>)>,
-    /// And whether they darken the ground.
-    buildings: HashMap<(Key, bool), (u32, usize, Surface)>,
+    /// The faces, the shadows and contacts on the ground, and the patterns of each tile.
+    buildings: HashMap<(Key, Rows), HeldRows>,
     /// Those on a globe.
     globe_buildings: HashMap<Key, (u32, usize, Vec<[u32; 6]>)>,
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
@@ -157,6 +157,24 @@ pub(crate) struct Meshes {
     images: Vec<Image>,
     /// The hits of the last frame, by `Layer::index`.
     hits: HashMap<usize, LayerHits>,
+}
+
+/// What the rows of a tile of buildings are for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Rows {
+    Faces,
+    Effects,
+    Patterns,
+}
+
+/// The executor's name for them, its room, and the rows.
+type HeldRows = (u32, usize, Surface);
+
+/// The pattern of a tile of buildings.
+struct Patterned {
+    rows: Surface,
+    patch: Option<SurfacePatch>,
+    view: render::PatternView,
 }
 
 /// The ground of the distance, and the cells that it leaves to the near one.
@@ -181,7 +199,7 @@ enum Part {
     /// Whether they face the camera of a map with terrain.
     Circles(Vec<CircleRow>, bool),
     /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3], Option<SurfacePatch>),
+    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3], Option<SurfacePatch>, Option<Box<Patterned>>),
     GlobeBuildings(Box<render::GlobeBuildings>),
     Background([f32; 4]),
     /// The color of a globe that does not fill the view.
@@ -571,6 +589,37 @@ fn write_vertices<const N: usize>(
     creates.push(Create::Vertices { mesh: *next, vertices: cap * size_of::<[u32; N]>() });
     write(*next, cap, &[]);
     (*next, cap)
+}
+
+/// Write what differs in the rows of a tile of buildings, and only look at the ranges of a patch if there is one.
+fn write_rows(
+    out: &mut Writer,
+    next: &mut u32,
+    creates: &mut Vec<Create>,
+    drops: &mut Vec<u32>,
+    old: Option<HeldRows>,
+    rows: Surface,
+    patch: Option<SurfacePatch>,
+) -> HeldRows {
+    let (id, cap) = match (&old, patch) {
+        (Some((id, cap, prev)), _) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
+        (Some((id, cap, prev)), Some(patch)) if patch.base.as_ptr() == Arc::as_ptr(prev) => {
+            for range in patch.ranges {
+                let new = rows.section(&range);
+                for run in changed_records(prev.section(&range), new) {
+                    out.words(*id, "vertex", (range.start + run.start) * 4, new[run].as_flattened());
+                }
+            }
+            (*id, *cap)
+        }
+        _ => {
+            let vertices = rows.packed();
+            let old = old.as_ref().map(|(id, cap, v)| (*id, *cap, v.packed()));
+            let write = |id, cap, prev: &[_]| out.update_surface(id, cap, prev, &vertices, &rows.base);
+            write_vertices(next, creates, drops, old, &vertices, write)
+        }
+    };
+    (id, cap, rows)
 }
 
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
@@ -964,7 +1013,10 @@ impl Renderer {
                 let ty = layer.layer_type();
                 let layer_traits = crate::layer_traits::traits(ty);
                 match ty {
-                    LayerType::Background if i == 0 => {}
+                    // Without ground layers, one color needs no picture of the ground.
+                    LayerType::Background if i == 0 && render::background::clear(layer, &ctx, w, h).is_some() => {}
+                    LayerType::Background if !buildings => drape = Some(camera.drape()),
+                    LayerType::Background => _ = refused.insert(i, "ground layers above extrusions"),
                     LayerType::FillExtrusion => {
                         buildings = true;
                         if scene_light().shadow > 0.
@@ -980,11 +1032,7 @@ impl Renderer {
                     _ if layer_traits.drawn && !layer_traits.surface => drape = Some(camera.drape()),
                     _ if layer_traits.clipped_to_tiles && !buildings => drape = Some(camera.drape()),
                     _ if layer_traits.clipped_to_tiles => _ = refused.insert(i, "ground layers above extrusions"),
-                    _ if layer_traits.projects
-                        && !layer_traits.queryable
-                        && *ty != LayerType::Background
-                        && !buildings =>
-                    {
+                    _ if layer_traits.projects && !layer_traits.queryable && !buildings => {
                         drape = Some(camera.drape());
                     }
                     _ => _ = refused.insert(i, "this layer type with pitch or terrain"),
@@ -1016,7 +1064,7 @@ impl Renderer {
                 if !ground.is_empty() {
                     tiles.push((
                         (TERRAIN, render::dummy_tile()),
-                        Part::Buildings(Surface::new(ground.into()), None, None, [0.; 3], None),
+                        Part::Buildings(Surface::new(ground.into()), None, None, [0.; 3], None, None),
                     ));
                 }
             }
@@ -1097,9 +1145,6 @@ impl Renderer {
                             clear = color;
                             return Ok(());
                         }
-                        if drape.is_some() {
-                            return unsupported("draped scenes require a solid background");
-                        }
                         let part = match render::background::solid_color(layer, &ctx, w, h) {
                             Some(color) => Part::Background(color),
                             None => {
@@ -1125,7 +1170,7 @@ impl Renderer {
                             if !rows.is_empty() {
                                 tiles.push((
                                     (layer.index, render::dummy_tile()),
-                                    Part::Buildings(rows, None, None, [0.; 3], None),
+                                    Part::Buildings(rows, None, None, [0.; 3], None, None),
                                 ));
                             }
                             return Ok(());
@@ -1154,6 +1199,7 @@ impl Renderer {
                                         previous_ground.as_ref(),
                                         scene_light(),
                                         reuse_styles,
+                                        Some(&shared),
                                         |tile| {
                                             let key = (layer.index, *tile);
                                             // Keep the last successful frame intact while later layers can fail.
@@ -1168,16 +1214,25 @@ impl Renderer {
                                         index.as_deref_mut(),
                                     )
                                 })?;
-                            for (tile, tilt, scene, [faces, mask]) in scenes {
+                            for render::TileMesh { tile, tilt, mesh: scene, patches, pattern } in scenes {
+                                let [faces, mask, patch] = patches;
                                 if !scene.rows.is_empty() {
                                     let view = (!camera.tiled).then_some(tilt);
-                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces);
+                                    let rows = scene.patterns.clone();
+                                    let pattern = pattern.map(|view| Patterned { rows, patch, view }.into());
+                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces, pattern);
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
-                                    let part =
-                                        Part::Buildings(scene.effects.clone(), Some(tilt), Some(ground), [0.; 3], mask);
+                                    let part = Part::Buildings(
+                                        scene.effects.clone(),
+                                        Some(tilt),
+                                        Some(ground),
+                                        [0.; 3],
+                                        mask,
+                                        None,
+                                    );
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !camera.tiled {
@@ -1752,38 +1807,34 @@ impl Renderer {
                     ));
                     continue;
                 }
-                Part::Buildings(rows, view, ground, wall, patch) => {
-                    let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), ground.is_some());
-                    let old = old_buildings.remove(&slot);
-                    let (id, cap) = match (&old, patch) {
-                        (Some((id, cap, prev)), _) if Arc::ptr_eq(prev, &rows) => (*id, *cap),
-                        (Some((id, cap, prev)), Some(patch)) if patch.base.as_ptr() == Arc::as_ptr(prev) => {
-                            for range in patch.ranges {
-                                let new = rows.section(&range);
-                                for run in changed_records(prev.section(&range), new) {
-                                    out.words(*id, "vertex", (range.start + run.start) * 4, new[run].as_flattened());
-                                }
-                            }
-                            (*id, *cap)
-                        }
-                        _ => {
-                            let vertices = rows.packed();
-                            write_vertices(
-                                &mut meshes.next,
-                                &mut creates,
-                                &mut drops,
-                                old.as_ref().map(|(id, cap, v)| (*id, *cap, v.packed())),
-                                &vertices,
-                                |id, cap, prev| out.update_surface(id, cap, prev, &vertices, &rows.base),
-                            )
-                        }
+                Part::Buildings(rows, view, ground, wall, patch, pattern) => {
+                    let mut hold = |rows: Surface, patch, what| {
+                        let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), what);
+                        let old = old_buildings.remove(&slot);
+                        let held = write_rows(&mut out, &mut meshes.next, &mut creates, &mut drops, old, rows, patch);
+                        let id = held.0;
+                        meshes.buildings.insert(slot, held);
+                        id
                     };
+                    let count = rows.len();
+                    let id = hold(rows, patch, if ground.is_some() { Rows::Effects } else { Rows::Faces });
+                    let pattern = pattern.map(|pattern| {
+                        let Patterned { rows, patch, view: render::PatternView { corner, along, rise } } = *pattern;
+                        let mesh = hold(rows, patch, Rows::Patterns);
+                        let corner = corner.map(f64::from);
+                        json!({"mesh":mesh,"corner":corner,"along":along,"rise":rise})
+                    });
                     let kind = match key.0 {
                         TERRAIN => "terrain",
                         _ if ground.is_some() => "effects",
                         _ => "extrusion",
                     };
-                    let mut draw = json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]});
+                    let mut draw =
+                        json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,count]]});
+                    if let Some(pattern) = pattern {
+                        draw["pattern"] = pattern;
+                        draw["sheet"] = json!(sheet);
+                    }
                     if key.0 == TERRAIN {
                         draw["base"] = json!(base(clear));
                     }
@@ -1812,7 +1863,6 @@ impl Renderer {
                         }
                     }
                     draws.push(Draw::Other(draw));
-                    meshes.buildings.insert(slot, (id, cap, rows));
                     continue;
                 }
                 Part::GlobeBuildings(buildings) => {

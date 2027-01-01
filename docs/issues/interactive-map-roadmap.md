@@ -10,15 +10,15 @@ The goal is to support the workflows of [MapLibre GL JS](https://maplibre.org/ma
 
 ## Workflow support
 
-This is the single workflow inventory for the TypeScript sessions. Update the affected row and its evidence when a binding changes. Priority describes delivery order. Implementation describes only the named operation. **Implemented** covers the stated scope, **Partial** requires a narrower workflow or a host workaround, and **Missing** means the session packages do not provide it. The last column records checks separately. See [ADR 0004](../decisions/0004-reactivity.md) for the settled principles and the [draft session contract](interactive-map-api.md) for semantics.
+This is the single workflow inventory for the TypeScript sessions. Update the affected row and its evidence when a binding changes. Priority describes delivery order. Implementation describes only the named operation. **Implemented** covers the stated scope, **Partial** requires a narrower workflow or a host workaround, and **Missing** means the session packages do not provide it. The last column records checks separately. See [ADR 0004](../decisions/0004-reactivity.md) for the settled principles and the [session guide](../map-sessions.md) for semantics.
 
 | Priority | Workflow | Implementation | Availability and limits | Evidence or next check |
 | --- | --- | --- | --- | --- |
-| P0 | Submit a complete declaration atomically | Implemented | Both bindings keep the latest valid update. A rejected style cannot apply its camera separately. | [Pending submissions](interactive-map-api.md#submission-outcomes-and-disposal) |
+| P0 | Submit a complete declaration atomically | Implemented | Both bindings keep the latest valid update. A rejected style cannot apply its camera separately. | [Pending submissions](../map-sessions.md#submission-outcomes-and-disposal) |
 | P0 | Validate styles across update paths | Partial | Both bindings check session declarations and report non-fatal diagnostics (`code: 'unsupported'`) for unsupported 2D features (`pitch`, `terrain`, `fill-extrusion`, unsupported source types) that otherwise pass validation. [Wasm submissions](../measurements/map-session/validation.md#declaration-checks) agree across histories, with gaps against the reference validator. | [Replay the same declarations through edits and replacement](renderer-cooperation-and-roadmap.md#verify-each-path). |
 | P0 | Project markers and unproject clicks | Implemented | Both use the presented frame for flat, identity, projected CRS and zero-pitch globe views. | [Camera comparisons](../measurements/map-session/README.md) |
 | P0 | Edit and inspect layers and sources across style swaps | Partial | Both support scoped overlays, structural edits, named overlay `slots` and read-only `baseSources` (#479), and opt-in per-scope fault isolation via `overlayErrorPolicy: 'retain-last-valid'` (#490). Unsupported patches use full replacement. Applications retain the declaration for inspection. | Test selection, slots and base-source references across A → B → A with delayed resources and missing anchors. |
-| P0 | [Pick rendered features](interactive-map-api.md#query-the-displayed-frame) | Partial | Both require `queryable: true`. CSS points, boxes and viewport queries cover circles, fills, lines and placed symbols. | Compare mixed draw order and tile fragments with GL JS. |
+| P0 | [Pick rendered features](../map-sessions.md#queries-of-the-displayed-frame) | Partial | Both require `queryable: true`. CSS points, boxes and viewport queries cover circles, fills, lines and placed symbols. | Compare mixed draw order and tile fragments with GL JS. |
 | P0 | Control camera gestures and motion | Partial | Both support flat Mercator (`transformMercatorView`, `fitMercatorBounds`, `createMercatorMotion`) and globe (`transformGlobeView`, `createGlobeMotion`, #533) pan, zoom, rotation, flight and inertia; `attachMapCanvas` (#482, #496, #533, #535) wires pointer, touch, wheel, keyboard navigation, dynamic `projection`, and opt-in `pixelPan` driving `renderer_set_pixel_pan` on north-up pans. Identity views lack equivalent camera helpers. | Test interruptions and `pixelPan` on real input devices. |
 | P0 | Add, update and remove runtime images | Implemented | Both accept encoded or RGBA images with pixel ratio and SDF metadata. Overlays share a namespace. | [Runtime image checks](../measurements/map-session/README.md#runtime-images) |
 | P1 | Change feature selection | Implemented | Both send sparse changes against a known handle revision and recover with full state. Mutable input comparison still costs a scan. | [Transfer measurements](../measurements/map-session/feature-state.md) |
@@ -39,6 +39,25 @@ Interactive maps should support `fill-extrusion`. The [WebGPU prototype](../../e
 The shared planner in `packages/ml2drender/src/snapshot.ts` considers two inline FeatureCollections with unchanged source options and collection fields outside `features`. Clustering, generated IDs and source filters exclude the fast path. IDs must be unique strings or safe integers from the feature ID or a string `promoteId` property. Numeric 7 and string "7" share a key.
 
 Surviving rows keep their relative order. Rows may change in place or disappear, and new rows append at the end. Upserts plus removals must fit `max(8, new feature count / 4)`. The planner can fall back earlier. Ineligible data edits send the complete data, and a source option change can require full style replacement. These thresholds describe the current implementation and carry no API guarantee.
+
+## Session checks
+
+These remain from the [session contract](../map-sessions.md).
+
+- **Delayed camera decisions.** Test delayed acceptance, clamping and rejection, with a React commit delayed by a frame and a nested Svelte update. Record input to acceptance and acceptance to presentation separately and compare p50 and p95 with a direct controller under the same load.
+- **Hover.** Discard a stale hover result when the pointer moves within one frame, and when a delayed result for an older frame arrives.
+- **Image names.** Overlays share one namespace. Separate names per overlay would need a lookup by scope after evaluating the name.
+- **Borrowed sources.** Test a highlight over base buildings when a replacement style drops the building source.
+- **Dense selections.** The [hover experiment](hover-background-reuse.md) asks how much drawing remains after a small transfer.
+
+## Migration scenarios
+
+A replacement API may change how callers construct a renderer, supply a loader or configure caches. Exercise these scenarios through both the old and proposed entry points. Record the call-site changes and any intentional behavior differences for each affected [binding](../decisions/0007-host-bindings.md).
+
+1. **Independent output.** Render a tile and a camera view with separate request contexts. Give the same resource URL different bytes in each context. Compare each result with an isolated render, including when requests overlap or one is cancelled. Reuse of a Wasm instance must never expose another request’s resource bytes, camera or animation state.
+2. **Resource exchange.** Let a host collect requests from one round into a batch and fulfill a later round of glyph requests. Exercise valid bytes, an empty response, an explicitly missing resource and a rejected load. A host that selects no retries must be able to fail a complete render promptly. A progressive host may keep displaying available data and [recover on its own schedule](reactivity.md#retry-after-a-failed-download).
+3. **Memory and freshness.** Run successive independent draws without retaining decoded buckets between requests, then repeat with a warm renderer. Compare pixels, resource reads and peak Wasm pages. Today `cache.ttlMs: 0` couples several Wasm choices, including instance sharing and bucket retention. A new API may separate those controls. The host must still be able to reuse its byte cache independently.
+4. **Interactive continuity.** Change the camera while a resource is in flight. Keep queries on the displayed frame until the next presentation succeeds. Ensure obsolete completions cannot overwrite a newer source or revive a disposed session.
 
 ## Evidence required for each addition
 

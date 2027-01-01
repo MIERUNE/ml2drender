@@ -13,6 +13,8 @@ export function workload(style: string): 'realistic' | 'micro' {
     case 'omt-positron':
       return 'realistic';
     case 'halfCovered':
+    case 'wideLines':
+    case 'smallRings':
     case 'comb':
     case 'fill':
     case 'line':

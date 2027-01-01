@@ -18,7 +18,7 @@ Declarative bindings add and remove layers often. Svelte `{#if}` blocks, scoped 
 - Gestures propose next views to the host store and the renderer draws only accepted views. Coordinate transforms and feature picking bind to the last synchronously presented frame (`revision` and `sequence`), so in-flight revisions never skew clicks or overlays.
 - Paint transitions start on the first render that samples a changed target and settle immediately on static draws, making animated pixels a deterministic function of the ordered history of applied state changes, resource arrivals and render timestamps.
 
-The [renderer interactive map specification](interactive-map-api.md) specifies the TypeScript session lifecycle (`submit`, `dispose`, overlay edge cases), scheduling, camera approval, presentation, query identity, transition history and React and Svelte acceptance checks. See the merged [session](https://github.com/MIERUNE/ml2drender/pull/280), [scoped overlays](https://github.com/MIERUNE/ml2drender/pull/287), [sparse feature state](https://github.com/MIERUNE/ml2drender/pull/290) and [interactive contract](https://github.com/MIERUNE/ml2drender/pull/289) PRs. The [original proposal](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md) retains the initial API sketch and Svelte case studies.
+The [renderer interactive map specification](../map-sessions.md) specifies the TypeScript session lifecycle (`submit`, `dispose`, overlay edge cases), scheduling, camera approval, presentation, query identity, transition history and React and Svelte acceptance checks. See the merged [session](https://github.com/MIERUNE/ml2drender/pull/280), [scoped overlays](https://github.com/MIERUNE/ml2drender/pull/287), [sparse feature state](https://github.com/MIERUNE/ml2drender/pull/290) and [interactive contract](https://github.com/MIERUNE/ml2drender/pull/289) PRs. The [original proposal](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md) retains the initial API sketch and Svelte case studies.
 
 ## Prototype scope
 
@@ -32,7 +32,7 @@ The [VM probe](https://github.com/MIERUNE/ml-style-vm/blob/23f7aa03acf6f1276b433
 
 ## Snapshot comparison
 
-Keep `MapSession`, `MapSnapshot` and scoped overlays declarative. The [session](interactive-map-api.md) owns composition, anchor resolution, pending work and presentation. Compare the latest candidate with the last applied snapshot. Match unique layer IDs within each scope and overlay fragments by scope before comparing their fields. Preserve mutable input capture. A matching ID alone says nothing about the contents. Use the full path for ambiguous IDs or a change in escaping of base IDs that cannot be mapped safely.
+Keep `MapSession`, `MapSnapshot` and scoped overlays declarative. The [session](../map-sessions.md) owns composition, anchor resolution, pending work and presentation. Compare the latest candidate with the last applied snapshot. Match unique layer IDs within each scope and overlay fragments by scope before comparing their fields. Preserve mutable input capture. A matching ID alone says nothing about the contents. Use the full path for ambiguous IDs or a change in escaping of base IDs that cannot be mapped safely.
 
 ### One renderer transaction
 
