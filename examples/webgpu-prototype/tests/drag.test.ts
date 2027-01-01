@@ -590,11 +590,14 @@ test('buildings on a globe match the flat map close to the ground, and end at th
     assert.equal(state.again, 0);
     // An edge can take another pixel.
     assert.ok(state.shown > 50000 && state.far < state.shown * 0.025, `${state.far} of ${state.shown} pixels differ`);
+    assert.equal(state.cpuWrong, 0, 'CPU and WebGPU hits differ');
+    assert.ok(state.cpuFar < state.shown * 0.025, `${state.cpuFar} pixels differ on the CPU`);
   }
   low.forEach(({ image, ...state }, i) => {
     t.diagnostic(JSON.stringify(state));
     assert.equal(state.wrong, 0, 'what shows is what is hit');
     assert.equal(state.shown > 0, i < 4, 'the far side of the globe is hidden');
+    assert.equal(state.cpuWrong, 0, 'CPU and WebGPU disagree at the horizon');
     if (i) assert.equal(state.uploaded, 0, 'a camera moves without geometry');
   });
   t.diagnostic(JSON.stringify(edit));
@@ -830,8 +833,8 @@ for (const layers of ['line', 'both'] as const) test(`stages of a change of line
 
 test('no errors were reported', () => assert.deepEqual(errors, []));
 
-test('pitched globe terrain moves pixels and hits together on CPU and WebGPU', async t => {
-  const states = await run('globeGrid');
+for (const building of [false, true]) test(`pitched globe terrain moves ${building ? 'buildings' : 'circles'} and hits together on CPU and WebGPU`, async t => {
+  const states = await run('globeGrid', building);
   for (const state of states) t.diagnostic(JSON.stringify(state));
   for (const { y, gpu, left, right, skipped } of states) {
     assert.deepEqual(skipped, []);

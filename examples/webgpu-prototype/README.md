@@ -49,17 +49,21 @@ Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to dark
 
 ### Software perspective
 
-The experimental Rust features `perspective` and `gpu-prototype` include the software camera. Call `prepare_perspective_at_pitch(pitch)` on a viewport, then poll `needs()` and supply resources until settled. For globe terrain, call `settle_gpu_ground()` before each poll so the cover can follow the elevations. Draw with `render_at_pitch(pitch)` or `render_at_pitch_ms`. The prototype's Wasm wrapper exposes `core.renderPerspective()` and uses this path for terrain in `render()` and `renderAt()`. The regular 2D build is unchanged.
+The experimental Rust features `perspective` and `gpu-prototype` include the software camera. Call `prepare_perspective_at_pitch(pitch)` on a viewport, then poll `needs()` and supply resources until settled. For globe terrain, call `settle_gpu_ground()` before each poll so the cover can follow the elevations. Draw with `render_at_pitch(pitch)` or `render_at_pitch_ms`. The prototype's Wasm wrapper exposes `core.renderPerspective()` and uses this path for terrain and visible buildings on the globe in `render()` and `renderAt()`. The regular 2D build is unchanged.
 
 | Viewport at 0–60° pitch | Software | WebGPU |
 | --- | --- | --- |
 | Mercator | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
 | Explicit PROJJSON | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
-| Globe and transition | Terrain, draped marks | Terrain, buildings and upright or draped marks |
+| Globe and transition | Terrain, buildings and draped marks | Terrain, buildings and upright or draped marks |
 
-The software globe uses one tilted map at output resolution. The rasterizer streams triangles from a row of grid nodes and depth-tests them against the nearer hills. Feature queries intersect the retained height grids. The original map remains visible where the ground picture runs out, including at the horizon. Steep slopes and silhouettes can differ from the WebGPU result. Software globe scenes with elevated lines or buildings return an unsupported error.
+The software globe uses one tilted map at output resolution. The rasterizer streams triangles from a row of grid nodes and depth-tests them against the nearer hills. Feature queries intersect the retained height grids. The original map remains visible where the ground picture runs out, including at the horizon. Steep slopes and silhouettes can differ from the WebGPU result. Elevated lines remain unsupported on the software globe.
 
-Additional full-frame software buffers have a 32 MiB budget. Depth and output color use eight bytes per device pixel. Raised geometry reserves another five for a translucent surface and shadow mask. A separate 9 MiB limit applies when software point queries need projected terrain triangles. A frame exceeding either budget returns an error. These budgets exclude the input map, resources, other geometry and caches.
+The software globe projects roofs and walls with the WebGPU globe camera. It streams each triangle directly into the rasterizer and uses the same horizon clipping for drawing and picking. A building on terrain takes its foundation height from the grid. Both backends interpolate normals before lighting curved roofs. Globe buildings support neither patterns nor shadows or ambient occlusion on the ground.
+
+With `projection.type` set to `globe`, the camera transitions to Mercator between zooms 11 and 12. Buildings with `minzoom: 14` therefore use the Mercator path. Use `vertical-perspective` to keep the spherical camera at street level.
+
+Additional full-frame software buffers have a 32 MiB budget. Depth and output color use eight bytes per device pixel. On the globe, the translucent building surface reuses the ground picture after the terrain pass. Other views reserve another five bytes for raised geometry. When queries are enabled, the software globe limits the allocated building triangle buffer capacity to 8 MiB across all tiles and layers per frame. A separate 9 MiB limit applies when software point queries need projected terrain triangles. A frame exceeding a budget returns an error. These budgets exclude the input map, resources, other geometry and caches.
 
 ### Terrain of a style
 

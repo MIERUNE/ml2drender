@@ -681,7 +681,7 @@ mod tests {
             for m in around(&bent.eye) {
                 let p = [(m[0] * count - x) * EXTENT, (m[1] * count - y) * EXTENT];
                 let height = bent.grid(m).sample(m);
-                let Some([u, v, _, w, ..]) = camera.raise(&place, p, height) else { continue };
+                let Some(([u, v, _, w, ..], _)) = camera.raise(&place, p, height) else { continue };
                 let there = bent.screen(m);
                 assert!(near([u / w, v / w], there, 0.05), "{of:?}: {:?} and {there:?}", [u / w, v / w]);
                 assert!((1. / w - bent.size(m)).abs() < 1e-4);

@@ -1649,7 +1649,7 @@ impl Renderer {
             && (*layer.layer_type() != LayerType::FillExtrusion || !self.active_warp().is_some_and(|w| w.is_globe()))
     }
 
-    /// Whether the source of a layer is needed. WebGPU frames also draw the buildings that the CPU leaves out on a globe.
+    /// Whether the source of a layer is needed. Perspective frames draw globe buildings separately from the base map.
     fn loads_layer(&self, layer: &style::Layer) -> bool {
         self.draws_layer(layer) || (cfg!(feature = "gpu-prototype") && layer_traits::traits(layer.layer_type()).drawn)
     }

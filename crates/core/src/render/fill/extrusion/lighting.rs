@@ -36,6 +36,24 @@ impl ExtrusionLight {
         }
     }
 
+    /// Rotate the light into the local east, south and up frame, as in GLOBE_BUILDING.
+    pub(crate) fn on_globe(&self, sun: Vertex, up: Vertex, globeness: f64) -> Vertex {
+        let [x, y, z] = up;
+        let length = x.hypot(z).max(1e-12);
+        let east = [z / length, 0., -x / length];
+        let south = [-east[2] * y, -length, east[0] * y];
+        let local = [east, south, up].map(|axis| axis.iter().zip(sun).map(|(a, b)| a * b).sum::<f64>());
+        std::array::from_fn(|i| self.direction[i] + (local[i] - self.direction[i]) * globeness)
+    }
+
+    pub(crate) fn with_direction(self, direction: Vertex) -> Self {
+        Self { direction, ..self }
+    }
+
+    pub(super) fn direction(&self) -> Vertex {
+        self.direction
+    }
+
     pub(super) fn incidence(&self, normal: Vertex) -> f64 {
         normal.iter().zip(self.direction).map(|(a, b)| a * b).sum::<f64>().max(0.)
     }

@@ -293,14 +293,17 @@ const ANIMATIONS = {
 const geographic = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
 
 const tests = {
-  async globeGrid() {
+  async globeGrid(building = false) {
     const camera = { ...view(), center: [0, 0] as Point, zoom: 11, width: 256, height: 256, pitch: 45 };
     const core = new Core(wasm, { version: 8, projection: { type: 'globe' },
       terrain: { source: 'hills', exaggeration: 1 },
       sources: { hills: source('hills', 'raster-dem', { tileSize: 256, encoding: 'mapbox' }),
         dot: { type: 'geojson', data: { type: 'Feature', id: 7, properties: {},
-          geometry: { type: 'Point', coordinates: [0, 0.012] } } } },
-      layers: [{ id: 'dot', type: 'circle', source: 'dot', paint: {
+          geometry: building ? { type: 'Polygon', coordinates: [[[-0.003, 0.009], [0.003, 0.009],
+            [0.003, 0.015], [-0.003, 0.015], [-0.003, 0.009]]] } : { type: 'Point', coordinates: [0, 0.012] } } } },
+      layers: [building ? { id: 'tower', type: 'fill-extrusion', source: 'dot',
+        paint: { 'fill-extrusion-color': 'red', 'fill-extrusion-height': 500 } }
+      : { id: 'dot', type: 'circle', source: 'dot', paint: {
         'circle-pitch-alignment': 'map', 'circle-radius': 8, 'circle-color': 'red' } }],
     }, camera);
     const e = await gpu();
@@ -320,7 +323,7 @@ const tests = {
           const rows = [];
           for (let y = 0; y < 256; y++) {
             const i = (y * 256 + 128) * 4;
-            if (pixels[i]! > 220 && pixels[i + 1]! < 30 && pixels[i + 3]! > 200) rows.push(y);
+            if (pixels[i]! > (building ? 60 : 220) && pixels[i + 1]! < 30 && pixels[i + 3]! > 200) rows.push(y);
           }
           return rows[Math.floor(rows.length / 2)] ?? -1;
         };
@@ -1144,14 +1147,21 @@ const tests = {
         const right = await shot(flat!, plain, move(flat!));
         const got = await shot(round!, left, move(round!));
         const again = await shot(round!, left, () => {});
-        let shown = 0, far = 0;
+        const cpu = round!.render();
+        let shown = 0, far = 0, cpuFar = 0;
+        const cpuWrong = got.ids.filter((ids, i) => {
+          const x = (i & 63) * 8 + 4.5, y = (i >> 6) * 8 + 4.5;
+          return String(ids) !== String(cpu.hits.at(x, y));
+        }).length;
+        cpu.hits.free();
         for (let i = 0; i < got.pixels.length; i += 4) {
           const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(got.pixels[i + k]! - right.pixels[i + k]!)));
+          if ([0, 1, 2, 3].some(k => Math.abs(got.pixels[i + k]! - cpu.bytes[i + k]!) > 8)) cpuFar++;
           if (Math.min(right.pixels[i]!, right.pixels[i + 1]!, right.pixels[i + 2]!) < 250) shown++;
           if (d > 6) far++;
         }
         const wrong = got.ids.filter((ids, i) => String(ids) !== String(right.ids[i])).length;
-        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
+        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, cpuFar, cpuWrong, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
       }
       left.destroy();
       plain.destroy();
@@ -1164,14 +1174,18 @@ const tests = {
     const low = [];
     for (const camera of [{ pitch: 0 }, { pitch: 50 }, { center: [at[0] + 60, 10] }, { center: [at[0] - 75, 20], pitch: 40 }, { center: [at[0] + 180, -35] }] as { pitch?: number; center?: [number, number] }[]) {
       const got = await shot(core, executor, () => core.setView({ ...base, zoom: 2, ...camera }));
-      let shown = 0, wrong = 0;
+      const cpu = core.render();
+      let shown = 0, wrong = 0, cpuWrong = 0;
       got.ids.forEach((ids, i) => {
         const p = ((i >> 6) * 8 + 4) * 512 + (i & 63) * 8 + 4 << 2;
         const seen = Math.min(got.pixels[p]!, got.pixels[p + 1]!, got.pixels[p + 2]!) < 250 && got.pixels[p + 3]! > 0;
+        const cpuSeen = Math.min(cpu.bytes[p]!, cpu.bytes[p + 1]!, cpu.bytes[p + 2]!) < 250 && cpu.bytes[p + 3]! > 0;
+        cpuWrong += +(cpuSeen !== seen);
         shown += +seen;
         wrong += +(seen !== ids.length > 0);
       });
-      low.push({ camera: JSON.stringify(camera), shown, wrong, uploaded: got.uploaded, image: got.image });
+      cpu.hits.free();
+      low.push({ camera: JSON.stringify(camera), shown, wrong, cpuWrong, uploaded: got.uploaded, image: got.image });
     }
     // One building changes, which the others do not notice.
     const [height, value] = ['fill-extrusion-height', ['case', ['==', ['id'], 5], 900000, ['get', 'height']]] as const;

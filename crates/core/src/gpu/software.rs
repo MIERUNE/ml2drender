@@ -78,17 +78,23 @@ impl Renderer {
         let held = self.gpu.surface.take();
         self.gpu.surface = self.terrain_surface(held, self.gpu.host_grid.as_ref());
         let eval = self.eval_context(self.transform.zoom);
-        let raised = self.style.layers.iter().any(|layer| {
-            (*layer.layer_type() == LayerType::FillExtrusion || self.line_height(layer).is_some())
-                && !layer.is_hidden(&eval)
-        });
+        let mut raised = false;
+        for layer in &self.style.layers {
+            if layer.is_hidden(&eval) {
+                continue;
+            }
+            if self.line_height(layer).is_some() {
+                if globe {
+                    return Err(Error::Unsupported("software globe with elevated lines".into()));
+                }
+                raised = true;
+            }
+            raised |= *layer.layer_type() == LayerType::FillExtrusion;
+        }
         let draw = |r: &mut Self| match clock {
             Some((oldest, now, fade)) => r.render_frame_ms(oldest, Some(now), fade),
             None => r.render().map(|bytes| (bytes, false)),
         };
-        if globe && raised {
-            return Err(Error::Unsupported("software globe with elevated lines or extrusions".into()));
-        }
         if globe && self.gpu.host_grid.is_some() && self.gpu.surface.is_none() {
             return Err(Error::Unsupported("globe grid exceeds terrain coverage".into()));
         }
@@ -99,7 +105,7 @@ impl Renderer {
         // Bound additional full-frame buffers before drawing the texture.
         // Color and depth take eight bytes per pixel, plus a possible mask
         // and translucent surface for raised geometry.
-        let bytes = if raised { 13 } else { 8 };
+        let bytes = if raised && !globe { 13 } else { 8 };
         if width.saturating_mul(height) > (32 << 20) / bytes {
             return Err(Error::Unsupported("software perspective scratch buffers exceed 32 MiB".into()));
         }
@@ -118,14 +124,65 @@ impl Renderer {
         }
         let out = if let Some(ActiveProjection::Globe { view, warp }) = self.projection.active() {
             let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
-            let eye = Eye::new(&View { zoom, ..*view }, warp);
+            let view = View { zoom, ..*view };
             let (near, far) = self.gpu.ground();
-            let ground = Bent::with_picture(eye, near.expect("globe grid"), far, true).expect("output-sized picture");
-            let transform = self.transform.reprojected(warp.clone());
-            let pixels = globe_terrain(&ground, [width, height], map, self.gpu.ground_lighting);
+            let mut pixels = map.to_vec();
+            let mut depth = vec![f32::INFINITY; map.len()];
+            let mut globe = render::globe::GlobeCamera::new(&view, warp);
+            let ground = near
+                .map(|grid| Bent::with_picture(Eye::new(&view, warp), grid, far, true).expect("output-sized picture"));
+            if let Some(ground) = &ground {
+                globe.aim(ground.focus());
+            }
+            let camera = Camera::new(&globe.flat, pitch, near.map(Arc::as_ref), false)
+                .with_far(far.map(|(grid, cells)| (grid.as_ref(), *cells)));
+            if let Some(ground) = ground {
+                globe_terrain(&ground, [width, height], map, self.gpu.ground_lighting, &mut pixels, &mut depth);
+                if let Some(idx) = index.as_deref_mut() {
+                    idx.bent_terrain(Arc::new(ground), camera.drape());
+                }
+            }
+            if raised {
+                // The ground picture is no longer sampled. Reuse it for the nearest
+                // translucent face, including when a roof and wall overlap.
+                map.fill([0; 4]);
+                let eval = self.eval_context(self.transform.zoom);
+                let mut ctx = self.ctx_for(&globe.flat);
+                ctx.globe = Some(&globe);
+                let mut raster = GlobeRaster {
+                    size: [width, height],
+                    depth: &mut depth,
+                    surface: map,
+                    pick_rows: (8 << 20) / size_of::<[u32; 4]>(),
+                    light: render::ExtrusionLight::new(self.style.light.as_deref(), &ctx),
+                };
+                let clip = [0, 0, width, height];
+                let mut frame = FrameTiles::default();
+                for layer in &self.style.layers {
+                    if *layer.layer_type() != LayerType::FillExtrusion || layer.is_hidden(&eval) {
+                        continue;
+                    }
+                    let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else {
+                        continue;
+                    };
+                    let resolved = frame.get(self, name, src);
+                    self.with_tiles(resolved, &ctx, src, layer, (width, height, clip), |tiles| {
+                        let tiles = globe.shown_once(&resolved.tiles, tiles);
+                        render::globe_extrusions(
+                            layer,
+                            &ctx,
+                            &tiles,
+                            clip,
+                            &camera,
+                            index.as_deref_mut(),
+                            Some(&mut raster),
+                        )
+                    })?;
+                }
+                blend_surface(&mut pixels, map);
+            }
             if let Some(idx) = index.as_deref_mut() {
                 idx.finish();
-                idx.bent_terrain(Arc::new(ground), Camera::new(&transform, pitch, None, false).drape());
             }
             pixels
         } else {
@@ -301,20 +358,105 @@ impl Renderer {
                     paint_building([w, h], &mut depth, &mut surface, &mesh, tilt, &light, wall);
                 }
             }
-            for (dst, src) in output.iter_mut().zip(surface) {
-                if src[3] > 0 {
-                    over(dst, src);
-                }
-            }
+            blend_surface(&mut output, &surface);
         }
         Ok(output)
     }
 }
 
+fn blend_surface(output: &mut [Pixel], surface: &[Pixel]) {
+    for (dst, &src) in output.iter_mut().zip(surface) {
+        if src[3] > 0 {
+            over(dst, src);
+        }
+    }
+}
+
+/// The software globe consumes faces immediately, without a WebGPU vertex buffer.
+pub(crate) struct GlobeRaster<'a> {
+    size: [usize; 2],
+    depth: &'a mut [f32],
+    surface: &'a mut [Pixel],
+    pub(crate) light: render::ExtrusionLight,
+    pick_rows: usize,
+}
+
+impl GlobeRaster<'_> {
+    /// Charge allocated capacity across all tiles and layers. Only picking
+    /// keeps any vertices past the end of a triangle.
+    pub(crate) fn reserve_triangle(&mut self, picks: &mut Vec<[u32; 4]>) -> bool {
+        if picks.len() + 3 <= picks.capacity() {
+            return true;
+        }
+        let extra = picks.capacity().max(12).min(self.pick_rows);
+        if extra < 3 {
+            return false;
+        }
+        picks.reserve_exact(extra);
+        self.pick_rows -= extra;
+        true
+    }
+
+    pub(crate) fn paint(
+        &mut self,
+        points: [Point; 3],
+        weights: [[f64; 3]; 3],
+        vertices: [[u32; 6]; 3],
+        sun: [[f64; 3]; 3],
+    ) {
+        let [r, g, b, a] = vertices[0][3].to_le_bytes();
+        let rgb = [r, g, b].map(|v| f32::from(v) / f32::from(a.max(1)));
+        let normals = vertices.map(|v| v[4].to_le_bytes().map(|n| f64::from(n as i8) / 127.));
+        let shade = vertices.map(|v| v[5].to_le_bytes().map(|s| f64::from(s) / 255.));
+        rasterize(self.size, self.depth, points, |i, _, b| {
+            let w: [f64; 3] = std::array::from_fn(|k| dot(b, weights.map(|v| v[k])));
+            let sum = w.iter().sum::<f64>();
+            let w = w.map(|v| v / sum);
+            // Normalize after interpolation, especially on curved roofs.
+            let n = std::array::from_fn(|k| dot(w, normals.map(|v| v[k])));
+            let length = dot(n, n).sqrt().max(1e-12);
+            let light = self.light.with_direction(std::array::from_fn(|k| dot(w, sun.map(|v| v[k]))));
+            let [grad, ao] = [0, 1].map(|k| dot(w, shade.map(|v| v[k])));
+            let [r, g, b] =
+                light.surface(rgb, n.map(|v| v / length), ao, grad).map(|v| (v * f32::from(a)).round() as u8);
+            self.surface[i] = [r, g, b, a];
+        });
+    }
+}
+
+#[test]
+fn software_globe_pick_budget_is_shared_across_tiles() {
+    let renderer = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 256)).unwrap();
+    let mut raster = GlobeRaster {
+        size: [0, 0],
+        surface: &mut [],
+        depth: &mut [],
+        light: render::ExtrusionLight::new(None, &renderer.ctx_for(&renderer.transform)),
+        pick_rows: 27,
+    };
+    let mut first = Vec::new();
+    for _ in 0..5 {
+        assert!(raster.reserve_triangle(&mut first));
+        first.extend([[0; 4]; 3]);
+    }
+    let mut second = Vec::new();
+    assert!(raster.reserve_triangle(&mut second));
+    second.extend([[0; 4]; 3]);
+    assert!(!raster.reserve_triangle(&mut second));
+    assert_eq!(first.capacity() + second.capacity(), 27);
+    // The first tile can still use its spare capacity.
+    assert!(raster.reserve_triangle(&mut first));
+}
+
 /// Keep the original sky and horizon wherever the grid does not reach.
-fn globe_terrain(ground: &Bent, [w, h]: [usize; 2], map: &[Pixel], lighting: f64) -> Vec<Pixel> {
-    let mut output = map.to_vec();
-    let mut depth = vec![f32::INFINITY; w * h];
+fn globe_terrain(
+    ground: &Bent,
+    [w, h]: [usize; 2],
+    map: &[Pixel],
+    lighting: f64,
+    output: &mut [Pixel],
+    depth: &mut [f32],
+) {
     let mut points = [[0.; 3]; 3];
     let mut varying = [[0.; 5]; 3];
     let mut n = 0;
@@ -323,7 +465,7 @@ fn globe_terrain(ground: &Bent, [w, h]: [usize; 2], map: &[Pixel], lighting: f64
         varying[n] = v;
         n += 1;
         if n == 3 {
-            rasterize([w, h], &mut depth, points, |i, _, b| {
+            rasterize([w, h], depth, points, |i, _, b| {
                 let at = |k: usize| dot(b, varying.map(|v| v[k]));
                 let q = at(2);
                 let xy = [w as f64 * 0.5 + at(0) / q, h as f64 * 0.5 + at(1) / q];
@@ -341,7 +483,6 @@ fn globe_terrain(ground: &Bent, [w, h]: [usize; 2], map: &[Pixel], lighting: f64
             n = 0;
         }
     });
-    output
 }
 
 fn point(v: [u32; 4]) -> Point {

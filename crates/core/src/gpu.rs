@@ -63,6 +63,7 @@ struct Ground {
 mod elevated;
 mod output;
 mod software;
+pub(crate) use software::GlobeRaster;
 mod surface;
 pub(crate) use surface::{Surface, SurfaceRows};
 
@@ -667,8 +668,8 @@ impl Renderer {
         }
     }
 
-    /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more. The frames of
-    /// the CPU follow. Return whether they show the same as the GPU's, which those with terrain do not.
+    /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more.
+    /// False means the CPU needs the separate software perspective pass.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
         if let Some(ActiveProjection::Projected(view, _)) = self.projection.active() {
@@ -694,7 +695,14 @@ impl Renderer {
             }
         }
         let tilted = matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }));
-        !self.lifts_ground() && (tilted || (pitch == 0. && self.transform.reach.is_none()))
+        let eval = self.eval_context(self.transform.zoom);
+        let buildings = tilted
+            && self
+                .style
+                .layers
+                .iter()
+                .any(|layer| *layer.layer_type() == LayerType::FillExtrusion && !layer.is_hidden(&eval));
+        !buildings && !self.lifts_ground() && (tilted || (pitch == 0. && self.transform.reach.is_none()))
     }
 
     /// Tilt the view by 0 to 60 degrees towards what is at its top.
@@ -1147,7 +1155,15 @@ impl Renderer {
                                 let ctx = seen_ctx.as_ref().unwrap_or(&ctx);
                                 let found = self.with_tiles(resolved, ctx, src, layer, (w, h, clip), |tiles| {
                                     let tiles = globe.shown_once(&resolved.tiles, tiles);
-                                    render::globe_extrusions(layer, ctx, &tiles, clip, &camera, index.as_deref_mut())
+                                    render::globe_extrusions(
+                                        layer,
+                                        ctx,
+                                        &tiles,
+                                        clip,
+                                        &camera,
+                                        index.as_deref_mut(),
+                                        None,
+                                    )
                                 })?;
                                 let part =
                                     |b: render::GlobeBuildings| ((layer.index, b.tile), Part::GlobeBuildings(b.into()));

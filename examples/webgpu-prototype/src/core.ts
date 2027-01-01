@@ -183,11 +183,13 @@ export class Core {
     const [ok, out] = call(this.#w, JSON.stringify(edits),
       (p, n) => this.#w.renderer_apply_layer_edits(this.#handle, p, n));
     if (!ok) throw new Error(text(out));
+    this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, this.#pitch);
   }
   setGlobalState(state: Record<string, unknown>) {
     const [ok, out] = call(this.#w, JSON.stringify(state),
       (p, n) => this.#w.renderer_set_global_state(this.#handle, p, n));
     if (!ok) throw new Error(text(out));
+    this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, this.#pitch);
   }
   /** Replace all feature states. */
   setStates(states: { source: string; id: number; state: object }[]) {

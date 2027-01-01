@@ -3499,6 +3499,77 @@ fn software_globe_pitch_and_terrain_move_the_map_and_hits() {
 }
 
 #[test]
+fn software_globe_buildings_follow_zoom_and_visibility() {
+    let layer = json!({"id":"tower","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-color":"red","fill-extrusion-height":160,"fill-extrusion-opacity":0.5}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(7, view().center, 0.003, 4)], &[layer])).unwrap();
+    let q = r#"{"bounds":[128,128,128,128]}"#;
+    for (projection, min, hidden) in [
+        ("globe", 0., false),
+        ("globe", 14., false),
+        ("vertical-perspective", 0., false),
+        ("vertical-perspective", 0., true),
+    ] {
+        doc["projection"] = json!({"type":projection});
+        doc["layers"][1]["minzoom"] = json!(min);
+        doc["layers"][1]["layout"] = json!({"visibility":if hidden { "none" } else { "visible" }});
+        let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+        r.enable_feature_queries();
+        let mut gpu = Gpu::default();
+        for zoom in [11., 11.5, 12., 14., 11.] {
+            r.set_view(View { width: 256, height: 256, zoom, bearing: 31., ..view() });
+            let visible = !hidden && zoom >= min;
+            let label = (projection, min, hidden, zoom);
+            assert_eq!(r.set_gpu_pitch(45.), !visible, "{label:?}");
+            let pixels = r.render_at_pitch(45.).unwrap();
+            let center = (128 * 256 + 128) * 4;
+            let pixel = &pixels[center..center + 4];
+            if visible {
+                assert!(pixel[0] > pixel[1] && (126..=140).contains(&pixel[1]), "{label:?} {pixel:?}");
+            } else {
+                assert_eq!(pixel, [255; 4], "{label:?}");
+            }
+            let hits = r.take_feature_index().unwrap().query_json(q).unwrap();
+            assert_eq!(hits.contains("tower"), visible, "{label:?} {hits}");
+            gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+            assert_eq!(gpu.header["skipped"], json!([]));
+            assert_eq!(r.take_feature_index().unwrap().query_json(q).unwrap(), hits, "{label:?}");
+        }
+    }
+}
+
+#[test]
+fn software_globe_buildings_stand_on_the_terrain_with_or_without_queries() {
+    let layer = json!({"id":"tower","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-color":"red","fill-extrusion-height":500}});
+    let mut doc: J = serde_json::from_str(&document(&[regular(7, [0., 0.012], 0.003, 4)], &[layer])).unwrap();
+    doc["projection"] = json!({"type":"globe"});
+    let mut r =
+        Renderer::new(&doc.to_string(), View { center: [0., 0.], width: 256, height: 256, zoom: 11.4, ..view() })
+            .unwrap();
+    let mut positions = Vec::new();
+    for high in [false, true] {
+        if high {
+            r.set_terrain([-0.2, -0.024, 0.2, 0.024], [2, 5], vec![0., 0., 1200., 1200., 0., 0., 0., 0., 0., 0.])
+                .unwrap();
+        }
+        let pixels = r.render_at_pitch(45.).unwrap();
+        r.enable_feature_queries();
+        assert_eq!(r.render_at_pitch_ms(45., 0, 100., 0.).unwrap().0, pixels);
+        let rows: Vec<_> = (0..256).filter(|y| pixels[(y * 256 + 128) * 4 + 1] < 80).collect();
+        assert!(rows.len() > 12, "{high} {rows:?}");
+        let y = rows[rows.len() / 2];
+        positions.push(y);
+        let q = json!({"bounds":[128,y,128,y]}).to_string();
+        let hits = r.take_feature_index().unwrap().query_json(&q).unwrap();
+        assert!(hits.contains("tower"), "{high} {y} {hits}");
+        r.gpu_frame_at_pitch(45.).unwrap();
+        assert_eq!(r.take_feature_index().unwrap().query_json(&q).unwrap(), hits);
+    }
+    assert!(positions[1] + 8 < positions[0], "{positions:?}");
+}
+
+#[test]
 fn software_projected_buildings_use_the_output_extent() {
     let layer = json!({"id":"tower","source":"s","type":"fill-extrusion",
         "paint":{"fill-extrusion-color":"red","fill-extrusion-height":2000}});
