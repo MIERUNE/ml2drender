@@ -1,6 +1,8 @@
 //! Image decoding and GL-like textures (premultiplied on upload, optional mipmaps,
 //! LINEAR / NEAREST filtering with clamp-to-edge).
 
+use std::cell::OnceCell;
+
 /// Non-premultiplied RGBA8.
 #[derive(Debug, Clone)]
 pub struct Image {
@@ -140,9 +142,11 @@ pub(crate) struct Level {
 
 pub struct Texture {
     base: Level,
-    mipmaps: bool,
+    max_mip: u32,
     opaque: bool,
-    mips: std::cell::OnceCell<Vec<Level>>,
+    // Allocate the slots on first minification. Their addresses stay fixed while
+    // a sampler holds a reference to one level and requests another.
+    mips: OnceCell<Box<[OnceCell<Level>]>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -153,7 +157,9 @@ pub enum Filter {
 
 impl Texture {
     pub(crate) fn bytes(&self) -> usize {
-        self.base.px.len() * 4 + self.mips.get().map_or(0, |ms| ms.iter().map(|l| l.px.len() * 4).sum::<usize>())
+        let extra =
+            self.mips.get().map_or(0, |mips| mips.iter().map_while(OnceCell::get).map(|l| l.px.len()).sum::<usize>());
+        (self.base.px.len() + extra) * 4
     }
 
     #[inline]
@@ -170,7 +176,7 @@ impl Texture {
     pub(crate) fn decode(bytes: &[u8], mipmaps: bool) -> Option<Self> {
         if bytes.starts_with(b"\x89PNG") {
             let ml2d_png::Image { width, height, rgba: mut px } = decode_png(bytes)?;
-            let opaque = premultiply_in_place(&mut px);
+            let opaque = premultiply(&mut px, None);
             Some(Self::from_level_opaque(Level { w: width as usize, h: height as usize, px }, mipmaps, opaque))
         } else if bytes.starts_with(&[0xff, 0xd8]) {
             use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
@@ -191,7 +197,7 @@ impl Texture {
             Some(Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, mipmaps, true))
         } else if bytes.len() > 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             let ml2d_webp::DecodedImage { width: w, height: h, pixels: mut px } = decode_webp(bytes)?;
-            let opaque = premultiply_in_place(&mut px);
+            let opaque = premultiply(&mut px, None);
             Some(Self::from_level_opaque(Level { w, h, px }, mipmaps, opaque))
         } else {
             None
@@ -199,7 +205,7 @@ impl Texture {
     }
 
     /// `premultiplyAlpha` (rounded) on upload; `mipmaps` like `gl.generateMipmap` (box filter),
-    /// generated lazily on the first minified sample.
+    /// generated only as far as the smallest level sampled so far.
     pub fn new(img: &Image, mipmaps: bool) -> Texture {
         Self::from_rgba(img.w, img.h, &img.data, mipmaps)
     }
@@ -216,12 +222,13 @@ impl Texture {
     fn from_rgba(w: usize, h: usize, data: &[u8], mipmaps: bool) -> Texture {
         let src = data.as_chunks::<4>().0;
         let mut px = vec![[0u8; 4]; src.len()];
-        let opaque = premultiply_slice(src, &mut px);
+        let opaque = premultiply(&mut px, Some(src));
         Self::from_level_opaque(Level { w: w.max(1), h: h.max(1), px }, mipmaps, opaque)
     }
 
     fn from_level_opaque(base: Level, mipmaps: bool, opaque: bool) -> Self {
-        Texture { base, mipmaps, opaque, mips: std::cell::OnceCell::new() }
+        let max_mip = if mipmaps { base.w.max(base.h).ilog2() } else { 0 };
+        Texture { base, max_mip, opaque, mips: OnceCell::new() }
     }
 
     #[cfg(test)]
@@ -231,73 +238,76 @@ impl Texture {
     }
 
     #[inline(never)]
-    fn build_mips(&self) -> Vec<Level> {
-        let mut mips = Vec::new();
+    fn build_mips(&self, count: usize) -> &Level {
+        let mips = self.mips.get_or_init(|| (0..self.max_mip).map(|_| OnceCell::new()).collect());
         let mut prev = &self.base;
-        while prev.w > 1 || prev.h > 1 {
-            let (w, h) = ((prev.w / 2).max(1), (prev.h / 2).max(1));
-            let mut px = vec![[0u8; 4]; w * h];
-            let simd_w = if prev.w >= 8 { (w / 4) * 4 } else { 0 };
-            cfg_select! {
-                simd => {
-                    use fearless_simd::{prelude::*, u8x16, u16x8, u64x2};
-                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-                        let bias = u16x8::splat(simd, 2);
-                        for y in 0..h {
-                            let a = &prev.px[y * 2 * prev.w..(y * 2 + 1) * prev.w];
-                            let by = (y * 2 + 1).min(prev.h - 1);
-                            let b = &prev.px[by * prev.w..(by + 1) * prev.w];
-                            let dst = &mut px[y * w..(y + 1) * w];
-                            for (chunk_idx, out) in dst[..simd_w].as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                                let i = chunk_idx * 8;
-                                let (a0_lo, a0_hi) = u8x16::from_slice(simd, a[i..i + 4].as_flattened()).widen();
-                                let (b0_lo, b0_hi) = u8x16::from_slice(simd, b[i..i + 4].as_flattened()).widen();
-                                let (a1_lo, a1_hi) = u8x16::from_slice(simd, a[i + 4..i + 8].as_flattened()).widen();
-                                let (b1_lo, b1_hi) = u8x16::from_slice(simd, b[i + 4..i + 8].as_flattened()).widen();
-                                let v0 = u64x2::from_bytes((a0_lo + b0_lo).to_bytes());
-                                let v1 = u64x2::from_bytes((a0_hi + b0_hi).to_bytes());
-                                let v2 = u64x2::from_bytes((a1_lo + b1_lo).to_bytes());
-                                let v3 = u64x2::from_bytes((a1_hi + b1_hi).to_bytes());
-                                let even01 = u16x8::from_bytes(v0.zip_low(v1).to_bytes());
-                                let odd01 = u16x8::from_bytes(v0.zip_high(v1).to_bytes());
-                                let even23 = u16x8::from_bytes(v2.zip_low(v3).to_bytes());
-                                let odd23 = u16x8::from_bytes(v2.zip_high(v3).to_bytes());
-                                let s01 = (even01 + odd01 + bias) >> 2;
-                                let s23 = (even23 + odd23 + bias) >> 2;
-                                s01.narrow(s23).store_slice(out.as_flattened_mut());
-                            }
-                            for (x, out) in dst[simd_w..].iter_mut().enumerate() {
-                                *out = box_avg_scalar(a, b, prev.w, simd_w + x);
-                            }
-                        }
-                    });
-                }
-                _ => {
-                    let _ = simd_w;
+        for slot in &mips[..count] {
+            prev = slot.get_or_init(|| Self::downsample(prev));
+        }
+        prev
+    }
+
+    fn downsample(prev: &Level) -> Level {
+        let (w, h) = ((prev.w / 2).max(1), (prev.h / 2).max(1));
+        let mut px = vec![[0u8; 4]; w * h];
+        let simd_w = if prev.w >= 8 { (w / 4) * 4 } else { 0 };
+        cfg_select! {
+            simd => {
+                use fearless_simd::{prelude::*, u8x16, u16x8, u64x2};
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    let bias = u16x8::splat(simd, 2);
                     for y in 0..h {
                         let a = &prev.px[y * 2 * prev.w..(y * 2 + 1) * prev.w];
                         let by = (y * 2 + 1).min(prev.h - 1);
                         let b = &prev.px[by * prev.w..(by + 1) * prev.w];
                         let dst = &mut px[y * w..(y + 1) * w];
-                        for (x, out) in dst.iter_mut().enumerate() {
-                            *out = box_avg_scalar(a, b, prev.w, x);
+                        for (chunk_idx, out) in dst[..simd_w].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let i = chunk_idx * 8;
+                            let (a0_lo, a0_hi) = u8x16::from_slice(simd, a[i..i + 4].as_flattened()).widen();
+                            let (b0_lo, b0_hi) = u8x16::from_slice(simd, b[i..i + 4].as_flattened()).widen();
+                            let (a1_lo, a1_hi) = u8x16::from_slice(simd, a[i + 4..i + 8].as_flattened()).widen();
+                            let (b1_lo, b1_hi) = u8x16::from_slice(simd, b[i + 4..i + 8].as_flattened()).widen();
+                            let v0 = u64x2::from_bytes((a0_lo + b0_lo).to_bytes());
+                            let v1 = u64x2::from_bytes((a0_hi + b0_hi).to_bytes());
+                            let v2 = u64x2::from_bytes((a1_lo + b1_lo).to_bytes());
+                            let v3 = u64x2::from_bytes((a1_hi + b1_hi).to_bytes());
+                            let even01 = u16x8::from_bytes(v0.zip_low(v1).to_bytes());
+                            let odd01 = u16x8::from_bytes(v0.zip_high(v1).to_bytes());
+                            let even23 = u16x8::from_bytes(v2.zip_low(v3).to_bytes());
+                            let odd23 = u16x8::from_bytes(v2.zip_high(v3).to_bytes());
+                            let s01 = (even01 + odd01 + bias) >> 2;
+                            let s23 = (even23 + odd23 + bias) >> 2;
+                            s01.narrow(s23).store_slice(out.as_flattened_mut());
                         }
+                        for (x, out) in dst[simd_w..].iter_mut().enumerate() {
+                            *out = box_avg_scalar(a, b, prev.w, simd_w + x);
+                        }
+                    }
+                });
+            }
+            _ => {
+                let _ = simd_w;
+                for y in 0..h {
+                    let a = &prev.px[y * 2 * prev.w..(y * 2 + 1) * prev.w];
+                    let by = (y * 2 + 1).min(prev.h - 1);
+                    let b = &prev.px[by * prev.w..(by + 1) * prev.w];
+                    let dst = &mut px[y * w..(y + 1) * w];
+                    for (x, out) in dst.iter_mut().enumerate() {
+                        *out = box_avg_scalar(a, b, prev.w, x);
                     }
                 }
             }
-            mips.push(Level { w, h, px });
-            prev = mips.last().unwrap();
         }
-        mips
+        Level { w, h, px }
     }
 
     #[inline]
     pub(crate) fn mip_level(&self, idx: usize) -> &Level {
-        if idx == 0 || !self.mipmaps || (self.base.w == 1 && self.base.h == 1) {
+        let idx = idx.min(self.max_mip as usize);
+        if idx == 0 {
             return &self.base;
         }
-        let mips = self.mips.get_or_init(|| self.build_mips());
-        &mips[(idx - 1).min(mips.len() - 1)]
+        self.mips.get().and_then(|mips| mips[idx - 1].get()).unwrap_or_else(|| self.build_mips(idx))
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -315,7 +325,12 @@ impl Texture {
     #[inline]
     pub(crate) fn level_index(&self, mag: Filter, min: Filter, lambda: f32) -> (usize, Filter) {
         let filter = if lambda > 0.0 { min } else { mag };
-        let level = if lambda <= 0.5 || !self.mipmaps { 0 } else { (lambda + 0.5).ceil() as usize - 1 };
+        // WebGPU also uses this index to identify cached uploads.
+        let level = if lambda > 0.5 && self.max_mip != 0 {
+            ((lambda + 0.5).ceil() as usize - 1).min(self.max_mip as usize)
+        } else {
+            0
+        };
         (level, filter)
     }
 
@@ -324,7 +339,7 @@ impl Texture {
     pub(crate) fn level_from_rho2(&self, mag: Filter, min: Filter, rho2: f64) -> (&Level, Filter) {
         if rho2 <= 1.0 {
             (&self.base, mag)
-        } else if rho2 <= 2.0 || !self.mipmaps {
+        } else if rho2 <= 2.0 || self.max_mip == 0 {
             (&self.base, min)
         } else {
             let exp = (((rho2.to_bits() - 1) >> 52) as i32) - 1022;
@@ -426,62 +441,11 @@ pub(crate) fn premultiply_pixel(p: [u8; 4]) -> [u8; 4] {
     }
 }
 
+/// Premultiply decoded pixels in place, or read them from an equally sized host
+/// buffer. Opaque blocks need only a copy in the latter case.
 #[inline]
-fn premultiply_slice(src: &[[u8; 4]], dst: &mut [[u8; 4]]) -> bool {
-    let mut alpha_and = 255u8;
-    cfg_select! {
-        simd => {
-            use fearless_simd::{prelude::*, u8x16, u16x8};
-            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-                let spread = u8x16::from_slice(
-                    simd,
-                    &[3, 3, 3, 255, 7, 7, 7, 255, 11, 11, 11, 255, 15, 15, 15, 255],
-                );
-                let keep_alpha = u8x16::from_slice(
-                    simd,
-                    &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
-                );
-                let c127 = u16x8::splat(simd, 127);
-                let c1 = u16x8::splat(simd, 1);
-                let mut acc = u8x16::splat(simd, 255);
-                let (src_chunks, src_tail) = src.as_chunks::<4>();
-                let (dst_chunks, dst_tail) = dst.as_chunks_mut::<4>();
-                for (s, d) in src_chunks.iter().zip(dst_chunks) {
-                    let v = u8x16::from_slice(simd, s.as_flattened());
-                    acc &= v;
-                    // Exact `round(c * a / 255) = (t + 1 + (t >> 8)) >> 8` where `t = c * a + 127`.
-                    // Setting the alpha lane multiplier to 255 leaves alpha unchanged (`round(a * 255 / 255) == a`).
-                    let a = v.swizzle_dyn_precise(spread) | keep_alpha;
-                    let (v_lo, v_hi) = v.widen();
-                    let (a_lo, a_hi) = a.widen();
-                    let t_lo = v_lo * a_lo + c127;
-                    let r_lo = (t_lo + c1 + (t_lo >> 8)) >> 8;
-                    let t_hi = v_hi * a_hi + c127;
-                    let r_hi = (t_hi + c1 + (t_hi >> 8)) >> 8;
-                    r_lo.narrow(r_hi).store_slice(d.as_flattened_mut());
-                }
-                let lanes = acc.to_array();
-                alpha_and &= lanes[3] & lanes[7] & lanes[11] & lanes[15];
-                for (p, o) in src_tail.iter().zip(dst_tail) {
-                    alpha_and &= p[3];
-                    *o = premultiply_pixel(*p);
-                }
-            });
-        }
-        _ => {
-            for (p, o) in src.iter().zip(dst) {
-                alpha_and &= p[3];
-                *o = premultiply_pixel(*p);
-            }
-        }
-    }
-    alpha_and == 255
-}
-
-#[inline]
-fn premultiply_in_place(px: &mut [[u8; 4]]) -> bool {
-    // Most tiles are opaque. Skip writes for completely opaque blocks, and
-    // premultiply non-opaque blocks four pixels at a time.
+fn premultiply(px: &mut [[u8; 4]], source: Option<&[[u8; 4]]>) -> bool {
+    debug_assert!(source.is_none_or(|src| src.len() == px.len()));
     let mut opaque = true;
     cfg_select! {
         simd => {
@@ -498,18 +462,32 @@ fn premultiply_in_place(px: &mut [[u8; 4]]) -> bool {
                 let c127 = u16x8::splat(simd, 127);
                 let c1 = u16x8::splat(simd, 1);
                 let (blocks, tail) = px.as_chunks_mut::<16>();
-                for block in blocks {
-                    let (chunks, _) = block.as_chunks_mut::<4>();
+                let input = source.map(|src| {
+                    let (input, rest) = src.as_chunks::<16>();
+                    tail.copy_from_slice(rest);
+                    input
+                });
+                for (i, block) in blocks.iter_mut().enumerate() {
+                    let src = input.map(|blocks| &blocks[i]);
+                    let (chunks, _) = src.unwrap_or(block).as_chunks::<4>();
                     let v0 = u8x16::from_slice(simd, chunks[0].as_flattened());
                     let v1 = u8x16::from_slice(simd, chunks[1].as_flattened());
                     let v2 = u8x16::from_slice(simd, chunks[2].as_flattened());
                     let v3 = u8x16::from_slice(simd, chunks[3].as_flattened());
-                    let lanes = (v0 & v1 & v2 & v3).to_array();
-                    if (lanes[3] & lanes[7] & lanes[11] & lanes[15]) == 255 {
-                        continue;
+                    // In place, checking every block can avoid stores. When copying
+                    // we must write every pixel, so stop checking once opacity is known.
+                    if opaque || src.is_none() {
+                        let lanes = (v0 & v1 & v2 & v3).to_array();
+                        if (lanes[3] & lanes[7] & lanes[11] & lanes[15]) == 255 {
+                            if let Some(src) = src {
+                                *block = *src;
+                            }
+                            continue;
+                        }
+                        opaque = false;
                     }
-                    opaque = false;
-                    for (v, dst) in [v0, v1, v2, v3].into_iter().zip(chunks) {
+                    for (v, dst) in [v0, v1, v2, v3].into_iter().zip(block.as_chunks_mut::<4>().0) {
+                        // A multiplier of 255 leaves the alpha lane unchanged.
                         let a = v.swizzle_dyn_precise(spread) | keep_alpha;
                         let (v_lo, v_hi) = v.widen();
                         let (a_lo, a_hi) = a.widen();
@@ -529,6 +507,14 @@ fn premultiply_in_place(px: &mut [[u8; 4]]) -> bool {
             });
         }
         _ => {
+            if let Some(src) = source {
+                let mut alpha_and = 255u8;
+                for (p, dst) in src.iter().zip(px) {
+                    alpha_and &= p[3];
+                    *dst = premultiply_pixel(*p);
+                }
+                return alpha_and == 255;
+            }
             for block in px.chunks_mut(16) {
                 if block.iter().fold(255, |alpha, p| alpha & p[3]) != 255 {
                     opaque = false;
@@ -547,11 +533,7 @@ mod tests {
     use super::*;
 
     fn all_levels(tex: &Texture) -> Vec<&Level> {
-        let mut out = vec![&tex.base];
-        if tex.mipmaps && (tex.base.w > 1 || tex.base.h > 1) {
-            out.extend(tex.mips.get_or_init(|| tex.build_mips()).iter());
-        }
-        out
+        (0..=tex.max_mip).map(|i| tex.mip_level(i as usize)).collect()
     }
 
     fn png_tile(color: png::ColorType, depth: png::BitDepth, trns: Option<&[u8]>, pixels: &[u8]) -> Vec<u8> {
@@ -643,7 +625,7 @@ mod tests {
         }
         let tex_batch = Texture::from_rgba(256, 256, &all_rgba, false);
         assert!(!tex_batch.is_opaque());
-        assert!(!premultiply_in_place(&mut all_px));
+        assert!(!premultiply(&mut all_px, None));
         for a in 0u8..=255 {
             for c in 0u8..=255 {
                 let idx = a as usize * 256 + c as usize;
@@ -661,8 +643,60 @@ mod tests {
             }
         }
         let mut opaque_px = vec![[12, 34, 56, 255]; 35];
-        assert!(premultiply_in_place(&mut opaque_px));
+        assert!(premultiply(&mut opaque_px, None));
         assert!(Texture::from_rgba(35, 1, opaque_px.as_flattened(), false).is_opaque());
+    }
+
+    #[test]
+    fn premultiplication_handles_one_translucent_pixel_in_an_opaque_tile() {
+        // Two 16-pixel blocks and a scalar tail. Move the only translucent
+        // pixel through every lane, leaving the other block opaque.
+        for i in 0..35 {
+            let mut src = [[101, 76, 250, 255]; 35];
+            src[i][3] = 73;
+            let expected = src.map(premultiply_pixel);
+            let from_host = Texture::from_rgba(7, 5, src.as_flattened(), true);
+            assert!(!from_host.is_opaque());
+            assert_eq!(from_host.base.px, expected);
+            assert!(!premultiply(&mut src, None));
+            assert_eq!(src, expected);
+        }
+    }
+
+    #[test]
+    fn mipmaps_grow_only_to_the_requested_level() {
+        let tex = Texture::from_premultiplied(512, 512, vec![[42; 4]; 512 * 512], true);
+        let base = 4 * 512 * 512;
+        let half = 4 * 256 * 256;
+        assert_eq!(tex.bytes(), base);
+        let (first, _) = tex.level(Filter::Nearest, Filter::Linear, 1.0);
+        assert_eq!((first.w, first.h), (256, 256));
+        assert_eq!(tex.bytes(), base + half);
+
+        // A projected view can jump over a level, then sample a finer one again.
+        let (third, _) = tex.level_from_rho2(Filter::Nearest, Filter::Linear, 64.0);
+        assert_eq!((third.w, third.h), (64, 64));
+        let through_third = base + half + 4 * (128 * 128 + 64 * 64);
+        assert_eq!(tex.bytes(), through_third);
+        assert!(std::ptr::eq(first, tex.mip_level(1)));
+        assert!(std::ptr::eq(third, tex.mip_level(3)));
+        assert_eq!(tex.bytes(), through_third);
+    }
+
+    #[test]
+    fn mip_index_matches_the_uploaded_level_without_generating_pixels() {
+        for (w, h, enabled, last) in [(19, 3, true, 4), (1, 17, true, 4), (1, 1, true, 0), (16, 16, false, 0)] {
+            let tex = Texture::from_premultiplied(w, h, vec![[0; 4]; w * h], enabled);
+            for lambda in [last as f32 + 1.0, f32::INFINITY] {
+                let (idx, filter) = tex.level_index(Filter::Nearest, Filter::Linear, lambda);
+                assert_eq!(idx, last);
+                assert!(filter == Filter::Linear);
+                assert!(tex.mips.get().is_none());
+            }
+            let level = tex.mip_level(usize::MAX);
+            assert!(std::ptr::eq(level, tex.mip_level(last)));
+            assert_eq!((level.w, level.h), if enabled { (1, 1) } else { (w, h) });
+        }
     }
 
     #[test]
