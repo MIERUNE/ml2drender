@@ -954,7 +954,13 @@ fn clip_half_plane(
 
 /// Horizontal row fast path (`p_step == 0.0`): perpendicular distance is constant across the row.
 #[inline(never)]
-fn shade_horizontal_span(row_px: &mut [[u8; 4]], row_occ: &[u8], cull: bool, layer: u8, perp: f32, paint: &SegPaint) {
+fn shade_horizontal_span<const CULL: bool>(
+    row_px: &mut [[u8; 4]],
+    row_occ: &[u8],
+    layer: u8,
+    perp: f32,
+    paint: &SegPaint,
+) {
     let dist = perp.abs();
     if dist >= paint.outset_f {
         return;
@@ -962,7 +968,7 @@ fn shade_horizontal_span(row_px: &mut [[u8; 4]], row_occ: &[u8], cull: bool, lay
     if dist <= paint.inner_r
         && let Some(solid) = paint.opaque_px
     {
-        if !cull {
+        if !CULL {
             row_px.fill(solid);
         } else {
             for (px, &occ) in row_px.iter_mut().zip(row_occ) {
@@ -974,8 +980,85 @@ fn shade_horizontal_span(row_px: &mut [[u8; 4]], row_occ: &[u8], cull: bool, lay
         return;
     }
     let alpha = if dist <= paint.inner_r { 1.0 } else { ((paint.outset_f - dist) * paint.inv_blur).min(1.0) };
+    blend_const_span::<CULL>(row_px, row_occ, layer, alpha, paint);
+}
+
+/// Blend a constant coverage `alpha` across an unmasked horizontal run, using 4-wide SIMD
+/// for runs of 4 or more pixels and matching `ConstBlender::blend` bit-for-bit.
+#[inline(always)]
+fn blend_const_span<const CULL: bool>(row_px: &mut [[u8; 4]], row_occ: &[u8], layer: u8, alpha: f32, paint: &SegPaint) {
     let cb = paint.blender.prepare(alpha);
-    if !cull {
+    #[cfg(simd)]
+    if row_px.len() >= 4 {
+        use super::v128::*;
+        let inv = f32x4_splat(1.0 - paint.color[3] * alpha);
+        let src: [v128; 4] = std::array::from_fn(|k| f32x4_splat(paint.color[k] * 255.0 * alpha));
+        let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+        let mask255 = i32x4_splat(hoist(255));
+        let (chunks, rem) = row_px.as_chunks_mut::<4>();
+        if !CULL {
+            for chunk in chunks {
+                let d0 = u32::from_ne_bytes(chunk[0]);
+                let d1 = u32::from_ne_bytes(chunk[1]);
+                let d2 = u32::from_ne_bytes(chunk[2]);
+                let d3 = u32::from_ne_bytes(chunk[3]);
+                let dst4 = u32x4(d0, d1, d2, d3);
+                let mut out = u32x4_splat(0);
+                for (c, &s) in src.iter().enumerate() {
+                    let shift = (c * 8) as u32;
+                    let d = f32x4_convert_u32x4(v128_and(u32x4_shr(dst4, shift), mask255));
+                    let val = f32x4_add(s, f32x4_mul(d, inv));
+                    let b = i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(val, bias)), mask255);
+                    out = v128_or(out, u32x4_shl(b, shift));
+                }
+                chunk[0] = u32x4_extract_lane::<0>(out).to_ne_bytes();
+                chunk[1] = u32x4_extract_lane::<1>(out).to_ne_bytes();
+                chunk[2] = u32x4_extract_lane::<2>(out).to_ne_bytes();
+                chunk[3] = u32x4_extract_lane::<3>(out).to_ne_bytes();
+            }
+            for px in rem {
+                *px = cb.blend(*px);
+            }
+        } else {
+            let layer_v = u32x4_splat(u32::from(layer));
+            let (occ_chunks, occ_rem) = row_occ.as_chunks::<4>();
+            for (chunk, occ) in chunks.iter_mut().zip(occ_chunks) {
+                let keep = u32x4_le(
+                    u32x4(u32::from(occ[0]), u32::from(occ[1]), u32::from(occ[2]), u32::from(occ[3])),
+                    layer_v,
+                );
+                if !v128_any_true(keep) {
+                    continue;
+                }
+                let dst4 = u32x4(
+                    u32::from_ne_bytes(chunk[0]),
+                    u32::from_ne_bytes(chunk[1]),
+                    u32::from_ne_bytes(chunk[2]),
+                    u32::from_ne_bytes(chunk[3]),
+                );
+                let mut out = u32x4_splat(0);
+                for (c, &s) in src.iter().enumerate() {
+                    let shift = (c * 8) as u32;
+                    let d = f32x4_convert_u32x4(v128_and(u32x4_shr(dst4, shift), mask255));
+                    let val = f32x4_add(s, f32x4_mul(d, inv));
+                    let b = i32x4_min(i32x4_trunc_sat_f32x4(f32x4_add(val, bias)), mask255);
+                    out = v128_or(out, u32x4_shl(b, shift));
+                }
+                let res = v128_bitselect(out, dst4, keep);
+                chunk[0] = u32x4_extract_lane::<0>(res).to_ne_bytes();
+                chunk[1] = u32x4_extract_lane::<1>(res).to_ne_bytes();
+                chunk[2] = u32x4_extract_lane::<2>(res).to_ne_bytes();
+                chunk[3] = u32x4_extract_lane::<3>(res).to_ne_bytes();
+            }
+            for (px, &occ) in rem.iter_mut().zip(occ_rem) {
+                if occ <= layer {
+                    *px = cb.blend(*px);
+                }
+            }
+        }
+        return;
+    }
+    if !CULL {
         for px in row_px.iter_mut() {
             *px = cb.blend(*px);
         }
@@ -986,6 +1069,90 @@ fn shade_horizontal_span(row_px: &mut [[u8; 4]], row_occ: &[u8], cull: bool, lay
             }
         }
     }
+}
+
+/// Fill or blend a constant-full-coverage interior core slice (`dist <= inner_r`).
+#[inline(always)]
+fn fill_core_span<const CULL: bool>(row_px: &mut [[u8; 4]], row_occ: &[u8], layer: u8, paint: &SegPaint) {
+    if let Some(solid) = paint.opaque_px {
+        if !CULL {
+            row_px.fill(solid);
+        } else {
+            for (px, &occ) in row_px.iter_mut().zip(row_occ) {
+                if occ <= layer {
+                    *px = solid;
+                }
+            }
+        }
+    } else {
+        blend_const_span::<CULL>(row_px, row_occ, layer, 1.0, paint);
+    }
+}
+
+/// Shade a clipped/pan-stable body span where `perp(k) = (perp_base + k * nx) as f32` is
+/// evaluated from `f64` so coverage is independent of where the clip starts, while still
+/// splitting out the constant-alpha interior core (`|perp| <= inner_r`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn shade_stable_body_span<const CULL: bool>(
+    row_px: &mut [[u8; 4]],
+    row_occ: &[u8],
+    layer: u8,
+    px_mask: Option<&Mask>,
+    rx0: usize,
+    yu: usize,
+    perp_base: f64,
+    nx: f64,
+    paint: &SegPaint,
+) {
+    let outset_f = paint.outset_f;
+    let inner_r = paint.inner_r;
+    let inv_blur = paint.inv_blur;
+    let opaque_px = paint.opaque_px;
+    let blender = &paint.blender;
+    let len = row_px.len();
+
+    let shade_range = |pxs: &mut [[u8; 4]], occs: &[u8], k_start: usize| {
+        for (j, px) in pxs.iter_mut().enumerate() {
+            let k = k_start + j;
+            let dist = ((perp_base + k as f64 * nx) as f32).abs();
+            if dist < outset_f && (!CULL || occs[j] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, yu)) {
+                if dist <= inner_r {
+                    *px = match opaque_px {
+                        Some(solid) => solid,
+                        None => blender.blend(*px, 1.0),
+                    };
+                } else {
+                    let alpha = ((outset_f - dist) * inv_blur).min(1.0);
+                    *px = blender.blend(*px, alpha);
+                }
+            }
+        }
+    };
+
+    if px_mask.is_none() && len >= 8 && inner_r > 0.0 {
+        let an = nx.abs();
+        if an <= 1e-12 {
+            shade_horizontal_span::<CULL>(row_px, row_occ, layer, perp_base as f32, paint);
+            return;
+        }
+        // Shrink inner_r by 1e-4 to ensure every core pixel strictly satisfies `|perp as f32| <= inner_r`.
+        let safe_r = f64::from(inner_r) - 1e-4;
+        if safe_r > 0.0 {
+            let t0 = (-safe_r - perp_base) / nx;
+            let t1 = (safe_r - perp_base) / nx;
+            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            let c0 = (lo.ceil() as i64).clamp(0, len as i64) as usize;
+            let c1 = (hi.floor() as i64 + 1).clamp(c0 as i64, len as i64) as usize;
+            if c1 - c0 >= 4 {
+                shade_range(&mut row_px[..c0], if CULL { &row_occ[..c0] } else { &[] }, 0);
+                fill_core_span::<CULL>(&mut row_px[c0..c1], if CULL { &row_occ[c0..c1] } else { &[] }, layer, paint);
+                shade_range(&mut row_px[c1..], if CULL { &row_occ[c1..] } else { &[] }, c1);
+                return;
+            }
+        }
+    }
+    shade_range(row_px, row_occ, 0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1048,7 +1215,109 @@ fn shade_body_span<const CULL: bool>(
     let inner_r = paint.inner_r;
     let inv_blur = paint.inv_blur;
     let blender = &paint.blender;
+    let len = row_px.len();
 
+    // Wide shallow spans (`|p_step|` small, `len >= 8`): split out the constant-alpha
+    // interior core `[c0, c1)` so it fills/blends in bulk instead of per-pixel branches.
+    if len >= 8 && inner_r > 0.0 && p_step != 0.0 {
+        let safe_r = f64::from(inner_r) - f64::from(p_step.abs()) * len as f64 * 1e-6 - 1e-4;
+        if safe_r > 0.0 {
+            let p0 = f64::from(perp);
+            let ps = f64::from(p_step);
+            let t0 = (-safe_r - p0) / ps;
+            let t1 = (safe_r - p0) / ps;
+            let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+            let c0 = (lo.ceil() as i64).clamp(0, len as i64) as usize;
+            let c1 = (hi.floor() as i64 + 1).clamp(c0 as i64, len as i64) as usize;
+            if c1 - c0 >= 4 {
+                shade_body_fringe::<CULL>(
+                    &mut row_px[..c0],
+                    if CULL { &row_occ[..c0] } else { &[] },
+                    layer,
+                    perp,
+                    p_step,
+                    paint,
+                );
+                fill_core_span::<CULL>(&mut row_px[c0..c1], if CULL { &row_occ[c0..c1] } else { &[] }, layer, paint);
+                let mut p_after = perp;
+                for _ in 0..c1 {
+                    p_after += p_step;
+                }
+                shade_body_fringe::<CULL>(
+                    &mut row_px[c1..],
+                    if CULL { &row_occ[c1..] } else { &[] },
+                    layer,
+                    p_after,
+                    p_step,
+                    paint,
+                );
+                return;
+            }
+        }
+    }
+
+    if let Some(solid) = paint.opaque_px {
+        if !CULL {
+            for px in row_px.iter_mut() {
+                let dist = perp.abs();
+                perp += p_step;
+                if dist < outset_f {
+                    if dist <= inner_r {
+                        *px = solid;
+                    } else {
+                        let alpha = ((outset_f - dist) * inv_blur).min(1.0);
+                        *px = blender.blend(*px, alpha);
+                    }
+                }
+            }
+        } else {
+            for (px, &occ) in row_px.iter_mut().zip(row_occ) {
+                let dist = perp.abs();
+                perp += p_step;
+                if dist < outset_f && occ <= layer {
+                    if dist <= inner_r {
+                        *px = solid;
+                    } else {
+                        let alpha = ((outset_f - dist) * inv_blur).min(1.0);
+                        *px = blender.blend(*px, alpha);
+                    }
+                }
+            }
+        }
+    } else if !CULL {
+        for px in row_px.iter_mut() {
+            let dist = perp.abs();
+            perp += p_step;
+            if dist < outset_f {
+                let alpha = if dist <= inner_r { 1.0 } else { ((outset_f - dist) * inv_blur).min(1.0) };
+                *px = blender.blend(*px, alpha);
+            }
+        }
+    } else {
+        for (px, &occ) in row_px.iter_mut().zip(row_occ) {
+            let dist = perp.abs();
+            perp += p_step;
+            if dist < outset_f && occ <= layer {
+                let alpha = if dist <= inner_r { 1.0 } else { ((outset_f - dist) * inv_blur).min(1.0) };
+                *px = blender.blend(*px, alpha);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn shade_body_fringe<const CULL: bool>(
+    row_px: &mut [[u8; 4]],
+    row_occ: &[u8],
+    layer: u8,
+    mut perp: f32,
+    p_step: f32,
+    paint: &SegPaint,
+) {
+    let outset_f = paint.outset_f;
+    let inner_r = paint.inner_r;
+    let inv_blur = paint.inv_blur;
+    let blender = &paint.blender;
     if let Some(solid) = paint.opaque_px {
         if !CULL {
             for px in row_px.iter_mut() {
@@ -1206,16 +1475,25 @@ fn rasterize_segment<const CULL: bool>(
         let row_px = &mut target.px[start_idx..end_idx];
         let row_occ: &[u8] = if CULL { &target.occ[start_idx..end_idx] } else { &[] };
         let cx0 = rx0 as f64 + 0.5;
-        let perp0 = ((cx0 - a[0]) * nx + (cy - a[1]) * ny) as f32;
+        let perp_base = (cx0 - a[0]) * nx + (cy - a[1]) * ny;
+        let perp0 = perp_base as f32;
 
         let mut aa0 = 0.0f32;
         let mut ab0 = 0.0f32;
-        let body_only = if paint.stable {
-            aa0 = ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32;
-            ab0 = ((cx0 - b[0]) * ux + (cy - b[1]) * uy) as f32;
-            false
-        } else if flat_both {
+        let body_only = if flat_both {
             true
+        } else if paint.stable {
+            let last_k = (rx1 - 1 - rx0) as f64;
+            let cx1 = cx0 + last_k;
+            let a0_f64 = (cx0 - a[0]) * ux + (cy - a[1]) * uy;
+            let a1_f64 = (cx1 - a[0]) * ux + (cy - a[1]) * uy;
+            let b0_f64 = (cx0 - b[0]) * ux + (cy - b[1]) * uy;
+            let b1_f64 = (cx1 - b[0]) * ux + (cy - b[1]) * uy;
+            aa0 = a0_f64 as f32;
+            ab0 = b0_f64 as f32;
+            let need_start = !matches!(start.shape, EndShape::Flat) && ((a0_f64 as f32) < 0.0 || (a1_f64 as f32) < 0.0);
+            let need_end = !matches!(end.shape, EndShape::Flat) && ((b0_f64 as f32) > 0.0 || (b1_f64 as f32) > 0.0);
+            !need_start && !need_end
         } else {
             aa0 = ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32;
             ab0 = ((cx0 - b[0]) * ux + (cy - b[1]) * uy) as f32;
@@ -1227,19 +1505,39 @@ fn rasterize_segment<const CULL: bool>(
 
         if body_only {
             if let Some(segment) = pattern {
-                let mut along = if flat_both { ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32 } else { aa0 };
-                let mut perp = perp0;
-                for (k, px) in row_px.iter_mut().enumerate() {
-                    let (p, aa) = (perp, along);
-                    perp += p_step;
-                    along += u_step;
-                    let dist = p.abs();
-                    if dist < outset_f && (!CULL || row_occ[k] <= layer) && px_mask.is_none_or(|m| m.get(rx0 + k, y)) {
-                        segment.blend(paint, px, aa, p, dist);
+                if paint.stable {
+                    for (k, px) in row_px.iter_mut().enumerate() {
+                        let cx = cx0 + k as f64;
+                        let p = ((cx - a[0]) * nx + (cy - a[1]) * ny) as f32;
+                        let aa = ((cx - a[0]) * ux + (cy - a[1]) * uy) as f32;
+                        let dist = p.abs();
+                        if dist < outset_f
+                            && (!CULL || row_occ[k] <= layer)
+                            && px_mask.is_none_or(|m| m.get(rx0 + k, y))
+                        {
+                            segment.blend(paint, px, aa, p, dist);
+                        }
+                    }
+                } else {
+                    let mut along = if flat_both { ((cx0 - a[0]) * ux + (cy - a[1]) * uy) as f32 } else { aa0 };
+                    let mut perp = perp0;
+                    for (k, px) in row_px.iter_mut().enumerate() {
+                        let (p, aa) = (perp, along);
+                        perp += p_step;
+                        along += u_step;
+                        let dist = p.abs();
+                        if dist < outset_f
+                            && (!CULL || row_occ[k] <= layer)
+                            && px_mask.is_none_or(|m| m.get(rx0 + k, y))
+                        {
+                            segment.blend(paint, px, aa, p, dist);
+                        }
                     }
                 }
             } else if !steep && p_step == 0.0 && px_mask.is_none() {
-                shade_horizontal_span(row_px, row_occ, CULL, layer, perp0, paint);
+                shade_horizontal_span::<CULL>(row_px, row_occ, layer, perp0, paint);
+            } else if paint.stable {
+                shade_stable_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp_base, nx, paint);
             } else {
                 shade_body_span::<CULL>(row_px, row_occ, layer, px_mask, rx0, y, perp0, p_step, paint);
             }
@@ -1613,22 +1911,69 @@ mod tests {
 
     #[test]
     fn pan_stroke_coverage_is_independent_of_the_clip_start() {
-        let draw = |x| {
-            let mut t = Target::new(512, 32);
-            let layout = ThinLayout { cap: Cap::Round, join: Join::Round, miter_limit: 2.0, round_limit: 1.05 };
-            let painter = PathPainter::new([x, 0, 512, 32], layout, [1.; 4], 2.5, 1., Shift::default(), true);
-            let mut scratch = Scratch::default();
-            scratch.pts.extend_from_slice(&[[1.25, 5.25], [511.5, 5.75]]);
-            painter.draw_path(&mut t, None, false, &mut scratch, None);
-            t.px
-        };
-        let full = draw(0);
-        assert!(full.iter().any(|p| (1..255).contains(&p[3])));
-        for x in [17, 83, 255, 507] {
-            let clipped = draw(x);
-            for y in 0..32 {
-                let span = y * 512 + x..(y + 1) * 512;
-                assert_eq!(full[span.clone()], clipped[span], "clip at {x}, row {y}");
+        for c in [[1.; 4], [0.5, 0.25, 0.75, 0.5]] {
+            for path in [[[1.25, 5.25], [511.5, 5.75]], [[1.25, 16.0], [511.5, 16.0]], [[1.25, 5.25], [511.5, 25.75]]] {
+                let draw = |x| {
+                    let mut t = Target::new(512, 32);
+                    let layout = ThinLayout { cap: Cap::Round, join: Join::Round, miter_limit: 2.0, round_limit: 1.05 };
+                    let painter = PathPainter::new([x, 0, 512, 32], layout, c, 3.5, 1., Shift::default(), true);
+                    let mut scratch = Scratch::default();
+                    scratch.pts.extend_from_slice(&path);
+                    painter.draw_path(&mut t, None, false, &mut scratch, None);
+                    t.px
+                };
+                let full = draw(0);
+                assert!(full.iter().any(|p| (1..255).contains(&p[3])));
+                for x in [17, 83, 255, 507] {
+                    let clipped = draw(x);
+                    for y in 0..32 {
+                        let span = y * 512 + x..(y + 1) * 512;
+                        assert_eq!(full[span.clone()], clipped[span], "c={c:?} path={path:?} clip at {x}, row {y}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn simd_const_span_matches_scalar_const_blender() {
+        for c in [[0.2, 0.5, 0.8, 1.0], [0.4, 0.1, 0.3, 0.5], [0.9, 0.6, 0.1, 0.75]] {
+            let paint = SegPaint {
+                color: c,
+                stable: false,
+                outset: 3.5,
+                outset_f: 3.5,
+                outset_sq: 12.25,
+                inner_r: 2.5,
+                inv_blur: 1.0,
+                opaque_px: raster::opaque_pixel(c),
+                blender: Blender::new(c),
+                clip: [0, 0, 32, 1],
+            };
+            let base: Vec<[u8; 4]> = (0..19)
+                .map(|i| [(i * 13) as u8, (i * 29 + 7) as u8, (i * 53 + 11) as u8, (i * 17 + 40) as u8])
+                .collect();
+            let occ: Vec<u8> = (0..19).map(|i| (i % 5) as u8).collect();
+            for alpha in [0.15_f32, 0.5, 0.85, 1.0] {
+                let cb = paint.blender.prepare(alpha);
+                for cull in [false, true] {
+                    let mut actual = base.clone();
+                    let mut expected = base.clone();
+                    if cull {
+                        blend_const_span::<true>(&mut actual, &occ, 2, alpha, &paint);
+                        for (px, &o) in expected.iter_mut().zip(&occ) {
+                            if o <= 2 {
+                                *px = cb.blend(*px);
+                            }
+                        }
+                    } else {
+                        blend_const_span::<false>(&mut actual, &[], 2, alpha, &paint);
+                        for px in &mut expected {
+                            *px = cb.blend(*px);
+                        }
+                    }
+                    assert_eq!(actual, expected, "c={c:?} alpha={alpha} cull={cull}");
+                }
             }
         }
     }
