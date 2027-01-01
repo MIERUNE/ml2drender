@@ -11,7 +11,7 @@
     "mlt": "no host conversion for this MLT source"
   },
   "style_properties": {
-    "terrain": "terrain",
+    "terrain": "terrain outside static views with zero exaggeration or below the DEM zoom range",
     "sky": "sky",
     "font-faces": "requires the font-faces feature"
   },
@@ -19,7 +19,7 @@
     "debug": "tile labels or unsupported tile grid",
     "showOverdrawInspector": "unsupported overdraw shader or view",
     "showPadding": "debug overlay",
-    "localIdeographFontFamily": "browser-side local font rendering",
+    "localIdeographFontFamily": "requires font-faces, pinned host fonts and ML2D_IDEOGRAPHS=1",
     "addFakeCanvas": "canvas source (browser only)",
     "antialias": "MSAA outside static hard fill edges over an opaque background"
   }

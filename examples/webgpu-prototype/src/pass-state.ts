@@ -12,6 +12,12 @@ export class PassState {
 
   constructor(pass: GPURenderPassEncoder) { this.pass = pass; }
 
+  /** An inline composite overwrites the pipeline and scissor, but leaves stencil and vertex bindings intact. */
+  afterComposite() {
+    this.#pipeline = undefined;
+    this.#left = -1;
+  }
+
   pipeline(next: GPURenderPipeline) {
     if (this.#pipeline !== next) this.pass.setPipeline(this.#pipeline = next);
   }
