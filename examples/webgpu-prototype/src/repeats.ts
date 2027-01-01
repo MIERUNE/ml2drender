@@ -189,12 +189,27 @@ export const world = (view: string) => `${view}
 }
 @fragment fn fragment(@builtin(position) p: vec4f) -> @location(0) vec4f { if (foreign(p)) { discard; } return view.color; }`;
 
+/** Match project_tilted in line/strip.rs for solid and textured strokes. */
+export const lineEdge = `
+struct LineEdge { position: vec4f, squeeze: f32 }
+fn lineEdge(p: vec2f, offset: vec2f, outward: vec2f) -> LineEdge {
+  let edge = moved(p, offset + outward);
+  if (view.globe[6].w == 0 || view.globe[8].y == 0 || edge.w <= 0) { return LineEdge(edge, 1); }
+  // Measure the clip-space displacement in CSS pixels at the depth of the edge.
+  let center = moved(p, offset);
+  let seen = length((edge.xy - center.xy) / view.pixel) / edge.w;
+  let width = length(outward);
+  if (seen > 0 && width > 0) { return LineEdge(edge, width / seen); }
+  return LineEdge(edge, 1);
+}`;
+
 /**
  * Lines whose color or coverage varies along them. For `view.dash`: CSS pixels at the integer zoom for each tile unit,
  * tile units for each unit of offset, how soft the ends of dashes are, and whether lines have dashes of their own.
  * `view.color` has the place, the rows and the length of those that all lines have.
  */
 export const strip = (view: string, kind: 'dash' | 'linePattern' | 'gradient') => `${view}
+${lineEdge}
 @group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
 @group(1) @binding(3) var<storage, read> strokes: array<vec4f>;
 /** The width at the integer zoom, and the dashes. */
@@ -217,7 +232,7 @@ struct Out {
   @builtin(position) position: vec4f,
   /** The color, the image of a pattern, or the opacity of a gradient. */
   @location(0) @interpolate(flat) color: vec4f,
-  @location(1) @interpolate(flat) stroke: vec4f,
+  @location(1) stroke: vec4f,
   @location(2) side: vec4f,
   /** Where the dashes are and how many rows they have. */
   @location(3) @interpolate(flat) dash: vec2f,
@@ -236,7 +251,7 @@ struct Out {
       : `if (row == 0xffffffffu || color.x == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }`}
   let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
   let extrude = vec4f(bytes) / 63;
-  let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
+  let edge = lineEdge(p, stroke.w * side.y * extrude.zw, stroke.x * extrude.xy);
   let own = widths[pickWidth(slot)];
   // A line that grows from nothing uses its current width.
   var width = own.x;
@@ -256,7 +271,7 @@ struct Out {
     x = along * repeats - longer * stroke.w * view.dash.y * repeats;
   }`}
   if (view.dash.y < 0) { x = along; }
-  return Out(moved(p, shift), color, vec4f(stroke.xyz, soft), vec4f(side, x, progress), dash.xy, row);
+  return Out(edge.position, color, vec4f(stroke.xy, stroke.z * edge.squeeze, soft), vec4f(side, x, progress), dash.xy, row);
 }
 fn distanceIn(at: u32, x: f32, y: u32) -> f32 {
   let i0 = u32(i32(floor(x))) & 255u;
