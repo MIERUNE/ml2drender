@@ -169,13 +169,7 @@ fn draw_tessellated(
                 {
                     // Keep the tessellated distances for the atlas, including tile-edge restarts.
                     let width = style.dash_width(f, &tf.tile, values.width);
-                    let gamma = (1.0 / dpr / texture.length) as f32;
-                    let dash =
-                        (!texture.is_solid(gamma, width as f32)).then_some(crate::render::line_segment::DashPaint {
-                            texture,
-                            gamma: gamma / width as f32,
-                            scale: strips.tileratio / texture.length / width,
-                        });
+                    let dash = style.flat_dash(texture, width, &tf.tile);
                     tile.draw_thin_strip(&painter, target, affine, tess, fl, dash, &mut scratch.segments);
                     continue;
                 } else if let Some(quad) = tile.quad
