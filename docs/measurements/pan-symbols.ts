@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import { center } from '../../examples/browser/replay/trajectory.ts';
-import { getFrameUpdate, MapRenderer, type StyleSpecification, type View } from '../../packages/ml2drender/src/index.ts';
+import { ContinuousRenderer } from '../../packages/ml2drender/internal/continuous.ts';
+import { getFrameUpdate, type StyleSpecification, type View } from '../../packages/ml2drender/src/index.ts';
 
 const assets = 'fixtures/render/assets/';
 const [before, after, mode] = process.argv.slice(2);
@@ -69,7 +70,7 @@ async function compare(name: string, style: StyleSpecification, pixelRatio: numb
   full.layers.push({ id: 'end', type: 'background', paint: { 'background-opacity': 0 } });
   const runs = await Promise.all(builds.map(async (wasm, i) => ({
     ms: [] as number[],
-    r: await MapRenderer.init(forceFull && !i ? full : style, {
+    r: await ContinuousRenderer.init(forceFull && !i ? full : style, {
       wasm, cache: { ttlMs: Infinity }, symbolFadeDuration: fade, onInvalidate() {}, onError(e) { throw e; },
       async loadResource(url) {
         assert(url.startsWith('local://'));
@@ -178,7 +179,7 @@ async function diagonal(pixelRatio: number) {
   const style = points(origin);
   style.layers.pop();
   const zoom = 15.25, scale = 512 * 2 ** zoom * pixelRatio;
-  const create = () => MapRenderer.init(style, {
+  const create = () => ContinuousRenderer.init(style, {
     wasm: builds[1], cache: { ttlMs: Infinity }, onInvalidate() {}, symbolFadeDuration: 180,
   });
   const active = await create(), reference = await create();
@@ -188,7 +189,7 @@ async function diagonal(pixelRatio: number) {
       const t = Math.min(i / 63, 1);
       const x = 145.32 * pixelRatio * t, y = 56.27 * pixelRatio * t;
       const view = { width: 496, height: 384, center: move(origin, scale, x, y), zoom, pixelRatio };
-      const draw = (r: MapRenderer) => i === 64 ? r.renderView(view)
+      const draw = (r: ContinuousRenderer) => i === 64 ? r.renderView(view)
         : r.renderPixelPan(view, { origin, dx: Math.round(x), dy: Math.round(y) });
       const frame = await draw(active);
       if (getFrameUpdate(frame)?.previous !== undefined) reused++;

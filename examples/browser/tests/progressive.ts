@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { MapRenderer, type StyleSpecification } from '@ml2drender/wasm';
+import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
 const style: StyleSpecification = {
@@ -19,7 +20,7 @@ test('pending views reuse cached parents and children, then converge without ext
     let requests = 0;
     let ready = Promise.withResolvers<void>();
     let resource = Promise.withResolvers<Uint8Array<ArrayBuffer> | null>();
-    const r = await MapRenderer.init(style, {
+    const r = await ContinuousRenderer.init(style, {
       wasm, onInvalidate: () => ready.resolve(),
       loadResource: () => { requests++; return resource.promise; },
     });
@@ -52,7 +53,7 @@ for (const handled of [true, false]) {
     const turn = () => new Promise(resolve => setImmediate(resolve));
     let time = 0, requests = 0, dirty = false, online = false;
     const errors: unknown[] = [];
-    const r = await MapRenderer.init(style, {
+    const r = await ContinuousRenderer.init(style, {
       wasm, cache: { clock: () => time }, onInvalidate: () => { dirty = true; },
       onError: handled ? error => errors.push(error) : undefined,
       loadResource: async () => { requests++; if (!online) throw new Error('offline'); return null; },
@@ -113,7 +114,7 @@ test('child raster tiles crossfade over cached parents independently of symbolFa
       sources: { r: { type: 'raster', tileSize: 512, maxzoom: 1, tiles: ['local://{z}/{x}/{y}'] } },
       layers: [{ id: 'r', type: 'raster', source: 'r', paint: { 'raster-fade-duration': duration } }],
     };
-    const r = await MapRenderer.init(fadeStyle, {
+    const r = await ContinuousRenderer.init(fadeStyle, {
       wasm,
       symbolFadeDuration,
       onInvalidate: () => wake.resolve(),

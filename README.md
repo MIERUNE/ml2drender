@@ -325,7 +325,8 @@ await update({ style, view, globalState: { selectedId } });
   A resource that arrives but cannot be read goes to `onResourceError` (`console.warn` by default) and is not requested again until it expires.
 - If the renderer crashes in Wasm, for example because it reached `memoryLimit`, the session starts a new one and draws
   the same revision again. `onError` receives the crash. Tiles are loaded again and fades restart. Each revision gets
-  one such attempt. If that crashes too, `render` rejects until you submit another view or style.
+  one such attempt. If that crashes too, `render` rejects until you submit another view or style. A map canvas reports
+  that once. The view may then need a larger `memoryLimit`.
   A `MapRenderer` does not restart. Create a new one.
 - When resources reach `cache.ttlMs`, a Wasm session keeps drawing them, downloads those in view again and notifies
   subscribers as each one arrives. Transitions and fades continue. If a download fails, the old content stays.
@@ -901,14 +902,6 @@ await renderer.renderView(view, { globalState: { building: '#69c' } });
 For other changes, such as different layers or sources, create another renderer. For a map on screen, use
 a [session](#declarative-map-sessions): it accepts a new style at any time, draws while resources load and
 animates changes.
-
-These members of `MapRenderer` are deprecated and will be removed in 2.0:
-
-| Deprecated | Use instead |
-|---|---|
-| `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange` | `globalState`, another renderer, or a session |
-| `setStyle` | Another renderer, or a session |
-| `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading` | A session, including [projected views](#use-a-projected-crs-in-a-session). |
 
 ### Keep an overlay across base style changes
 

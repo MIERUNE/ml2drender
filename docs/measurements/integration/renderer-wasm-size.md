@@ -140,6 +140,28 @@ With the core crate at `s`, hillshade and raster cases took 50–65% longer. Thr
 
 To reproduce, change `-inline-threshold` in `.cargo/config.toml` and build as [below](#reproduction). To find functions that need `#[inline]`, build both modules with `CARGO_PROFILE_WASM_STRIP=none` and without `--compress-relocations`, run `node --cpu-prof scripts/bench.ts` with a `--filter`, and look for functions that take time only in the smaller module.
 
+### Raising the limit to 100
+
+Measured on 2027-01-01 on `d1d65741`, on the same kind of machine. The module had grown since, and a limit of 100 was now measurably faster than 50. Two source changes go with it. `MeshBuilder::project`, which runs for every polygon, stays a function of its own, because a lower limit moved it into a closure that runs once per bucket. `Ctx::eval_context` no longer copies an environment for each evaluated property.
+
+| Build | Raw | gzip 9 | Brotli 11 |
+|---|---:|---:|---:|
+| Threshold 50 | 4,952,025 | 1,875,772 | 1,390,994 |
+| Threshold 100 and the two changes | 5,080,122 | 1,927,558 | 1,422,996 |
+
+This adds 51,786 gzip bytes (2.8%). CPU time of the second build relative to the first, as the median of paired ratios in two runs on a busy machine:
+
+| Case | First run | Second run |
+|---|---:|---:|
+| Bright z14–17, 340 XYZ tiles | −3.5% | −4.3% |
+| Basic z14–17, 340 XYZ tiles | −1.4% | −1.4% |
+| Bright in LAEA Europe, z15 | −2.9% | −2.8% |
+| Translucent fills on a globe | −3.9% | −4.0% |
+
+No other case changed clearly. All 18,247 images of `scripts/compare-wasm.ts` matched.
+
+On `3deb46da`, before the source changes, the default limit of 250 was 4–6% faster than 100 on the Bright series and about 11% faster on the globe, for 174,789 more gzip bytes. Limits of 150 and 200 saved 72,781 and 33,012 gzip bytes against the default. With both changes, the Bright series takes 2–3% longer than with the default limit. Setting `opt-level` to `s` for the style VM, `i_overlay` and five other external crates changed the size by less than 1%.
+
 ## Reproduction
 
 Build each renderer revision with its lockfile and `.cargo/config.toml` for SIMD128. The default Wasm profile uses optimization level 3, LTO, one codegen unit, aborting panics and stripping. For the Pages variant add `--no-default-features`. For the size variant set `CARGO_PROFILE_WASM_OPT_LEVEL=s`. For the local comparison replace only the style dependency's Git source and revision in `crates/core/Cargo.toml` with paths to the two VM checkouts and adjust the corresponding lockfile source. Checkout paths can affect byte counts.

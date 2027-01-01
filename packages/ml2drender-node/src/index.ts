@@ -49,7 +49,7 @@ export type {
 } from '../../ml2drender/src/query.ts';
 
 export type {
-  Crs, FeatureState, ImageFormat, InitOptions, LayerEdit, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
+  Crs, FeatureState, ImageFormat, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
   QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
@@ -173,9 +173,6 @@ class NativeBackend implements Backend {
   /** The reused core (none with a TTL of 0). */
   #core: Core | undefined;
   #ticket = 0;
-  readonly #activeRenders = new Set<Promise<unknown>>();
-  #writes: Promise<void> = Promise.resolve();
-  #pendingWrites = 0;
 
   constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, glJsBreaks: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
     this.#style = style;
@@ -194,7 +191,7 @@ class NativeBackend implements Backend {
     let attributions: RenderResult['attributions'] = [];
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;
-    const bytes = await this.#startRender(
+    const bytes = await this.#run(
       view, null, state ?? { globalState: null, featureState: null }, signal, async (native, oldest) => {
         if (frame) camera = 'projjson' in view ? projectedCamera(view, coordinates) : native.screenCamera() ?? undefined;
         const pixels = await native.render(oldest);
@@ -208,7 +205,7 @@ class NativeBackend implements Backend {
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
-    return this.#startRender(box, source, undefined, signal, (native, oldest) => native.exportTile(oldest));
+    return this.#run(box, source, undefined, signal, (native, oldest) => native.exportTile(oldest));
   }
 
   encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>> {
@@ -240,23 +237,6 @@ class NativeBackend implements Backend {
     return coordinates.inverse(projjson, x, y);
   }
 
-  enqueueWrite(write: () => void): Promise<void> {
-    this.#assertUsable();
-    this.#pendingWrites++;
-    const previous = this.#writes;
-    const result = previous.then(async () => {
-      if (this.#activeRenders.size > 0) {
-        await Promise.allSettled([...this.#activeRenders]);
-      }
-      this.#assertUsable();
-      write();
-    }).finally(() => {
-      this.#pendingWrites--;
-    });
-    this.#writes = result.catch(() => {});
-    return result;
-  }
-
   validateOverlay(json: string): void {
     binding.validateOverlay(json);
   }
@@ -280,15 +260,15 @@ class NativeBackend implements Backend {
     this.snapshot = snapshot;
   }
 
-  editLayers(json: string, captured?: readonly StyleEdit[]): void {
+  editLayers(json: string, captured: readonly StyleEdit[]): void {
     const core = this.#acquire();
     try {
       core.native.applyLayerEdits(json);
     } finally {
       this.#releaseCore(core);
     }
-    const edits = this.snapshot.record(json, captured);
-    if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(core.native);
+    this.snapshot.record(captured);
+    if (captured.some(e => e.type === 'remove-source')) forgetFeatureState(core.native);
   }
 
   prepare(): void {
@@ -318,32 +298,6 @@ class NativeBackend implements Backend {
 
   #assertUsable(): void {
     if (this.#disposed) throw new Error('Renderer has been disposed');
-  }
-
-  #startRender(
-    view: CoreView | CoreBox,
-    source: string | null,
-    state: CoreState | undefined,
-    signal: AbortSignal | undefined,
-    finish: (native: NativeRenderer, oldest: number) => Promise<Uint8Array<ArrayBuffer>>,
-  ): Promise<Uint8Array<ArrayBuffer>> {
-    this.#assertUsable();
-    throwIfAborted(signal);
-    const run = async () => {
-      while (this.#pendingWrites > 0) {
-        await this.#writes;
-        this.#assertUsable();
-        throwIfAborted(signal);
-      }
-      const promise = this.#run(view, source, state, signal, finish);
-      this.#activeRenders.add(promise);
-      try {
-        return await promise;
-      } finally {
-        this.#activeRenders.delete(promise);
-      }
-    };
-    return run();
   }
 
   #withNative<T>(core: Core, fn: () => Promise<T> | T): Promise<T> {

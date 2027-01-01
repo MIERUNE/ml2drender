@@ -10,7 +10,6 @@ title: Open design issues
 | [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU, terminal and WebGPU renderers share? | Run the [WebGPU prototype](../../examples/webgpu-prototype/README.md)'s commands in a native host before opening the interface. |
 | [Software perspective](software-perspective.md) | Which CPU views need the terrain and elevated-line meshes? | Compare distant coverage and picking with the shared camera. |
 | [Interactive map roadmap](interactive-map-roadmap.md) | Which workflows can each binding support today? | Check implementation limits and evidence for the target workflow. |
-| [MapRenderer slimming](map-renderer-slimming.md) | What has to move before edits and continuous frames leave `MapRenderer` in 2.0? | List the remaining users in the demo, tests and benchmarks. |
 | [Optional Wasm modules](wasm-modules.md) | Which features should load on demand, and which should stay linked into the renderer? | Compare a projected render through a Wasm function table with the same Rust build linked statically. Measure encoder size separately. |
 | [Map experience metrics](map-experience-metrics.md) | How should we measure what a person sees while a map loads and moves? | Check the [GL JS comparison](../measurements/zoom-response.md) on a real phone and include library downloads on first visits. |
 | [Background reuse during hover](hover-background-reuse.md) | Can a stationary map reuse pixels and preserve picking? | Compare upper and lower highlights with picking enabled and disabled. |
@@ -32,5 +31,6 @@ title: Open design issues
 | --- | --- |
 | [ADR 0004 adoption](reactivity.md) | [ADR 0004](../decisions/0004-reactivity.md), accepted 2026-12-30. |
 | [Draft session contract](interactive-map-api.md) | [What a map session guarantees](../map-sessions.md). |
+| [MapRenderer slimming](map-renderer-slimming.md) | Edits and continuous frames left `MapRenderer` on 2027-01-01. |
 
 See the [record conventions](../README.md#maintaining-the-records) and [architecture decisions](../decisions/README.md) for how issues are resolved.

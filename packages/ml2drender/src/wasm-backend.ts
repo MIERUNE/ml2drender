@@ -34,9 +34,6 @@ function encodePixels(w: WasmExports, ptr: number, len: number, width: number, h
   return w.encode_jpeg(ptr, len, width, height, format.jpeg);
 }
 
-// Only the demo imports this key. The prototype command stream is private.
-export const renderGpuFrame = Symbol('WebGPU prototype frame');
-
 type Finish = (handle: number, oldest: number) => number;
 
 /** What a backend is created with. None of it changes afterwards. */
@@ -65,9 +62,6 @@ export interface BackendSettings {
   /** Set for a session. A failed download then neither asks for a redraw nor fails one. */
   onArrival?: () => void;
 }
-
-/** What only a session sets. */
-export type SessionSettings = Partial<Pick<BackendSettings, 'queryable' | 'onArrival' | 'reusePixelBuffer' | 'retryPolicy'>>;
 
 /** The core in WASM, with resources fetched once for overlapping renders. */
 export class WasmBackend implements Backend {
@@ -319,7 +313,7 @@ export class WasmBackend implements Backend {
     });
   }
 
-  editLayers(json: string, captured?: readonly StyleEdit[]): void {
+  editLayers(json: string, captured: readonly StyleEdit[]): void {
     this.guardWasm(() => {
       const w = this.wasm;
       const bytes = encoder.encode(json);
@@ -343,12 +337,12 @@ export class WasmBackend implements Backend {
           if (!keep && !brokenInstances.has(w)) w.renderer_free(handle);
         }
       }
-      const edits = this.snapshot.record(json, captured);
+      this.snapshot.record(captured);
       if (live) {
         // A deleted generation loses its selection even if the next draw
         // presents exactly the same snapshot of feature state.
-        if (edits.some(e => e.type === 'remove-source')) forgetFeatureState(live);
-        this.resources.refreshNotifications(live, edits);
+        if (captured.some(e => e.type === 'remove-source')) forgetFeatureState(live);
+        this.resources.refreshNotifications(live, captured);
       }
     });
   }

@@ -34,7 +34,7 @@ In Rust, add records using `LocalGlyphs::insert(stack, text, metrics, data)` and
 
 Declared font faces get first choice. For a single character supported by PBF, an available range takes precedence even if that range omits the character. Missing endpoints, failed ranges, and complex clusters can use a host glyph. Progressive frames wait for the selected declared font or the ordinary character's PBF range to finish loading before using a fallback. An unrelated pending range does not block other glyphs.
 
-JS `setStyle` keeps the snapshot supplied to `MapRenderer.init`. A new renderer can use another snapshot. In Rust, use `set_compiled_style` to install a style with its own snapshot. Calling `set_style` with plain JSON compiles a style without host glyphs.
+In JS, a session keeps the glyphs of its `localGlyphs` option when its style changes, and each `MapRenderer` keeps those given to `init`. A new session or renderer can use others. In Rust, use `set_compiled_style` to install a style with its own snapshot. Calling `set_style` with plain JSON compiles a style without host glyphs.
 
 Inline GeoJSON filters can evaluate `is-supported-script` during compilation. That expression has no stack parameter, so it recognizes a supplied cluster from any stack. Drawing still looks up the exact stack. The renderer does not request new local glyphs as tiles arrive. Initialize a new snapshot to add characters. Applications should bound the table to the labels they need. Vertical alternates remain a feature of declared fonts.
 

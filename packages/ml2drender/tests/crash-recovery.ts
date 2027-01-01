@@ -115,13 +115,15 @@ await using({}, async ({ session, errors }) => {
 await using({}, async ({ session, errors }) => {
   await session.submit({ view, style: dot('#204060') });
   traps[DRAW] = Infinity;
-  await assert.rejects(session.render(), /simulated trap/);
+  const failure = await session.render().catch((error: unknown) => error) as Error;
+  assert.match(failure.message, /crashed again on this view.*memoryLimit/);
+  assert.match((failure.cause as Error).message, /simulated trap/);
   assert.equal(instances, 2);
-  await assert.rejects(session.render(), /crashed earlier/);
+  assert.equal(await session.render().catch((error: unknown) => error), failure);
   assert.equal(instances, 2);
   assert.equal(errors.length, 1);
   await session.submitView({ ...view, zoom: 3 });
-  await assert.rejects(session.render(), /simulated trap/);
+  await assert.rejects(session.render(), /crashed again/);
   assert.equal(instances, 3);
   traps[DRAW] = 0;
   await session.submitView({ ...view, zoom: 1 });
@@ -184,9 +186,10 @@ for (const count of [1, Infinity]) {
     const frame = (await redrawn())!;
     assert.deepEqual([...frame.image.data.subarray(0, 4)], [0x12, 0x34, 0x56, 255]);
     if (count === 1) assert.ok(await session.render());
-    else await assert.rejects(session.render(), /crashed earlier/);
+    else await assert.rejects(session.render(), /crashed again/);
     assert.equal(instances, 2);
-    assert.ok(errors.length >= 1);
+    // Only the restart is reported, with what crashed.
+    assert.deepEqual(errors.map(e => (e as Error).message), ['The renderer crashed and was restarted: simulated trap in renderer_provide']);
   });
 }
 

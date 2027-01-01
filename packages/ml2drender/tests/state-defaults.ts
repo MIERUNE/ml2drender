@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification } from '../src/index.ts';
-import { serializeStylePatch, StyleSnapshot } from '../src/api.ts';
+import { StyleSnapshot } from '../src/api.ts';
 import { capture, planEdits } from '../src/snapshot.ts';
 
 const view = { center: [0, 0] as [number, number], width: 128, height: 64, zoom: 0 };
@@ -13,7 +13,7 @@ function checkDefaultReplay() {
     const style = capture(next, base) as StyleSpecification;
     const edits = planEdits(base, style);
     assert.ok(edits);
-    snapshot.record(serializeStylePatch(edits, snapshot.revision), edits);
+    snapshot.record(edits);
     base = style;
     return edits;
   }
@@ -28,7 +28,7 @@ function checkDefaultReplay() {
   assert.deepEqual(JSON.parse(snapshot.replay!).edits, []);
   const original = { ...empty, state: { ink: { default: 'red' } } };
   const changed = new StyleSnapshot(original);
-  changed.record(serializeStylePatch(planEdits(original, empty)!, 0));
+  changed.record(planEdits(original, empty)!);
   assert.deepEqual(JSON.parse(changed.replay!).edits, [{ type: 'remove-state-declaration', key: 'ink' }]);
   const richer = { ...empty, state: { ink: { default: 'red', metadata: false } } };
   assert.equal(planEdits(empty, richer), null);

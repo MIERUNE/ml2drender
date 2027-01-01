@@ -12,7 +12,7 @@ This issue is closed. [ADR 0004](../decisions/0004-reactivity.md) was accepted o
 
 | Question | Decision |
 | --- | --- |
-| What leaves `MapRenderer`? | Its edits and continuous-frame hooks, in 2.0. See [the remaining work](map-renderer-slimming.md). |
+| What leaves `MapRenderer`? | Its edits and continuous-frame hooks. [They were removed](map-renderer-slimming.md) on 2027-01-01. |
 | What keeps feature state after a source is replaced? | The feature ID, as in a fresh session. Use stable IDs or `promoteId` for selections. |
 | Do sprites and glyphs refresh at an unchanged URL? | No. They are immutable per URL within a session. |
 | How do overlays refer to the base style? | Through `slots` or `beforeId` for order and `baseSources` for data (#479). Scopes stay isolated otherwise. |

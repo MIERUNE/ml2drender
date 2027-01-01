@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import { createCache, type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SharedCache, type SourceTile, type Tile, type View } from '@ml2drender/wasm';
 import type { StyleSpecification } from 'maplibre-gl';
+import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 import { frameBitmap, releaseSurface } from './bitmap.ts';
 import { resourceLoader } from './resource-cache.ts';
 import { traceResources } from './resource-timing.ts';
@@ -45,7 +46,7 @@ let shareGlyphs = false;
 let shared: SharedCache | undefined;
 let generation = 0;
 const jobs = new Map<number, AbortController>();
-let renderer: MapRenderer | undefined;
+let renderer: MapRenderer | ContinuousRenderer | undefined;
 let gpu: Awaited<ReturnType<typeof import('./gpu.ts').createGpu>> | undefined;
 const worker = self as DedicatedWorkerGlobalScope;
 
@@ -53,7 +54,7 @@ const errorMessage = (error: unknown) => error instanceof Error ? error.message 
 
 // The demo assigns a new projection name every time the definition or grid changes.
 let projected: ProjectedRenderer | undefined;
-function projection(active: MapRenderer, crs: Crs) {
+function projection(active: MapRenderer | ContinuousRenderer, crs: Crs) {
   if (!projected || !crs.name || projected.crs.name !== crs.name) projected = active.projected(crs);
   return projected;
 }
@@ -103,13 +104,17 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
         gpu = device;
         startingGpu = false;
       }
-      const loaded = await MapRenderer.init(request.style, {
-        // Like `createBrowserMap`. Large screens and dense 3D tiles can exceed the default.
-        memoryLimit: gpu || request.continuous ? 512 << 20 : undefined,
-        wasm: gpu?.wasm ?? wasm, onInvalidate, onError, overlapGlyphs: request.glyphs?.overlap ?? true,
+      const options: InitOptions = {
+        wasm: gpu?.wasm ?? wasm, overlapGlyphs: request.glyphs?.overlap ?? true,
         localIdeographFontFamily: request.glyphs?.local === false ? false : 'sans-serif',
-        cache, symbolFadeDuration: request.symbolFadeDuration, loadResource,
-      });
+        cache, loadResource,
+      };
+      const loaded = !request.continuous ? await MapRenderer.init(request.style, options)
+        : await ContinuousRenderer.init(request.style, {
+          ...options, onInvalidate, onError, symbolFadeDuration: request.symbolFadeDuration,
+          // Like `createBrowserMap`. Large screens and dense 3D tiles can exceed the default.
+          memoryLimit: 512 << 20,
+        });
       if (request.generation !== generation) return loaded.dispose();
       renderer = loaded;
       worker.postMessage({ kind: 'ready', generation } satisfies WorkerResponse);
@@ -147,13 +152,13 @@ worker.onmessage = async (event: MessageEvent<WorkerModule | WorkerRequest>) => 
     }
     let result: TileImage;
     if (gpu) {
-      if (request.kind !== 'view') throw new Error('WebGPU requires a continuous view');
+      if (request.kind !== 'view' || !(active instanceof ContinuousRenderer)) throw new Error('WebGPU requires a continuous view');
       const frame = await gpu.render(active, request.view, signal, request.crs);
       result = { ...frame, renderMs: performance.now() - started };
     } else {
       const target = request.crs ? projection(active, request.crs) : active;
       const image = request.kind === 'render' ? await target.renderTile(request.tile, { signal })
-        : request.view.pan && !request.crs ? await active.renderPixelPan(request.view, request.view.pan, signal)
+        : request.view.pan && !request.crs && active instanceof ContinuousRenderer ? await active.renderPixelPan(request.view, request.view.pan, signal)
         : await target.renderView(request.view, { signal });
       if (request.generation !== generation) return;
       signal.throwIfAborted();

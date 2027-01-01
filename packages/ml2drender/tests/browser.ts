@@ -159,7 +159,7 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     for (const [, cb] of entries) cb(clock);
   };
 
-  const subs = new Set<() => void>();
+  const subs = new Set<(revision?: number) => void>();
   let renderCalls = 0;
   let presentedCount = 0;
   let nextResolve: ((frame: MapFrame | undefined) => void) | undefined;
@@ -242,6 +242,17 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
   await Promise.resolve();
   assert.equal(errors.length, 1);
   assert.equal(scheduled.size, 0);
+
+  // The same failure is reported again only for another revision.
+  for (const [revision, reports] of [[undefined, 1], [2, 2], [undefined, 2]] as const) {
+    failNext = true;
+    for (const fn of subs) fn(revision);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(failNext, false);
+    assert.equal(errors.length, reports);
+  }
 
   // A restored canvas is blank, so an idle map draws again and uploads every pixel.
   const shown = makeImage(32, 32);

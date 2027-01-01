@@ -16,6 +16,7 @@ use crate::expression::{
     style::{Key, LayerType, Paint},
 };
 use crate::feature_state::FeatureStateKey;
+use crate::sprite::StyleImage;
 use crate::symbol::draw::gpu::Sheet;
 
 /// What a shader reads for each slot or class from one channel.
@@ -251,6 +252,11 @@ impl<'a> Shared<'a> {
     pub(crate) fn image(&self, ctx: &Ctx, name: &Value, opacity: f64, least: f64) -> Shade {
         let image = pattern::image_name(name).and_then(|name| ctx.images.get(name));
         let Some(image) = image.filter(|i| opacity >= least && i.w > 0 && i.h > 0) else { return [0.; 4] };
+        self.sprite(image, opacity)
+    }
+
+    /// The same for an image that shows.
+    pub(crate) fn sprite(&self, image: &Rc<StyleImage>, opacity: f64) -> Shade {
         self.full.set(self.full.get() || image.w.max(image.h) >= 4096);
         let ratio = image.pixel_ratio as f32;
         [

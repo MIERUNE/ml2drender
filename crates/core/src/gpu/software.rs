@@ -16,6 +16,7 @@ use crate::{
         raster::{for_each_pixel, for_each_run},
     },
     reproject::Warp,
+    sprite::StyleImage,
     style::Layer,
     tile_resolution::FrameTiles,
 };
@@ -602,12 +603,14 @@ impl GlobeRaster<'_> {
         true
     }
 
+    /// `skin` is the image of a pattern, and where the corners are in its repeats.
     pub(crate) fn paint(
         &mut self,
         points: [Point; 3],
         weights: [[f64; 3]; 3],
         vertices: [[u32; 6]; 3],
         sun: [[f64; 3]; 3],
+        skin: Option<(&StyleImage, [[f64; 2]; 3])>,
     ) {
         let [r, g, b, a] = vertices[0][3].to_le_bytes();
         let rgb = [r, g, b].map(|v| f32::from(v) / f32::from(a.max(1)));
@@ -622,8 +625,15 @@ impl GlobeRaster<'_> {
             let length = dot(n, n).sqrt().max(1e-12);
             let light = self.light.with_direction(std::array::from_fn(|k| dot(w, sun.map(|v| v[k]))));
             let [grad, ao] = [0, 1].map(|k| dot(w, shade.map(|v| v[k])));
-            let [r, g, b] =
-                light.surface(rgb, n.map(|v| v / length), ao, grad).map(|v| (v * f32::from(a)).round() as u8);
+            let n = n.map(|v| v / length);
+            if let Some((image, places)) = skin {
+                let at = [0, 1].map(|k| dot(w, places.map(|v| v[k])) as f32);
+                let [r, g, b, alpha] = render::pattern::sample_fill(image, at).map(|v| v * f32::from(a));
+                let [red, green, blue] = light.pattern(n, ao, grad);
+                self.surface[i] = [r * red, g * green, b * blue, alpha].map(|v| v.round() as u8);
+                return;
+            }
+            let [r, g, b] = light.surface(rgb, n, ao, grad).map(|v| (v * f32::from(a)).round() as u8);
             self.surface[i] = [r, g, b, a];
         });
     }

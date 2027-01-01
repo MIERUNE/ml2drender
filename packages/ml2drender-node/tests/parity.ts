@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { MapRenderer as WasmRenderer } from '../../ml2drender/src/index.ts';
-import { MapRenderer as NodeRenderer } from '../src/index.ts';
+import { createMapSession as createWasmSession, MapRenderer as WasmRenderer } from '../../ml2drender/src/index.ts';
+import { createMapSession as createNodeSession, MapRenderer as NodeRenderer } from '../src/index.ts';
 import { rgbaDiff } from '../../../scripts/rgba-diff.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../../ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -351,63 +351,41 @@ for (const [name, call] of cases) {
   assert.deepEqual(fromNode, fromWasm, name);
 }
 
-// Parity of runtime style edits (`editLayers`, `setPaintProperty`, `setFilter`, `setStyle`) and `dispose()`.
+// Parity of the style edits of a session and of `dispose()`.
 {
-  const editPair = [
-    await WasmRenderer.init(style, { wasm, loadResource }),
-    await NodeRenderer.init(style, { loadResource }),
-  ];
   const editView = { center: [0, 40] as [number, number], zoom: 2.5, width: 128, height: 128 };
-  const step = async (label: string, fn: (r: R) => Promise<unknown>) => {
-    const [fromWasm, fromNode] = [await outcome(() => fn(editPair[0])), await outcome(() => fn(editPair[1]))];
-    assert.deepEqual(fromNode, fromWasm, label);
+  const sessions = [createWasmSession({ wasm, loadResource, progressive: false }), createNodeSession({ loadResource })];
+  const change = (changes: Record<string, object>) => ({
+    ...style, layers: style.layers.map(layer => ({ ...layer, ...changes[layer.id] }) as typeof layer),
+  });
+  const edited = {
+    fill: { paint: { 'fill-color': '#22aa44' } }, icon: { layout: { visibility: 'none' } }, line: { minzoom: 0, maxzoom: 10 },
   };
-  await step('editLayers batch', async (r) => {
-    await r.editLayers([
-      { type: 'paint', id: 'fill', property: 'fill-color', value: '#22aa44' },
-      { type: 'layout', id: 'icon', property: 'visibility', value: 'none' },
-      { type: 'zoom-range', id: 'line', min: 0, max: 10 },
-    ]);
-    return r.renderView(editView);
-  });
-  await step('editLayers invalid rollback', (r) => r.editLayers([{ type: 'paint', id: 'fill', property: 'fill-opacity', value: -1 }]));
-  await step('render after invalid edit', (r) => r.renderView(editView));
-  await step('setFilter + render', async (r) => {
-    await r.setFilter('circle', ['==', ['id'], 2]);
-    return r.renderView(editView);
-  });
-  await step('setStyle + render', async (r) => {
-    await r.setStyle({ ...style, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#335577' } }] });
-    return r.renderView(editView);
-  });
-  await step('dispose rejects renderView', async (r) => {
-    r.dispose();
-    return r.renderView(editView);
-  });
-}
-
-// Initial styles are read leniently. Replaying a no-op with a color change
-// would revalidate the negative stroke width and fail on the next draw.
-{
-  const original = {
-    version: 8, sources: style.sources,
-    layers: [
-      { id: 'child', ref: 'parent', paint: { 'circle-stroke-width': -1 } },
-      { id: 'parent', type: 'circle', source: 'g', paint: { 'circle-opacity': 0 } },
-    ],
-  } as unknown as StyleSpecification;
-  const cache = { ttlMs: 0 };
-  for (const r of [await WasmRenderer.init(original, { wasm, cache }), await NodeRenderer.init(original, { cache })]) {
-    try {
-      await r.setPaintProperty('child', 'circle-stroke-width', -1);
-      await r.setPaintProperty('child', 'circle-color', '#ff0000');
-      const { data } = await r.renderView({ center: [0, 40], zoom: 2, width: 32, height: 32 });
-      const i = (16 * 32 + 16) * 4;
-      assert.deepEqual([...data.subarray(i, i + 4)], [255, 0, 0, 255]);
-    } finally {
-      r.dispose();
-    }
+  const steps: [string, StyleSpecification, string][] = [
+    ['first style', style, 'applied'],
+    ['paint, layout and zoom range', change(edited), 'applied'],
+    ['invalid paint', change({ ...edited, fill: { paint: { 'fill-opacity': -1 } } }), 'rejected'],
+    ['filter', change({ ...edited, circle: { filter: ['==', ['id'], 2] } }), 'applied'],
+    ['other layers', { ...style, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#335577' } }] }, 'applied'],
+  ];
+  for (const [label, next, status] of steps) {
+    const [fromWasm, fromNode] = await Promise.all(sessions.map(async session => {
+      const result = await session.submit({ style: next, view: editView });
+      assert.equal(result.status, status, `${label}: ${JSON.stringify(result)}`);
+      return outcome(async () => (await session.render())!.image);
+    }));
+    assert.deepEqual(fromNode, fromWasm, label);
   }
+  for (const session of sessions) session.dispose();
+
+  const [fromWasm, fromNode] = await Promise.all([
+    await WasmRenderer.init(style, { wasm, loadResource }), await NodeRenderer.init(style, { loadResource }),
+  ].map(r => {
+    r.dispose();
+    return outcome(() => r.renderView(editView));
+  }));
+  assert.ok(fromWasm && typeof fromWasm === 'object' && 'error' in fromWasm);
+  assert.deepEqual(fromNode, fromWasm, 'dispose rejects renderView');
 }
 
 // With no retained core, each update and draw restores the accepted edits from the base.
@@ -418,40 +396,26 @@ for (const [name, call] of cases) {
     } } },
     layers: [
       { id: 'parent', type: 'circle', source: 'g', filter: false, paint: { 'circle-color': 'red' } },
-      { id: 'child', ref: 'parent', paint: { 'circle-color': 'lime' } },
+      { id: 'child', type: 'circle', source: 'g', filter: false, paint: { 'circle-color': 'lime' } },
     ],
   } as unknown as StyleSpecification;
   const cache = { ttlMs: 0, reuseStyle: true };
-  for (const renderer of [await WasmRenderer.init(original, { wasm, cache }), await NodeRenderer.init(original, { cache })]) {
-    const pixel = async () => {
-      const { data } = await renderer.renderView({ center: [0, 0], zoom: 2, width: 32, height: 32 });
+  for (const session of [createWasmSession({ wasm, cache }), createNodeSession({ cache })]) {
+    const pixel = async (parent: unknown, child: unknown) => {
+      const filters = [parent, child];
+      const layers = original.layers.map((layer, i) => ({ ...layer, filter: filters[i] }) as typeof layer);
+      const view = { center: [0, 0] as [number, number], zoom: 2, width: 32, height: 32 };
+      assert.equal((await session.submit({ style: { ...original, layers }, view })).status, 'applied');
+      const { data } = (await session.render())!.image;
       const i = (16 * 32 + 16) * 4;
       return [...data.subarray(i, i + 4)];
     };
-    assert.deepEqual(await pixel(), [0, 0, 0, 0]);
-    await renderer.setFilter('child', null); // Remove the inherited filter, absent from the raw child.
-    assert.deepEqual(await pixel(), [0, 255, 0, 255]);
-    const projected = renderer.projected({ name: 'lcc', projjson: lcc });
-    const layers = () => projected.toStyle({ tiles: () => 'tile' }).layers;
-    assert.deepEqual(layers()[1], {
-      id: 'child', type: 'circle', source: 'g', 'source-layer': 'g', paint: { 'circle-color': 'lime' },
-    });
-    await renderer.setFilter('child', false);
     const filter = ['==', ['get', 'rank'], 1];
-    const pending = renderer.setFilter('parent', filter);
-    filter[2] = 2;
-    await pending;
-    assert.deepEqual(await pixel(), [255, 0, 0, 255]);
-    const child = layers()[1];
-    assert.ok('filter' in child);
-    assert.equal(child.filter, false);
-    const readFilter = () => (layers()[0] as { filter: unknown[] }).filter;
-    assert.deepEqual(readFilter(), ['==', ['get', 'rank'], 1]);
-    readFilter()[2] = 3;
-    assert.equal(readFilter()[2], 1);
-    await renderer.setStyle(original);
-    assert.deepEqual(await pixel(), [0, 0, 0, 0]);
-    renderer.dispose();
+    assert.deepEqual(await pixel(false, false), [0, 0, 0, 0]);
+    assert.deepEqual(await pixel(false, filter), [0, 255, 0, 255]);
+    assert.deepEqual(await pixel(filter, false), [255, 0, 0, 255]);
+    assert.deepEqual(await pixel(false, false), [0, 0, 0, 0]);
+    session.dispose();
   }
 }
 
