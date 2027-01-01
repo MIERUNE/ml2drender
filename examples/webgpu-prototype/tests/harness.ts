@@ -1792,6 +1792,45 @@ const tests = {
     return out;
   },
 
+  /** Towers next to lower roofs on a tilted map, in the middle and beyond what shows from above. */
+  async tiltedRoofShadows() {
+    const rows = [160, -150], pitch = 55;
+    const block = (id: number, left: number, right: number, y: number, h: number) => ({
+      type: 'Feature', id, properties: { h }, geometry: { type: 'Polygon', coordinates: [[
+        toLngLat(left, y - 40), toLngLat(right, y - 40), toLngLat(right, y + 40), toLngLat(left, y + 40), toLngLat(left, y - 40),
+      ]] },
+    });
+    const features = rows.flatMap((y, i) => [block(10 * i + 1, 90, 150, y, 1000), block(10 * i + 2, 160, 242, y, 100)]);
+    const core = new Core(wasm, { version: 8, state: { darkness: { default: 0 } },
+      light: { position: [1, 270, 45], 'shadow-intensity': ['global-state', 'darkness'], intensity: 0.7, 'ambient-intensity': 0.3 },
+      sources: { s: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      layers: [{ type: 'fill-extrusion', id: 'b', source: 's', paint: { 'fill-extrusion-height': ['get', 'h'], 'fill-extrusion-color': '#eeeeee' } }],
+    }, { ...view(), pitch }).supply();
+    const executor = await gpu();
+    const [sin, cos] = [Math.sin(pitch * Math.PI / 180), Math.cos(pitch * Math.PI / 180)];
+    // Where a point of a low roof shows. A pixel is about 19.1 m.
+    const on = (x: number, y: number, ratio: number) => {
+      const [dx, dy, h, focal] = [x - 256, y - 256, 100 / 19.1, 1.5 * 512];
+      const w = 1 - (dy * sin + h * cos) / focal;
+      return [256 + dx / w, 256 + (dy * cos - h * sin) / w].map(v => Math.round(v * ratio)) as [number, number];
+    };
+    const frames = [];
+    for (const [darkness, ratio] of [[0, 1], [1, 1], [1, 2]] as const) {
+      executor.change(core, () => {
+        core.setView({ ...view(), pitch, pixelRatio: ratio });
+        core.setGlobalState({ darkness });
+      });
+      const rgba = await executor.pixels();
+      frames.push(rows.map(y => [175, 226].map(x => {
+        const [px, py] = on(x, y, ratio);
+        return { color: rgba[(py * 512 * ratio + px) * 4]!, hits: executor.hits(px / ratio, py / ratio) };
+      })));
+    }
+    executor.destroy();
+    core.free();
+    return frames;
+  },
+
   async roofStyles() {
     // One block inside one tile. At z12 near the equator, 19.1 m is about a pixel.
     // A square has a zero-length hip ridge, identical to a pyramid.

@@ -366,6 +366,17 @@ test('a taller building shadows a lower roof without shadowing itself or changin
   }
 });
 
+test('a tower shadows a lower roof on a tilted map, also in the distance and after a resize', async t => {
+  const [light, ...dark] = await run('tiltedRoofShadows');
+  t.diagnostic(JSON.stringify({ light, dark }));
+  for (const frame of dark) light!.forEach((row, i) => {
+    const [shaded, lit] = frame[i]!;
+    for (const point of [...row, shaded!, lit!]) assert.deepEqual(point.hits, [10 * i + 2]);
+    assert.ok(shaded!.color < row[0]!.color - 50, 'the shadow shows');
+    assert.equal(lit!.color, row[1]!.color);
+  });
+});
+
 test('roof styles, rounding, wall AO and ground shadows survive edits', async t => {
   const frames = await run('roofStyles');
   for (const f of frames) t.diagnostic(JSON.stringify(f));
