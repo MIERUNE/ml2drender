@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { MapRenderer, type StyleSpecification, type View } from '@ml2drender/wasm';
+import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 
 test('animated views fade individual icons and labels, reverse smoothly, then match static rendering', async t => {
   let time = 0;
@@ -25,7 +26,7 @@ test('animated views fade individual icons and labels, reverse smoothly, then ma
       layers: [{ id: 'label', type: 'symbol', source: 'p', minzoom: 4,
         layout: icon ? { 'icon-image': 'dot' } : { 'text-field': 'A', 'text-font': ['Test'], 'text-size': 24 } }],
     };
-    const r = await MapRenderer.init(style, { wasm, loadResource, symbolFadeDuration: 200 });
+    const r = await ContinuousRenderer.init(style, { wasm, loadResource, symbolFadeDuration: 200 });
     const still = await MapRenderer.init(style, { wasm, loadResource });
     const frame = async (zoom: number, at: number) => {
       time = at;
@@ -37,7 +38,7 @@ test('animated views fade individual icons and labels, reverse smoothly, then ma
     assert.equal(peak(full), 255);
     // A bucket built before sprite/glyph delivery must not hide later labels.
     let wake = Promise.withResolvers<void>();
-    const live = await MapRenderer.init(style, { wasm, loadResource, onInvalidate: () => wake.resolve() });
+    const live = await ContinuousRenderer.init(style, { wasm, loadResource, onInvalidate: () => wake.resolve() });
     const partial = await live.renderView(view);
     assert.equal(peak(partial.data), 0);
     assert.equal(live.isLoading, true);
@@ -103,7 +104,7 @@ test('crossfading identical SDF artwork preserves the fill and halo', async t =>
             : {'icon-halo-width': halo, 'icon-halo-color': 'red'},
         }],
       };
-      const r = await MapRenderer.init(style, {wasm, loadResource, symbolFadeDuration: 200});
+      const r = await ContinuousRenderer.init(style, {wasm, loadResource, symbolFadeDuration: 200});
       await r.renderView({...view, zoom: 3.9999});
       const start = (await r.renderView(view)).data;
       assert.ok(r.isFading);

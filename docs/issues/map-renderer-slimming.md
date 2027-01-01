@@ -1,22 +1,23 @@
 ---
 type: Issue
 title: Remove edits and continuous frames from MapRenderer
-status: draft
+status: deprecated
 ---
 
 # Remove edits and continuous frames from MapRenderer
 
-[ADR 0004](../decisions/0004-reactivity.md) keeps `MapRenderer` for independent outputs and leaves edits and continuous frames to `MapSession`. What has to move before the deprecated members can go in 2.0?
+This issue is closed. [ADR 0004](../decisions/0004-reactivity.md) keeps `MapRenderer` for independent outputs and leaves edits and continuous frames to `MapSession`. The members below were deprecated on main and removed on 2027-01-01. They did not wait for 2.0, because no stable npm release had included them.
 
-- **Edits:** `setStyle`, `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter` and `setLayerZoomRange`. `globalState` covers variants of paint, layout and filters. Other changes need another renderer or a session.
-- **Continuous frames:** `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading` and `isFading`. A session has all of them.
+| Removed from `MapRenderer` | Use instead |
+| --- | --- |
+| `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange` | [`globalState`](../../README.md#drawing-variants-of-a-style), another renderer, or a session |
+| `setStyle` | Another renderer, or a session |
+| `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading` | A session, including [projected views](../../README.md#use-a-projected-crs-in-a-session) |
 
-The [README](../../README.md) lists the replacements. The Python and Swift renderers have neither group.
+The Python and Swift renderers never had either group.
 
-## Order of work
+## What the demo uses
 
-1. Move the browser demo to an internal API. It draws projected views as they load, and [sessions do not support them](interactive-map-roadmap.md).
-2. Migrate the tests and benchmarks that use these members.
-3. Remove them in 2.0 and run the [migration scenarios](interactive-map-roadmap.md#migration-scenarios).
+A session rejects a whole style when one layer is invalid. The browser demo draws styles while someone edits them, so it has to keep drawing the valid layers. Its continuous and WebGPU panes use [`ContinuousRenderer`](../../packages/ml2drender/internal/continuous.ts), a class in the repository that is not published. The fade and pan benchmarks use it too.
 
-**Next check:** list the remaining users in the demo, tests and benchmarks, and decide whether the demo's internal API can become the projected session of the roadmap.
+Sessions still edit the renderer underneath them. The [shared tests](../../packages/ml2drender/tests/edits.ts) apply those edits directly to check batches, rollback and replay.

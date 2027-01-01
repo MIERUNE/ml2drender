@@ -726,8 +726,7 @@ export function createSession(
       backend = await start(active.style);
       if (active !== current) return backend.dispose();
       const grid = active.input.crs && projectedGrid(backend, active.input.crs);
-      if (backend.prepare) backend.prepare();
-      else backend.editLayers('[]', []);
+      backend.prepare?.();
       if (active.images) backend.setImages(active.images);
       active.grid = grid;
     } catch {
@@ -845,9 +844,8 @@ export function createSession(
           backend.setStyle(...prepareStyle(next, backend.sourceFilters, input.overlays?.length ? 'composed' : 'session'));
         }
       } else if (staged) {
-        // init() is lazy. Materialize a fresh core without fetching resources or invoking editLayers('[]').
-        if (backend.prepare) backend.prepare();
-        else backend.editLayers('[]', edits);
+        // init() is lazy. Materialize a fresh core without fetching resources.
+        backend.prepare?.();
       }
       if (images !== (staged ? undefined : previous!.images)) {
         path = 'images';

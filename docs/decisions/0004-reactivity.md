@@ -20,7 +20,7 @@ Keep two public APIs over a shared backend. `MapRenderer` produces independent, 
 
 Preserve the workflows and their observable guarantees as the API evolves. When a small, tested migration in the host unlocks a measured reduction in rendering time or peak memory, prefer the faster or smaller design even if it changes constructors, options or method signatures. Independent renders must remain usable with request-scoped resources, bounded retention and a reusable Wasm instance. Both APIs must let the host batch requests, cache bytes and distinguish missing data from failed acquisition.
 
-Keep style edits and continuous frames out of `MapRenderer`. Its deprecated members for them leave in 2.0, after their [remaining users have moved](../issues/map-renderer-slimming.md).
+Keep style edits and continuous frames out of `MapRenderer`. Its members for them were [removed](../issues/map-renderer-slimming.md) before any stable npm release included them.
 
 Apply one session policy to initial styles, incremental edits and replacements. The [style evaluator](0003-style-evaluation-boundary.md) diagnoses declarations and expressions. The renderer checks source support and inline geometry. A declaration must receive the same decision regardless of the update path. Apply the newest valid declaration atomically. Keep earlier pending candidates when a newer one could fail independently. Returning to the applied declaration cancels pending changes. If a patch has a stale base or an unsupported edit, rebuild from the captured declaration.
 

@@ -5,7 +5,9 @@ import {execFileSync} from 'node:child_process';
 import {mkdtempSync, readFileSync, realpathSync, writeFileSync} from 'node:fs';
 import {join, sep} from 'node:path';
 import {mock} from 'node:test';
+import {ContinuousRenderer} from '../packages/ml2drender/internal/continuous.ts';
 import {MapRenderer, type StyleSpecification} from '../packages/ml2drender/src/index.ts';
+import {setStyle} from '../packages/ml2drender/tests/edits.ts';
 
 const root = join(import.meta.dirname, '..');
 const fixtures = join(root, 'fixtures/render');
@@ -90,10 +92,10 @@ for (const id of Object.keys(cases)) {
     wasm, localGlyphs: [{...glyph, data: new Uint8Array(28 * 28).fill(255)}], cache: {ttlMs: Infinity},
   })]) {
     assert.deepEqual(Buffer.from((await r.renderView(view)).data), first);
-    await r.setStyle({...style, layers: []});
+    await setStyle(r, {...style, layers: []});
     assert.ok((await r.renderView(view)).data.every(v => v === 0));
-    await r.setStyle(style);
-    await assert.rejects(r.setStyle({version: 8, sources: {}} as unknown as StyleSpecification));
+    await setStyle(r, style);
+    await assert.rejects(setStyle(r, {version: 8, sources: {}} as unknown as StyleSpecification));
     assert.deepEqual(Buffer.from((await r.renderView(view)).data), first);
     r.dispose();
   }
@@ -117,7 +119,7 @@ for (const id of Object.keys(cases)) {
     const requests: string[] = [];
     let response = Promise.withResolvers<Uint8Array<ArrayBuffer> | null>();
     let ready = Promise.withResolvers<void>();
-    const r = await MapRenderer.init({
+    const r = await ContinuousRenderer.init({
       ...style,
       ...(urls.includes(face) && {'font-faces': {Test: face}}),
       ...(urls.includes(pbf) && {glyphs: 'local://{fontstack}/{range}.pbf'}),

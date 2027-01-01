@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createMapSession as createWasm, createWorkerSession, FeatureSet, isIndexedCollection, serveWorkerSession } from '../src/index.ts';
 import { createMapSession as createNative, FeatureSet as NativeFeatureSet } from '../../ml2drender-node/src/index.ts';
-import { StyleSnapshot } from '../src/api.ts';
+import { serializeStylePatch, StyleSnapshot } from '../src/api.ts';
 
 assert.equal(NativeFeatureSet, FeatureSet);
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -72,7 +72,7 @@ function observe(t) {
     patch() {
       assert.equal(full.mock.callCount(), 0, 'materialized a complete FeatureCollection');
       assert.equal(writes.mock.callCount(), 1);
-      const { edits } = JSON.parse(writes.mock.calls[0].arguments[0]);
+      const { edits } = JSON.parse(serializeStylePatch(writes.mock.calls[0].arguments[0], 0));
       assert.equal(edits.length, 1);
       assert.equal(edits[0].type, 'update-geojson');
       return edits[0];
