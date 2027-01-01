@@ -396,27 +396,73 @@ fn rasterize_globe_band(
                 continue;
             }
             let xc = x0 as f64 + 0.5;
-            let mut q = q0 + q_dy * yc + q_dx * xc;
-            let mut uq = uq0 + uq_dy * yc + uq_dx * xc;
-            let mut vq = vq0 + vq_dy * yc + vq_dx * xc;
+            let q = q0 + q_dy * yc + q_dx * xc;
+            let uq = uq0 + uq_dy * yc + uq_dx * xc;
+            let vq = vq0 + vq_dy * yc + vq_dx * xc;
             let (lo, hi) = &mut spans[y - buf_y0];
             *lo = (*lo).min(x0);
             *hi = (*hi).max(x1);
             let row_base = (y - buf_y0) * inner_w;
-            for slot in &mut band[row_base + x0..row_base + x1] {
-                let inv_q = 1.0 / q;
-                *slot = [uq * inv_q, vq * inv_q];
-                q += q_dx;
-                uq += uq_dx;
-                vq += vq_dx;
-            }
+            write_globe_span(&mut band[row_base + x0..row_base + x1], q, q_dx, [uq, vq], [uq_dx, vq_dx]);
         }
+    }
+}
+
+/// Keep the same sequence of f64 additions as the scalar walk. Advancing by twice
+/// the slope can move a nearest sample across a texel boundary.
+#[inline]
+fn write_globe_span(slots: &mut [P], mut q: f64, dq: f64, mut uv: P, duv: P) {
+    #[cfg(simd)]
+    let slots = if slots.len() >= 2 {
+        use fearless_simd::{Level, f64x2, prelude::*};
+        let (pairs, tail) = slots.as_chunks_mut::<2>();
+        fearless_simd::dispatch!(Level::baseline(), simd => {
+            let mut pos = f64x2::simd_from(simd, uv);
+            let step = f64x2::simd_from(simd, duv);
+            let one = f64x2::splat(simd, 1.0);
+            for [a, b] in pairs {
+                let q1 = q + dq;
+                let [ia, ib] = (one / f64x2::simd_from(simd, [q, q1])).to_array();
+                let next = pos + step;
+                *a = (pos * f64x2::splat(simd, ia)).to_array();
+                *b = (next * f64x2::splat(simd, ib)).to_array();
+                q = q1 + dq;
+                pos = next + step;
+            }
+            uv = pos.to_array();
+        });
+        tail
+    } else {
+        slots
+    };
+    for slot in slots {
+        let inv_q = 1.0 / q;
+        *slot = [uv[0] * inv_q, uv[1] * inv_q];
+        q += dq;
+        uv[0] += duv[0];
+        uv[1] += duv[1];
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn globe_span_preserves_scalar_steps_and_odd_tail() {
+        for len in [0, 1, 2, 3, 64, 257] {
+            let mut pixels = vec![[0.; 2]; len];
+            let (mut q, dq) = (1.3, -0.001);
+            let (mut uv, duv) = ([0.1, 0.7], [0.002, -0.0003]);
+            write_globe_span(&mut pixels, q, dq, uv, duv);
+            for p in pixels {
+                assert_eq!(p, uv.map(|v| v * (1.0 / q)));
+                q += dq;
+                uv[0] += duv[0];
+                uv[1] += duv[1];
+            }
+        }
+    }
 
     #[test]
     fn globe_band_spans_enclose_written_pixels_including_halo_rows() {
