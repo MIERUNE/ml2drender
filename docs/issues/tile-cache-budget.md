@@ -14,6 +14,10 @@ At [`676894f3`](https://github.com/MIERUNE/ml2drender/commit/676894f3cfa18db3def
 
 [#802](https://github.com/MIERUNE/ml2drender/pull/802) includes derived layers and the row positions used for GeoJSON edits in both [`cached_bytes` and `evict_entry`](../../crates/core/src/source.rs). It counts [overzoom layers](../../crates/core/src/tile_resolution.rs) as they are read, without charging each child for its parent. All four [native probes](../measurements/tile-cache-budget.md#active-views-edits-and-shared-layers) passed at `17cae3e7`, including edits with an older query index alive, two point buffers, siblings, an unread layer and exact eviction credits.
 
+## Cache generations
+
+The Wasm host tracks outstanding tickets on each Rust renderer. A slow request on a retired renderer no longer pins tiles on its replacement. The [overlap test](../../packages/ml2drender/tests/shared-instance.ts) delays ticket 1, completes ticket 2 on the same renderer and then expires the TTL. Tickets 3 and 4 on the replacement allow eviction up to their own ticket, while the original draw still finishes with ticket 1. This also isolates overlapping batches with zero TTL.
+
 ## What still drives the peak
 
 With the oldest ticket held open, even a zero-byte test budget kept all 12 GeoJSON tiles. Advancing the oldest ticket let the per-source limit reduce the count to eight. The same test budget then kept just the current tile.

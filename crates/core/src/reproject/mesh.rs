@@ -194,7 +194,7 @@ impl Warp {
             let c = self.globe.then(|| self.proj.forward_continuous(self.reference_lng, lat))?;
             c[0].is_finite().then(|| self.crs_to_screen(c))
         });
-        let north_up = turn.0 == 0.0;
+        let north_up = turn.0 == 0.0 && self.roll == 0.;
         let half_rows = self.globe && self.globeness == 1. && north_up && self.proj.center()[0].abs() <= 360.;
         let near_pole = |[x_lo, x_hi]: [usize; 2], [y_lo, y_hi]: [usize; 2]| {
             let near =

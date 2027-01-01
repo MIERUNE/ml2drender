@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> The Rust CPU renderer can tilt Mercator and globe views from 0 to 60 degrees. Call `Renderer::set_pitch` before `needs` so the renderer requests the visible tiles. Standard builds skip `fill-extrusion`. Enable the experimental Cargo feature `cpu-extrusion` for buildings in Mercator views and orthographic roofs on tiles. With this feature enabled, point queries pick the nearest building surface and box queries return intersecting features. On the CPU, `fill-extrusion-pattern` repeats a sprite across roofs and wraps it around walls. A missing sprite hides the building. Each building can set its own `fill-extrusion-opacity`. At zero opacity it leaves no shadow or query hit. CPU globes skip this layer. The experimental [software perspective pass](docs/issues/software-perspective.md) supports Mercator terrain and elevated lines. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> The Rust CPU renderer can tilt Mercator and globe views from 0 to 60 degrees. Call `Renderer::set_pitch` before `needs` so the renderer requests the visible tiles. `Renderer::set_roll` also turns the screen after the tilt. Standard builds skip `fill-extrusion`. Enable the experimental Cargo feature `cpu-extrusion` for buildings in Mercator views and orthographic roofs on tiles. With this feature enabled, point queries pick the nearest building surface and box queries return intersecting features. On the CPU, `fill-extrusion-pattern` repeats a sprite across roofs and wraps it around walls. A missing sprite hides the building. Each building can set its own `fill-extrusion-opacity`. At zero opacity it leaves no shadow or query hit. CPU globes skip this layer. The experimental [software perspective pass](docs/issues/software-perspective.md) supports Mercator terrain and elevated lines. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -1238,7 +1238,17 @@ The pnpm render commands prepare MLT tiles automatically. Before running the CLI
 directly, run
 `node scripts/prepare-mlt.mjs` after installing dependencies and fetching fixtures.
 
-With `font-faces`, 373 cases are skipped, including 363 for 3D-related reasons.
+The CLI includes 12 static terrain fixtures where the surface stays level. Nine set
+terrain exaggeration to zero and three use a zoom below the elevation source's
+minimum. These cases cover circles, hillshading, image wrapping and tile clipping.
+
+To reproduce the native CI run with the five extra local glyph comparisons, prepare
+the pinned fonts once after fetching fixtures. The download uses `curl` and `ar`.
+
+```sh
+uv run scripts/prepare-ideograph-fonts.py --download
+ML2D_IDEOGRAPHS=1 ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
+```
 
 Known gaps include the following.
 
@@ -1309,7 +1319,7 @@ Set `--jobs 2` to use less memory, and `--filter 'real-world/|redraw/'` to
 narrow the run.
 The GL JS reference images are checked separately by `pnpm test:render`.
 
-CI also runs `ML2D_VERIFY_REUSE=1 pnpm test:render`. Each in-scope case draws
+CI sets `ML2D_VERIFY_REUSE=1` for both native runs. Each in-scope case draws
 the same view twice on one renderer. A change in any RGBA byte fails the run,
 including for cases with a known difference from GL JS. Add a case substring
 to reproduce a failure, for example `ML2D_VERIFY_REUSE=1 pnpm test:render filter/bearing`.

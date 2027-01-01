@@ -391,17 +391,56 @@ pub unsafe extern "C" fn ml2d_tile_matrix(
 /// `projjson`/`len` must describe readable memory; `out` must hold 2 doubles.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_project(projjson: *const u8, len: usize, lng: f64, lat: f64, out: *mut f64) -> bool {
-    let projjson = unsafe { text(projjson, len) };
+    let def = unsafe { text(projjson, len) };
     bool_result(|| {
-        LAST_PROJECTION.with_borrow_mut(|last| {
-            if last.as_ref().is_none_or(|(key, _)| key != projjson.as_ref()) {
-                let projection = Projection::parse(&projjson)?;
-                *last = Some((projjson.into_owned(), projection));
-            }
-            let point = last.as_ref().unwrap().1.forward(lng, lat);
-            unsafe { std::slice::from_raw_parts_mut(out, 2) }.copy_from_slice(&point);
-            Ok(())
-        })
+        let point = convert(def, |p| p.forward(lng, lat))?;
+        unsafe { out.cast::<[f64; 2]>().write(point) };
+        Ok(())
+    })
+}
+
+/// CRS coordinates to degrees. Undefined inverses return a pair of NaNs.
+///
+/// # Safety
+/// `projjson`/`len` must describe readable memory and `out` must hold two doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_unproject(projjson: *const u8, len: usize, x: f64, y: f64, out: *mut f64) -> bool {
+    let def = unsafe { text(projjson, len) };
+    bool_result(|| {
+        let point = convert(def, |p| p.inverse([x, y]).unwrap_or([f64::NAN; 2]))?;
+        unsafe { out.cast::<[f64; 2]>().write(point) };
+        Ok(())
+    })
+}
+
+fn convert(def: Cow<'_, str>, f: impl FnOnce(&Projection) -> [f64; 2]) -> Result<[f64; 2], ml2drender::Error> {
+    LAST_PROJECTION.with_borrow_mut(|last| {
+        if last.as_ref().is_none_or(|(key, _)| key != def.as_ref()) {
+            let projection = Projection::parse(&def)?;
+            *last = Some((def.into_owned(), projection));
+        }
+        Ok(f(&last.as_ref().unwrap().1))
+    })
+}
+
+/// Replace one draw's global and feature state. Empty inputs restore defaults.
+///
+/// # Safety
+/// `r` must be exclusively borrowed for this call. Both inputs must be readable for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_state(
+    r: *mut Renderer,
+    global: *const u8,
+    global_len: usize,
+    features: *const u8,
+    features_len: usize,
+) -> bool {
+    bool_result(|| {
+        let renderer = unsafe { &mut *r };
+        let global = (global_len > 0).then(|| unsafe { text(global, global_len) });
+        let features = (features_len > 0).then(|| unsafe { text(features, features_len) });
+        renderer.set_global_state_json(global.as_deref())?;
+        renderer.set_feature_states_json(features.as_deref())
     })
 }
 

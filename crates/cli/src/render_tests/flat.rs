@@ -134,6 +134,37 @@ fn unrotated(style: &Value) -> bool {
         && (style["projection"].is_null() || style["projection"]["type"] == "mercator")
 }
 
+/// Static views where the terrain cannot displace the surface. Leave the
+/// document intact so layers such as hillshade still use their own DEM.
+pub(super) fn level_terrain(style: &Value) -> bool {
+    let terrain = &style["terrain"];
+    let Some(id) = terrain["source"].as_str().filter(|s| !s.is_empty()) else { return false };
+    let dem = &style["sources"][id];
+    if dem["type"] != "raster-dem" {
+        return false;
+    }
+    if let Some(value) = terrain.get("exaggeration") {
+        let Some(scale) = value.as_f64() else { return false };
+        if scale <= 0. {
+            return scale == 0.;
+        }
+    }
+
+    // GL JS terrain tiles span twice the DEM tile size. For a top-down
+    // Mercator view and DEM tiles >= 256 px, even the closest tile is at
+    // most one zoom above the camera. Below minzoom there is no DEM to
+    // sample. Require the viewport to fit without a minimum zoom clamp.
+    let test = &style["metadata"]["test"];
+    let Some(zoom) = style["zoom"].as_f64() else { return false };
+    unrotated(style)
+        && dem.get("url").is_none()
+        && dem["tiles"].as_array().is_some_and(|tiles| !tiles.is_empty())
+        && dem["tileSize"].as_f64().is_some_and(|size| size >= 256.)
+        && zoom >= 0.
+        && dem["minzoom"].as_f64().is_some_and(|min| zoom + 1. < min)
+        && ["width", "height"].iter().all(|k| test[k].as_f64().unwrap_or(512.) <= 512. * zoom.exp2())
+}
+
 /// The harness's NullIsland shader draws one opaque red 20-device-pixel GL point.
 /// Use a hard-edged polygon at the requested stack position. Limit this to a
 /// centered, flat view showing at most one world, with no subsequent camera edits.

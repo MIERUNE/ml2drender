@@ -19,3 +19,11 @@ The core crate's `gpu-prototype` feature enables an experimental software perspe
 GeoJSON line sources can use `heightMode` of `absolute` (meters above sea level), `ground` (meters above the sampled ground), or `none` (ordinary lines). The elevated stroke uses the third coordinate, width, color, opacity, joins and caps. Dashes, patterns and gradients on raised lines remain open. Symbol filters using `pitch` or `distance-from-camera` are resolved at each candidate anchor, and CPU labels can be placed on terrain surfaces.
 
 The terrain pass drapes a finite flat image over the ground and streams terrain, globe buildings and elevated lines into its depth buffer, with projected surfaces clipped to the view. It currently uses bounded near elevation grids and approximates terrain lighting by interpolating vertex colors. The far edge can still run out of draped imagery, and tiled views remain outside this entry point.
+
+## Where the ground extends beyond the picture
+
+Steep terrain can bring points outside the source picture into view. On a globe the software pass interpolates coordinates in the sea-level picture, then samples the picture for ground color. If the sample falls outside the picture or behind the camera, the existing color and depth must both survive. Otherwise a later triangle can fail the depth test against a surface that never supplied a pixel.
+
+At `2d7a2e36`, a 128 × 128 view at zoom 11 and pitch 45° over a 2 × 3 grid with a 1,500 m middle row wrote depth without a color sample at 1,706 pixels. The opaque input in `globe_terrain_leaves_depth_untouched_without_a_picture_sample` makes every sampled pixel observable. Run `cargo test --release --locked -p ml2drender --lib --features gpu-prototype globe_terrain_leaves_depth` to check that the two sets of pixels coincide.
+
+The remaining question is how much extra ground imagery to prepare. Compare the drawn and picked roof edges on both sides of a steep hill as the camera moves. Record how many visible points lack a sample and the extra memory needed to cover them within the software pass's 32 MiB scratch budget.

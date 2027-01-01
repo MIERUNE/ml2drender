@@ -67,6 +67,16 @@ final class Core {
         }
     }
 
+    func setState(global: Data?, features: Data?) throws {
+        let ok = (global ?? Data()).withUnsafeBytes { g in
+            (features ?? Data()).withUnsafeBytes { f in
+                ml2d_renderer_set_state(handle, g.bindMemory(to: UInt8.self).baseAddress, g.count,
+                                        f.bindMemory(to: UInt8.self).baseAddress, f.count)
+            }
+        }
+        if !ok { throw Ml2drenderError.invalidArgument(lastError()) }
+    }
+
     func setKeepBuckets(_ keep: Bool) { ml2d_renderer_set_keep_buckets(handle, keep) }
 
     func setGlJsLineBreaks(_ enabled: Bool) { ml2d_renderer_set_gl_js_line_breaks(handle, enabled) }
@@ -117,7 +127,7 @@ func tileMatrix(projjson: String, grid: String, z: Int, x: Int, y: Int) throws -
 }
 
 /// (lng, lat) in the CRS `projjson`; NaN where it has no point. Throws `renderFailed` for an unsupported CRS.
-func project(projjson: String, lng: Double, lat: Double) throws -> (x: Double, y: Double) {
+func projectPoint(projjson: String, lng: Double, lat: Double) throws -> (x: Double, y: Double) {
     var out = [0.0, 0.0]
     if !withUTF8(projjson, { ml2d_project($0, $1, lng, lat, &out) }) { throw Ml2drenderError.renderFailed(lastError()) }
     return (out[0], out[1])

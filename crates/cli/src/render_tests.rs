@@ -138,17 +138,6 @@ fn initial_style(mut wrapper: Value, load_style: impl FnOnce(&str) -> Value) -> 
     style
 }
 
-// The GL JS Mercator view matrix applies -roll, pitch and -bearing in
-// that order. At zero pitch the two rotations share an axis. Combining
-// them would change the value of the bearing expression.
-fn reads_bearing(v: &Value) -> bool {
-    match v {
-        Value::Array(a) => a.first().is_some_and(|op| op == "bearing") || a.iter().any(reads_bearing),
-        Value::Object(o) => o.values().any(reads_bearing),
-        _ => false,
-    }
-}
-
 fn canvas_png(path: &str) -> Option<&str> {
     let path = path.strip_prefix("./").unwrap_or(path);
     (path.ends_with(".png")
@@ -157,18 +146,13 @@ fn canvas_png(path: &str) -> Option<&str> {
     .then_some(path)
 }
 
+fn static_view(test: &Value) -> bool {
+    test.get("operations").is_none() && test.get("fadeDuration").is_none_or(|d| d.as_f64() == Some(0.))
+}
+
 fn static_fixture(style: &mut Value) {
-    let test = &style["metadata"]["test"];
-    if test.get("operations").is_some() || test.get("fadeDuration").is_some_and(|d| d.as_f64() != Some(0.)) {
+    if !static_view(&style["metadata"]["test"]) {
         return;
-    }
-    if let Some(roll) = style["roll"].as_f64().filter(|&r| r != 0.)
-        && style.get("pitch").is_none_or(|p| p.as_f64() == Some(0.))
-        && style.get("projection").is_none_or(|p| p["type"] == "mercator")
-        && !reads_bearing(&style["layers"])
-    {
-        style["bearing"] = json!(style["bearing"].as_f64().unwrap_or(0.) + roll);
-        style.as_object_mut().unwrap().remove("roll");
     }
     video::use_still_frame(style);
     // The harness draws this PNG at its natural size into a canvas. For
@@ -735,6 +719,7 @@ fn new_renderer(
             r.set_max_zoom(z);
         }
         r.set_pitch(style["pitch"].as_f64().unwrap_or(0.));
+        r.set_roll(style["roll"].as_f64().unwrap_or(0.));
     }
     if let Some(image) = image {
         image.provide(&mut r, &suite.assets, view.pixel_ratio)?;
@@ -1140,14 +1125,10 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
+fn style_exclusion(ex: &Value, style: &Value, is_static: bool) -> Option<String> {
     let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
-    let nonzero = |v: &Value| v.as_f64().is_some_and(|x| x != 0.0);
     if style["pitch"].as_f64().is_some_and(|pitch| !(0.0..=60.).contains(&pitch)) {
         return Some("pitch beyond 60 (3D)".into());
-    }
-    if nonzero(&style["roll"]) {
-        return Some("roll != 0 (3D)".into());
     }
     if style.get("projection").is_some_and(|p| match p.get("type") {
         None | Some(Value::Array(_)) => false,
@@ -1176,7 +1157,11 @@ fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
         style
             .as_object()?
             .keys()
-            .filter(|k| !(atmosphere_only && k.as_str() == "sky"))
+            .filter(|k| match k.as_str() {
+                "sky" => !atmosphere_only,
+                "terrain" => !(is_static && flat::level_terrain(style)),
+                _ => true,
+            })
             .find_map(|k| rule("style_properties", k)),
     ];
     checks.into_iter().flatten().next()
@@ -1184,10 +1169,10 @@ fn style_exclusion(ex: &Value, style: &Value) -> Option<String> {
 
 fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
-    if let Some(reason) = style_exclusion(ex, style) {
+    let t = &style["metadata"]["test"];
+    if let Some(reason) = style_exclusion(ex, style, static_view(t)) {
         return Some(reason);
     }
-    let t = &style["metadata"]["test"];
     let ops = t["operations"].as_array().into_iter().flatten();
     if let Some(mut document) = structure::document(style) {
         for op in ops.clone() {
@@ -1198,7 +1183,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
                     if let Err(reason) = structure::apply(&mut document, op) {
                         return Some(reason);
                     }
-                    if let Some(reason) = style_exclusion(ex, &document) {
+                    if let Some(reason) = style_exclusion(ex, &document, false) {
                         return Some(reason);
                     }
                 }
@@ -1267,7 +1252,7 @@ fn exclusion(ex: &Value, style: &Value) -> Option<String> {
     }) {
         return Some(format!("operation `{op}`: runtime style/camera changes out of scope"));
     }
-    if let Some(reason) = ops.filter(|o| o[0] == "setStyle").find_map(|o| style_exclusion(ex, &o[1])) {
+    if let Some(reason) = ops.filter(|o| o[0] == "setStyle").find_map(|o| style_exclusion(ex, &o[1], false)) {
         return Some(reason);
     }
     t.as_object()
@@ -1362,6 +1347,62 @@ mod tests {
             style.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
             assert!(exclusion(&rules, &style).is_some());
         }
+    }
+
+    #[test]
+    fn static_zero_exaggeration_keeps_other_exclusions() {
+        let rules = json!({"style_properties":{"terrain":"terrain","sky":"sky"}});
+        let style = json!({
+            "projection":{"type":"globe"}, "pitch":60,
+            "terrain":{"source":"dem","exaggeration":0},
+            "sources":{"dem":{"type":"raster-dem"}},
+            "layers":[{"type":"circle"}]
+        });
+        assert_eq!(exclusion(&rules, &style), None);
+        for change in [
+            json!({"terrain":{"source":"dem"}}),
+            json!({"terrain":{"source":"dem","exaggeration":1}}),
+            json!({"terrain":{"source":"dem","exaggeration":["zoom"]}}),
+            json!({"sources":{"dem":{"type":"raster"}}}),
+            json!({"layers":[{"type":"fill-extrusion"}]}),
+            json!({"sky":{"fog-color":"red"}}),
+            json!({"pitch":61}),
+        ] {
+            let mut other = style.clone();
+            other.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(exclusion(&rules, &other).is_some(), "{change}");
+        }
+    }
+
+    #[test]
+    fn below_minzoom_requires_a_fixed_top_down_camera_and_known_dem_range() {
+        let rules = json!({"style_properties":{"terrain":"terrain"}});
+        let style = json!({
+            "zoom":2, "terrain":{"source":"dem","exaggeration":1},
+            "sources":{"dem":{"type":"raster-dem","tiles":["local://{z}/{x}/{y}"],"tileSize":256,"minzoom":7}}
+        });
+        assert_eq!(exclusion(&rules, &style), None);
+        for change in [
+            json!({"zoom":6}),
+            json!({"zoom":7}),
+            json!({"pitch":1}),
+            json!({"projection":{"type":"globe"}}),
+            json!({"metadata":{"test":{"height":4096}}}),
+            json!({"metadata":{"test":{"operations":[["setZoom",9]]}}}),
+            json!({"metadata":{"test":{"fadeDuration":100}}}),
+        ] {
+            let mut other = style.clone();
+            other.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(exclusion(&rules, &other).is_some(), "{change}");
+        }
+        for (key, value) in [("minzoom", Value::Null), ("tileSize", json!(128)), ("url", json!("local://dem.json"))] {
+            let mut other = style.clone();
+            other["sources"]["dem"][key] = value;
+            assert!(exclusion(&rules, &other).is_some(), "{key}");
+        }
+        // An inline replacement keeps the map's camera, regardless of the new style's zoom.
+        let edit = json!({"zoom":9,"metadata":{"test":{"operations":[["setStyle",style]]}}});
+        assert!(exclusion(&rules, &edit).is_some());
     }
 
     #[test]
@@ -1513,29 +1554,6 @@ mod tests {
         apply_operations(&mut r, &style, view, &suite).unwrap();
         let mut fresh = Renderer::new(&next.to_string(), view).unwrap();
         assert_eq!(r.render().unwrap(), fresh.render().unwrap());
-    }
-
-    #[test]
-    fn flat_roll_adds_to_bearing_only_when_unobservable() {
-        let style = json!({"roll":45,"bearing":30,"layers":[{"type":"symbol"}]});
-        let mut flat = style.clone();
-        static_fixture(&mut flat);
-        assert_eq!(flat["bearing"], 75.);
-        assert!(flat.get("roll").is_none());
-        for other in [
-            json!({"pitch":1}),
-            json!({"projection":{"type":"globe"}}),
-            json!({"projection":{"type":["global-state","projection"]}}),
-            json!({"layers":[{"filter":[">",["bearing"],40]}]}),
-            json!({"metadata":{"test":{"operations":[["setBearing",25]]}}}),
-        ] {
-            let mut unsupported = style.clone();
-            unsupported.as_object_mut().unwrap().extend(other.as_object().unwrap().clone());
-            let original = unsupported.clone();
-            static_fixture(&mut unsupported);
-            assert_eq!(unsupported, original);
-            assert!(exclusion(&json!({}), &unsupported).is_some());
-        }
     }
 
     #[test]

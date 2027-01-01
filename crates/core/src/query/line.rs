@@ -17,12 +17,25 @@ pub(crate) struct Plane {
     pub(crate) focal: f64,
     /// The sine and cosine of the pitch.
     pub(crate) pitch: [f64; 2],
+    /// Those of the roll.
+    pub(crate) roll: [f64; 2],
 }
 
 impl Plane {
-    pub(crate) fn new(size: [usize; 2], pitch: [f64; 2]) -> Self {
+    pub(crate) fn new(size: [usize; 2], pitch: [f64; 2], roll_deg: f64) -> Self {
         let center = size.map(|n| n as f64 / 2.);
-        Self { center, focal: 3. * center[1], pitch }
+        Self { center, focal: 3. * center[1], pitch, roll: roll_deg.to_radians().sin_cos().into() }
+    }
+
+    /// A direction on the screen to the right of the camera and towards its feet. `turned_back` is the inverse.
+    fn turned(&self, [x, y]: Point) -> Point {
+        let [sin, cos] = self.roll;
+        [x * cos - y * sin, x * sin + y * cos]
+    }
+
+    fn turned_back(&self, [x, y]: Point) -> Point {
+        let [sin, cos] = self.roll;
+        [x * cos + y * sin, y * cos - x * sin]
     }
 
     /// Tilt a ground point after applying bearing. Keep vertices beyond the
@@ -30,22 +43,25 @@ impl Plane {
     pub(crate) fn project(&self, [x, y]: Point) -> Point {
         let [cx, cy] = self.center;
         let [sin, cos] = self.pitch;
-        let dy = y - cy;
+        let [dx, dy] = self.turned([x - cx, y - cy]);
         let scale = self.focal / (self.focal - dy * sin).max(self.focal / 64.);
-        [cx + (x - cx) * scale, cy + dy * cos * scale]
+        let [dx, dy] = self.turned_back([dx * scale, dy * cos * scale]);
+        [cx + dx, cy + dy]
     }
 
     /// Ground position relative to the center, before applying pitch.
     pub(crate) fn untilted(&self, [x, y]: Point) -> Point {
-        let [u, v] = [x - self.center[0], y - self.center[1]];
+        let [u, v] = self.turned([x - self.center[0], y - self.center[1]]);
         let [sin, cos] = self.pitch;
         let part = 1. / (1. + v * sin / cos / self.focal);
-        [u * part, v * part / cos]
+        self.turned_back([u * part, v * part / cos])
     }
 
     /// How much larger the map is at most than without the pitch.
     fn most(&self) -> f64 {
-        1. + self.center[1] * self.pitch[0] / self.pitch[1] / self.focal
+        let [sin, cos] = self.roll.map(f64::abs);
+        let down = self.center[0] * sin + self.center[1] * cos;
+        1. + down * self.pitch[0] / self.pitch[1] / self.focal
     }
 }
 

@@ -544,6 +544,10 @@ class MapRenderer:
         )
         self._style = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
 
+    def close(self) -> None:
+        """Release cached cores and reject new draws. Pending draws may finish. Safe to repeat."""
+        self._pool.close()
+
     async def render_view(
         self,
         view: View,
@@ -620,6 +624,21 @@ class ProjectedRenderer:
             grid = {"origin": list(grid.origin), "extentAtZoom0": grid.extent_at_zoom0}
         self._grid = None if grid is None else json.dumps(grid)
         self._unit_at_zoom_zero: float | None = None
+
+    def project(self, lng_lat: tuple[float, float]) -> tuple[float, float] | None:
+        """Convert longitude and latitude in degrees to CRS units, or None outside the domain."""
+        lng, lat = lng_lat
+        if not (math.isfinite(lng) and math.isfinite(lat)):
+            raise ValueError("lng and lat must be finite")
+        x, y = _native.project(self._projjson, lng, lat)
+        return (x, y) if math.isfinite(x) and math.isfinite(y) else None
+
+    def unproject(self, xy: tuple[float, float]) -> tuple[float, float] | None:
+        """Convert CRS units to longitude and latitude in degrees, or None without an inverse."""
+        x, y = xy
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError("x and y must be finite")
+        return _native.unproject(self._projjson, x, y)
 
     def _tile(self, z: int, x: int, y: int) -> tuple[tuple[float, float, float, float], float, float]:
         """Tile z/x/y of the grid (0/0/0 for the grid's scale only): its box, aspect and units per CSS pixel."""

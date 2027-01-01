@@ -495,18 +495,24 @@ impl TileProjection {
     }
 }
 
-/// The corners and edge midpoints of a collision box scaled by `m` around `origin`, along an x axis
-/// given by its sine and cosine.
-fn box_outline(b: &CollisionBox, m: f64, origin: P, (sin, cos): (f64, f64), shift: Option<P>) -> [P; 8] {
+/// The axes of a box turned by an angle given by its sine and cosine.
+fn turned_axes((sin, cos): (f64, f64)) -> [P; 2] {
+    [[cos, sin], [-sin, cos]]
+}
+
+/// The corners and edge midpoints of a collision box scaled by `m` around `origin`. `axes` are those of the box, and
+/// `turn` is the sine and cosine of the angle of its shift.
+fn box_outline(b: &CollisionBox, m: f64, origin: P, axes: [P; 2], turn: (f64, f64), shift: Option<P>) -> [P; 8] {
     let [mut x, mut y] = origin;
     if let Some(s) = shift {
+        let (sin, cos) = turn;
         x += cos * s[0] * m - sin * s[1] * m;
         y += sin * s[0] * m + cos * s[1] * m;
     }
     let (x1, x2, y1, y2) = (f64::from(b.x1) * m, f64::from(b.x2) * m, f64::from(b.y1) * m, f64::from(b.y2) * m);
     let (xh, yh) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
     [[x1, y1], [xh, y1], [x2, y1], [x2, yh], [x2, y2], [xh, y2], [x1, y2], [x1, yh]]
-        .map(|o| [x + cos * o[0] - sin * o[1], y + sin * o[0] + cos * o[1]])
+        .map(|o| [x + axes[0][0] * o[0] + axes[1][0] * o[1], y + axes[0][1] * o[0] + axes[1][1] * o[1]])
 }
 
 fn bounds(points: impl IntoIterator<Item = P>) -> [f64; 4] {
@@ -1193,7 +1199,7 @@ impl<'a> BucketPlacer<'a> {
         let sorted = self
             .viewport_y
             .as_ref()
-            .map(|cell| cell.get_or_init(|| sorted_symbol_indexes(self.bucket, self.ctx.transform.bearing_rad)));
+            .map(|cell| cell.get_or_init(|| sorted_symbol_indexes(self.bucket, self.ctx.transform.heading_rad())));
         let range = if sorted.is_some() { 0..0 } else { start..end };
         sorted.into_iter().flat_map(|v| v.iter().rev().copied()).chain(range)
     }
@@ -1356,7 +1362,7 @@ impl<'a> BucketPlacer<'a> {
         // `_projectCollisionBox` with the screen direction of the tile's x axis.
         let east = self.proj.project([anchor[0] + 1.0, anchor[1]]);
         let axis = (east[1] - pt[1]).atan2(east[0] - pt[0]).sin_cos();
-        (bounds(box_outline(b, m, pt, axis, shift)), false, persp_ratio)
+        (bounds(box_outline(b, m, pt, turned_axes(axis), axis, shift)), false, persp_ratio)
     }
 
     /// A box that lies on the globe: its bounds on the screen, and whether any of it is visible.
@@ -1376,12 +1382,16 @@ impl<'a> BucketPlacer<'a> {
             let pitch_ratio = 1.0 / dist_ratio.max(1e-6);
             scale *= (0.5 + 0.5 * pitch_ratio).clamp(0.0, 4.0);
         }
-        let axis = if p.rotate_with_map { (0.0, 1.0) } else { (-self.ctx.transform.bearing_rad).sin_cos() };
+        let (axes, turn) = if p.rotate_with_map {
+            ([[1., 0.], [0., 1.]], (0., 1.))
+        } else {
+            (super::ground_axes(self.ctx), (-t.heading_rad()).sin_cos())
+        };
         let pure_globe = t.warp().filter(|w| w.globeness() == 1.);
         let inv_world = 1.0 / t.world_size;
         let inv_dpr = 1.0 / t.pixel_ratio;
         let mut any_visible = false;
-        let points = box_outline(b, scale, anchor, axis, shift).into_iter().filter_map(|p| {
+        let points = box_outline(b, scale, anchor, axes, turn, shift).into_iter().filter_map(|p| {
             let w = self.proj.world(p);
             // GL JS tests visibility separately from the bounds of all eight points.
             let (s, visible) = match pure_globe {
@@ -1538,7 +1548,10 @@ impl<'a> BucketPlacer<'a> {
                 env.with_distance_from_camera(ratio.recip())
             } else {
                 let t = self.ctx.transform;
-                let y = t.world_to_screen(self.proj.world(inst.anchor))[1] - t.pixel_size()[1] as f64 * 0.5;
+                let [x, y] = t.world_to_screen(self.proj.world(inst.anchor));
+                let [w, h] = t.pixel_size().map(|n| n as f64 * 0.5);
+                let (sin, cos) = t.roll_deg.to_radians().sin_cos();
+                let y = (x - w) * sin + (y - h) * cos;
                 let focal = 1.5 * t.viewport_size[1] * t.pixel_ratio;
                 env.with_distance_from_camera(1. - y * self.ctx.pitch.to_radians().sin() / focal)
             };

@@ -353,17 +353,28 @@ impl Renderer {
         if let Some(reach) = &t.reach {
             return Some(reach.corners.iter().map(|&p| t.screen_to_world(p)).collect());
         }
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(draped) = &self.gpu.draped {
+            return Some(draped.corners());
+        }
         let (view, center) = self.tilted_view().filter(|(view, _)| view.margin == 0 && self.active_warp().is_some())?;
         let (sin, cos) = self.pitch.to_radians().sin_cos();
         let [w, h] = [view.width, view.height].map(f64::from);
         let origin = t.screen_to_world([0.; 2]);
-        let corner = |x: f64, y: f64| {
-            // The camera is one and a half heights away.
-            let near = cos + y * sin / (1.5 * h);
-            let turned = t.screen_to_world([x * cos / near * t.pixel_ratio, y / near * t.pixel_ratio]);
+        let (roll_sin, roll_cos) = t.roll_deg.to_radians().sin_cos();
+        // The camera is one and a half heights away.
+        let steepness = |[x, y]: [f64; 2]| cos + (x * roll_sin + y * roll_cos) * sin / (1.5 * h);
+        let corner = |[x, y]: [f64; 2]| {
+            let near = steepness([x, y]);
+            let (x, y) = (x * roll_cos - y * roll_sin, x * roll_sin + y * roll_cos);
+            let (x, y) = (x * cos / near, y / near);
+            let (x, y) = (x * roll_cos + y * roll_sin, y * roll_cos - x * roll_sin);
+            let turned = t.screen_to_world([x * t.pixel_ratio, y * t.pixel_ratio]);
             [0, 1].map(|i| turned[i] - origin[i] + center[i])
         };
-        Some([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| corner(x * w / 2., y * h / 2.)).to_vec())
+        let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| [x * w / 2., y * h / 2.]);
+        // With a roll, a wide view can reach past the end of the map.
+        Some(crate::projection::below_horizon(corners, [sin, cos], steepness).into_iter().map(corner).collect())
     }
 
     /// The zoom of the tiles in the middle of a tilted view of images or elevations. Those farther away can be coarser.

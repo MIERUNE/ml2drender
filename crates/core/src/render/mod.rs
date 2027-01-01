@@ -263,6 +263,10 @@ pub struct Ctx<'a> {
     /// For a GPU: the sphere on which the shader puts the flat map of `transform`.
     #[cfg(feature = "gpu-prototype")]
     pub(crate) globe: Option<&'a globe::GlobeCamera>,
+    /// While the CPU draws uneven ground: whether this is the camera for what stands on it, and not the one for the
+    /// picture that is laid on it. Labels are drawn with one of them.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) stands: Option<bool>,
 }
 
 type SourceMatches = HashMap<(usize, RenderTile, String), Vec<Option<bool>>>;
@@ -305,6 +309,8 @@ impl<'a> Ctx<'a> {
             paint_transitions: None,
             #[cfg(feature = "gpu-prototype")]
             globe: None,
+            #[cfg(feature = "gpu-prototype")]
+            stands: None,
         }
     }
 
@@ -391,7 +397,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn eval_globals(&self, zoom: f64) -> ex::Globals {
-        let globals = ex::Globals::at_zoom(zoom).with_pitch(self.pitch).with_bearing(self.transform.bearing_deg);
+        let globals = ex::Globals::at_zoom(zoom).with_pitch(self.pitch).with_bearing(self.transform.heading_deg());
         match self.global_state {
             Some(state) => globals.with_global_state(state.clone()),
             None => globals,
@@ -753,8 +759,8 @@ impl<'a> Ctx<'a> {
         }
         let anchor = self.eval_paint(layer, layer.paint(anchor), None, tile, zoom);
         if anchor.as_str() == Some("viewport") {
-            // Screen-aligned: undo the map rotation.
-            let a = -self.transform.bearing_rad;
+            // Undo the bearing. GL JS does not undo the roll.
+            let a = -self.transform.heading_rad();
             let (s, c) = a.sin_cos();
             [t[0] * c - t[1] * s, t[0] * s + t[1] * c]
         } else {
