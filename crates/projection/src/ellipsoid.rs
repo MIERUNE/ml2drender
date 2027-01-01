@@ -169,7 +169,7 @@ impl Meridian {
         }
     }
     #[inline]
-    fn series(c: &[f64; 4], x: f64) -> f64 {
+    pub(super) fn series(c: &[f64; 4], x: f64) -> f64 {
         // Clenshaw recurrence for Σ c[k]·sin(2(k+1)x): one sin/cos instead of four.
         let (s2, c2) = (2.0 * x).fast_sin_cos();
         let k = 2.0 * c2;

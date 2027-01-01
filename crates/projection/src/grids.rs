@@ -1,6 +1,57 @@
 //! Methods made for the grid of one country or city, by EPSG Guidance Note 7-2.
 
-use super::{Ellipsoid, within_outline, world::newton};
+use super::{Ellipsoid, Meridian, trig::FastSinCos, within_outline, world::newton};
+use std::f64::consts::FRAC_PI_2;
+
+/// Guam Projection (EPSG 9831). Easting is distance along the parallel.
+#[derive(Debug)]
+pub(super) struct Guam {
+    el: Ellipsoid,
+    m: Meridian,
+    m0: f64,
+}
+
+impl Guam {
+    pub(super) fn new(el: Ellipsoid, lat_0: f64) -> Self {
+        let m = Meridian::new(el);
+        Self { el, m, m0: m.arc(lat_0.to_radians()) }
+    }
+
+    pub(super) fn forward(&self, lam: f64, phi: f64) -> [f64; 2] {
+        if phi.abs() == FRAC_PI_2 {
+            return [0., self.m.arc(phi) - self.m0];
+        }
+        let (s, c) = phi.fast_sin_cos();
+        let x = self.el.a * lam * c / (1. - self.el.e2 * s * s).sqrt();
+        // x² tan(φ) / (2ν) with the cosine cancelled at the poles.
+        [x, self.m.arc(phi) - self.m0 + 0.5 * x * lam * s]
+    }
+
+    pub(super) fn inverse(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        // At fixed x, northing increases with latitude. Solve the forward
+        // equation directly so the inverse also works outside the local grid.
+        let target = y + self.m0;
+        if x == 0. {
+            return within_outline([0., self.m.phi(target)]);
+        }
+        let k = x * x / (2. * self.el.a);
+        let mut phi = (target / (self.m.r + k)).atan();
+        for _ in 0..32 {
+            let (s, c) = phi.fast_sin_cos();
+            let es2 = self.el.e2 * s * s;
+            let w = (1. - es2).sqrt();
+            let residual = self.m.arc(phi) + k * w * s / c - target;
+            if residual.abs() < 1e-7 {
+                return within_outline([x * w / (self.el.a * c), phi]);
+            }
+            let rho = self.el.a * self.el.e2m / (w * w * w);
+            let next = phi - residual / (rho + k * (w / (c * c) - es2 / w));
+            // A Newton step near a pole can overshoot the latitude range.
+            phi = if next.abs() < FRAC_PI_2 { next } else { (phi + FRAC_PI_2.copysign(next)) * 0.5 };
+        }
+        [f64::NAN; 2]
+    }
+}
 
 /// Colombia Urban: a plane at the height of a city, true to scale there.
 #[derive(Debug)]

@@ -15,6 +15,7 @@ font-faces = ["ml2drender/font-faces", "word-breaks"]
 word-breaks = ["ml2drender/word-breaks"]
 
 [dependencies]
+ml2d-epsg = { path = "../epsg" }
 ml2drender = { path = "../core" }
 pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py311"] }
 

@@ -190,6 +190,21 @@ public enum TileMatrixSet: Sendable, Hashable {
 /// and `renderView` (whose zoom is the grid's); `render` of a box works without it. `name` is the name GL JS knows
 /// the CRS by (`addProjection`'s `name`, `projection.type` of `toStyle`'s style); required by `toStyle` only.
 public struct Crs: Sendable, Hashable {
+    /// Available numeric EPSG codes in ascending order.
+    public static let epsgCodes: [Int] = {
+        let codes = ml2d_epsg_codes()
+        return UnsafeBufferPointer(start: codes.ptr, count: codes.len).map { Int($0) }
+    }()
+
+    /// Looks up a numeric EPSG code offline and sets the name to e.g. `EPSG:6677`.
+    /// Supply a tile grid for tiles and cameras. Throws ``Ml2drenderError/invalidArgument(_:)``
+    /// for codes outside the catalog.
+    public static func epsg(_ code: Int, tileMatrixSet: TileMatrixSet? = nil) throws -> Crs {
+        guard let number = UInt32(exactly: code) else { throw invalid("EPSG:\(code) is not in the offline catalog") }
+        let definition = try take(ml2d_epsg(number), Ml2drenderError.invalidArgument)
+        return Crs(projjson: definition, tileMatrixSet: tileMatrixSet, name: "EPSG:\(code)")
+    }
+
     public var projjson: Data
     public var tileMatrixSet: TileMatrixSet?
     public var name: String?
