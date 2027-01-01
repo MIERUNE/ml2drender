@@ -55,11 +55,45 @@ struct ShapingCache<'a> {
     misses: usize,
     allow_direct: bool,
     direct_unique: bool,
+    repeat_points: bool,
 }
 
 impl<'a> ShapingCache<'a> {
     fn new(enabled: bool, allow_direct: bool) -> Self {
-        Self { map: enabled.then(HashMap::default), hits: 0, misses: 0, allow_direct, direct_unique: false }
+        Self {
+            map: enabled.then(HashMap::default),
+            hits: 0,
+            misses: 0,
+            allow_direct,
+            direct_unique: false,
+            repeat_points: false,
+        }
+    }
+
+    /// For plain point labels the first instance already has the right offsets,
+    /// glyphs and collision bounds. Only the anchor and feature index change.
+    fn repeat_point(&mut self, bucket: &mut SymbolBucket, raw: &str, pt: P, fi: usize) -> Option<()> {
+        let index = self.map.as_ref()?.get(raw)?.as_ref()?.point_instance?;
+        let first = &bucket.instances[index];
+        // A fixed justification occupies exactly one of the three slots.
+        let mut text = first.text;
+        let slot = text.iter_mut().flatten().next()?;
+        bucket.text.push(PlacedSymbol { anchor: pt, feature: fi, ..bucket.text[*slot] });
+        *slot = bucket.text.len() - 1;
+        let anchor = pt.map(bucket::to_i16);
+        bucket.instances.push(SymbolInstance {
+            anchor: anchor.map(f64::from),
+            text,
+            text_box: first.text_box.map(|b| CollisionBox { anchor, ..b }),
+            feature: fi,
+            anchor_offsets: Box::default(),
+            #[cfg(feature = "scene-capture")]
+            cells: None,
+            ..*first
+        });
+        // Count these hits too, so repeated labels keep the adaptive cache alive.
+        self.hits += 1;
+        Some(())
     }
 
     fn probing_unique(&self) -> bool {
@@ -453,12 +487,15 @@ impl<'a> BucketBuilder<'a> {
         // Empty or fully filtered tiles do not need the per-feature layout inputs.
         let inputs = layout.inputs.get_or_insert_with(|| LayoutInputs::new(builder.layer, builder.ctx, &tile));
         let can_cache_shaping = inputs.can_cache_shaping(builder.layer);
-        let allow_direct = can_cache_shaping
+        let plain_points = can_cache_shaping
             && res.placement == "point"
             && !bucket.allow_vertical_placement
-            && features.len() >= 512
             && !builder.layer.layout_properties().is_set(crate::expression::style::Layout::IconImage);
-        let mut shaping_cache = ShapingCache::new(can_cache_shaping, allow_direct);
+        let mut shaping_cache = ShapingCache::new(can_cache_shaping, plain_points && features.len() >= 512);
+        shaping_cache.repeat_points = plain_points
+            && !res.sort_by_key
+            && matches!(inputs.text_padding, LayoutInput::Shared(_))
+            && matches!(inputs.text_rotate, LayoutInput::Shared(_));
         let mut direct_cfg: Option<Option<DirectPointConfig<'_>>> = None;
         let mut direct_buf: [MaybeUninit<&Rc<Glyph>>; DIRECT_LINE_LIMIT] =
             [const { MaybeUninit::uninit() }; DIRECT_LINE_LIMIT];
@@ -637,13 +674,22 @@ impl Builder<'_> {
         let tile = bucket.tile;
         let f = &feature.f;
         let inline_pt = Self::inline_point(tf, feature, res);
-        // Zero-allocation fast path for unique single-line point labels once per-tile shaping
-        // cache observes a low hit rate: skips `Vec<PositionedGlyph>`, `Vec<PositionedLine>`,
-        // `Rc<Shaping>`, `Rc<HorizontalLabel>`, and hash-table churn.
         #[cfg(not(feature = "scene-capture"))]
         let cells_off = true;
         #[cfg(feature = "scene-capture")]
         let cells_off = self.ctx.cells.is_none();
+        // Avoid a second hash lookup for every miss while probing a large tile
+        // for unique labels. The first repeat goes through ordinary shaping.
+        let repeat = cells_off && shaping_cache.repeat_points && inline_pt.is_some();
+        if repeat
+            && !shaping_cache.probing_unique()
+            && let Some(pt) = inline_pt
+            && let Some(raw) = feature.text.as_ref().and_then(|t| t.content.as_plain_unformatted())
+            && shaping_cache.repeat_point(bucket, raw, pt, fi).is_some()
+        {
+            return;
+        }
+        // After enough misses, emit unique single-line labels without allocating glyph runs.
         if cells_off
             && shaping_cache.direct_unique
             && let Some(cfg) = direct_cfg
@@ -807,6 +853,7 @@ impl Builder<'_> {
             label_length,
             box_scale: text_max_box_scale,
         };
+        let first_instance = bucket.instances.len();
         match res.placement.as_str() {
             "line" => {
                 let lines =
@@ -822,10 +869,14 @@ impl Builder<'_> {
         drop(horizontal);
         if let Some(label) = cached.and_then(Rc::get_mut)
             && label.quads.get().is_some_and(|(angle, _)| angle.is_finite())
-            && let Some(shaping) = Rc::get_mut(&mut label.shaping)
         {
-            for line in &mut shaping.lines {
-                line.glyphs = Vec::new();
+            if repeat && bucket.instances.get(first_instance).is_some_and(|inst| !inst.reserved) {
+                label.point_instance = Some(first_instance);
+            }
+            if let Some(shaping) = Rc::get_mut(&mut label.shaping) {
+                for line in &mut shaping.lines {
+                    line.glyphs = Vec::new();
+                }
             }
         }
     }
@@ -1464,11 +1515,12 @@ impl Builder<'_> {
 struct HorizontalLabel {
     shaping: Rc<Shaping>,
     quads: Cell<Option<(f64, QuadSlice)>>,
+    point_instance: Option<usize>,
 }
 
 impl HorizontalLabel {
     fn new(shaping: Rc<Shaping>) -> Rc<Self> {
-        Rc::new(Self { shaping, quads: Cell::new(None) })
+        Rc::new(Self { shaping, quads: Cell::new(None), point_instance: None })
     }
 }
 
@@ -1806,6 +1858,41 @@ mod tests {
             assert!(labels.iter().all(|s| (s.line_start, s.line_length) == (start, 3)));
             assert!(labels.iter().any(|s| s.segment == Some(0)));
             assert!(labels.iter().any(|s| s.segment == Some(1)));
+        }
+    }
+
+    #[test]
+    fn repeated_point_labels_match_per_feature_layout() {
+        use serde_json::json;
+        let points = || {
+            (0..600)
+                .map(|i| crate::mvt::Feature {
+                    id: None,
+                    ty: GeomType::Point,
+                    properties: Properties::Object(Arc::new(
+                        [("angle".into(), Value::Number(23.5))].into_iter().collect(),
+                    )),
+                    geometry: crate::mvt::Geometry::Point([100 + i * 5, 120 + i * 3]),
+                })
+                .collect()
+        };
+        // A data-driven rotation exercises the general path at exactly the same angle.
+        let repeated = label_bucket("point", points(), json!(23.5));
+        let general = label_bucket("point", points(), json!(["get", "angle"]));
+        assert_eq!(repeated.instances.len(), 600);
+        assert_eq!(repeated.text.len(), 600);
+        for i in 0..600 {
+            let (a, b) = (&repeated.instances[i], &general.instances[i]);
+            assert_eq!(a.feature, i);
+            assert_eq!(a.anchor, b.anchor);
+            assert_eq!(a.text_box, b.text_box);
+            assert_eq!(a.text, b.text);
+            assert_eq!(a.num_glyph_vertices, b.num_glyph_vertices);
+            let (a, b) = (&repeated.text[i], &general.text[i]);
+            assert_eq!(a.feature, i);
+            assert_eq!(a.anchor, b.anchor);
+            assert_eq!(repeated.quads(a)[0].corners, general.quads(b)[0].corners);
+            assert!(std::ptr::eq(repeated.quads(a), repeated.quads(&repeated.text[0])));
         }
     }
 
