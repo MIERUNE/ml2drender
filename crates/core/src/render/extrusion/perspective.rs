@@ -31,6 +31,8 @@ pub(super) fn hidden_margin(ctx: &Ctx, clip: [usize; 4], height_px: f64) -> [usi
 pub(super) struct Tilt {
     sin: f64,
     cos: f64,
+    /// The sine and cosine of the roll.
+    roll: [f64; 2],
     center: Point,
     /// The distance from the center of the view.
     focal: f64,
@@ -38,41 +40,95 @@ pub(super) struct Tilt {
 }
 
 impl Tilt {
-    pub(super) fn new(level: &crate::tile::Transform, [sin, cos]: [f64; 2]) -> Self {
+    pub(super) fn new(level: &crate::tile::Transform, [sin, cos]: [f64; 2], roll_deg: f64) -> Self {
         let height = level.viewport_height_px();
-        Self { sin, cos, center: level.pixel_size().map(|v| v as f64 * 0.5), focal: 1.5 * height, near: height / 50. }
+        let center = level.pixel_size().map(|v| v as f64 * 0.5);
+        let roll = roll_deg.to_radians().sin_cos().into();
+        Self { sin, cos, roll, center, focal: 1.5 * height, near: height / 50. }
+    }
+
+    /// A position on the screen from its middle, to the right of the camera and towards its feet.
+    fn aside(&self, [x, y]: Point) -> Point {
+        let ([sin, cos], [x, y]) = (self.roll, [x - self.center[0], y - self.center[1]]);
+        [x * cos - y * sin, x * sin + y * cos]
+    }
+
+    /// The inverse of `aside`, still from the middle of the screen.
+    fn on_screen(&self, [x, y]: Point) -> Point {
+        let [sin, cos] = self.roll;
+        [x * cos + y * sin, y * cos - x * sin]
+    }
+
+    fn around_middle(&self, p: Point) -> Point {
+        let [x, y] = self.on_screen(p);
+        [x + self.center[0], y + self.center[1]]
     }
 
     /// The place on the ground below the camera.
     fn foot(&self) -> Point {
-        [self.center[0], self.center[1] + self.focal * self.sin]
+        self.around_middle([0., self.focal * self.sin])
     }
 
     /// To the right and down from the middle of the output, and away from the camera.
-    fn turn(&self, [x, y]: Point, z: f64) -> [f64; 3] {
-        let (x, y) = (x - self.center[0], y - self.center[1]);
-        [x, y * self.cos - z * self.sin, self.focal - y * self.sin - z * self.cos]
+    fn turn(&self, p: Point, z: f64) -> [f64; 3] {
+        let [x, y] = self.aside(p);
+        let w = self.focal - y * self.sin - z * self.cos;
+        let [x, y] = self.on_screen([x, y * self.cos - z * self.sin]);
+        [x, y, w]
     }
 
     /// The place at a distance `w` that shows at an output position, and its height.
-    fn place(&self, [x, y]: Point, w: f64) -> (Point, f64) {
-        let s = w / self.focal;
-        let (x, y, z) = ((x - self.center[0]) * s, (y - self.center[1]) * s, self.focal - w);
-        ([x + self.center[0], y * self.cos + z * self.sin + self.center[1]], z * self.cos - y * self.sin)
+    fn place(&self, p: Point, w: f64) -> (Point, f64) {
+        let ([x, y], z) = (self.aside(p).map(|v| v * w / self.focal), self.focal - w);
+        (self.around_middle([x, y * self.cos + z * self.sin]), z * self.cos - y * self.sin)
     }
 
     /// The place on the ground that shows at an output position, and how far the next pixel is from there.
-    pub(super) fn ground(&self, [x, y]: Point) -> (Point, f64) {
-        let (x, y) = (x - self.center[0], y - self.center[1]);
+    pub(super) fn ground(&self, p: Point) -> (Point, f64) {
+        let [x, y] = self.aside(p);
         let s = self.focal * self.cos / (self.focal * self.cos + y * self.sin);
-        ([x * s + self.center[0], y * s / self.cos + self.center[1]], s)
+        (self.around_middle([x * s, y * s / self.cos]), s)
+    }
+
+    /// How steeply the camera looks down at an output position, as for `map_end`.
+    fn steepness(&self, p: Point) -> f64 {
+        self.cos + self.aside(p)[1] * self.sin / self.focal
+    }
+
+    /// Whether an output position is below the end of the map.
+    pub(super) fn sees_ground(&self, p: Point) -> bool {
+        self.steepness(p) > crate::projection::map_end([self.sin, self.cos])
+    }
+
+    /// Whether each row of the output shows a row of the ground.
+    pub(super) fn keeps_rows(&self) -> bool {
+        self.roll == [0., 1.]
     }
 
     /// The ground below all that can show: what shows in the output and the way from there to the camera.
-    pub(super) fn receivers(&self, [w, h]: [f64; 2]) -> [Point; 5] {
-        let [a, b, c, d] = [[0., 0.], [w, 0.], [w, h], [0., h]].map(|p| self.ground(p).0);
+    pub(super) fn receivers(&self, [w, h]: [f64; 2]) -> Vec<Point> {
+        let view = [[0., 0.], [w, 0.], [w, h], [0., h]];
+        let shown = crate::projection::below_horizon(view, [self.sin, self.cos], |p| self.steepness(p));
+        let corners: Vec<_> = shown.into_iter().map(|p| self.ground(p).0).collect();
+        let n = corners.len();
         let foot = self.foot();
-        [a, b, c, [foot[0], foot[1].max(c[1])], d]
+        // The foot goes between the ends of the edges that it is beyond, in place of the corner between two.
+        let edge = |i: usize| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            (b[0] - a[0]) * (foot[1] - a[1]) - (b[1] - a[1]) * (foot[0] - a[0]) < 0.
+        };
+        let beyond: Vec<bool> = (0..n).map(edge).collect();
+        let mut out = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let before = beyond[(i + n - 1) % n];
+            if !(before && beyond[i]) {
+                out.push(corners[i]);
+            }
+            if beyond[i] && !before {
+                out.push(foot);
+            }
+        }
+        out
     }
 
     /// Whether a part of the output can show what stands from `low` to `high` on a footprint.

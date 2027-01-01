@@ -50,12 +50,9 @@ pub(crate) fn globe_extrusions(
     mut index: Option<&mut FeatureIndex>,
     mut raster: Option<&mut GlobeRaster>,
 ) -> Result<Vec<GlobeBuildings>, Error> {
-    // The software renderer has no sheet.
     let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
-    if patterned && shared.is_none() {
-        return Err(Error::Unsupported(format!("globe extrusion pattern in {}", layer.id())));
-    }
-    let patterned = shared.filter(|_| patterned);
+    // The software renderer reads the images themselves instead of a sheet.
+    let sheet = shared.filter(|_| patterned);
     let globe = ctx.globe.expect("a globe");
     let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
     let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
@@ -72,9 +69,8 @@ pub(crate) fn globe_extrusions(
     }
     for tf in tiles {
         let flat = fill_bucket_for_tile(layer, ctx, tf, None);
-        let styles =
-            Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group, patterned));
-        if patterned.is_some_and(Shared::is_full) {
+        let styles = Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group, sheet));
+        if sheet.is_some_and(Shared::is_full) {
             return Err(Error::Unsupported(format!("GPU prototype: too many patterns in {}", layer.id())));
         }
         let rounded =
@@ -84,7 +80,8 @@ pub(crate) fn globe_extrusions(
         let grid = globe.grid(&tf.tile);
         let meter = tile_meter(&tf.tile);
         let mut rows = Vec::new();
-        let mut patterns = patterned.map(|_| PatternView::new(ctx, &tf.tile).records().to_vec());
+        let (view, repeats) = (PatternView::new(ctx, &tf.tile), pattern::TilePattern::new(ctx, &tf.tile));
+        let mut patterns = sheet.map(|_| view.records().to_vec());
         let mut picks = Vec::new();
         let mut overflow = false;
         let sun = raster.as_ref().map(|r| globe.in_tile(&tf.tile, r.light.direction()));
@@ -92,6 +89,15 @@ pub(crate) fn globe_extrusions(
         for Style { group, height, base, opacity, wall, roof, shape, direction, rise, image } in
             styles.rows.iter().copied()
         {
+            let skin = if patterned && raster.is_some() {
+                // Like on a flat map, a building without its image is not there.
+                let Some(image) = image_of(layer, ctx, tf, &flat.features[flat.groups[group].0]) else {
+                    continue;
+                };
+                Some(image)
+            } else {
+                None
+            };
             let bucket = if shape == RoofShape::Flat { rounded.as_ref().unwrap_or(&flat) } else { &flat };
             let polys = &bucket.groups[group].1;
             let start = picks.len();
@@ -142,6 +148,17 @@ pub(crate) fn globe_extrusions(
                                     u32::from_le_bytes([byte(grad), byte(ao), near, far]),
                                 ]
                             });
+                            let skin = skin.map(|image| {
+                                let size = pattern::display_size(image);
+                                let places = tri.map(|[x, y, h]| {
+                                    let at = reach.map_or([x, y], |reach| {
+                                        let before = [reach.first & 1, reach.first >> 1].map(|b| f64::from(b) * EXTENT);
+                                        [f64::from(reach.at([x, y])) / 2. - before[0], h * view.rise - before[1]]
+                                    });
+                                    repeats.pattern_pos(size, at).map(f64::from)
+                                });
+                                (&**image, places)
+                            });
                             if records.is_some() || raster.is_some() {
                                 for place in std::iter::once(&place).chain(&other) {
                                     let corners = tri.map(|[x, y, h]| globe.raise(place, [x, y], anchor + h));
@@ -150,7 +167,7 @@ pub(crate) fn globe_extrusions(
                                         if let (Some(r), Some(sun)) = (raster.as_deref_mut(), sun) {
                                             let light =
                                                 [a.1, b.1, c.1].map(|up| r.light.on_globe(sun, up, globe.globeness));
-                                            r.paint(points, weights, vertices, light);
+                                            r.paint(points, weights, vertices, light, skin);
                                             if records.is_some() && !r.reserve_triangle(&mut picks) {
                                                 overflow = true;
                                                 return;
@@ -213,7 +230,7 @@ pub(crate) fn globe_extrusions(
                             continue;
                         }
                         let normal = [dy / len, -dx / len, 0.];
-                        let reach = image.map(|_| around.wall(p, q, len));
+                        let reach = patterned.then(|| around.wall(p, q, len));
                         let mut wall_of = |c: Vertex, d: Vertex| {
                             let a = [c[0], c[1], foot];
                             let b = [d[0], d[1], foot];

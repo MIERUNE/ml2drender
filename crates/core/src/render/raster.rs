@@ -18,7 +18,7 @@ pub(super) use blend::unpremultiply_pixel;
 use blend::unpremultiply_slice;
 pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
 pub use mask::{BitSet, Mask};
-#[cfg(test)]
+#[cfg(any(test, feature = "gpu-prototype"))]
 pub use scan::for_each_run;
 pub(super) use scan::{QuadSetup, RowPlane, Setup, solid_ring, triangle_setup};
 pub use scan::{Scan, convex_quad, for_each_pixel, line, smoothstep, triangle, varying_gradients};
@@ -389,11 +389,15 @@ impl Target {
         }
     }
 
-    pub fn into_unpremultiplied(mut self) -> Vec<u8> {
-        unpremultiply_slice(&mut self.px);
+    pub fn into_unpremultiplied(self) -> Vec<u8> {
         // A pixel array and its flattened bytes have the same layout. Reuse the framebuffer
         // allocation for the returned image instead of holding both full-size buffers.
-        self.px.into_flattened()
+        self.into_straight().into_flattened()
+    }
+
+    pub(crate) fn into_straight(mut self) -> Vec<[u8; 4]> {
+        unpremultiply_slice(&mut self.px);
+        self.px
     }
 }
 

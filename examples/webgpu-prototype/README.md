@@ -49,7 +49,7 @@ Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to dark
 
 ### Software perspective
 
-The experimental Rust features `perspective` and `gpu-prototype` include the software camera. Call `prepare_perspective_at_pitch(pitch)` on a viewport, then poll `needs()` and supply resources until settled. For globe terrain, call `settle_gpu_ground()` before each poll so the cover can follow the elevations. Draw with `render_at_pitch(pitch)` or `render_at_pitch_ms`. The prototype's Wasm wrapper exposes `core.renderPerspective()` and uses this path in `render()` and `renderAt()` for terrain, elevated lines, and visible buildings on the globe or in tilted PROJJSON views. The regular 2D build is unchanged.
+The experimental Rust features `perspective` and `gpu-prototype` include the software camera. Call `prepare_perspective_at_pitch(pitch)` on a viewport, then poll `needs()` and supply resources until settled. For terrain in Mercator and on the globe, call `settle_gpu_ground()` before each poll so the cover can follow the elevations. Draw with `render_at_pitch(pitch)` or `render_at_pitch_ms`. The prototype's Wasm wrapper exposes `core.renderPerspective()` and uses this path in `render()` and `renderAt()` for terrain, elevated lines, and visible buildings on the globe or in tilted PROJJSON views. The regular 2D build is unchanged.
 
 | Viewport at 0–60° pitch | Software | WebGPU |
 | --- | --- | --- |
@@ -57,13 +57,15 @@ The experimental Rust features `perspective` and `gpu-prototype` include the sof
 | Explicit PROJJSON | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
 | Globe and transition | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
 
-On Mercator and globe terrain, both backends place viewport-aligned text and icons at the height of their anchors. Map-aligned text and icons follow the ground. The software renderer shares placement and hit boxes across the two passes, then releases the ground picture and depth buffer before drawing upright labels over the scene. Software circles remain on the ground.
+On Mercator and globe terrain, both backends place viewport-aligned text and icons at the height of their anchors. Map-aligned text and icons follow the ground. Circles do the same by their `circle-pitch-alignment`. Hills hide the upright ones behind them. The software renderer shares placement across the two passes and draws upright labels and circles straight into the output, below or above buildings by the order of the layers. Fills and lines above such a layer still end up below it, since they are part of the ground picture. In a PROJJSON view, labels and circles remain on the ground.
+
+In Mercator, the software renderer draws the ground picture with the tilted camera, and with as many more pixels on each side as the relief needs. It first finds the nearest ground at each output pixel and then reads the picture once, so the map reaches as far as the terrain.
 
 Globe lines with GeoJSON `heightMode` set to `absolute` or `ground` follow the camera through the transition. Heights are in meters above sea level or above the sampled terrain, respectively. The core subdivides each line to follow the globe and clips it at the horizon. Both backends limit the packed vertices of elevated globe lines to 8 MiB per frame.
 
 The software globe uses one tilted map at output resolution. The rasterizer streams triangles from a row of grid nodes and depth-tests them against the nearer hills. Feature queries intersect the retained height grids. The original map remains visible where the ground picture runs out, including at the horizon. Steep slopes and silhouettes can differ from the WebGPU result.
 
-The software globe projects roofs and walls with the WebGPU globe camera. It streams each triangle directly into the rasterizer and uses the same horizon clipping for drawing and picking. A building on terrain takes its foundation height from the grid. Both backends interpolate normals before lighting curved roofs. Globe buildings have no shadows or ambient occlusion on the ground, and the software globe does not draw those with [patterns](#patterns-of-buildings).
+The software globe projects roofs and walls with the WebGPU globe camera. It streams each triangle directly into the rasterizer and uses the same horizon clipping for drawing and picking. A building on terrain takes its foundation height from the grid. Both backends interpolate normals before lighting curved roofs. Globe buildings have no shadows or ambient occlusion on the ground. [Patterns](#patterns-of-buildings) have the same places and light as with WebGPU.
 
 With `projection.type` set to `globe`, the camera transitions to Mercator between zooms 11 and 12. Buildings with `minzoom: 14` therefore use the Mercator path. Use `vertical-perspective` to keep the spherical camera at street level.
 
@@ -528,7 +530,7 @@ Only a layer with a pattern has a second buffer, with 16 bytes for each face: wh
 
 On a globe, each triangle has such a record, and how far around the footprint a vertex is fits in two bytes that its 24 had to spare. The test of [buildings on a globe](#globe) compares patterns there with the flat map.
 
-An orthographic tile output and a PROJJSON view leave such a layer out, and the software globe rejects it. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
+An orthographic tile output and a PROJJSON view leave such a layer out. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
 
 ### Opacity and blending of whole layers
 

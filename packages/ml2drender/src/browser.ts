@@ -78,7 +78,8 @@ export interface MapCanvasOptions<P extends DisplayPresenter = DisplayPresenter>
   onViewChange?: (view: View) => void;
   /** Called whenever the canvas CSS size or pixel ratio changes. */
   onResize?: (size: ViewportSize) => void;
-  /** Called if `session.render()` rejects. Defaults to `console.error`. */
+  /** Called if `session.render()` rejects. Defaults to `console.error`. A failure that repeats is reported
+   * once, until a draw succeeds or the session publishes another revision. */
   onError?: (error: unknown) => void;
   /** Enable pointer, wheel and keyboard navigation when `onViewChange` is provided. Default true.
    * Sets `touch-action: none` on the canvas until disposal so that the browser does not scroll the page
@@ -368,6 +369,8 @@ export function attachMapCanvas<P extends DisplayPresenter>(
   let fadeAfter = 0;
   let invalidated = false;
   let published = false;
+  /** The failure reported last, until a draw succeeds or the map changes. */
+  let failure: string | undefined;
   let loading = false;
   let batchUntil = 0;
   let batch: ReturnType<typeof setTimeout> | undefined;
@@ -508,6 +511,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
     invalidated = false;
     const newRevision = published;
     published = false;
+    if (newRevision) failure = undefined;
     dirty = false;
     fadeAfter = 0;
     busy = true;
@@ -518,6 +522,7 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       const hints = pan || maxPixelRatio ? { ...(pan && { panOrigin: pan }), ...(maxPixelRatio && { maxPixelRatio }) } : undefined;
       const frame = await session.render(started, hints);
       if (disposed) return;
+      if (frame) failure = undefined;
       if (frame && adaptivePixelRatio) adaptPixelRatio(frame, started, now());
       loading = !!frame?.isLoading;
       batchUntil = loading && frame?.needsRedraw ? started + fadeInterval : 0;
@@ -534,7 +539,12 @@ export function attachMapCanvas<P extends DisplayPresenter>(
       }
     } catch (error) {
       needsRedraw = false;
-      if (!disposed) onError(error);
+      // Resources that still arrive ask for more draws, which fail in the same way.
+      const message = String(error);
+      if (!disposed && message !== failure) {
+        failure = message;
+        onError(error);
+      }
     } finally {
       busy = false;
       if (maxPixelRatio !== undefined && !disposed) {

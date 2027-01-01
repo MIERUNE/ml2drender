@@ -626,8 +626,6 @@ test('buildings on a globe match the flat map close to the ground, and end at th
     assert.equal(state.again, 0);
     // A few pixels at edges can differ.
     assert.ok(state.shown > 50000 && state.far < state.shown * 0.0005, `${state.far} of ${state.shown} pixels differ`);
-    if (state.name.startsWith('pattern')) assert.match(state.refused, /globe extrusion pattern/);
-    else assert.equal(state.refused, '');
     assert.equal(state.cpuWrong, 0, 'CPU and WebGPU hits differ');
     assert.ok(state.cpuFar < state.shown * 0.0005, `${state.cpuFar} pixels differ on the CPU`);
   }

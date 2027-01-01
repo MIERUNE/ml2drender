@@ -81,8 +81,6 @@ export class WasmBackend implements Backend {
   /** Downloads shared across overlapping zero-TTL batches. */
   private readonly pending: Requests = new Map();
   private readonly pendingGlyphs: GlyphRequests = new Set();
-  /** Tickets of the renders in progress: WASM keeps the tiles they need (`renderer_set_ticket`). */
-  private readonly tickets = new Set<number>();
   private lastTicket = 0;
   isFading = false;
   isLoading = false;
@@ -562,7 +560,7 @@ export class WasmBackend implements Backend {
     const w = this.wasm;
     const core = this.acquire(viewArgs(view));
     const ticket = ++this.lastTicket;
-    this.tickets.add(ticket);
+    core.tickets.add(ticket);
     let arrivals: Arrivals | undefined;
     let downloads: RenderDownloads | undefined;
     let prepared = false;
@@ -666,7 +664,7 @@ export class WasmBackend implements Backend {
         for (const url of outputText(w).split('\n')) this.resources.follow(core, url, ticket, arrived, true);
       }
       // Tickets increase, so the first in the set is the oldest in progress.
-      const oldest = this.tickets.values().next().value!;
+      const oldest = core.tickets.values().next().value!;
       // Link successive outputs in actual draw order, even if a caller drops a frame.
       const previous = core.previousOutput;
       core.previousOutput = undefined;
@@ -726,7 +724,7 @@ export class WasmBackend implements Backend {
       throw error;
     } finally {
       downloads?.close();
-      this.tickets.delete(ticket);
+      core.tickets.delete(ticket);
       if (!released && !brokenInstances.has(w)) this.release(core);
     }
   }
@@ -764,7 +762,7 @@ export class WasmBackend implements Backend {
       if (editsJson) check(w, withText(w, editsJson, (ptr, len) => w.renderer_apply_layer_edits(handle, ptr, len)));
       const core: Core = {
         handle, createdAt: this.settings.clock(), active: 0, hasExportSource: false, retired: false,
-        uses: 0, pending, pendingGlyphs, lastGlobalState: null,
+        uses: 0, tickets: new Set(), pending, pendingGlyphs, lastGlobalState: null,
       };
       if (this.images) this.writeImages(core, this.images);
       return core;

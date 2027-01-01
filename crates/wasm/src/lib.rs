@@ -457,6 +457,12 @@ pub extern "C" fn renderer_set_view(
     })
 }
 
+/// Turn the screen after the tilt, before asking for needs (see `Renderer::set_roll`).
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_set_roll(r: u32, roll: f64) -> u32 {
+    with_renderer(r, |renderer| renderer.set_roll(roll).into())
+}
+
 /// Tilt the camera before asking for its needs (see `Renderer::set_pitch`).
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_set_pitch(r: u32, pitch: f64) -> u32 {
@@ -1342,7 +1348,7 @@ pub extern "C" fn screen_point(
     } else {
         ScreenProjection::Globe(weight)
     };
-    let camera = ScreenCamera { view, projection, pitch: 0. };
+    let camera = ScreenCamera { view, projection, pitch: 0., roll: 0. };
     let point = if inverse != 0 { camera.unproject([x, y]) } else { camera.project([x, y]) };
     set_xy(point.unwrap_or([f64::NAN; 2]))
 }

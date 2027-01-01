@@ -268,7 +268,50 @@ pub(crate) fn from_above(flat: &Transform, pitch: f64) -> Transform {
     above
 }
 
+/// The picture of a tilted flat map that the CPU lays on the ground.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Draped {
+    /// The view from above, with all that the camera shows of the ground.
+    pub(super) flat: Transform,
+    /// By how many output pixels the picture is larger than the view on the left, at the top, on the right and at the
+    /// bottom. Ground above or below the center shows what would be outside the view if it were level.
+    pub(super) more: [f64; 4],
+}
+
+impl Draped {
+    /// Those of the ground that shows, in the world.
+    pub(crate) fn corners(&self) -> Vec<[f64; 2]> {
+        let t = &self.flat;
+        let all = || view_corners(t);
+        t.reach.as_ref().map_or_else(all, |r| r.corners.clone()).iter().map(|&p| t.screen_to_world(p)).collect()
+    }
+}
+
 impl Renderer {
+    /// Note the picture that the CPU lays on the ground for a view, and return its `more`.
+    pub(crate) fn drape_picture(&mut self, view: &View, globeness: f64) -> [f64; 4] {
+        self.gpu.draped = (self.gpu.drapes && globeness == 0.).then(|| self.picture_of(view));
+        self.gpu.draped.as_ref().map_or([0.; 4], |draped| draped.more)
+    }
+
+    fn picture_of(&self, view: &View) -> Draped {
+        let [w, h] = [view.width, view.height].map(f64::from);
+        let mut flat = Transform::new(view.center, view.zoom, view.bearing, w, h, view.pixel_ratio);
+        flat.set_reach(self.reach_of(&flat));
+        let [w, h] = flat.viewport_size.map(|css| (css * flat.pixel_ratio).round());
+        let plane = crate::query::Plane::new([w as usize, h as usize], self.pitch.to_radians().sin_cos().into(), 0.);
+        let margin = flat.ground_margin();
+        let mut more = [0_f64; 4];
+        for [x, y] in flat.reach.iter().flat_map(|reach| &reach.corners) {
+            let [x, y] = plane.project([x - margin[0], y - margin[1]]);
+            for (most, over) in more.iter_mut().zip([-x, -y, x - w, y - h]) {
+                // The corners of level ground are those of the view.
+                *most = most.max((over - 1e-3).ceil());
+            }
+        }
+        Draped { flat, more }
+    }
+
     /// What a tilted camera shows of the ground, unless that is within the view from above. The heights are those of
     /// the last grid.
     pub(crate) fn ground_reach(&self) -> Option<Reach> {
@@ -277,6 +320,10 @@ impl Renderer {
         if !flat || self.view.margin != 0 || !self.lifts_ground() {
             return None;
         }
+        self.reach_of(t)
+    }
+
+    fn reach_of(&self, t: &Transform) -> Option<Reach> {
         let (near, far) = self.gpu.ground();
         let far = far.map(|(grid, skip)| (&**grid, *skip));
         let camera = Camera::new(t, self.pitch, near.map(|grid| &**grid), false).with_far(far);
@@ -312,6 +359,18 @@ impl Renderer {
                 self.refresh_style_projection();
                 continue;
             }
+            if let Some(ActiveProjection::Globe { view, .. }) = self.projection.active() {
+                let Some(draped) = &self.gpu.draped else { return };
+                let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
+                // The view of the picture has the center that the projection was made with.
+                let [x, y] = draped.flat.center.map(|v| v / draped.flat.world_size);
+                let center = [x * 360. - 180., crate::tile::mercator_lat(y)];
+                if self.picture_of(&View { zoom, center, ..*view }) == *draped {
+                    return;
+                }
+                self.refresh_style_projection();
+                continue;
+            }
             let reach = self.ground_reach();
             if reach == self.transform.reach {
                 return;
@@ -332,7 +391,11 @@ impl Renderer {
         let flat = !matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }))
             && !self.tiled()
             && !self.transform.identity;
-        self.elevations().filter(|_| self.gpu_view && self.gpu.host_grid.is_none() && (flat || self.globe().is_some()))
+        self.elevations().filter(|_| {
+            self.gpu_view
+                && self.gpu.host_grid.is_none()
+                && (flat || self.gpu.draped.is_some() || self.globe().is_some())
+        })
     }
 
     /// The view and the camera of a globe, or of a transition.
@@ -443,8 +506,9 @@ impl Renderer {
             let flat = Transform::unconstrained(view.center, zoom, view.bearing, w, h, view.pixel_ratio);
             Lattice::on_globe(&flat, &self.transform, old)?
         } else {
-            let lattice = Lattice::around(&self.transform, old[0])?;
-            (lattice, Lattice::beyond(&self.transform, lattice, old[1]))
+            let t = self.gpu.draped.as_ref().map_or(&self.transform, |draped| &draped.flat);
+            let lattice = Lattice::around(t, old[0])?;
+            (lattice, Lattice::beyond(t, lattice, old[1]))
         };
         let mut tiles: Vec<_> = if let Some((_, source)) = source {
             let resolved = self.resolve(source).0;

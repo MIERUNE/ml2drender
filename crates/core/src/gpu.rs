@@ -111,7 +111,6 @@ struct ExtrusionFrame {
 #[derive(Default)]
 pub(crate) struct Meshes {
     pub(crate) ground_pitch: Option<f64>,
-    pub(crate) software_labels: Option<Box<software::Labels>>,
     ground_lighting: f64,
     /// The ground of the last frame.
     grid: Option<Arc<camera::HeightField>>,
@@ -126,6 +125,14 @@ pub(crate) struct Meshes {
     bent: Option<Arc<bent::Bent>>,
     /// And its picture.
     picture: Option<(Arc<bent::Bent>, Rc<Warp>)>,
+    /// Whether the CPU drapes a picture of the flat map that is already tilted.
+    pub(crate) drapes: bool,
+    /// That picture, if the view has one.
+    pub(crate) draped: Option<terrain::Draped>,
+    /// Where labels and circles stand on the ground that the CPU draws, as long as it does.
+    pub(crate) software_lift: Option<Rc<Warp>>,
+    /// And where the labels are then.
+    pub(crate) placed: std::cell::RefCell<Option<crate::symbol::fade::Placed>>,
     /// `Renderer::globe_relief` of the view whose tiles are there.
     pub(crate) globe_relief: [f64; 2],
     /// Whether buildings hide the circles and labels behind them.
@@ -191,6 +198,11 @@ fn gpu_settings(old: Meshes) -> Meshes {
 }
 
 impl Meshes {
+    /// The camera for what stands on the ground that the CPU draws. `t` has the tiles.
+    pub(crate) fn lifted_camera(&self, t: &Transform) -> Option<Transform> {
+        self.software_lift.as_ref().map(|warp| t.reprojected(Rc::clone(warp)))
+    }
+
     /// The grid of the host or the style, and that of the distance.
     pub(crate) fn ground(&self) -> (Option<&Arc<camera::HeightField>>, Option<&FarGrid>) {
         match (&self.host_grid, &self.surface) {
@@ -740,6 +752,11 @@ impl Renderer {
     /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more.
     /// False means the CPU needs the separate software perspective pass.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
+        self.gpu.drapes = false;
+        self.tilt(pitch)
+    }
+
+    fn tilt(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
         let previous = self.pitch;
         if !self.set_pitch(pitch) {
@@ -835,6 +852,9 @@ impl Renderer {
     ) -> Result<GpuFrame, Error> {
         if !(0.0..=60.).contains(&pitch) {
             return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
+        }
+        if self.turns_screen() {
+            return unsupported("a roll");
         }
         let margin = self.active_warp().map_or(self.view.margin != 0, |warp| warp.margin != 0);
         if margin {

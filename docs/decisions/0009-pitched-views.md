@@ -26,7 +26,7 @@ The render tests skip 287 cases for their pitch. At least 189 of these use flat 
 
 ## Progress
 
-[#841](https://github.com/MIERUNE/ml2drender/pull/841) put the shared camera on main. The standard CPU build tilts flat maps and globes through `Renderer::set_pitch`, which stands in for a `pitch` field on `View`. The render tests cover 165 more tilted views, and 42 of them are listed in `known-failures.json`. The JavaScript, Node.js, Python and Swift APIs do not expose pitch yet. This record stays a draft until the [adoption checks](#before-adoption) are recorded.
+[#841](https://github.com/MIERUNE/ml2drender/pull/841) put the shared camera on main. The standard CPU build tilts flat maps and globes through `Renderer::set_pitch`, which stands in for a `pitch` field on `View`. The render tests cover 165 more tilted views, and 42 of them are listed in `known-failures.json`. `Renderer::set_roll` turns the screen after the tilt, like the `roll` of GL JS, and six more render tests cover it. WebGPU frames and terrain report a roll as unsupported. The JavaScript, Node.js, Python and Swift APIs expose neither pitch nor roll yet. This record stays a draft until the [adoption checks](#before-adoption) are recorded.
 
 ## Proposed decision
 
@@ -40,7 +40,11 @@ The render tests skip 287 cases for their pitch. At least 189 of these use flat 
 
 **Scope.** Start with 0 to 60 degrees on flat maps and globes. Tiles stay orthographic at zero pitch, because neighbors drawn in separate requests have to join. Views in other projections [come later](#terrain-beyond-the-first-version). Combinations that a backend cannot draw are reported by name, never drawn flat without notice.
 
-**From B, later and one at a time.** `roll`, `centerAltitude`, angles above 60 degrees, sky and fog, and terrain on the CPU. Each has a use, and none is needed for the first version.
+**Every standard layer on the CPU.** Since 2027-01-01, no layer or camera property of the style specification is out of scope for the CPU renderer. What is missing is work not done yet, not a boundary, and it is skipped or reported by name until then. Experiments that draw correctly join the standard build, within the [size rule](#alternatives-and-consequences) below.
+
+**What follows, one at a time.** After `roll`: angles above 60 degrees, sky and fog, the render tests for buildings on a globe, and terrain on the CPU. Move `cpu-extrusion` into the standard build as a change of its own. B has earlier versions of several of these, and of `centerAltitude`.
+
+**The map ends below the horizon.** With a roll, a wide view can reach the horizon within 60 degrees. The map then ends where that of GL JS does, at 85% of the height of the horizon or 89.25 degrees from straight down, so that tiles and the picture of rasters stay bounded. Angles above 60 degrees need the same limit.
 
 ### Terrain beyond the first version
 
@@ -60,7 +64,7 @@ Each step is a pull request of its own that keeps main working.
 3. Give the CPU buildings of main that camera, using the clipping and the receiver area of C. Then compare with A on WebGPU and close C.
 4. Turn on the render tests for pitch within the scope. List each case that still fails in `known-failures.json`.
 5. Expose `pitch` in JavaScript, Node.js, Python and Swift together.
-6. Port what remains of B as separate changes, starting with sky and `roll`.
+6. Port what remains of B as separate changes, in the order above.
 
 Until step 2 is merged, new pitch work should start from A. Work on B and C can continue on parts that do not depend on their cameras.
 

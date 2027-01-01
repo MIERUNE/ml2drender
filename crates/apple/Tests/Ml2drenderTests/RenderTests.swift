@@ -314,6 +314,33 @@ final class RenderTests: XCTestCase {
         }
     }
 
+    func testBindingState() async throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../../core/tests/binding-state.json")
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let renderer = try MapRenderer(style: json(fixture["style"]!))
+        let v = try XCTUnwrap(fixture["view"] as? [String: Any])
+        let center = try XCTUnwrap(v["center"] as? [Double])
+        let view = View(center: LngLat(center[0], center[1]), zoom: v["zoom"] as! Double,
+                        width: v["width"] as! Int, height: v["height"] as! Int)
+        let base = try await renderer.renderView(view)
+        let image = try await renderer.renderView(view, globalState: json(fixture["globalState"]!),
+                                                  featureState: json(fixture["featureState"]!))
+        // The math library may round differently.
+        let expected = try XCTUnwrap(Data(base64Encoded: fixture["rgba"] as! String))
+        XCTAssertEqual(image.data.count, expected.count)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(zip(image.data, expected).map { abs(Int($0) - Int($1)) }.max()), 4)
+        XCTAssertNotEqual(image.data, base.data)
+        let restored = try await renderer.renderView(view)
+        XCTAssertEqual(restored.data, base.data)
+        await assertThrows({ try await renderer.renderView(view, featureState: json([1])) }, invalidArgument)
+        await renderer.dispose()
+        await renderer.dispose()
+        await assertThrows({ try await renderer.renderView(view) }, renderFailed)
+        let png = try await image.pngData()
+        XCTAssertFalse(png.isEmpty)
+    }
+
     func testSharedCameras() async throws {
         struct Camera: Decodable {
             let bbox, center: [Double]

@@ -99,6 +99,12 @@ class RenderPool:
         self._lock = threading.Lock()
         self._active: dict[asyncio.AbstractEventLoop, _Batch] = {}
         self._idle: list[_Slot] = []
+        self._closed = False
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._idle.clear()
 
     async def run(
         self,
@@ -108,6 +114,8 @@ class RenderPool:
     ) -> tuple[bytes, list[tuple[str, str]]]:
         loop = asyncio.get_running_loop()
         with self._lock:
+            if self._closed:
+                raise RuntimeError("renderer is closed")
             batch = self._active.get(loop)
             if batch is None:
                 batch = self._active[loop] = _Batch(self._idle, self._max_workers, self._load, self._on_resource_error)
@@ -120,7 +128,7 @@ class RenderPool:
                 idle = batch.idle(self._ttl)
                 with self._lock:
                     del self._active[loop]
-                    if idle:
+                    if idle and not self._closed:
                         self._idle = idle
                 if batch.client is not None:
                     await batch.client.aclose()

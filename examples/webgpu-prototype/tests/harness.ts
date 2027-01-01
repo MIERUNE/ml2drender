@@ -1324,28 +1324,21 @@ const tests = {
         const right = await shot(flat!, plain, move(flat!));
         const got = await shot(round!, left, move(round!));
         const again = await shot(round!, left, () => {});
-        // The CPU has no patterns on a globe, and says so.
-        let cpu: ReturnType<Core['render']> | undefined, refused = '';
-        try {
-          cpu = round!.render();
-        } catch (error) {
-          refused = String(error);
-        }
+        const cpu = round!.render();
         let shown = 0, far = 0, cpuFar = 0;
         const cpuWrong = got.ids.filter((ids, i) => {
-          if (!cpu) return false;
           const x = (i & 63) * 8 + 4.5, y = (i >> 6) * 8 + 4.5;
           return String(ids) !== String(cpu.hits.at(x, y));
         }).length;
-        cpu?.hits.free();
+        cpu.hits.free();
         for (let i = 0; i < got.pixels.length; i += 4) {
           const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(got.pixels[i + k]! - right.pixels[i + k]!)));
-          if (cpu && [0, 1, 2, 3].some(k => Math.abs(got.pixels[i + k]! - cpu.bytes[i + k]!) > 8)) cpuFar++;
+          if ([0, 1, 2, 3].some(k => Math.abs(got.pixels[i + k]! - cpu.bytes[i + k]!) > 8)) cpuFar++;
           if (Math.min(right.pixels[i]!, right.pixels[i + 1]!, right.pixels[i + 2]!) < 250) shown++;
           if (d > 6) far++;
         }
         const wrong = got.ids.filter((ids, i) => String(ids) !== String(right.ids[i])).length;
-        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, cpuFar, cpuWrong, refused, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
+        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, cpuFar, cpuWrong, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
       }
       left.destroy();
       plain.destroy();

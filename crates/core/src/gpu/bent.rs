@@ -321,6 +321,10 @@ impl Bent {
         same && Arc::ptr_eq(&self.near, near) && self.eye == *eye
     }
 
+    pub(super) fn has_pitched_picture(&self) -> bool {
+        self.pitched_picture
+    }
+
     /// The height of the camera's aim in radii of the globe.
     pub(super) fn focus(&self) -> f64 {
         self.focus / EARTH
