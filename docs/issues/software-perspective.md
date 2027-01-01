@@ -18,7 +18,7 @@ The core crate's `gpu-prototype` feature enables an experimental software perspe
 
 GeoJSON line sources can use `heightMode` of `absolute` (meters above sea level), `ground` (meters above the sampled ground), or `none` (ordinary lines). The elevated stroke uses the third coordinate, width, color, opacity, joins and caps. Dashes, patterns and gradients on raised lines remain open. Symbol filters using `pitch` or `distance-from-camera` are resolved at each candidate anchor, and CPU labels can be placed on terrain surfaces.
 
-The terrain pass drapes a finite flat image over the ground and streams terrain, globe buildings and elevated lines into its depth buffer, with projected surfaces clipped to the view. It currently uses bounded near elevation grids and approximates terrain lighting by interpolating vertex colors. The far edge can still run out of draped imagery, and tiled views remain outside this entry point.
+The terrain pass drapes a finite flat image over the ground and streams terrain, globe buildings and elevated lines into its depth buffer, with projected surfaces clipped to the view. On tilted Mercator terrain it draws the near elevation grid and the coarser one of the distance, so the ground reaches the far edge of the view as on WebGPU. It approximates terrain lighting by interpolating vertex colors. Tiled views remain outside this entry point.
 
 ## Where the ground extends beyond the picture
 
