@@ -18,9 +18,11 @@ The warp applies perspective after bearing. Its inverse mesh covers the tilted f
 
 For 3D surfaces, the camera adds elevation before pitch and clips at the near plane before perspective division. A regular Mercator grid can have irregular spacing in the output CRS. Rust projects its vertices, building faces and elevated lines into the same screen and depth coordinates for WebGPU and queries. The ground texture already shows the tilted map. The fragment shader and point queries use the nearest surface depth to recover an untilted ground position, then project that position into the texture at zero relative height.
 
-The globe and transition share a camera for buildings and elevated lines. Both backends place upright text and icons on Mercator and globe terrain. In explicit CRS views, partially visible building and terrain triangles are clipped at the projection boundary before the near plane. This uses four temporary vertices and keeps the one-row terrain traversal. Curved cuts are approximated by chords and a triangle whose vertices all fall outside the domain is omitted.
+The globe and transition share a camera for buildings and elevated lines. In explicit CRS views, partially visible building and terrain triangles are clipped at the projection boundary before the near plane. This uses four temporary vertices and keeps the one-row terrain traversal. Curved cuts are approximated by chords and a triangle whose vertices all fall outside the domain is omitted.
 
-Remaining work includes expanding the source cover and texture for terrain relief, placing upright labels in explicit CRS views and projecting ground shadows and ambient occlusion. The current texture covers the footprint of the tilted plane. Steep terrain can bring points outside it into view.
+Both backends place viewport-aligned text, icons and circles on Mercator, globe and explicit CRS terrain. The anchor follows the terrain height. In an explicit CRS, the projected ground can fold over itself, so Rust checks visibility with a depth map of at most 512 × 512 samples. Placement and picking share that check. Map-aligned marks remain part of the ground texture.
+
+Remaining work includes expanding the source cover and texture for terrain relief and projecting ground shadows and ambient occlusion. The current texture covers the footprint of the tilted plane. Steep terrain can bring points outside it into view.
 
 ## First experiment — a terminal map
 

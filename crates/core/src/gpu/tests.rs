@@ -4243,6 +4243,107 @@ fn software_terrain_shows_the_map_as_far_as_the_ground() {
 }
 
 #[test]
+fn software_terrain_circle_and_symbol_hits_follow_style_order() {
+    let dot = json!({"id":"marker","type":"circle","source":"s",
+        "paint":{"circle-radius":11,"circle-color":"red","circle-pitch-scale":"viewport"}});
+    let icon = json!({"id":"pin","type":"symbol","source":"s",
+        "layout":{"icon-image":"dot","icon-allow-overlap":true}});
+    for projected in [false, true] {
+        for top in ["marker", "pin"] {
+            let mut layers = [dot.clone(), icon.clone()];
+            if top == "marker" {
+                layers.reverse();
+            }
+            let mut r =
+                renderer(&[point(7, [0., 0.])], &layers, View { center: [0., 0.], width: 256, height: 256, ..view() });
+            if projected {
+                let mut v = crate::reproject::ProjectedView::fit(
+                    &ml2d_projection::test_crs::geographic(),
+                    [-0.03, -0.03, 0.03, 0.03],
+                    256,
+                    2.,
+                    0,
+                );
+                v.bearing = 23.;
+                r.set_projected_view(&v).unwrap();
+            }
+            r.enable_feature_queries();
+            r.set_terrain([-0.06, -0.06, 0.06, 0.06], [2, 2], vec![500.; 4]).unwrap();
+            let query = |r: &mut Renderer| {
+                let index = r.take_feature_index().unwrap();
+                let q = |x| {
+                    let hits = index.query_json(&json!({"bounds":[x,128,x,128]}).to_string()).unwrap();
+                    serde_json::from_str::<Vec<J>>(&hits).unwrap()
+                };
+                let found = q(128);
+                assert_eq!(found.len(), 2, "{projected} {top} {found:?}");
+                assert_eq!(found[0]["layer"], top);
+                assert_eq!(q(138)[0]["layer"], "marker");
+                assert!(q(141).is_empty());
+                found
+            };
+            let pixels = r.render_at_pitch(55.).unwrap();
+            let cpu = query(&mut r);
+            let dpr = if projected { 2 } else { 1 };
+            let red = |x, y| {
+                let k = (y * 256 * dpr + x) * dpr * 4;
+                pixels[k] == 255 && pixels[k + 1] == 0 && pixels[k + 2] == 0
+            };
+            assert!(red(128usize, 137usize) && red(137, 128));
+            assert!(!red(128, 142) && !red(142, 128));
+            r.gpu_frame_at_pitch(55.).unwrap();
+            assert_eq!(cpu, query(&mut r));
+        }
+    }
+}
+
+#[test]
+fn projected_terrain_ridge_hides_upright_circles_and_icons() {
+    let layers = [
+        json!({"id":"marker","type":"circle","source":"s","paint":{"circle-radius":7,"circle-color":"red"}}),
+        json!({"id":"pin","type":"symbol","source":"s","layout":{"icon-image":"dot"}}),
+    ];
+    let mut r = renderer(&[point(7, [0., 0.02])], &layers, View { center: [0., 0.], ..view() });
+    let v = crate::reproject::ProjectedView::fit(
+        &ml2d_projection::test_crs::geographic(),
+        [-0.04, -0.04, 0.04, 0.04],
+        256,
+        1.,
+        0,
+    );
+    r.set_projected_view(&v).unwrap();
+    r.enable_feature_queries();
+    let mut gpu = Gpu::default();
+    for ridge in [false, true, false] {
+        let mut samples = vec![0.; 18];
+        if ridge {
+            samples[6..8].fill(3000.);
+        }
+        r.set_terrain([-0.1, -0.04, 0.1, 0.04], [2, 9], samples).unwrap();
+        let pixels = r.render_at_pitch(55.).unwrap();
+        let red = pixels.as_chunks::<4>().0.iter().filter(|p| **p == [255, 0, 0, 255]).count();
+        assert_eq!(red > 0, !ridge, "{ridge} {red}");
+        let query = |r: &mut Renderer| {
+            let index = r.take_feature_index().unwrap();
+            (0..256)
+                .filter_map(|y| {
+                    let hits = index.query_json(&json!({"bounds":[128,y,128,y]}).to_string()).unwrap();
+                    (hits != "[]").then_some((y, hits))
+                })
+                .collect::<Vec<_>>()
+        };
+        let cpu = query(&mut r);
+        assert_eq!(cpu.is_empty(), ridge, "{cpu:?}");
+        if !ridge {
+            assert!(cpu.iter().any(|(_, h)| h.contains("pin") && h.contains("marker")));
+        }
+        gpu.apply(&r.gpu_frame_at_pitch(55.).unwrap());
+        assert_eq!(gpu.header["skipped"], json!([]));
+        assert_eq!(query(&mut r), cpu);
+    }
+}
+
+#[test]
 fn software_perspective_samples_style_dem() {
     let doc = json!({"version":8,"terrain":{"source":"h","exaggeration":2},
         "sources":{"h":{"type":"raster-dem","encoding":"terrarium","tiles":["/dem"],"maxzoom":0}},
