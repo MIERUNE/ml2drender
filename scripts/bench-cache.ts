@@ -3,7 +3,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempDisposableSync, readFileSync, readdirSync, symlinkSync, writeFileSync} from 'node:fs';
 import {cpus, tmpdir} from 'node:os';
-import {join, resolve} from 'node:path';
+import {dirname, join, resolve} from 'node:path';
 import {gzipSync} from 'node:zlib';
 
 const root = resolve(import.meta.dirname, '..');
@@ -180,6 +180,7 @@ if (import.meta.main) {
     rustc: execFileSync('rustc',['-Vv'],{encoding:'utf8'}), node: process.version, cpu: cpus()[0]?.model,
     profiles:['release','wasm'], eagerOptimized: process.execArgv.includes('--no-liftoff') && process.execArgv.includes('--no-wasm-lazy-compilation'), pairOrder:'base first on even zero-based indices',
     frameFields:['phase','ns','pending','linearMemoryPages'], trace, lanes};
+  mkdirSync(dirname(process.argv[3]), {recursive: true});
   writeFileSync(process.argv[3],JSON.stringify(record) + '\n');
   console.log(summary.join('\n'));
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY,summary.join('\n') + '\n');
