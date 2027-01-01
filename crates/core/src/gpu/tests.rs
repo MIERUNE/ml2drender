@@ -3516,6 +3516,28 @@ fn software_perspective_shares_mesh_hits_and_restores_flat_frames() {
 }
 
 #[test]
+fn software_perspective_uses_shared_patterned_buildings_and_restores_pitch() {
+    let layers = [json!({"id":"tower","source":"s","type":"fill-extrusion",
+        "paint":{"fill-extrusion-pattern":"hatch","fill-extrusion-height":1200,
+            "fill-extrusion-opacity":["case",["==",["id"],1],0.25,0.75]}})];
+    let features = [regular(1, [0.026, 0.044], 0.01, 4), regular(2, [0.062, 0.044], 0.01, 4)];
+    let mut r = renderer(&features, &layers, view());
+    r.enable_feature_queries();
+    assert!(r.set_pitch(20.));
+    let original = r.render().unwrap();
+    let pixels = r.render_at_pitch(55.).unwrap();
+    assert!(pixels != original);
+    let query = r#"{"bounds":[0,0,512,512]}"#;
+    let hits = r.take_feature_index().unwrap().query_json(query).unwrap();
+    assert_ne!(hits, "[]");
+    assert_eq!(r.screen_camera().unwrap().pitch, 20.);
+    assert!(r.render().unwrap() == original);
+    assert!(r.set_pitch(55.));
+    assert!(r.render().unwrap() == pixels);
+    assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), hits);
+}
+
+#[test]
 fn software_perspective_samples_style_dem() {
     let doc = json!({"version":8,"terrain":{"source":"h","exaggeration":2},
         "sources":{"h":{"type":"raster-dem","encoding":"terrarium","tiles":["/dem"],"maxzoom":0}},

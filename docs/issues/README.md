@@ -8,6 +8,7 @@ title: Open design issues
 | Topic | Open question | Next check |
 | --- | --- | --- |
 | [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU, terminal and WebGPU renderers share? | Run the [WebGPU prototype](../../examples/webgpu-prototype/README.md)'s commands in a native host before opening the interface. |
+| [Software perspective](software-perspective.md) | Which CPU views need the terrain and elevated-line meshes? | Compare distant coverage and picking with the shared camera. |
 | [Interactive map roadmap](interactive-map-roadmap.md) | Which workflows can each binding support today? | Check implementation limits and evidence for the target workflow. |
 | [MapRenderer slimming](map-renderer-slimming.md) | What has to move before edits and continuous frames leave `MapRenderer` in 2.0? | List the remaining users in the demo, tests and benchmarks. |
 | [Optional Wasm modules](wasm-modules.md) | Which features should load on demand, and which should stay linked into the renderer? | Compare a projected render through a Wasm function table with the same Rust build linked statically. Measure encoder size separately. |
