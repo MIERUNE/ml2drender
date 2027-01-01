@@ -105,6 +105,9 @@ def project(projjson: str, lng: float, lat: float) -> tuple[float, float]:
     """``(lng, lat)`` in the CRS ``projjson``; NaN where the CRS has no point. Raises ``RuntimeError`` for an
     unsupported CRS."""
 
+def unproject(projjson: str, x: float, y: float) -> tuple[float, float] | None:
+    """Longitude and latitude in degrees, or None outside the inverse domain."""
+
 def encode_png(rgba: bytes, width: int, height: int) -> bytes:
     """Lossless PNG of RGBA8 pixels, without the GIL."""
 

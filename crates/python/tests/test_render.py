@@ -68,6 +68,42 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image.data[(256 * 512 + 256) * 4 + 3], 255)
         self.assertEqual(image.data, view.data)
 
+    async def test_binding_state(self):
+        path = Path(__file__).resolve().parents[2] / "core/tests/binding-state.json"
+        case = json.loads(path.read_text())
+        renderer = ml2drender.MapRenderer(case["style"])
+        view = ml2drender.View(**case["view"])
+        base = await renderer.render_view(view)
+        image = await renderer.render_view(
+            view,
+            global_state=case["globalState"],
+            feature_state=[ml2drender.FeatureState(**entry) for entry in case["featureState"]],
+        )
+        # The math library may round differently.
+        expected = base64.b64decode(case["rgba"])
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(image.data, expected, strict=True)), 4)
+        self.assertNotEqual(image.data, base.data)
+        self.assertEqual((await renderer.render_view(view)).data, base.data)
+
+    async def test_close_during_load(self):
+        started, finish = asyncio.Event(), asyncio.Event()
+
+        async def load(url):
+            started.set()
+            await finish.wait()
+            return POINTS
+
+        renderer = ml2drender.MapRenderer(STYLE, load_resource=load)
+        tile = ml2drender.Tile(0, 0, 0, tile_size=32)
+        pending = asyncio.create_task(renderer.render_tile(tile))
+        await asyncio.wait_for(started.wait(), 5)
+        renderer.close()
+        finish.set()
+        self.assertTrue((await pending).data)
+        self.assertFalse(renderer._pool._idle)
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            await renderer.render_tile(tile)
+
     async def test_shared_cameras(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
         cases = Path(__file__).resolve().parents[2] / "core/tests/camera-cases.json"

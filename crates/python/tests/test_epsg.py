@@ -30,6 +30,17 @@ class EpsgTest(unittest.IsolatedAsyncioTestCase):
             }
         )
         utm = renderer.projected(Crs.epsg(32654))
+        x, y = utm.project((141, 0))
+        self.assertAlmostEqual(x, 500000)
+        self.assertAlmostEqual(y, 0)
+        lng, lat = utm.unproject((x, y))
+        self.assertAlmostEqual(lng, 141)
+        self.assertAlmostEqual(lat, 0)
+        self.assertIsNone(utm.unproject((1e10, 0)))
+        with self.assertRaises(ValueError):
+            utm.project((float("inf"), 0))
+        with self.assertRaises(ValueError):
+            utm.unproject((0, float("nan")))
         image = await utm.render(ProjectedBox((468000, -32000, 532000, 32000), 64))
         self.assertEqual(image.data[(32 * 64 + 32) * 4 + 3], 255)
         self.assertEqual(image.data[3], 0)
@@ -37,3 +48,8 @@ class EpsgTest(unittest.IsolatedAsyncioTestCase):
         tiled = renderer.projected(Crs.epsg(32654, tile_matrix_set=grid))
         tile = await tiled.render_tile(Tile(0, 0, 0, tile_size=64))
         self.assertEqual(tile.data, image.data)
+        renderer.close()
+        renderer.close()
+        self.assertTrue(await tile.to_png())
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            await tiled.render_tile(Tile(0, 0, 0))
