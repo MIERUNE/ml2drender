@@ -410,6 +410,8 @@ impl MeshBuilder {
         }
     }
 
+    // Called for every polygon. Inlined into its only caller, it is slower in Wasm.
+    #[inline(never)]
     fn project<P: Fn([f64; 2]) -> [f64; 2]>(
         &mut self,
         projection: &MeshProjection<P>,
