@@ -1993,8 +1993,7 @@ export class Executor {
       this.#depth.destroy();
       this.#depth = undefined;
       this.#depthView = undefined;
-      this.#msaa?.color.destroy();
-      this.#msaa = undefined;
+      this.#msaa?.release();
     }
     // The layers have independent contact radii and intensities, but
     // all contribute to one max mask, composited once before the buildings.
@@ -2005,11 +2004,11 @@ export class Executor {
       transform: [...this.#within(d.toScreen, parts[part]!), ...this.#turnedWithin(d.rotation!, parts[part]!, width, height)], shadow: d.shadow!, sun: d.sun!, ao: d.ao!,
       place: [parts[part]!.scale, d.tilt],
     }));
-    const darken = (view: GPUTextureView, part = 0) => {
-      if (effectIndex < 0) return;
+    if (effectIndex >= 0) {
       this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
-      this.#effects.draw(encoder, view, width, height, views.bind, effectLayers(part), !!ray);
-    };
+      // Mask generation needs its own passes. Finish them before opening the flat pass.
+      if (!drape) this.#effects.renderMask(encoder, width, height, views.bind, effectLayers(0), !!ray);
+    }
     // The far sides of all buildings, whatever the order of the layers.
     let hiding: GPUBindGroup | undefined;
     if (!hidesMarks) {
@@ -2158,7 +2157,6 @@ export class Executor {
     if (drape) {
       const ground = this.#ground ??= new GroundMaps(this.#device,
         this.#terrainPipeline(samples, 'opaque', true).getBindGroupLayout(1), parts.length, width, height);
-      if (effectIndex >= 0) this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
       ground.darken(parts.map((_, part) => effectIndex < 0 ? this.#noDarkness
         : this.#effects!.renderMask(encoder, width, height, views.bind, effectLayers(part), !!ray, part)));
       // Transforms, clips, dashes and draw order can change without a mesh
@@ -2210,9 +2208,7 @@ export class Executor {
         pass ??= begin(painted ? 'load' : 'clear');
         painted = true;
         if (draws[i]!.kind === 'effects') {
-          pass.end();
-          pass = undefined;
-          darken(target);
+          this.#effects!.composite(pass);
           i = effectEnd;
           continue;
         } else {
@@ -2225,7 +2221,7 @@ export class Executor {
       }
       pass?.end();
       pass = undefined;
-      const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
+      const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device) : undefined;
       // Merge consecutive terrain and extrusion draws into a single render pass
       // so 4x MSAA color and depth stay on-chip in TBDR tile memory.
       let runEnd = i;
@@ -2245,10 +2241,13 @@ export class Executor {
       // The samples stay if buildings follow at once.
       const goesOn = keep && surface(runEnd);
       const resolve = Boolean(aa && !painted) && !goesOn;
+      // Only a single clear-and-resolve pass can discard its samples immediately.
+      // Runs split by a distance copy or a 2D layer need stored or sampled color.
+      const transient = !hasDepth && !painted && !moreSurface;
       const scene = encoder.beginRenderPass({
         label: 'terrain and buildings',
         colorAttachments: [{
-          view: aa?.view ?? target, resolveTarget: resolve ? target : undefined,
+          view: aa?.view(width, height, transient) ?? target, resolveTarget: resolve ? target : undefined,
           loadOp: !begun && (aa || !painted) ? 'clear' : 'load',
           clearValue: painted ? [0, 0, 0, 0] : { r, g, b, a }, storeOp: resolve ? 'discard' : 'store',
         }],

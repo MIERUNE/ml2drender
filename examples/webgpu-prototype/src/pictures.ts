@@ -80,58 +80,58 @@ fn gain(zoom: f32) -> f32 {
   return min(zoom - 15, 0) * select(select(0.3, 0.35, zoom < 4.5), 0.4, zoom < 2);
 }
 /** The cosine of the angle between the light and the ground. */
-fn facing(d: vec2f, ray: vec4f) -> f32 {
-  return clamp((ray.x - (d.y * ray.z * ray.y - d.x * ray.w * ray.y)) / sqrt(1 + dot(d, d)), 0, 1);
+fn facing(d: vec2f, ray: vec4f, normalLength: f32) -> f32 {
+  return clamp((ray.x - (d.y * ray.z * ray.y - d.x * ray.w * ray.y)) / normalLength, 0, 1);
 }
 fn lit(shade: f32, l: Light) -> vec4f {
-  if (shade > 0.5) { return l.highlight * (2 * shade - 1); }
-  return l.shadow * (1 - 2 * shade);
+  return select(l.shadow, l.highlight, shade > 0.5) * abs(2 * shade - 1);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
   // The texture has one texel more on each side than the tile.
   let size = vec2f(textureDimensions(image));
-  var slope = (sampled((pictureUV(in) * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
+  let uv = pictureUV(in);
+  var slope = (sampled((uv * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
   // How long a Mercator unit is on the ground.
   if (view.dash.z > 0) {
-    slope *= cosh(PI * (1 - 2 * (view.dash.y + pictureUV(in).y * view.dash.z)));
+    slope *= cosh(PI * (1 - 2 * (view.dash.y + uv.y * view.dash.z)));
     let middle = numbers[10 + 12 * u32(numbers[5])];
     if (middle >= 0) { slope *= exp2(gain(round(-log2(view.dash.z))) - gain(middle)); }
   }
   let strength = numbers[1];
-  let azimuth = numbers[2];
-  let first = light(0);
-  let turned = abs(wrap((aspect(slope) + azimuth) / PI + 0.5) - 1);
+  let method = i32(numbers[0]);
   let boosted = slope * strength * 2;
-  switch (i32(numbers[0])) {
-    case 1: {
-      let c = acos(facing(boosted, first.ray));
-      let s = atan(length(boosted)) * 4 / PI / PI;
-      return first.shadow * c * s + first.highlight * (PI / 2 - c) * s;
-    }
-    case 2: {
-      let s = atan(length(boosted)) * 2 / PI;
-      return first.shadow * s * (1 - turned) + first.highlight * s * turned;
-    }
-    case 3: {
+  // Only the directional methods need a normal. All lights share its length.
+  if (method == 1 || method == 3 || method == 4) {
+    let normalLength = sqrt(1 + dot(boosted, boosted));
+    if (method == 3) {
       let count = u32(numbers[5]);
       var sum = vec4f();
       for (var i = 0u; i < count; i++) {
         let l = light(i);
-        sum += lit(facing(boosted, l.ray), l) / f32(count);
+        sum += lit(facing(boosted, l.ray, normalLength), l) / f32(count);
       }
       return sum;
     }
-    case 4: { return lit(facing(boosted, first.ray), first); }
-    default: {
-      var angle = atan(0.625 * length(slope));
-      if (strength != 0.5) { angle = (pow(numbers[3], angle) - 1) / numbers[4] * PI / 2; }
-      let k = clamp(strength * 2, 0, 1);
-      let accent = color4(6) * (1 - cos(angle)) * k;
-      let shade = mix(first.shadow, first.highlight, turned) * sin(angle) * k;
-      return accent * (1 - shade.a) + shade;
-    }
+    let first = light(0);
+    let shade = facing(boosted, first.ray, normalLength);
+    if (method == 4) { return lit(shade, first); }
+    let c = acos(shade);
+    let s = atan(length(boosted)) * 4 / PI / PI;
+    return first.shadow * c * s + first.highlight * (PI / 2 - c) * s;
   }
+  let first = light(0);
+  let turned = abs(wrap((aspect(slope) + numbers[2]) / PI + 0.5) - 1);
+  if (method == 2) {
+    let s = atan(length(boosted)) * 2 / PI;
+    return first.shadow * s * (1 - turned) + first.highlight * s * turned;
+  }
+  var angle = atan(0.625 * length(slope));
+  if (strength != 0.5) { angle = (pow(numbers[3], angle) - 1) / numbers[4] * PI / 2; }
+  let k = clamp(strength * 2, 0, 1);
+  let accent = color4(6) * (1 - cos(angle)) * k;
+  let shade = mix(first.shadow, first.highlight, turned) * sin(angle) * k;
+  return accent * (1 - shade.a) + shade;
 }`;
 
 export const relief = (view: string, globe = false) => `${picture(view, globe)}

@@ -2785,12 +2785,18 @@ fn compact_buffers_use_index16_elide_class_buffers_and_switch_modes() {
     assert_eq!(gpu.modes[&id], vec![CLASS_INDEXED]);
     assert!(gpu.meshes[&id].contains_key("class0"));
 
-    // Small terrain grid uses uint16 indices.
-    r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [129, 129], vec![0.; 129 * 129]).unwrap();
-    gpu.apply(&r.gpu_frame().unwrap());
-    let grid_create = gpu.header["creates"].as_array().unwrap().iter().find(|c| c["shades"] == json!([])).unwrap();
-    assert_eq!(grid_create["index16"], true);
-    assert_eq!(grid_create["index"], 128 * 128 * 6 * 2);
+    // The last sample of a 256 by 256 grid uses the largest u16 index.
+    for (w, h, index16) in [(129, 129, true), (256, 256, true), (257, 256, false)] {
+        r.set_gpu_terrain([-0.3, -0.3, 0.4, 0.4], [w, h], vec![0.; w * h]).unwrap();
+        gpu.apply(&r.gpu_frame().unwrap());
+        let grid = gpu.header["creates"].as_array().unwrap().iter().find(|c| c["shades"] == json!([])).unwrap();
+        assert_eq!(grid["index16"], index16);
+        let bytes = if index16 { 2 } else { 4 };
+        assert_eq!(grid["index"], (w - 1) * (h - 1) * 6 * bytes);
+        let indices = &gpu.meshes[&grid["mesh"].as_u64().unwrap()]["index"];
+        let last = ((w * h - 1) as u32).to_le_bytes();
+        assert_eq!(&indices[indices.len() - 2 * bytes..indices.len() - bytes], &last[..bytes]);
+    }
 }
 
 #[test]
