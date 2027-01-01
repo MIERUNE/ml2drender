@@ -18,6 +18,7 @@ interface Exports extends MemoryExports {
   renderer_add_image(handle: number, name: number, nameLength: number, rgba: number, length: number, width: number, height: number,
     options: number, optionsLength: number): number;
   renderer_gpu_pitch(handle: number, pitch: number): number;
+  renderer_gpu_hide_marks(handle: number, hide: number): void;
   renderer_gpu_frame_pitched(handle: number, pitch: number): number;
   renderer_gpu_terrain(handle: number, west: number, south: number, east: number, north: number,
     columns: number, rows: number, ptr: number, len: number): number;
@@ -153,6 +154,8 @@ export class Core {
     this.#pitch = pitch;
     this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, pitch);
   }
+  /** Let buildings hide the circles and labels behind them. In GL JS, and by default, layers above show all of them. */
+  hideMarksBehindBuildings(hide: boolean) { this.#w.renderer_gpu_hide_marks(this.#handle, +hide); }
   setTerrain(grid?: Terrain) {
     const { bounds, columns, rows, elevations } = grid ?? {
       bounds: [0, 0, 0, 0] as const, columns: 0, rows: 0, elevations: new Float32Array(),

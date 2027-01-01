@@ -219,34 +219,26 @@ test('ground lighting is opt-in and smooth with and without a map texture', asyn
   }
 });
 
-test('a turn with pitch keeps ground labels, icons, circles and picks behind the visible surface', async t => {
-  for (const state of await run('tiltedMarks')) {
+test('labels, icons and circles face the viewer on a tilted map, with and without terrain', async t => {
+  const states = await run('tiltedMarks');
+  for (const state of states) {
     t.diagnostic(JSON.stringify(state));
     const { stage, pin, ring, tower, text } = state;
     assert.deepEqual(state.skipped, []);
-    // Without terrain, labels face the viewer in the order of the style.
-    if (stage === 'plane') {
-      assert.deepEqual(tower.hits, [12, 12, 13]);
-      assert.deepEqual(pin.hits, [11, 11]);
-      continue;
-    }
     if (stage === 'ridge') {
-      assert.deepEqual(pin.hits, []);
-      assert.deepEqual(tower.hits, []);
-      assert.deepEqual(ring.hits, []);
-      assert.deepEqual(text.hits, []);
+      for (const place of [pin, ring, tower, text]) assert.deepEqual(place.hits, [], 'the ridge hides all');
       continue;
     }
-    assert.deepEqual(tower.hits, [13]);
-    assert.ok(tower.color[2]! > tower.color[0]!);
-    assert.deepEqual(pin.hits, [11,11]);
+    // Marks show in the order of the style. Only the ground hides them, not the tower.
+    assert.deepEqual(tower.hits, [12, 12, 13]);
+    assert.deepEqual(pin.hits, [11, 11]);
     assert.equal(pin.color[0], 200);
-    // The edge of the ring is a little in the smaller pictures of the ground.
-    const color = ['turn','retina'].includes(stage) ? [255,0,0,255] : [0,255,0,255];
-    assert.ok(ring.color.every((v, i) => Math.abs(v - color[i]!) <= 3), `${ring.color}`);
+    assert.deepEqual(ring.color, ['paint', 'reset'].includes(stage) ? [0, 255, 0, 255] : [255, 0, 0, 255]);
     assert.ok(ring.hits.includes(11));
     assert.ok(text.hits.includes(11));
   }
+  const [plane, turn] = states.map(({ stage, ...state }) => state);
+  assert.deepEqual(turn, plane, 'level terrain looks like none');
 });
 
 test('draped roads and fills follow the nearest visible ground through edits and resize', async t => {
@@ -488,9 +480,26 @@ test('the terrain of a style agrees with a grid of the same hills', async t => {
   const uploads = Object.fromEntries(states.map(s => [s.name, s.uploaded]));
   assert.ok(uploads['another']! < 100000 && uploads['a pan back']! < 20000, `${uploads['another']} and ${uploads['a pan back']} bytes for small pans`);
   others.forEach(({ image, ...state }) => t.diagnostic(JSON.stringify(state)));
-  assert.match(others.find(o => o.name === 'a globe')!.skipped, /terrain on a globe/);
+  assert.equal(others.find(o => o.name === 'a globe')!.skipped, '[]');
   assert.ok(parents.far < 1000 && parents.wrong < 20, 'a parent tile fills in');
   assert.deepEqual([nothing, zero], [{ far: 0, wrong: 0 }, { far: 0, wrong: 0 }], 'without elevations the ground is level');
+});
+
+test('a globe shows the terrain of a style, with hits of what shows', async t => {
+  for (const { images, ...state } of await run('globeTerrain')) {
+    t.diagnostic(JSON.stringify(state));
+    const { name, camera, far, covered, wrong, unlike: [unlike, right] } = state;
+    assert.equal(state.again, 0, 'a frame at rest sends nothing');
+    assert.equal(state.skipped === '[]', name !== 'far away');
+    // At the edge of a shape or of the globe, the color can be that of a neighbor.
+    assert.ok(unlike! <= Math.max(12, right!), `${unlike} hits are not what shows`);
+    // Close up, a globe is as good as flat.
+    if (name.startsWith('close')) assert.ok(far < 1200 && covered === 0 && wrong <= 40, `${far} pixels and ${wrong} hits differ from a flat map`);
+    // Level ground is a picture, whose edges are softer.
+    else if (name.includes('level')) assert.ok(far < 8000 && covered < 250, `${far} and ${covered} pixels differ from a globe without terrain`);
+    else if (name === 'high') assert.ok(far > 10000, 'mountains show');
+    if (/139.703|141,35/.test(camera)) assert.ok(state.uploaded < 300000, `${state.uploaded} bytes for a small pan`);
+  }
 });
 
 test('terrain shows up to the far edge of a tilted view, with hits of what shows', async t => {
@@ -505,6 +514,35 @@ test('terrain shows up to the far edge of a tilted view, with hits of what shows
     // For the same reason, the soft edges of those bands are wider there.
     if (state.kind !== 'heat of lines') assert.ok(state.bare < 20, `${state.bare} pixels have no ground`);
     assert.ok(state.wrong <= 1, `${state.wrong} hits differ`);
+  }
+});
+
+test('labels and circles stand on terrain, and hills hide those behind them', async t => {
+  for (const { images, ...state } of await run('standing')) {
+    t.diagnostic(JSON.stringify(state));
+    assert.equal(state.wrong, 0, 'hits differ');
+    assert.deepEqual(state.skipped, []);
+    const level = state.camera.includes('"pitch":0');
+    // Without heights, marks are as on a tilted map without terrain. Those that lie on it are read from a picture.
+    if (state.name === 'level' || state.name === 'hills with a road') assert.equal(state.far, 0);
+    else if (state.name.includes('hills')) assert.ok(state.far < 200 && state.marks[0]! > 1000, `${state.far} pixels differ`);
+    else assert.ok(state.far < (level ? 1 : 10000), `${state.far} pixels differ`);
+    if (/level|hills$/.test(state.name)) assert.equal(state.passes, 0, 'there is no picture of the ground');
+  }
+});
+
+test('buildings hide the labels and circles behind them if asked, and hits agree', async t => {
+  for (const { images, ...state } of await run('hiddenMarks')) {
+    t.diagnostic(JSON.stringify(state));
+    const [before, after] = state.seen as [number, number];
+    assert.equal(state.wrong, 0, 'marks differ from the rays to the camera');
+    assert.ok(state.restored, 'the option leaves something behind');
+    // The letters of labels that overlap can blend to the color of another one.
+    if (state.kind === 'labels') assert.ok(state.unlike[1]! <= state.unlike[0]! && !state.unlike[2], `${state.unlike} hits differ`);
+    else assert.deepEqual(state.unlike, [0, 0, 0], 'hits differ');
+    // Buildings paint over what lies on terrain in any case.
+    if (/terrain|hills/.test(state.name) && /flat|lying/.test(state.kind)) assert.equal(after, before);
+    else assert.ok(before > 150 && after < before - 10, `${after} of ${before} marks show`);
   }
 });
 
@@ -572,7 +610,7 @@ for (const sorted of [true, false]) test(`${sorted ? 'sorted ' : ''}circles with
     assert.ok(result.max <= 3);
     const { action, uploaded } = result;
     if (action === 'still') assert.equal(uploaded, 0);
-    if (action === 'move') assert.equal(uploaded, sorted ? 28 : 12);
+    if (action === 'move') assert.equal(uploaded, sorted ? 32 : 12);
     if (!sorted && ['pan', 'zoom'].includes(action)) assert.equal(uploaded, 0);
   }
 });

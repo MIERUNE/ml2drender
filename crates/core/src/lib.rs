@@ -1069,6 +1069,8 @@ impl Renderer {
             }
             let clamped = View { zoom, ..view };
             let (warp, mercator) = reproject::Warp::new_tilted_globe(&clamped, globeness, self.tilt());
+            #[cfg(feature = "gpu-prototype")]
+            let mercator = self.over_relief(&clamped, &warp, mercator);
             self.view = mercator.unwrap_or(clamped);
             self.replace_projection(Some(ActiveProjection::Globe { view, warp: Rc::new(warp) }));
         } else {

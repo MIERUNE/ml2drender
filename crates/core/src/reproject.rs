@@ -45,6 +45,8 @@ const MAX_SIZE: usize = 16384;
 /// Mesh spacing in output device pixels: the Mercator position of each output pixel is
 /// interpolated bilinearly between exactly inverse-projected nodes.
 const GRID: usize = 8;
+#[cfg(feature = "gpu-prototype")]
+type OwnedPixels = (Vec<tile::RenderTile>, Rc<Vec<crate::render::raster::Mask>>);
 
 /// Bound of the Mercator picture's area, in output areas.
 const MAX_PICTURE_AREA: f64 = 16.0;
@@ -171,10 +173,16 @@ pub struct Warp {
     caps: [bool; 2],
     /// `Limb::new`, computed once and shared across `without_margin`.
     limb: Rc<std::cell::OnceCell<Option<Limb>>>,
+    /// The pixels of tiles in the picture of the ground of a globe, which stays while the camera does.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) owned: Rc<std::cell::RefCell<Vec<OwnedPixels>>>,
     // The padded and compact views share the projection but have different pixel indices.
     coverage: Rc<[std::cell::OnceCell<Vec<std::ops::Range<usize>>>; 2]>,
     /// Boundary pixels (`0 < cov < 1`) along non-globe projection domain edges for subpixel AA.
     boundary_aa: Rc<[std::cell::OnceCell<Vec<BoundaryPixel>>; 2]>,
+    /// The heights of a flat map, for what stands on it.
+    #[cfg(feature = "gpu-prototype")]
+    relief: Option<Rc<crate::gpu::relief::Relief>>,
 }
 
 /// How far past Mercator's edge (world = 1) a polar cap reaches: within millimeters of the pole.
@@ -330,19 +338,52 @@ impl Warp {
         self.planet_scale
     }
 
+    /// The camera of a map whose ground has heights. It has places, sizes and what is hidden, which is all that
+    /// labels and circles that face the camera need.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn lifted(view: &View, pitch: f64, relief: crate::gpu::relief::Relief) -> Self {
+        Self { relief: Some(Rc::new(relief)), ..Self::new_tilted_globe(view, 0., pitch).0 }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn relief(&self) -> Option<&crate::gpu::relief::Relief> {
+        self.relief.as_deref()
+    }
+
+    /// Whether the ground hides what stands at `p`. Not for a globe, whose hidden points have no place.
+    pub(crate) fn hides(&self, _p: [f64; 2]) -> bool {
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(relief) = &self.relief {
+            return relief.hides(_p);
+        }
+        false
+    }
+
     /// Perspective scale factor `camera_to_center / clip_w` at Mercator world point `p` (world = 1).
     pub fn globe_perspective_scale(&self, p: [f64; 2]) -> f64 {
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(relief) = &self.relief {
+            return relief.size(p);
+        }
         self.proj.globe_perspective_scale(p[0] * 360.0 - 180.0, tile::mercator_lat(p[1]))
     }
 
     /// `getPitchedTextCorrection` (`planetScaleAtLatitude(center.lat) / cos(lat)` blended by `globeness`).
     pub fn globe_pitched_correction(&self, p: [f64; 2]) -> f64 {
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(relief) = &self.relief {
+            return relief.correction(p);
+        }
         let cos_lat = tile::mercator_lat(p[1]).to_radians().cos().max(1e-6);
         (1.0 - self.globeness) + self.globeness * (self.planet_scale / cos_lat)
     }
 
     /// `(dist_ratio, occluded, pitched_correction)` at Mercator world point `p` (world = 1) in one pass.
     pub fn globe_perspective_info(&self, p: [f64; 2]) -> (f64, bool, f64) {
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(relief) = &self.relief {
+            return (relief.size(p), relief.hides(p), relief.correction(p));
+        }
         let in_meridian = !self.central_x.is_some_and(|c| (p[0] - c).abs() > 0.5);
         let (dist_ratio, in_front, cos_lat) = self.proj.globe_perspective_info(p[0] * 360.0 - 180.0, p[1], &self.rows);
         let corr = (1.0 - self.globeness) + self.globeness * (self.planet_scale / cos_lat.max(1e-6));
@@ -471,16 +512,54 @@ impl Warp {
             globeness,
         );
         warp.planet_scale = planet_scale;
-        if globeness > 0.98 {
-            let pole = |lat: f64| {
-                let c = warp.proj.forward_continuous(view.center[0], lat);
-                c[0].is_finite().then(|| warp.crs_to_screen(c))
-            };
-            let (north, south) = (pole(90.0), pole(-90.0));
-            warp.north_pole = north;
-            warp.south_pole = south;
-        }
+        warp.find_poles(view);
         (warp, mercator)
+    }
+
+    fn find_poles(&mut self, view: &View) {
+        if self.globeness > 0.98 {
+            let pole = |lat: f64| {
+                let c = self.proj.forward_continuous(view.center[0], lat);
+                c[0].is_finite().then(|| self.crs_to_screen(c))
+            };
+            (self.north_pole, self.south_pole) = (pole(90.0), pole(-90.0));
+        }
+    }
+
+    /// The picture of the ground of a globe, which is seen from above and has a size in output pixels. It has places,
+    /// but `with_pixels` adds what the pixels of each tile are found with.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn from_above(view: &View, globeness: f64, size: [usize; 2]) -> Self {
+        let css = size.map(|n| n as f64 / view.pixel_ratio);
+        let (_, radius, _, planet_scale) = Self::globe_projection(view, globeness, 0.);
+        let world_size = 512. * 2f64.powf(view.zoom.max(tile::MIN_ZOOM));
+        let proj = Projection::globe(view.center, radius, 1.5 * css[1], world_size, globeness).tilted(0., view.bearing);
+        let bounds = [-css[0] / 2., -css[1] / 2., css[0] / 2., css[1] / 2.];
+        let mut warp = Self::frame(Rc::new(proj), 0, bounds, view.bearing, size, 0, view.pixel_ratio, true, globeness);
+        let center = tile::mercator_x(view.center[0]);
+        (warp.reference_lng, warp.central_x) = (view.center[0], Some(center));
+        warp.folds = warp.meets_itself();
+        // Not empty.
+        warp.nodes = Rc::new(vec![[center, tile::mercator_y(view.center[1])]]);
+        warp.planet_scale = planet_scale;
+        warp.find_poles(view);
+        warp
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn lacks_pixels(&self) -> bool {
+        !self.is_empty() && self.nodes.len() < (self.size[1].div_ceil(GRID) + 1) * self.cols
+    }
+
+    /// The same as `from_above` with the places of its pixels, unless this has them.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn with_pixels(&self) -> Option<Self> {
+        let rows = self.size[1].div_ceil(GRID) + 1;
+        self.lacks_pixels().then(|| {
+            let mut warp = self.without_margin();
+            warp.nodes = Rc::new(self.mesh(rows, 0.));
+            warp
+        })
     }
 
     /// The warp for `view` and the Mercator view to render for it, at the zoom of the view's CRS
@@ -549,53 +628,12 @@ impl Warp {
         globe: bool,
         globeness: f64,
     ) -> (Warp, Option<View>) {
+        let mut warp =
+            Self::frame(proj, crs_key, [x0, y0, x1, y1], bearing, out, margin, pixel_ratio, globe, globeness);
         // The Mercator camera's rotation (`Transform::new`), and the Mercator view below has it too.
         let (sin, cos) = (-bearing.to_radians()).sin_cos();
-        let size = [out[0] + 2 * margin, out[1] + 2 * margin];
+        let (rows, css_size) = (warp.size[1].div_ceil(GRID) + 1, warp.css_size);
         let (ux, uy) = ((x1 - x0) / out[0] as f64, (y1 - y0) / out[1] as f64);
-        let m = margin as f64;
-        let b = [x0 - m * ux, y0 - m * uy, x1 + m * ux, y1 + m * uy];
-        let (cols, rows) = (size[0].div_ceil(GRID) + 1, size[1].div_ceil(GRID) + 1);
-        let css_size = [size[0] as f64 / pixel_ratio, size[1] as f64 / pixel_ratio];
-        let crs_scale = [size[0] as f64 / (b[2] - b[0]), size[1] as f64 / (b[3] - b[1])];
-        let crs_pixel = [(b[2] - b[0]) / size[0] as f64, (b[3] - b[1]) / size[1] as f64];
-        let half_size = [size[0] as f64 / 2.0, size[1] as f64 / 2.0];
-        let mut warp = Warp {
-            proj,
-            crs_key,
-            bbox: b,
-            crs_scale,
-            crs_pixel,
-            half_size,
-            turn: (bearing % 360.0 != 0.0).then_some((sin, cos)),
-            size,
-            full_size: size,
-            offset: 0,
-            css_size,
-            margin,
-            nodes: Rc::new(Vec::new()),
-            exact: Default::default(),
-            cols,
-            reference_lng: 0.0,
-            central_x: None,
-            folds: false,
-            all_valid: false,
-            rows: Default::default(),
-            grids: Default::default(),
-            inner: Default::default(),
-            pixel_ratio,
-            picture_ratio: pixel_ratio,
-            tile_ratio: pixel_ratio,
-            globe,
-            globeness,
-            planet_scale: 1.0,
-            north_pole: None,
-            limb: Default::default(),
-            coverage: Default::default(),
-            boundary_aa: Default::default(),
-            south_pole: None,
-            caps: [false; 2],
-        };
         if !globe {
             warp.caps = [1.0, -1.0].map(|side| warp.proj.reaches_pole(side));
         }
@@ -680,6 +718,71 @@ impl Warp {
         if least.is_finite() { least / GRID as f64 } else { 0.0 }
     }
 
+    /// The same without what depends on the points that the view shows.
+    #[allow(clippy::too_many_arguments)]
+    fn frame(
+        proj: Rc<Projection>,
+        crs_key: u64,
+        b: [f64; 4],
+        bearing: f64,
+        out: [usize; 2],
+        margin: usize,
+        pixel_ratio: f64,
+        globe: bool,
+        globeness: f64,
+    ) -> Warp {
+        let (sin, cos) = (-bearing.to_radians()).sin_cos();
+        let size = [out[0] + 2 * margin, out[1] + 2 * margin];
+        let (ux, uy) = ((b[2] - b[0]) / out[0] as f64, (b[3] - b[1]) / out[1] as f64);
+        let m = margin as f64;
+        let b = [b[0] - m * ux, b[1] - m * uy, b[2] + m * ux, b[3] + m * uy];
+        let cols = size[0].div_ceil(GRID) + 1;
+        let css_size = [size[0] as f64 / pixel_ratio, size[1] as f64 / pixel_ratio];
+        let crs_scale = [size[0] as f64 / (b[2] - b[0]), size[1] as f64 / (b[3] - b[1])];
+        let crs_pixel = [(b[2] - b[0]) / size[0] as f64, (b[3] - b[1]) / size[1] as f64];
+        let half_size = [size[0] as f64 / 2.0, size[1] as f64 / 2.0];
+        Warp {
+            proj,
+            crs_key,
+            bbox: b,
+            crs_scale,
+            crs_pixel,
+            half_size,
+            turn: (bearing % 360.0 != 0.0).then_some((sin, cos)),
+            size,
+            full_size: size,
+            offset: 0,
+            css_size,
+            margin,
+            nodes: Rc::new(Vec::new()),
+            exact: Default::default(),
+            cols,
+            reference_lng: 0.0,
+            central_x: None,
+            folds: false,
+            all_valid: false,
+            rows: Default::default(),
+            grids: Default::default(),
+            inner: Default::default(),
+            pixel_ratio,
+            picture_ratio: pixel_ratio,
+            tile_ratio: pixel_ratio,
+            globe,
+            globeness,
+            planet_scale: 1.0,
+            north_pole: None,
+            limb: Default::default(),
+            #[cfg(feature = "gpu-prototype")]
+            owned: Default::default(),
+            coverage: Default::default(),
+            boundary_aa: Default::default(),
+            south_pole: None,
+            caps: [false; 2],
+            #[cfg(feature = "gpu-prototype")]
+            relief: None,
+        }
+    }
+
     /// An output-sized view of this warp with the margin stripped, sharing the projection and
     /// mesh nodes so every pixel inside the output gets the exact same coordinates.
     pub fn without_margin(&self) -> Warp {
@@ -709,6 +812,8 @@ impl Warp {
             grids: Rc::clone(&self.grids),
             inner: Default::default(),
             limb: Rc::clone(&self.limb),
+            #[cfg(feature = "gpu-prototype")]
+            owned: Default::default(),
             coverage: Rc::clone(&self.coverage),
             boundary_aa: Rc::clone(&self.boundary_aa),
             pixel_ratio: self.pixel_ratio,
@@ -720,6 +825,8 @@ impl Warp {
             north_pole: self.north_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
             south_pole: self.south_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
             caps: self.caps,
+            #[cfg(feature = "gpu-prototype")]
+            relief: self.relief.clone(),
         }
     }
 
@@ -885,6 +992,10 @@ impl Warp {
     /// Mercator (world = 1) → output device pixel. Longitudes are not folded: past the
     /// antimeridian, points land beyond the edge of the map.
     pub fn world_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(relief) = &self.relief {
+            return relief.screen(p);
+        }
         self.crs_to_screen(self.world_to_crs(p))
     }
 
@@ -938,6 +1049,11 @@ impl Warp {
         #[cfg(test)]
         crate::cache_profile::record(|c| c.projected_points += points.len());
         if points.is_empty() {
+            return;
+        }
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(relief) = &self.relief {
+            points.iter_mut().for_each(|p| *p = relief.screen(p.map(|v| v / world_size)));
             return;
         }
         if world_size == 1.0 {

@@ -41,6 +41,8 @@ pub(crate) struct GlobeCamera {
     pub(crate) covers_view: bool,
     /// The flat map with the same center and scale.
     pub(crate) flat: Transform,
+    /// How high above the center of the view the camera aims, in radii of the globe.
+    focus: f64,
 }
 
 /// Where a tile is, for `raise` and the shaders.
@@ -54,9 +56,9 @@ pub(crate) struct Place {
 impl Place {
     /// Whether a point of `GlobeCamera::raise` is in front of the camera, and not behind the horizon.
     pub(crate) fn shows(&self, &[_, _, z, _, below, height]: &[f64; 6]) -> bool {
-        let [globeness, cos, distance] = [19, 32, 34].map(|i| f64::from(self.numbers[i]));
+        let [globeness, cos, distance, focus] = [19, 32, 34, 35].map(|i| f64::from(self.numbers[i]));
         // The square of the distance of the camera from the center of the globe.
-        let far = 1. + distance * (distance + 2. * cos);
+        let far = 1. + distance * (distance + 2. * cos) + focus * (2. + 2. * distance * cos + focus);
         z >= 0. && (globeness <= 0.2 || below <= 0. || below * below * far <= height * (2. + height) * (far - 1.))
     }
 }
@@ -118,7 +120,26 @@ impl GlobeCamera {
             globeness: if warp.globeness() >= 0.9999 { 1. } else { warp.globeness() },
             covers_view: warp.all_valid,
             flat: Transform::unconstrained(view.center, view.zoom, view.bearing, size[0], size[1], view.pixel_ratio),
+            focus: 0.,
         }
+    }
+
+    /// The globe from above, as large as the picture of the ground. It has all that is seen from there, so nothing
+    /// is beside it.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn from_above(view: &crate::View, warp: &crate::reproject::Warp, reach: &crate::tile::Reach) -> Self {
+        let mut globe = Self::new(view, warp);
+        globe.flat.set_reach(Some(reach.clone()));
+        globe.size = globe.flat.pixel_size().map(|n| n as f64 / view.pixel_ratio);
+        globe.distance = 1.5 * globe.size[1];
+        (globe.pitch, globe.covers_view) = ([0., 1.], true);
+        globe
+    }
+
+    /// Let the camera aim at the ground above the center, in radii of the globe.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn aim(&mut self, focus: f64) {
+        self.focus = focus;
     }
 
     /// The layers that the shader can put on the sphere.
@@ -242,7 +263,7 @@ impl GlobeCamera {
         let ([cos, sin], [tx, ty]) = (place.turn, [place.to_screen[2], place.to_screen[3]]);
         let flat = [(x * cos - y * sin + tx) / w * 2. - 1., 1. - (x * sin + y * cos + ty) / h * 2.];
         let raised = height / EARTH;
-        let up = raised * 3. / g[34];
+        let up = (raised - g[35]) * 3. / g[34];
         let flat = [flat[0], flat[1] * g[32] + up * g[33], 1. + (flat[1] * g[33] - up * g[32]) / 3.];
         let q = [p[0] + g[22], p[1] + g[23]];
         let (a, b) = ((q[0] - 4096.) * g[16] / 2., (4096. - q[1]) * g[16] / 2.);
@@ -292,15 +313,20 @@ impl GlobeCamera {
         let (x, y, below) = (row(x, anchor(x)), row(y, anchor(y)), row(near.map(|v| -v), depth));
         let one = [0., 0., 0., 1.];
         let ([sin, cos], height) = (self.pitch, self.size[1] / 2.);
-        let far = (1. + k * (k + 2. * cos)).sqrt();
+        // The height of the camera.
+        let up = k * cos + self.focus;
+        let far = ((k * sin).powi(2) + (1. + up).powi(2)).sqrt();
         let mut out = [0.; NUMBERS];
         out[..4].copy_from_slice(&x);
         out[4..8].copy_from_slice(&mix(y, cos, below, -scale[1] * sin));
         // Zero at the horizon and less than w in front of it, so that the near plane clips the far side.
-        let facing = mix(below, -(1. + k * cos), y, -k * sin * height / self.radius);
-        out[8..12].copy_from_slice(&mix(facing, 0.5 / far, one, 0.5 / far * k * cos));
+        let facing = mix(below, -(1. + up), y, -k * sin * height / self.radius);
+        out[8..12].copy_from_slice(&mix(facing, 0.5 / far, one, 0.5 / far * up));
         out[12..16].copy_from_slice(&mix(mix(below, cos * self.radius, y, sin * height), 1. / self.distance, one, 1.));
-        out[TILT..].copy_from_slice(&[cos, sin, k, 0.]);
+        out[TILT..].copy_from_slice(&[cos, sin, k, self.focus]);
+        // The camera is as much higher as what it aims at.
+        out[7] -= scale[1] * sin * self.focus;
+        out[15] += cos * self.focus / k;
         let tile_px = self.flat.world_size / count;
         let grid = self.grid(tile);
         out[16..END].copy_from_slice(&[

@@ -1024,6 +1024,13 @@ pub extern "C" fn renderer_gpu_frame(r: u32) -> u32 {
     })
 }
 
+/// See `Renderer::hide_marks_behind_buildings`.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_hide_marks(r: u32, hide: u32) {
+    with_renderer(r, |renderer| renderer.hide_marks_behind_buildings(hide != 0));
+}
+
 /// Tilt a globe before asking for its needs (see `Renderer::set_gpu_pitch`).
 #[cfg(feature = "gpu-prototype")]
 #[unsafe(no_mangle)]

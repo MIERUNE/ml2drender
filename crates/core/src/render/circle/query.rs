@@ -34,8 +34,12 @@ pub(in crate::render) fn query(
                 };
                 let shifted = [w[0] + tr[0], w[1] + tr[1]];
                 let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen(shifted) };
-                if !c[0].is_finite() {
+                if !c[0].is_finite() || globe.as_ref().is_some_and(|globe| globe.hides(shifted)) {
                     continue;
+                }
+                #[cfg(feature = "gpu-prototype")]
+                if index.hides_marks {
+                    index.scale_there = ctx.scale_at(shifted);
                 }
                 index.circle(match &globe {
                     Some(globe) => globe.hit(c, shifted, size / dpr, dpr),
@@ -76,6 +80,11 @@ impl Hit {
         let radius =
             grid.iter().flatten().flatten().map(|p| (p[0] - center[0]).hypot(p[1] - center[1])).fold(0., f64::max);
         Self { center, radius, grid: Some(Box::new(grid)) }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn center(&self) -> [f64; 2] {
+        self.center
     }
 
     pub(crate) fn bounds(&self) -> Bounds {
