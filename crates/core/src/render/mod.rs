@@ -344,6 +344,7 @@ impl<'a> Ctx<'a> {
         self
     }
 
+    #[inline]
     pub(crate) fn eval_environment(&self, zoom: f64) -> ex::Environment<'a> {
         #[cfg(feature = "font-faces")]
         let check = self.script_check;

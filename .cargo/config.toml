@@ -1,7 +1,9 @@
 # WASM SIMD (supported by current browsers, Node, Deno and Cloudflare Workers). Autovectorization alone gains
 # little; the hot per-pixel paths (`Target::blend`, bilinear `Texture::sample`) use explicit f32x4 code.
+# Inlining less than the default of 250 makes the module smaller. Hot functions marked `#[inline]` have a
+# higher limit of their own.
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "target-feature=+simd128"]
+rustflags = ["-C", "target-feature=+simd128", "-C", "llvm-args=-inline-threshold=50"]
 
 # Run the same SIMD paths in the fixture CLI, with file access supplied by WASI.
 [target.wasm32-wasip1]

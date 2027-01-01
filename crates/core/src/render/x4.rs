@@ -289,6 +289,7 @@ fn row<const N: usize>(
 
 /// `Target::blend` of the four pixels from `i` where `draw` is set (`raster::blend_pixel`'s
 /// operations, with the lanes holding pixels instead of channels).
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), inline)]
 #[cfg_attr(not(all(target_arch = "wasm32", target_feature = "simd128")), inline(never))]
 pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
