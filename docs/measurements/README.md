@@ -30,6 +30,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 - [Map experience baseline](map-experience.md)
 - [Loading and moving a map compared with MapLibre GL JS](gl-js-experience.md)
+- [Zoom response in Tokyo and Berlin after the projection and cache fixes](zoom-response.md)
 - [Retained frames and partial redraws](vector-draw.md)
 - [Reactive map updates and React and Svelte bindings](reactive-map/README.md)
 - [Style updates at the TypeScript session boundary](structural-edits/session.md)
@@ -89,6 +90,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 - [Wasm function sizes and symbol sorting](wasm-functions.md)
 - [Cache replay](cache-replay.md)
+- [Tile cache accounting and memory during overlapping renders](tile-cache-budget.md)
 - [Reading inline GeoJSON collections](inline-geojson.md)
 - [GeoJSON tiling and clustering](geojson-tiling.md)
 - [Output-sized Mercator framebuffers](mercator-margin.md)
