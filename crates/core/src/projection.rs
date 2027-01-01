@@ -76,6 +76,22 @@ impl Projection {
         }
     }
 
+    /// The Mercator position (world = 1) on a flat map, tilted or not, at `xy`, times the third value, which is positive below
+    /// the horizon. All three are linear in `xy`.
+    pub(crate) fn flat_inverse(&self, xy: [f64; 2]) -> Option<[f64; 3]> {
+        let Method::Globe(g) = &self.0 else { return None };
+        if g.globeness != 0.0 {
+            return None;
+        }
+        let tilt = g.tilt.unwrap_or(Tilt { sin: 0.0, cos: 1.0, up: [0.0, 1.0], near: 0.0, far: 1.0 });
+        // Where the ray meets the flat map.
+        let [dx, dy, dz] = tilt.ray(xy, g.dist);
+        let (t, back, w) = (g.dist * tilt.cos, g.dist * tilt.sin, -dz);
+        let east = (t * dx - tilt.up[0] * back * w) / g.world_size;
+        let north = (t * dy - tilt.up[1] * back * w) / g.world_size;
+        Some([crate::tile::mercator_x(g.lon_0) * w + east, g.center_my * w - north, w])
+    }
+
     /// For a tilted camera of a globe: the sine and cosine of the pitch, those of the angle between its
     /// axis and the center of the globe, and its distance from there in radii.
     pub(crate) fn tilt(&self) -> Option<([f64; 2], [f64; 2], f64)> {

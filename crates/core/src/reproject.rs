@@ -15,6 +15,7 @@ use crate::tile::{self, Transform};
 use crate::{Error, View};
 
 mod clip;
+mod flat;
 mod limb;
 mod mesh;
 mod view;
@@ -22,6 +23,7 @@ mod view;
 pub(super) use clip::clip_if_needed;
 #[cfg(test)]
 use clip::mvt_order;
+use flat::Flat;
 use limb::{BoundaryPixel, Limb};
 use mesh::{bilerp, cell_fraction};
 pub use ml2d_projection::{TileMatrix, TileMatrixSet};
@@ -167,6 +169,8 @@ pub struct Warp {
     globeness: f64,
     /// `cos(min(|center.lat|, MAX_LAT))` when `globe` is true, else `1.0`.
     planet_scale: f64,
+    /// For a tilted flat map.
+    flat: Option<Flat>,
     /// Screen device pixel of the north/south pole when visible on a globe (`globeness > 0.98`).
     north_pole: Option<[f64; 2]>,
     south_pole: Option<[f64; 2]>,
@@ -722,6 +726,7 @@ impl Warp {
     ) -> (Warp, Option<View>) {
         let mut warp =
             Self::frame(proj, crs_key, [x0, y0, x1, y1], bearing, out, margin, pixel_ratio, globe, globeness);
+        warp.flat = fixed_zoom.and_then(|zoom| Flat::new(&warp, zoom, bearing));
         // The Mercator camera's rotation (`Transform::new`), and the Mercator view below has it too.
         let (sin, cos) = (-bearing.to_radians()).sin_cos();
         let (rows, css_size) = (warp.size[1].div_ceil(GRID) + 1, warp.css_size);
@@ -865,6 +870,7 @@ impl Warp {
             globe,
             globeness,
             planet_scale: 1.0,
+            flat: None,
             north_pole: None,
             limb: Default::default(),
             #[cfg(feature = "gpu-prototype")]
@@ -918,6 +924,7 @@ impl Warp {
             globe: self.globe,
             globeness: self.globeness,
             planet_scale: self.planet_scale,
+            flat: self.flat,
             north_pole: self.north_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
             south_pole: self.south_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
             caps: self.caps,
@@ -978,12 +985,12 @@ impl Warp {
 
     /// Mercator coordinates (world = 1) at an output pixel position; NaN where there are none.
     fn merc(&self, x: f64, y: f64) -> [f64; 2] {
+        if let Some(flat) = &self.flat {
+            return flat.at(x, y);
+        }
         let Some([lng, lat]) = self.lnglat(x, y) else {
             return [f64::NAN; 2];
         };
-        if self.globe && self.globeness == 0. {
-            return [tile::mercator_x(lng), tile::mercator_y(lat).clamp(0.0, 1.0 - 1e-9)];
-        }
         // On a globe, MapLibre GL JS draws no further than its tile mesh's outline.
         if self.globe && self.limb.get_or_init(|| Limb::new(self)).as_ref().is_some_and(|l| !l.contains(x, y)) {
             return [f64::NAN; 2];
@@ -1559,17 +1566,21 @@ impl Warp {
         let k = j * self.cols + i;
         let corners = if self.is_empty() { [[f64::NAN; 2]; 4] } else { self.corners(i, j) };
         let linear = self.is_linear(corners);
+        let flat = self.flat;
         let any = corners.iter().any(|p| p[0].is_finite()) || self.cell_touches_globe(i, j);
-        let cell = if !linear && any { self.exact.cell(k, self.nodes.len()) } else { None };
+        let exact = flat.is_none() && !linear && any;
+        let cell = if exact { self.exact.cell(k, self.nodes.len()) } else { None };
         let sample = move |x, y| {
+            if !any {
+                return [f64::NAN; 2];
+            }
+            if let Some(flat) = flat {
+                return flat.at(x as f64 + 0.5, y as f64 + 0.5);
+            }
             if linear {
                 return bilerp(corners, cell_fraction(x), cell_fraction(y));
             }
-            if any {
-                ExactCell::sample(cell, x, y, || self.merc(x as f64 + 0.5, y as f64 + 0.5))
-            } else {
-                [f64::NAN; 2]
-            }
+            ExactCell::sample(cell, x, y, || self.merc(x as f64 + 0.5, y as f64 + 0.5))
         };
         // Only interpolated and completely empty cells have known coverage.
         let covered = if any { linear.then_some(true) } else { Some(false) };
@@ -1647,7 +1658,8 @@ impl Warp {
         (m..h - m).flat_map(move |y| (y * w + m..).zip(self.world_row(y + o, o + m, o + w - m)))
     }
 
-    /// Fill `out` with Mercator coordinates for output row `y` inside the margin (`m..w - m`).
+    /// Fill `out` with the Mercator coordinates where rasters and DEMs are read for output row `y` inside the
+    /// margin (`m..w - m`).
     pub(crate) fn fill_inner_world_row(&self, y: usize, out: &mut Vec<[f64; 2]>) {
         let ([w, _], m, o) = (self.size, self.margin, self.offset);
         let (ry, left, right) = (y + o, o + m, o + w - m);
@@ -1659,6 +1671,9 @@ impl Warp {
         if self.is_empty() {
             out.resize(right - left, [f64::NAN; 2]);
             return;
+        }
+        if let Some(flat) = &self.flat {
+            return flat.raster_row(left..right, ry, out);
         }
         let inv_grid = 1.0 / GRID as f64;
         let gy = (ry as f64 + 0.5) * inv_grid;
@@ -1735,7 +1750,7 @@ impl Warp {
                     let base = i * GRID;
                     let x0 = base.max(left);
                     let x1 = (base + GRID).min(right);
-                    if self.is_linear(corners) {
+                    if self.flat.is_none() && self.is_linear(corners) {
                         let lx = a[0] * fy1 + c[0] * fy;
                         let ly = a[1] * fy1 + c[1] * fy;
                         let rx = b[0] * fy1 + d[0] * fy;

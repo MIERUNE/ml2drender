@@ -139,3 +139,54 @@ pub(super) fn globe_pixel_rho2(
         (dx_x * dx_x + dx_y * dx_y).max(dy_x * dy_x + dy_y * dy_y)
     }
 }
+
+/// GL JS filters raster tiles anisotropically past this pitch in degrees (`anisotropicFilterPitch`).
+const ANISOTROPIC_PITCH: f64 = 20.0;
+const MAX_ANISOTROPY: f64 = 16.0;
+
+/// Whether the camera of `warp` is tilted enough to squeeze tiles noticeably along one axis.
+pub(super) fn wants_anisotropy(warp: &crate::reproject::Warp) -> bool {
+    warp.tilt().is_some_and(|([_, cos], ..)| cos < ANISOTROPIC_PITCH.to_radians().cos() - 1e-12)
+}
+
+/// Whether pixels of a row are wider or higher than a texel, of which there are `texels` along the world. Only then
+/// does their shape matter. The steps between the pixels of a flat map are the longest at one end of a row.
+pub(super) fn row_shrinks(row: &[P], neighbor: &[P], texels: f64) -> bool {
+    let within = |a: Option<&P>, b: Option<&P>| match (a, b) {
+        (Some(a), Some(b)) => diff_norm2(*a, *b) * (texels * texels) <= 1.0,
+        _ => false,
+    };
+    let last = row.len().saturating_sub(1);
+    let fits = |i: usize, beside: usize| within(row.get(i), row.get(beside)) && within(row.get(i), neighbor.get(i));
+    last == 0 || !(fits(0, 1) && fits(last, last - 1))
+}
+
+/// Sample a pixel that covers a long, narrow part of `tex`: average samples along the long axis, each from the
+/// mip level that fits the short one. `dx` and `dy` are the steps of `(u, v)` to the next pixel on the screen.
+pub(super) fn sample_anisotropic(tex: &Texture, mag: Filter, [u, v]: [f32; 2], dx: [f64; 2], dy: [f64; 2]) -> [f32; 4] {
+    let (w, h) = tex.size();
+    let texels = |d: [f64; 2]| [d[0] * w as f64, d[1] * h as f64];
+    let norm2 = |d: [f64; 2]| d[0] * d[0] + d[1] * d[1];
+    let (tx, ty) = (texels(dx), texels(dy));
+    let (x2, y2) = (norm2(tx), norm2(ty));
+    let major2 = x2.max(y2);
+    let area = (tx[0] * ty[1] - tx[1] * ty[0]).abs();
+    // A pixel within a texel has nothing to average. Without an area the other neighbor is missing, which says
+    // nothing about the shape.
+    let ratio = if area > 0.0 && major2 > 1.0 { (major2 / area).clamp(1.0, MAX_ANISOTROPY) } else { 1.0 };
+    let (level, filter) = tex.level_from_rho2(mag, Filter::Linear, major2 / (ratio * ratio));
+    let count = ratio.round();
+    if count <= 1.0 {
+        return Texture::sample_level(level, filter, u, v);
+    }
+    let along = if x2 >= y2 { dx } else { dy };
+    let mut sum = [0.0f32; 4];
+    for i in 0..count as usize {
+        let t = (i as f64 + 0.5) / count - 0.5;
+        let c = Texture::sample_level(level, filter, u + (along[0] * t) as f32, v + (along[1] * t) as f32);
+        for (sum, c) in sum.iter_mut().zip(c) {
+            *sum += c;
+        }
+    }
+    sum.map(|c| c / count as f32)
+}

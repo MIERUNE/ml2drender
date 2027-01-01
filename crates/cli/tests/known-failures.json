@@ -281,11 +281,7 @@
 
     "circle-pitch-alignment/map-scale-map": {"max_hyab_rmse": 0.012595},
     "circle-pitch-alignment/map-scale-viewport": {"max_hyab_rmse": 0.010293},
-    "debug/collision-lines-pitched": {"max_hyab_rmse": 0.008039},
     "debug/collision-pitched": {"max_diff_pixels": 107, "max_hyab_rmse": 0.00857},
-    "debug/collision-text-translate/rotation-alignment-map/pitch-alignment-map/text-translate-anchor-map": {"max_diff_pixels": 1},
-    "debug/collision-text-translate/rotation-alignment-map/pitch-alignment-map/text-translate-anchor-viewport": {"max_diff_pixels": 1},
-    "debug/collision-text-translate/rotation-alignment-viewport/pitch-alignment-map/text-translate-anchor-map": {"max_diff_pixels": 1},
     "feature-state/promote-id-fill-extrusion": {"max_diff_pixels": 2, "max_hyab_rmse": 0.017854, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "fill-extrusion-base/default": {"max_diff_pixels": 12, "max_hyab_rmse": 0.011521},
     "fill-extrusion-base/function": {"max_diff_pixels": 27, "max_hyab_rmse": 0.017108},
@@ -320,7 +316,6 @@
     "fill-extrusion-translate/function": {"max_diff_pixels": 16, "max_hyab_rmse": 0.009061},
     "fill-extrusion-translate/literal": {"max_diff_pixels": 10, "max_hyab_rmse": 0.006239, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "fill-extrusion-translate/literal-opacity": {"max_diff_pixels": 8},
-    "filter/pitch": {"max_diff_pixels": 2, "max_hyab_rmse": 0.007095},
     "heatmap-radius/pitch30": {"max_hyab_rmse": 0.011866},
     "light/anchor/default": {"max_hyab_rmse": 0.038253, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "light/anchor/function": {"max_hyab_rmse": 0.033103, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
@@ -349,23 +344,18 @@
     "projection/perspective": {"max_hyab_rmse": 0.021747, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
     "regressions/mapbox-gl-js#3548": {"max_diff_pixels": 12, "max_hyab_rmse": 0.01551},
     "regressions/maplibre-native#4851": {"max_diff_pixels": 7, "max_hyab_rmse": 0.008767},
-    "text-keep-upright/line-placement-true-pitched": {"max_hyab_rmse": 0.008937},
     "text-pitch-alignment/auto-text-rotation-alignment-map": {"max_hyab_rmse": 0.005417},
     "text-pitch-alignment/map-text-rotation-alignment-map": {"max_hyab_rmse": 0.005417},
     "text-pitch-alignment/map-text-rotation-alignment-viewport": {"max_hyab_rmse": 0.006296},
     "text-pitch-alignment/map-text-rotation-alignment-viewport-debug": {"max_diff_pixels": 31, "max_hyab_rmse": 0.007635},
     "text-pitch-scaling/line-half": {"max_hyab_rmse": 0.005402},
-    "text-translate-anchor/rotation-alignment-map/pitch-alignment-map/text-translate-anchor-map": {"max_diff_pixels": 1},
-    "text-translate-anchor/rotation-alignment-map/pitch-alignment-map/text-translate-anchor-viewport": {"max_diff_pixels": 1},
-    "text-translate-anchor/rotation-alignment-viewport/pitch-alignment-map/text-translate-anchor-map": {"max_diff_pixels": 1},
-    "visibility/fill-extrusion/visible": {"max_diff_pixels": 13, "max_hyab_rmse": 0.009462, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."}
+    "visibility/fill-extrusion/visible": {"max_diff_pixels": 13, "max_hyab_rmse": 0.009462, "reason": "GL JS #8604 also darkens walls that run north towards their base. This reference is older."},
+    "debug/collision-pitched-wrapped": {"max_diff_pixels": 870, "max_hyab_rmse": 0.024032, "reason": "Corners and single lines of debug boxes are a pixel off. The labels match."},
+    "projection/globe/collision-text-variable-anchor/pitched": {"max_diff_pixels": 64, "max_hyab_rmse": 0.009694, "reason": "Pixels at the edge of the globe."},
+    "projection/globe/text-variable-anchor/pitched": {"max_diff_pixels": 64, "max_hyab_rmse": 0.009695, "reason": "Pixels at the edge of the globe."},
+    "text-variable-anchor/pitched-rotated-debug": {"max_diff_pixels": 25, "max_hyab_rmse": 0.0048, "reason": "Corners of debug boxes."}
   },
   "known_failures": {
-    "background-pattern/pitch": {
-      "max_diff_pixels": 41,
-      "max_hyab_rmse": 0.029523,
-      "reason": "Pattern rows near the horizon differ. Check texture minification on tilted backgrounds."
-    },
     "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {
       "max_diff_pixels": 627,
       "max_hyab_rmse": 0.027372,
@@ -376,36 +366,6 @@
       "max_hyab_rmse": 0.020341,
       "reason": "GL JS 6.22.0 on Chrome with ANGLE Metal renders this case like us (0 px) and misses this SwiftShader reference by the same amount: the fill outline 0.025 px from a pixel border lands in the column to its left."
     },
-    "debug/collision-lines-pitched-2": {
-      "max_diff_pixels": 1524,
-      "max_hyab_rmse": 0.015875,
-      "reason": "Labels along tilted lines are in place, but their glyph edges differ."
-    },
-    "debug/collision-pitch-with-map-distant": {
-      "max_diff_pixels": 61,
-      "max_hyab_rmse": 0.009091,
-      "reason": "The glyph edges of a distant map-aligned label differ."
-    },
-    "debug/collision-pitched-wrapped": {
-      "max_diff_pixels": 9861,
-      "max_hyab_rmse": 0.104763,
-      "reason": "Collision boxes of labels near the horizon are missing. Check the candidates outside the loaded tiles."
-    },
-    "debug/collision-variable-anchor/pitched": {
-      "max_diff_pixels": 198,
-      "max_hyab_rmse": 0.016793,
-      "reason": "The glyph edges differ. Collision boxes at the edges of the view are missing."
-    },
-    "debug/collision-variable-anchor/pitched-and-rotated": {
-      "max_diff_pixels": 975,
-      "max_hyab_rmse": 0.018769,
-      "reason": "The glyph edges differ. Collision boxes at the edges of the view are missing."
-    },
-    "field-of-view/default": {
-      "max_diff_pixels": 1470,
-      "max_hyab_rmse": 0.022165,
-      "reason": "Antialiased edges of tilted lines are up to a pixel off."
-    },
     "fill-extrusion-color/no-alpha-no-multiply": {
       "max_diff_pixels": 38584,
       "max_hyab_rmse": 0.163375,
@@ -414,7 +374,7 @@
     "fill-extrusion-opacity/function": {
       "max_diff_pixels": 47,
       "max_hyab_rmse": 0.0221,
-      "reason": "The edges of the tilted fill below the buildings differ."
+      "reason": "GL JS loses the antialiasing of edges that run away from the camera, because its outline shader interpolates a screen position with perspective. Ours keep it."
     },
     "fill-extrusion-rounded-corner-distance/grid-snapping": {
       "max_diff_pixels": 776,
@@ -434,12 +394,7 @@
     "fill-layer-opacity/pitched": {
       "max_diff_pixels": 32,
       "max_hyab_rmse": 0.033901,
-      "reason": "Antialiased edges of the tilted fill differ."
-    },
-    "filter/distance-from-camera": {
-      "max_diff_pixels": 43,
-      "max_hyab_rmse": 0.010363,
-      "reason": "Icon edges differ. The same icons pass the filter."
+      "reason": "GL JS loses the antialiasing of edges that run away from the camera, because its outline shader interpolates a screen position with perspective. Ours keep it."
     },
     "hillshade-low-zoom/basic": {
       "max_diff_pixels": 508,
@@ -470,16 +425,6 @@
       "max_diff_pixels": 502,
       "max_hyab_rmse": 0.022881,
       "reason": "GL JS interpolates the latitude across the tile, so its slopes are too gentle at low zooms. We take it from the Mercator position, as mln-rs does (ADR 0002)."
-    },
-    "icon-pitch-alignment/viewport-rotation-alignment-map": {
-      "max_diff_pixels": 3,
-      "max_hyab_rmse": 0.009831,
-      "reason": "Three pixels at the edge of the rotated icon."
-    },
-    "icon-pitch-scaling/rotation-alignment-viewport": {
-      "max_diff_pixels": 946,
-      "max_hyab_rmse": 0.024632,
-      "reason": "Icon edges differ. The positions match."
     },
     "icon-text-fit/image-in-text": {
       "max_diff_pixels": 1534,
@@ -564,17 +509,12 @@
     "projection/globe/collision-text-pitched-rotated": {
       "max_diff_pixels": 204,
       "max_hyab_rmse": 0.025616,
-      "reason": "Two collision boxes of hidden labels are missing near the horizon."
+      "reason": "The debug overlay leaves out the boxes of two hidden labels just behind the horizon."
     },
     "projection/globe/collision-text-point-pole-to-pole": {
       "max_diff_pixels": 18,
       "max_hyab_rmse": 0.00509,
       "reason": "Debug box corners (14 px) and the globe edge (4 px) differ from the upstream image. Pixelmatch finds no differences against GL JS on Metal."
-    },
-    "projection/globe/collision-text-variable-anchor/pitched": {
-      "max_diff_pixels": 115,
-      "max_hyab_rmse": 0.010739,
-      "reason": "Glyph and globe edges differ. The positions match."
     },
     "projection/globe/fill-planet-pitched": {
       "max_diff_pixels": 80,
@@ -584,7 +524,7 @@
     "projection/globe/fill-seams/ocean": {
       "max_diff_pixels": 960,
       "max_hyab_rmse": 0.070691,
-      "reason": "The space above the globe is transparent. Upstream has a pale haze there."
+      "reason": "GL JS draws its sky above a globe that is seen from close by. The sky is out of scope."
     },
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,
@@ -596,20 +536,10 @@
       "max_hyab_rmse": 0.035503,
       "reason": "GL JS stretches the dashes of a lineMetrics source with the length of the line. Ours keep multiples of the line width, as mln-rs's do (ADR 0002)."
     },
-    "projection/globe/text-variable-anchor/pitched": {
-      "max_diff_pixels": 109,
-      "max_hyab_rmse": 0.01074,
-      "reason": "Glyph and globe edges differ. The positions match."
-    },
     "projection/globe/vertical-perspective-circle-translate/around-the-world": {
       "max_diff_pixels": 2208,
       "max_hyab_rmse": 0.130032,
       "reason": "GL JS halves circles on a globe with each zoom level past that of their tile, so they are half the specified size. We draw the specified size (ADR 0002)."
-    },
-    "raster-anisotropic-filtering/pitch-45": {
-      "max_diff_pixels": 985,
-      "max_hyab_rmse": 0.034902,
-      "reason": "High-contrast edges of the tilted raster differ. Anisotropic filtering is not reproduced."
     },
     "regressions/mapbox-gl-js#5740": {
       "max_diff_pixels": 4,
@@ -619,12 +549,12 @@
     "regressions/mapbox-gl-js#5911": {
       "max_diff_pixels": 256,
       "max_hyab_rmse": 0.013463,
-      "reason": "A thin row near the horizon differs. The labels match."
+      "reason": "The edge of the map is 0.0002 px above the centers of one row of pixels. GL JS rounds it to the other side."
     },
     "regressions/mapbox-gl-js#5911a": {
       "max_diff_pixels": 512,
       "max_hyab_rmse": 0.01364,
-      "reason": "A thin row near the horizon differs. The labels match."
+      "reason": "The edge of the map is 0.0002 px above the centers of one row of pixels. GL JS rounds it to the other side."
     },
     "regressions/mapbox-gl-native#11729": {
       "max_diff_pixels": 606,
@@ -641,16 +571,6 @@
       "max_hyab_rmse": 0.017658,
       "reason": "The style has no glyphs URL; GL JS draws the labels with a browser-side local font (see text-local-glyphs/no-glyphs, out of scope)."
     },
-    "symbol-z-order/icon-with-text": {
-      "max_diff_pixels": 30,
-      "max_hyab_rmse": 0.012143,
-      "reason": "The pixels where tilted icons overlap differ."
-    },
-    "symbol-z-order/pitched": {
-      "max_diff_pixels": 47,
-      "max_hyab_rmse": 0.017065,
-      "reason": "The pixels where tilted icons overlap differ."
-    },
     "text-field/formatted-images": {
       "max_diff_pixels": 7,
       "max_hyab_rmse": 0.024376,
@@ -664,37 +584,12 @@
     "text-pitch-alignment/map-text-depthtest": {
       "max_diff_pixels": 40,
       "max_hyab_rmse": 0.016507,
-      "reason": "Antialiased edges of the tilted line differ."
+      "reason": "GL JS loses the antialiasing of edges that run away from the camera, because its outline shader interpolates a screen position with perspective. Ours keep it."
     },
     "text-pitch-alignment/viewport-text-depthtest": {
       "max_diff_pixels": 41,
       "max_hyab_rmse": 0.016774,
-      "reason": "Antialiased edges of the tilted line differ."
-    },
-    "text-variable-anchor-offset/pitched-with-map": {
-      "max_diff_pixels": 3662,
-      "max_hyab_rmse": 0.039209,
-      "reason": "The glyph edges of map-aligned labels differ."
-    },
-    "text-variable-anchor/pitched-rotated-debug": {
-      "max_diff_pixels": 139,
-      "max_hyab_rmse": 0.01695,
-      "reason": "Collision boxes of hidden labels near the horizon differ."
-    },
-    "text-variable-anchor/pitched-with-map": {
-      "max_diff_pixels": 3662,
-      "max_hyab_rmse": 0.039209,
-      "reason": "The glyph edges of map-aligned labels differ."
-    },
-    "text-variable-anchor/translate-variants/pitched": {
-      "max_diff_pixels": 102,
-      "max_hyab_rmse": 0.0156,
-      "reason": "The glyph edges of some labels differ."
-    },
-    "text-variable-anchor/translate-variants/pitched-and-rotated": {
-      "max_diff_pixels": 289,
-      "max_hyab_rmse": 0.010034,
-      "reason": "The glyph edges of some labels differ."
+      "reason": "GL JS loses the antialiasing of edges that run away from the camera, because its outline shader interpolates a screen position with perspective. Ours keep it."
     },
     "visibility/symbol/visible": {
       "max_diff_pixels": 352,

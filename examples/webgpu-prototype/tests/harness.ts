@@ -680,6 +680,9 @@ const tests = {
   async barelyTilted(name: keyof typeof GLOBES, show = false) {
     const [layers, data, steps] = GLOBES[name] as unknown as [{ paint?: object; layout?: object }[], object, Step[]];
     const own = layers.map(layer => ({ paint: {}, layout: {}, ...structuredClone(layer), id: 'layer', source: 'data' }));
+    // Unit-size viewport icons switch from nearest to linear at any nonzero pitch.
+    // Keep the sampler fixed here so the comparison measures only the change of camera.
+    if (name === 'label') Object.assign(own[0]!.layout, { 'icon-size': 1.25 });
     const doc = { version: 8, glyphs: '/{fontstack}/{range}', ...(name === 'town' && { light: { position: [1.5, 200, 40], 'shadow-intensity': 0.6 } }), sources: own.length ? { data } : {}, layers: [
       { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } }, ...own] };
     let camera: View = { ...view(), center: [10, 20], zoom: 2 };
@@ -1030,10 +1033,12 @@ const tests = {
     const corners = (x: number, y: number, r: number) => [[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]].map(([x, y]) => toLngLat(x!, y!));
     const color = ['rgb', ['*', 5, ['%', ['id'], 50]], ['*', 5, ['floor', ['/', ['id'], 50]]], 255];
     const doc = (kind: string, projection: string, exaggeration: number) => {
+      // The color encodes the id. Leave enough solid pixels to read it
+      // even when perspective softens the edges of letters lying on the ground.
       const marks = labelStyle(spots.map(([id, x, y]) => label(id, x, y, 'I')));
       const circle = { type: 'circle', layout: kind === 'sorted' ? { 'circle-sort-key': ['*', 0, ['id']] } : {},
         paint: { 'circle-radius': 5, 'circle-color': color, ...(kind === 'flat dots' && { 'circle-pitch-alignment': 'map', 'circle-pitch-scale': 'map' }) } };
-      const text = { type: 'symbol', layout: { 'text-field': ['get', 'name'], 'text-font': ['Shapes'], 'text-size': 26, 'text-allow-overlap': true, 'text-pitch-alignment': kind === 'lying labels' ? 'map' : 'viewport' },
+      const text = { type: 'symbol', layout: { 'text-field': ['get', 'name'], 'text-font': ['Shapes'], 'text-size': kind === 'lying labels' ? 32 : 26, 'text-allow-overlap': true, 'text-pitch-alignment': kind === 'lying labels' ? 'map' : 'viewport' },
         paint: { 'text-color': color } };
       return { version: 8, glyphs: marks.glyphs, projection: { type: projection }, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
         sources: { points: marks.sources['points'], hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }),
