@@ -237,7 +237,8 @@ pub(super) fn fill_tile<'a>(
         [w[0] + tr[0], w[1] + tr[1]]
     };
     let mercator_area = if !ctx.transform.is_projected() {
-        TileClipInv::new(&|p| ctx.transform.world_to_screen(to_world(p)), clip).and_then(|inv| inv.padded(2.0))
+        TileClipInv::new(&|p| ctx.transform.world_to_screen(to_world(p)), clip)
+            .and_then(|inv| inv.padded(super::PAD_PX))
     } else {
         None
     };
@@ -249,7 +250,9 @@ pub(super) fn fill_tile<'a>(
     } else if projection.smoothness == TileSmooth::Flat
         && let Some(q) = projection.quad
     {
-        TileClipInv::from_quad(q, clip, projection.flat_pad).and_then(|inv| inv.padded(2.0)).map(|a| (a, true))
+        TileClipInv::from_quad(q, clip, projection.flat_pad)
+            .and_then(|inv| inv.padded(super::PAD_PX))
+            .map(|a| (a, true))
     } else {
         None
     };
@@ -438,7 +441,7 @@ mod tests {
 
     #[test]
     fn partial_fill_keeps_enclosing_and_touching_rings_without_caching_the_clip() {
-        use crate::render::{Pass, Target, TileBuckets, bucket_inputs, draw_fill};
+        use crate::render::{Pass, Target, TileBuckets, bucket_inputs, fill};
         let style = crate::style::Style::parse(serde_json::json!({
             "version": 8, "sources": {"s": {"type": "vector"}},
             "layers": [{"id": "f", "type": "fill", "source": "s", "source-layer": "p",
@@ -478,7 +481,7 @@ mod tests {
         let draw = |ctx: &Ctx, clip| {
             let mut target = Target::new(512, 512);
             target.clip = clip;
-            draw_fill(
+            fill::draw(
                 &mut target,
                 layer,
                 ctx,

@@ -13,7 +13,8 @@ The CPU renderer and the WebGPU prototype share style evaluation, geometry bucke
 Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. The following pieces do not need unification:
 
 - **Core geometry and label buckets.** `FillBucket`, `LineBucket` (tessellation, offset distances, dash atlas generation, `strip::Stroke`), and `SymbolBucket` (`place_symbols`, `collect_pass_items`, `PassPaint`, `PassStyle`, `paint_for`) are reused directly by both backends.
-- **Raster, elevation, and heatmap parameter builders.** The WebGPU adapters (`render/raster_layer/gpu.rs`, `render/dem/gpu.rs`, `render/heatmap/gpu.rs`) build directly on the existing `RasterParams`, `HillshadeParams`, `ColorRamp`, and `color_ramp` types, and the circle and heatmap layers use [`PointBucket`](../../crates/core/src/render/point_bucket.rs) with their own shader and sort settings.
+- **Raster and elevation.** The CPU and GPU paths share `RasterParams`, `HillshadeParams` and `ColorRamp`. The [hillshade](../../crates/core/src/render/dem/hillshade.rs) and [color relief](../../crates/core/src/render/dem/color_relief.rs) modules share [DEM tiles](../../crates/core/src/render/dem.rs) and their backfilled borders. Each layer builds its own shader inputs for the shared [textured triangles](../../crates/core/src/render/gpu/picture.rs).
+- **Circles and heatmaps.** Both use [PointBucket](../../crates/core/src/render/point_bucket.rs) with their own shader and sort settings. Heatmaps also share `color_ramp` across backends.
 - **GPU-specific incremental upload machinery.** `render/gpu.rs` (`trait Shapes`, revision diffing, columnar/palette `Painter`) exists to retain buffers across camera moves and avoid re-uploading unchanged vertices, which has no counterpart in the CPU rasterizer.
 
 ## Duplications to track
@@ -22,7 +23,7 @@ Keeping GPU buffer diffing and shaders out of the 2D hot paths is deliberate. Th
 | --- | --- | --- | --- | --- |
 | `fill-extrusion` roofs, lighting, and properties | High | [`render/extrusion.rs`](../../crates/core/src/render/extrusion.rs) | `render/fill/extrusion.rs`, `lighting.rs`, `roof.rs` | Roof profiles and shading can differ between orthographic CPU and pitched GPU views. |
 | Frame layer dispatch and hit wiring | Medium | [`layer_draw.rs`](../../crates/core/src/layer_draw.rs) | `gpu.rs` (`build_gpu_frame`) | New layer types, compositing rules, or query hooks can be added to one loop and missed in the other. |
-| Fragment/vertex shading math in WGSL | Structural | `render/line/`, `render/raster/`, `render/dem.rs`, `symbol/draw/sdf.rs` | `examples/webgpu-prototype/src/executor.ts`, `pictures.ts` | Unavoidable across Rust and WGSL; needs parity tests rather than shared source. |
+| Fragment/vertex shading math in WGSL | Structural | `render/line/`, `render/raster_layer/`, `render/dem/`, `symbol/draw/sdf.rs` | `examples/webgpu-prototype/src/executor.ts`, `pictures.ts` | Unavoidable across Rust and WGSL; needs parity tests rather than shared source. |
 
 ### 1. `fill-extrusion` roofs, lighting, and property evaluation
 
@@ -37,6 +38,8 @@ The profile still determines the creases and heights. WebGPU models the extra ch
 [LayerInput](../../crates/core/src/layer_draw.rs) selects the input for a visible layer in CPU drawing, WebGPU preparation and retained feature queries. Feature layers share source lookup, including heatmaps and extrusions. Both backends read the same maximum source zoom for lines. Symbol layers share a placement group but register their own hits through [index_symbols](../../crates/core/src/render_passes.rs). The static capabilities in [layer_traits.rs](../../crates/core/src/layer_traits.rs) guide scheduling and draping.
 
 Visibility, compositing and the lifetime of deferred geometry queries still depend on the frame. The CPU can repaint a clipped region or release a bucket after its last use. WebGPU retains meshes across frames and reports unsupported layers to the host.
+
+The `fill`, `line` and `circle` modules each expose `draw` for CPU rendering, `query` for deferred picking, and `gpu::prepare` for WebGPU. Each layer defines its GPU paint channels, paint bounds and hit tests. The frame passes order layers, select tiles and composite the results. The feature index stores polygon edges and line paths in shared buffers.
 
 ### 3. Paint thresholds, dash scaling, circle disk parameters, and scene light
 

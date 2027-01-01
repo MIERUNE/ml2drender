@@ -1271,10 +1271,8 @@ impl Renderer {
                 }
             } else if paint_dirty
                 && *layer.layer_type() == LayerType::Fill
-                && layer.paint_properties().is_set(crate::expression::style::Paint::FillRoundedCornerDistance)
-                && intersects(
-                    &layer.paint(crate::expression::style::Paint::FillRoundedCornerDistance).global_state_keys(),
-                )
+                && let Some(rounding) = render::fill::rounding(layer)
+                && intersects(&rounding.global_state_keys())
                 && let Some(source) = layer.source()
             {
                 invalidated_rounded.entry(source).or_default().insert(layer.bucket_id);
@@ -1744,7 +1742,7 @@ impl Renderer {
             self.with_tiles(resolved, &ctx, src, layer, (w, h, target.clip), |tiles| {
                 match layer.layer_type() {
                     LayerType::Fill => {
-                        render::draw_fill(
+                        render::fill::draw(
                             &mut target,
                             layer,
                             &ctx,
@@ -1758,15 +1756,12 @@ impl Renderer {
                     LayerType::Line => {
                         let maxzoom =
                             src.line_maxzoom().ok_or_else(|| Error::Unsupported("overdraw line source".into()))?;
-                        render::draw_line(
+                        render::line::draw(
                             &mut target,
                             layer,
                             &ctx,
                             tiles,
-                            maxzoom,
-                            self.max_zoom,
-                            false,
-                            false,
+                            (maxzoom, self.max_zoom),
                             None,
                             None,
                             #[cfg(feature = "scene-capture")]
