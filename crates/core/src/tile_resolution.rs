@@ -593,6 +593,11 @@ impl Renderer {
 
     pub(crate) fn tile_layers(&self, src: &Source) -> Vec<TileLayers> {
         let point_buffer = std::cell::OnceCell::new();
+        // Complete vector tiles can keep geometry while their neighbours load. A pending
+        // sprite can still change layout expressions, even for non-symbol layers.
+        let temporary = self.preview && !self.glyph_preview;
+        let reuse_vector =
+            temporary && self.keep_buckets && src.kind == SourceKind::Vector && self.sprites.needs().is_empty();
         self.resolve(src)
             .0
             .into_iter()
@@ -642,9 +647,9 @@ impl Renderer {
                     }
                     None => Default::default(),
                 };
-                // Reuse finished buckets, but don't cache layouts built with
-                // incomplete glyph ranges, sprites or fallback geometries.
-                let buckets = if self.preview && !self.glyph_preview {
+                // Keep slices of a fallback parent temporary. A resident child drawn
+                // during zoom-out has its own complete data and its own cache key.
+                let buckets = if temporary && !(reuse_vector && data_id == rt.canonical) {
                     Rc::new(std::cell::RefCell::new(buckets.borrow().clone()))
                 } else {
                     buckets
