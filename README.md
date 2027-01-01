@@ -323,6 +323,10 @@ await update({ style, view, globalState: { selectedId } });
   keeps drawing what has loaded with `frame.isLoading` set. Later renders request the resource again,
   at first after a second and then after a delay that doubles up to a minute. Return `null` from `loadResource` for a tile that does not exist.
   A resource that arrives but cannot be read goes to `onResourceError` (`console.warn` by default) and is not requested again until it expires.
+- If the renderer crashes in Wasm, for example because it reached `memoryLimit`, the session starts a new one and draws
+  the same revision again. `onError` receives the crash. Tiles are loaded again and fades restart. Each revision gets
+  one such attempt. If that crashes too, `render` rejects until you submit another view or style.
+  A `MapRenderer` does not restart. Create a new one.
 - When resources reach `cache.ttlMs`, a Wasm session keeps drawing them, downloads those in view again and notifies
   subscribers as each one arrives. Transitions and fades continue. If a download fails, the old content stays.
   The session checks for expiration only when you draw. It never polls for new data.

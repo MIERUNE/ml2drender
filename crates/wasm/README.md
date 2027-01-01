@@ -36,7 +36,7 @@ The snippet uses a compiled module and the standard build. Use `initial: 32` for
 - Input ranges must fit within one live allocation. Encoders can also read the current output or a renderer's settled RGBA. Copy the output before another call replaces or clears it. Never write outside the buffers assigned by `alloc`. A host with access to the exported memory is trusted.
 - Renderer, projection, style, index and cache handles are opaque and local to one instance. Release them with their matching free functions. IDs are never reassigned within the instance.
 - `renderer_set_view`, `renderer_set_pixel_pan` and `renderer_set_projected_view` return 1 on success and 0 on failure. Read the error via `out_ptr()` and `out_len()`. A refused frame size leaves the previous view in place.
-- After an input or size rejection the instance remains usable. A trap can still occur if a deeper allocation in the renderer exhausts linear memory. Discard the entire instance on a trap, as the JS binding does.
+- After an input or size rejection the instance remains usable. A trap can still occur if a deeper allocation in the renderer exhausts linear memory. Discard the entire instance on a trap, as the JS binding does. Its sessions then continue on a new instance. The handles and retained data of the old one mean nothing there.
 
 ## Local checks
 

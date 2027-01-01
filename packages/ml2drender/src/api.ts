@@ -552,6 +552,8 @@ export interface RenderDriver {
   readonly concurrentDraws?: boolean;
   /** Direct callers share the native renderer's queue. A session owns its idle backend exclusively. */
   enqueueWrite?(write: () => void): Promise<void>;
+  /** Whether a crash made this backend unusable. Every further call fails, except `dispose()`. */
+  readonly crashed?: boolean;
   /** Stop discovering resources for the previous camera until the new revision draws. */
   pauseDiscovery?(): void;
   /** Clear failure backoff for failed background downloads and return whether any can be retried. */

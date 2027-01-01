@@ -394,6 +394,8 @@ interface Applied extends Composition {
   box?: CoreBox;
   controller?: AbortController;
   draws?: Set<(frame: MapFrame | undefined) => void>;
+  /** Replaces a crashed backend. Set once per revision, so that a view which always crashes cannot loop. */
+  restart?: Promise<void>;
   loading: boolean;
 }
 
@@ -472,7 +474,10 @@ function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQu
   });
 }
 
-export function createSession(initialize: Initialize, options: SnapshotOptions, reuseBase = false): MapSession {
+/** `onRestart` receives a crash that the session hides by drawing again on a new backend. */
+export function createSession(
+  initialize: Initialize, options: SnapshotOptions, reuseBase = false, onRestart?: (error: unknown) => void,
+): MapSession {
   const policy = options.overlayErrorPolicy ?? 'reject';
   if (policy !== 'reject' && policy !== 'retain-last-valid') throw new TypeError('Invalid overlayErrorPolicy');
   let immutable = options.immutable ? new WeakMap<object, unknown>() : undefined;
@@ -683,7 +688,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // Validate a pan on the current grid now, so a burst only holds one valid
       // view. A new grid needs the backend in publish and can still reject its center.
       path = 'view';
-      const box = current?.grid && input.crs === current.input.crs ? projectedBox(current.grid, input.view) : undefined;
+      const box = current?.grid && !current.backend.crashed && input.crs === current.input.crs
+        ? projectedBox(current.grid, input.view) : undefined;
       let fallback = pending;
       if (fallback && sameImages && sameStyle && (!input.crs || box)) {
         fallback.resolve({ status: 'superseded' });
@@ -704,6 +710,37 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     queueMicrotask(() => void publish());
   }
 
+  async function start(style: StyleSpecification): Promise<Backend> {
+    let backend: Backend | undefined;
+    backend = await initialize(style, () => {
+      if (backend && current?.backend === backend) notifyAll(listeners);
+    });
+    return backend;
+  }
+
+  /** Move a revision from its crashed backend to a new one, which starts without tiles or fades.
+   * Anything that retains data of a backend between draws must key it by that backend. */
+  async function restart(active: Applied, error: unknown) {
+    let backend: Backend | undefined;
+    try {
+      backend = await start(active.style);
+      if (active !== current) return backend.dispose();
+      const grid = active.input.crs && projectedGrid(backend, active.input.crs);
+      if (backend.prepare) backend.prepare();
+      else backend.editLayers('[]', []);
+      if (active.images) backend.setImages(active.images);
+      active.grid = grid;
+    } catch {
+      // The draw reports the crash itself.
+      return backend?.dispose();
+    }
+    const old = active.backend;
+    active.backend = backend;
+    active.loading = false;
+    old.dispose();
+    onRestart?.(error);
+  }
+
   async function publish() {
     const previous = current;
     let request = pending;
@@ -715,7 +752,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // Initialize it from the base alone and recheck the candidate after the await.
       const initial = request;
       const initialVersions = request.versions;
-      let ready = previous ? prepare(request, previous.backend, previous) : undefined;
+      const crashed = previous?.backend.crashed;
+      let ready = previous && !crashed ? prepare(request, previous.backend, previous) : undefined;
       const style = ready?.composed.style ?? request.composed?.style ?? request.input.style;
       const base = previous?.style;
       let editBase = base;
@@ -730,7 +768,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       // A style write and an image patch can each fail. Stage a combined
       // change, and replay overrides when replacing the underlying sprite.
       const stageImages = style !== base && (!sameImages || (request.images && base?.sprite !== style.sprite));
-      if (!previous || stageImages || (previous.draws?.size && !reusable)
+      if (!previous || crashed || stageImages || (previous.draws?.size && !reusable)
         || (previous.loading && changesDownloads(previous.style, style))) {
         // A staged backend can reuse the plain base across requests. Apply
         // scoped overlays as private edits, including after an async supersession.
@@ -738,9 +776,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
           editBase = request.input.style;
           editInput = { ...request.input, overlays: undefined };
         }
-        staged = await initialize(editBase ?? style, () => {
-          if (current?.backend === staged) notifyAll(listeners);
-        });
+        staged = await start(editBase ?? style);
         if (!pending) {
           staged.dispose();
           return;
@@ -825,6 +861,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       current = {
         declared: request.input, input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
         backend, revision, grid, box,
+        // A new backend is already the one further attempt at a declaration that may crash again.
+        restart: crashed ? Promise.resolve() : undefined,
         loading: !staged && !!previous?.loading,
       };
       pending = undefined;
@@ -884,7 +922,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
     const cap = hints?.maxPixelRatio ?? Infinity;
     if (!(cap > 0)) throw new RangeError('maxPixelRatio must be positive');
     const view = active.view.pixelRatio > cap ? { ...active.view, pixelRatio: cap } : active.view;
+    return attempt(active, view, nowMs, hints);
+  }
+
+  async function attempt(active: Applied, view: CoreView, nowMs?: number, hints?: WorkerHints): Promise<MapFrame | undefined> {
     const ticket = ++sequence;
+    const { backend } = active;
     try {
       const projection = active.style.projection;
       const panOrigin = !active.box && (!projection || projection.type === 'mercator') ? hints?.panOrigin : undefined;
@@ -892,7 +935,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       const controller = active.controller ??= new AbortController();
       // Let the new draw join downloads before cancelling older draws.
       const target = active.box ? { ...active.box, pixelRatio: view.pixelRatio } : view;
-      const drawing = active.backend.render(target, active.state, controller.signal, {
+      const drawing = backend.render(target, active.state, controller.signal, {
         nowMs, panOrigin, interrupt: hints?.[interruptFlag],
       });
       if (active === current) abortSuperseded();
@@ -913,7 +956,7 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
         });
       }
       active.loading = result.isLoading;
-      const frame = softwareFrame(active.backend, active.view, view, result, active.revision, ticket);
+      const frame = softwareFrame(backend, active.view, view, result, active.revision, ticket);
       let query: FrameQuery | undefined;
       if (result.index) {
         if (displayed && ticket <= displayed.sequence) {
@@ -927,7 +970,12 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
       return frame;
     } catch (error) {
       if (active !== current || error === interruptedFrame) return undefined;
-      throw error;
+      if (!backend.crashed) throw error;
+      // Draws that overlap share the new backend.
+      await (active.restart ??= restart(active, error));
+      if (active !== current) return undefined;
+      if (active.backend === backend) throw error;
+      return attempt(active, view, nowMs, hints);
     }
   }
 
