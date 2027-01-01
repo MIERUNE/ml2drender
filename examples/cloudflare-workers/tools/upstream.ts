@@ -7,7 +7,7 @@ export async function upstream() {
   const state = {
     metadata: process.env.METADATA_MS !== undefined,
     lag: { metadata: 0, tiles: 5, dem: 15, glyphs: 25, sprites: 2 },
-    alternate: false, fail: '', code: 404, cancelled: new Set<number>(), batches: 0, requested: [] as number[],
+    alternate: false, alternateStyle: false, fail: '', code: 404, cancelled: new Set<number>(), batches: 0, requested: [] as number[],
   };
   for (const key of Object.keys(state.lag) as (keyof typeof state.lag)[]) {
     const ms = Number(process.env[key.toUpperCase() + '_MS'] ?? state.lag[key]);
@@ -27,7 +27,7 @@ export async function upstream() {
         return;
       }
       if (path.startsWith('/styles/')) {
-        res.end(JSON.stringify(style(origin, path.endsWith('/bright'))));
+        res.end(JSON.stringify(style(origin, state.alternateStyle || path.endsWith('/bright'))));
         return;
       }
       if (path === '/batch' && req.method === 'POST') {

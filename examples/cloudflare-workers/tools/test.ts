@@ -71,8 +71,19 @@ export async function test(url: string, mock: Awaited<ReturnType<typeof upstream
   }
   png((await get('/static?bbox=139,35,140,36&width=300&height=150&bearing=15&ratio=2')).bytes, 600, 300);
   const view = '/static?center=0,0&zoom=0&width=160&height=160';
-  const original = (await get(view)).bytes;
+  const initial = await get(view);
+  const original = initial.bytes;
   png(original, 160, 160);
+  // Change the style at the same URL. The static route must fetch it again
+  // and cache a distinct compiled style, even with a warm tile cache.
+  mock.alternateStyle = true;
+  const changed = await get(view);
+  assert(!changed.bytes.equals(original));
+  assert(changed.bytes.equals((await get(view + '&cache=off')).bytes));
+  assert(changed.read('Cache-Size-KiB') > initial.read('Cache-Size-KiB'));
+  assert.equal((await get(view)).read('Cache-Size-KiB'), changed.read('Cache-Size-KiB'));
+  mock.alternateStyle = false;
+  assert(original.equals((await get(view)).bytes));
   mock.alternate = true;
   const custom = (await get(view)).bytes;
   assert(!custom.equals(original), 'request-specific sprite changed');
