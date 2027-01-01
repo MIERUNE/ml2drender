@@ -170,6 +170,15 @@ impl GlobeCamera {
         out
     }
 
+    /// Raised geometry may appear at both ends of the flat map during a transition.
+    pub(crate) fn places(&self, ctx: &super::Ctx, tile: &RenderTile, shift: [f64; 2]) -> (Place, Option<Place>) {
+        let (turn, to_screen) = super::gpu::placement(ctx, tile, shift);
+        let place = Place { numbers: self.numbers(tile, shift), turn, to_screen };
+        let mut other = place;
+        let second = self.other_side(&mut other.numbers, turn, &mut other.to_screen).then_some(other);
+        (place, second)
+    }
+
     /// How a tile is cut.
     pub(crate) fn grid(&self, tile: &RenderTile) -> Grid {
         Grid::at(tile, self.globeness)

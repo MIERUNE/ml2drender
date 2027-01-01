@@ -108,6 +108,10 @@ impl Renderer {
             }
             LayerInput::Symbols { placed, group } => {
                 let placement_margin = full.as_ref().map_or(0.0, |f| f.placement_margin);
+                #[cfg(feature = "gpu-prototype")]
+                let lifted = self.gpu.software_labels.as_ref().map(|labels| self.ctx_for(&labels.camera));
+                #[cfg(not(feature = "gpu-prototype"))]
+                let lifted: Option<render::Ctx> = None;
                 symbol::draw::draw_symbol_layer(
                     main,
                     layer,
@@ -115,16 +119,29 @@ impl Renderer {
                     placement_margin,
                     &placed.layers[group].1,
                     &placed.placements[group],
+                    lifted.as_ref().map(|_| false),
                     #[cfg(feature = "scene-capture")]
                     full.as_mut().and_then(|f| f.scene.as_deref_mut()),
                 );
                 if full.is_some()
+                    && lifted.is_none()
                     && let Some(debug) = placed.debug.get(group)
                 {
                     symbol::draw::draw_collision_debug(main, lctx, debug);
                 }
                 if let Some(index) = full.and_then(|f| f.index.as_deref_mut()) {
-                    self.index_symbols(index, layer, lctx, frame, (placed, group), ((lw, lh), main.clip));
+                    self.index_symbols(
+                        index,
+                        layer,
+                        lifted.as_ref().unwrap_or(lctx),
+                        frame,
+                        (placed, group),
+                        ((lw, lh), main.clip),
+                    );
+                    #[cfg(feature = "gpu-prototype")]
+                    if lifted.is_some() {
+                        index.set_upright();
+                    }
                 }
             }
             LayerInput::Dem => {

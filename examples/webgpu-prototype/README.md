@@ -55,9 +55,13 @@ The experimental Rust features `perspective` and `gpu-prototype` include the sof
 | --- | --- | --- |
 | Mercator | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
 | Explicit PROJJSON | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
-| Globe and transition | Terrain, buildings and draped marks | Terrain, buildings and upright or draped marks |
+| Globe and transition | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
 
-The software globe uses one tilted map at output resolution. The rasterizer streams triangles from a row of grid nodes and depth-tests them against the nearer hills. Feature queries intersect the retained height grids. The original map remains visible where the ground picture runs out, including at the horizon. Steep slopes and silhouettes can differ from the WebGPU result. Elevated lines remain unsupported on the software globe.
+On Mercator and globe terrain, both backends place viewport-aligned text and icons at the height of their anchors. Map-aligned text and icons follow the ground. The software renderer shares placement and hit boxes across the two passes, then releases the ground picture and depth buffer before drawing upright labels over the scene. Software circles remain on the ground.
+
+Globe lines with GeoJSON `heightMode` set to `absolute` or `ground` follow the camera through the transition. Heights are in meters above sea level or above the sampled terrain, respectively. The core subdivides each line to follow the globe and clips it at the horizon. Both backends limit the packed vertices of elevated globe lines to 8 MiB per frame.
+
+The software globe uses one tilted map at output resolution. The rasterizer streams triangles from a row of grid nodes and depth-tests them against the nearer hills. Feature queries intersect the retained height grids. The original map remains visible where the ground picture runs out, including at the horizon. Steep slopes and silhouettes can differ from the WebGPU result.
 
 The software globe projects roofs and walls with the WebGPU globe camera. It streams each triangle directly into the rasterizer and uses the same horizon clipping for drawing and picking. A building on terrain takes its foundation height from the grid. Both backends interpolate normals before lighting curved roofs. Globe buildings support neither patterns nor shadows or ambient occlusion on the ground.
 
@@ -170,7 +174,7 @@ For an explicit CRS, call `core.setProjectedView(projjson, bbox, view)` before s
 
 Projected viewports accept GeoJSON lines with `heightMode` set to `absolute` or `ground`, `fill-extrusion` layers, and either a host elevation grid or style terrain from a `raster-dem` source. Heights are in meters, using the local scale at the center of the bbox. The center must have a valid inverse projection. Rust projects the surfaces for each camera and WebGPU tests their depth. Use point queries for a map draped over terrain.
 
-The ground picture covers the tilted plane. Steep slopes can expose untextured ground at the edges, and triangles crossing a projection boundary can leave gaps. Circles and labels lie on the ground picture. Projected extrusion layers with patterns, cast shadows or ground ambient occlusion are reported in `skipped`. Wall shading and vertical gradients are evaluated per vertex.
+The ground picture covers the tilted plane. Steep slopes can expose untextured ground at the edges. When only some vertices of a building or terrain triangle project into the chosen CRS, the renderer clips the edges and interpolates height and shading at the boundary. The cut is a straight chord. A triangle with all three vertices outside the domain can still be missed. Circles and labels in explicit CRS views lie on the ground picture. Projected extrusion layers with patterns, cast shadows or ground ambient occlusion are reported in `skipped`. Wall shading and vertical gradients are evaluated per vertex.
 
 A host-supplied terrain grid uses longitude and latitude bounds for every projection. The same Wasm instance can also render orthographic extrusions on the CPU on flat Mercator maps and tiles. Heights and bases below zero clamp to ground level. A Mercator viewport stores building vertices and ground effects in units of their tile, with heights in meters. The shader moves, scales and rotates both, casts the shadows and applies perspective to buildings. No vertex depends on the camera, so a pan, a zoom, a tilt or a turn reuses the buffers. Viewport-anchored light changes the lighting uniforms on a turn. Orthographic tile output still uses CPU-projected roofs.
 

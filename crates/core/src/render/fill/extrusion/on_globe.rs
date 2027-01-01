@@ -64,11 +64,7 @@ pub(crate) fn globe_extrusions(
         let rounded =
             rounding.filter(|_| styles.flat > 0).map(|radius| fill_bucket_for_tile(layer, ctx, tf, Some(radius)));
         let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
-        let (turn, to_screen) = crate::render::gpu::placement(ctx, &tf.tile, translate);
-        let place = Place { numbers: globe.numbers(&tf.tile, translate), turn, to_screen };
-        // In a transition, the tile can be at both ends of the flat map.
-        let mut other = Place { ..place };
-        let other = globe.other_side(&mut other.numbers, turn, &mut other.to_screen).then_some(other);
+        let (place, other) = globe.places(ctx, &tf.tile, translate);
         let grid = globe.grid(&tf.tile);
         let meter = tile_meter(&tf.tile);
         let mut rows = Vec::new();
