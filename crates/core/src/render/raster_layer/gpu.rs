@@ -30,29 +30,33 @@ impl RasterParams {
         let mut samples = crate::render::direct::GpuSamples::new(bytes, warp);
         let mut clips = Vec::new();
         let mut pictures: Vec<Picture> = Vec::new();
-        super::projected::image_samples(warp, corners, crate::image_warp(&corners), texture, |i, u, v, lambda| {
-            let (level, filter) = texture.level_index(self.mag, Filter::Linear, lambda);
-            let nearest = filter == Filter::Nearest;
-            let id = pictures
-                .iter()
-                .position(|p| p.nearest == nearest && matches!(p.pixels, Pixels::Image(_, l) if l == level))
-                .unwrap_or_else(|| {
-                    clips.push([w, h, 0, 0]);
-                    pictures.push(Picture {
-                        pixels: Pixels::Image(Rc::clone(texture), level),
-                        nearest,
-                        vertices: [[0., 0.], [1., 0.], [0., 1.], [0., 1.], [1., 0.], [1., 1.]]
-                            .map(|[x, y]| [0., 0., x, y, 1.])
-                            .into(),
-                        place: [0.; 2],
-                        under: None,
-                        owner: None,
-                        globe: None,
-                        flat: None,
+        super::projected::image_samples(warp, corners, crate::image_warp(&corners), texture, |base, group| {
+            for (lane, hit) in group.into_iter().enumerate() {
+                let Some((u, v, lambda)) = hit else { continue };
+                let i = base + lane;
+                let (level, filter) = texture.level_index(self.mag, Filter::Linear, lambda);
+                let nearest = filter == Filter::Nearest;
+                let id = pictures
+                    .iter()
+                    .position(|p| p.nearest == nearest && matches!(p.pixels, Pixels::Image(_, l) if l == level))
+                    .unwrap_or_else(|| {
+                        clips.push([w, h, 0, 0]);
+                        pictures.push(Picture {
+                            pixels: Pixels::Image(Rc::clone(texture), level),
+                            nearest,
+                            vertices: [[0., 0.], [1., 0.], [0., 1.], [0., 1.], [1., 0.], [1., 1.]]
+                                .map(|[x, y]| [0., 0., x, y, 1.])
+                                .into(),
+                            place: [0.; 2],
+                            under: None,
+                            owner: None,
+                            globe: None,
+                            flat: None,
+                        });
+                        pictures.len() - 1
                     });
-                    pictures.len() - 1
-                });
-            samples.set(i, id, (u, v), &mut clips[id]);
+                samples.set(i, id, (u, v), &mut clips[id]);
+            }
         });
         if pictures.is_empty() {
             bytes.truncate(start);
