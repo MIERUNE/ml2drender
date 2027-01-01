@@ -113,7 +113,7 @@ impl Shade {
     }
 
     #[inline]
-    fn shade_texel(&self, texel: [v128; 4], k: &x4::K) -> [v128; 4] {
+    pub(super) fn shade_texel(&self, texel: [v128; 4], k: &x4::K) -> [v128; 4] {
         let a = texel[3];
         if self.neutral && i32x4_all_true(f32x4_eq(a, k.one)) {
             let channel = |v| f32x4_mul(f32x4_add(f32x4_sub(v, self.half), self.half), self.opacity);
@@ -139,6 +139,27 @@ impl Shade {
         });
         [rgb[0], rgb[1], rgb[2], alpha]
     }
+}
+
+/// At full opacity the neutral shader maps an opaque nearest texel back to its exact bytes.
+#[inline(always)]
+pub(super) fn copy_nearest4(t: &mut super::Target, i: usize, level: &Level, u: v128, v: v128, keep: v128, k: &x4::K) {
+    let tx = f32x4_mul(u, f32x4_splat(level.w as f32));
+    let ty = f32x4_mul(v, f32x4_splat(level.h as f32));
+    let packed = x4::gather_nearest(&level.px, level.w, level.h, tx, ty, k);
+    let dst = t.px[i..i + 4].as_mut_ptr().cast::<v128>();
+    // SAFETY: the slice contains four RGBA8 pixels. Both operations allow unaligned addresses.
+    unsafe {
+        let out = if u32x4_all_true(keep) { packed } else { v128_bitselect(packed, v128_load(dst), keep) };
+        v128_store(dst, out);
+    }
+}
+
+/// Neutral premultiplied samples stay in [0, 1], apart from rounding at full alpha.
+#[inline(always)]
+pub(super) fn blend_neutral4(t: &mut super::Target, i: usize, mut c: [v128; 4], keep: v128, k: &x4::K) {
+    c[3] = f32x4_pmin(c[3], k.one);
+    x4::blend_unit4(t, i, c, keep, k.one, k.f255, f32x4_splat(0.5_f32.next_down()), i32x4_splat(255));
 }
 
 #[cold]
