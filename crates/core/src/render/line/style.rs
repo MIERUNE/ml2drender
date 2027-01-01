@@ -9,7 +9,7 @@ use crate::expression::{
 pub(super) use crate::render::MIN_OPACITY;
 use crate::render::line_segment::{self, PathPainter, ThinLayout};
 use crate::render::paint_extent::{LayerPaintSpec, PaintExtentKind};
-use crate::render::raster::{Rgba, Target};
+use crate::render::raster::Rgba;
 use crate::render::{BucketFeature, Ctx, EXTENT, color, dummy_tile, num, pattern};
 use crate::sprite::StyleImage;
 use crate::style::Layer;
@@ -20,7 +20,7 @@ pub(in crate::render) const PAINT_SPEC: LayerPaintSpec = LayerPaintSpec {
     kind: PaintExtentKind::Line,
     translate_prefix: "line",
     sort_key: Layout::LineSortKey,
-    size_paint_props: &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur],
+    size_paint_props: &STROKE_KEYS,
     size_layout_props: &[Layout::LineJoin, Layout::LineMiterLimit, Layout::LineRoundLimit],
     query_extra_paint_props: &[],
 };
@@ -30,10 +30,7 @@ pub(in crate::render) fn evaluate_pad_px(
     mut paint: impl FnMut(Paint) -> Value,
     mut layout: impl FnMut(Layout) -> Value,
 ) -> Option<f64> {
-    let width = num(&paint(Paint::LineWidth));
-    let gap = num(&paint(Paint::LineGapWidth));
-    let offset = num(&paint(Paint::LineOffset));
-    let blur = num(&paint(Paint::LineBlur));
+    let [width, gap, offset, blur] = STROKE_KEYS.map(|key| num(&paint(key)));
     let join = layout(Layout::LineJoin);
     let miter = num(&layout(Layout::LineMiterLimit));
     let round = num(&layout(Layout::LineRoundLimit));
@@ -128,9 +125,14 @@ pub(in crate::render) fn dash_is_round(layer: &Layer, ctx: &Ctx, f: Option<&Buck
         && ctx.layout(layer, Layout::LineCap, f, tile).as_str() == Some("round")
 }
 
+/// Shared order for the stroke shader, CPU paint scan and clip padding.
+pub(super) const STROKE_KEYS: [Paint; 4] = [Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur];
+
 /// The properties of a `LinePaint`, in the order of `Layer::line_plan`.
-pub(super) const PAINT_KEYS: [Paint; 6] =
-    [Paint::LineOpacity, Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur, Paint::LineColor];
+pub(super) const PAINT_KEYS: [Paint; 6] = {
+    let [width, gap, offset, blur] = STROKE_KEYS;
+    [Paint::LineOpacity, width, gap, offset, blur, Paint::LineColor]
+};
 
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -152,14 +154,12 @@ impl LinePaint {
         if opacity < MIN_OPACITY {
             return None;
         }
-        Some(Self {
-            opacity,
-            width: num(&p(Paint::LineWidth)),
-            gap: num(&p(Paint::LineGapWidth)),
-            offset: num(&p(Paint::LineOffset)),
-            blur: num(&p(Paint::LineBlur)),
-            c: color(&p(Paint::LineColor), opacity),
-        })
+        let [width, gap, offset, blur] = STROKE_KEYS.map(|key| num(&p(key)));
+        Some(Self { opacity, width, gap, offset, blur, c: color(&p(Paint::LineColor), opacity) })
+    }
+
+    pub(super) fn stroke(&self) -> [f64; 4] {
+        [self.width, self.gap, self.offset, self.blur]
     }
 }
 
@@ -189,11 +189,11 @@ pub(super) struct LineStyle<'a> {
 }
 
 impl<'a> LineStyle<'a> {
-    pub(super) fn new(layer: &'a Layer, ctx: &'a Ctx<'a>, target: &Target) -> Self {
+    pub(super) fn new(layer: &'a Layer, ctx: &'a Ctx<'a>, counting_fragments: bool) -> Self {
         // The overdraw inspector counts fragments without a gradient or pattern.
         let props = layer.paint_properties();
-        let has_gradient = !target.counting_fragments() && props.is_set(Paint::LineGradient);
-        let has_pattern = !target.counting_fragments() && props.is_set(Paint::LinePattern);
+        let has_gradient = !counting_fragments && props.is_set(Paint::LineGradient);
+        let has_pattern = !counting_fragments && props.is_set(Paint::LinePattern);
         let dpr = ctx.transform.pixel_ratio;
         let floor_zoom = ctx.transform.zoom.floor();
         let transitioning = ctx.has_paint_transition(layer.index);
@@ -205,7 +205,7 @@ impl<'a> LineStyle<'a> {
         let width = layer.paint(Paint::LineWidth);
         let const_floor_width = (!transitioning && width.is_feature_constant())
             .then(|| num(&ctx.eval_paint(layer, width, None, &dummy_tile(), floor_zoom)));
-        let can_thin = !target.counting_fragments() && !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
+        let can_thin = !counting_fragments && !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
         Self {
             layer,
             ctx,
@@ -218,9 +218,7 @@ impl<'a> LineStyle<'a> {
             transitioning,
             shared_paint: !transitioning && PAINT_KEYS.iter().all(|&key| layer.paint(key).is_feature_constant()),
             shared_dims: shared_line_dims(layer, ctx),
-            shared_layout: [Layout::LineJoin, Layout::LineCap, Layout::LineMiterLimit, Layout::LineRoundLimit]
-                .iter()
-                .all(|&key| layer.layout(key).is_feature_constant()),
+            shared_layout: super::Joints::is_shared(layer),
             shared_dash: layer.paint(Paint::LineDasharray).is_feature_constant(),
             const_floor_width,
             can_thin,

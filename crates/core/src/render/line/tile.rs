@@ -6,10 +6,7 @@ use super::style::{LinePaint, LineStyle, MIN_OPACITY};
 use super::tessellate::{MAX_OFFSET_MITER_LENGTH, P, walk_distances};
 use super::warped::{WarpedTile, edge_anchored_into};
 use super::{FeatureLines, LineBucket, LineGeom, TessellatedLines, bounds_i16_overlap};
-use crate::expression::{
-    Value,
-    style::{Layout, Paint},
-};
+use crate::expression::{Value, style::Layout};
 use crate::render::line_segment::{self, DashPaint, PathPainter, ThinLayout, TileAffine};
 use crate::render::raster::{Mask, Target};
 use crate::render::{
@@ -470,12 +467,12 @@ impl<'a> StrokeClip<'a> {
                     if join.as_str() == Some("miter") { limit.max(2.0) } else { limit.clamp(2.0, 4.0) }
                 },
             );
-        let keys = [Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur];
+        let keys = super::style::STROKE_KEYS;
         let constant = miter
             .filter(|_| !transitioning && keys.iter().all(|&k| layer.paint(k).is_feature_constant()))
             .and_then(|miter| {
                 let [w, g, o, b] = match tile.shared {
-                    Some(p) => [p.width, p.gap, p.offset, p.blur],
+                    Some(p) => p.stroke(),
                     None => keys.map(|k| num(&ctx.paint(layer, k, None, &tile.tf.tile))),
                 };
                 if ![w, g, o, b, miter].iter().all(|v| v.is_finite()) || w < 0.0 || g < 0.0 || b < 0.0 {

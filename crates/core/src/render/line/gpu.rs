@@ -36,7 +36,7 @@ impl LineTextures {
 pub(in crate::render) fn channels(layer: &Layer) -> &'static [Keys] {
     const LINE: &[Keys] = &[
         (Channel::Color, &[Paint::LineOpacity, Paint::LineColor]),
-        (Channel::Stroke, &[Paint::LineWidth, Paint::LineGapWidth, Paint::LineOffset, Paint::LineBlur]),
+        (Channel::Stroke, &super::style::STROKE_KEYS),
         (Channel::DashWidth, &[Paint::LineWidth]),
     ];
     const DASHES: &[Keys] = &[LINE[0], LINE[1], (Channel::Dash, &[Paint::LineWidth, Paint::LineDasharray])];
@@ -58,8 +58,9 @@ pub(in crate::render) fn channels(layer: &Layer) -> &'static [Keys] {
 }
 
 /// What the shader needs of `[width, gap, offset, blur]`.
-pub(crate) fn stroke([width, gap, offset, blur]: [f64; 4], pixel_ratio: f64) -> Shade {
-    let stroke = Stroke::new(&LinePaint { opacity: 1., width, gap, offset, blur, c: [0.; 4] }, pixel_ratio);
+pub(crate) fn stroke(values: [f64; 4], pixel_ratio: f64) -> Shade {
+    let [width, ..] = values;
+    let stroke = Stroke::new(values, pixel_ratio);
     // Without a width, both sides are in the same place, even with a gap.
     if width == 0. || !stroke.fits_f32() {
         return [0., 0., 0., stroke.offset as f32];
@@ -88,7 +89,7 @@ fn projected<S: Shapes>(
     clip: [usize; 4],
     out: &mut super::super::gpu::Projected,
 ) {
-    let style = LineStyle::new(layer, ctx, &Target::new(0, 0));
+    let style = LineStyle::new(layer, ctx, false);
     let mut dashes = Vec::new();
     let tile = LineTile::new(&style, tf, (clip, Some(tf.mask)), None, &mut dashes);
     let painter = StripPainter::new(&style, &tile, clip, ctx.tile_to_world(&tf.tile), None);
@@ -340,10 +341,10 @@ pub(crate) fn prepare<'a>(
     max_zooms: (u8, f64),
 ) -> Result<Vec<TileShapes>, Error> {
     let bucket = |tf: &TileFeatures| {
-        let bucket = cached_lines(layer, ctx, tf)
-            .unwrap_or_else(|| tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, false)));
+        let bucket = LineLookup::new(layer, ctx, tf)?.bucket(|| false)?;
+        // A query or a thin CPU stroke can leave raw geometry in the cache.
         bucket.ensure_tessellated(layer, ctx, &tf.tile);
-        Some(bucket).filter(|bucket| !bucket.is_empty())
+        (!bucket.is_empty()).then_some(bucket)
     };
     let LineTextures { pattern, gradient, dashed, per_feature_dashes } = LineTextures::new(layer);
     if !pattern && !gradient && !dashed {

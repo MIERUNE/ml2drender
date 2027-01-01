@@ -152,6 +152,15 @@ impl Mask {
         Some([left.max(x[0]), top.max(y[0]), right.min(x[1]), bottom.min(y[1])])
     }
 
+    /// A rectangular tile needs only a scissor. Other shapes still need a coverage test.
+    pub(crate) fn draw_clip(&self, clip: [usize; 4]) -> Option<([usize; 4], Option<&Self>)> {
+        let (bounds, mask) = match self.rectangle_clip(clip) {
+            Some(rect) => (rect, None),
+            None => (self.bounding_clip(clip), Some(self)),
+        };
+        (bounds[0] < bounds[2] && bounds[1] < bounds[3]).then_some((bounds, mask))
+    }
+
     /// Tight bounding rectangle `[left, top, right, bottom]` of covered pixels inside `clip`.
     /// Every covered pixel in `clip` lies within the returned box; non-rectangular masks still
     /// need per-row or per-pixel coverage checks.
@@ -606,6 +615,10 @@ mod tests {
         assert_eq!(masks[1].bounding_clip([0, 0, 64, 64]), [40, 30, 50, 31]);
         assert_eq!(masks[2].bounding_clip([0, 0, 64, 64]), [0, 0, 0, 0]);
 
+        let rect = Mask::from_quad(64, 64, [[4., 8.], [20., 8.], [20., 30.], [4., 30.]]);
+        assert!(matches!(rect.draw_clip([10, 0, 64, 25]), Some(([10, 8, 20, 25], None))));
+        assert!(rect.draw_clip([20, 0, 64, 64]).is_none());
+
         // Rotated quad uses Coverage::Rows and populates tight bounds matching covered pixels.
         let quad = Mask::from_quad(64, 64, [[20.0, 10.0], [45.0, 22.0], [33.0, 47.0], [8.0, 35.0]]);
         let bbox = quad.bounding_clip([0, 0, 64, 64]);
@@ -622,5 +635,9 @@ mod tests {
         }
         assert_eq!(bbox, [min_x, min_y, max_x, max_y]);
         assert_eq!(quad.bounding_clip([0, 0, 64, 5]), [0, 0, 0, 0]);
+        let (clip, mask) = quad.draw_clip([0, 0, 64, 64]).unwrap();
+        assert_eq!(clip, bbox);
+        assert!(std::ptr::eq(mask.unwrap(), &quad));
+        assert!(quad.draw_clip([0, 0, 64, 5]).is_none());
     }
 }

@@ -274,9 +274,13 @@ struct Joints(Value, Value, f64, f64);
 impl Joints {
     const KEYS: [Layout; 4] = [Layout::LineJoin, Layout::LineCap, Layout::LineMiterLimit, Layout::LineRoundLimit];
 
+    fn is_shared(layer: &Layer) -> bool {
+        Self::KEYS.iter().all(|&k| layer.layout(k).is_feature_constant())
+    }
+
     /// The joints of all features, if they have the same.
     fn shared(layer: &Layer, ctx: &Ctx, tile: &crate::tile::RenderTile) -> Option<Self> {
-        Self::KEYS.iter().all(|&k| layer.layout(k).is_feature_constant()).then(|| Self::new(layer, ctx, None, tile))
+        Self::is_shared(layer).then(|| Self::new(layer, ctx, None, tile))
     }
 
     fn new(layer: &Layer, ctx: &Ctx, f: Option<&BucketFeature>, tile: &crate::tile::RenderTile) -> Self {
@@ -302,6 +306,38 @@ fn cached_lines(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Rc<LineBu
     let key = BucketKey::in_tile(layer, ctx, &tf.tile);
     let bucket = tf.take_bucket::<LineBucket>(key)?.patched(layer, ctx, tf)?;
     Some(tf.return_bucket(key, bucket))
+}
+
+/// Check for empty tiles before paint and dash setup. On a miss the CPU can still
+/// skip a transparent layer or choose raw lines before starting a filter pass.
+struct LineLookup<'a> {
+    layer: &'a Layer,
+    ctx: &'a Ctx<'a>,
+    tf: &'a TileFeatures<'a>,
+    cached: Option<Rc<LineBucket>>,
+}
+
+impl<'a> LineLookup<'a> {
+    fn new(layer: &'a Layer, ctx: &'a Ctx<'a>, tf: &'a TileFeatures<'a>) -> Option<Self> {
+        let cached = cached_lines(layer, ctx, tf);
+        if cached.as_deref().is_some_and(LineBucket::is_empty) {
+            return None;
+        }
+        if cached.is_none() && ctx.known_empty(layer, tf.tile) {
+            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::empty(&tf.tile));
+            return None;
+        }
+        Some(Self { layer, ctx, tf, cached })
+    }
+
+    fn bucket(self, prefer_raw: impl FnOnce() -> bool) -> Option<Rc<LineBucket>> {
+        let Self { layer, ctx, tf, cached } = self;
+        if cached.is_some() {
+            return cached;
+        }
+        let bucket = tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, prefer_raw()));
+        (!bucket.is_empty()).then_some(bucket)
+    }
 }
 
 impl LineBucket {

@@ -75,23 +75,8 @@ pub(in crate::render) fn query(
         if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
             continue;
         }
-        let cached = cached_lines(layer, ctx, tf);
-        if cached.as_deref().is_some_and(LineBucket::is_empty) {
+        let Some(bucket) = LineLookup::new(layer, ctx, tf).and_then(|lookup| lookup.bucket(|| true)) else {
             continue;
-        }
-        if cached.is_none() && ctx.known_empty(layer, tf.tile) {
-            tf.store_geometry(layer, ctx, 0.0, false, LineBucket::empty(&tf.tile));
-            continue;
-        }
-        let bucket = match cached {
-            Some(bucket) => bucket,
-            None => {
-                let bucket = tf.store_geometry(layer, ctx, 0.0, false, LineBucket::new(layer, ctx, tf, true));
-                if bucket.is_empty() {
-                    continue;
-                }
-                bucket
-            }
         };
         let tr = ctx.translate(layer, "line", &tf.tile);
         bucket.capture(index, layer, ctx, tf, tr, shared_dims, subset);

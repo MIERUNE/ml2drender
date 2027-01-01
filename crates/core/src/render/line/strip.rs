@@ -113,17 +113,17 @@ pub(super) struct Stroke {
 }
 
 impl Stroke {
-    pub(super) fn new(paint: &LinePaint, dpr: f64) -> Self {
+    pub(super) fn new([width, gap, offset, blur]: [f64; 4], dpr: f64) -> Self {
         let aa = 1.0 / dpr / 2.0;
-        let gapwidth = paint.gap / 2.0;
-        let halfwidth = paint.width / 2.0;
+        let gapwidth = gap / 2.0;
+        let halfwidth = width / 2.0;
         Self {
-            offset: -paint.offset,
+            offset: -offset,
             outset: gapwidth
                 + halfwidth * if gapwidth > 0.0 { 2.0 } else { 1.0 }
                 + if halfwidth == 0.0 { 0.0 } else { aa },
             inset: gapwidth + if gapwidth > 0.0 { aa } else { 0.0 },
-            blur: paint.blur + 1.0 / dpr,
+            blur: blur + 1.0 / dpr,
         }
     }
 
@@ -509,7 +509,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     ) {
         let dpr = self.style.dpr;
         let Some(texture) = self.texture(f, paint.width, dash) else { return };
-        let stroke = Stroke::new(&paint, dpr);
+        let stroke = Stroke::new(paint.stroke(), dpr);
         if !stroke.fits_f32() {
             return;
         }
@@ -611,7 +611,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     ) -> Option<()> {
         let paint = self.style.paint(Some(f), &self.tile.tf.tile)?;
         let texture = self.texture(f, paint.width, dash)?;
-        let stroke = Stroke::new(&paint, self.style.dpr);
+        let stroke = Stroke::new(paint.stroke(), self.style.dpr);
         if !stroke.fits_f32() || paint.width <= 0. {
             return None;
         }
