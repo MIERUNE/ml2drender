@@ -353,6 +353,10 @@ impl Renderer {
         if let Some(reach) = &t.reach {
             return Some(reach.corners.iter().map(|&p| t.screen_to_world(p)).collect());
         }
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(draped) = &self.gpu.draped {
+            return Some(draped.corners());
+        }
         let (view, center) = self.tilted_view().filter(|(view, _)| view.margin == 0 && self.active_warp().is_some())?;
         let (sin, cos) = self.pitch.to_radians().sin_cos();
         let [w, h] = [view.width, view.height].map(f64::from);

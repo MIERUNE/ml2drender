@@ -3658,6 +3658,76 @@ fn software_terrain_labels_share_ridge_visibility_and_hits() {
 }
 
 #[test]
+fn software_terrain_has_the_marks_and_hits_of_the_gpu() {
+    let mut dots = circle();
+    dots["paint"]["circle-radius"] = json!(12);
+    let mut flat = dots.clone();
+    flat["id"] = json!("flat");
+    flat["paint"]["circle-pitch-alignment"] = json!("map");
+    let mut lying = labels().remove(1);
+    lying["id"] = json!("lying");
+    lying["layout"]["text-pitch-alignment"] = json!("map");
+    lying["layout"]["text-allow-overlap"] = json!(true);
+    let sets = [vec![dots.clone()], vec![labels().remove(1)], vec![flat, dots, lying, labels().remove(1)]];
+    for (layers, pitch) in sets.iter().flat_map(|layers| [0., 35., 60.].map(|pitch| (layers, pitch))) {
+        let hits = |r: &mut Renderer| {
+            let mut index = r.take_feature_index().unwrap();
+            r.settle_hits();
+            index.complete();
+            let at = |i: usize| [(i % 48) as f64 * 11., (i / 48) as f64 * 11.];
+            let hits = (0..48 * 48).map(|i| {
+                let [x, y] = at(i);
+                index.query_json(&json!({"bounds":[x,y,x,y]}).to_string()).unwrap()
+            });
+            hits.collect::<Vec<_>>()
+        };
+        let mut gpu = Ridge::new(layers, 2500.);
+        gpu.r.gpu_frame_at_pitch(pitch).unwrap();
+        let expected = hits(&mut gpu.r);
+        assert!(expected.iter().any(|hit| hit != "[]"), "pitch {pitch}, {layers:?}");
+        let mut cpu = Ridge::new(layers, 2500.).r;
+        cpu.prepare_perspective_at_pitch(pitch).unwrap();
+        let first = cpu.render_at_pitch(pitch).unwrap();
+        let found = hits(&mut cpu);
+        assert!(found == expected, "pitch {pitch}, {} layers", layers.len());
+        // The same camera uses the placement again. A new renderer has none.
+        assert!(cpu.render_at_pitch(pitch).unwrap() == first);
+        assert_eq!(hits(&mut cpu), found);
+        // Frames without the ground have none of it.
+        cpu.set_terrain([0.; 4], [0, 0], Vec::new()).unwrap();
+        cpu.set_gpu_pitch(0.);
+        let mut fresh = Ridge::new(layers, 2500.).r;
+        fresh.set_terrain([0.; 4], [0, 0], Vec::new()).unwrap();
+        assert!(cpu.render().unwrap() == fresh.render().unwrap(), "pitch {pitch}, {} layers", layers.len());
+    }
+}
+
+#[test]
+fn a_hill_hides_marks_in_software_pictures() {
+    let red = |r: &mut Renderer| {
+        r.prepare_perspective_at_pitch(60.).unwrap();
+        let px = r.render_at_pitch(60.).unwrap();
+        px.as_chunks::<4>().0.iter().filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count()
+    };
+    let mut layer = circle();
+    layer["paint"] = json!({"circle-color":"#f00","circle-radius":12});
+    for globe in [false, true] {
+        let scene = |height: f32| {
+            let mut r = Ridge::new(std::slice::from_ref(&layer), height).r;
+            if globe {
+                let features = [point(1, FRONT), point(2, BEHIND)];
+                let mut style: J = serde_json::from_str(&document(&features, std::slice::from_ref(&layer))).unwrap();
+                style["projection"] = json!({"type":"vertical-perspective"});
+                r.set_style(&style.to_string()).unwrap();
+            }
+            r
+        };
+        let (level, hills) = (red(&mut scene(0.)), red(&mut scene(2500.)));
+        assert!(hills > 0 && hills * 4 < level * 3, "{hills} of {level}, globe: {globe}");
+    }
+}
+
+#[test]
 fn marks_that_lie_on_terrain_are_in_the_picture_of_the_ground() {
     let mut flat = circle();
     flat["paint"]["circle-pitch-alignment"] = json!("map");
@@ -3887,6 +3957,7 @@ fn software_perspective_shares_mesh_hits_and_restores_flat_frames() {
     r.set_terrain([-0.02, -0.02, 0.1, 0.1], [2, 2], vec![2000., 0., 0., 500.]).unwrap();
     assert!(r.render_at_pitch(45.).unwrap() != tilted);
     r.set_terrain([0.; 4], [0, 0], vec![]).unwrap();
+    r.set_gpu_pitch(0.);
     assert!(r.render().unwrap() == flat);
     assert!(r.render_at_pitch(f64::NAN).is_err());
 }
@@ -4104,6 +4175,38 @@ fn software_perspective_uses_shared_patterned_buildings_and_restores_pitch() {
     r.prepare_perspective_at_pitch(55.).unwrap();
     assert_eq!(r.screen_camera().unwrap().pitch, 55.);
     assert!(r.render_at_pitch(55.).unwrap() == pixels);
+}
+
+#[test]
+fn software_terrain_shows_the_map_as_far_as_the_ground() {
+    let layers = [
+        json!({"id":"all","type":"background","paint":{"background-color":"blue"}}),
+        json!({"id":"area","source":"s","type":"fill","paint":{"fill-color":"red"}}),
+        json!({"id":"edge","source":"s","type":"line","paint":{"line-color":"white","line-width":3}}),
+    ];
+    let features = [regular(1, [0.044, 0.064], 0.02, 40), regular(2, [0.044, 0.15], 0.03, 5)];
+    let mut r = renderer(&features, &layers, view());
+    let bounds = [-3., -3., 3., 3.];
+    for (pitch, bearing) in [(30., 0.), (60., 25.)] {
+        r.set_view(View { bearing, ..view() });
+        r.set_terrain([0.; 4], [0, 0], vec![]).unwrap();
+        let level = r.render_at_pitch(pitch).unwrap();
+        // The same picture, whether it is drawn or laid on level ground at any height.
+        r.set_terrain(bounds, [2, 2], vec![700.; 4]).unwrap();
+        let laid = r.render_at_pitch(pitch).unwrap();
+        let off = level.iter().zip(&laid).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(off <= Some(1), "{pitch} {off:?}");
+        // Hills and valleys show what is outside the level view, not the color of ground without a map.
+        let n = 97;
+        let wave = |i: usize| (i as f32 * 2.1).sin();
+        let hills = (0..n * n).map(|i| 1500. * wave(i % n) * wave(i / n)).collect();
+        r.set_terrain([-0.5, -0.5, 0.6, 0.6], [n, n], hills).unwrap();
+        let hilly = r.render_at_pitch(pitch).unwrap();
+        assert!(hilly != laid);
+        let bare = hilly.as_chunks::<4>().0.iter().filter(|p| **p == [202, 219, 184, 255]).count();
+        assert_eq!(bare, 0, "{pitch}");
+        assert!(r.render_at_pitch(pitch).unwrap() == hilly);
+    }
 }
 
 #[test]

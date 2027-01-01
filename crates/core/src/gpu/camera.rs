@@ -345,9 +345,32 @@ pub(crate) struct Drape {
     margin: [f64; 2],
     /// Explicit CRS pictures already include the perspective of the flat plane.
     pub(super) projected: bool,
+    /// The same for a picture of the CPU, which has so many more pixels than the view on the left, at the top, on the
+    /// right and at the bottom.
+    more: [f64; 4],
 }
 
 impl Drape {
+    /// For a picture of the flat map that is already tilted.
+    pub(super) fn of_tilted(self, more: [f64; 4]) -> Self {
+        Self { margin: [0.; 2], projected: true, more, ..self }
+    }
+
+    /// `map_point` for the pixels of a row, whose place is a quotient of two sums that are linear in the inverse of the
+    /// distance.
+    pub(super) fn row(self, center: [f64; 2], y: f64) -> super::software::Row {
+        let [sin, cos, focal, _] = self.parameters;
+        let v = (y - center[1]) / focal;
+        let (below, scale) =
+            if self.projected { ([sin * sin - v * sin * cos, cos * cos], focal * cos) } else { ([0., 1.], focal) };
+        super::software::Row {
+            middle: center[0],
+            center: [0, 1].map(|i| center[i] + self.margin[i] + self.more[i]),
+            below,
+            above: [(v * cos - sin) * scale, sin * scale],
+        }
+    }
+
     pub(crate) fn map_point(self, center: [f64; 2], screen: [f64; 2], depth: f64) -> Option<[f64; 2]> {
         let [sin, cos, focal, near] = self.parameters;
         let w = near / (1. - depth);
@@ -355,11 +378,14 @@ impl Drape {
         let v = (screen[1] - center[1]) * (w / focal) * cos + (focal - w) * sin + center[1];
         // A PROJJSON ground picture already includes the camera pitch. Match DRAPE in executor.ts.
         let p = if self.projected {
-            crate::query::Plane { center, focal, pitch: [sin, cos], roll: [0., 1.] }.project([u, v])
+            let plane = crate::query::Plane { center, focal, pitch: [sin, cos], roll: [0., 1.] };
+            let [x, y] = plane.project([u, v]);
+            [x + self.more[0], y + self.more[1]]
         } else {
             [u + self.margin[0], v + self.margin[1]]
         };
-        (0..2).all(|i| (0.0..(center[i] + self.margin[i]) * 2.).contains(&p[i])).then_some(p)
+        let size = |i: usize| (center[i] + self.margin[i]) * 2. + self.more[i] + self.more[i + 2];
+        (0..2).all(|i| (0.0..size(i)).contains(&p[i])).then_some(p)
     }
 }
 
@@ -411,6 +437,9 @@ impl GroundChange<'_> {
 }
 
 impl<'a> Camera<'a> {
+    /// The distance of the near plane, in focal lengths.
+    pub(super) const NEAR: f64 = 0.01;
+
     pub(super) fn new(t: &'a Transform, pitch: f64, grid: Option<&'a HeightField>, tiled: bool) -> Self {
         let (sin, cos) = pitch.to_radians().sin_cos();
         let (focus, scale) = if let Some(warp) = t.warp().filter(|_| !tiled) {
@@ -634,6 +663,7 @@ impl<'a> Camera<'a> {
             parameters: [self.sin, self.cos, self.focal, self.focal * 0.01],
             margin: self.t.ground_margin(),
             projected: self.t.warp().is_some_and(|w| !w.is_globe()),
+            more: [0.; 4],
         }
     }
 

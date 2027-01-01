@@ -49,7 +49,7 @@ pub(crate) fn draw(
             };
             let shifted = [w[0] + tr[0], w[1] + tr[1]];
             let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen(shifted) };
-            if !c[0].is_finite() {
+            if !c[0].is_finite() || globe.as_ref().is_some_and(|globe| globe.hides(shifted)) {
                 continue;
             }
             let shade_at = |len2: f32| {

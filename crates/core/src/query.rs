@@ -444,6 +444,12 @@ impl FeatureIndex {
         }
     }
 
+    /// By the position of each layer in the style.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn sort_layers(&mut self, order: &HashMap<&str, usize>) {
+        self.layers.sort_by_key(|layer| order.get(layer.info.id.as_str()));
+    }
+
     pub(crate) fn begin_delta_layer(
         &mut self,
         layer: &Layer,
