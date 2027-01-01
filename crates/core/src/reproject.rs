@@ -314,6 +314,12 @@ impl Warp {
         self.proj.globe_safe_radius_sq(max_world_dist)
     }
 
+    /// Mercator `y` range `[min_y, max_y]` (world = 1) outside which every point is behind a pure
+    /// globe's horizon at all longitudes. `None` except on a pure globe.
+    pub(crate) fn globe_visible_y_range(&self) -> Option<[f64; 2]> {
+        self.proj.globe_visible_y_range()
+    }
+
     /// Whether the view may show part of the Mercator `tile` ([x0, y0, x1, y1], world = 1), with `pad`
     /// more device pixels around it. Only tells for a pure globe.
     pub(crate) fn globe_shows(&self, tile: [f64; 4], pad: f64) -> bool {

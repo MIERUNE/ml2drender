@@ -1,6 +1,6 @@
 //! Scene light and a ground-space mesh for cast shadows and contact darkening.
 use super::{Ctx, Vertex, ex};
-use crate::render::light::SceneLight;
+use crate::render::light::{SceneLight, SunDirection};
 use ex::style::{Light, RootProperties};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -9,7 +9,6 @@ pub(crate) struct ExtrusionLight {
     intensity: f32,
     pub(crate) explicit_ambient: bool,
     direction: Vertex,
-    shadow_xy: [f64; 2],
     ambient: Vertex,
     direct: Vertex,
     pub(crate) shadow: f64,
@@ -20,9 +19,8 @@ impl ExtrusionLight {
         let parsed = SceneLight::eval(light, ctx);
         // Normals and shadow offsets share the same north-up coordinates.
         // The executor turns the whole mask with the map.
-        let (sa, ca) = parsed.map_azimuth_rad(ctx).sin_cos();
-        let (sp, cp) = parsed.polar_deg.clamp(0., 88.).to_radians().sin_cos();
-        let direction = [sa * sp, -ca * sp, cp];
+        let direction =
+            SunDirection::new(parsed.map_azimuth_rad(ctx), parsed.polar_deg.clamp(0., 88.).to_radians()).vector(1.);
         let intensity = f64::from(parsed.intensity);
         let ambient = parsed.ambient();
         let color = parsed.color.map(f64::from);
@@ -32,10 +30,9 @@ impl ExtrusionLight {
             intensity: parsed.intensity,
             explicit_ambient: ambient.is_some(),
             direction,
-            shadow_xy: [sa * sp, -ca * sp],
             ambient: ambient.map_or_else(|| color.map(|c| c * (1. - intensity)), |a| a.map(f64::from)),
             direct: color,
-            shadow: if cp > 1e-5 && intensity * parsed.radius > 0. { shadow } else { 0. },
+            shadow: if direction[2] > 1e-5 && intensity * parsed.radius > 0. { shadow } else { 0. },
         }
     }
 
@@ -64,7 +61,12 @@ impl ExtrusionLight {
 
     /// Where a point casts its shadow, for each unit of its height.
     pub(crate) fn sun(&self) -> [f64; 2] {
-        if self.shadow > 0. { self.shadow_xy.map(|v| -v / self.direction[2]) } else { [0.; 2] }
+        if self.shadow > 0. {
+            let [x, y, z] = self.direction;
+            [-x / z, -y / z]
+        } else {
+            [0.; 2]
+        }
     }
 }
 

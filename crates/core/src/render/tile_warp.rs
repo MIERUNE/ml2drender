@@ -322,7 +322,7 @@ pub(super) fn bent(
     min: f64,
 ) -> bool {
     let len2 = (sb[0] - sa[0]).powi(2) + (sb[1] - sa[1]).powi(2);
-    if len2 < min * min {
+    if !(len2 >= min * min) {
         return false;
     }
     let m = to_screen([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
@@ -783,5 +783,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bent_skips_midpoint_projection_for_non_finite_endpoints() {
+        let calls = std::cell::Cell::new(0usize);
+        let to_screen = |p: [f64; 2]| {
+            calls.set(calls.get() + 1);
+            p
+        };
+        assert!(!bent(to_screen, [0.0, 0.0], [100.0, 0.0], [f64::NAN; 2], [f64::NAN; 2], BENT_MIN));
+        assert!(!bent(to_screen, [0.0, 0.0], [100.0, 0.0], [0.0, 0.0], [f64::NAN; 2], BENT_MIN));
+        assert!(!bent(to_screen, [0.0, 0.0], [100.0, 0.0], [f64::NAN; 2], [100.0, 0.0], BENT_MIN));
+        assert_eq!(calls.get(), 0);
     }
 }

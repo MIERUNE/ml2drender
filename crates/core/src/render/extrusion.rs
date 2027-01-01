@@ -7,7 +7,7 @@
 //! and composites once with `fill-extrusion-opacity`.
 
 use super::fill::{Building, Buildings, RoofShape};
-use super::light::SceneLight;
+use super::light::{Occlusion, SceneLight, SunDirection};
 use super::{Ctx, Layer, Target, TileFeatures, num, raster};
 use crate::expression::style::{Light, Paint, RootProperties};
 use crate::tile::mercator_lat;
@@ -59,12 +59,10 @@ impl LightParams {
         let intensity = parsed.intensity;
         let shadow_intensity = parsed.shadow_intensity;
 
-        // In MapLibre Style Spec, azimuth 0° is top of viewport (or due north when anchor == "map"),
-        // proceeding clockwise. Screen Y points down, so azimuth 0° corresponds to (0, -1).
-        let alpha = parsed.screen_azimuth_rad(ctx);
+        // Bound the horizontal extent of CPU shadow sweeps near the horizon.
         let polar = parsed.polar_deg.clamp(0.0, 88.0).to_radians();
-        let (sa, ca) = alpha.sin_cos();
-        let (sp, cp) = polar.sin_cos();
+        let sun = SunDirection::new(parsed.screen_azimuth_rad(ctx), polar);
+        let dir = sun.vector(radius);
 
         let explicit_ambient = parsed.ambient();
 
@@ -72,7 +70,7 @@ impl LightParams {
         // sunlight (occluded by directional shadow):
         //   factor[c] = (amb[c] * ao + dir[c] * (1 - shadow * shadow_intensity)) / (amb[c] + dir[c])
         // Avoids darkening sunlit direct light with AO or double-multiplying AO over shadows.
-        let direct_scalar = intensity * (radius * cp).clamp(0.0, 1.0) as f32;
+        let direct_scalar = intensity * dir[2].clamp(0.0, 1.0) as f32;
         let implicit_amb_i = 1.0 - intensity;
         let mut ground_amb_share = [0.0f32; 3];
         let mut ground_dir_share = [0.0f32; 3];
@@ -93,8 +91,8 @@ impl LightParams {
         let white_light = explicit_ambient.is_none() && color == [1.0, 1.0, 1.0];
 
         Self {
-            dir: [(radius * sa * sp) as f32, (-radius * ca * sp) as f32, (radius * cp) as f32],
-            shadow_xy: [-sa, ca],
+            dir: dir.map(|v| v as f32),
+            shadow_xy: sun.towards.map(|v| -v),
             azimuth_deg: parsed.azimuth_deg + if parsed.anchor_map { 0. } else { ctx.transform.bearing_deg },
             tan_polar: polar.tan(),
             color,
@@ -758,9 +756,9 @@ pub fn draw_fill_extrusion(
     if opacity <= 0.0 {
         return;
     }
-    let ao_intensity = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionGroundIntensity, None, &dummy))
-        .clamp(0.0, 1.0) as f32;
-    let ao_radius_m = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionGroundRadius, None, &dummy)).max(0.0);
+    let ground = Occlusion::ground(layer, ctx);
+    let ao_intensity = ground.intensity as f32;
+    let ao_radius_m = ground.radius;
 
     let light = LightParams::eval(ctx.light, ctx);
     let m_per_px = meters_per_pixel(ctx);
@@ -2533,6 +2531,12 @@ fn eval_pitched_roof(
     let du = rx * frame.u[0] + ry * frame.u[1];
     let dv = rx * frame.v[0] + ry * frame.v[1];
 
+    // The height at `t` from the ridge to the eaves, and how much steeper it is than a single pitch.
+    let pitched = |t: f64, two: bool| {
+        let (h, steeper) = if two { RoofShape::two_pitches(t) } else { (1.0 - f64::from(t as f32), 1.0) };
+        (eaves + rise * h as f32, steeper as f32)
+    };
+
     match shape {
         RoofShape::Skillion => {
             // Linearly descends along +u from -half_u (height) to +half_u (eaves).
@@ -2542,13 +2546,11 @@ fn eval_pitched_roof(
             let n = normalize3([frame.u[0] as f32 * slope, frame.u[1] as f32 * slope, 1.0]);
             (z, n)
         }
-        // Orthographic shading approximates the extra changes in pitch.
         RoofShape::Gabled | RoofShape::Gambrel => {
             // Ridge runs along `v` at `du = 0`; descends symmetrically along `+/- u`.
-            let t = (du.abs() / frame.half_u).clamp(0.0, 1.0) as f32;
-            let z = eaves + rise * (1.0 - t);
+            let (z, steeper) = pitched((du.abs() / frame.half_u).clamp(0.0, 1.0), shape == RoofShape::Gambrel);
             let sign = if du >= 0.0 { 1.0f32 } else { -1.0 };
-            let slope = rise / (frame.half_u * m_per_px) as f32;
+            let slope = steeper * rise / (frame.half_u * m_per_px) as f32;
             let n = normalize3([frame.u[0] as f32 * sign * slope, frame.u[1] as f32 * sign * slope, 1.0]);
             (z, n)
         }
@@ -2579,12 +2581,13 @@ fn eval_pitched_roof(
                 (du, frame.half_u, dv, frame.half_v, frame.u, frame.v)
             };
             let ridge_half = (long_h - short_h).max(0.0);
-            let end_dist = (long_d.abs() - ridge_half).max(0.0);
+            // The hips of a half-hipped roof start lower, so its end walls reach above the eaves.
+            let lower = if shape == RoofShape::HalfHipped { RoofShape::HALF_HIP * short_h } else { 0.0 };
+            let end_dist = (long_d.abs() - ridge_half - lower).max(0.0);
             let side_dist = short_d.abs();
             let d = end_dist.max(side_dist);
-            let t = (d / short_h).clamp(0.0, 1.0) as f32;
-            let z = eaves + rise * (1.0 - t);
-            let slope = rise / (short_h * m_per_px) as f32;
+            let (z, steeper) = pitched((d / short_h).clamp(0.0, 1.0), shape == RoofShape::Mansard);
+            let slope = steeper * rise / (short_h * m_per_px) as f32;
             let (axis, sign) = if end_dist > side_dist {
                 (long_axis, if long_d >= 0.0 { 1.0f32 } else { -1.0 })
             } else {
@@ -6296,6 +6299,17 @@ mod tests {
                     (60..140).map(|y| &picture[(y * 200 + x) * 4..][..4]).collect();
                 assert_eq!(shades.len(), 1, "column {x}, tiled {tiled}");
             }
+        }
+    }
+
+    #[test]
+    fn roofs_change_pitch_where_their_shape_does() {
+        let ring = [[-20., -40.], [20., -40.], [20., 40.], [-20., 40.]];
+        let frame = RoofFrame::compute(&ring, None);
+        for (shape, p, expected) in crate::render::fill::ROOF_HEIGHTS {
+            let roof = perspective::Roof { shape, frame, radial: None, eaves: 5., rise: 10., m_per_px: 1. };
+            let height = (f64::from(roof.at(p).0) - 5.) / 10.;
+            assert!((height - expected).abs() < 1e-5, "{shape:?} at {p:?}: {height}");
         }
     }
 

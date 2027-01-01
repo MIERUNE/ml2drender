@@ -63,8 +63,8 @@ interface Header {
     color?: [number, number, number, number]; picture?: Picture;
     /** What puts the tile on a globe, and one if this draws all of a sphere. */
     globe?: number[] | null; disk?: number;
-    /** Of buildings on a globe: the ambient light and one if the style has none of its own, the light that comes from a direction, and that direction in the frame of the tile and on the flat map. */
-    globeLight?: { ambient: number[]; direct: number[]; onGlobe: number[]; onMap: number[] };
+    /** Of buildings on a globe: the ambient light and intensity, the light that comes from a direction, and that direction in the frame of the tile and on the flat map. */
+    globeLight?: { explicitAmbient: boolean; ambient: number[]; direct: number[]; onGlobe: number[]; onMap: number[] };
     /** The atmosphere, whose sun and strength are in `toScreen`: the distance of the camera from the center of the globe, and its focal length. */
     air?: [number, number]; tilt?: number[];
     /** Whether the circles lie on the ground of the globe, and whether they shrink with the distance. */
@@ -632,11 +632,12 @@ fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(x
 }
 `;
 
-// GlobeCamera::raise and ExtrusionLight::factor, so that neither the camera nor the light changes a vertex.
+// GlobeCamera::raise and ExtrusionLight::uniforms, so that neither the camera nor the light changes a vertex.
 const GLOBE_BUILDING = `${PLACE}
 struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f,
   /** How far the point is below the plane through the horizon, its height, and how far it is beyond the end of the flat map. */
-  @location(1) hidden: vec3f }
+  @location(1) normal: vec3f, @location(2) sun: vec3f, @location(3) shade: vec2f,
+  @location(4) hidden: vec3f }
 @vertex fn vs(@location(0) p: vec3f, @location(1) color: vec4f, @location(2) normal: vec4f, @location(3) shade: vec4f) -> Out {
   let g = view.globe;
   let height = p.z / 6371008.8;
@@ -650,15 +651,9 @@ struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f,
   let n = normal.xyz;
   let east = normalize(vec3f(v.z, 0, -v.x));
   let south = vec3f(-east.z * v.y, east.z * v.x - east.x * v.z, east.x * v.y);
-  let turned = dot(east * n.x + south * n.y + v * n.z, view.offset.xyz);
-  let toLight = max(mix(dot(n, vec3f(view.offset.w, view.color.w, view.along)), turned, g[4].w), 0);
-  let base = color.rgb / max(color.a, 1e-6);
-  let luminance = dot(base, vec3f(0.2126, 0.7152, 0.0722));
-  let intensity = view.dash.w;
-  let direct = (max(1. - luminance + intensity, 1.) - (1. - intensity)) * min(toLight, 1.);
-  let light = (1 - shade.y) * view.dash.rgb + view.color.rgb * direct;
-  let lit = clamp((base + vec3f(0.03)) * light * shade.x, vec3f(0.), vec3f(1.));
-  return Out(vec4f(xyw.xy, xyw.z - 0.01, xyw.z), vec4f(lit * color.a, color.a),
+  let local = vec3f(dot(east, view.offset.xyz), dot(south, view.offset.xyz), dot(v, view.offset.xyz));
+  let sun = mix(vec3f(view.offset.w, view.color.w, view.along), local, g[4].w);
+  return Out(vec4f(xyw.xy, xyw.z - 0.01, xyw.z), color, n, sun, shade.xy,
     vec3f(-2 * dot(g[2], round), height, (g[7].x - p.x) * g[7].y));
 }
 @fragment fn fs(in: Out) -> @location(0) vec4f {
@@ -666,7 +661,16 @@ struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f,
   let far = 1 + g[8].z * (g[8].z + 2 * g[8].x) + g[8].w * (2 + 2 * g[8].z * g[8].x + g[8].w);
   let below = max(in.hidden.x, 0);
   if (in.hidden.z > 0 || (g[4].w > 0.2 && below * below * far > in.hidden.y * (2 + in.hidden.y) * (far - 1))) { discard; }
-  return in.color;
+  // Normalize after interpolation, as on a flat map, especially on curved roofs.
+  let facing = clamp(dot(normalize(in.normal), in.sun), 0., 1.);
+  let base = in.color.rgb / max(in.color.a, 1e-6);
+  let luminance = dot(base, vec3f(0.2126, 0.7152, 0.0722));
+  let intensity = view.dash.w;
+  let direct = (max(1. - luminance + intensity, 1.) - (1. - intensity)) * facing;
+  let light = (1 - in.shade.y) * view.dash.rgb + view.color.rgb * direct;
+  let minimum = select(0.3 * (vec3f(1.) - view.color.rgb), vec3f(0.), view.ratio > 0.);
+  let lit = clamp((base + vec3f(0.03)) * light * in.shade.x, minimum, vec3f(1.));
+  return vec4f(lit * in.color.a, in.color.a);
 }
 `;
 
@@ -1615,7 +1619,7 @@ export class Executor {
         ...(perspective ?? (rotation && [...this.#turnedWithin(rotation, region, width, height), ...(tilt ?? [])]) ?? (grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
           : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
           : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
-          : globeLight ? [...globeLight.ambient, pixelRatio]
+          : globeLight ? [...globeLight.ambient, +globeLight.explicitAmbient]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [...(spanShift?.map((d, k) => d - (k ? region.y : region.x)) ?? onGround ?? [intensity ?? 0, 0]), 0, 0, pixelRatio]))], i * 64);
     });

@@ -46,7 +46,7 @@ use azimuthal::{Aeqd, Laea, Ortho, Stere, Sterea};
 use conic::{Aea, Eqdc, Krovak, Lcc, Poly};
 use cylindrical::{Cass, Cea, Eqc, Merc, Mill, Omerc};
 use ellipsoid::{Ellipsoid, Meridian, hypot_fast};
-use grids::ColUrban;
+use grids::{ColUrban, Guam};
 use perspective::{Geos, Perspective};
 use projjson::proj_string;
 use serde_json::Value as J;
@@ -155,6 +155,7 @@ enum Method {
     Omerc(Omerc),
     Eqc(Eqc),
     Aeqd(Box<Aeqd>),
+    Guam(Guam),
     Ortho(Ortho),
     Oval(Oval, f64),
     Eckert(Eckert, f64),
@@ -240,7 +241,18 @@ impl Projection {
         let method = match get("proj").unwrap_or("") {
             "longlat" => Method::LongLat,
             "tmerc" => Method::Tmerc(Tmerc::new(el, lat_0, k_0)),
-            "merc" => Method::Merc(Merc::new(el, num("lat_ts")?, k_0)),
+            "merc" => {
+                let lat_ts = num("lat_ts")?;
+                let m = Merc::new(el, lat_ts, k_0);
+                if get("variant_c").is_some() {
+                    // Variant C uses B's scale but specifies northing at the false origin.
+                    if !lat_ts.is_some_and(|t| t.abs() < 90. && lat_0.abs() < 90.) {
+                        return Err(unsupported("invalid Mercator (variant C) standard parallel or false origin"));
+                    }
+                    p.origin[1] -= m.forward(0., lat_0.to_radians())[1];
+                }
+                Method::Merc(m)
+            }
             // Web Mercator: spherical formulas with the ellipsoid's semi-major axis.
             "webmerc" => Method::Merc(Merc::new(Ellipsoid::new(a, 0.0), None, 1.0)),
             "lcc" => {
@@ -297,6 +309,7 @@ impl Projection {
                 Method::Omerc(o)
             }
             "eqc" => Method::Eqc(Eqc::new(el, num("lat_ts")?.unwrap_or(0.0), lat_0)?),
+            "aeqd" if get("guam").is_some() => Method::Guam(Guam::new(el, lat_0)),
             "aeqd" => Method::Aeqd(Box::new(Aeqd::new(el, lat_0))),
             "ortho" => Method::Ortho(Ortho::new(el, lat_0)),
             "hammer" => {
@@ -461,6 +474,7 @@ impl Projection {
             Method::Omerc(m) => m.forward(lam, phi),
             Method::Eqc(m) => m.forward(lam, phi),
             Method::Aeqd(m) => m.forward(lam, phi),
+            Method::Guam(m) => m.forward(lam, phi),
             Method::Ortho(m) => m.forward(lam, phi),
             Method::Oval(m, a) => m.forward(*a, lam, phi),
             Method::Eckert(m, a) => m.forward(*a, lam, phi),
@@ -548,7 +562,7 @@ impl Projection {
         let xy = self.p.local(xy);
         let [lam, phi] = match &self.method {
             Method::LongLat => unreachable!(),
-            Method::Tmerc(t) => t.inverse(xy),
+            Method::Tmerc(t) => t.inverse(xy, false),
             Method::Merc(m) => m.inverse(xy),
             Method::Lcc(l) => l.inverse(xy),
             Method::Stere(s) => s.inverse(xy),
@@ -560,6 +574,7 @@ impl Projection {
             Method::Omerc(m) => m.inverse(xy),
             Method::Eqc(m) => m.inverse(xy),
             Method::Aeqd(m) => m.inverse(xy),
+            Method::Guam(m) => m.inverse(xy),
             Method::Ortho(m) => m.inverse(xy),
             Method::Oval(m, a) => m.inverse(*a, xy),
             Method::Eckert(m, a) => m.inverse(*a, xy),
@@ -584,6 +599,7 @@ impl Projection {
     #[doc(hidden)]
     pub fn inverse_approx(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
         match &self.method {
+            Method::Tmerc(t) => self.degrees(t.inverse(self.p.local(xy), true)),
             Method::Aeqd(m) => self.degrees(m.inverse_approx(self.p.local(xy))),
             _ => self.inverse(xy),
         }
@@ -593,6 +609,7 @@ impl Projection {
     #[doc(hidden)]
     pub fn has_inverse(&self, xy: [f64; 2]) -> bool {
         match &self.method {
+            Method::Tmerc(t) => self.p.lon_0.is_finite() && t.contains(self.p.local(xy)),
             Method::Aeqd(m) => m.contains(self.p.local(xy)),
             _ => self.inverse(xy).is_some(),
         }

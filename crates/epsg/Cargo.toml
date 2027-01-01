@@ -1,0 +1,18 @@
+[package]
+name = "ml2d-epsg"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Offline PROJJSON definitions for selected EPSG codes"
+
+[build-dependencies]
+serde_json.workspace = true
+
+[dev-dependencies]
+ml2d-projection = { path = "../projection" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

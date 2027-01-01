@@ -1,0 +1,18 @@
+{
+  "name": "@ml2drender/epsg",
+  "version": "1.1.1",
+  "description": "Offline EPSG definitions for ml2drender projected maps",
+  "license": "BSD-3-Clause",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./index.js" }
+  },
+  "files": ["index.js", "index.d.ts", "dist/catalog.js"],
+  "scripts": {
+    "generate": "node generate.js",
+    "build": "node build.js",
+    "prepack": "node build.js",
+    "test": "node build.js && node --test tests/*.test.js"
+  }
+}

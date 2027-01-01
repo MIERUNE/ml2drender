@@ -50,6 +50,89 @@ fn close(a: [f64; 2], b: [f64; 2], tol: f64) -> bool {
 }
 
 #[test]
+fn mercator_variant_c_uses_the_false_origin_for_northing() {
+    let params = [
+        ("Latitude of 1st standard parallel", -35.),
+        ("Latitude of false origin", -30.),
+        ("Longitude of false origin", 110.),
+        ("Easting at false origin", 300000.),
+        ("Northing at false origin", 500000.),
+    ];
+    let crs = projected("Mercator (variant C)", WGS84, &params);
+    let p = Projection::parse(&crs).unwrap();
+    // PROJ 9.9 merc with lat_ts=-35, lon_0=110, x_0=300000 and
+    // y_0=500000 minus the unshifted northing at -30° (-2855588.5919311503 m).
+    for (ll, xy) in [
+        ([110., -30.], [300000., 500000.]),
+        ([115., -15.], [756440.8482308972, 1979414.3561705933]),
+        ([90., 0.], [-1525763.3929235917, 3355588.5919311503]),
+    ] {
+        assert!(close(p.forward(ll[0], ll[1]), xy, 1e-6));
+        assert!(close(p.inverse(xy).unwrap(), ll, 1e-10));
+    }
+
+    // Identify the method and parameters by EPSG code. The offset is in metres
+    // even when coordinates on the axes are expressed in kilometres.
+    let mut coded: J = crs.parse().unwrap();
+    coded["conversion"]["method"] = serde_json::json!({"id":{"authority":"EPSG","code":1044}});
+    for (i, code) in [8823, 8821, 8822, 8826, 8827].into_iter().enumerate() {
+        let param = &mut coded["conversion"]["parameters"][i];
+        param["name"] = J::Null;
+        param["id"] = serde_json::json!({"authority":"EPSG","code":code});
+    }
+    let axis = serde_json::json!({"unit":{"type":"LinearUnit","name":"kilometre","conversion_factor":1000}});
+    coded["coordinate_system"] = serde_json::json!({"axis":[axis,axis]});
+    let p = Projection::parse(&coded.to_string()).unwrap();
+    assert!(close(p.forward(110., -30.), [300., 500.], 1e-9));
+    assert!(close(p.inverse([300., 500.]).unwrap(), [110., -30.], 1e-10));
+
+    for i in [0, 1] {
+        let mut invalid = params;
+        invalid[i].1 = 90.;
+        assert!(Projection::parse(&projected("Mercator (variant C)", WGS84, &invalid)).is_err());
+    }
+    assert!(Projection::parse(&projected("Mercator (variant C)", WGS84, &params[1..])).is_err());
+}
+
+#[test]
+fn transverse_mercator_drawing_inverse_tracks_the_exact_inverse() {
+    // UTM, Japan plane rectangular IX, a sphere and a more eccentric ellipsoid.
+    for spec in [
+        "+a=6378137 +rf=298.257223563 +lon_0=141 +k_0=0.9996 +x_0=500000 +y_0=10000000",
+        "+a=6378137 +rf=298.257222101 +lon_0=139.833333333333 +lat_0=36 +k_0=0.9999",
+        "+R=6371000 +lon_0=180 +to_meter=0.3048",
+        "+a=6378137 +rf=200 +lon_0=-123",
+    ] {
+        let p = Projection::from_proj_string(&format!("+proj=tmerc {spec}")).unwrap();
+        let check = |xy| {
+            let (exact, drawing) = (p.inverse(xy), p.inverse_approx(xy));
+            assert_eq!(p.has_inverse(xy), exact.is_some(), "{spec} {xy:?}");
+            assert_eq!(drawing.is_some(), exact.is_some(), "{spec} {xy:?}");
+            if let (Some(a), Some(b)) = (exact, drawing) {
+                assert_eq!(a[0], b[0]);
+                // Less than 0.1 mm on Earth, including near the edge of the domain.
+                assert!((a[1] - b[1]).abs() < 8e-10, "{spec} {xy:?} {a:?} {b:?}");
+                if spec.contains("+rf=200") {
+                    assert_eq!(a, b);
+                }
+            }
+        };
+        for i in -34..=34 {
+            for j in -22..=22 {
+                check(p.p.out([i as f64 * 500000., j as f64 * 500000.]));
+            }
+        }
+        for lat in [-90., -89.999999, 0., 89.999999, 90.] {
+            let pole = p.forward(p.p.lon_0, lat);
+            check(pole);
+            check([pole[0], pole[1] + lat.signum() * 0.001]);
+        }
+        check([f64::NAN, 0.]);
+        check([0., f64::INFINITY]);
+    }
+}
+
+#[test]
 fn transverse_mercator_poles_and_central_meridian() {
     // PROJ 9.9, UTM 54N parameters extended to the poles.
     let p = Projection::from_proj_string("+proj=tmerc +lon_0=141 +k_0=0.9996 +x_0=500000 +a=6378137 +rf=298.257223563")
@@ -775,6 +858,7 @@ fn compare_world_and_perspective_grids_with_proj() {
         "+proj=aitoff",
         "+proj=eck4",
         "+proj=eck6",
+        "+proj=aeqd +guam +lat_0=13",
         "+proj=gnom +lat_0=30",
         "+proj=gnom +lat_0=-90",
         "+proj=gnom +lat_0=0 +R=6371000",
@@ -994,6 +1078,30 @@ fn national_grids_match_their_definitions() {
         [("Lambert Conic Conformal (2SP Michigan)", &scaled[..]), ("Lambert Conic Conformal (2SP)", &michigan)]
             .map(|(m, o)| Projection::parse(&projected(m, WGS84, o)).unwrap().forward(-2., 45.));
     assert!(close(a, b.map(|v| v * 1.0000382), 1e-6));
+}
+
+#[test]
+fn guam_spcs_matches_proj() {
+    // PROJ 9.9.1 +proj=aeqd +guam, Clarke 1866. Coordinates are in the Guam 1963 datum.
+    let p = Projection::parse(&guam()).unwrap();
+    for (ll, xy) in [
+        ([144.748750705556, 13.4724663527778], [50000., 50000.]),
+        ([144.66, 13.28], [40382.68587916051, 28709.67429482734]),
+        ([144.79, 13.48], [54466.22116330737, 50833.80862870679]),
+        ([144.88, 13.58], [64204.94148798282, 61900.12242298148]),
+        ([144.92, 13.62], [68530.97973932727, 66327.99583915324]),
+    ] {
+        let actual = p.forward(ll[0], ll[1]);
+        assert!(close(actual, xy, 1e-6), "{ll:?} → {actual:?}, expected {xy:?}");
+        assert!(close(p.inverse(xy).unwrap(), ll, 1e-10));
+    }
+    for lat in [-90., 90.] {
+        let pole = p.forward(145., lat);
+        assert_eq!(pole, p.forward(144., lat));
+        assert!(close(p.inverse(pole).unwrap(), [144.748750705556, lat], 1e-10));
+    }
+    assert!(p.inverse([30_000_000., 50_000.]).is_none());
+    assert!(p.inverse([50_000., -20_000_000.]).is_none());
 }
 
 #[test]

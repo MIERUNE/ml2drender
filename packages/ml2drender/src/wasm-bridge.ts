@@ -1,5 +1,5 @@
 import {
-  type CoreBox, type CoreView, type FeatureIndex, mercatorY, pixelSize, type ReadonlyView, type ScreenCamera, type View,
+  type CoreBox, type CoreView, type ProjectionMath, type FeatureIndex, mercatorY, pixelSize, type ReadonlyView, type ScreenCamera, type View,
 } from './api.ts';
 import { constrainY, worldSize } from './camera.ts';
 import type { GlyphRequest, LocalGlyph } from './index.ts';
@@ -297,6 +297,31 @@ const bundledInstances: InstanceMap = new Map();
 // One handle per instance, including when callers discard zero-TTL renderers
 // without disposing them. The handle is used only in synchronous calls.
 export const projections = new WeakMap<WasmExports, { key: string; handle: number }>();
+
+/** Only retain the Wasm instance. A presented camera can outlive its renderer. */
+export function wasmCoordinates(w: WasmExports): Pick<ProjectionMath, 'forward' | 'inverse'> {
+  function projection(key: string) {
+    const previous = projections.get(w);
+    if (previous?.key === key) return previous.handle;
+    const handle = withText(w, key, (ptr, len) => w.projection_new(ptr, len));
+    check(w, handle);
+    if (previous) w.projection_free(previous.handle);
+    projections.set(w, { key, handle });
+    return handle;
+  }
+  return {
+    forward(key, lng, lat) {
+      w.projection_forward(projection(key), lng, lat);
+      const [x, y] = numericOutput(w, 2);
+      return [x, y];
+    },
+    inverse(key, x, y) {
+      if (!w.projection_inverse(projection(key), x, y)) return null;
+      const [lng, lat] = numericOutput(w, 2);
+      return [lng, lat];
+    },
+  };
+}
 
 export function sharedWasm(module: WebAssembly.Module | undefined, limit: number): Promise<WasmExports> {
   let byLimit = module ? instances.get(module) : bundledInstances;

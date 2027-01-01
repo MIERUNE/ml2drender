@@ -141,6 +141,9 @@ impl Projection {
         match &self.0 {
             Method::Crs(p) => p.project_world_row(lng, y, cache),
             Method::Globe(g) if g.globeness >= 0.9999 => {
+                if g.y_hidden(y) {
+                    return [f64::NAN; 2];
+                }
                 let lam = g.globe_lam(lng);
                 if g.definitely_hidden(lam, y) {
                     return [f64::NAN; 2];
@@ -169,7 +172,18 @@ impl Projection {
             match &self.0 {
                 Method::Globe(g) if g.globeness >= 0.9999 => {
                     for [a, b] in pairs {
-                        match g.forward_pure_rows2(g.globe_lam(a[0]), g.globe_lam(b[0]), a[1], b[1]) {
+                        if g.y_hidden(a[1]) && g.y_hidden(b[1]) {
+                            *a = [f64::NAN; 2];
+                            *b = [f64::NAN; 2];
+                            continue;
+                        }
+                        let (la, lb) = (g.globe_lam(a[0]), g.globe_lam(b[0]));
+                        if g.definitely_hidden(la, a[1]) && g.definitely_hidden(lb, b[1]) {
+                            *a = [f64::NAN; 2];
+                            *b = [f64::NAN; 2];
+                            continue;
+                        }
+                        match g.forward_pure_rows2(la, lb, a[1], b[1]) {
                             Some([pa, pb]) => (*a, *b) = (pa, pb),
                             None => {
                                 *a = self.project_world_row(a[0], a[1], cache);
@@ -183,6 +197,15 @@ impl Projection {
             rest
         };
         scalar(points);
+    }
+
+    /// Mercator `y` range `[min_y, max_y]` (world = 1) outside which every point is behind a pure
+    /// globe's horizon at all longitudes. `None` except on a pure globe.
+    pub(crate) fn globe_visible_y_range(&self) -> Option<[f64; 2]> {
+        match &self.0 {
+            Method::Globe(g) if g.globeness >= 0.9999 && g.tilt.is_none() => Some([g.min_visible_y, g.max_visible_y]),
+            _ => None,
+        }
     }
 
     /// Whether the map reaches the north (`side` 1) or south (-1) pole, rather than growing without
@@ -637,6 +660,9 @@ struct Globe {
     horizon_z: f64,
     /// Upper bound on the absolute wrapped longitude of a visible point.
     max_visible_lam: f64,
+    /// Mercator `y` bounds (world = 1) outside which every latitude is behind the horizon at all longitudes.
+    min_visible_y: f64,
+    max_visible_y: f64,
     world_size: f64,
     center_my: f64,
     globeness: f64,
@@ -762,6 +788,23 @@ impl Globe {
         // possible visible meridian when both poles are hidden.
         let h = horizon_z - Self::HORIZON_PAD;
         let max_visible_lam = if h > sinph0.abs() { ((h * h - sinph0 * sinph0).sqrt() / cosph0).acos() } else { PI };
+        // For fixed latitude phi, z <= sin(phi) sin(phi_0) + cos(phi) cos(phi_0) = cos(phi - phi_0).
+        // Leave extra margin below `horizon_z` so `acos`/`asinh` rounding never drops a visible row.
+        let h_lat = (horizon_z - 2.0 * Self::HORIZON_PAD).clamp(-1.0, 1.0);
+        let max_dphi = h_lat.acos();
+        const POLE_GUARD: f64 = 1e-6;
+        let phi_max = phi_0 + max_dphi;
+        let min_visible_y = if phi_max >= FRAC_PI_2 - POLE_GUARD {
+            f64::NEG_INFINITY
+        } else {
+            0.5 - phi_max.tan().asinh() / (2.0 * PI) - 1e-9
+        };
+        let phi_min = phi_0 - max_dphi;
+        let max_visible_y = if phi_min <= -FRAC_PI_2 + POLE_GUARD {
+            f64::INFINITY
+        } else {
+            0.5 - phi_min.tan().asinh() / (2.0 * PI) + 1e-9
+        };
         let center_my = crate::tile::mercator_y(lat_0.clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT));
         Self {
             lon_0,
@@ -774,11 +817,18 @@ impl Globe {
             h_over_r,
             horizon_z,
             max_visible_lam,
+            min_visible_y,
+            max_visible_y,
             world_size,
             center_my,
             globeness,
             tilt: None,
         }
+    }
+
+    #[inline]
+    fn y_hidden(&self, y: f64) -> bool {
+        self.tilt.is_none() && (y < self.min_visible_y || y > self.max_visible_y)
     }
 
     #[inline]
@@ -790,7 +840,9 @@ impl Globe {
         if self.tilt.is_some() {
             return false;
         }
-        lam.abs() > self.max_visible_lam || (lam.abs() >= FRAC_PI_2 && h > 0. && (1. - 2. * y) * PI * self.sinph0 < h)
+        self.y_hidden(y)
+            || lam.abs() > self.max_visible_lam
+            || (lam.abs() >= FRAC_PI_2 && h > 0. && (1. - 2. * y) * PI * self.sinph0 < h)
     }
 
     fn shows(&self, [x0, y0, x1, y1]: [f64; 4], edges: [[f64; 3]; 4]) -> bool {
@@ -1220,6 +1272,56 @@ mod tests {
                         let pm = g.project_world_row((x0 + x1) * 180.0 - 180.0, (y0 + y1) * 0.5, &cache);
                         assert!(pm[0].is_finite(), "midpoint hid inside safe_r2: ({x0},{y0})-({x1},{y1})");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn globe_visible_y_range_matches_horizon_and_poles() {
+        let cache = LatitudeCache::default();
+        assert_eq!(Projection::parse(&test_crs::geographic()).unwrap().globe_visible_y_range(), None);
+        assert_eq!(Projection::globe([0.0, 0.0], 200.0, 768.0, 512.0, 0.5).globe_visible_y_range(), None);
+
+        let north = Projection::globe([0.0, 90.0], 667.9, 768.0, 362.0, 1.0);
+        let [n_min, n_max] = north.globe_visible_y_range().unwrap();
+        let tilted = Projection::globe([0., 0.], 667.9, 768., 362., 1.).tilted(30., 0.);
+        assert_eq!(tilted.globe_visible_y_range(), None);
+        assert_eq!(n_min, f64::NEG_INFINITY);
+        assert!(n_max.is_finite() && n_max < 0.5);
+
+        let south = Projection::globe([0.0, -90.0], 667.9, 768.0, 362.0, 1.0);
+        let [s_min, s_max] = south.globe_visible_y_range().unwrap();
+        assert!(s_min.is_finite() && s_min > 0.5);
+        assert_eq!(s_max, f64::INFINITY);
+
+        let eq = Projection::globe([0.0, 0.0], 200.0, 768.0, 512.0, 1.0);
+        let [e_min, e_max] = eq.globe_visible_y_range().unwrap();
+        assert!(e_min.is_finite() && e_max.is_finite() && e_min < 0.5 && e_max > 0.5);
+
+        for proj in [&north, &south, &eq] {
+            let Method::Globe(g) = &proj.0 else { unreachable!() };
+            let [lo, hi] = proj.globe_visible_y_range().unwrap();
+            let mut batch = Vec::new();
+            let mut scalar = Vec::new();
+            for iy in -2..=66 {
+                let y = iy as f64 / 64.0;
+                for il in 0..8 {
+                    let lng = il as f64 * 45.0 - 180.0;
+                    let (sp, cp) = cache.mercator_sin_cos(y);
+                    let exact = g.forward_pure_row(g.globe_lam(lng), sp, cp).0;
+                    if y < lo || y > hi {
+                        assert!(exact[0].is_nan(), "y={y} outside [{lo}, {hi}] was visible");
+                    }
+                    batch.push([lng, y]);
+                    scalar.push(proj.project_world_row(lng, y, &cache));
+                }
+            }
+            proj.project_world_rows(&mut batch, &cache);
+            for (b, s) in batch.iter().zip(&scalar) {
+                assert_eq!(b[0].is_finite(), s[0].is_finite());
+                if s[0].is_finite() {
+                    assert!(close(*b, *s, 1e-10));
                 }
             }
         }

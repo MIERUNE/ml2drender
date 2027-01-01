@@ -17,6 +17,7 @@ use crate::gpu::{
 };
 use crate::query::BuildingTile;
 use crate::render::changes::{Changes, Revision};
+use crate::render::light::Occlusion;
 use std::{ops::Range, sync::Arc};
 type Vertex = [f64; 3];
 
@@ -239,19 +240,16 @@ pub(crate) fn gpu_extrusions(
         return Err(unsupported("extrusion pattern"));
     }
 
-    let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
-    let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
-    let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
-    let wall_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallRadius)).max(0.);
-    let ground_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundIntensity)).clamp(0., 1.);
-    let ground_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionGroundRadius)).max(0.);
+    let gradient = ctx.paint(layer, Paint::FillExtrusionVerticalGradient, None, &dummy_tile()).is_truthy();
+    let walls = Occlusion::walls(layer, ctx);
+    let ground = Occlusion::ground(layer, ctx);
     let rounding = layer
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
     let shadows = light.shadow > 0.;
-    let wall_style = [wall_ao, wall_radius, f64::from(gradient)];
-    let contacts = ground_ao > 0. && ground_radius > 0.;
+    let wall_style = [walls.intensity, walls.radius, f64::from(gradient)];
+    let contacts = ground.intensity > 0. && ground.radius > 0.;
     // The frame tracks zoom, bearing and state. A bucket revision covers feature
     // inputs, and the tile key includes the overscaled zoom used for layout.
     let untracked = Dependencies::AVAILABLE_IMAGES
@@ -360,7 +358,7 @@ pub(crate) fn gpu_extrusions(
         }
         scenes.push((tf.tile, tilt, mesh, patches));
     }
-    Ok((scenes, [ground_ao, ground_radius], wall_style))
+    Ok((scenes, [ground.intensity, ground.radius], wall_style))
 }
 
 fn outside_tile(polygon: &FillPolygon) -> bool {
