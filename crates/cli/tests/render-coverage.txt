@@ -566,7 +566,10 @@ icon-pitch-alignment/viewport-rotation-alignment-map
 icon-pitch-scaling/rotation-alignment-map
 icon-pitch-scaling/rotation-alignment-viewport
 icon-pixelratio-mismatch/default
+icon-roll-alignment/auto-rotation-alignment-map
 icon-roll-alignment/auto-rotation-alignment-viewport
+icon-roll-alignment/map-rotation-alignment-viewport
+icon-roll-alignment/viewport-rotation-alignment-map
 icon-rotate/literal
 icon-rotate/property-function
 icon-rotate/with-offset
@@ -798,6 +801,7 @@ line-opacity/literal
 line-opacity/overlap
 line-opacity/property-function
 line-opacity/step-curve
+line-overlap
 line-pattern/3x-on-2x-add-image
 line-pattern/@2x
 line-pattern/data-driven-width
@@ -1439,6 +1443,7 @@ text-keep-upright/line-placement-false
 text-keep-upright/line-placement-true
 text-keep-upright/line-placement-true-offset
 text-keep-upright/line-placement-true-pitched
+text-keep-upright/line-placement-true-roll-pitch-bearing
 text-keep-upright/line-placement-true-rolled
 text-keep-upright/line-placement-true-rotated
 text-keep-upright/line-placement-true-text-anchor
@@ -1518,6 +1523,7 @@ text-pitch-alignment/viewport-text-depthtest
 text-pitch-alignment/viewport-text-rotation-alignment-map
 text-pitch-alignment/viewport-text-rotation-alignment-viewport
 text-pitch-scaling/line-half
+text-pitch-scaling/line-half-roll
 text-radial-offset/basic
 text-roll-alignment/auto-symbol-placement-line
 text-roll-alignment/auto-symbol-placement-point

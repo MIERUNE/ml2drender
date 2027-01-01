@@ -125,6 +125,8 @@ pub struct Warp {
     /// (sin, cos) of the turn of a bearing, from the pixels of `bbox` to the output's (as
     /// `Transform`'s for a Mercator camera).
     turn: Option<(f64, f64)>,
+    /// The part of the turn, in degrees, that follows the tilt of a globe or a flat map.
+    pub(crate) roll: f64,
     /// Tilt of an explicit CRS plane. A globe applies its tilt in the projection itself.
     perspective: Option<crate::query::Plane>,
     /// Rendered size in device pixels, margins included.
@@ -249,7 +251,7 @@ impl Warp {
     /// Explicit CRS strokes keep their screen-space width.
     pub(crate) fn plane(&self) -> Option<crate::query::Plane> {
         let ([sin, cos], ..) = self.proj.tilt().filter(|_| self.globe && self.globeness == 0.)?;
-        Some(crate::query::Plane::new(self.size, [sin, cos]))
+        Some(crate::query::Plane::new(self.size, [sin, cos], self.roll))
     }
 
     pub(crate) fn has_crs_pitch(&self, pitch: f64) -> bool {
@@ -567,6 +569,11 @@ impl Warp {
 
     /// The same with a camera that is tilted by a pitch in degrees.
     pub(crate) fn new_tilted_globe(view: &View, globeness: f64, pitch: f64) -> (Warp, Option<View>) {
+        Self::new_rolled_globe(view, globeness, pitch, 0.)
+    }
+
+    /// The same with an output that is turned by a roll in degrees after the tilt. So is the returned view.
+    pub(crate) fn new_rolled_globe(view: &View, globeness: f64, pitch: f64, roll: f64) -> (Warp, Option<View>) {
         let zoom = view.zoom.max(tile::MIN_ZOOM);
         let (proj, radius_px, dist_px, planet_scale) = Self::globe_projection(view, globeness, pitch);
         let (hw, hh) = (view.width as f64 / 2.0, view.height as f64 / 2.0);
@@ -593,7 +600,7 @@ impl Warp {
             Rc::new(proj),
             crs_key,
             bbox,
-            view.bearing,
+            view.bearing + roll,
             out,
             margin,
             view.pixel_ratio,
@@ -601,6 +608,7 @@ impl Warp {
             true,
             globeness,
             0.,
+            roll,
         );
         warp.planet_scale = planet_scale;
         warp.find_poles(view);
@@ -692,7 +700,7 @@ impl Warp {
             h.finish()
         };
         let (mut warp, camera) =
-            Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0, pitch);
+            Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0, pitch, 0.);
         if let Some(previous) = previous {
             warp.rows = Rc::clone(&previous.rows);
             warp.grids = Rc::clone(&previous.grids);
@@ -723,9 +731,11 @@ impl Warp {
         globe: bool,
         globeness: f64,
         pitch: f64,
+        roll: f64,
     ) -> (Warp, Option<View>) {
         let mut warp =
             Self::frame(proj, crs_key, [x0, y0, x1, y1], bearing, out, margin, pixel_ratio, globe, globeness);
+        warp.roll = roll;
         warp.flat = fixed_zoom.and_then(|zoom| Flat::new(&warp, zoom, bearing));
         // The Mercator camera's rotation (`Transform::new`), and the Mercator view below has it too.
         let (sin, cos) = (-bearing.to_radians()).sin_cos();
@@ -735,7 +745,7 @@ impl Warp {
             warp.caps = [1.0, -1.0].map(|side| warp.proj.reaches_pole(side));
         }
         // The inverse mesh and source cover must see the tilted footprint too.
-        warp.perspective = Self::crs_pitch(pitch).map(|p| crate::query::Plane::new(warp.full_size, p));
+        warp.perspective = Self::crs_pitch(pitch).map(|p| crate::query::Plane::new(warp.full_size, p, 0.));
         let Some([reference_lng, _]) = warp.reference_point(rows) else {
             return (warp, None);
         };
@@ -848,6 +858,7 @@ impl Warp {
             crs_pixel,
             half_size,
             turn: (bearing % 360.0 != 0.0).then_some((sin, cos)),
+            roll: 0.,
             perspective: None,
             size,
             full_size: size,
@@ -897,6 +908,7 @@ impl Warp {
             crs_pixel: self.crs_pixel,
             half_size: self.half_size,
             turn: self.turn,
+            roll: self.roll,
             perspective: self.perspective,
             size,
             full_size: self.full_size,

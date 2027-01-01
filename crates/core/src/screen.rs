@@ -19,6 +19,8 @@ pub struct ScreenCamera {
     pub projection: ScreenProjection,
     /// The tilt in degrees. That of a map with terrain is zero here, since its ground is not a plane.
     pub pitch: f64,
+    /// How far the screen is turned after the tilt, in degrees.
+    pub roll: f64,
 }
 
 impl Renderer {
@@ -40,7 +42,8 @@ impl Renderer {
             view.center = [t.center[0] / t.world_size * 360. - 180., tile::mercator_lat(t.center[1] / t.world_size)];
         }
         let pitch = if !view.tiled && self.projection.is_active() { self.pitch } else { 0. };
-        Some(ScreenCamera { view, projection, pitch })
+        let roll = if view.tiled { 0. } else { self.roll };
+        Some(ScreenCamera { view, projection, pitch, roll })
     }
 }
 
@@ -55,7 +58,7 @@ impl ScreenCamera {
     fn flat(&self) -> Transform {
         let v = self.view;
         let make = if self.projection == ScreenProjection::Identity { Transform::new_identity } else { Transform::new };
-        make(v.center, v.zoom, v.bearing, v.width as f64, v.height as f64, v.pixel_ratio)
+        make(v.center, v.zoom, v.bearing + self.roll, v.width as f64, v.height as f64, v.pixel_ratio)
     }
 
     /// The projection of a globe or of anything tilted.
@@ -85,7 +88,7 @@ impl ScreenCamera {
         let v = self.view;
         let point = if let Some(projection) = self.curved() {
             let [x, y] = projection.forward(lng, lat);
-            let [dx, dy] = self.rotate([x, -y], -v.bearing);
+            let [dx, dy] = self.rotate([x, -y], -v.bearing - self.roll);
             [v.width as f64 / 2.0 + dx, v.height as f64 / 2.0 + dy]
         } else {
             let t = self.flat();
@@ -108,7 +111,7 @@ impl ScreenCamera {
         }
         let v = self.view;
         if let Some(projection) = self.curved() {
-            let [dx, dy] = self.rotate([x - v.width as f64 / 2.0, y - v.height as f64 / 2.0], v.bearing);
+            let [dx, dy] = self.rotate([x - v.width as f64 / 2.0, y - v.height as f64 / 2.0], v.bearing + self.roll);
             return projection.inverse([dx, -dy]);
         }
         let t = self.flat();

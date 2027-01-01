@@ -602,6 +602,8 @@ pub struct Renderer {
     gpu: gpu::Meshes,
     /// How far the camera tilts, in degrees.
     pitch: f64,
+    /// How far the screen turns after the camera is tilted, in degrees.
+    roll: f64,
     /// Whether frames are for a GPU, which can show terrain.
     #[cfg(feature = "gpu-prototype")]
     gpu_view: bool,
@@ -812,6 +814,7 @@ impl Renderer {
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
             pitch: 0.,
+            roll: 0.,
             #[cfg(feature = "gpu-prototype")]
             gpu_view: false,
             defer_hits: false,
@@ -1045,6 +1048,23 @@ impl Renderer {
         valid
     }
 
+    /// Turn the screen clockwise on the map by an angle in degrees, after the bearing and the pitch (the `roll` of
+    /// GL JS). Without a pitch this looks like more bearing, but what reads the bearing does not see it. Call this
+    /// before `needs`. Map tiles and projected views do not turn. Return whether `roll` is finite.
+    pub fn set_roll(&mut self, roll: f64) -> bool {
+        if roll.is_finite() && roll != self.roll {
+            self.roll = roll;
+            self.refresh_style_projection();
+        }
+        roll.is_finite()
+    }
+
+    /// Whether a roll applies to the view.
+    #[cfg(feature = "gpu-prototype")]
+    fn turns_screen(&self) -> bool {
+        self.roll != 0. && !self.tiled() && !matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
+    }
+
     /// Whether the view is that of a tilted flat map without terrain. That is a globe before it bends.
     fn tilts_flat_map(&self, view: &View) -> bool {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
@@ -1072,8 +1092,8 @@ impl Renderer {
                 }
             }
             let clamped = View { zoom, ..view };
-            let (warp, mercator) =
-                reproject::Warp::new_tilted_globe(&clamped, globeness, if view.tiled { 0. } else { self.pitch });
+            let [pitch, roll] = if view.tiled { [0.; 2] } else { [self.pitch, self.roll] };
+            let (warp, mercator) = reproject::Warp::new_rolled_globe(&clamped, globeness, pitch, roll);
             #[cfg(feature = "gpu-prototype")]
             let mercator = self.over_relief(&clamped, &warp, mercator);
             self.view = mercator.unwrap_or(clamped);
@@ -1092,14 +1112,17 @@ impl Renderer {
         let v = self.view;
         let zoom = v.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
         let (w, h) = (v.width as f64, v.height as f64);
+        // The view of a warp has its roll in the bearing.
+        let roll = if v.tiled { 0. } else { self.active_warp().map_or(self.roll, |warp| warp.roll) };
+        let turn = v.bearing + roll;
         self.transform = match self.active_warp() {
             // The Mercator picture's resolution; vertices are drawn at the output's (`reprojected`).
-            Some(warp) => Transform::unconstrained(v.center, zoom, v.bearing, w, h, warp.picture_ratio),
+            Some(warp) => Transform::unconstrained(v.center, zoom, v.bearing, w, h, warp.picture_ratio).rolled(roll),
             None if self.style.is_identity_with_state(zoom, self.global_state.as_ref()) => {
-                Transform::new_identity(v.center, zoom, v.bearing, w, h, v.pixel_ratio)
+                Transform::new_identity(v.center, zoom, turn, w, h, v.pixel_ratio).rolled(roll)
             }
             None => {
-                let mut t = Transform::new(v.center, zoom, v.bearing, w, h, v.pixel_ratio);
+                let mut t = Transform::new(v.center, zoom, turn, w, h, v.pixel_ratio).rolled(roll);
                 if let Some(pan) = self.pixel_pan
                     && zoom == v.zoom
                 {
@@ -1190,6 +1213,7 @@ impl Renderer {
         if view.tiled
             || view.margin != 0
             || view.bearing != 0.0
+            || self.roll != 0.
             || !(ratio.is_finite() && ratio > 0.0)
             || !(tile::MIN_ZOOM..=self.max_zoom).contains(&view.zoom)
         {
@@ -1688,7 +1712,7 @@ impl Renderer {
     /// Take glyphs from `cache` instead of listing them in [`needs`](Self::needs), and add those
     /// provided. Set it before the first `needs`. Fonts declared by the style do not use it.
     fn eval_context(&self, zoom: f64) -> expression::EvalContext<'_> {
-        let globals = expression::Globals::at_zoom(zoom).with_bearing(self.transform.bearing_deg);
+        let globals = expression::Globals::at_zoom(zoom).with_bearing(self.transform.heading_deg());
         let mut ctx = expression::EvalContext::with_globals(globals).with_supported_script(self.style.script_check());
         if let Some(state) = &self.global_state {
             ctx = ctx.with_global_state(state.clone());

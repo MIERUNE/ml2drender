@@ -355,7 +355,7 @@ impl Drape {
         let v = (screen[1] - center[1]) * (w / focal) * cos + (focal - w) * sin + center[1];
         // A PROJJSON ground picture already includes the camera pitch. Match DRAPE in executor.ts.
         let p = if self.projected {
-            crate::query::Plane { center, focal, pitch: [sin, cos] }.project([u, v])
+            crate::query::Plane { center, focal, pitch: [sin, cos], roll: [0., 1.] }.project([u, v])
         } else {
             [u + self.margin[0], v + self.margin[1]]
         };
