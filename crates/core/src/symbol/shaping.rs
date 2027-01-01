@@ -690,9 +690,7 @@ pub(super) fn single_line_direct<'a>(
     }
     #[cfg(feature = "font-faces")]
     if let Some(faces) = glyphs.faces.as_deref()
-        && ((faces.has_declarations() && raw.chars().any(unspaced))
-            || faces.declares(font_stack, raw)
-            || faces.may_use_local(font_stack, raw, Some(font)))
+        && (faces.declares(font_stack, raw) || faces.may_use_local(font_stack, raw, Some(font)))
     {
         return None;
     }
@@ -832,7 +830,7 @@ fn word_starts(breaker: WordBreaker, text: &str, chars: &[char], offsets: impl I
             unspaced(w[0])
                 && unspaced(w[1])
                 && starts.binary_search(offset).is_ok()
-                && !unicode::splits_syllable(&text[..*offset], &text[*offset..])
+                && text.split_at_checked(*offset).is_some_and(|(a, b)| !unicode::splits_syllable(a, b))
         })
         .map(|(i, _)| i + 1)
         .collect()
@@ -853,11 +851,7 @@ fn faces_for<'a>(
     default_font_stack: &str,
 ) -> Option<&'a super::opentype::Faces> {
     let faces = glyphs.faces.as_deref()?;
-    let needs = |stack: &str, s: &str| {
-        (faces.has_declarations() && s.chars().any(unspaced))
-            || faces.declares(stack, s)
-            || faces.may_use_local(stack, s, glyphs.stack(stack))
-    };
+    let needs = |stack: &str, s: &str| faces.declares(stack, s) || faces.may_use_local(stack, s, glyphs.stack(stack));
     let affected = match text {
         TextInput::Plain(s) => needs(default_font_stack, s),
         TextInput::Formatted(fmt) => fmt
@@ -1818,6 +1812,13 @@ mod tests {
         // The separator breaks a line that would fit.
         assert_eq!(lines(texts[3], 240.0, GlJs).len(), 1);
         assert_eq!(lines(texts[3], 240.0, Unicode).len(), 2);
+    }
+
+    #[test]
+    fn word_starts_ignores_invalid_cluster_offsets() {
+        let text = "กขค";
+        let starts = word_starts(|_| vec![1, usize::MAX], text, &['ก', 'ข', 'ค'], [0, 1, usize::MAX].into_iter());
+        assert!(starts.is_empty());
     }
 
     #[test]

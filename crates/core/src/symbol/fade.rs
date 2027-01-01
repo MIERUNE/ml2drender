@@ -124,7 +124,7 @@ pub struct Placed {
     /// Current placement only, shared across stationary fade frames.
     pub queries: Option<Rc<Vec<Vec<QueryBoxes>>>>,
     /// Of the current placement only, without outgoing labels.
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
+    #[cfg(feature = "gpu-prototype")]
     pub(crate) shown: Rc<Vec<super::placement::Shown>>,
 }
 

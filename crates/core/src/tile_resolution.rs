@@ -36,27 +36,42 @@ impl PointBuffer {
 
 #[derive(Clone)]
 pub(crate) enum VectorLayers {
-    Ready(Arc<Vec<mvt::Layer>>),
+    Ready(Arc<mvt::CachedLayers>),
     Overzoom(Rc<Overzoom>),
 }
 
 // Keep the parent's order, including duplicate names. Only slice a layer after
 // the caller has applied its tile mask. Export iterates every retained layer.
 pub(crate) struct Overzoom {
-    parent: Arc<Vec<mvt::Layer>>,
+    parent: Arc<mvt::CachedLayers>,
     data: TileId,
     tile: TileId,
     points: PointBuffer,
-    pub(crate) layers: Vec<(usize, std::cell::OnceCell<mvt::Layer>)>,
+    pub(crate) layers: Vec<(usize, std::cell::OnceCell<(mvt::Layer, usize)>)>,
 }
 
 impl Overzoom {
-    fn layer<'a>(&self, (index, cell): &'a (usize, std::cell::OnceCell<mvt::Layer>)) -> &'a mvt::Layer {
-        cell.get_or_init(|| mvt::slice_layer(&self.parent[*index], self.data, self.tile, self.points.tiles()))
+    fn layer<'a>(&self, (index, cell): &'a (usize, std::cell::OnceCell<(mvt::Layer, usize)>)) -> &'a mvt::Layer {
+        &cell
+            .get_or_init(|| {
+                let layer = mvt::slice_layer(&self.parent[*index], self.data, self.tile, self.points.tiles());
+                let bytes = layer.owned_bytes();
+                (layer, bytes)
+            })
+            .0
     }
 }
 
 impl VectorLayers {
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Ready(layers) => layers.bytes(),
+            Self::Overzoom(s) => {
+                crate::vec_bytes(&s.layers)
+                    + s.layers.iter().filter_map(|(_, cell)| cell.get().map(|(_, bytes)| *bytes)).sum::<usize>()
+            }
+        }
+    }
     /// Whether the points were cut to half a tile around the tile.
     pub(crate) fn has_half_buffer(&self) -> bool {
         matches!(self, Self::Overzoom(s) if s.points == PointBuffer::Half)
