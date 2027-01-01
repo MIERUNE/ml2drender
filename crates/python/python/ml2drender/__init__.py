@@ -188,6 +188,24 @@ class Crs:
     tile_matrix_set: TileMatrixSet | dict[str, Any] | None = None
     name: str | None = None
 
+    @staticmethod
+    def epsg_codes() -> list[int]:
+        """Available numeric EPSG codes in ascending order."""
+        return _native.epsg_codes()
+
+    @classmethod
+    def epsg(cls, code: int, tile_matrix_set: TileMatrixSet | dict[str, Any] | None = None) -> "Crs":
+        """Resolve a numeric code offline, with a fresh PROJJSON dict and a name such as ``EPSG:6677``.
+
+        Raises ``ValueError`` for codes outside the catalog. Supply a grid for tiles and cameras.
+        """
+        if isinstance(code, bool) or not isinstance(code, int):
+            raise TypeError("expected an integer EPSG code")
+        definition = _native.epsg(code) if 0 < code <= 0xFFFF_FFFF else None
+        if definition is None:
+            raise ValueError(f"EPSG:{code} is not in the offline catalog")
+        return cls(json.loads(definition), tile_matrix_set, f"EPSG:{code}")
+
 
 @dataclass(frozen=True)
 class FeatureState:

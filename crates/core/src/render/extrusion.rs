@@ -7,7 +7,7 @@
 //! and composites once with `fill-extrusion-opacity`.
 
 use super::fill::{Building, Buildings, RoofShape};
-use super::light::SceneLight;
+use super::light::{Occlusion, SceneLight, SunDirection};
 use super::{Ctx, Layer, Target, TileFeatures, num, raster};
 use crate::expression::style::{Light, Paint, RootProperties};
 use crate::tile::mercator_lat;
@@ -62,12 +62,10 @@ impl LightParams {
         let intensity = parsed.intensity;
         let shadow_intensity = parsed.shadow_intensity;
 
-        // In MapLibre Style Spec, azimuth 0° is top of viewport (or due north when anchor == "map"),
-        // proceeding clockwise. Screen Y points down, so azimuth 0° corresponds to (0, -1).
-        let alpha = parsed.screen_azimuth_rad(ctx);
+        // Bound the horizontal extent of CPU shadow sweeps near the horizon.
         let polar = parsed.polar_deg.clamp(0.0, 88.0).to_radians();
-        let (sa, ca) = alpha.sin_cos();
-        let (sp, cp) = polar.sin_cos();
+        let sun = SunDirection::new(parsed.screen_azimuth_rad(ctx), polar);
+        let dir = sun.vector(radius);
 
         let explicit_ambient = parsed.ambient();
 
@@ -75,7 +73,7 @@ impl LightParams {
         // sunlight (occluded by directional shadow):
         //   factor[c] = (amb[c] * ao + dir[c] * (1 - shadow * shadow_intensity)) / (amb[c] + dir[c])
         // Avoids darkening sunlit direct light with AO or double-multiplying AO over shadows.
-        let direct_scalar = intensity * (radius * cp).clamp(0.0, 1.0) as f32;
+        let direct_scalar = intensity * dir[2].clamp(0.0, 1.0) as f32;
         let implicit_amb_i = 1.0 - intensity;
         let mut ground_amb_share = [0.0f32; 3];
         let mut ground_dir_share = [0.0f32; 3];
@@ -96,8 +94,8 @@ impl LightParams {
         let white_light = explicit_ambient.is_none() && color == [1.0, 1.0, 1.0];
 
         Self {
-            dir: [(radius * sa * sp) as f32, (-radius * ca * sp) as f32, (radius * cp) as f32],
-            shadow_xy: [-sa, ca],
+            dir: dir.map(|v| v as f32),
+            shadow_xy: sun.towards.map(|v| -v),
             azimuth_deg: parsed.azimuth_deg + if parsed.anchor_map { 0. } else { ctx.transform.bearing_deg },
             tan_polar: polar.tan(),
             color,
@@ -749,6 +747,7 @@ pub fn draw_fill_extrusion(
     ctx: &Ctx,
     tiles: &[TileFeatures],
     perspective: bool,
+    partial: bool,
     mut index: Option<&mut crate::FeatureIndex>,
 ) {
     if let Some(hits) = &mut index {
@@ -762,9 +761,9 @@ pub fn draw_fill_extrusion(
     if opacity <= 0.0 {
         return;
     }
-    let ao_intensity = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionGroundIntensity, None, &dummy))
-        .clamp(0.0, 1.0) as f32;
-    let ao_radius_m = num(&ctx.paint(layer, Paint::FillExtrusionAmbientOcclusionGroundRadius, None, &dummy)).max(0.0);
+    let ground = Occlusion::ground(layer, ctx);
+    let ao_intensity = ground.intensity as f32;
+    let ao_radius_m = ground.radius;
 
     let light = LightParams::eval(ctx.light, ctx);
     let m_per_px = meters_per_pixel(ctx);
@@ -779,13 +778,13 @@ pub fn draw_fill_extrusion(
     }
     if perspective {
         let buildings = Buildings::new(layer, ctx, tiles);
-        let field = (ao_radius_px > 0.0 || light.shadow_intensity > 0.0).then(|| {
+        let casts_shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4;
+        let field = (ao_radius_px > 0.0 || casts_shadows).then(|| {
             let ao = field::Ao {
                 intensity: if ao_radius_px > 0.0 { ao_intensity * opacity } else { 0.0 },
                 radius_m: ao_radius_m,
             };
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
-            let partial = target.clip != [0, 0, target.w, target.h];
             field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
                 [[cx0 as f64 - l, cy0 as f64 - t], [cx1 as f64 + r, cy1 as f64 + b]]
@@ -793,7 +792,7 @@ pub fn draw_fill_extrusion(
         });
         let field = field.flatten();
         // Without a shadow, only the ground needs the field.
-        let seen = field.as_ref().filter(|_| light.shadow_intensity > 0.).map(|(f, g)| (f, g));
+        let seen = field.as_ref().filter(|_| casts_shadows).map(|(f, g)| (f, g));
         // Opaque buildings leave less ground to darken.
         let opaque = opacity >= 1.0 && !layer.paint_properties().is_set(Paint::FillExtrusionPattern);
         if opaque {
@@ -1646,11 +1645,16 @@ impl AoEmitter {
         }
         if let Self::Indexed { palette, weak_rows, .. } = self {
             let code = (palette.partition_point(|&v| v < strength) + 1) as u8;
-            if code < palette.len() as u8 && !weak_rows.is_empty() {
-                let bx0 = ((bbox[0] - origin_x).floor() as isize - 1).max(ao_win.x0 as isize) as usize;
-                let bx1 = ((bbox[2] - origin_x).ceil() as isize + 1).clamp(0, ao_win.x1 as isize) as usize;
-                let by0 = ((bbox[1] - origin_y).floor() as isize - 1).max(ao_win.y0 as isize) as usize;
-                let by1 = ((bbox[3] - origin_y).ceil() as isize + 1).clamp(0, ao_win.y1 as isize) as usize;
+            if code < palette.len() as u8
+                && !weak_rows.is_empty()
+                && ao_win.x0 < ao_win.x1
+                && ao_win.y0 < ao_win.y1
+                && bbox.iter().all(|v| v.is_finite())
+            {
+                let bx0 = ((bbox[0] - origin_x).floor() - 1.0).clamp(ao_win.x0 as f64, ao_win.x1 as f64) as usize;
+                let bx1 = ((bbox[2] - origin_x).ceil() + 1.0).clamp(ao_win.x0 as f64, ao_win.x1 as f64) as usize;
+                let by0 = ((bbox[1] - origin_y).floor() - 1.0).clamp(ao_win.y0 as f64, ao_win.y1 as f64) as usize;
+                let by1 = ((bbox[3] - origin_y).ceil() + 1.0).clamp(ao_win.y0 as f64, ao_win.y1 as f64) as usize;
                 if bx0 < bx1 && by0 < by1 {
                     let lx0 = bx0 - ao_win.x0;
                     let lx1 = bx1 - ao_win.x0;
@@ -2571,6 +2575,12 @@ fn eval_pitched_roof(
     let du = rx * frame.u[0] + ry * frame.u[1];
     let dv = rx * frame.v[0] + ry * frame.v[1];
 
+    // The height at `t` from the ridge to the eaves, and how much steeper it is than a single pitch.
+    let pitched = |t: f64, two: bool| {
+        let (h, steeper) = if two { RoofShape::two_pitches(t) } else { (1.0 - f64::from(t as f32), 1.0) };
+        (eaves + rise * h as f32, steeper as f32)
+    };
+
     match shape {
         RoofShape::Skillion => {
             // Linearly descends along +u from -half_u (height) to +half_u (eaves).
@@ -2580,13 +2590,11 @@ fn eval_pitched_roof(
             let n = normalize3([frame.u[0] as f32 * slope, frame.u[1] as f32 * slope, 1.0]);
             (z, n)
         }
-        // Orthographic shading approximates the extra changes in pitch.
         RoofShape::Gabled | RoofShape::Gambrel => {
             // Ridge runs along `v` at `du = 0`; descends symmetrically along `+/- u`.
-            let t = (du.abs() / frame.half_u).clamp(0.0, 1.0) as f32;
-            let z = eaves + rise * (1.0 - t);
+            let (z, steeper) = pitched((du.abs() / frame.half_u).clamp(0.0, 1.0), shape == RoofShape::Gambrel);
             let sign = if du >= 0.0 { 1.0f32 } else { -1.0 };
-            let slope = rise / (frame.half_u * m_per_px) as f32;
+            let slope = steeper * rise / (frame.half_u * m_per_px) as f32;
             let n = normalize3([frame.u[0] as f32 * sign * slope, frame.u[1] as f32 * sign * slope, 1.0]);
             (z, n)
         }
@@ -2617,12 +2625,13 @@ fn eval_pitched_roof(
                 (du, frame.half_u, dv, frame.half_v, frame.u, frame.v)
             };
             let ridge_half = (long_h - short_h).max(0.0);
-            let end_dist = (long_d.abs() - ridge_half).max(0.0);
+            // The hips of a half-hipped roof start lower, so its end walls reach above the eaves.
+            let lower = if shape == RoofShape::HalfHipped { RoofShape::HALF_HIP * short_h } else { 0.0 };
+            let end_dist = (long_d.abs() - ridge_half - lower).max(0.0);
             let side_dist = short_d.abs();
             let d = end_dist.max(side_dist);
-            let t = (d / short_h).clamp(0.0, 1.0) as f32;
-            let z = eaves + rise * (1.0 - t);
-            let slope = rise / (short_h * m_per_px) as f32;
+            let (z, steeper) = pitched((d / short_h).clamp(0.0, 1.0), shape == RoofShape::Mansard);
+            let slope = steeper * rise / (short_h * m_per_px) as f32;
             let (axis, sign) = if end_dist > side_dist {
                 (long_axis, if long_d >= 0.0 { 1.0f32 } else { -1.0 })
             } else {
@@ -4667,8 +4676,8 @@ fn ray_step_bounds(start: isize, slope: f64, steps: usize, limit: isize) -> (usi
     let a = (-0.5 - start as f64) / slope;
     let b = (limit as f64 - 0.5 - start as f64) / slope;
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let s0 = (lo.floor() as isize - 1).max(0) as usize;
-    let s1 = ((hi.ceil() as isize + 2).min(steps as isize)).max(0) as usize;
+    let s0 = (lo.floor() - 1.0).clamp(0.0, steps as f64) as usize;
+    let s1 = (hi.ceil() + 2.0).clamp(0.0, steps as f64) as usize;
     (s0, s1)
 }
 
@@ -6427,6 +6436,17 @@ mod tests {
     }
 
     #[test]
+    fn roofs_change_pitch_where_their_shape_does() {
+        let ring = [[-20., -40.], [20., -40.], [20., 40.], [-20., 40.]];
+        let frame = RoofFrame::compute(&ring, None);
+        for (shape, p, expected) in crate::render::fill::ROOF_HEIGHTS {
+            let roof = perspective::Roof { shape, frame, radial: None, eaves: 5., rise: 10., m_per_px: 1. };
+            let height = (f64::from(roof.at(p).0) - 5.) / 10.;
+            assert!((height - expected).abs() < 1e-5, "{shape:?} at {p:?}: {height}");
+        }
+    }
+
+    #[test]
     fn roof_facets_cover_the_footprint_and_follow_its_heights() {
         let shapes = [
             RoofShape::Skillion,
@@ -6725,5 +6745,90 @@ mod tests {
             reused += r.shadow_strips.borrow().shared(&before).1;
         }
         assert!(reused > 0);
+    }
+
+    #[test]
+    fn heatmap_margin_and_horizontal_jump_do_not_grow_shadow_strips_unboundedly() {
+        let mut style = bridges(None);
+        style["sources"]["pts"] = json!({
+            "type": "geojson",
+            "data": {"type": "FeatureCollection", "features": []}
+        });
+        style["layers"].as_array_mut().unwrap().push(json!({
+            "id": "heat",
+            "type": "heatmap",
+            "source": "pts"
+        }));
+        let base = View { margin: 16, ..camera_view([0.0, 0.0], 0.0) };
+        let mut r = Renderer::new(&style.to_string(), base).unwrap();
+        assert!(r.needs().is_empty());
+        r.render().unwrap();
+        let initial_slots = r.shadow_strips.borrow().slot_count();
+        assert!(initial_slots > 0);
+
+        // Jump horizontally at the same zoom/latitude with a building at the destination:
+        // a full frame with margin must not be misclassified as a partial dirty-rect repaint.
+        let mut style2 = style.clone();
+        style2["sources"]["b"]["data"]["features"].as_array_mut().unwrap().push(rect_feature(
+            2.0,
+            0.0,
+            2.0005,
+            0.0005,
+            json!({"h": 25.0, "c": "#cba"}),
+        ));
+        let mut r2 = Renderer::new(&style2.to_string(), base).unwrap();
+        r2.render().unwrap();
+        r2.set_view(View { center: [2.00025, 0.00025], ..base });
+        r2.render().unwrap();
+        let after_jump_slots = r2.shadow_strips.borrow().slot_count();
+        assert!(after_jump_slots <= initial_slots * 2 + 4, "slots grew to {after_jump_slots} (was {initial_slots})");
+    }
+
+    #[test]
+    fn shadow_strips_are_cleared_on_empty_view_layer_removal_and_style_switch() {
+        let view = camera_view([0.0, 0.0], 0.0);
+        let style = bridges(None);
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+
+        // Panning to an empty ocean drops the layer's cached strips.
+        r.set_view(View { center: [10.0, 10.0], ..view });
+        r.render().unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+
+        // Repopulate, then remove the extrusion layer via style edit.
+        r.set_view(view);
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+        let ext_id = style["layers"][1]["id"].as_str().unwrap();
+        r.apply_layer_edits([crate::LayerEdit::remove_layer(ext_id)]).unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+
+        // Repopulate, then replace style with one that has no extrusion layers.
+        r.set_style(&style.to_string()).unwrap();
+        r.render().unwrap();
+        assert!(r.shadow_strips.borrow().slot_count() > 0);
+        let plain = r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"}]}"#;
+        r.set_style(plain).unwrap();
+        assert_eq!(r.shadow_strips.borrow().slot_count(), 0);
+    }
+
+    #[test]
+    fn ao_emitter_and_ray_bounds_do_not_overflow_on_huge_coordinates() {
+        let ao_win = super::RoofWindow { x0: 4, y0: 6, x1: 20, y1: 18 };
+        let mut emitter = super::AoEmitter::Indexed {
+            buf: vec![0; 16 * 12],
+            palette: vec![0.25, 0.75],
+            weak_rows: vec![(usize::MAX, 0); 12],
+        };
+        let code = emitter.code_for(0.25, [-1e15, -1e15, 1e15, 1e15], (0.0, 0.0), ao_win);
+        assert_eq!(code, 1);
+        let super::AoEmitter::Indexed { weak_rows, .. } = &emitter else { panic!("expected indexed emitter") };
+        assert!(weak_rows.iter().all(|&(lo, hi)| lo == 0 && hi == 16));
+
+        // Near-zero slope must not overflow 32-bit isize bounds.
+        assert_eq!(super::ray_step_bounds(0, 1e-8, 256, 1000), (0, 256));
+        assert_eq!(super::ray_step_bounds(0, -1e-8, 256, 1000), (0, 256));
     }
 }

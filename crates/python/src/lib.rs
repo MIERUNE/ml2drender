@@ -175,6 +175,16 @@ fn camera_bbox(x: f64, y: f64, zoom: f64, unit: f64, width: u32, height: u32) ->
     ml2drender::reproject::ProjectedView::camera_bbox([x, y], zoom, unit, width, height).into()
 }
 
+#[pyfunction]
+fn epsg(code: u32) -> Option<String> {
+    ml2d_epsg::epsg(code)
+}
+
+#[pyfunction]
+fn epsg_codes() -> Vec<u32> {
+    ml2d_epsg::EPSG_CODES.to_vec()
+}
+
 /// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`)
 /// of the CRS `projjson` (PROJJSON text): its box (min x, min y, max x, max y), its height over its
 /// width, and the grid's CRS units per CSS pixel of a camera at zoom 0. Raises for a grid it does
@@ -255,6 +265,8 @@ fn ml2drender_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit_lng_lat, m)?)?;
     m.add_function(wrap_pyfunction!(fit_size, m)?)?;
     m.add_function(wrap_pyfunction!(camera_bbox, m)?)?;
+    m.add_function(wrap_pyfunction!(epsg, m)?)?;
+    m.add_function(wrap_pyfunction!(epsg_codes, m)?)?;
     m.add_function(wrap_pyfunction!(tile_matrix, m)?)?;
     m.add_function(wrap_pyfunction!(project, m)?)?;
     m.add_function(wrap_pyfunction!(encode_png, m)?)?;

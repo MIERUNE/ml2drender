@@ -25,6 +25,17 @@ pub(in crate::render) enum RoofShape {
 impl RoofShape {
     /// Position along the downhill axis, in units of half the footprint width.
     pub(in crate::render) const SALTBOX_RIDGE: f64 = -0.35;
+    /// Where the two pitches of a gambrel or mansard roof meet, from the ridge at 0 to the eaves at 1.
+    pub(in crate::render) const PITCH_BREAK: f64 = 0.65;
+    /// How much lower the hips of a half-hipped roof start, on the same scale.
+    pub(in crate::render) const HALF_HIP: f64 = 0.5;
+
+    /// The height of a gambrel or mansard roof at `r`, from 1 at the ridge to 0 at the eaves, and how
+    /// much steeper it is there than a single pitch.
+    pub(in crate::render) fn two_pitches(r: f64) -> (f64, f64) {
+        const UPPER: f64 = 0.3 / RoofShape::PITCH_BREAK;
+        if r < Self::PITCH_BREAK { (1. - UPPER * r, UPPER) } else { (2. * (1. - r), 2.) }
+    }
 
     pub(in crate::render) fn default_rise(half_width_m: f64) -> f64 {
         0.7 * half_width_m
@@ -392,3 +403,22 @@ impl Buildings {
         }
     }
 }
+
+/// Heights that both renderers must give the roofs of a footprint from -20 to 20 and from -40 to 40, from the
+/// eaves at 0 to the ridge at 1.
+#[cfg(test)]
+pub(in crate::render) const ROOF_HEIGHTS: [(RoofShape, [f64; 2], f64); 12] = [
+    (RoofShape::Gambrel, [0., 30.], 1.),
+    (RoofShape::Gambrel, [13., 0.], 0.7),
+    (RoofShape::Gambrel, [-16.5, 40.], 0.35),
+    (RoofShape::Mansard, [0., 20.], 1.),
+    (RoofShape::Mansard, [13., 0.], 0.7),
+    (RoofShape::Mansard, [0., -33.], 0.7),
+    (RoofShape::Mansard, [0., 40.], 0.),
+    // The end walls reach halfway up.
+    (RoofShape::HalfHipped, [0., 30.], 1.),
+    (RoofShape::HalfHipped, [0., 40.], 0.5),
+    (RoofShape::HalfHipped, [-20., 0.], 0.),
+    (RoofShape::Hipped, [0., 40.], 0.),
+    (RoofShape::Gabled, [10., 40.], 0.5),
+];

@@ -105,6 +105,20 @@ Without a value in `globalState` or in the style's `state`, the comparison fails
 
 ### Images in a projected CRS
 
+The optional [`@ml2drender/epsg` workspace package](packages/ml2drender-epsg/README.md) supplies offline PROJJSON definitions to both JS renderers. Use `epsgCodes.includes(code)` to check availability. The renderer uses the supplied ellipsoid without changing datums.
+
+```ts
+import { epsg, epsgCodes } from '@ml2drender/epsg';
+
+const tokyo = renderer.projected(epsg(6677));
+await tokyo.render({ bbox: [-10000, -40000, 0, -30000], size: 512 });
+const utm54n = epsg('EPSG:32654').projjson;
+```
+
+The same catalog is available in [Python](crates/python/README.md) and [Swift](crates/apple/README.md) through `Crs.epsg(6677)`. Rust callers can add the [`ml2d-epsg` workspace crate](crates/epsg) and pass the PROJJSON string returned by `ml2d_epsg::epsg(6677)` to `Projection::parse`. The WASM binary has no catalog dependency.
+
+You can also supply your own PROJJSON. For cameras or tiles, add the tile grid used by your map.
+
 ```ts
 const utm = renderer.projected({
   name: 'EPSG:32654',
@@ -267,7 +281,7 @@ await update({ style, view, globalState: { selectedId } });
 // In component cleanup, call unsubscribe() and session.dispose().
 ```
 
-- `submit({ style, view, globalState, featureState, images })` publishes one revision, independently of tile loading.
+- `submit({ style, view, crs, globalState, featureState, images })` publishes one revision, independently of tile loading.
   Omitted state overrides are cleared. A rejected update leaves the previous revision available.
   Equal inputs return `unchanged`. A newer valid input supersedes a pending submission, even when returning
   to the currently applied value. If the newer input is rejected, the last valid submission still applies.
@@ -314,6 +328,48 @@ await update({ style, view, globalState: { selectedId } });
   The session checks for expiration only when you draw. It never polls for new data.
 - With immutable inputs, `immutable: true` skips shared branches. Replace every changed object
   and array when using this option. Leave it off for in-place changes.
+
+#### Use a projected CRS in a session
+
+Pass the same [CRS and tile grid](#rendererprojectedcrs) as for `renderer.projected(crs).renderView(view)`.
+The grid sets the zoom scale. The center stays in longitude and latitude, and bearing rotates the map
+around that center. The CRS overrides the style's projection.
+
+```ts
+const session = createMapSession({ queryable: true });
+const crs = {
+  projjson: utm54n, // PROJJSON for EPSG:32654
+  tileMatrixSet: { origin: [-2_000_000, 6_000_000] as [number, number], extentAtZoom0: 4_000_000 },
+};
+const view = { center: [139.767, 35.681] as [number, number], zoom: 6, width: 800, height: 600 };
+await session.submit({ style, view, crs });
+await session.submitView({ ...view, bearing: 30 }); // Keeps the grid.
+```
+
+Use the drawing loop above. On the presented map, `project` and `unproject` convert between
+longitude/latitude and CSS pixels, and `queryRenderedFeatures` takes those same pixels.
+A center outside the CRS is rejected. To restore the style projection, submit a complete
+snapshot without `crs`.
+
+In a browser, pass `crs` to `createBrowserMap` to enable navigation on that grid.
+
+```ts
+import { createBrowserMap } from '@ml2drender/wasm/browser';
+
+const map = createBrowserMap({ canvas, style, crs, center: [139.767, 35.681], zoom: 6 });
+map.update({ bearing: 30 }); // Keeps the grid.
+// Later, map.update({ crs: undefined }) restores the style projection.
+```
+
+With `attachMapCanvas`, submit the CRS to the session and call `submitView` from
+`onViewChange`. Both controllers use the displayed frame's grid for dragging, pinch and
+wheel zoom, rotation, keyboard navigation, inertia and flights. It takes precedence over
+the controller's `projection` option. A drag that would put the center outside the CRS
+keeps the last valid view. Mercator pixel snapping is disabled on projected grids.
+
+With `createBrowserSession`, the first projected frame also loads
+Wasm on the host for synchronous coordinate conversion. With a custom `createWorkerSession`,
+pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
 #### Draw on a canvas in the browser
 
@@ -508,7 +564,8 @@ revision. During a refresh of the displayed revision, it can send new input
 immediately. By default a synchronous Wasm call already running in the worker
 runs to completion. Consecutive camera updates held for the same declaration can share a single
 worker request. Once the worker accepts the latest view, the earlier calls in that
-group resolve as `superseded`. An invalid view leaves the last valid view in effect.
+group resolve as `superseded`. For an explicit CRS the worker checks each center in order.
+An invalid view leaves the last valid view in effect.
 
 While a submission sent to the worker is pending, `presentFrame` and `present` return `false` without
 drawing. The previous display remains queryable. A new revision notifies `subscribe`
@@ -753,7 +810,7 @@ function locationAt(x: number, y: number) {
 
 Coordinates are CSS pixels from the top left of the displayed image. Size the image's CSS box
 to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped margin, bearing,
-zoom limits and the style's evaluated projection. Mercator preserves explicit longitude wraps.
+zoom limits and the active projection. Mercator preserves explicit longitude wraps.
 An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
 return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
 
@@ -847,7 +904,7 @@ These members of `MapRenderer` are deprecated and will be removed in 2.0:
 |---|---|
 | `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange` | `globalState`, another renderer, or a session |
 | `setStyle` | Another renderer, or a session |
-| `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading` | A session. Sessions do not draw [projected CRSs](#rendererprojectedcrs) yet. |
+| `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading` | A session, including [projected views](#use-a-projected-crs-in-a-session). |
 
 ### Keep an overlay across base style changes
 
@@ -998,15 +1055,15 @@ GL JS evaluates the style at its own zoom on the projected grid, and hillshade s
 
 CRSs are given as PROJJSON (`GeographicCRS` or `ProjectedCRS`, or a `BoundCRS` or `CompoundCRS` of one, whose datum shift and vertical part are ignored). PROJ strings and WKT are not accepted. You can get PROJJSON from `projinfo -o PROJJSON -q EPSG:32654`, for example.
 
-- **Supported methods:** longlat, Transverse Mercator (UTM, national grids), Mercator (including Web Mercator), Lambert Conformal Conic (also the variants for Belgium and Michigan), Albers Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator (variants A and B), Krovak, Colombia Urban, Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical, Cassini-Soldner, American Polyconic, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV and VI, Miller Cylindrical, Gnomonic, Vertical Perspective and Geostationary Satellite (geos), including EPSG's spherical variants. Any ellipsoid, linear unit (e.g. US survey feet) and prime meridian works. A geographic CRS must use degrees from Greenwich. The reference tests use PROJ coordinates. Cassini-Soldner follows EPSG's series (within 0.2 mm of PROJ 1° from the central meridian).
+- **Supported methods:** longlat, Transverse Mercator (UTM, national grids), Mercator (variants A, B and C, plus Web Mercator), Lambert Conformal Conic (also the variants for Belgium and Michigan), Albers Equal Area, Equidistant Conic, Polar and Oblique Stereographic, Hotine Oblique Mercator (variants A and B), Krovak, Colombia Urban, Guam Projection (EPSG 9831), Lambert Azimuthal Equal Area, Azimuthal Equidistant, Lambert Cylindrical Equal Area, Equidistant Cylindrical, Cassini-Soldner, American Polyconic, Orthographic, Equal Earth, Mollweide, Robinson, Sinusoidal, Natural Earth, Winkel Tripel, Aitoff, Hammer, Eckert IV and VI, Miller Cylindrical, Gnomonic, Vertical Perspective and Geostationary Satellite (geos), including EPSG's spherical variants. Any ellipsoid, linear unit (e.g. US survey feet) and prime meridian works. A geographic CRS must use degrees from Greenwich. The reference tests use PROJ coordinates. Cassini-Soldner follows EPSG's series (within 0.2 mm of PROJ 1° from the central meridian).
 - **Coordinates are always (east, north)**, whatever the axes of the CRS, so that north is up. For a CRS that counts to the south or west, such as South Africa's Lo zones (EPSG:2046–2055) and Krovak (EPSG:5513), negate its coordinates.
 - Belgium's variant follows EPSG's definition, which PROJ simplifies (745 m apart).
 - For a world map, generate the CRS with `projinfo -q -o PROJJSON '+proj=eck4 +lon_0=0 +datum=WGS84 +type=crs'`. Other options include `eck6`, `aitoff` and `hammer`. Hammer supports the standard parameters (`W=0.5`, `M=1`).
 - Gnomonic (`gnom`) uses geodesic scale on ellipsoids and the central projection on spheres. Vertical Perspective (EPSG method 9838) follows PROJ's spherical `nsper` model with a positive viewpoint height in metres and zero height of the topocentric origin. For example, `projinfo -q -o PROJJSON '+proj=nsper +lat_0=35 +lon_0=140 +h=35785831 +datum=WGS84 +type=crs'` centers the view on Japan.
 - **TODO, not supported yet:**
   - Modified Azimuthal Equidistant (EPSG 9832).
-  - Other EPSG variants: Mercator (variant C) (EPSG 1044), Lambert Conic Near-Conformal (EPSG 9817), Krovak Modified (EPSG 1042, 1043), Hyperbolic Cassini-Soldner (EPSG 9833), Local Orthographic (EPSG 1130), Transverse Mercator Zoned Grid System (EPSG 9824).
-  - National and local methods: New Zealand Map Grid (EPSG 9811), Laborde Oblique Mercator (EPSG 9813), Guam Projection (EPSG 9831) and Tunisia Mining Grid (EPSG 9816).
+  - Other EPSG variants: Lambert Conic Near-Conformal (EPSG 9817), Krovak Modified (EPSG 1042, 1043), Hyperbolic Cassini-Soldner (EPSG 9833), Local Orthographic (EPSG 1130), Transverse Mercator Zoned Grid System (EPSG 9824).
+  - National and local methods: New Zealand Map Grid (EPSG 9811), Laborde Oblique Mercator (EPSG 9813) and Tunisia Mining Grid (EPSG 9816).
   - Interrupted projections such as Interrupted Goode Homolosine.
   - Other PROJ methods not listed above, such as Bonne, Van der Grinten and Eckert I, II, III and V.
   - Geographic CRSs with a prime meridian other than Greenwich or angles in units other than degrees.

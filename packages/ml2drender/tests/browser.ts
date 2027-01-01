@@ -10,6 +10,7 @@ import {
   type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
   type WorkerMapSession, type WorkerPresentedMap,
 } from '../src/index.ts';
+import { createBrowserMap } from '../src/browser-entry.ts';
 import { recordUpdate } from '../src/frame-update.ts';
 
 type Listener = (event: any) => void;
@@ -377,6 +378,104 @@ function attachUpdate(img: RenderedImage, rects: number[], previous?: symbol, dx
     assert.equal(calls, 8, 'resources do not wait for the fade');
   } finally {
     host.dispose();
+  }
+}
+
+// Projected gestures must keep their screen anchor even at a fractional pixel ratio
+// and with a grid whose zoom zero is smaller than the world.
+{
+  const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
+  const canvas = mockCanvas(253, 181);
+  let rejected = 0;
+  const datum = { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } };
+  const map = createBrowserMap({
+    canvas: canvas as unknown as HTMLCanvasElement, wasm, execution: 'main',
+    onSubmit(result) { if (result.status === 'rejected') rejected++; },
+    style: { version: 8, sources: {}, layers: [] },
+    crs: { projjson: { type: 'GeographicCRS', datum }, tileMatrixSet: { origin: [-90, 90], extentAtZoom0: 180 } },
+    center: [10, 50], zoom: 4, bearing: 37, pixelRatio: () => 1.25,
+    reducedMotion: () => true, scheduleFrame: () => 1, cancelFrame() {},
+  });
+  const shown = () => map.session.presented.getSnapshot()!;
+  function display(action?: () => void) {
+    return new Promise<void>((resolve, reject) => {
+      const previous = shown();
+      const done = map.session.presented.subscribe(frame => {
+        if (!frame || frame === previous) return;
+        done();
+        clearTimeout(timer);
+        resolve();
+      });
+      const timer = setTimeout(() => { done(); reject(new Error('No projected frame')); }, 3000);
+      action?.();
+    });
+  }
+  const pointer = (x: number, y: number, pointerId = 1) => ({ clientX: x + 10, clientY: y + 20, pointerId, button: 0 });
+  function close(actual: number[] | null, expected: number[]) {
+    assert.ok(actual && actual.every((x, i) => Math.abs(x - expected[i]) < 1e-7), JSON.stringify({ actual, expected }));
+  }
+  try {
+    await display();
+    const anchor = shown().unproject([90, 60])!;
+    canvas.dispatch('pointerdown', pointer(90, 60));
+    await display(() => canvas.dispatch('pointermove', pointer(111.25, 80.5)));
+    canvas.dispatch('pointerup', pointer(111.25, 80.5));
+    close(shown().project(anchor), [111.25, 80.5]);
+    await display(() => canvas.dispatch('wheel', { ...pointer(111.25, 80.5), deltaY: -150 }));
+    close(shown().project(anchor), [111.25, 80.5]);
+    assert.equal(shown().view.zoom, 4.5);
+
+    canvas.dispatch('pointerdown', pointer(81.25, 80.5));
+    canvas.dispatch('pointerdown', pointer(141.25, 80.5, 2));
+    await display(() => canvas.dispatch('pointermove', pointer(161.25, 140.5, 2)));
+    canvas.dispatch('pointerup', pointer(161.25, 140.5, 2));
+    canvas.dispatch('pointerup', pointer(81.25, 80.5));
+    close(shown().project(anchor), [121.25, 110.5]);
+
+    await display(() => canvas.dispatch('keydown', { key: 'ArrowRight' }));
+    close(shown().project(anchor), [21.25, 110.5]);
+    const start = shown().view;
+    // A zoom of one level around the marker moves the center halfway to it.
+    const target = shown().unproject([(126.5 + 21.25) / 2, (90.5 + 110.5) / 2])!;
+    const ease = map.controller.motion.easeTo(start, { center: target, zoom: start.zoom + 1, durationMs: 250 }, 0);
+    const mid = ease.sample(125)!.view;
+    const k = 1 - 2 ** (start.zoom - mid.zoom);
+    close(shown().project(mid.center), [126.5 + (21.25 - 126.5) * k, 90.5 + (110.5 - 90.5) * k]);
+    const inertia = map.controller.motion.panInertia(start, [500, 0], 0);
+    const end = inertia.sample(inertia.durationMs)!;
+    close(shown().project(end.view.center), [126.5 - 15, 90.5]);
+    const flight = map.controller.motion.flyTo(start, { center: [12, 52], zoom: 6, durationMs: 300 }, 0);
+    assert.ok(flight.sample(150)!.view.zoom < 6);
+    close(flight.sample(300)!.view.center, [12, 52]);
+
+    // Dragging past the orthographic horizon cannot replace the valid view.
+    await display(() => map.update({
+      center: [0, 0], zoom: 0, bearing: 0,
+      crs: {
+        projjson: { type: 'ProjectedCRS', base_crs: { datum }, conversion: { method: { name: 'Orthographic' },
+          parameters: [{ name: 'Latitude of natural origin', value: 0 }, { name: 'Longitude of natural origin', value: 0 }] } },
+        tileMatrixSet: { origin: [-2e7, 2e7], extentAtZoom0: 4e7 },
+      },
+    }));
+    const before = shown();
+    map.update({ center: [180, 0] });
+    await nextTurn();
+    assert.equal(shown(), before);
+    canvas.dispatch('pointerdown', pointer(90, 80));
+    canvas.dispatch('pointermove', pointer(240, 80));
+    await nextTurn();
+    assert.equal(shown(), before);
+    assert.equal(rejected, 1);
+    await display(() => canvas.dispatch('pointermove', pointer(100, 80)));
+    canvas.dispatch('pointerup', pointer(100, 80));
+    close(shown().project([0, 0]), [136.5, 90.5]);
+
+    await display(() => map.update({ crs: undefined, center: [0, 0], zoom: 4 }));
+    const origin = shown().project([0, 0])!;
+    await display(() => canvas.dispatch('keydown', { key: 'ArrowRight' }));
+    close(shown().project([0, 0]), [origin[0] - 100, origin[1]]);
+  } finally {
+    map.dispose();
   }
 }
 

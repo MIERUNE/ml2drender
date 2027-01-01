@@ -40,6 +40,14 @@ impl Warp {
         split: crate::render::Split,
     ) -> Vec<Vec<[f64; 2]>> {
         use mvt::GeomType;
+        let visible_y = self.globe_visible_y_range();
+        if let Some([lo, hi]) = visible_y {
+            let all_below = geom.iter().flatten().all(|p| p[1] > hi);
+            let all_above = geom.iter().flatten().all(|p| p[1] < lo);
+            if all_below || all_above {
+                return Vec::new();
+            }
+        }
         let caps = if ty == GeomType::Polygon { self.polar_caps(&geom) } else { Vec::new() };
         let capped = !caps.is_empty();
         if capped {
@@ -82,7 +90,7 @@ impl Warp {
             crate::render::Split::Grid { cell, unit } => {
                 let max_d = if cell.is_finite() { cell * std::f64::consts::SQRT_2 } else { 0.0 };
                 let safe_r2 = if max_d > 0.0 { self.globe_safe_radius_sq(max_d) } else { 0.0 };
-                crate::render::densify_grid_bounded(line, cell, unit, (safe_r2, max_d * max_d), to_crs)
+                crate::render::densify_grid_bounded(line, cell, unit, (safe_r2, max_d * max_d), visible_y, to_crs)
             }
         };
         // Output pixels, as `world_to_screen`.
@@ -91,12 +99,22 @@ impl Warp {
             GeomType::Point => projected.extend(geom.iter().flatten().filter_map(|&p| self.on_map(p)).map(|s| vec![s])),
             GeomType::LineString => {
                 for line in &geom {
+                    if let Some([lo, hi]) = visible_y
+                        && (line.iter().all(|p| p[1] > hi) || line.iter().all(|p| p[1] < lo))
+                    {
+                        continue;
+                    }
                     projected.extend(self.visible_runs(&densify(line), false, None).into_iter().map(|r| r.points));
                 }
             }
             GeomType::Polygon => {
                 let (mut runs, mut hidden) = (Vec::new(), Vec::new());
                 for ring in &geom {
+                    if let Some([lo, hi]) = visible_y
+                        && (ring.iter().all(|p| p[1] > hi) || ring.iter().all(|p| p[1] < lo))
+                    {
+                        continue;
+                    }
                     let ring = if capped { densify_capped(ring, &densify, to_crs, tol) } else { densify(ring) };
                     let mut parts = self.visible_runs(&ring, true, limit);
                     match parts.as_slice() {

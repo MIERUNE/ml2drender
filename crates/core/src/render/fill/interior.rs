@@ -521,8 +521,10 @@ fn draw_globe_poles<F: Fn([f64; 2]) -> [f64; 2]>(
     scratch: &mut FillScratch,
 ) {
     let (FillShape { polygon, points, .. }, canonical) = (*shape, tile.tf.tile.canonical);
-    let north = (canonical.y == 0).then(|| warp.north_pole()).flatten();
-    let south = (canonical.y == (1u32 << canonical.z) - 1).then(|| warp.south_pole()).flatten();
+    let north = (canonical.y == 0 && f64::from(polygon.bounds[1]) <= 0.0).then(|| warp.north_pole()).flatten();
+    let south = (canonical.y == (1u32 << canonical.z) - 1 && f64::from(polygon.bounds[3]) >= EXTENT)
+        .then(|| warp.south_pole())
+        .flatten();
     if north.is_none() && south.is_none() {
         return;
     }
