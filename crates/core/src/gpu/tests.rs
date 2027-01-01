@@ -3366,6 +3366,18 @@ fn a_globe_with_terrain_moves() {
             ],
         ),
         (3., vec![(at(0.5, [139.7, 35.6], 0.), 60.)]),
+        // Any turn of the longitude, on a globe and in a transition from it.
+        (
+            3.,
+            vec![
+                (at(13., [139.7, 35.6], 0.), 0.),
+                (at(11.3, [180., 35.6], 0.), 0.),
+                (at(11.6, [-180., 35.6], 0.), 45.),
+                (at(11.6, [499.7, 35.6], 30.), 45.),
+                (at(7.9, [200., 10.], 0.), 45.),
+                (at(7.9, [-220.3, 35.6], 0.), 0.),
+            ],
+        ),
     ] {
         let mut r = round_hills(exaggeration, cameras[0].0);
         let mut gpu = Gpu::default();

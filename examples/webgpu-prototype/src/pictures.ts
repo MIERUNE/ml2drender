@@ -219,7 +219,7 @@ export const heatmap = (view: string) => `${view}
 @group(1) @binding(1) var density: texture_2d<f32>;
 @group(1) @binding(4) var linearSampler: sampler;
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-  if (view.globe[6].w != 0 && view.along == 0) { return project(cellCorner(i)); }
+  if (view.globe[6].w != 0 && view.along <= 0) { return project(worldCorner(i)); }
   return vec4f(vec2f(vec2u(i & 1u, i >> 1u)) * 4.0 - 1.0, 0, 1);
 }
 fn ramp(i: i32) -> vec4f {

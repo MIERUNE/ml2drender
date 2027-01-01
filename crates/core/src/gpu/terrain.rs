@@ -349,7 +349,11 @@ impl Renderer {
     ) -> Option<View> {
         let (focus, relief) = self.globe_relief(view, warp);
         self.gpu.globe_relief = relief;
-        let level = level?;
+        let mut level = level?;
+        if warp.globeness() > 0. {
+            // The center of the tiles is between -180 and 180 degrees. That of the view need not be.
+            level.center[0] += ((view.center[0] - level.center[0]) / 360.).round() * 360.;
+        }
         if relief == [0.; 2] {
             return Some(level);
         }

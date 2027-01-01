@@ -177,6 +177,8 @@ const WORLD_LINES = { type: 'geojson', data: { type: 'FeatureCollection', featur
   { type: 'Feature', id: i + 1, properties: { kind: i % 3, name: `Line number ${i + 1}` }, geometry: { type: 'LineString', coordinates: i < 7 ? [[-179, i * 25 - 75], [0, i * 25 - 70], [179, i * 25 - 75]] : [[i * 50 - 520, -80], [i * 50 - 500, 0], [i * 50 - 520, 80]] } })) } };
 const TEXT = { 'text-field': ['get', 'name'], 'text-font': ['Test Font'], 'text-size': 15 };
 const INK = { 'text-color': by('#a00', '#00a'), 'text-halo-color': '#fff', 'text-halo-width': 1.5 };
+const TURNED: Step[] = [[180, 20], [200, -30], [-200, 50], [540, 0]].map(([x, y]) => ({ view: { zoom: 11.4, center: [x!, y!] } }));
+const WORLDS: Step[] = [{ view: { zoom: 0.4, center: [10, 0], bearing: 90 } }, { view: { zoom: 0.6, center: [200, 20], bearing: -90 } }, { view: { zoom: 0.8, bearing: 60 } }];
 const GLOBES = {
   background: [[], {}, [{ view: { zoom: 0.5, center: [139, 60] } }, { paint: ['background-opacity', 0.5] }, { paint: ['background-pattern', 'dot'] }, ...spins]],
   atmosphere: [[], {}, [{ view: { zoom: 0.5, center: [139, 60] } }, { view: { zoom: 1 } }, { paint: ['background-opacity', 0.5] }, { paint: ['background-color', '#024'] }, { paint: ['background-opacity', undefined] }, ...spins]],
@@ -203,6 +205,14 @@ const GLOBES = {
       { view: { zoom: 16 } }, { view: { zoom: 16.6, bearing: 70 } }, { paint: ['fill-extrusion-opacity', 0.6] }, { view: { center: [10.001, 20.001], pixelRatio: 2 } }]],
   worldImage: [[{ type: 'raster' }], { type: 'image', url: 'https://local/picture', coordinates: [[-180, 85], [180, 85], [180, -85], [-180, -85]] }, spins],
   hillshade: [[{ type: 'hillshade' }], source('hills', 'raster-dem', { tileSize: 256 }), spins],
+  /** Where a globe turns into a flat map, at longitudes of more than half a turn. */
+  turnedFill: [[{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]) } }], source('squares', 'vector'), TURNED],
+  turnedRaster: [[{ type: 'raster' }], source('photo', 'raster', { tileSize: 256 }), TURNED],
+  turnedHills: [[{ type: 'hillshade' }], source('hills', 'raster-dem', { tileSize: 256 }), TURNED],
+  /** Several worlds one behind the other, if the map is tilted. */
+  worlds: [[{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]), 'fill-opacity': 0.5 } }], source('squares', 'vector'), WORLDS],
+  worldsRaster: [[{ type: 'raster', paint: { 'raster-opacity': 0.5 } }], source('photo', 'raster', { tileSize: 256, maxzoom: 0 }), WORLDS],
+  worldsHeatmap: [[{ type: 'heatmap', paint: { 'heatmap-radius': 25 } }], WORLD, WORLDS],
   relief: [[{ type: 'color-relief', paint: { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], 100, '#036', 300, '#6a4', 500, '#fc8', 700, '#fff'] } }], source('hills', 'raster-dem', { tileSize: 256 }), spins],
   circle: [[{ type: 'circle', paint: { 'circle-radius': by(8, 14), 'circle-color': by('#f00', '#00f'), 'circle-opacity': 0.7 } }], WORLD, [
     ...spins, { paint: ['circle-stroke-width', 3] }, { paint: ['circle-pitch-scale', 'viewport'] }, { paint: ['circle-pitch-alignment', 'map'] }, { paint: ['circle-radius', 30] },

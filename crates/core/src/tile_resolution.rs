@@ -336,8 +336,7 @@ impl Renderer {
             // The tiles are those of a larger view around another center.
             Some(ActiveProjection::Globe { view, warp }) if warp.globeness() == 0. => {
                 let [lng, lat] = view.center;
-                let [x, y] = [tile::mercator_x(lng), tile::mercator_y(lat)].map(|v| v * t.world_size);
-                (*view, [x + ((t.center[0] - x) / t.world_size).round() * t.world_size, y])
+                (*view, [tile::mercator_x(lng), tile::mercator_y(lat)].map(|v| v * t.world_size))
             }
             // On the GPU, what stands on terrain.
             #[cfg(feature = "gpu-prototype")]
@@ -674,6 +673,23 @@ impl Renderer {
 mod tests {
     use super::PointBuffer;
     use crate::View;
+
+    #[cfg(feature = "cpu-extrusion")]
+    #[test]
+    fn tilted_buildings_and_tile_selection_use_the_same_world() {
+        let style = r#"{"version":8,"sources":{},"layers":[]}"#;
+        for (lng, bearing) in [(0., 90.), (180., -90.), (-220.3, 90.), (499.7, -90.)] {
+            let view = View { center: [lng, 0.], bearing, tiled: false, ..View::tile(0, 0, 0, 512) };
+            let mut r = crate::Renderer::new(style, view).unwrap();
+            assert!(r.set_pitch(60.));
+            let (_, center) = r.tilted_view().unwrap();
+            let warp = r.active_warp().unwrap();
+            let output = r.transform.reprojected(warp.clone());
+            let (level, _) = output.before_tilt().unwrap();
+            assert_eq!(level.center, center, "lng={lng}, bearing={bearing}");
+            assert_eq!(center[0], crate::tile::mercator_x(lng) * level.world_size);
+        }
+    }
 
     #[test]
     fn only_tiles_with_wide_or_unknown_labels_keep_a_whole_tile_of_points() {

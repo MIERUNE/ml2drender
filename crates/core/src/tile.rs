@@ -308,8 +308,6 @@ impl Transform {
         let ([lng, lat], (pitch, ..)) = (warp.globe_center()?, warp.tilt()?);
         let [w, h] = warp.size.map(|n| (n - 2 * warp.margin) as f64 / self.pixel_ratio);
         let mut t = Transform::unconstrained([lng, lat], self.zoom, self.bearing_deg, w, h, self.pixel_ratio);
-        // In the world whose tiles this view has.
-        t.center[0] += ((self.center[0] - t.center[0]) / t.world_size).round() * t.world_size;
         let margin = 2. * warp.margin as f64 / self.pixel_ratio;
         (t.width, t.height) = (w + margin, h + margin);
         Some((t, pitch))

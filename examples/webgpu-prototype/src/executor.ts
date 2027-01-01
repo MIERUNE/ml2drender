@@ -62,7 +62,7 @@ interface Header {
     owner?: [number, number] | null; label?: Label; repeat?: Repeat | null; sheet?: number | null;
     /** Of a background: a premultiplied color, or an image like those of a pattern. */
     color?: [number, number, number, number]; picture?: Picture;
-    /** What puts the tile on a globe, and one if this draws all of a sphere. */
+    /** What puts the tile on a globe, and one if this draws all of a sphere, or less than zero for so many worlds of a flat map. */
     globe?: number[] | null; disk?: number;
     /** Of buildings on a globe: the ambient light and intensity, the light that comes from a direction, and that direction in the frame of the tile and on the flat map. */
     globeLight?: { explicitAmbient: boolean; ambient: number[]; direct: number[]; onGlobe: number[]; onMap: number[] };
@@ -217,6 +217,8 @@ fn cellCorner(i: u32) -> vec2f {
   let y = select(select(f32(at.y) * 8192 / f32(n), 32768, at.y > i32(n)), -32768, at.y < 0);
   return vec2f(f32(at.x) * 8192 / f32(n), y);
 }
+/** Corner i of all that a globe shows. If 'along' is less than zero, that is so many worlds of a flat map side by side. */
+fn worldCorner(i: u32) -> vec2f { return cellCorner(i) * vec2f(max(-view.along, 1), 1); }
 fn foreign(p: vec4f) -> bool { return view.owner != 0 && textureLoad(owners, vec2i(p.xy), 0).x != view.owner; }`;
 const VIEW_CLASSES = `${PLACE}
 @group(1) @binding(0) var<storage, read> classes: array<u32>;
@@ -387,6 +389,7 @@ const GLOBE_COVER = `${PLACE}
 const GLOBE = `${PLACE}
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   // In a transition, the two ends of the flat map are apart behind a pole. The last column is between them.
+  if (view.along < 0) { return project(worldCorner(i)); }
   if (view.along == 0) {
     let n = u32(view.globe[6].x);
     let cell = i / 6;
@@ -1832,7 +1835,8 @@ export class Executor {
       }
       if (kind === 'globe') {
         pass.setStencilReference(mark);
-        pass.draw(draws[i]!.disk ? 3 : cellCorners(globe!) / globe![24]! * (globe![24]! + 1));
+        const { disk = 0 } = draws[i]!;
+        pass.draw(disk > 0 ? 3 : disk < 0 ? cellCorners(globe!) : cellCorners(globe!) / globe![24]! * (globe![24]! + 1));
         return;
       }
       if (kind === 'world' || kind === 'sheets') {
@@ -1862,7 +1866,7 @@ export class Executor {
         }
         pass.setBindGroup(1, bind);
         if (!picture) {
-          pass.draw(globe && !draws[i]!.disk ? cellCorners(globe) : 3);
+          pass.draw(globe && (draws[i]!.disk ?? 0) <= 0 ? cellCorners(globe) : 3);
           return;
         }
         if (globe && !pieces[0]![1]) {
