@@ -35,7 +35,7 @@ A result only has meaning with its style, place, zoom, size, pixel ratio, networ
 
 ## Open questions
 
-- Which values count as good? [MapLibre GL JS under the same conditions](../measurements/gl-js-experience.md) gives a reference. ml2drender loads sooner but follows drags and zooms more slowly on a phone profile. No thresholds are set yet.
+- Which values count as good? The [GL JS comparison](../measurements/gl-js-experience.md) and [zoom replay](../measurements/zoom-response.md) show earlier first tiles but slower zoom response on the phone profile. Check both on a real phone, including code downloads on first visits, before setting thresholds.
 - How closely does the replay match a browser? It has no compositor, canvas upload or worker transfer. Map Speed Index and Map Complete [matched headless Chrome](../measurements/glyph-loading.md#comparison-with-the-node-replay) within 7% for Tokyo. A worker session and the drag metrics have not been compared.
 - Should the metrics combine into one score? A score hides which part regressed, so report them separately for now.
 - Should CI track them? Timings on shared runners vary. Request counts and bytes hardly do.
