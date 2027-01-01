@@ -54,6 +54,10 @@ impl<'a> OnGlobe<'a> {
         if self.shrinks { size * self.warp.globe_perspective_scale(p.map(|v| v / self.world_size)) } else { size }
     }
 
+    fn hides(&self, p: [f64; 2]) -> bool {
+        self.warp.hides(p.map(|v| v / self.world_size))
+    }
+
     /// The corners of the parts of a circle with a radius in CSS pixels, if it lies on the ground.
     fn grid(&self, p: [f64; 2], radius: f64) -> Option<CircleGrid> {
         if !self.flat_on_ground {

@@ -14,9 +14,12 @@ pub(crate) struct HeightField {
     origin: [f64; 2],
     step: [f64; 2],
     pub(super) size: [usize; 2],
-    max_height: f64,
+    /// The lowest and the highest sample.
+    pub(super) range: [f64; 2],
     blocks: Vec<Block>,
     samples: Vec<f32>,
+    /// Whether the first and the last row go on to a pole.
+    caps: [bool; 2],
 }
 
 /// Inclusive sample bounds, before adding neighbors for normals.
@@ -31,6 +34,11 @@ pub(crate) struct GridPatch {
 impl GridPatch {
     pub(super) fn full([cols, rows]: [usize; 2]) -> Self {
         Self { left: 0, right: cols - 1, top: 0, bottom: rows - 1 }
+    }
+
+    /// Whether the samples of a new place could have changed. The rest inside the bounds is often the same.
+    pub(super) fn tall(&self) -> bool {
+        self.bottom - self.top >= 8
     }
 
     // A changed sample affects the slopes one step away on each axis.
@@ -96,7 +104,15 @@ impl HeightField {
         if step.iter().any(|&d| d <= 0.) {
             return Err(Error::Unsupported("empty GPU elevation grid".into()));
         }
-        let max_height = samples.iter().fold(0_f64, |m, h| m.max(f64::from(h.abs())));
+        Ok(Self::on([origin, step], size, samples))
+    }
+
+    /// A grid from its first sample and the distance of two, as parts of the world.
+    pub(super) fn on([origin, step]: [[f64; 2]; 2], size: [usize; 2], samples: Vec<f32>) -> Self {
+        let range = samples.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], &h| {
+            let h = f64::from(h);
+            [lo.min(h), hi.max(h)]
+        });
         const SIDE: usize = 8;
         let [cols, rows] = size;
         let mut blocks = Vec::new();
@@ -114,7 +130,41 @@ impl HeightField {
                 blocks.push(Block { start: [x, y], end, heights: [lo.into(), hi.into()] });
             }
         }
-        Ok(Self { origin, step, size, samples, max_height, blocks })
+        Self { origin, step, size, samples, range, blocks, caps: [false; 2] }
+    }
+
+    /// The same on a globe, where the ground goes on beyond the edges of the map in the north and south.
+    pub(super) fn with_poles(self) -> Self {
+        let last = self.point(0, self.size[1] - 1)[1];
+        Self { caps: [self.origin[1] < 1e-9, last > 1. - 1e-9], ..self }
+    }
+
+    /// What says which cells there are.
+    pub(super) fn shape(&self) -> ([usize; 2], [bool; 2]) {
+        (self.size, self.caps)
+    }
+
+    /// The size of a cell as a part of the world.
+    pub(super) fn cells(&self) -> [f64; 2] {
+        self.step
+    }
+
+    pub(super) fn point(&self, x: usize, y: usize) -> [f64; 2] {
+        [self.origin[0] + self.step[0] * x as f64, self.origin[1] + self.step[1] * y as f64]
+    }
+
+    /// The first and the last sample of each block on both axes, its heights and the number of its indices.
+    pub(super) fn parts(&self) -> impl Iterator<Item = ([usize; 2], [usize; 2], [f64; 2], usize)> + '_ {
+        self.blocks.iter().map(|b| (b.start, b.end, b.heights, b.count()))
+    }
+
+    pub(super) fn vertex_count(&self) -> usize {
+        self.size[0] * self.size[1] + self.size[0] * self.caps.iter().filter(|cap| **cap).count()
+    }
+
+    pub(super) fn index_count(&self) -> usize {
+        let caps = self.caps.iter().filter(|cap| **cap).count();
+        (self.size[0] - 1) * ((self.size[1] - 1) * 6 + caps * 3)
     }
 
     fn z(&self, x: usize, y: usize) -> f64 {
@@ -175,9 +225,19 @@ impl HeightField {
         rows
     }
 
+    /// The poles, as high as the end of each column. They follow the samples.
+    pub(super) fn poles(&self) -> Vec<[u32; 4]> {
+        let [w, h] = self.size;
+        let mut rows = Vec::new();
+        for (_, (y, row)) in self.caps.iter().zip([(0, 0xffff), (h - 1, 0xfffe)]).filter(|(cap, _)| **cap) {
+            rows.extend((0..w).map(|x| [0, 0, self.samples[y * w + x].to_bits(), (x | (row << 16)) as u32]));
+        }
+        rows
+    }
+
     pub(super) fn indices(&self) -> Vec<u32> {
         let [w, h] = self.size.map(|n| n as u32);
-        let mut indices = Vec::with_capacity(((w - 1) * (h - 1) * 6) as usize);
+        let mut indices = Vec::with_capacity(self.index_count());
         for block in &self.blocks {
             for y in block.start[1]..block.end[1] {
                 for x in block.start[0]..block.end[0] {
@@ -185,6 +245,11 @@ impl HeightField {
                     indices.extend([a, a + 1, a + w + 1, a, a + w + 1, a + w]);
                 }
             }
+        }
+        let mut pole = w * h;
+        for (_, edge) in self.caps.iter().zip([0, w * (h - 1)]).filter(|(cap, _)| **cap) {
+            indices.extend((0..w - 1).flat_map(|x| [pole + x, edge + x, edge + x + 1]));
+            pole += w;
         }
         indices
     }
@@ -200,7 +265,15 @@ impl HeightField {
         ((xy - self.origin[i]) / self.step[i]).clamp(0., (self.size[i] - 1) as f64)
     }
 
-    fn sample(&self, xy: [f64; 2]) -> f64 {
+    /// Whether a point of the world is above the grid.
+    pub(super) fn covers(&self, xy: [f64; 2]) -> bool {
+        (0..2).all(|i| {
+            let cell = (xy[i] - self.origin[i]) / self.step[i];
+            (-1e-6..=(self.size[i] - 1) as f64 + 1e-6).contains(&cell)
+        })
+    }
+
+    pub(super) fn sample(&self, xy: [f64; 2]) -> f64 {
         let cell = |i: usize| {
             let v = self.coordinate(i, xy[i]);
             let k = (v as usize).min(self.size[i] - 2);
@@ -219,8 +292,9 @@ impl HeightField {
 
 /// Inverse of the camera rotation and perspective division. Also sent to
 /// the fragment shader so that a point query samples the same map position.
+/// The second part is what the picture of the ground has more than the view on each side.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Drape(pub(crate) [f64; 4]);
+pub(crate) struct Drape(pub(crate) [f64; 4], pub(crate) [f64; 2]);
 
 impl Drape {
     pub(crate) fn map_point(self, center: [f64; 2], screen: [f64; 2], depth: f64) -> Option<[f64; 2]> {
@@ -228,14 +302,20 @@ impl Drape {
         let w = near / (1. - depth);
         let u = (screen[0] - center[0]) * (w / focal) + center[0];
         let v = (screen[1] - center[1]) * (w / focal) * cos + (focal - w) * sin + center[1];
-        ((0.0..center[0] * 2.).contains(&u) && (0.0..center[1] * 2.).contains(&v)).then_some([u, v])
+        let p = [u + self.1[0], v + self.1[1]];
+        (0..2).all(|i| (0.0..(center[i] + self.1[i]) * 2.).contains(&p[i])).then_some(p)
     }
 }
 
 pub(crate) struct Camera<'a> {
     t: &'a Transform,
     grid: Option<&'a HeightField>,
+    /// A coarser grid for the distance, and the cells that it leaves to the other.
+    far: Option<(&'a HeightField, [usize; 4])>,
+    /// The middle of the view.
     center: [f64; 2],
+    /// The middle of the picture of the ground, which has the same place in the world.
+    middle: [f64; 2],
     focus_z: f64,
     scale: f64,
     focal: f64,
@@ -280,14 +360,45 @@ impl<'a> Camera<'a> {
         Self {
             t,
             grid,
-            center: t.pixel_size().map(|d| d as f64 * 0.5),
+            far: None,
+            center: [0, 1].map(|i| t.pixel_size()[i] as f64 * 0.5 - t.ground_margin()[i]),
+            middle: t.pixel_size().map(|d| d as f64 * 0.5),
             focus_z,
             scale,
-            focal: 1.5 * t.height * t.pixel_ratio,
+            focal: 1.5 * t.viewport_size[1] * t.pixel_ratio,
             sin,
             cos,
             tiled,
         }
+    }
+
+    pub(super) fn with_far(self, far: Option<(&'a HeightField, [usize; 4])>) -> Self {
+        Self { far, ..self }
+    }
+
+    fn sample(&self, near: &HeightField, xy: [f64; 2]) -> f64 {
+        self.far.map(|(far, _)| far).filter(|far| !near.covers(xy) && far.covers(xy)).unwrap_or(near).sample(xy)
+    }
+
+    /// The corners of the ground that the view shows, in pixels from the center, if it is level and `z` pixels
+    /// above the center.
+    pub(super) fn shown(&self, z: f64) -> [[f64; 2]; 4] {
+        let [x, y] = self.center;
+        let tan = self.sin / self.cos;
+        [[-x, -y], [x, -y], [x, y], [-x, y]].map(|[u, v]| {
+            let w = (self.focal - z / self.cos) / (1. + v * tan / self.focal);
+            [u * w / self.focal, (v * w / self.focal + z * self.sin) / self.cos]
+        })
+    }
+
+    /// How far above the center a height in meters is.
+    pub(super) fn elevation(&self, h: f64) -> f64 {
+        (h - self.focus_z) * self.scale
+    }
+
+    /// How far above the center the camera is.
+    pub(super) fn altitude(&self) -> f64 {
+        self.focal * self.cos
     }
 
     /// The lowest and the highest ground below points of a tile.
@@ -297,7 +408,7 @@ impl<'a> Camera<'a> {
         let corner = [tile.canonical.x as f64 + tile.wrap as f64 * count, tile.canonical.y as f64];
         points
             .iter()
-            .map(|&p| grid.sample(std::array::from_fn(|i| (corner[i] + p[i] / EXTENT) / count)))
+            .map(|&p| self.sample(grid, std::array::from_fn(|i| (corner[i] + p[i] / EXTENT) / count)))
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), z| (lo.min(z), hi.max(z)))
     }
 
@@ -310,12 +421,12 @@ impl<'a> Camera<'a> {
     pub(crate) fn clip_triangle(&self, points: [(Point, f64); 3], emit: impl FnMut([f32; 3], f64)) {
         let camera = points.map(|([x, y, h], value)| {
             let [u, v] = self.t.world_to_screen([x, y]);
-            let dy = v - self.center[1];
+            let dy = v - self.middle[1];
             let z = (h - self.focus_z) * self.scale;
             // Orthographic tiles use elevation for depth. Keep the
             // interpolated attribute independent of the depth in both views.
             let depth = if self.tiled { h } else { self.focal - dy * self.sin - z * self.cos };
-            [u - self.center[0], dy * self.cos - z * self.sin, depth, value]
+            [u - self.middle[0], dy * self.cos - z * self.sin, depth, value]
         });
         emit_clipped(camera, self.center, self.focal, self.tiled, emit);
     }
@@ -332,7 +443,7 @@ impl<'a> Camera<'a> {
         let unit = size / EXTENT * self.t.pixel_ratio;
         Tilt {
             center: self.center,
-            rotation: [c * unit, s * unit, x - self.center[0], y - self.center[1]],
+            rotation: [c * unit, s * unit, x - self.middle[0], y - self.middle[1]],
             focus: self.focus_z as f32,
             scale: self.scale as f32,
             meter: self.scale / unit,
@@ -340,23 +451,42 @@ impl<'a> Camera<'a> {
         }
     }
 
+    /// Output pixels per meter in the middle of the view.
+    pub(super) fn meter(&self) -> f64 {
+        self.scale
+    }
+
+    /// The middle of the view and that of the picture of the ground.
+    pub(super) fn middles(&self) -> [[f64; 2]; 2] {
+        [self.center, self.middle]
+    }
+
     pub(super) fn drape(&self) -> Drape {
-        Drape([self.sin, self.cos, self.focal, self.focal * 0.01])
+        Drape([self.sin, self.cos, self.focal, self.focal * 0.01], self.t.ground_margin())
     }
 
     // Keep the origin relative to the view in f64 until the last step.
     // Prefer CPU clipping if huge off-screen distances would lose subpixel detail.
     pub(super) fn grid_view(&self) -> Option<GridView> {
-        let g = self.grid?;
+        self.view_of(self.grid?, None)
+    }
+
+    /// The same for the coarser grid.
+    pub(super) fn far_view(&self) -> Option<GridView> {
+        let (far, skip) = self.far?;
+        self.view_of(far, Some(skip))
+    }
+
+    fn view_of(&self, g: &HeightField, skip: Option<[usize; 4]>) -> Option<GridView> {
         let [u, v] = self.t.world_to_screen(g.origin.map(|p| p * self.t.world_size));
-        let origin = [u - self.center[0], v - self.center[1]];
+        let origin = [u - self.middle[0], v - self.middle[1]];
         let [dx, dy] = g.step.map(|p| p * self.t.world_size * self.t.pixel_ratio);
         let (s, c) = self.t.bearing_rad.sin_cos();
         const LIMIT: f64 = 65536.;
         if origin.iter().any(|v| v.abs() > LIMIT)
             || dx * g.size[0] as f64 > LIMIT
             || dy * g.size[1] as f64 > LIMIT
-            || g.max_height * self.scale > LIMIT
+            || g.range[1].max(-g.range[0]) * self.scale > LIMIT
             || dx.min(dy) < 1e-6
         {
             return None;
@@ -369,6 +499,7 @@ impl<'a> Camera<'a> {
             y: [-s * dy, c * dy],
             focus: self.focus_z,
             scale: self.scale,
+            skip,
         })
     }
 
@@ -378,7 +509,7 @@ impl<'a> Camera<'a> {
             if need_plane {
                 // With pitch alone, put the map on a transparent plane at sea level.
                 let corners = [[0., 0.], [2., 0.], [0., 2.], [2., 2.]].map(|[x, y]| {
-                    let [u, v] = self.t.screen_to_world([x * self.center[0], y * self.center[1]]);
+                    let [u, v] = self.t.screen_to_world([x * self.middle[0], y * self.middle[1]]);
                     [u, v, 0.]
                 });
                 for tri in [[0, 1, 3], [0, 3, 2]] {
@@ -431,6 +562,8 @@ pub(crate) struct GridView {
     y: [f64; 2],
     focus: f64,
     scale: f64,
+    /// The cells that another grid shows: the first and the end of the columns and rows.
+    skip: Option<[usize; 4]>,
 }
 
 impl GridView {
@@ -439,9 +572,24 @@ impl GridView {
             "origin":self.origin,"x":self.x,"y":self.y})
     }
 
+    /// How to find the cell of a point in pixels from the middle of the picture of the ground: the first sample, the
+    /// number of samples, and what a pixel is along each axis.
+    pub(super) fn inverse(&self, grid: &HeightField) -> [f64; 8] {
+        let along = |[x, y]: [f64; 2]| [x, y].map(|v| v / (x * x + y * y));
+        let ([a, b], [c, d]) = (along(self.x), along(self.y));
+        let [columns, rows] = grid.size.map(|n| n as f64);
+        [self.origin[0], self.origin[1], columns, rows, a, b, c, d]
+    }
+
     // The five clip distances are affine before perspective division.
     // Cull only when all eight corners of a block lie outside the same plane.
     fn visible(self, block: &Block) -> bool {
+        if self
+            .skip
+            .is_some_and(|[x0, y0, x1, y1]| (x0..x1).contains(&block.start[0]) && (y0..y1).contains(&block.start[1]))
+        {
+            return false;
+        }
         let [sin, cos, focal, near] = self.camera.0;
         let [cx, cy] = self.center.map(|p| p + 1.);
         let mut outside = 31u8;
@@ -487,6 +635,12 @@ impl GridView {
     // coordinates all three components are affine in this parameter. Clip
     // against row strips so only cells under the ray need triangle tests.
     pub(crate) fn depth(self, g: &HeightField, screen: [f64; 2]) -> Option<f64> {
+        let [_, _, focal, near] = self.camera.0;
+        self.meets(g, screen, f64::INFINITY).map(|first| 1. - near / (focal * first))
+    }
+
+    /// The distance, in focal lengths, at which the ray through a pixel meets the ground first, if it is below `upto`.
+    pub(super) fn meets(self, g: &HeightField, screen: [f64; 2], upto: f64) -> Option<f64> {
         let [sin, cos, focal, near] = self.camera.0;
         let [u, v] = [screen[0] - self.center[0], screen[1] - self.center[1]];
         let component = |[x, y]: [f64; 2]| {
@@ -500,8 +654,13 @@ impl GridView {
         let z = self.focus + focal * cos / self.scale;
         let dz = -(focal * cos + v * sin) / self.scale;
         let [cols, rows] = g.size.map(|n| n - 1);
-        let mut first = f64::INFINITY;
-        for j in 0..rows {
+        // The ray goes down, and is above all of the ground at first.
+        let least = if dz < 0. { ((z - g.range[1]) / -dz).max(0.) * (1. - 1e-9) } else { 0. };
+        let ends = [y + dy * least, if dy == 0. { y } else { y + dy * upto }];
+        let row = |v: f64| v.clamp(0., rows as f64) as usize;
+        let (top, bottom) = (row(ends[0].min(ends[1]) - 1e-6), (row(ends[0].max(ends[1]) + 1e-6) + 1).min(rows));
+        let mut first = upto;
+        for j in top..bottom {
             let (lo, hi) = if dy.abs() < 1e-12 {
                 if !(j as f64..=(j + 1) as f64).contains(&y) {
                     continue;
@@ -521,6 +680,9 @@ impl GridView {
                 continue;
             }
             for i in (l.min(r) as usize).min(cols - 1)..=(l.max(r) as usize).min(cols - 1) {
+                if self.skip.is_some_and(|[x0, y0, x1, y1]| (x0..x1).contains(&i) && (y0..y1).contains(&j)) {
+                    continue;
+                }
                 let (a, b, c, d) = (g.z(i, j), g.z(i + 1, j), g.z(i, j + 1), g.z(i + 1, j + 1));
                 // Both planes pass through NW. Keep the intersection on
                 // the correct side of the NW-SE diagonal and inside the cell.
@@ -541,7 +703,7 @@ impl GridView {
                 }
             }
         }
-        first.is_finite().then(|| 1. - near / (focal * first))
+        (first < upto).then_some(first)
     }
 }
 

@@ -12,6 +12,7 @@ mod surface;
 mod symbol;
 mod tile;
 
+pub(crate) use line::Plane;
 pub(crate) use source::SourceSnapshot;
 
 use crate::{
@@ -271,6 +272,13 @@ pub(crate) struct LayerIndex {
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
     line_points: Vec<Point>,
+    plane: Option<line::Plane>,
+    /// It faces the camera, unlike what is on the picture of the ground.
+    #[cfg(feature = "gpu-prototype")]
+    upright: bool,
+    /// Where each circle or label stands, if a building may hide it: the output pixel, and how large things look there.
+    #[cfg(feature = "gpu-prototype")]
+    stands: Vec<[f32; 3]>,
     masks: Vec<crate::render::raster::Mask>,
     cells: HashMap<(u32, u32), Vec<usize>>,
     large: Vec<usize>,
@@ -301,6 +309,11 @@ impl LayerIndex {
             shapes: Vec::new(),
             edges: Vec::new(),
             line_points: Vec::new(),
+            plane: None,
+            #[cfg(feature = "gpu-prototype")]
+            upright: false,
+            #[cfg(feature = "gpu-prototype")]
+            stands: Vec::new(),
             masks: Vec::new(),
             cells: HashMap::default(),
             large: Vec::new(),
@@ -365,6 +378,15 @@ pub struct FeatureIndex {
     terrain: Option<extrusion::Terrain>,
     #[cfg(feature = "gpu-prototype")]
     drape: Option<crate::gpu::camera::Drape>,
+    /// What the picture of the ground, in which the flat layers are, has more than the view on each side.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) ground_margin: [f64; 2],
+    /// Whether buildings hide the circles and labels behind them, as never on the CPU, and how large things look where
+    /// the next one stands.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) hides_marks: bool,
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) scale_there: f64,
     css: [f64; 2],
     identity: bool,
     clip: Bounds,
@@ -404,6 +426,14 @@ impl FeatureIndex {
         self.finish();
         self.clip = clip.map(|v| v as f64);
         self.building = Some(LayerIndex::new(layer));
+    }
+
+    /// The layer that was begun last is in pixels of the view and not in those of the picture of the ground.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn set_upright(&mut self) {
+        if let Some(layer) = &mut self.building {
+            layer.upright = true;
+        }
     }
 
     pub(crate) fn begin_delta_layer(
@@ -468,7 +498,11 @@ impl FeatureIndex {
 
     pub(crate) fn circle(&mut self, circle: circle::Hit) {
         if circle.visible(self.clip) {
+            #[cfg(feature = "gpu-prototype")]
+            let center = circle.center();
             self.active().shapes.push(Shape::Circle(circle));
+            #[cfg(feature = "gpu-prototype")]
+            self.stand(center);
         }
     }
 
@@ -540,6 +574,8 @@ impl FeatureIndex {
         {
             return Ok("[]".into());
         }
+        #[cfg(feature = "gpu-prototype")]
+        let [r, b] = [r - 2. * self.ground_margin[0], b - 2. * self.ground_margin[1]];
         let x = |p: f64| l + p.clamp(0., w) * (r - l) / w;
         let y = |p: f64| t + p.clamp(0., h) * (b - t) / h;
         let bounds = [x(x0), y(y0), x(x1), y(y1)];
@@ -549,10 +585,8 @@ impl FeatureIndex {
         let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
         #[cfg(feature = "gpu-prototype")]
         let (nearest, ground_point) = if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
-            let ground = self.terrain_depth(bounds);
-            let nearest = self.visible_building(bounds, ground);
-            let map = self.drape.and_then(|d| d.map_point([r * 0.5, b * 0.5], [bounds[0], bounds[1]], ground?));
-            (nearest, map)
+            let (ground, map) = self.ground_at(bounds, [r * 0.5, b * 0.5]);
+            (self.visible_building(bounds, ground), map)
         } else if self.drape.is_some() {
             return Err(Error::Unsupported("draped features require a point query".into()));
         } else {
@@ -560,13 +594,21 @@ impl FeatureIndex {
         };
         #[cfg(feature = "cpu-extrusion")]
         let cpu_hit = self.cpu_building(bounds);
-        for (_i, layer) in self.layers.iter().enumerate().rev() {
+        let order = self.layers.iter().enumerate().rev();
+        // What stands on the terrain shows above all that is in the picture of the ground.
+        #[cfg(feature = "gpu-prototype")]
+        let on_ground = |layer: &LayerIndex| {
+            self.drape.is_some() && !layer.upright && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol")
+        };
+        #[cfg(feature = "gpu-prototype")]
+        let order = order.clone().filter(|(_, l)| !on_ground(l)).chain(order.filter(|(_, l)| on_ground(l)));
+        for (_i, layer) in order {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
             // Reuse the flat vector index only at the nearest visible surface.
             #[cfg(feature = "gpu-prototype")]
-            let bounds = if self.drape.is_some() && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol") {
+            let bounds = if on_ground(layer) {
                 let Some([u, v]) = ground_point.filter(|_| nearest.is_none()) else { continue };
                 [u, v, u, v]
             } else {
@@ -635,7 +677,15 @@ impl FeatureIndex {
             }
             let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
                 let record = &src.records[id];
-                if src.shapes[record.shapes.clone()].iter().any(|shape| shape.intersects(src, clip, bounds)) {
+                let shows = |_i: usize| {
+                    #[cfg(feature = "gpu-prototype")]
+                    return !self.hides_marks
+                        || on_ground(layer)
+                        || !src.stands.get(_i).is_some_and(|&at| self.is_behind_building(at));
+                    #[cfg(not(feature = "gpu-prototype"))]
+                    true
+                };
+                if record.shapes.clone().any(|i| src.shapes[i].intersects(src, clip, bounds) && shows(i)) {
                     emit_record(&src.info, record)?;
                 }
                 Ok(())

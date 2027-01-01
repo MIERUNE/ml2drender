@@ -638,6 +638,9 @@ pub type QueryBoxes = Vec<(usize, QueryBox)>;
 pub struct QueryBox {
     pub bounds: [f64; 4],
     pub circle: bool,
+    /// `text-pitch-alignment` or `icon-pitch-alignment` is `map`.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) lies: bool,
 }
 
 /// What placement decided, by layer and bucket.
@@ -1591,7 +1594,7 @@ impl<'a> BucketPlacer<'a> {
         // Snapshot exactly what enters either collision grid. Debug boxes include
         // rejected candidates and the draw pass can also contain fading labels.
         let padding = index.padding;
-        let mut record = |bounds: [f64; 4], circle| {
+        let mut record = |bounds: [f64; 4], circle, _params: &BoxParams| {
             if let Some(boxes) = &mut query {
                 // Subtract the same padded center used for projection. Removing
                 // the margin separately can shift an exact edge at fractional DPR.
@@ -1600,18 +1603,26 @@ impl<'a> BucketPlacer<'a> {
                 let y = padding + t.height * 0.5;
                 let [l, top, r, bottom] = bounds;
                 let bounds = [l - x, top - y, r - x, bottom - y];
-                boxes.push((i, QueryBox { bounds, circle }));
+                boxes.push((
+                    i,
+                    QueryBox {
+                        bounds,
+                        circle,
+                        #[cfg(feature = "gpu-prototype")]
+                        lies: _params.pitch_with_map,
+                    },
+                ));
             }
         };
         if place_text && let Some((b, true, _)) = placed_text {
             index.insert(b, text_mode, group, self.settings.text_ignore);
             if !inst.reserved {
-                record(b, false);
+                record(b, false, &self.settings.text_params);
             }
         }
         if place_icon && let Some((b, true, _)) = placed_icon {
             index.insert(b, icon_mode, group, self.settings.icon_ignore);
-            record(b, false);
+            record(b, false, &self.settings.icon_params);
         }
         if let (Some((cs, _)), true) = (&circles, place_text) {
             let grid = if self.settings.text_ignore { &mut index.ignored } else { &mut index.grid };
@@ -1619,7 +1630,7 @@ impl<'a> BucketPlacer<'a> {
                 grid.insert_circle(text_mode, group, c[0], c[1], c[2]);
                 let [x, y, r] = *c;
                 if !inst.reserved {
-                    record([x - r, y - r, x + r, y + r], true);
+                    record([x - r, y - r, x + r, y + r], true, &self.settings.text_params);
                 }
             }
         }

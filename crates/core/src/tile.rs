@@ -64,6 +64,15 @@ impl PixelPan {
     }
 }
 
+/// The ground that a tilted camera shows beyond the view from above.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Reach {
+    /// Whole output pixels that the picture of the ground has more on each side in both directions.
+    pub(crate) margin: [f64; 2],
+    /// The corners of the ground that shows, in pixels of that picture. They go around it clockwise.
+    pub(crate) corners: Vec<[f64; 2]>,
+}
+
 impl PartialEq for Transform {
     fn eq(&self, other: &Self) -> bool {
         let Self {
@@ -77,6 +86,7 @@ impl PartialEq for Transform {
             height,
             pixel_ratio,
             viewport_size,
+            reach,
             rot,
             warp,
             identity,
@@ -91,6 +101,7 @@ impl PartialEq for Transform {
             && *height == other.height
             && *pixel_ratio == other.pixel_ratio
             && *viewport_size == other.viewport_size
+            && *reach == other.reach
             && *rot == other.rot
             && *identity == other.identity
             // Another warp can differ in anything.
@@ -117,7 +128,9 @@ pub struct Transform {
     pub height: f64,
     pub pixel_ratio: f64,
     /// Original viewport size, preserved for raster pixel alignment when adding coverage.
-    viewport_size: [f64; 2],
+    pub(crate) viewport_size: [f64; 2],
+    /// With it, `width` and `height` are those of the picture of the ground.
+    pub(crate) reach: Option<Reach>,
     /// `sin_cos` of `bearing_rad` and of `-bearing_rad`, for per-point projections.
     rot: [(f64, f64); 2],
     /// Set on the transform symbols are placed and drawn with in a projected view: world
@@ -165,6 +178,7 @@ impl Transform {
             height,
             pixel_ratio,
             viewport_size: [width, height],
+            reach: None,
             rot,
             warp: None,
             identity: true,
@@ -197,6 +211,7 @@ impl Transform {
             height,
             pixel_ratio,
             viewport_size: [width, height],
+            reach: None,
             rot,
             warp: None,
             identity: false,
@@ -208,6 +223,8 @@ impl Transform {
         match &self.warp {
             // A projected output's size includes its margin.
             Some(w) => w.margin as f64 / self.pixel_ratio,
+            // All of the ground shows.
+            None if self.reach.is_some() => 0.,
             None => (self.width - self.viewport_size[0]) / 2.0,
         }
     }
@@ -225,7 +242,48 @@ impl Transform {
             return warp.size;
         }
         let padding = 2.0 * (self.margin() * self.pixel_ratio).round();
-        self.viewport_size.map(|css| ((css * self.pixel_ratio).round() + padding) as usize)
+        let [mx, my] = self.ground_margin().map(|m| 2. * m);
+        let [w, h] = self.viewport_size.map(|css| (css * self.pixel_ratio).round() + padding);
+        [(w + mx) as usize, (h + my) as usize]
+    }
+
+    /// Output pixels between the edges of the picture of the ground and those of the view.
+    pub(crate) fn ground_margin(&self) -> [f64; 2] {
+        self.reach.as_ref().map_or([0.; 2], |reach| reach.margin)
+    }
+
+    /// Cover the ground that a tilted camera shows. The center stays in the middle.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn set_reach(&mut self, reach: Option<Reach>) {
+        self.reach = reach;
+        let [x, y] = self.ground_margin().map(|m| 2. * m / self.pixel_ratio);
+        (self.width, self.height) = (self.viewport_size[0] + x, self.viewport_size[1] + y);
+    }
+
+    /// Leave out the tiles at `z` outside a convex shape in the world, whose corners go around it clockwise.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn retain_shown(&self, z: i32, corners: &[[f64; 2]], tiles: &mut Vec<(i32, i32, i32)>) {
+        let count = 2f64.powi(z);
+        let side = self.world_size / count;
+        let edges: Vec<_> = (0..corners.len())
+            .map(|i| {
+                let ([x, y], [u, v]) = (corners[i], corners[(i + 1) % corners.len()]);
+                let length = (u - x).hypot(v - y);
+                ([(v - y) / length, (x - u) / length], [x, y])
+            })
+            .chain([[1., 0.], [-1., 0.], [0., 1.], [0., -1.]].map(|n| {
+                let far = |p: &[f64; 2]| p[0] * n[0] + p[1] * n[1];
+                (n, corners.iter().copied().max_by(|a, b| far(a).total_cmp(&far(b))).expect("corners"))
+            }))
+            .collect();
+        tiles.retain(|&(x, y, wrap)| {
+            let corner = [(f64::from(wrap) * count + f64::from(x)) * side, f64::from(y) * side];
+            // Rasters are moved by up to a pixel.
+            edges.iter().all(|([a, b], [u, v])| {
+                let near = |i: usize, n: f64| if n > 0. { corner[i] } else { corner[i] + side };
+                (near(0, *a) - u) * a + (near(1, *b) - v) * b < 1.
+            })
+        });
     }
 
     /// Extend coverage without constraining the camera again or shifting its pixel grid.
@@ -240,7 +298,8 @@ impl Transform {
     pub fn reprojected(&self, warp: std::rc::Rc<crate::reproject::Warp>) -> Transform {
         let [width, height] = warp.css_size;
         let pixel_ratio = warp.pixel_ratio;
-        Transform { width, height, viewport_size: [width, height], pixel_ratio, warp: Some(warp), ..self.clone() }
+        let viewport_size = [width, height];
+        Transform { width, height, viewport_size, pixel_ratio, reach: None, warp: Some(warp), ..self.clone() }
     }
 
     /// Whether world positions map to a projected output (`reprojected`), where straight
@@ -357,6 +416,16 @@ impl Transform {
         let y = p[1] / self.pixel_ratio - self.height / 2.0;
         let (s, c) = self.rot[1];
         [x * c - y * s + self.center[0], x * s + y * c + self.center[1]]
+    }
+
+    /// How far the corner of a tile that is lowest on the screen lies below a point of the world, in CSS pixels.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn lowest(&self, tile: TileId, wrap: i32, center: [f64; 2]) -> f64 {
+        let side = self.world_size / 2f64.powi(tile.z.into());
+        let (s, c) = self.rot[1];
+        let [x, y] = [f64::from(wrap) * self.world_size + f64::from(tile.x) * side, f64::from(tile.y) * side];
+        let below = |dx: f64, dy: f64| (y + dy - center[1]) * c - (x + dx - center[0]) * s;
+        [below(0., 0.), below(side, 0.), below(0., side), below(side, side)].into_iter().fold(f64::MIN, f64::max)
     }
 
     /// Tile zoom for a source with `tile_size` (MapLibre `coveringZoomLevel`).

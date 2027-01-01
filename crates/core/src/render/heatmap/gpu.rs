@@ -35,7 +35,7 @@ struct Inputs {
     zoom: f64,
     bearing: f64,
     ratio: f64,
-    size: [f64; 2],
+    size: [usize; 2],
     tiles: Vec<(RenderTile, Revision, f32, f32)>,
 }
 
@@ -100,7 +100,7 @@ pub(crate) fn gpu_heatmap<'a>(
         zoom: t.zoom,
         bearing: t.bearing_rad,
         ratio: t.pixel_ratio,
-        size: [t.width, t.height],
+        size: t.pixel_size(),
         tiles: Vec::new(),
     };
     let mut buckets = Vec::new();
@@ -136,7 +136,8 @@ pub(crate) fn gpu_heatmap<'a>(
     let mut edges = Vec::new();
     let reuse = previous.filter(|(old, _)| cacheable && old.inputs == inputs).and_then(|(old, words)| {
         let [x, y] = t.world_to_screen(old.center);
-        let delta = [x - t.width * 0.5 * t.pixel_ratio, y - t.height * 0.5 * t.pixel_ratio];
+        let [w, h] = t.pixel_size().map(|d| d as f64);
+        let delta = [x - w * 0.5, y - h * 0.5];
         delta.iter().all(|v| v.abs() <= geometry::PAN).then_some((old, words, delta))
     });
     // Keep the interior at fixed offsets. An edge entering or leaving the

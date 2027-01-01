@@ -1,9 +1,9 @@
 import { Core, Hits, loadCore, type Frame, type View } from '../src/core.ts';
 import { Executor } from '../src/executor.ts';
-import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Shape } from '../src/scene.ts';
+import { features as parcels, middle as polygon, open, replace, style, toLngLat, view, type Layers, type Point, type Shape } from '../src/scene.ts';
 
 import { label, labelStyle, points } from '../src/labels.ts';
-import { answer } from './tiles.ts';
+import { answer, hillAt } from './tiles.ts';
 
 const wasm = await loadCore('/ml2drender_wasm.wasm');
 const gpu = async () => Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement);
@@ -171,6 +171,13 @@ const GLOBES = {
   raster: [[{ type: 'raster' }], source('photo', 'raster', { tileSize: 256 }), [...spins, { paint: ['raster-opacity', 0.6] }, { view: { zoom: 3.4, bearing: 20 } }]],
   image: [[{ type: 'raster' }], { type: 'image', url: 'https://local/picture', coordinates: [[-40, 60], [50, 65], [70, -20], [-20, -40]] }, [
     { paint: ['raster-resampling', 'nearest'] }, { paint: ['raster-opacity', 0.6] }, { paint: ['raster-resampling', undefined] }, ...spins]],
+  /** With a light that casts shadows. */
+  town: [[{ type: 'fill-extrusion', paint: { 'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-color': by('#c44', '#48c'), 'fill-extrusion-ambient-occlusion-ground-intensity': 0.7, 'fill-extrusion-ambient-occlusion-ground-radius': 8 } }],
+    { type: 'geojson', data: { type: 'FeatureCollection', features: Array.from({ length: 36 }, (_, i) => {
+      const [x, y, d] = [10 + (i % 6 - 3) * 0.0012, 20 + (Math.floor(i / 6) - 3) * 0.0012, 0.0006];
+      return { type: 'Feature', id: i + 1, properties: { kind: i % 3, height: 10 + i % 7 * 8 }, geometry: { type: 'Polygon', coordinates: [[[x, y], [x + d, y], [x + d, y + d], [x, y + d], [x, y]]] } };
+    }) } }, [
+      { view: { zoom: 16 } }, { view: { zoom: 16.6, bearing: 70 } }, { paint: ['fill-extrusion-opacity', 0.6] }, { view: { center: [10.001, 20.001], pixelRatio: 2 } }]],
   worldImage: [[{ type: 'raster' }], { type: 'image', url: 'https://local/picture', coordinates: [[-180, 85], [180, 85], [180, -85], [-180, -85]] }, spins],
   hillshade: [[{ type: 'hillshade' }], source('hills', 'raster-dem', { tileSize: 256 }), spins],
   relief: [[{ type: 'color-relief', paint: { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], 100, '#036', 300, '#6a4', 500, '#fc8', 700, '#fff'] } }], source('hills', 'raster-dem', { tileSize: 256 }), spins],
@@ -406,6 +413,474 @@ const tests = {
     }
     core.free();
     executor.destroy();
+    return out;
+  },
+
+  /** A flat map with hardly any pitch, which goes through the shaders of a globe, compared with the same without one. */
+  async barelyTilted(name: keyof typeof GLOBES, show = false) {
+    const [layers, data, steps] = GLOBES[name] as unknown as [{ paint?: object; layout?: object }[], object, Step[]];
+    const own = layers.map(layer => ({ paint: {}, layout: {}, ...structuredClone(layer), id: 'layer', source: 'data' }));
+    const doc = { version: 8, glyphs: '/{fontstack}/{range}', ...(name === 'town' && { light: { position: [1.5, 200, 40], 'shadow-intensity': 0.6 } }), sources: own.length ? { data } : {}, layers: [
+      { id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } }, ...own] };
+    let camera: View = { ...view(), center: [10, 20], zoom: 2 };
+    const core = new Core(wasm, doc, camera).supply().provide(answer(NONE));
+    const executor = await gpu();
+    const out: { name: string; lost: number; missed: number; wrong: number; first: number; uploaded: number; skipped: string; images: string[] }[] = [];
+    for (const step of [{ name: 'first' }, ...steps, { name: 'a turn', view: { bearing: 31 } }] as Step[]) {
+      const shot = async (pitch: number) => {
+        executor.change(core, () => {
+          if (pitch === 0) {
+            for (const kind of ['paint', 'layout'] as const) {
+              const [property, value] = step[kind] ?? [];
+              if (property) core.edit([{ type: kind, id: own.length ? 'layer' : 'background', property, value: value ?? null }]);
+            }
+            camera = { ...camera, ...step.view };
+          }
+          core.setView({ ...camera, pitch });
+          core.supply().provide(answer(NONE));
+        });
+        const { uploaded, skipped } = executor;
+        const ids: string[] = [];
+        for (let y = 4; y < 512; y += 8) for (let x = 4; x < 512; x += 8) ids.push(executor.hits(x + 0.5, y + 0.5).join());
+        return { pixels: await executor.pixels(), ids, uploaded, skipped: JSON.stringify(skipped) };
+      };
+      const flat = await shot(0), tilted = await shot(1e-3);
+      const width = camera.width * (camera.pixelRatio ?? 1);
+      out.push({ name: step.name ?? JSON.stringify(step), lost: lost(tilted.pixels, flat.pixels, width), missed: lost(flat.pixels, tilted.pixels, width),
+        wrong: tilted.ids.filter((ids, i) => ids !== flat.ids[i]).length, first: flat.uploaded, uploaded: tilted.uploaded, skipped: tilted.skipped,
+        images: show ? [url(tilted.pixels, width), url(flat.pixels, width)] : [] });
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
+  /** The `terrain` of a style, compared with a grid of the same hills that the host sets. */
+  async styleTerrain(show = false) {
+    const block = (id: number, x: number, y: number, size: number) => ({ type: 'Feature', id, properties: {}, geometry: { type: 'Polygon',
+      coordinates: [[[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]].map(([x, y]) => toLngLat(x!, y!))] } });
+    const doc = (terrain: object | undefined, more = {}) => ({ version: 8, ...(terrain && { terrain }), state: { lift: { default: 3 } }, ...more,
+      sources: { hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }),
+        land: { type: 'geojson', data: { type: 'FeatureCollection', features: features(400) } },
+        town: { type: 'geojson', data: { type: 'FeatureCollection', features: [block(7001, 150, 330, 40), block(7002, 300, 200, 50), block(7003, 230, 90, 30)] } } },
+      layers: [{ id: 'sky', type: 'background', paint: { 'background-color': 'rgb(202, 219, 184)' } },
+        { id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': ['match', ['%', ['id'], 3], 0, '#70a060', 1, '#c0b070', '#908070'], 'fill-antialias': false } },
+        { id: 'edges', type: 'line', source: 'land', paint: { 'line-color': '#fff', 'line-width': 2 } },
+        { id: 'town', type: 'fill-extrusion', source: 'town', paint: { 'fill-extrusion-height': 700, 'fill-extrusion-color': '#c04040' } }] });
+    const shot = async (core: Core, executor: Executor, change: () => void, missing: Step['missing'] = NONE) => {
+      const asked = new Set<string>();
+      executor.change(core, () => {
+        change();
+        core.supply().provide(url => { asked.add(url); return answer(missing)(url); });
+      });
+      const pixels = await executor.pixels();
+      const ids: string[] = [];
+      for (let y = 4; y < 512; y += 8) for (let x = 4; x < 512; x += 8) ids.push(String(executor.hits(x + 0.5, y + 0.5)));
+      return { pixels, ids, uploaded: executor.uploaded, skipped: JSON.stringify(executor.skipped), asked: asked.size, image: show ? url(pixels, 512) : '' };
+    };
+    const apart = (a: Awaited<ReturnType<typeof shot>>, b: Awaited<ReturnType<typeof shot>>) => {
+      let far = 0;
+      for (let i = 0; i < a.pixels.length; i += 4) far += +([0, 1, 2, 3].some(k => Math.abs(a.pixels[i + k]! - b.pixels[i + k]!) > 24));
+      return { far, wrong: a.ids.filter((ids, i) => ids !== b.ids[i]).length };
+    };
+    /** The points at which the core reads elevations, with their true heights. */
+    const grid = ({ center, zoom, bearing = 0, pitch = 0 }: View, lift: number) => {
+      const count = 64 * 2 ** Math.round(zoom);
+      const middle = [center[0] / 360 + 0.5, 0.5 - Math.asinh(Math.tan(center[1] * Math.PI / 180)) / (2 * Math.PI)];
+      // A tilted view shows more ahead than behind, and more yet if the ground sinks.
+      const turn = bearing * Math.PI / 180, far = pitch ? 1.3 : 0.55;
+      const shown = [[-far, pitch ? -2.1 : -0.55], [far, pitch ? -2.1 : -0.55], [0.55, 0.75], [-0.55, 0.75]].map(([x, y]) =>
+        [x! * Math.cos(turn) - y! * Math.sin(turn), x! * Math.sin(turn) + y! * Math.cos(turn)].map((v, i) => (middle[i]! + v / 2 ** zoom) * count));
+      const [x0, y0] = [0, 1].map(i => Math.floor((Math.min(...shown.map(p => p[i]!)) - 4) / 8) * 8), [x1, y1] = [0, 1].map(i => Math.ceil((Math.max(...shown.map(p => p[i]!)) + 4) / 8) * 8);
+      const [columns, rows] = [x1! - x0! + 1, y1! - y0! + 1];
+      const lat = (y: number) => Math.atan(Math.sinh(Math.PI * (1 - 2 * y / count))) * 180 / Math.PI;
+      return { columns, rows, bounds: [(x0! / count - 0.5) * 360, lat(y1!), (x1! / count - 0.5) * 360, lat(y0!)] as [number, number, number, number],
+        elevations: Float32Array.from({ length: columns * rows }, (_, i) => lift * hillAt((x0! + i % columns) / count, (y0! + Math.floor(i / columns)) / count)) };
+    };
+    let camera: View = { ...view(), pitch: 55 };
+    const lifted = { source: 'hills', exaggeration: 3 };
+    const [core, host, flat] = [doc(lifted), doc(undefined), doc(undefined)].map(style => new Core(wasm, style, camera));
+    const executors = [await gpu(), await gpu(), await gpu()] as const;
+    const states = [];
+    for (const step of [{ name: 'first' }, { name: 'a small pan', view: { center: toLngLat(262, 250) } }, { name: 'another', view: { center: toLngLat(268, 262) } }, { name: 'a pan back', view: { center: toLngLat(262, 250) } }, { name: 'a turn', view: { bearing: 15 } }, { name: 'again' },
+      { name: 'from above', view: { pitch: 0 } }, { name: 'closer', view: { zoom: 12.8, bearing: 90, pitch: 55 } }, { name: 'far', view: { zoom: 10.7, bearing: 0 } }] as Step[]) {
+      camera = { ...camera, ...step.view };
+      const move = (core: Core) => () => core.setView(camera);
+      const got = await shot(core!, executors[0], move(core!));
+      const right = await shot(host!, executors[1], () => { host!.setView(camera); host!.setTerrain(grid(camera, 3)); });
+      const plain = await shot(flat!, executors[2], move(flat!));
+      states.push({ name: step.name!, ...apart(got, right), relief: apart(got, plain).far, buildings: got.ids.filter(ids => /700/.test(ids)).length,
+        uploaded: got.uploaded, asked: got.asked, unasked: plain.asked, skipped: got.skipped, images: [got.image, right.image] });
+    }
+    const others: { name: string; colors: number; skipped: string; asked: number; image: string }[] = [];
+    const start = async (name: string, style: object, camera: View, missing?: Step['missing'], change = (_: Core) => {}) => {
+      const [core, executor] = [new Core(wasm, style, camera), await gpu()];
+      const got = await shot(core, executor, () => change(core), missing);
+      others.push({ name, colors: new Set(new Uint32Array(got.pixels.buffer)).size, skipped: got.skipped, asked: got.asked, image: got.image });
+      core.free();
+      executor.destroy();
+      return got;
+    };
+    const near = { ...view(), pitch: 55 };
+    const whole = await start('whole', doc(lifted), near);
+    const parents = await start('parents', doc(lifted), near, z => z > 11);
+    const none = await start('nothing', doc(lifted), near, () => true);
+    const ground = await start('level ground', doc(undefined), near, undefined, core => core.setTerrain(grid(near, 0)));
+    const level = await start('level', doc(undefined), near);
+    const zero = await start('no exaggeration', doc({ source: 'hills', exaggeration: 0 }), near);
+    await start('a globe', doc(lifted, { projection: { type: 'vertical-perspective' } }), near);
+    for (const each of [core, host, flat]) each!.free();
+    for (const each of executors) each.destroy();
+    return { states, others, parents: apart(whole, parents), nothing: apart(ground, none), zero: apart(level, zero) };
+  },
+
+  /** A tilted view of terrain up to its far edge. Terrain without height shows the same as a map without terrain. */
+  async farTerrain(show = false) {
+    const area = (id: number, x: number, y: number) => ({ type: 'Feature', id, properties: {}, geometry: { type: 'Polygon',
+      coordinates: [[[x, y], [x + 80, y], [x + 80, y + 80], [x, y + 80], [x, y]].map(([x, y]) => toLngLat(x!, y!))] } });
+    const areas = Array.from({ length: 400 }, (_, i) => area(i, (i % 20) * 160 - 1344 + 80 * (Math.floor(i / 20) % 2), Math.floor(i / 20) * 160 - 1344));
+    const roads = Array.from({ length: 17 }, (_, i) => ({ type: 'Feature', id: 1000 + i, properties: {}, geometry: { type: 'LineString',
+      coordinates: [toLngLat(-1400, i * 200 - 1344), toLngLat(1900, i * 200 - 1300)] } }));
+    // Kernels every 10 pixels with a deviation of 20 add up to a line with twice their weight.
+    const along = roads.flatMap((_, i) => Array.from({ length: 331 }, (_, k) => ({ type: 'Feature', id: 2000 + i * 331 + k, properties: {},
+      geometry: { type: 'Point', coordinates: toLngLat(-1400 + k * 10, i * 200 - 1344 + k * 44 / 330) } })));
+    const doc = (kind: string, exaggeration: number) => ({ version: 8, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
+      sources: { hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }), photo: source('photo', 'raster', { tileSize: 256 }),
+        land: { type: 'geojson', data: { type: 'FeatureCollection', features: areas } }, roads: { type: 'geojson', data: { type: 'FeatureCollection', features: roads } },
+        along: { type: 'geojson', data: { type: 'FeatureCollection', features: along } } },
+      layers: [{ id: 'sky', type: 'background', paint: { 'background-color': '#f4f0e0' } },
+        ...(kind === 'photo' ? [{ id: 'photo', type: 'raster', source: 'photo', paint: { 'raster-fade-duration': 0 } }] : []),
+        ...(kind === 'land' ? [{ id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': ['match', ['%', ['id'], 3], 0, '#3060c0', 1, '#c04030', '#208040'], 'fill-antialias': false } },
+          { id: 'roads', type: 'line', source: 'roads', paint: { 'line-color': '#000', 'line-width': 6 } }] : []),
+        ...(kind === 'heat' ? [{ id: 'heat', type: 'heatmap', source: 'land', paint: { 'heatmap-radius': 60 } }] : []),
+        ...(kind === 'heat of lines' ? [{ id: 'heat', type: 'heatmap', source: 'roads', layout: { 'heatmap-geometry-mode': 'line' }, paint: { 'heatmap-radius': 60, 'heatmap-weight': 0.6 } }] : []),
+        ...(kind === 'heat of points' ? [{ id: 'heat', type: 'heatmap', source: 'along', paint: { 'heatmap-radius': 60, 'heatmap-weight': 0.3 } }] : []),
+        ...(kind === 'dots' ? [{ id: 'dots', type: 'circle', source: 'land', ...(exaggeration && { layout: { 'circle-sort-key': ['id'] } }), paint: { 'circle-radius': 14, 'circle-color': '#c04030', 'circle-pitch-alignment': 'map', 'circle-pitch-scale': 'map' } }] : []),
+      ] });
+    const out = [];
+    for (const kind of ['land', 'photo', 'heat', 'heat of lines', 'dots']) for (const exaggeration of kind === 'land' ? [1e-9, 3] : [1e-9]) {
+      const cameras = [{ pitch: 60 }, { pitch: 60, bearing: 45 }, { pitch: 40, bearing: -100 }, { pitch: 0, bearing: 0 }].map(c => ({ ...view(), ...c }));
+      // Without terrain, the core gives lines the same width near and far.
+      const cores = [doc(kind, exaggeration), doc(kind === 'heat of lines' ? 'heat of points' : kind, 0)].map(style => new Core(wasm, style, cameras[0]!));
+      const executors = [await gpu(), await gpu()];
+      for (const camera of cameras) {
+        const shots = [];
+        for (const [i, core] of cores.entries()) {
+          let asked = 0;
+          const start = performance.now();
+          executors[i]!.change(core, () => {
+            core.setView(camera);
+            core.supply().provide(url => { asked++; return answer(NONE)(url); });
+          });
+          const time = performance.now() - start;
+          const pixels = await executors[i]!.pixels();
+          const ids: string[] = [];
+          for (let y = 4; y < 512; y += 8) for (let x = 4; x < 512; x += 8) ids.push(String(executors[i]!.hits(x + 0.5, y + 0.5)));
+          // Whether the hits are those of what shows, as far as the color says it.
+          const unlike = ids.filter((ids, k) => {
+            const at = ((k >> 6) * 8 + 4) * 512 + (k & 63) * 8 + 4 << 2;
+            const color = [...pixels.slice(at, at + 3)];
+            const top = ids.split(',')[0];
+            if (kind === 'land') {
+              if (color.every(v => v === 0)) return !(Number(top) >= 1000);
+              const fill = [[0x30, 0x60, 0xc0], [0xc0, 0x40, 0x30], [0x20, 0x80, 0x40]].findIndex(c => c.every((v, i) => v === color[i]));
+              if (fill >= 0) return top === '' || Number(top) >= 1000 || Number(top) % 3 !== fill;
+            }
+            if (kind === 'dots' && [0xc0, 0x40, 0x30].every((v, i) => v === color[i])) return top === '';
+            return [0xf4, 0xf0, 0xe0].every((v, i) => v === color[i]) && top !== '';
+          }).length;
+          shots.push({ unlike, pixels, ids, asked, time, uploaded: executors[i]!.uploaded, image: show ? url(pixels, 512) : '' });
+        }
+        const [got, right] = shots as [typeof shots[0], typeof shots[0]];
+        const rows = [0, 0, 0, 0];
+        let bare = 0;
+        for (let i = 0; i < got.pixels.length; i += 4) {
+          if ([0, 1, 2].some(k => Math.abs(got.pixels[i + k]! - right.pixels[i + k]!) > 40)) rows[Math.floor(i / 4 / 512 / 128)]!++;
+          bare += +([0xf4, 0xf0, 0xe0].every((v, k) => got.pixels[i + k] === v) && [0xf4, 0xf0, 0xe0].some((v, k) => right.pixels[i + k] !== v));
+        }
+        out.push({ kind, exaggeration, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing }), rows, bare,
+          unlike: [got.unlike, right.unlike], wrong: got.ids.filter((id, i) => id !== right.ids[i]).length, asked: [got.asked, right.asked], uploaded: got.uploaded, time: Math.round(got.time), images: [got.image, right.image] });
+      }
+      cores.forEach(core => core.free());
+      executors.forEach(executor => executor.destroy());
+    }
+    return out;
+  },
+
+  /**
+   * Labels and circles that stand on terrain. Without heights they are as on a tilted map without terrain, and circles
+   * that the GPU puts on the hills are where the CPU puts sorted ones. A road stays below them wherever its layer is.
+   */
+  async standing(show = false) {
+    const spots = Array.from({ length: 900 }, (_, i) => label(i + 1, (i % 30) * 40 - 324 + (i * 7) % 11, Math.floor(i / 30) * 40 - 640 + (i * 5) % 13, i % 9 ? '' : `Hill ${i}`));
+    const roads = Array.from({ length: 9 }, (_, i) => ({ type: 'Feature', id: 2000 + i, properties: { name: `Long Road ${i}`, kind: 1 }, geometry: { type: 'LineString',
+      coordinates: [toLngLat(-400, i * 90 - 300), toLngLat(200, i * 90 - 240), toLngLat(900, i * 90 - 330)] } }));
+    // It is put on the ground as a whole.
+    const way = { id: 'way', type: 'line', source: 'roads', paint: { 'line-color': '#2060c0', 'line-width': 12, 'line-layer-opacity': 0.5 } };
+    const doc = (exaggeration: number, sorted: boolean, labels: boolean, lying?: 'point' | 'line', road?: 'below' | 'above') => {
+      const flat = { 'text-pitch-alignment': 'map', 'icon-pitch-alignment': 'map', 'text-rotation-alignment': 'map', 'symbol-placement': lying };
+      const marks = labelStyle(lying === 'line' ? roads as never : spots, lying && flat);
+      return { ...marks, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
+        sources: { ...marks.sources, hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }), ...(road && { roads: { type: 'geojson', data: { type: 'FeatureCollection', features: roads } } }) },
+        layers: [{ id: 'sky', type: 'background', paint: { 'background-color': '#f4f0e0' } }, ...(road === 'below' ? [way] : []),
+          ...(lying ? [] : [{ id: 'dots', type: 'circle', source: 'points', ...(sorted && { layout: { 'circle-sort-key': ['*', 0, ['id']] } }),
+            paint: { 'circle-radius': 7, 'circle-color': '#c04030', 'circle-stroke-width': 1, 'circle-stroke-color': '#fff' } }]),
+          ...(road === 'above' ? [way] : []), ...(labels ? [marks.layers[2]] : [])] };
+    };
+    const out = [];
+    for (const [name, first, second, samples] of [
+      ['level', doc(1e-9, false, true), doc(0, false, true), 1], ['hills', doc(3, false, false), doc(3, true, false), 1],
+      ['hills with a road', doc(3, false, true, undefined, 'below'), doc(3, false, true, undefined, 'above'), 1],
+      ['smooth hills', doc(3, false, true), doc(3, true, true), 4],
+      ['lying', doc(1e-9, false, true, 'point'), doc(0, false, true, 'point'), 1], ['along roads', doc(1e-9, false, true, 'line'), doc(0, false, true, 'line'), 1]] as const) {
+      const cameras = [{ pitch: 60 }, { pitch: 60, center: toLngLat(262, 250) }, { pitch: 55, bearing: 40, zoom: 12.4 }, { pitch: 30, bearing: -100, zoom: 11.5, pixelRatio: 2 }, { pitch: 0, bearing: 0, zoom: 12, pixelRatio: 1 }]
+        .map(c => ({ ...view(), pixelRatio: 1, ...c }));
+      const cores = [first, second].map(style => new Core(wasm, style, cameras[0]!));
+      const executors = [await gpu(), await gpu()];
+      executors.forEach(executor => executor.setSceneSamples(samples));
+      for (const camera of cameras) {
+        const size = 512 * camera.pixelRatio;
+        const shots = [];
+        for (const [i, core] of cores.entries()) {
+          executors[i]!.change(core, () => {
+            core.setView(camera);
+            core.supply().provide(answer(NONE));
+            core.supply();
+          });
+          const pixels = await executors[i]!.pixels();
+          let unlike = 0;
+          const ids: string[] = [];
+          for (let y = 4; y < 512; y += 8) for (let x = 4; x < 512; x += 8) {
+            const at = (Math.floor((y + 0.5) * camera.pixelRatio) * size + Math.floor((x + 0.5) * camera.pixelRatio)) * 4;
+            ids.push(String(executors[i]!.hits(x + 0.5, y + 0.5)));
+            const is = (color: number[]) => color.every((v, k) => pixels[at + k] === v);
+            unlike += +(is([0xc0, 0x40, 0x30]) && ids.at(-1) === '');
+            // A label's box has room around the letters.
+            unlike += +(name === 'hills' && is([0xf4, 0xf0, 0xe0]) && ids.at(-1) !== '');
+          }
+          let marks = 0;
+          for (let k = 0; k < pixels.length; k += 4) marks += +(pixels[k] === 0xc0 && pixels[k + 1] === 0x40);
+          shots.push({ pixels, ids, unlike, marks, uploaded: executors[i]!.uploaded, image: show ? url(pixels, size) : '' });
+        }
+        const [got, right] = shots as [typeof shots[0], typeof shots[0]];
+        let far = 0;
+        for (let k = 0; k < got.pixels.length; k += 4) far += +[0, 1, 2].some(c => Math.abs(got.pixels[k + c]! - right.pixels[k + c]!) > 24);
+        out.push({ name, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing, zoom: camera.zoom }), far, marks: [got.marks, right.marks], wrong: got.ids.filter((id, i) => id !== right.ids[i]).length,
+          unlike: [got.unlike, right.unlike], uploaded: [got.uploaded, right.uploaded], passes: executors[0]!.groundPasses, skipped: executors[0]!.skipped, images: [got.image, right.image] });
+      }
+      cores.forEach(core => core.free());
+      executors.forEach(executor => executor.destroy());
+    }
+    return out;
+  },
+
+  /** Marks that buildings hide. The color of a mark tells its id, and rays to the camera tell which ones have to be hidden. */
+  async hiddenMarks(show = false) {
+    const HEIGHT = 1500;
+    const mercator = ([lng, lat]: Point) => [lng / 360 + 0.5, 0.5 - Math.asinh(Math.tan(lat * Math.PI / 180)) / 2 / Math.PI] as const;
+    const spots = Array.from({ length: 625 }, (_, i) => [i + 1, (i % 25) * 37 - 188 + (i * 7) % 11, Math.floor(i / 25) * 37 - 188 + (i * 5) % 13] as const);
+    const towers = Array.from({ length: 36 }, (_, i) => [2000 + i, (i % 6) * 130 - 70, Math.floor(i / 6) * 130 - 70, 14 + (i * 5) % 17] as const);
+    const corners = (x: number, y: number, r: number) => [[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]].map(([x, y]) => toLngLat(x!, y!));
+    const color = ['rgb', ['*', 5, ['%', ['id'], 50]], ['*', 5, ['floor', ['/', ['id'], 50]]], 255];
+    const doc = (kind: string, projection: string, exaggeration: number) => {
+      const marks = labelStyle(spots.map(([id, x, y]) => label(id, x, y, 'I')));
+      const circle = { type: 'circle', layout: kind === 'sorted' ? { 'circle-sort-key': ['*', 0, ['id']] } : {},
+        paint: { 'circle-radius': 5, 'circle-color': color, ...(kind === 'flat dots' && { 'circle-pitch-alignment': 'map', 'circle-pitch-scale': 'map' }) } };
+      const text = { type: 'symbol', layout: { 'text-field': ['get', 'name'], 'text-font': ['Shapes'], 'text-size': 26, 'text-allow-overlap': true, 'text-pitch-alignment': kind === 'lying labels' ? 'map' : 'viewport' },
+        paint: { 'text-color': color } };
+      return { version: 8, glyphs: marks.glyphs, projection: { type: projection }, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
+        sources: { points: marks.sources['points'], hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }),
+          towers: { type: 'geojson', data: { type: 'FeatureCollection', features: towers.map(([id, x, y, r]) => ({ type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [corners(x, y, r)] } })) } } },
+        layers: [{ id: 'sky', type: 'background', paint: { 'background-color': '#f4f0e0' } },
+          { id: 'towers', type: 'fill-extrusion', source: 'towers', paint: { 'fill-extrusion-color': '#b06040', 'fill-extrusion-height': HEIGHT } },
+          { id: 'marks', source: 'points', ...(kind.endsWith('labels') ? text : circle) }] };
+    };
+    const out = [];
+    const tilted = [{ pitch: 0 }, { pitch: 55, bearing: 30 }, { pitch: 40, bearing: -100, zoom: 11.6, pixelRatio: 2 }];
+    for (const [name, projection, exaggeration, samples, cameras] of [
+      ['flat', 'mercator', 0, 1, tilted], ['level terrain', 'mercator', 1e-9, 1, tilted], ['hills', 'mercator', 2, 4, tilted.slice(1)],
+      ['globe', 'vertical-perspective', 0, 1, tilted], ['hills on a globe', 'vertical-perspective', 2, 1, tilted.slice(1, 2)],
+    ] as const) for (const kind of ['dots', 'sorted', 'flat dots', 'labels', 'lying labels']) {
+      const views = cameras.map(c => ({ ...view(), bearing: 0, pixelRatio: 1, ...c }));
+      const core = new Core(wasm, doc(kind, projection, exaggeration), views[0]!);
+      const executor = await gpu();
+      executor.setSceneSamples(samples);
+      for (const camera of views) {
+        const side = 512 * camera.pixelRatio;
+        const shoot = async (hide: boolean) => {
+          executor.change(core, () => {
+            core.hideMarksBehindBuildings(hide);
+            core.setView(camera);
+            core.supply().provide(answer(NONE));
+            core.supply();
+          });
+          const pixels = await executor.pixels();
+          const seen = new Map<number, [number, number]>(), sizes = new Map<number, number>();
+          for (let k = 0; k < pixels.length; k += 4) if (pixels[k + 2] === 255 && !(pixels[k]! % 5) && !(pixels[k + 1]! % 5)) {
+            const id = pixels[k]! / 5 + pixels[k + 1]! * 10;
+            sizes.set(id, (sizes.get(id) ?? 0) + 1);
+            if (!seen.has(id)) seen.set(id, [k / 4 % side, Math.floor(k / 4 / side)].map(v => (v + 0.5) / camera.pixelRatio) as [number, number]);
+          }
+          // The edges of marks that overlap look like other ids.
+          for (const [id, size] of sizes) if (size < 8) seen.delete(id);
+          return { pixels, seen, hits: ([x, y]: [number, number]) => String(executor.hits(x, y)).split(',').map(Number) };
+        };
+        const before = await shoot(false);
+        const shown = [...before.seen].filter(([id, at]) => !before.hits(at).includes(id)).length;
+        const after = await shoot(true);
+        // A mark that shows can be hit, and one that does not cannot.
+        const unlike = [shown, [...after.seen].filter(([id, at]) => !after.hits(at).includes(id)).length,
+          [...before.seen].filter(([id, at]) => !after.seen.has(id) && after.hits(at).includes(id)).length];
+        const again = await shoot(false);
+        const world = 512 * 2 ** camera.zoom, [cx, cy] = mercator(camera.center as Point);
+        const [sin, cos] = [Math.sin, Math.cos].map(f => f(camera.pitch * Math.PI / 180)) as [number, number];
+        const turn = camera.bearing * Math.PI / 180;
+        const eye = [-Math.sin(turn) * sin * 768, Math.cos(turn) * sin * 768, cos * 768] as const;
+        const local = (p: Point) => mercator(p).map((v, k) => (v - [cx, cy][k]!) * world) as [number, number];
+        const high = HEIGHT / 40075016.68 / Math.cos(camera.center[1]! * Math.PI / 180) * world;
+        /** Marks whose place is out of the view always show. */
+        const inside = (p: Point) => {
+          const [x, y] = local(p), v = [x - eye[0], y - eye[1], -eye[2]] as const, [s, c] = [Math.sin(turn), Math.cos(turn)];
+          const ahead = v[0] * s - v[1] * c, depth = ahead * sin - v[2] * cos;
+          return Math.abs(v[0] * c + v[1] * s) < depth / 3 && Math.abs(ahead * cos + v[2] * sin) < depth / 3;
+        };
+        /** Whether the ray to the camera passes through a tower whose walls are `more` pixels farther out. */
+        const behind = (p: Point, more: number) => towers.some(([, x, y, r]) => {
+          const at = local(p), [a, b] = [corners(x, y, r)[0]!, corners(x, y, r)[2]!].map(local) as [[number, number], [number, number]];
+          let [from, to] = [0, Math.min(1, (high + more) / eye[2])];
+          for (const k of [0, 1] as const) {
+            const [low, top] = [a[k] - more, b[k] + more], d = (eye[k] - at[k]) || 1e-9;
+            const [t, u] = [(low - at[k]) / d, (top - at[k]) / d].sort((a, b) => a - b) as [number, number];
+            from = Math.max(from, t); to = Math.min(to, u);
+          }
+          return from > 0 && to > from;
+        });
+        let wrong = 0, hidden = 0;
+        // What lies on terrain is painted over instead.
+        if (!exaggeration || exaggeration < 1 && !/flat|lying/.test(kind)) for (const [id, x, y] of spots) if (before.seen.has(id) && inside(toLngLat(x, y))) {
+          const least = behind(toLngLat(x, y), 0);
+          if ([-2, 2].some(more => behind(toLngLat(x, y), more) !== least)) continue;
+          hidden += +least;
+          wrong += +(after.seen.has(id) === least);
+        }
+        out.push({ name, kind, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing, zoom: camera.zoom }), seen: [before.seen.size, after.seen.size], hidden, wrong, unlike,
+          restored: again.pixels.every((v, k) => v === before.pixels[k]), images: show ? [before, after].map(s => url(s.pixels, side)) : [] });
+      }
+      core.free();
+      executor.destroy();
+    }
+    return out;
+  },
+
+  /** The `terrain` of a style on a globe: close to the ground as on a flat map, and without heights as a globe without it. */
+  async globeTerrain(show = false) {
+    const names = ['land', 'edges', 'town', 'dots', 'disks'];
+    /** Areas, roads and towers around a place, `step` degrees apart. */
+    const doc = (projection: unknown, exaggeration: number, [lng, lat]: [number, number], step: number, only = names, photo = false) => {
+      const at = Array.from({ length: 441 }, (_, i) => [i, lng + (i % 21 - 10) * step, Math.max(-89, Math.min(89, lat + (10 - Math.floor(i / 21)) * step * 0.8))] as const);
+      const square = (x: number, y: number, size: number) => [[[x - size, y - size], [x + size, y - size], [x + size, y + size], [x - size, y + size], [x - size, y - size]]];
+      const data = (list: (readonly [number, number, number])[], size: number, from: number) => ({ type: 'geojson', data: { type: 'FeatureCollection',
+        features: list.map(([i, x, y]) => ({ type: 'Feature', id: from + i, properties: {}, geometry: size ? { type: 'Polygon', coordinates: square(x, y, size) } : { type: 'Point', coordinates: [x, y] } })) } });
+      const layers = [{ id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': ['match', ['%', ['id'], 3], 0, '#3060c0', 1, '#c0a030', '#208040'], 'fill-antialias': false } },
+        { id: 'edges', type: 'line', source: 'land', paint: { 'line-color': '#fff', 'line-width': 3 } },
+        { id: 'town', type: 'fill-extrusion', source: 'town', paint: { 'fill-extrusion-height': step * 20000, 'fill-extrusion-color': '#a04080' } },
+        { id: 'disks', type: 'circle', source: 'spots', filter: ['==', ['%', ['id'], 2], 0], paint: { 'circle-radius': 12, 'circle-color': '#000', 'circle-pitch-alignment': 'map', 'circle-pitch-scale': 'map' } },
+        { id: 'dots', type: 'circle', source: 'spots', filter: ['==', ['%', ['id'], 2], 1], paint: { 'circle-radius': 6, 'circle-color': '#e02020' } }];
+      return { version: 8, projection: { type: projection }, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
+        sources: { hills: source('hills', 'raster-dem', { tileSize: 256, maxzoom: 13 }), photo: source('photo', 'raster', { tileSize: 256 }), land: data(at, step * 0.35, 1000),
+          town: data(at.filter(([i]) => i % 21 % 4 === 1 && i % 5 === 1), step * 0.12, 2000), spots: data(at.map(([i, x, y]) => [i, x + step * 0.2, y + step * 0.2]), 0, 3000) },
+        layers: [{ id: 'sky', type: 'background', paint: { 'background-color': '#f4f0e0' } }, ...(photo ? [{ id: 'photo', type: 'raster', source: 'photo', paint: { 'raster-fade-duration': 0 } }] : []),
+          ...layers.filter(l => only.includes(l.id))] };
+    };
+    const HALF = ['interpolate', ['linear'], ['zoom'], 2, 'vertical-perspective', 22, 'mercator'];
+    const tokyo: [number, number] = [139.7, 35.6];
+    const out = [];
+    for (const [name, projection, exaggeration, other, otherExaggeration, center, step, photo, cameras] of [
+      ['close', 'vertical-perspective', 3, 'mercator', 3, tokyo, 0.02, false, [{ zoom: 13, pitch: 55 }, { zoom: 13, pitch: 55, center: [139.703, 35.602] }, { zoom: 13.4, pitch: 40, bearing: 70 }, { zoom: 13, pitch: 0, bearing: 0 }]],
+      ['close in a transition', HALF, 3, 'mercator', 3, tokyo, 0.02, false, [{ zoom: 13, pitch: 55 }, { zoom: 13, pitch: 30, bearing: -120 }]],
+      ['level', 'vertical-perspective', 1e-9, 'vertical-perspective', 0, tokyo, 8, false, [{ zoom: 1, pitch: 0 }, { zoom: 2.4, pitch: 0, bearing: 30 }, { zoom: 5, pitch: 50 }, { zoom: 3, pitch: 40, center: [100, 72] }]],
+      ['level in a transition', HALF, 1e-9, HALF, 0, tokyo, 8, false, [{ zoom: 2.6, pitch: 0 }, { zoom: 4.5, pitch: 45, bearing: 100 }]],
+      ['a level photo', 'vertical-perspective', 1e-9, 'vertical-perspective', 0, tokyo, 8, true, [{ zoom: 1, pitch: 0 }, { zoom: 5, pitch: 50 }, { zoom: 2.4, center: [139, 80], pitch: 20 }]],
+      ['high', 'vertical-perspective', 200, 'vertical-perspective', 0, tokyo, 4, false, [{ zoom: 4.6, pitch: 55 }, { zoom: 4.6, pitch: 55, center: [141, 35] }, { zoom: 2.5, pitch: 0 }, { zoom: 4, pitch: 45, center: [135, 66] }]],
+      ['far away', 'vertical-perspective', 3, 'vertical-perspective', 0, tokyo, 8, false, [{ zoom: 0.5, pitch: 60 }]],
+    ] as [string, unknown, number, unknown, number, [number, number], number, boolean, Partial<View>[]][]) {
+      const views = cameras.map(camera => ({ ...view(), center, pixelRatio: 1, ...camera }));
+      const only = photo ? [] : names;
+      const cores = [doc(projection, exaggeration, center, step, only, photo), doc(other, otherExaggeration, center, step, only, photo)].map(style => new Core(wasm, style, views[0]!));
+      const executors = [await gpu(), await gpu()];
+      for (const camera of views) {
+        const shots = [];
+        for (const [i, core] of cores.entries()) {
+          const start = performance.now();
+          const move = () => {
+            core.setView(camera);
+            core.supply().provide(answer(NONE));
+            core.supply().provide(answer(NONE));
+          };
+          executors[i]!.change(core, move);
+          const time = performance.now() - start;
+          const pixels = await executors[i]!.pixels();
+          const uploaded = executors[i]!.uploaded;
+          const ids: string[] = [];
+          let unlike = 0;
+          for (let y = 4; y < 512; y += 8) for (let x = 4; x < 512; x += 8) {
+            const at = (y * 512 + x) * 4;
+            const hits = String(executors[i]!.hits(x + 0.5, y + 0.5)), top = Math.floor(Number(hits.split(',')[0]) / 1000);
+            ids.push(hits);
+            const is = (...color: number[]) => color.every((v, k) => pixels[at + k] === v);
+            if (is(0xe0, 0x20, 0x20)) unlike += +(top !== 3);
+            if (is(0, 0, 0, 255) && !photo) unlike += +(top !== 3);
+            if (is(0x30, 0x60, 0xc0) || is(0xc0, 0xa0, 0x30) || is(0x20, 0x80, 0x40)) unlike += +(top !== 1);
+            if (is(0xf4, 0xf0, 0xe0)) unlike += +(hits !== '');
+          }
+          executors[i]!.change(core, () => {});
+          shots.push({ pixels, ids, unlike, uploaded, again: executors[i]!.uploaded, time: Math.round(time), skipped: JSON.stringify(executors[i]!.skipped), image: show ? url(pixels, 512) : '' });
+        }
+        const [got, right] = shots as [typeof shots[0], typeof shots[0]];
+        let far = 0, covered = 0;
+        for (let k = 0; k < got.pixels.length; k += 4) {
+          far += +[0, 1, 2, 3].some(c => Math.abs(got.pixels[k + c]! - right.pixels[k + c]!) > 40);
+          covered += +((got.pixels[k + 3]! > 0) !== (right.pixels[k + 3]! > 0));
+        }
+        out.push({ name, camera: JSON.stringify({ zoom: camera.zoom, pitch: camera.pitch, bearing: camera.bearing, center: camera.center }), far, covered, wrong: got.ids.filter((id, i) => id !== right.ids[i]).length,
+          unlike: [got.unlike, right.unlike], uploaded: got.uploaded, again: got.again, time: [got.time, right.time], skipped: got.skipped, images: [got.image, right.image] });
+      }
+      cores.forEach(core => core.free());
+      executors.forEach(executor => executor.destroy());
+    }
+    return out;
+  },
+
+  /** Tilted views of images and elevations. A source that begins at the zoom of the middle has no coarser tiles. */
+  async distantTiles() {
+    const doc = (type: string, lifted: boolean, minzoom: number) => ({ version: 8, ...(lifted && { terrain: { source: 'hills', exaggeration: 3 } }),
+      sources: { hills: source('hills', 'raster-dem', { tileSize: 256, minzoom }), ground: source('ground', 'raster', { tileSize: 256, minzoom }) },
+      layers: [{ id: 'sky', type: 'background', paint: { 'background-color': '#f0f' } }, { id: 'land', type, source: type === 'raster' ? 'ground' : 'hills',
+        paint: type === 'color-relief' ? { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], 0, '#208040', 800, '#f0e0c0'] } : {} }] });
+    const out = [];
+    for (const type of ['raster', 'hillshade', 'color-relief']) for (const lifted of [false, true]) {
+      const cameras = [{ pitch: 60 }, { pitch: 60, bearing: 30, zoom: 12.4 }, { pitch: 0, bearing: 0, zoom: 12 }].map(c => ({ ...view(), ...c }));
+      for (const camera of cameras) {
+        const cores = [0, 13].map(minzoom => new Core(wasm, doc(type, lifted, minzoom), camera));
+        const executors = [await gpu(), await gpu()];
+        const shots = [];
+        for (const [i, core] of cores.entries()) {
+          const asked = new Set<string>();
+          executors[i]!.change(core, () => {
+            core.setView(camera);
+            core.supply().provide(url => { asked.add(url); return answer(NONE)(url); });
+          });
+          shots.push({ asked, pixels: await executors[i]!.pixels() });
+        }
+        const [got, right] = shots as [typeof shots[0], typeof shots[0]];
+        let far = 0;
+        for (let i = 0; i < got.pixels.length; i += 4) far += +([0, 1, 2].some(k => Math.abs(got.pixels[i + k]! - right.pixels[i + k]!) > 16));
+        out.push({ type, lifted, camera: JSON.stringify({ pitch: camera.pitch, bearing: camera.bearing }), far, asked: [got.asked.size, right.asked.size],
+          coarser: [...got.asked].filter(url => url.split('/').at(-3) === '12').length });
+        cores.forEach(core => core.free());
+        executors.forEach(executor => executor.destroy());
+      }
+    }
     return out;
   },
 
@@ -876,11 +1351,11 @@ const tests = {
     const executor = await gpu();
     const [w,n] = toLngLat(0,0), [e,s] = toLngLat(512,512);
     const out = [];
-    for (const stage of ['turn', 'retina', 'paint', 'ridge', 'reset']) {
-      const ratio = stage === 'turn' ? 1 : 2;
-      if (stage === 'turn' || stage === 'retina') core.setView({ ...view(), pitch: 45, bearing: 90, pixelRatio: ratio });
+    for (const stage of ['plane', 'turn', 'retina', 'paint', 'ridge', 'reset']) {
+      const ratio = stage === 'plane' || stage === 'turn' ? 1 : 2;
+      if (stage === 'plane' || stage === 'retina') core.setView({ ...view(), pitch: 45, bearing: 90, pixelRatio: ratio });
       if (stage === 'paint') core.edit([{ type: 'paint', id: 'marks', property: 'circle-color', value: '#00ff00' }]);
-      if (stage === 'ridge' || stage === 'reset') core.setTerrain({
+      if (['turn', 'ridge', 'reset'].includes(stage)) core.setTerrain({
         columns: 5, rows: 2, bounds: [w,s,e,n],
         elevations: new Float32Array([0,1,0,0,0,0,1,0,0,0]).map(v => stage === 'ridge' ? v * 5000 : 0),
       });
@@ -933,8 +1408,9 @@ const tests = {
         core.setTerrain({ columns: 2, rows: 5, bounds: [w,s,e,n],
           elevations: new Float32Array([0,0,1200,1200,0,0,h,h,0,0]) });
       }
-      if (stage === 'clear') core.setTerrain();
-      if (stage === 'reset') core.setView(view());
+      // Level, but still a surface with a picture of the map.
+      if (stage === 'clear') core.setTerrain({ columns: 2, rows: 2, bounds: [w,s,e,n], elevations: new Float32Array(4) });
+      if (stage === 'reset') { core.setTerrain(); core.setView(view()); }
       executor.prepare(core.gpuFrame());
       executor.present();
       const rgba = await executor.pixels();
@@ -1017,7 +1493,7 @@ const tests = {
     const states = [];
     for (const [stage, x, height, pitch, bearing] of [
       ['first', 96, 600, 32, 0], ['grow', 96, 900, 32, 0], ['shrink', 96, 240, 32, 0],
-      ['tilt', 96, 240, 45, 0], ['skip', 108, 650, 45, 0], ['turn', 108, 650, 45, 24],
+      ['tilt', 96, 240, 45, 0], ['still', 96, 240, 45, 0], ['skip', 108, 650, 45, 0], ['turn', 108, 650, 45, 24],
       ['flat', 108, 650, 0, 24], ['zero', 108, 0, 0, 24], ['back', 96, 600, 32, 0],
     ] as const) {
       const camera = { ...view(), pitch, bearing };

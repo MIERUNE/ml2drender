@@ -8,6 +8,18 @@ interface Layer {
   shadow: number;
   sun: number[];
   ao: number[];
+  /** What else the mask depends on: the scale of its picture and the tilt. */
+  place: unknown;
+}
+
+interface Picture {
+  texture: GPUTexture;
+  view: GPUTextureView;
+  bind: GPUBindGroup;
+  // Both streams use the same buffer. A height edit normally writes only
+  // the first part, leaving the contact bands reusable.
+  previous: Map<number, { split: number; shadows?: string; contacts?: string }>;
+  base?: { texture: GPUTexture; view: GPUTextureView; signature: string };
 }
 
 interface MaskDraw {
@@ -25,18 +37,14 @@ export class GroundEffects {
   get heights() { return this.#heights?.view; }
   readonly #contact: GPURenderPipeline;
   readonly #composite: GPURenderPipeline;
-  #target?: { texture: GPUTexture; view: GPUTextureView; bind: GPUBindGroup };
-
-  // Both streams use the same buffer. A height edit normally writes only
-  // the first part, leaving the contact bands reusable.
-  #previous = new Map<number, { split: number; shadows?: string; contacts?: string }>();
-  #base?: { texture: GPUTexture; view: GPUTextureView; signature: string };
+  /** One for each picture of the ground. */
+  #pictures: Picture[] = [];
   passes = 0;
   cachedPasses = 0;
 
   constructor(private readonly device: GPUDevice, viewLayout: GPUBindGroupLayout) {
     const mask = device.createShaderModule({ code: `
-      struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f, shadow: f32, ao: f32, radius: f32, sun: vec2f }
+      struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f, shadow: f32, ao: f32, radius: f32, sun: vec2f, tilt: vec4f }
       @group(0) @binding(0) var<uniform> view: View;
       struct Pixel { @builtin(position) pos: vec4f, @location(0) strength: f32 }
       fn project(p: vec3f) -> Pixel {
@@ -44,6 +52,12 @@ export class GroundEffects {
         var xy = p.xy;
         if (any(r.xy != vec2f(0))) {
           xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw + view.size * 0.5;
+        }
+        // Without a draped ground, the shadows are tilted here: the sine and cosine, and the distance of the camera.
+        let t = view.tilt;
+        if (t.z > 0) {
+          let d = xy - view.size * 0.5;
+          return Pixel(vec4f(vec2f(d.x, -d.y * t.y) / view.size * 2, 0, 1 - d.y * t.x / t.z), p.z);
         }
         return Pixel(vec4f(xy * view.transform.xy + view.transform.zw, 0, 1), p.z);
       }
@@ -121,21 +135,23 @@ export class GroundEffects {
   }
 
   release() {
-    this.#target?.texture.destroy();
-    this.#target = undefined;
-    this.#base?.texture.destroy();
-    this.#base = undefined;
-    this.#previous.clear();
+    for (const picture of this.#pictures) {
+      picture.texture.destroy();
+      picture.base?.texture.destroy();
+    }
+    this.#pictures = [];
     this.#heights?.texture.destroy();
     this.#heights = undefined;
   }
 
   // Apply every upload, even if a later frame overtakes this one.
   invalidate(mesh: number, offset: number, length: number) {
-    const saved = this.#previous.get(mesh);
-    if (!saved) return;
-    if (offset < saved.split) saved.shadows = undefined;
-    if (offset + length > saved.split) saved.contacts = undefined;
+    for (const { previous } of this.#pictures) {
+      const saved = previous.get(mesh);
+      if (!saved) continue;
+      if (offset < saved.split) saved.shadows = undefined;
+      if (offset + length > saved.split) saved.contacts = undefined;
+    }
   }
 
   #paint(encoder: GPUCommandEncoder, view: GPUTextureView, views: GPUBindGroup,
@@ -160,28 +176,30 @@ export class GroundEffects {
   }
 
   renderMask(encoder: GPUCommandEncoder, width: number, height: number,
-             views: GPUBindGroup, layers: Layer[], receivers: boolean): GPUTextureView {
+             views: GPUBindGroup, layers: Layer[], receivers: boolean, part = 0): GPUTextureView {
     const size = { width, height };
-    if (this.#target?.texture.width !== width || this.#target.texture.height !== height) {
-      this.release();
+    let target = this.#pictures[part];
+    if (target?.texture.width !== width || target.texture.height !== height) {
+      target?.texture.destroy();
+      target?.base?.texture.destroy();
       const texture = this.device.createTexture({ size, format: 'r8unorm',
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       const view = texture.createView();
       const bind = this.device.createBindGroup({ layout: this.#composite.getBindGroupLayout(0),
         entries: [{ binding: 0, resource: view }] });
-      this.#target = { texture, view, bind };
+      target = this.#pictures[part] = { texture, view, bind, previous: new Map() };
     }
     const fixed: MaskDraw[] = [], changed: MaskDraw[] = [];
-    const previous = this.#previous;
-    this.#previous = new Map();
+    const { previous } = target;
+    target.previous = new Map();
     let removed = previous.size !== layers.length;
     for (const layer of layers) {
-      const { mesh, transform, rows, contacts, ao, sun, shadow } = layer;
+      const { mesh, transform, rows, contacts, ao, sun, shadow, place } = layer;
       const split = (rows - contacts * 2) * 16;
       const old = previous.get(mesh);
-      const shadows = split ? JSON.stringify(['shadow', mesh, transform, split, shadow, sun]) : '';
-      const bands = contacts ? JSON.stringify(['contact', mesh, transform, split, contacts, ao]) : '';
-      this.#previous.set(mesh, { split, shadows, contacts: bands });
+      const shadows = split ? JSON.stringify(['shadow', mesh, transform, place, split, shadow, sun]) : '';
+      const bands = contacts ? JSON.stringify(['contact', mesh, transform, place, split, contacts, ao]) : '';
+      target.previous.set(mesh, { split, shadows, contacts: bands });
       if (shadows) (old?.shadows === shadows ? fixed : changed).push({ layer, contact: false, signature: shadows });
       if (bands) (old?.contacts === bands ? fixed : changed).push({ layer, contact: true, signature: bands });
       // Removing just one stream from a surviving mesh also changes the result.
@@ -211,30 +229,29 @@ export class GroundEffects {
       }
       pass.end();
     }
-    const target = this.#target;
     if (!changed.length && !removed) return target.view;
 
     // A maximum can be accumulated in any order. Restore the unchanged
     // contributions before drawing the changed ones, so old shadows can
     // shrink or disappear. Keep the maximum before bilinear draping.
     if (fixed.length && changed.length) {
-      if (!this.#base) {
+      if (!target.base) {
         const texture = this.device.createTexture({ size, format: 'r8unorm',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-        this.#base = { texture, view: texture.createView(), signature: '' };
+        target.base = { texture, view: texture.createView(), signature: '' };
       }
       const signature = JSON.stringify(fixed.map(d => d.signature));
-      if (this.#base.signature !== signature) {
-        this.#paint(encoder, this.#base.view, views, fixed, 'stable effects', 'clear');
-        this.#base.signature = signature;
+      if (target.base.signature !== signature) {
+        this.#paint(encoder, target.base.view, views, fixed, 'stable effects', 'clear');
+        target.base.signature = signature;
       } else {
         this.cachedPasses++;
       }
-      encoder.copyTextureToTexture({ texture: this.#base.texture }, { texture: target.texture }, size);
+      encoder.copyTextureToTexture({ texture: target.base.texture }, { texture: target.texture }, size);
       this.#paint(encoder, target.view, views, changed, 'changed effects', 'load');
     } else {
-      this.#base?.texture.destroy();
-      this.#base = undefined;
+      target.base?.texture.destroy();
+      target.base = undefined;
       this.#paint(encoder, target.view, views, changed.length ? changed : fixed, 'shadows and AO', 'clear');
     }
     return target.view;
@@ -245,7 +262,7 @@ export class GroundEffects {
     this.renderMask(encoder, width, height, views, layers, receivers);
     const overlay = encoder.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'load', storeOp: 'store' }] });
     overlay.setPipeline(this.#composite);
-    overlay.setBindGroup(0, this.#target!.bind);
+    overlay.setBindGroup(0, this.#pictures[0]!.bind);
     overlay.draw(3);
     overlay.end();
   }

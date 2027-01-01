@@ -1104,7 +1104,7 @@ pub(super) fn query_fill(
                     let rings = &points[..ends.next().unwrap_or(0)];
                     let mut triangles: Vec<usize> = Vec::new();
                     earcut.earcut(rings.iter().copied(), &holes, &mut triangles);
-                    let grid = super::globe::Grid::of(&tf.tile);
+                    let grid = super::globe::Grid::at(&tf.tile, warp.globeness());
                     let mut buffers = Default::default();
                     for t in triangles.as_chunks::<3>().0 {
                         super::globe::show_triangle(

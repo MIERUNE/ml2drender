@@ -41,6 +41,8 @@ pub(crate) struct GlobeCamera {
     pub(crate) covers_view: bool,
     /// The flat map with the same center and scale.
     pub(crate) flat: Transform,
+    /// How high above the center of the view the camera aims, in radii of the globe.
+    focus: f64,
 }
 
 /// Where a tile is, for `raise` and the shaders.
@@ -54,9 +56,9 @@ pub(crate) struct Place {
 impl Place {
     /// Whether a point of `GlobeCamera::raise` is in front of the camera, and not behind the horizon.
     pub(crate) fn shows(&self, &[_, _, z, _, below, height]: &[f64; 6]) -> bool {
-        let [globeness, cos, distance] = [19, 32, 34].map(|i| f64::from(self.numbers[i]));
+        let [globeness, cos, distance, focus] = [19, 32, 34, 35].map(|i| f64::from(self.numbers[i]));
         // The square of the distance of the camera from the center of the globe.
-        let far = 1. + distance * (distance + 2. * cos);
+        let far = 1. + distance * (distance + 2. * cos) + focus * (2. + 2. * distance * cos + focus);
         z >= 0. && (globeness <= 0.2 || below <= 0. || below * below * far <= height * (2. + height) * (far - 1.))
     }
 }
@@ -74,9 +76,14 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
+    /// That of a tile on a globe, or on a flat map that only the camera tilts.
+    pub(crate) fn at(tile: &RenderTile, globeness: f64) -> Self {
+        if globeness == 0. { Self { cells: 1, ..Self::default() } } else { Self::of(tile) }
+    }
+
     /// Cells for the largest scale at which the tile shows. A chord of an angle `a` is up to
     /// `radius * a² / 8` from its arc. That falls with the zoom, and with the square of the cells.
-    pub(crate) fn of(tile: &RenderTile) -> Self {
+    fn of(tile: &RenderTile) -> Self {
         let (z, y) = (i32::from(tile.canonical.z), tile.canonical.y);
         let radius = 512. * 2f64.powi(i32::from(tile.overscaled_z) + 1) / TAU;
         let angle = TAU / 2f64.powi(z);
@@ -113,7 +120,26 @@ impl GlobeCamera {
             globeness: if warp.globeness() >= 0.9999 { 1. } else { warp.globeness() },
             covers_view: warp.all_valid,
             flat: Transform::unconstrained(view.center, view.zoom, view.bearing, size[0], size[1], view.pixel_ratio),
+            focus: 0.,
         }
+    }
+
+    /// The globe from above, as large as the picture of the ground. It has all that is seen from there, so nothing
+    /// is beside it.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn from_above(view: &crate::View, warp: &crate::reproject::Warp, reach: &crate::tile::Reach) -> Self {
+        let mut globe = Self::new(view, warp);
+        globe.flat.set_reach(Some(reach.clone()));
+        globe.size = globe.flat.pixel_size().map(|n| n as f64 / view.pixel_ratio);
+        globe.distance = 1.5 * globe.size[1];
+        (globe.pitch, globe.covers_view) = ([0., 1.], true);
+        globe
+    }
+
+    /// Let the camera aim at the ground above the center, in radii of the globe.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn aim(&mut self, focus: f64) {
+        self.focus = focus;
     }
 
     /// The layers that the shader can put on the sphere.
@@ -144,6 +170,16 @@ impl GlobeCamera {
         out
     }
 
+    /// How a tile is cut.
+    pub(crate) fn grid(&self, tile: &RenderTile) -> Grid {
+        Grid::at(tile, self.globeness)
+    }
+
+    /// Whether this is a transition, in which the flat map ends in the west and in the east.
+    pub(crate) fn has_ends(&self) -> bool {
+        0. < self.globeness && self.globeness < 1.
+    }
+
     /// In a transition, the flat map ends half a world from the center of the view. If that is between
     /// two x of a tile, one copy of the tile shows what is before it, and `other_side` the rest.
     pub(crate) fn set_end(&self, numbers: &mut [f32; NUMBERS], tile: &RenderTile, [low, high]: [f64; 2]) {
@@ -151,9 +187,9 @@ impl GlobeCamera {
         let left = f64::from(tile.wrap) + f64::from(tile.canonical.x) / count;
         let center = crate::tile::mercator_x(self.center[0].clamp(-MAX_LNG, MAX_LNG));
         let ends = [(0.5, -1.), (-0.5, 1.)].map(|(half, side)| ((center + half - left) * count * EXTENT, side));
-        let end = ends.into_iter().find(|&(x, _)| self.globeness < 1. && low < x && x < high);
+        let end = ends.into_iter().find(|&(x, _)| self.has_ends() && low < x && x < high);
         let (x, side) = end.unwrap_or_default();
-        numbers[END..TILT].copy_from_slice(&[x as f32, side as f32, Grid::of(tile).cell() as f32, 0.]);
+        numbers[END..TILT].copy_from_slice(&[x as f32, side as f32, self.grid(tile).cell() as f32, 0.]);
     }
 
     /// Change a draw into that of the tile's copy on the other side of the world, if both show.
@@ -227,7 +263,7 @@ impl GlobeCamera {
         let ([cos, sin], [tx, ty]) = (place.turn, [place.to_screen[2], place.to_screen[3]]);
         let flat = [(x * cos - y * sin + tx) / w * 2. - 1., 1. - (x * sin + y * cos + ty) / h * 2.];
         let raised = height / EARTH;
-        let up = raised * 3. / g[34];
+        let up = (raised - g[35]) * 3. / g[34];
         let flat = [flat[0], flat[1] * g[32] + up * g[33], 1. + (flat[1] * g[33] - up * g[32]) / 3.];
         let q = [p[0] + g[22], p[1] + g[23]];
         let (a, b) = ((q[0] - 4096.) * g[16] / 2., (4096. - q[1]) * g[16] / 2.);
@@ -277,17 +313,22 @@ impl GlobeCamera {
         let (x, y, below) = (row(x, anchor(x)), row(y, anchor(y)), row(near.map(|v| -v), depth));
         let one = [0., 0., 0., 1.];
         let ([sin, cos], height) = (self.pitch, self.size[1] / 2.);
-        let far = (1. + k * (k + 2. * cos)).sqrt();
+        // The height of the camera.
+        let up = k * cos + self.focus;
+        let far = ((k * sin).powi(2) + (1. + up).powi(2)).sqrt();
         let mut out = [0.; NUMBERS];
         out[..4].copy_from_slice(&x);
         out[4..8].copy_from_slice(&mix(y, cos, below, -scale[1] * sin));
         // Zero at the horizon and less than w in front of it, so that the near plane clips the far side.
-        let facing = mix(below, -(1. + k * cos), y, -k * sin * height / self.radius);
-        out[8..12].copy_from_slice(&mix(facing, 0.5 / far, one, 0.5 / far * k * cos));
+        let facing = mix(below, -(1. + up), y, -k * sin * height / self.radius);
+        out[8..12].copy_from_slice(&mix(facing, 0.5 / far, one, 0.5 / far * up));
         out[12..16].copy_from_slice(&mix(mix(below, cos * self.radius, y, sin * height), 1. / self.distance, one, 1.));
-        out[TILT..].copy_from_slice(&[cos, sin, k, 0.]);
+        out[TILT..].copy_from_slice(&[cos, sin, k, self.focus]);
+        // The camera is as much higher as what it aims at.
+        out[7] -= scale[1] * sin * self.focus;
+        out[15] += cos * self.focus / k;
         let tile_px = self.flat.world_size / count;
-        let grid = Grid::of(tile);
+        let grid = self.grid(tile);
         out[16..END].copy_from_slice(&[
             TAU / count / EXTENT,
             sin_t,
@@ -306,6 +347,18 @@ impl GlobeCamera {
         out.map(|v| v as f32)
     }
 
+    /// A tile in the copies of the world that `view` may show: all of a flat map, and one of a globe. `view`
+    /// covers what shows.
+    pub(crate) fn copies(&self, tile: &RenderTile, view: &Transform) -> impl Iterator<Item = RenderTile> + use<> {
+        let [w, h] = view.pixel_size().map(|v| v as f64);
+        let x = [[0., 0.], [w, 0.], [0., h], [w, h]].map(|p| view.screen_to_world(p)[0] / view.world_size);
+        let (low, high) = x.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+        // An image may go on beyond its tile.
+        let wraps = if self.globeness == 0. { low.floor() as i32 - 1..=high.floor() as i32 + 1 } else { 0..=0 };
+        let tile = *tile;
+        wraps.map(move |wrap| RenderTile { wrap, ..tile })
+    }
+
     /// Those of the tiles that are left of the cover after `once`.
     pub(crate) fn shown_once<'a>(
         &self,
@@ -317,8 +370,11 @@ impl GlobeCamera {
         tiles.iter().filter(|tf| left.contains(&tf.tile)).copied().collect()
     }
 
-    /// The tiles of a source, each once: a globe has no copies of the world.
+    /// The tiles of a source, each once: a globe has no copies of the world, unlike a flat map.
     pub(crate) fn once(&self, tiles: &mut Vec<RenderTile>) {
+        if self.globeness == 0. {
+            return;
+        }
         let x = |t: &RenderTile| f64::from(t.wrap) + (f64::from(t.canonical.x) + 0.5) / 2f64.powi(t.canonical.z.into());
         let center = crate::tile::mercator_x(self.center[0].clamp(-MAX_LNG, MAX_LNG));
         let mut best: HashMap<_, RenderTile> = HashMap::default();

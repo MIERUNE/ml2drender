@@ -264,7 +264,12 @@ impl Gpu {
                 return (d["clip"].clone(), d["grid"].clone(), triangles.collect());
             }
             if d["kind"] == "circle" || d["kind"] == "extrusion" || d["kind"] == "terrain" || d["kind"] == "effects" {
-                let used = pieces[0][1] * if d["kind"] == "circle" { 28 } else { 16 };
+                let row = match d["kind"].as_str().unwrap() {
+                    "circle" => 32,
+                    "extrusion" if !d["globe"].is_null() => 24,
+                    _ => 16,
+                };
+                let used = pieces[0][1] * row;
                 assert!(used <= mesh["vertex"].len(), "used={used} > vertex.len={}", mesh["vertex"].len());
                 let camera = json!([d["rotation"], d["perspective"], d["heights"], d["sun"], d["light"]]);
                 return (d["clip"].clone(), camera, vec![([vec![], vec![], vec![]], mesh["vertex"][..used].to_vec())]);
@@ -558,6 +563,7 @@ impl Scene {
         self.gpu.apply(&self.r.gpu_frame().unwrap());
         let mut fresh = renderer(&self.features, &self.layers, self.view);
         fresh.enable_feature_queries();
+        fresh.hide_marks_behind_buildings(self.r.gpu.hides_marks);
         fresh.set_feature_states_json(Some(&self.states.to_string())).unwrap();
         let mut expected = Gpu::default();
         expected.apply(&fresh.gpu_frame().unwrap());
@@ -585,6 +591,13 @@ impl Scene {
     fn ask_first(&mut self) {
         let (index, expected) = self.later.as_mut().unwrap().remove(0);
         assert_hits(&mut self.r, index, &expected);
+    }
+
+    /// Buildings hide the marks behind them.
+    fn hide(mut self) -> Self {
+        self.r.hide_marks_behind_buildings(true);
+        self.show();
+        self
     }
 
     fn defer(mut self) -> Self {
@@ -1548,6 +1561,8 @@ random_changes! {
     changes_with_later_hits_match_a_new_renderer_4: Scene::with(both()).defer(), 13;
     changes_below_and_above_buildings_match_a_new_renderer_1: Scene::with(town()), 14;
     changes_below_and_above_buildings_match_a_new_renderer_2: Scene::with(town()).defer(), 15;
+    changes_of_hidden_marks_match_a_new_renderer_1: Scene::with(labelled_town()).hide(), 20;
+    changes_of_hidden_marks_match_a_new_renderer_2: Scene::with(labelled_town()).hide().defer(), 21;
 }
 
 fn random_changes(mut scene: Scene, seed: u64) {
@@ -1711,6 +1726,12 @@ fn town() -> Vec<J> {
     layers.push(json!({"id":"houses","type":"fill-extrusion","source":"s","paint":{"fill-extrusion-color":"#ac0",
         "fill-extrusion-height":["+",20,["*",40,["get","kind"]]],"fill-extrusion-opacity":0.5}}));
     layers.push(circle());
+    layers
+}
+
+fn labelled_town() -> Vec<J> {
+    let mut layers = town();
+    layers.push(labels().remove(1));
     layers
 }
 
@@ -1916,7 +1937,7 @@ fn circles_that_sort_across_tiles_keep_their_order() {
     scene.edit(point(1700, [0.0101, 0.0102]));
     scene.show();
     scene.edit(point(1700, [0.0102, 0.0102]));
-    assert_eq!(scene.show(), 28);
+    assert_eq!(scene.show(), 32);
     // One tile needs no such order.
     scene.set_view(View { center: [0.044, 0.044], width: 256, height: 256, ..view() });
     scene.show();
@@ -2272,7 +2293,7 @@ fn local_terrain_edits_patch_only_moved_foundations() {
         samples[6 * 9 + 2] = elevation;
         r.set_gpu_terrain(bounds, [9, 9], samples.clone()).unwrap();
         gpu.apply(&r.gpu_frame_at_pitch(42.).unwrap());
-        let grid_id = r.gpu.grid_mesh.unwrap().0;
+        let grid_id = r.gpu.grid_mesh[0].unwrap().0;
         let grid: Vec<_> = gpu.header["writes"]
             .as_array()
             .unwrap()
@@ -2334,7 +2355,7 @@ fn terrain_patches_preserve_clamped_and_relocated_foundations() {
         }
         assert!(gpu.scene() == expected.scene());
         if extent != bounds {
-            let id = r.gpu.grid_mesh.unwrap().0;
+            let id = r.gpu.grid_mesh[0].unwrap().0;
             assert!(gpu.header["writes"].as_array().unwrap().iter().all(|w| w["mesh"] != id));
         }
     }
@@ -2367,6 +2388,65 @@ fn terrain_changes_are_atomic_and_pitch_does_not_leak_to_the_next_frame() {
 }
 
 #[test]
+fn buildings_hide_the_marks_behind_them_if_asked() {
+    // 80 pixels high in the middle of the view, and marks behind it, in it, before it and beside it.
+    let tower = json!({"id":"tower","type":"fill-extrusion","source":"s","paint":{"fill-extrusion-height":1500}});
+    let points = json!(["==", ["geometry-type"], "Point"]);
+    let mut dots = circle();
+    let mut sorted = sorted_circle();
+    sorted["id"] = json!("sorted");
+    let mut names = labels().remove(1);
+    names["layout"]["text-allow-overlap"] = json!(true);
+    names["layout"]["icon-allow-overlap"] = json!(true);
+    for layer in [&mut dots, &mut sorted, &mut names] {
+        layer["filter"] = points.clone();
+    }
+    let spots = [[0.044, 0.051], [0.044, 0.044], [0.044, 0.037], [0.056, 0.051]];
+    let mut features = vec![regular(9, [0.044, 0.044], 0.0045, 4)];
+    features.extend(spots.iter().enumerate().map(|(i, &at)| point(i + 1, at)));
+    for layers in [vec![tower.clone(), dots.clone(), sorted.clone(), names.clone()], vec![dots, sorted, names, tower]] {
+        for defer in [false, true] {
+            let mut r = renderer(&features, &layers, view());
+            r.enable_feature_queries();
+            if defer {
+                r.defer_feature_hits();
+            }
+            let mut gpu = Gpu::default();
+            let mut show = |r: &mut Renderer, hide: bool, pitch: f64| {
+                r.hide_marks_behind_buildings(hide);
+                gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+                assert_eq!(gpu.header["hidesMarks"], hide);
+                (r.take_feature_index().unwrap(), gpu.scene())
+            };
+            let found = |r: &mut Renderer, mut index: Box<FeatureIndex>| {
+                r.settle_hits();
+                index.complete();
+                ["dots", "sorted", "labels"].map(|layer| {
+                    let query = json!({"bounds":[0,0,512,512],"layers":[layer]}).to_string();
+                    let hits: Vec<J> = serde_json::from_str(&index.query_json(&query).unwrap()).unwrap();
+                    let mut ids: Vec<_> =
+                        hits.iter().map(|hit| hit["properties"]["key"].as_f64().unwrap() as u64).collect();
+                    ids.sort_unstable();
+                    ids
+                })
+            };
+            let all = [(); 3].map(|()| vec![1, 2, 3, 4]);
+            let (first, plain) = show(&mut r, false, 50.);
+            // The hits of a frame stay those of its picture.
+            let (hidden, _) = show(&mut r, true, 50.);
+            assert_eq!(found(&mut r, first), all);
+            assert_eq!(found(&mut r, hidden), [(); 3].map(|()| vec![2, 3, 4]));
+            let (again, scene) = show(&mut r, false, 50.);
+            assert_eq!(found(&mut r, again), all);
+            assert!(scene == plain, "the numbers of the marks are the same as before");
+            // From above, the tower only leans away from the middle.
+            let (above, _) = show(&mut r, true, 0.);
+            assert_eq!(found(&mut r, above), all);
+        }
+    }
+}
+
+#[test]
 fn query_layer_filters_do_not_reveal_an_occluded_roof() {
     let layer =
         |id: &str, z: usize| json!({"id":id,"source":"s","type":"fill-extrusion","paint":{"fill-extrusion-height":z}});
@@ -2388,9 +2468,15 @@ fn the_presented_ground_keeps_its_projection_and_does_not_reorder_overlays() {
     r.enable_feature_queries();
     r.defer_feature_hits();
     let mut gpu = Gpu::default();
+    let level = [-0.3, -0.3, 0.4, 0.4];
+    r.set_gpu_terrain(level, [2, 2], vec![0.; 4]).unwrap();
     gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
     assert!(gpu.header["drape"].is_array());
     let mut old = r.take_feature_index().unwrap();
+    r.set_gpu_terrain([0.; 4], [0, 0], vec![]).unwrap();
+    // A plane needs no picture of the map.
+    gpu.apply(&r.gpu_frame_at_pitch(45.).unwrap());
+    assert!(gpu.header["drape"].is_null());
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(gpu.header["drape"].is_null());
     let mut current = r.take_feature_index().unwrap();
@@ -2408,7 +2494,11 @@ fn the_presented_ground_keeps_its_projection_and_does_not_reorder_overlays() {
     let mut r = renderer(&[shape], &[houses, park], view());
     gpu = Gpu::default();
     gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
+    assert_eq!(gpu.header["skipped"], json!([]));
+    r.set_gpu_terrain(level, [2, 2], vec![0.; 4]).unwrap();
+    gpu.apply(&r.gpu_frame_at_pitch(30.).unwrap());
     assert_eq!(gpu.header["skipped"][0]["layer"], "parcels");
+    r.set_gpu_terrain([0.; 4], [0, 0], vec![]).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert_eq!(gpu.header["skipped"], json!([]));
 }
@@ -2818,9 +2908,7 @@ fn buildings_send_only_new_tiles_when_the_view_moves_or_zooms() {
         let moved = |x: f64, y: f64| View { center: [x, y], ..home };
         assert_eq!(check(moved(0.003, -0.002), 0.), 0);
         assert_eq!(check(View { pixel_ratio: 1.5, zoom: 12.8, ..home }, 0.), 0);
-        // A tilted flat map is a plane of two triangles.
-        let plane = if hills { 0 } else { 6 * 16 };
-        assert_eq!(check(View { zoom: 12.4, bearing: 20., ..moved(0.003, 0.004) }, 40.), plane);
+        assert_eq!(check(View { zoom: 12.4, bearing: 20., ..moved(0.003, 0.004) }, 40.), 0);
         let entered = check(moved(0.05, 0.), 0.);
         assert!((1..whole / 3).contains(&entered), "{shape}: {entered} of {whole}");
     }
@@ -3015,4 +3103,312 @@ fn gpu_frame_evicts_old_tiles_beyond_cache_limit() {
     }
     let cached = r.sources["v"].tiled().unwrap().tiles.len();
     assert!(cached <= crate::source::MAX_CACHED_TILES, "expected <= MAX_CACHED_TILES, got {cached}");
+}
+
+#[test]
+fn images_far_away_have_coarser_tiles_without_gaps_or_overlaps() {
+    let tiled = |kind: &str, more: J| {
+        let mut source = json!({"type":kind,"tiles":["https://a/{z}/{x}/{y}"],"tileSize":256});
+        source.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        source
+    };
+    let style = json!({"version":8,"sources":{"photo":tiled("raster", json!({})),"low":tiled("raster", json!({"maxzoom":9})),
+        "high":tiled("raster", json!({"minzoom":13})),"hills":tiled("raster-dem", json!({})),
+        "roads":{"type":"vector","tiles":["https://a/{z}/{x}/{y}"]}},"layers":[]});
+    let mut most = 0;
+    for (pitch, bearing, zoom) in
+        [(0., 20., 12.), (45., 0., 12.4), (60., 0., 12.), (60., 33., 12.4), (60., -140., 11.6)]
+    {
+        let view = View { center: [179.99, 35.], zoom, bearing, width: 1024, height: 768, ..View::tile(0, 0, 0, 512) };
+        let mut r = Renderer::new(&style.to_string(), View { tiled: false, ..view }).unwrap();
+        r.set_gpu_pitch(pitch);
+        let camera = r.screen_camera().unwrap();
+        for (name, src) in &r.sources {
+            let tiles = r.covering(src);
+            let zooms: BTreeSet<_> = tiles.iter().map(|t| t.canonical.z).collect();
+            match &**name {
+                "photo" | "hills" => {
+                    most = most.max(zooms.len());
+                    assert!(pitch > 0. || zooms.len() == 1);
+                }
+                "low" => assert_eq!(zooms, [9].into()),
+                _ => assert_eq!(zooms.len(), 1),
+            }
+            for (x, y) in (0..=16).flat_map(|x| (0..=12).map(move |y| (f64::from(x) * 64., f64::from(y) * 64.))) {
+                let [lng, lat] = camera.unproject([x.clamp(1., 1023.), y.clamp(1., 767.)]).unwrap();
+                let at = [crate::tile::mercator_x(lng), crate::tile::mercator_y(lat)];
+                let found = tiles.iter().filter(|t| {
+                    let n = 2f64.powi(t.canonical.z.into());
+                    let place = [f64::from(t.canonical.x) + f64::from(t.wrap) * n, f64::from(t.canonical.y)];
+                    (0..2).all(|i| (place[i]..place[i] + 1.).contains(&(at[i] * n)))
+                });
+                assert_eq!(found.count(), 1, "{name} at {x}, {y} with a pitch of {pitch}");
+            }
+        }
+    }
+    // The top of the view is up to 2.4 times as far away as the center.
+    assert!((2..=3).contains(&most));
+}
+
+/// Two marked points on both sides of a ridge that runs from west to east, or without its heights.
+struct Ridge {
+    r: Renderer,
+    gpu: Gpu,
+}
+
+const FRONT: [f64; 2] = [0.044, 0.04];
+const BEHIND: [f64; 2] = [0.045, 0.057];
+
+impl Ridge {
+    fn new(layers: &[J], height: f32) -> Self {
+        let mut r = renderer(&[point(1, FRONT), point(2, BEHIND)], layers, view());
+        r.enable_feature_queries();
+        let samples = (0..129).flat_map(|row| [height * (1. - (row as f32 - 64.).abs() / 4.).max(0.); 2]).collect();
+        r.set_gpu_terrain([-0.15, -0.15, 0.25, 0.25], [2, 129], samples).unwrap();
+        Self { r, gpu: Gpu::default() }
+    }
+
+    fn edit(&mut self, at: [f64; 2]) {
+        self.r.update_geojson("s", &[point(2, at)], &[]).unwrap();
+    }
+
+    /// The layers and features that a box around the view finds, and the bytes sent.
+    fn show(&mut self) -> (Vec<String>, usize) {
+        self.gpu.apply(&self.r.gpu_frame_at_pitch(60.).unwrap());
+        assert_eq!(self.gpu.header["skipped"], json!([]));
+        let mut index = self.r.take_feature_index().unwrap();
+        self.r.settle_hits();
+        index.complete();
+        let found = index.query_json(&json!({"bounds":[0,0,512,512]}).to_string()).unwrap();
+        let found: J = serde_json::from_str(&found).unwrap();
+        let name = |hit: &J| format!("{} {}", hit["layer"].as_str().unwrap(), hit["id"].as_f64().unwrap());
+        let mut names: Vec<String> = found.as_array().unwrap().iter().map(name).collect();
+        names.sort();
+        (names, self.gpu.written)
+    }
+}
+
+#[test]
+fn a_ridge_hides_the_marks_behind_it_with_their_hits() {
+    let sorted = json!({"id":"sorted","type":"circle","source":"s","layout":{"circle-sort-key":["get","kind"]}});
+    let layers = [circle(), sorted, labels().remove(1)];
+    let front = ["dots 1", "labels 1", "sorted 1"];
+    let all = ["dots 1", "dots 2", "labels 1", "labels 2", "sorted 1", "sorted 2"];
+    for later in [false, true] {
+        let mut level = Ridge::new(&layers, 0.);
+        assert_eq!(level.show().0, all);
+        let mut hills = Ridge::new(&layers, 2500.);
+        if later {
+            hills.r.defer_feature_hits();
+        }
+        assert_eq!(hills.show().0, front);
+        assert!(hills.gpu.header["drape"].is_null(), "nothing lies on the ground");
+        let draws = hills.gpu.header["draws"].as_array().unwrap().clone();
+        let marks: Vec<_> = draws.iter().filter(|d| d["kind"] == "circle" || d["kind"] == "label").collect();
+        assert!(marks.len() >= 3 && marks.iter().all(|d| d["upright"] == true), "{draws:?}");
+        // It comes over the ridge and goes back.
+        hills.edit([0.056, 0.042]);
+        assert_eq!(hills.show().0, all);
+        hills.edit(BEHIND);
+        assert_eq!(hills.show().0, front);
+    }
+}
+
+#[test]
+fn marks_that_lie_on_terrain_are_in_the_picture_of_the_ground() {
+    let mut flat = circle();
+    flat["paint"]["circle-pitch-alignment"] = json!("map");
+    let mut label = labels().remove(1);
+    label["layout"]["text-pitch-alignment"] = json!("map");
+    // Icons still face the viewer where only the text lies on the ground.
+    for (layer, upright) in [(flat, 0), (label, 1)] {
+        let mut scene = Ridge::new(&[layer], 2500.);
+        scene.gpu.apply(&scene.r.gpu_frame_at_pitch(60.).unwrap());
+        assert!(scene.gpu.header["drape"].is_array());
+        let draws = scene.gpu.header["draws"].as_array().unwrap();
+        assert_eq!(draws.iter().filter(|d| d["upright"] == true).count(), upright, "{draws:?}");
+        assert!(draws.iter().any(|d| d["kind"] != "terrain" && d["upright"] != true), "{draws:?}");
+    }
+}
+
+#[test]
+fn a_camera_over_terrain_moves_without_sending_circles() {
+    let mut scene = Ridge::new(&[circle()], 2500.);
+    scene.show();
+    assert_eq!(scene.show().1, 0);
+    for view in [View { center: [0.0445, 0.0437], ..view() }, View { bearing: 25., ..view() }] {
+        scene.r.set_view(view);
+        assert_eq!(scene.show().1, 0);
+    }
+}
+
+#[test]
+fn a_placement_over_the_same_terrain_is_used_again() {
+    let mut scene = Ridge::new(&labels()[1..], 2500.);
+    let reused = |scene: &mut Ridge| {
+        crate::cache_profile::WORK.take();
+        scene.show();
+        crate::cache_profile::WORK.take().reused_placements == 1
+    };
+    assert!(!reused(&mut scene));
+    assert!(reused(&mut scene));
+    scene.r.set_gpu_terrain([-0.15, -0.15, 0.25, 0.25], [2, 2], vec![0.; 4]).unwrap();
+    assert!(!reused(&mut scene), "the ridge is gone");
+    assert_eq!(scene.show().0, ["labels 1", "labels 2"]);
+}
+
+/// Hills on a globe, with something of each kind on them.
+fn round_hills(exaggeration: f64, view: View) -> Renderer {
+    let square = |id: usize, x: f64, y: f64, size: f64| {
+        let ring = [[x, y], [x + size, y], [x + size, y + size], [x, y + size], [x, y]];
+        json!({"type":"Feature","id":id,"properties":{},"geometry":{"type":"Polygon","coordinates":[ring]}})
+    };
+    let around = |i: usize, step: f64| {
+        [0, 1].map(|k| view.center[k] + ([i % 9, i / 9][k] as f64 - 4.) * step * 360. / 2f64.powf(view.zoom))
+    };
+    let data = |features: Vec<J>| json!({"type":"geojson","data":{"type":"FeatureCollection","features":features}});
+    let squares: Vec<J> =
+        (0..81).map(|i| (i, around(i, 0.1))).map(|(i, [x, y])| square(i, x, y, 20. / 2f64.powf(view.zoom))).collect();
+    let spots: Vec<J> = (0..81).map(|i| (i, around(i, 0.1))).map(|(i, at)| {
+        json!({"type":"Feature","id":500 + i,"properties":{},"geometry":{"type":"Point","coordinates":at}})
+    }).collect();
+    let mut style = json!({"version":8,"projection":{"type":"vertical-perspective"},
+        "sources":{"hills":{"type":"raster-dem","encoding":"mapbox","tileSize":256,"tiles":["https://a/{z}/{x}/{y}"]},
+            "s":data(squares),"p":data(spots)},
+        "layers":[{"id":"sky","type":"background","paint":{"background-color":"white"}},
+            {"id":"land","type":"fill","source":"s","paint":{"fill-color":"red"}},
+            {"id":"edges","type":"line","source":"s"},
+            {"id":"town","type":"fill-extrusion","source":"s","filter":["==",["%",["id"],7],0],"paint":{"fill-extrusion-height":300}},
+            {"id":"dots","type":"circle","source":"p","paint":{"circle-radius":6}}]});
+    if exaggeration > 0. {
+        style["terrain"] = json!({"source":"hills","exaggeration":exaggeration});
+    }
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    r.enable_feature_queries();
+    r
+}
+
+/// Give all elevations, which have a period of a tile, and prepare a frame.
+fn climb(r: &mut Renderer, gpu: &mut Gpu, pitch: f64) {
+    let data = (0..64 * 64)
+        .flat_map(|i| {
+            let at = |v: usize| ((v as f64 + 0.5) / 64. * std::f64::consts::TAU).sin();
+            let code = ((500. + 400. * at(i % 64) * at(i / 64) + 10000.) * 10.).round() as u32;
+            [(code >> 16) as u8, (code >> 8) as u8, code as u8, 255]
+        })
+        .collect::<Vec<u8>>();
+    let png = crate::encode_png(&data, 64, 64).unwrap();
+    r.set_gpu_pitch(pitch);
+    for _ in 0..8 {
+        r.settle_gpu_ground();
+        let needs = r.needs();
+        assert!(needs.len() < 100, "{} tiles are far more than the view shows", needs.len());
+        for need in needs {
+            r.provide(&need.url, Some(&png));
+        }
+    }
+    gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+}
+
+#[test]
+fn a_globe_shows_the_terrain_of_its_style() {
+    for (zoom, lat, bearing, pitch) in
+        [(1., 20., 0., 0.), (5., 35., 30., 50.), (12., 47., -100., 60.), (3., 75., 0., 40.), (10., 0., 0., 0.)]
+    {
+        let view = View { center: [139., lat], zoom, bearing, tiled: false, ..view() };
+        let mut r = round_hills(3., view);
+        let mut gpu = Gpu::default();
+        climb(&mut r, &mut gpu, pitch);
+        let draws = gpu.header["draws"].as_array().unwrap();
+        let kinds: BTreeSet<_> = draws.iter().map(|d| d["kind"].as_str().unwrap()).collect();
+        assert_eq!(gpu.header["skipped"], json!([]), "{zoom}");
+        assert!(
+            ["terrain", "fill", "line", "extrusion", "point"].iter().all(|k| kinds.contains(k)),
+            "{zoom} {kinds:?}"
+        );
+        assert!(gpu.header["bent"].is_array() && gpu.header["drape"].is_array());
+        // At rest, nothing is sent again.
+        climb(&mut r, &mut gpu, pitch);
+        assert_eq!(gpu.written, 0, "{zoom}");
+    }
+}
+
+#[test]
+fn a_globe_with_terrain_moves() {
+    let at = |zoom, center, bearing| View { center, zoom, bearing, tiled: false, ..view() };
+    for (exaggeration, cameras) in [
+        (
+            3.,
+            vec![
+                (at(13., [139.7, 35.6], 0.), 55.),
+                (at(13., [139.703, 35.602], 0.), 55.),
+                (at(13.4, [139.7, 35.6], 70.), 40.),
+                (at(13., [139.7, 35.6], 0.), 0.),
+            ],
+        ),
+        (
+            1e-9,
+            vec![
+                (at(1., [139.7, 35.6], 0.), 0.),
+                (at(2.4, [139.7, 35.6], 30.), 0.),
+                (at(5., [139.7, 35.6], 0.), 50.),
+                (at(3., [100., 72.], 0.), 40.),
+                (at(2.4, [139., 80.], 0.), 20.),
+            ],
+        ),
+        (
+            200.,
+            vec![
+                (at(4.6, [139.7, 35.6], 0.), 55.),
+                (at(4.6, [141., 35.], 0.), 55.),
+                (at(2.5, [139.7, 35.6], 0.), 0.),
+                (at(4., [30., 78.], 0.), 45.),
+            ],
+        ),
+        (3., vec![(at(0.5, [139.7, 35.6], 0.), 60.)]),
+    ] {
+        let mut r = round_hills(exaggeration, cameras[0].0);
+        let mut gpu = Gpu::default();
+        for (view, pitch) in cameras {
+            r.set_view(view);
+            climb(&mut r, &mut gpu, pitch);
+            // From far away, the picture of the ground cannot have all that a tilted camera sees.
+            let level = gpu.header["skipped"].as_array().unwrap().iter().any(|s| s["layer"] == "terrain");
+            assert_eq!(level, view.zoom < 1., "{exaggeration} {} {pitch}", view.zoom);
+            assert_eq!(gpu.header["bent"].is_array(), !level);
+        }
+    }
+}
+
+#[test]
+fn an_edit_on_a_globe_with_terrain_has_the_hits_of_a_new_map() {
+    let view = View { center: [139.7, 35.6], zoom: 12., tiled: false, ..view() };
+    let edit = |i: i32| {
+        let (id, [x, y]) = (30 + i % 3 * 10, [139.68 + f64::from(i) * 0.004, 35.6]);
+        let ring = [[x, y], [x + 0.02, y], [x + 0.02, y + 0.02], [x, y]];
+        json!({"type":"Feature","id":id,"properties":{},"geometry":{"type":"Polygon","coordinates":[ring]}})
+    };
+    for pitch in [0., 60.] {
+        let (mut r, mut gpu) = (round_hills(3., view), Gpu::default());
+        climb(&mut r, &mut gpu, pitch);
+        for i in 0..5 {
+            r.update_geojson("s", &[edit(i)], &[]).unwrap();
+            gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+            // An edit can make room for more, and then sends its tile.
+            assert!(gpu.written < 20_000, "{} bytes for one feature", gpu.written);
+        }
+        let index = r.take_feature_index().unwrap();
+        let (mut fresh, mut other) = (round_hills(3., view), Gpu::default());
+        fresh.update_geojson("s", &(2..5).map(edit).collect::<Vec<_>>(), &[]).unwrap();
+        climb(&mut fresh, &mut other, pitch);
+        let expected = fresh.take_feature_index().unwrap();
+        let mut found = 0;
+        for at in (0..32 * 32).map(|i| [i % 32, i / 32].map(|v| v * 16 + 5)) {
+            let query = json!({"bounds":[at[0], at[1], at[0], at[1]]}).to_string();
+            let hits = expected.query_json(&query).unwrap();
+            assert_eq!(index.query_json(&query).unwrap(), hits, "{pitch} {at:?}");
+            found += usize::from(hits != "[]");
+        }
+        assert!(found > 100, "{found}");
+    }
 }

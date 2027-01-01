@@ -71,6 +71,10 @@ fn aspect(d: vec2f) -> f32 {
   return PI / 2 * select(-1.0, 1.0, d.y > 0);
 }
 fn wrap(x: f32) -> f32 { return x - 2 * floor(x / 2); }
+/** How much steeper the slopes in a texture are than the ground, as a power of two: more at low zooms. */
+fn gain(zoom: f32) -> f32 {
+  return min(zoom - 15, 0) * select(select(0.3, 0.35, zoom < 4.5), 0.4, zoom < 2);
+}
 /** The cosine of the angle between the light and the ground. */
 fn facing(d: vec2f, ray: vec4f) -> f32 {
   return clamp((ray.x - (d.y * ray.z * ray.y - d.x * ray.w * ray.y)) / sqrt(1 + dot(d, d)), 0, 1);
@@ -85,7 +89,11 @@ fn lit(shade: f32, l: Light) -> vec4f {
   let size = vec2f(textureDimensions(image));
   var slope = (sampled((in.uvq.xy * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
   // How long a Mercator unit is on the ground.
-  if (view.dash.z > 0) { slope *= cosh(PI * (1 - 2 * (view.dash.y + in.uvq.y * view.dash.z))); }
+  if (view.dash.z > 0) {
+    slope *= cosh(PI * (1 - 2 * (view.dash.y + in.uvq.y * view.dash.z)));
+    let middle = numbers[10 + 12 * u32(numbers[5])];
+    if (middle >= 0) { slope *= exp2(gain(round(-log2(view.dash.z))) - gain(middle)); }
+  }
   let strength = numbers[1];
   let azimuth = numbers[2];
   let first = light(0);
@@ -174,10 +182,12 @@ struct Span {
 }
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) frame: vec4f, @location(1) data: vec4f) -> Span {
   let corner = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1;
-  let p = corner * (data.xy + 4 * data.z);
-  let shifted = vec4f(frame.xy + view.dash.xy, frame.zw);
+  // A picture of the distant ground is smaller than the view.
+  let size = vec4f(data.xyz / view.smaller, data.w);
+  let p = corner * (size.xy + 4 * size.z);
+  let shifted = vec4f((frame.xy + view.dash.xy) / view.smaller, frame.zw);
   let screen = shifted.xy + p.x * frame.zw + p.y * vec2f(-frame.w, frame.z);
-  return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, data);
+  return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, size);
 }
 fn cdf(x: f32) -> f32 {
   let t = 1 / (1 + 0.2316419 * abs(x));

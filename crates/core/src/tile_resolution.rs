@@ -1,5 +1,7 @@
 //! Viewport tile coverage, ancestor/preview fallback resolution, and overzoom layer slicing.
 
+#[cfg(feature = "gpu-prototype")]
+use super::{ActiveProjection, View};
 use super::{Data, Renderer, Source, SourceKind, TileData, TileJson, mvt, render, stamp, style, tile};
 use crate::hash::HashMap;
 use crate::reproject::Warp;
@@ -247,6 +249,10 @@ impl Renderer {
         } else {
             t.covering_tiles_of(cover_z, Self::viewport_box(t, cover_z), [0.0; 2])
         };
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(corners) = self.tilted_ground() {
+            t.retain_shown(cover_z, &corners, &mut tiles);
+        }
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
         // a pixel (bilinearly) of the Mercator position of each output pixel: the tiles there, for the
         // pixels inside the margin. The pad (CSS pixels) has room for the picture's turn by a bearing.
@@ -267,7 +273,12 @@ impl Renderer {
         }
         // The box above is that of the visible ground on the Mercator map. On a globe it also holds tiles
         // behind the horizon and beside the view, most of all around a pole.
-        if let Some(warp) = self.active_warp().filter(|w| w.is_globe()) {
+        // The test is for level ground: hills show from beyond both.
+        #[cfg(feature = "gpu-prototype")]
+        let level = self.gpu.globe_relief == [0.; 2];
+        #[cfg(not(feature = "gpu-prototype"))]
+        let level = true;
+        if let Some(warp) = self.active_warp().filter(|w| level && w.is_globe()) {
             let n = (1u64 << cover_z) as f64;
             tiles.retain(|&(x, y, wrap)| {
                 let (x, y) = (wrap as f64 * n + x as f64, y as f64);
@@ -313,7 +324,86 @@ impl Renderer {
         if let Some(warp) = self.active_warp().filter(|w| !raster && w.is_globe() && w.globeness() < 0.9999) {
             out.retain(|tile| warp.world_range(tile).is_none_or(|[lo, hi]| lo < crate::render::EXTENT && hi > 0.0));
         }
+        #[cfg(feature = "gpu-prototype")]
+        if raster {
+            out = self.coarser_in_the_distance(out, tile_size, minzoom);
+        }
         out.into_iter().collect()
+    }
+
+    /// The view of the GPU's camera and its center in the world, if it is tilted and the map does not bend.
+    #[cfg(feature = "gpu-prototype")]
+    fn tilted_view(&self) -> Option<(View, [f64; 2])> {
+        let t = &self.transform;
+        let (view, center) = match self.projection.active() {
+            // The tiles are those of a larger view around another center.
+            Some(ActiveProjection::Globe { view, warp }) if warp.globeness() == 0. => {
+                let [lng, lat] = view.center;
+                let [x, y] = [tile::mercator_x(lng), tile::mercator_y(lat)].map(|v| v * t.world_size);
+                (*view, [x + ((t.center[0] - x) / t.world_size).round() * t.world_size, y])
+            }
+            None => (self.view, t.center),
+            _ => return None,
+        };
+        (self.gpu_view && self.gpu_pitch != 0. && !view.tiled && !t.identity).then_some((view, center))
+    }
+
+    /// The corners in the world of the ground that a tilted camera shows. `None` if the tiles need not be fewer than
+    /// those around it.
+    #[cfg(feature = "gpu-prototype")]
+    fn tilted_ground(&self) -> Option<Vec<[f64; 2]>> {
+        let t = &self.transform;
+        if let Some(reach) = &t.reach {
+            return Some(reach.corners.iter().map(|&p| t.screen_to_world(p)).collect());
+        }
+        let (view, center) = self.tilted_view().filter(|(view, _)| view.margin == 0 && self.active_warp().is_some())?;
+        let (sin, cos) = self.gpu_pitch.to_radians().sin_cos();
+        let [w, h] = [view.width, view.height].map(f64::from);
+        let origin = t.screen_to_world([0.; 2]);
+        let corner = |x: f64, y: f64| {
+            // The camera is one and a half heights away.
+            let near = cos + y * sin / (1.5 * h);
+            let turned = t.screen_to_world([x * cos / near * t.pixel_ratio, y / near * t.pixel_ratio]);
+            [0, 1].map(|i| turned[i] - origin[i] + center[i])
+        };
+        Some([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| corner(x * w / 2., y * h / 2.)).to_vec())
+    }
+
+    /// The zoom of the tiles in the middle of a tilted view of images or elevations. Those farther away can be coarser.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn middle_zoom(&self, src: &Source) -> Option<u8> {
+        let Data::Tiled(tiles) = &src.data else { return None };
+        self.tilted_view()?;
+        Some((self.transform.covering_zoom(tiles.tile_size, true) as u8).min(tiles.maxzoom))
+    }
+
+    /// Replace the tiles of images and elevations that a tilted camera shows smaller than those in the middle by
+    /// their ancestors, as long as these are not wider on the screen than tiles without a tilt can be.
+    #[cfg(feature = "gpu-prototype")]
+    fn coarser_in_the_distance(
+        &self,
+        tiles: BTreeSet<RenderTile>,
+        tile_size: f64,
+        minzoom: u8,
+    ) -> BTreeSet<RenderTile> {
+        let t = &self.transform;
+        let Some((view, center)) = self.tilted_view() else { return tiles };
+        let zoom = t.zoom + (512. / tile_size).log2();
+        let shrinks = self.gpu_pitch.to_radians().sin() / (1.5 * f64::from(view.height));
+        // An ancestor fits all of its descendants or none, so the results never overlap.
+        let fits = |tile: TileId, wrap: i32| {
+            let nearest = t.lowest(tile, wrap, center);
+            // How much farther than the center it is. What is closer keeps its zoom, and so does what is only a
+            // bit farther, so that the zoom does not change as soon as the view tilts.
+            let distance = ((1. - nearest * shrinks) / 1.05).max(1.);
+            (zoom - distance.log2()).round() <= f64::from(tile.z)
+        };
+        let coarser = |tile: RenderTile| {
+            let levels = (minzoom..tile.canonical.z).map(|z| tile.canonical.parent_at(z));
+            let found = levels.into_iter().find(|&id| fits(id, tile.wrap));
+            found.map_or(tile, |canonical| RenderTile { overscaled_z: canonical.z, canonical, ..tile })
+        };
+        tiles.into_iter().map(coarser).collect()
     }
 
     /// The tile actually fetched for `id`: its ancestor at the source maxzoom when sliced.

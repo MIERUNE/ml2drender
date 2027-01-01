@@ -941,7 +941,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let mut scratch = S::Scratch::default();
     let mut out = Vec::new();
     for tf in tiles {
-        let grid = ctx.globe.map_or(Grid { cells: 1, ..Grid::default() }, |_| Grid::of(&tf.tile));
+        let grid = ctx.globe.map_or(Grid { cells: 1, ..Grid::default() }, |globe| globe.grid(&tf.tile));
         S::set_grid(&mut scratch, grid);
         let rectangle = if S::CLIPPED { tf.mask.rectangle_clip(clip) } else { Some(clip) };
         // Masks are those of the flat map.

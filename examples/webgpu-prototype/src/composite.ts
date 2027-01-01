@@ -141,7 +141,7 @@ export class Composites {
         ...(fixed ? [] : [{ binding: 2, resource: this.#views.get('backdrop')! }])] });
       this.#binds.set(blend, bind);
     }
-    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'load', storeOp: 'store' }] });
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView({ mipLevelCount: 1 }), loadOp: 'load', storeOp: 'store' }] });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bind);
     pass.draw(3, 1, 0, i);

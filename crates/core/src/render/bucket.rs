@@ -204,7 +204,7 @@ impl BucketPaths {
             cell: ctx
                 .globe
                 .filter(|_| granularity == Granularity::Line)
-                .map(|_| super::globe::Grid::of(&tf.tile))
+                .map(|globe| globe.grid(&tf.tile))
                 .filter(|grid| grid.cells > 1)
                 .map(|grid| grid.cell()),
             #[cfg(feature = "gpu-prototype")]
@@ -524,9 +524,11 @@ impl BucketKey {
     pub(crate) fn in_tile(layer: &Layer, ctx: &Ctx, _tile: &RenderTile) -> Self {
         // A GPU cuts lines for a globe before they get their width, at the same places for any camera.
         #[cfg(feature = "gpu-prototype")]
-        if ctx.globe.is_some() && super::globe::cuts_paths(layer) {
+        if let Some(globe) = ctx.globe.filter(|globe| globe.globeness > 0.)
+            && super::globe::cuts_paths(layer)
+        {
             const CUT: u64 = 0x676c_6f62_6500_0000;
-            let cells = super::globe::Grid::of(_tile).cells;
+            let cells = globe.grid(_tile).cells;
             return Self::Geometry { layout: layer.bucket_id, crs: Some(CUT | u64::from(cells)) };
         }
         Self::geometry(layer, ctx)

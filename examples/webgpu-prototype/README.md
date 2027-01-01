@@ -47,9 +47,21 @@ Open **Building light and AO radii** in the demo to change the sun position, col
 
 Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to darken the ambient contribution near the foot of a wall. The corresponding `-ground-intensity` and `-ground-radius` add a contact band around grounded footprints. Both radii are in meters. This local approximation ignores nearby occluders. A shared R8 mask takes the maximum of ground AO and cast shadows so overlapping triangles never darken the same pixel twice. It costs one byte per device pixel when active, plus one more while caching the unchanged part of a mask. Neither effect adds a query target.
 
+### Terrain of a style
+
+A style's `terrain` lifts the ground by the elevations of its `raster-dem` source, times `exaggeration`. The core lists the tiles that it needs with the others, and `hillshade` and `color-relief` layers of the same source share them. Only views for WebGPU ask for them, since the CPU renderer draws no terrain. As in GL JS, terrain alone has no shading. Ground without paint has the color of the background. A grid from `core.setTerrain`, described below, replaces that of the style.
+
+The core reads the elevations at fixed points of the world, one for every 8 pixels at a whole zoom, whatever the size and the greatest zoom of the tiles. Where a tile does not exist, its nearest ancestor fills in, and where none does, the ground continues level from the nearest point. The grid reaches at least 8 cells beyond the view and stays until the view leaves it or the zoom rounds to another number. A turn, a tilt or a pan within it sends nothing once its tiles are there, and a new tile sends the points that it changes. A pixel shows the same as with a grid of the true heights, apart from a few along silhouettes. `node --test --test-name-pattern='terrain of a style' tests/drag.test.ts` compares the two, with their hits at 4,096 places.
+
+A [globe shows it too](#terrain-on-a-globe). A `terrain` without exaggeration is level and shows as [a tilted flat map](#tilted-flat-map) does.
+
+A tilted view of terrain shows the ground up to its far edge. The core finds the part of the map that the camera shows, for the lowest and the highest ground of the last grid, and asks for the tiles there and no others, [coarser ones for the distance](#tilted-flat-map). Heights count in steps up to half of the camera's height, so ground that lies lower yet can still end before the edge of the view. Beyond the view from above, a second grid with half as many points in each direction carries the ground, or a quarter if the view is large. The edge of the finer grid lies on the coarser one, so there is no gap between them. A grid from `core.setTerrain` is the only one, and the ground ends where it does.
+
+The layers on the ground are painted into up to three pictures as large as the view: what is close in full size, and larger parts of the map in smaller sizes. Each has smaller copies, which keep distant ground calm. The terrain reads the finest picture that has the point. A line that is thinner than a pixel of its picture is fainter instead. `node --test --test-name-pattern='far edge' tests/drag.test.ts` compares terrain without height with a map without terrain at pitches up to 60 degrees, and checks that the first hit of each point has the color that shows, with and without hills.
+
 ### Camera and elevation input
 
-Set `View.pitch` in degrees from 0 (straight down) to 60. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. It uses the existing flat tile cover, so distant buildings beyond those tiles can be missing at high pitch.
+Set `View.pitch` in degrees from 0 (straight down) to 60. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. The tiles are those of the ground in view, so a building beyond its far edge is missing even if its roof would show.
 
 ```ts
 core.setTerrain({
@@ -62,7 +74,7 @@ core.setView({ ...view, bearing: 30, pitch: 45 });
 
 The host provides one decoded grid at a time. Bounds in degrees locate the outer sample centers. Samples are regularly spaced in Web Mercator. Each dimension accepts 2 to 257 samples. Call `core.setTerrain()` to remove the grid. The surface ends at the grid boundary and height lookups clamp to its edges. The host owns tile selection, fetching and decoding.
 
-The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six indices along the NW–SE diagonal. Grids with up to 65,535 samples use 16-bit indices and larger grids use 32-bit indices. A 129 × 129 grid takes 462,864 bytes on first upload. A replacement of the same dimensions reuses the indices. For small edits the core writes the changed rectangle and adjacent samples along each axis for the normals. It switches to one contiguous span of rows when the update covers the full width or more than eight rows. On a 129 × 129 grid, changing one interior sample writes five vertices (80 bytes) in three calls. Changing every row writes 266,256 bytes. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
+The executor keeps one indexed height grid on the GPU. Each sample holds two height differences, elevation and packed column and row numbers in 16 bytes. Each cell uses six indices along the NW–SE diagonal. Grids with up to 65,535 samples use 16-bit indices and larger grids use 32-bit indices. A 129 × 129 grid takes 462,864 bytes on first upload. A replacement of the same dimensions reuses the indices. For small edits the core writes the changed rectangle and adjacent samples along each axis for the normals. It writes whole rows when the update covers the full width. When more than eight rows differ, as after a pan over the terrain of a style, it compares all vertices and writes the runs that differ. On a 129 × 129 grid, changing one interior sample writes five vertices (80 bytes) in three calls. Changing every row writes 266,256 bytes. Camera motion updates grid uniforms and the list of visible index ranges. The executor releases both buffers when a frame removes the grid, changes dimensions or falls back to CPU projection.
 
 The core groups indices into blocks of up to 8 × 8 cells. Each block includes its shared border samples in the elevation bounds. A camera change tests the eight corners of each bounding box against the near plane and four sides of the view before perspective division. A block is discarded only when all corners are outside the same plane. Consecutive visible ranges share a draw call. The indexed terrain is opaque even under translucent roads, so one pass writes depth and color. A transparent plane under a pitched view without elevations still uses a depth prepass.
 
@@ -83,13 +95,17 @@ The two triangles in each cell and the elevation sampler share the same diagonal
 
 ### Ground fills and roads
 
-For scenes with pitch or a height grid, use a solid background first, then ground layers (`fill`, `line`, `raster`, `hillshade`, `color-relief` and `heatmap`), then `fill-extrusion` layers. Check `executor.skipped` for unsupported combinations after presentation.
+For scenes with a height grid, use a solid background first, then ground layers (`fill`, `line`, `raster`, `hillshade`, `color-relief` and `heatmap`), then `fill-extrusion` layers. Check `executor.skipped` for unsupported combinations after presentation.
 
-Circles, text and icons in a tilted or terrain view act as surface markings, including when listed after buildings. Their order relative to other ground features is preserved. The ground texture follows slopes, so symbols can foreshorten and become partially hidden. Placement and collisions use the flat view. Screen-facing labels and collision placement after occlusion remain open. Without a grid, a pitched view uses a plane at sea level.
+Labels, icons and circles stand on the terrain and face the viewer, unless `text-pitch-alignment`, `icon-pitch-alignment` or `circle-pitch-alignment` is `map`. They are as large as the distance to their point makes them, as on [a tilted flat map](#tilted-flat-map), and draw in the order of the style, also over buildings. What lies on the ground stays below them all, wherever its layer is, and hits list it last. A mark hides as a whole when the ground covers the place 3 CSS pixels above its point. A hidden label leaves its room to others and fades like any label that finds no place, and hits leave hidden marks out. Buildings hide marks [only if asked](#labels-and-circles-behind-buildings), which is the same without terrain.
+
+Circles stay in tile units, so a camera that moves within the same tiles and grid sends none of them. The vertex shader reads the height of their point from the grids, and compares it with a copy of the depth of the terrain. Circles with a `circle-sort-key` that mix several tiles are placed on the CPU, like labels, which cast a ray against the grid. Close to the edge of a hill the two can disagree about a circle. `node --test --test-name-pattern='stand on terrain' tests/drag.test.ts` compares both, and level terrain with none.
+
+Marks whose alignment is `map` are painted into the picture of the ground instead and keep their order there. They follow slopes and can be hidden in part. A map whose only layers on the ground are upright marks needs no such picture. All marks still lie on the ground where the grid is too large on the screen for the shader, such as a grid of the host at a high zoom.
 
 The executor draws fills, outlines, road casings and dashes into a transparent RGBA8 texture in style order. It costs four bytes per device pixel (4 MiB at 1024 × 1024). At the visible terrain depth the shader reverses perspective and camera rotation to find the point to sample. The texture covers only the flat viewport. Ground outside this rectangle keeps its terrain color. Extending coverage at high pitch will need more map data.
 
-The executor reuses the texture when only pitch or elevation changes. Building edits reuse the ground map independently of shadows and ground AO. It compares ground draw descriptions, including tile transforms, clips and dash parameters. Mesh writes and buffer resizes invalidate it even in frames that never reach the screen. Resizing the viewport or leaving the draped view releases the texture.
+The executor reuses the pictures of the ground when only pitch or elevation changes and the same part of the map shows. Building edits reuse the ground map independently of shadows and ground AO. It compares ground draw descriptions, including tile transforms, clips and dash parameters. Mesh writes and buffer resizes invalidate it even in frames that never reach the screen. Resizing the viewport or leaving the draped view releases the pictures.
 
 Point queries use the same inverse projection to search the existing flat index. A foreground ridge or building hides the ground behind it. Picking follows vector geometry, so a partially covered edge or a dash gap can differ from the sampled color. Box queries in a draped scene return an unsupported error.
 
@@ -393,18 +409,42 @@ The CPU places labels, and again only when something that placement reads has ch
 
 Circles are points in tile units, 12 bytes each, with a slot for each feature. The view maps them to pixels, so a pan, a zoom or a translation moves none of them. Their paint has channels like that of a line: the color, then the size, the soft edge and the start of the stroke, and the stroke's color if the layer sets a stroke width. The shader makes a quad for each point and applies the CPU's formulas. A tile sends all its points, also those outside the view, and a feature whose point lies in the tile's buffer keeps an empty slot, so that dragging it across a border replaces one slot in each tile.
 
-Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another, or if the view is rotated. Each visible point then supplies one 52-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
+Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another. Each visible point then supplies one 32-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
-Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Extrusion patterns and collision boxes remain unsupported. Terrain requires a Mercator viewport with the layer order described above. The demo has no automatic CPU fallback.
+Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Extrusion patterns and collision boxes remain unsupported. Terrain requires the layer order described above, and is left out on a globe that is seen from so far away that heights hardly show. The demo has no automatic CPU fallback.
 
 
 ### Clipping, pictures and heatmaps
 
 In a rotated view, or where tiles of several zooms meet, a scissor rectangle cannot separate the tiles. A pass then writes the number of the tile that owns each pixel into a texture, and shapes discard the pixels of others. `raster`, `hillshade` and `color-relief` layers send each tile image once, and their paint as a few numbers.
 
-[Heatmaps](../../README.md#heatmaps-of-lines-and-polygons) accumulate density in an R16Float texture at a quarter of each output dimension. Points keep a slot per feature. For continuous lines and polygon areas the core clips the geometry to its owning tile and sends one 32-byte instance per segment or horizontal polygon strip. The shader integrates the Gaussian over each instance before applying the shared color ramp. The strip approximation is most visible at sloping edges with small radii.
+[Heatmaps](../../README.md#heatmaps-of-lines-and-polygons) accumulate density in an R16Float texture at a quarter of each output dimension. Points keep a slot per feature. For continuous lines and polygon areas the core clips the geometry to its owning tile and sends one 32-byte instance per segment or horizontal polygon strip. The shader integrates the Gaussian over each instance before applying the shared color ramp. The strip approximation is most visible at sloping edges with small radii. On a globe and on a tilted map without terrain, lines and polygons keep their radius in pixels at any distance, as on the CPU, whereas points shrink. Over terrain both shrink.
 
 The executor reuses each layer's density texture when only the color ramp or opacity changes. For pans of up to 32 device pixels per axis from the last rebuild, layers with feature-independent radius and weight can also keep their interior instances. The core sends a translation and clips features near the viewport edges again. It keeps those features at the end of the buffer and draws the ranges in their original order to preserve half-float rounding. Changes to the tile set, geometry, zoom, bearing, viewport size, pixel ratio or kernel parameters trigger a rebuild.
+
+### Tilted flat map
+
+A flat map with a `pitch` and without terrain is a globe before it bends: the start of the transition below, with a weight of zero. The same shaders tilt it, so the ground needs no texture and shows up to its far edge, with as many copies of the world as are in view. All layers draw in the order of the style. Labels and circles face the viewer unless `*-pitch-alignment` says otherwise, as in GL JS. [Buildings can hide them](#labels-and-circles-behind-buildings). Buildings cast shadows and darken the ground around them as they do from above.
+
+Nothing is cut in a tile that does not bend, so its buffers are those of the map without a tilt. A map that starts to tilt sends the tiles that come into view and the positions of its labels. Its buildings keep their meshes. With 20,000 polygons as `fill` and `line` in the view, preparing a frame of a pan takes 0.3 ms at a pitch of 50 degrees (median of 24 in Chrome, without the build of hits, which waits for a query). The center stays as far from the poles as without a tilt.
+
+`ScreenCamera` has the pitch as well, so `project` and `unproject` hold for a tilted map or globe. With terrain it is zero there, since the ground is not a plane.
+
+Tiles outside the ground in view are neither asked for nor drawn. Vector tiles have the zoom of the middle of the view, so that a feature under edit has one shape and one set of labels. Distant ones are finer than what a pixel shows.
+
+Distant tiles of `raster` and `raster-dem` sources are coarser, also for terrain. Of the tiles that contain a place, the core takes the coarsest whose texels are nowhere wider on the screen than those of a map without a tilt can be. The distance to its closest corner decides, on level ground at the height of the center. A tile either replaces all finer ones or none, so there are neither gaps nor overlaps, and a source with a `minzoom` stops there. The borders of elevation tiles take the heights of a neighbor of another zoom, and slopes are as steep as in the middle, so a hillshade shows no seam. At a pitch of 60 degrees and 1024 by 768 pixels, an image source needs 50 tiles instead of 76, and one on terrain 60 instead of 94. `node --test --test-name-pattern='distant' tests/drag.test.ts` compares the pictures with those of a source whose `minzoom` forbids coarser tiles.
+
+An image takes one level of detail for each tile. The CPU renderer draws such a map too, without its buildings. `node --test --test-name-pattern='tilt' tests/drag.test.ts` compares a pitch of a thousandth of a degree with none for each layer, and one of 50 degrees with the CPU. Unlike the GPU, the CPU draws lines as wide in the distance as close by. Hits follow the GPU. The first test finds the same pixels apart from images and hillshades, and the same hits apart from up to 32 of 4,096 at the edges of offset lines.
+
+### Labels and circles behind buildings
+
+As in GL JS, labels and circles in layers above the buildings show through them by default. `core.hideMarksBehindBuildings(true)` hides those whose point is behind a building, from the next frame on and for its hits as well. It works in flat and tilted views, on terrain and on a globe.
+
+A mark shows or hides as a whole. What hides it is the far side of a building, so a label at the middle of a building's footprint is only hidden by other buildings. The frame then draws the far sides of all buildings into a depth texture of its own, and the vertex shader of a mark looks up the pixel of its point. Without the option there is neither this pass nor the texture.
+
+Translucent buildings hide marks like opaque ones. The underside of a building with a base is not drawn, so it hides nothing. A hidden label keeps its room, so none takes its place, and it appears and disappears without a fade. A mark whose point is outside the view always shows. What lies on terrain because of `*-pitch-alignment: map` is painted over by buildings with or without the option.
+
+`node --test --test-name-pattern='buildings hide' tests/drag.test.ts` compares the marks that show with rays from their points to the camera, and with the hits.
 
 ### Globe
 
@@ -414,7 +454,7 @@ The atmosphere of `sky` is one draw on top of all layers. Its shader has the for
 
 Geometry stays that of a flat map, and the vertex shader puts it on the sphere. Only 36 numbers for each tile depend on the camera, so a turn or a zoom sends no geometry. Fills and lines are cut along a grid of cells when their tile is made, feature by feature, so that an edit still replaces one feature. All layers of a tile and the texture with the owner of each pixel use the same grid, which leaves no gaps between them. A cell is small enough that its chords stay within a quarter of a CSS pixel of the sphere. That takes 64 cells on each side of a tile at zoom 0, 16 at zoom 4 and none from zoom 12.
 
-A tilt is part of those numbers too. All ground layers go through the same projection, so unlike a tilted flat map, a tilted globe needs no texture for its ground, and it shows whatever the view reaches up to the horizon. `renderer_gpu_pitch` has to come before the core is asked for its needs, since a tilted view shows more tiles. They all have the zoom of the middle of the view. With the GPU feature, the CPU renderer tilts its globe as well, which gives the tests something to compare with and places labels and hits. Its tilted picture has faults in a transition where the whole world shows.
+A tilt is part of those numbers too. All ground layers go through the same projection, so unlike a map with terrain, a tilted globe needs no texture for its ground, and it shows whatever the view reaches up to the horizon. `renderer_gpu_pitch` has to come before the core is asked for its needs, since a tilted view shows more tiles. They all have the zoom of the middle of the view. With the GPU feature, the CPU renderer tilts its globe as well, which gives the tests something to compare with and places labels and hits. Its tilted picture has faults in a transition where the whole world shows.
 
 A vertex is its difference from the middle of the tile, with formulas that subtract no large numbers, so 32 bits are enough at any zoom. The near plane cuts what is behind the horizon. A polygon that reaches the edge of the Mercator map goes on to the pole.
 
@@ -424,7 +464,7 @@ Labels are placed on the CPU for the globe, so a camera that moves sends the pos
 
 A building has six words for each vertex: its place in the tile, its height in meters, its color without light, its normal, and how much the light at its foot is dimmed. The shader raises the vertex from the center of the globe and lights it, so a camera or a light that moves sends no geometry. Roofs and walls are cut on the grid of the tile, so they bend with the ground. The ground of a globe has no depth, so each pixel of a building checks whether the point is behind the horizon, which leaves the top of a tall building visible above it. Hits use the same formulas in 64 bits and are cut at the same horizon.
 
-The index of hits is that of the CPU for the globe and is built again when the camera moves.
+The index of hits is that of the CPU for the globe. It is built when a query needs it and not for every frame of a moving camera, as on a flat map, and an edit replaces only its own features.
 
 A transition mixes the globe with a flat map, which has two edges that the globe has not. In the north and south, a tile goes on from its edge to the pole, as on the CPU, except for fills, which do so only for the last 2% as in GL JS. In the east and west, the flat map ends half a world from the center of the view. A tile across that end is drawn twice with the same buffers, one world apart, and the shader ends each copy there. Behind a pole the two ends are visibly apart, and only a background of one color fills the gap between them.
 
@@ -437,6 +477,16 @@ The CPU used to draw copies of the world beyond that end again on the near side 
 | First frame | 1,975,240 bytes | 2,941,632 bytes | 132,448 bytes |
 | Move a feature | 840 bytes | 1,184 bytes | 12 bytes |
 | Turn or zoom the globe | 0 | 0 | 0 |
+
+#### Terrain on a globe
+
+The `terrain` of a style also shows on a globe and in its transition. As on a flat map, the ground layers are painted into pictures and the terrain mesh carries them. The picture is that of the same globe seen from straight above, without heights and with room for all that the camera shows. The shader puts each vertex of the mesh on the globe at its height, once for the real camera and once for the camera of the picture. Labels, circles and buildings stand on the ground, and what lies behind a hill or the horizon is hidden. The camera looks at the ground in the center of the view.
+
+The tiles that a globe needs come from the rays of the camera: the view has to cover the places where these meet the lowest and the highest ground. A margin in pixels around the view would be wrong here, since a tilted camera shows the ground up to the horizon in it. For exaggerated hills at zoom 13 and a pitch of 55 degrees, such a margin asked for 10,155 tiles, and the rays ask for 18.
+
+Hits on the ground are found in the picture. Which tile each of its pixels belongs to takes longer to find than the rest of a frame, so a moving camera leaves that to the first query, and edits at rest use it again.
+
+One picture has to hold all that shows. If the camera is so far away or so close to a pole that this is not possible, the globe is level and `skipped` lists `terrain`. An elevation grid that the host sets still needs a flat map. `node --test --test-name-pattern='a globe shows the terrain' tests/drag.test.ts` compares a globe at zoom 13 with a flat map, and one with nearly level ground with a globe without terrain.
 
 ### Patterns, gradients and dashes by feature
 

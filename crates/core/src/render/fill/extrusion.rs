@@ -612,7 +612,11 @@ fn build_mesh(
                 if shadow {
                     effects.shadows.reserve(tris.len());
                 }
-                for tri in tris.as_chunks::<3>().0 {
+                for &[a, b, c] in tris.as_chunks::<3>().0 {
+                    // Turned like the walls, so that the outside of a building tells its far side.
+                    let [p, q, r] = [a, b, c].map(|i| points[i as usize]);
+                    let up = (q[0] - p[0]) * (r[1] - p[1]) >= (q[1] - p[1]) * (r[0] - p[0]);
+                    let tri = if up { [a, b, c] } else { [a, c, b] };
                     for (&i, word) in tri.iter().zip([roof_rgba, lo, hi]) {
                         let [x, y] = points[i as usize].map(|v| (v as f32).to_bits());
                         rows.push([x, y, z, word]);
@@ -623,7 +627,10 @@ fn build_mesh(
                 }
             } else {
                 for tri in tris.as_chunks::<3>().0 {
-                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |facet| {
+                    profile.triangles([0, 1, 2].map(|i| points[tri[i] as usize]), |[a, b, c]| {
+                        // Turned like the walls, so that the outside of a building tells its far side.
+                        let up = (b[0] - a[0]) * (c[1] - a[1]) >= (b[1] - a[1]) * (c[0] - a[0]);
+                        let facet = if up { [a, b, c] } else { [a, c, b] };
                         let normal = (!profile.curved()).then(|| roof_normal(facet, meter));
                         roof_face(facet, normal, &mut rows, &mut effects);
                     });

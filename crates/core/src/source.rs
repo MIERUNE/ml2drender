@@ -338,7 +338,8 @@ impl CompiledSource {
 
 /// Exact inputs used to build a cached backfilled DEM tile:
 /// `(data_id, neighbor_data_ids_in_8_directions, identity_projection, direct_warp)`.
-pub(crate) type DemTileKey = (TileId, [Option<TileId>; 8], bool, bool);
+/// A neighbor can be two tiles of the next zoom.
+pub(crate) type DemTileKey = (TileId, [[Option<TileId>; 2]; 8], bool, bool);
 
 /// Decoded tile cache shared by tiled sources (`Vector`, `Raster`, `RasterDem`).
 #[derive(Default)]
@@ -1030,7 +1031,7 @@ impl Source {
                 cache_profile::record(|c| c.tile_evictions += evicted.len());
                 if !evicted.is_empty() {
                     dem_tiles.get_mut().retain(|_, ((data, neighbors, _, _), _)| {
-                        !evicted.contains(data) && !neighbors.iter().flatten().any(|n| evicted.contains(n))
+                        !evicted.contains(data) && !neighbors.iter().flatten().flatten().any(|n| evicted.contains(n))
                     });
                 }
             }
@@ -1255,7 +1256,7 @@ impl Source {
                 tiled.other_density.remove(&id);
                 tiled.stale_tiles.remove(&id);
                 dem_tiles.get_mut().retain(|_, ((data, neighbors, _, _), dt)| {
-                    if *data == id || neighbors.iter().flatten().any(|&n| n == id) {
+                    if *data == id || neighbors.iter().flatten().any(|&n| n == Some(id)) {
                         freed += dt.bytes();
                         false
                     } else {
