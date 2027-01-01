@@ -2,8 +2,19 @@
 //! `check_max_angle.ts`, `clip_line.ts`), line merging and the pole of inaccessibility.
 
 use crate::expression::js::round as js_round;
+use std::collections::VecDeque;
+use std::ops::Range;
 
 pub type P = [f64; 2];
+
+/// Scratch buffers reused across line features of one symbol bucket.
+#[derive(Default)]
+pub struct LineScratch {
+    pub clip_pts: Vec<P>,
+    pub clip_ranges: Vec<Range<usize>>,
+    pub anchors: Vec<Anchor>,
+    pub recent: VecDeque<(f64, f64)>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Anchor {
@@ -26,18 +37,38 @@ fn round(p: P) -> P {
     [js_round(p[0]), js_round(p[1])]
 }
 
-/// `clipLine`: clip lines to `[x1, x2) x [y1, y2)`, rounding the cut points.
-pub fn clip_line(lines: &[Vec<P>], x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<Vec<P>> {
-    let mut out: Vec<Vec<P>> = Vec::with_capacity(lines.len());
+/// Whether every path has at least two vertices and lies wholly inside `[x1, x2) x [y1, y2)`.
+pub fn all_inside(lines: &[Vec<P>], x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+    !lines.is_empty()
+        && lines
+            .iter()
+            .all(|line| line.len() >= 2 && line.iter().all(|&p| p[0] >= x1 && p[0] < x2 && p[1] >= y1 && p[1] < y2))
+}
+
+/// `clipLine`: clip lines to `[x1, x2) x [y1, y2)`, writing contiguous clipped runs into reused
+/// `pts` and `ranges` buffers without per-line heap allocations.
+pub fn clip_line_into(
+    lines: &[Vec<P>],
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    pts: &mut Vec<P>,
+    ranges: &mut Vec<Range<usize>>,
+) {
+    pts.clear();
+    ranges.clear();
     for line in lines {
         if line.len() < 2 {
             continue;
         }
         if line.iter().all(|&p| p[0] >= x1 && p[0] < x2 && p[1] >= y1 && p[1] < y2) {
-            out.push(line.clone());
+            let start = pts.len();
+            pts.extend_from_slice(line);
+            ranges.push(start..pts.len());
             continue;
         }
-        let mut current: Option<usize> = None;
+        let mut active = false;
         for i in 0..line.len() - 1 {
             let (mut p0, mut p1) = (line[i], line[i + 1]);
             let at_x = |p0: P, p1: P, x: f64| round([x, p0[1] + (p1[1] - p0[1]) * ((x - p0[0]) / (p1[0] - p0[0]))]);
@@ -70,17 +101,26 @@ pub fn clip_line(lines: &[Vec<P>], x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<Ve
             } else if p1[1] >= y2 {
                 p1 = at_y(p0, p1, y2);
             }
-            if let Some(c) = current
-                && *out[c].last().unwrap() == p0
-            {
-                out[c].push(p1);
+            if active && *pts.last().unwrap() == p0 {
+                pts.push(p1);
+                ranges.last_mut().unwrap().end = pts.len();
             } else {
-                out.push(vec![p0, p1]);
-                current = Some(out.len() - 1);
+                let start = pts.len();
+                pts.push(p0);
+                pts.push(p1);
+                ranges.push(start..pts.len());
+                active = true;
             }
         }
     }
-    out
+}
+
+/// `clipLine`: clip lines to `[x1, x2) x [y1, y2)`, rounding the cut points.
+pub fn clip_line(lines: &[Vec<P>], x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<Vec<P>> {
+    let mut pts = Vec::new();
+    let mut ranges = Vec::new();
+    clip_line_into(lines, x1, y1, x2, y2, &mut pts, &mut ranges);
+    ranges.into_iter().map(|r| pts[r].to_vec()).collect()
 }
 
 fn line_length(line: &[P]) -> f64 {
@@ -88,6 +128,7 @@ fn line_length(line: &[P]) -> f64 {
 }
 
 /// `checkMaxAngle`: whether the label fits along the line without bending too sharply.
+#[cfg(test)]
 pub fn check_max_angle(line: &[P], anchor: &Anchor, label_length: f64, window_size: f64, max_angle: f64) -> bool {
     let mut recent = std::collections::VecDeque::new();
     check_max_angle_with_buf(line, anchor, label_length, window_size, max_angle, &mut recent)
@@ -151,8 +192,14 @@ fn check_max_angle_with_buf(
     true
 }
 
-/// `getCenterAnchor` (`symbol-placement: line-center`).
-pub fn center_anchor(line: &[P], max_angle: f64, angle_window_size: f64, label_length: f64) -> Option<Anchor> {
+/// `getCenterAnchor` (`symbol-placement: line-center`), reusing `recent`.
+pub fn center_anchor_with_buf(
+    line: &[P],
+    max_angle: f64,
+    angle_window_size: f64,
+    label_length: f64,
+    recent: &mut VecDeque<(f64, f64)>,
+) -> Option<Anchor> {
     let center = line_length(line) / 2.0;
     let mut prev = 0.0;
     for i in 0..line.len().saturating_sub(1) {
@@ -163,7 +210,7 @@ pub fn center_anchor(line: &[P], max_angle: f64, angle_window_size: f64, label_l
             let p = round([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
             let anchor = Anchor { x: p[0], y: p[1], segment: Some(i) };
             return (angle_window_size == 0.0
-                || check_max_angle(line, &anchor, label_length, angle_window_size, max_angle))
+                || check_max_angle_with_buf(line, &anchor, label_length, angle_window_size, max_angle, recent))
             .then_some(anchor);
         }
         prev += d;
@@ -171,9 +218,9 @@ pub fn center_anchor(line: &[P], max_angle: f64, angle_window_size: f64, label_l
     None
 }
 
-/// `getAnchors` (`symbol-placement: line`).
+/// `getAnchors` (`symbol-placement: line`), reusing caller-owned `anchors` and `recent` buffers.
 #[allow(clippy::too_many_arguments)]
-pub fn line_anchors(
+pub fn line_anchors_into(
     line: &[P],
     spacing: f64,
     max_angle: f64,
@@ -182,12 +229,24 @@ pub fn line_anchors(
     box_scale: f64,
     overscaling: f64,
     extent: f64,
-) -> Vec<Anchor> {
+    anchors: &mut Vec<Anchor>,
+    recent: &mut VecDeque<(f64, f64)>,
+) {
+    anchors.clear();
     let label_length = shaped_label_length * box_scale;
     let continued = line[0][0] == 0.0 || line[0][0] == extent || line[0][1] == 0.0 || line[0][1] == extent;
     let mut spacing = spacing;
     if spacing - label_length < spacing / 4.0 {
         spacing = label_length + spacing / 4.0;
+    }
+    // The walk below advances by `spacing` and never ends otherwise.
+    if !(spacing > 0.0) {
+        return;
+    }
+    let length = line_length(line);
+    // Any anchor needs `marked >= label_length / 2` and `marked + label_length / 2 <= length`.
+    if length < label_length {
+        return;
     }
     let fixed_extra_offset = 24.0 * 2.0;
     let offset = if !continued {
@@ -195,12 +254,26 @@ pub fn line_anchors(
     } else {
         (spacing / 2.0 * overscaling) % spacing
     };
-    resample(line, offset, spacing, angle_window_size, max_angle, label_length, continued, false, extent)
+    resample_into(
+        line,
+        length,
+        offset,
+        spacing,
+        angle_window_size,
+        max_angle,
+        label_length,
+        continued,
+        false,
+        extent,
+        anchors,
+        recent,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resample(
+fn resample_into(
     line: &[P],
+    length: f64,
     offset: f64,
     spacing: f64,
     window: f64,
@@ -209,17 +282,15 @@ fn resample(
     continued: bool,
     middle: bool,
     extent: f64,
-) -> Vec<Anchor> {
-    let mut anchors = Vec::new();
-    // The walk below advances by `spacing` and never ends otherwise.
+    anchors: &mut Vec<Anchor>,
+    recent: &mut VecDeque<(f64, f64)>,
+) {
     if !(spacing > 0.0) {
-        return anchors;
+        return;
     }
     let half = label_length / 2.0;
-    let length = line_length(line);
     let mut distance = 0.0;
     let mut marked = offset - spacing;
-    let mut recent = std::collections::VecDeque::new();
     for i in 0..line.len().saturating_sub(1) {
         let (a, b) = (line[i], line[i + 1]);
         let d = dist(a, b);
@@ -230,9 +301,7 @@ fn resample(
             if x >= 0.0 && x < extent && y >= 0.0 && y < extent && marked - half >= 0.0 && marked + half <= length {
                 let p = round([x, y]);
                 let anchor = Anchor { x: p[0], y: p[1], segment: Some(i) };
-                if window == 0.0
-                    || check_max_angle_with_buf(line, &anchor, label_length, window, max_angle, &mut recent)
-                {
+                if window == 0.0 || check_max_angle_with_buf(line, &anchor, label_length, window, max_angle, recent) {
                     anchors.push(anchor);
                 }
             }
@@ -240,9 +309,21 @@ fn resample(
         distance += d;
     }
     if !middle && anchors.is_empty() && !continued {
-        anchors = resample(line, distance / 2.0, spacing, window, max_angle, label_length, continued, true, extent);
+        resample_into(
+            line,
+            length,
+            distance / 2.0,
+            spacing,
+            window,
+            max_angle,
+            label_length,
+            continued,
+            true,
+            extent,
+            anchors,
+            recent,
+        );
     }
-    anchors
 }
 
 /// Canonicalize NaNs while keeping `-0.0` distinct from `+0.0` (matching `f64::Display`).
@@ -515,7 +596,23 @@ mod tests {
         assert!(check_max_angle(&line, &anchor, 12.0, -1.0, 4.0));
         assert!(!check_max_angle(&line, &anchor, 12.0, 100.0, 1.0));
         for spacing in [0.0, -25.0, f64::NAN] {
-            assert!(resample(&line, 0.0, spacing, 0.0, 0.0, 0.0, false, false, 4096.0).is_empty());
+            let mut out = Vec::new();
+            let mut recent = VecDeque::new();
+            resample_into(
+                &line,
+                line_length(&line),
+                0.0,
+                spacing,
+                0.0,
+                0.0,
+                0.0,
+                false,
+                false,
+                4096.0,
+                &mut out,
+                &mut recent,
+            );
+            assert!(out.is_empty());
         }
     }
 
@@ -611,8 +708,31 @@ mod tests {
     #[test]
     fn clip_line_interior_and_degenerate_inputs() {
         let interior = vec![[1.0, 2.0], [3.0, 4.0], [7.5, 7.5]];
-        assert_eq!(clip_line(&[interior.clone(), vec![[1.0, 1.0]], vec![]], 0.0, 0.0, 8.0, 8.0), vec![interior]);
+        assert_eq!(
+            clip_line(&[interior.clone(), vec![[1.0, 1.0]], vec![]], 0.0, 0.0, 8.0, 8.0),
+            vec![interior.clone()]
+        );
         // Boundary `x == x2` is outside `[x1, x2)` and must not hit the interior fast path.
         assert!(clip_line(&[vec![[8.0, 1.0], [8.0, 5.0]]], 0.0, 0.0, 8.0, 8.0).is_empty());
+        assert!(all_inside(&[interior], 0.0, 0.0, 8.0, 8.0));
+        assert!(!all_inside(&[vec![[8.0, 1.0], [8.0, 5.0]]], 0.0, 0.0, 8.0, 8.0));
+        assert!(!all_inside(&[vec![[1.0, 1.0]]], 0.0, 0.0, 8.0, 8.0));
+        assert!(!all_inside(&[], 0.0, 0.0, 8.0, 8.0));
+    }
+
+    #[test]
+    fn line_anchors_into_skips_short_lines_and_reuses_buffers() {
+        let mut scratch = LineScratch::default();
+        let short = [[10.0, 10.0], [20.0, 10.0]];
+        line_anchors_into(&short, 50.0, 1.0, 10.0, 20.0, 1.0, 1.0, 4096.0, &mut scratch.anchors, &mut scratch.recent);
+        assert!(scratch.anchors.is_empty());
+
+        let long = [[10.0, 10.0], [400.0, 10.0]];
+        line_anchors_into(&long, 100.0, 1.0, 10.0, 20.0, 1.0, 1.0, 4096.0, &mut scratch.anchors, &mut scratch.recent);
+        assert!(!scratch.anchors.is_empty());
+        let prev_len = scratch.anchors.len();
+        // Second call clears previous anchors without leaking across lines.
+        line_anchors_into(&short, 50.0, 1.0, 10.0, 20.0, 1.0, 1.0, 4096.0, &mut scratch.anchors, &mut scratch.recent);
+        assert!(scratch.anchors.is_empty() && prev_len > 0);
     }
 }

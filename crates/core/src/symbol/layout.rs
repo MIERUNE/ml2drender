@@ -44,8 +44,8 @@ pub use glyphs::{FeatureText, GlyphPlan};
 pub use quads::evaluate_variable_offset;
 pub(crate) use quads::is_outside;
 use quads::{
-    BASELINE_OFFSET, CollisionShape, collision_box, direct_point_glyph_quads, glyph_quads, icon_quads,
-    polygon_label_points, shaped_label_length,
+    BASELINE_OFFSET, CollisionShape, collision_box, direct_point_glyph_quads, for_each_polygon_label_point,
+    glyph_quads, icon_quads, shaped_label_length,
 };
 
 /// Adaptive per-tile shaping cache: reuses shaped labels & quads when labels repeat,
@@ -528,6 +528,7 @@ impl<'a> BucketBuilder<'a> {
         let mut direct_buf: [MaybeUninit<&Rc<Glyph>>; DIRECT_LINE_LIMIT] =
             [const { MaybeUninit::uninit() }; DIRECT_LINE_LIMIT];
         let mut compare_text: HashMap<String, Vec<P>> = HashMap::default();
+        let mut line_scratch = anchors::LineScratch::default();
         let mut sdf_icons: Option<bool> = None;
         // Most features place one instance with one text symbol. Reserve that much up front; the
         // vectors are shrunk after layout.
@@ -558,6 +559,7 @@ impl<'a> BucketBuilder<'a> {
                     &mut direct_buf,
                     &mut shaping_cache,
                     &mut compare_text,
+                    &mut line_scratch,
                     &mut sdf_icons,
                 )
             };
@@ -658,7 +660,7 @@ impl Builder<'_> {
             label.set_sort_key(sort_key);
             true
         });
-        if res.placement == "line" {
+        if res.placement == "line" && features.iter().map(|s| s.geometry.len()).sum::<usize>() > 1 {
             anchors::merge_lines(features.iter_mut().map(|s| {
                 let text = s.text.as_ref().map(|t| t.content.merged_text());
                 (text, &mut s.geometry)
@@ -697,6 +699,7 @@ impl Builder<'_> {
         direct_buf: &mut [MaybeUninit<&'g Rc<Glyph>>; DIRECT_LINE_LIMIT],
         shaping_cache: &mut ShapingCache<'a>,
         compare_text: &mut HashMap<String, Vec<P>>,
+        line_scratch: &mut anchors::LineScratch,
         sdf_icons: &mut Option<bool>,
     ) {
         let tile = bucket.tile;
@@ -731,16 +734,34 @@ impl Builder<'_> {
         }
         // For line placement without icons or inline images, clipping outside the tile leaves no
         // anchors and has no bucket-wide side effects, so skip shaping entirely.
-        let mut preclipped: Option<Vec<Vec<P>>> = None;
+        #[derive(Clone, Copy)]
+        enum ClippedLines {
+            Pending,
+            AllInside,
+            Scratch,
+        }
+        let mut preclipped = ClippedLines::Pending;
         if res.placement == "line"
             && !feature.has_icon()
             && feature.text.as_ref().is_none_or(|t| !t.content.has_inline_image())
         {
-            let clipped = anchors::clip_line(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT);
-            if clipped.is_empty() {
-                return;
+            if anchors::all_inside(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT) {
+                preclipped = ClippedLines::AllInside;
+            } else {
+                anchors::clip_line_into(
+                    &feature.geometry,
+                    0.0,
+                    0.0,
+                    EXTENT,
+                    EXTENT,
+                    &mut line_scratch.clip_pts,
+                    &mut line_scratch.clip_ranges,
+                );
+                if line_scratch.clip_ranges.is_empty() {
+                    return;
+                }
+                preclipped = ClippedLines::Scratch;
             }
-            preclipped = Some(clipped);
         }
         let get = |input: &'a LayoutInput| input.get(self.ctx, &tile, f);
         let layout_text_size_this_zoom = num(&get(&inputs.text_size));
@@ -884,11 +905,29 @@ impl Builder<'_> {
         let first_instance = bucket.instances.len();
         match res.placement {
             "line" => {
-                let lines =
-                    preclipped.unwrap_or_else(|| anchors::clip_line(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT));
-                self.add_along_lines(bucket, feature, &lines, &spacing, compare_text, &ctx);
+                let use_geometry = match preclipped {
+                    ClippedLines::AllInside => true,
+                    ClippedLines::Scratch => false,
+                    ClippedLines::Pending => {
+                        if anchors::all_inside(&feature.geometry, 0.0, 0.0, EXTENT, EXTENT) {
+                            true
+                        } else {
+                            anchors::clip_line_into(
+                                &feature.geometry,
+                                0.0,
+                                0.0,
+                                EXTENT,
+                                EXTENT,
+                                &mut line_scratch.clip_pts,
+                                &mut line_scratch.clip_ranges,
+                            );
+                            false
+                        }
+                    }
+                };
+                self.add_along_lines(bucket, feature, use_geometry, line_scratch, &spacing, compare_text, &ctx);
             }
-            "line-center" => self.add_at_line_centers(bucket, feature, &spacing, &ctx),
+            "line-center" => self.add_at_line_centers(bucket, feature, line_scratch, &spacing, &ctx),
             _ => self.add_at_points(bucket, feature, inline_pt, &ctx),
         }
 
@@ -1205,19 +1244,26 @@ impl Builder<'_> {
     }
 
     /// Repeats a symbol along lines, away from others with the same text.
+    #[allow(clippy::too_many_arguments)]
     fn add_along_lines(
         &self,
         bucket: &mut SymbolBucket,
         feature: &SymbolFeature,
-        lines: &[Vec<P>],
+        use_geometry: bool,
+        scratch: &mut anchors::LineScratch,
         spacing: &AnchorSpacing,
         compare_text: &mut HashMap<String, Vec<P>>,
         c: &AddSymbol,
     ) {
         let overscaling = overscaling(&bucket.tile);
         let text = c.horizontal.first().map(|(_, label)| &label.shaping.text);
-        for line in lines {
-            let found = anchors::line_anchors(
+        let min_half = spacing.min_distance * 0.5;
+        let min_half_sq = min_half * min_half;
+        let line_count = if use_geometry { feature.geometry.len() } else { scratch.clip_ranges.len() };
+        for li in 0..line_count {
+            let line: &[P] =
+                if use_geometry { &feature.geometry[li] } else { &scratch.clip_pts[scratch.clip_ranges[li].clone()] };
+            anchors::line_anchors_into(
                 line,
                 spacing.min_distance,
                 spacing.max_angle,
@@ -1226,14 +1272,21 @@ impl Builder<'_> {
                 spacing.box_scale,
                 overscaling,
                 EXTENT,
+                &mut scratch.anchors,
+                &mut scratch.recent,
             );
             // Don't retain lines for which every candidate is rejected.
             let mut span = None;
-            for anchor in found {
+            for ai in 0..scratch.anchors.len() {
+                let anchor = scratch.anchors[ai];
                 let at = [anchor.x, anchor.y];
                 let too_close = text.is_some_and(|text| match compare_text.get_mut(text) {
                     Some(others) => {
-                        let close = others.iter().rev().any(|o| anchors::dist(*o, at) < spacing.min_distance / 2.0);
+                        let close = min_half > 0.0
+                            && others.iter().rev().any(|o| {
+                                let (dx, dy) = (o[0] - at[0], o[1] - at[1]);
+                                dx * dx + dy * dy < min_half_sq
+                            });
                         if !close {
                             others.push(at);
                         }
@@ -1256,12 +1309,14 @@ impl Builder<'_> {
         &self,
         bucket: &mut SymbolBucket,
         feature: &SymbolFeature,
+        scratch: &mut anchors::LineScratch,
         spacing: &AnchorSpacing,
         c: &AddSymbol,
     ) {
         for line in feature.geometry.iter().filter(|l| l.len() > 1) {
             let length = spacing.label_length * spacing.box_scale;
-            if let Some(anchor) = anchors::center_anchor(line, spacing.max_angle, spacing.window, length)
+            if let Some(anchor) =
+                anchors::center_anchor_with_buf(line, spacing.max_angle, spacing.window, length, &mut scratch.recent)
                 && self.keeps_anchor(&anchor)
             {
                 let range = bucket.push_line(line);
@@ -1284,7 +1339,7 @@ impl Builder<'_> {
         }
         let geometry = &feature.geometry;
         match feature.f.ty {
-            GeomType::Polygon => polygon_label_points(geometry).for_each(add),
+            GeomType::Polygon => for_each_polygon_label_point(geometry, add),
             GeomType::LineString => geometry.iter().filter(|l| l.len() >= 2).for_each(|line| add(line[0])),
             GeomType::Point => geometry.iter().flatten().for_each(|p| add(*p)),
             GeomType::Unknown => {}
@@ -1765,7 +1820,7 @@ fn capture_unshaped(
     if let Some(pt) = inline_pt {
         capture(pt);
     } else if feature.f.ty == GeomType::Polygon && res.placement == "point" {
-        polygon_label_points(&feature.geometry).for_each(capture);
+        for_each_polygon_label_point(&feature.geometry, capture);
     } else {
         feature.geometry.iter().filter_map(|line| line.get(line.len() / 2)).for_each(|pt| capture(*pt));
     }

@@ -117,6 +117,7 @@ impl BucketBuilder<'_> {
                 (None, None) => continue,
                 _ => return None,
             };
+            let mut line_scratch = super::super::anchors::LineScratch::default();
             let mut sdf_icons = None;
             part.note_demands(&feature, |part| {
                 builder.layout_feature(
@@ -130,6 +131,7 @@ impl BucketBuilder<'_> {
                     &mut [const { std::mem::MaybeUninit::uninit() }; super::DIRECT_LINE_LIMIT],
                     &mut ShapingCache::new(false, false),
                     &mut HashMap::default(),
+                    &mut line_scratch,
                     &mut sdf_icons,
                 );
             });

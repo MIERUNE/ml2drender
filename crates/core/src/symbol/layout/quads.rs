@@ -10,10 +10,15 @@ use std::rc::Rc;
 
 pub(super) const BASELINE_OFFSET: f64 = 7.0;
 
-pub(super) fn polygon_label_points(geometry: &[Vec<P>]) -> impl Iterator<Item = P> {
-    crate::render::classify_rings(geometry, 0)
-        .into_iter()
-        .map(|polygon| anchors::pole_of_inaccessibility(&polygon, 16.0))
+pub(super) fn for_each_polygon_label_point(geometry: &[Vec<P>], mut f: impl FnMut(P)) {
+    // Most polygon labels come from single-ring footprints; avoid cloning via `classify_rings`.
+    if geometry.len() == 1 && !geometry[0].is_empty() {
+        f(anchors::pole_of_inaccessibility(geometry, 16.0));
+        return;
+    }
+    for polygon in crate::render::classify_rings(geometry, 0) {
+        f(anchors::pole_of_inaccessibility(&polygon, 16.0));
+    }
 }
 
 pub(crate) fn is_outside(p: P) -> bool {
