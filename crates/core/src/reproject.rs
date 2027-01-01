@@ -251,6 +251,51 @@ impl Warp {
         self.globe
     }
 
+    /// The output center can differ from the center of the Mercator source cover.
+    /// Return its normalized Mercator position and the local device pixels per meter.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn surface_focus(&self, circumference: f64) -> Option<([f64; 2], f64)> {
+        let [x, y] = self.half_size;
+        let p = self.merc(x, y);
+        if !p.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let scale = if self.globe {
+            self.globe_radius_px() * self.pixel_ratio * std::f64::consts::TAU / circumference
+        } else {
+            // The square root of the Jacobian determinant gives a single vertical
+            // scale even for non-conformal projections and non-square pixels.
+            let step = 1e-7;
+            let axis = |i: usize| {
+                let mut a = p;
+                let mut b = p;
+                a[i] -= step;
+                b[i] += step;
+                let (a, b) = (self.world_to_screen(a), self.world_to_screen(b));
+                [b[0] - a[0], b[1] - a[1]]
+            };
+            let ([xx, xy], [yx, yy]) = (axis(0), axis(1));
+            let meters = 2. * step * circumference / ((0.5 - p[1]) * std::f64::consts::TAU).cosh();
+            (xx * yy - xy * yx).abs().sqrt() / meters
+        };
+        (scale.is_finite() && scale > 0.).then_some((p, scale))
+    }
+
+    /// Device coordinates before pitch and perspective. Elevation is relative to
+    /// sea level. The caller subtracts the target's elevation along its own vertical.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn surface_point(&self, p: [f64; 2], elevation: f64) -> Option<[f64; 3]> {
+        let (xy, z) = if self.globe {
+            let [x, y, z] =
+                self.proj.globe_surface(p[0] * 360. - 180., tile::mercator_lat(p[1]), elevation / self.pixel_ratio)?;
+            (self.crs_to_screen([x, y]), z * self.pixel_ratio)
+        } else {
+            (self.world_to_screen(p), elevation)
+        };
+        let point = [xy[0], xy[1], z];
+        point.iter().all(|v| v.is_finite()).then_some(point)
+    }
+
     /// Hash of everything `project_screen` reads from this warp (projection, camera, size, margin, bearing).
     pub(crate) fn screen_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};

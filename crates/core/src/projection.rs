@@ -247,6 +247,31 @@ impl Projection {
         }
     }
 
+    /// Tangent-plane coordinates in CSS pixels for a camera that still has to
+    /// apply its own pitch. A tilted globe has already applied that rotation.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn globe_surface(&self, lng: f64, lat: f64, elevation: f64) -> Option<[f64; 3]> {
+        let Method::Globe(g) = &self.0 else { return None };
+        if g.tilt.is_some() {
+            return None;
+        }
+        let lam = if g.globeness >= 0.9999 { g.globe_lam(lng) } else { g.lam(lng) };
+        let phi = lat.to_radians();
+        let ([x, y], w, z) = g.forward_vp(lam, phi);
+        if g.globeness > 0.2 && z < g.horizon_z - 1e-12 {
+            return None;
+        }
+        let radial = 1. + elevation / g.radius;
+        let sphere = [x * radial, y * radial, g.dist - w + elevation * z];
+        if g.globeness >= 0.9999 {
+            return Some(sphere);
+        }
+        // Blend before division by w, as in the globe transition.
+        let [u, v] = g.flat(lam, phi);
+        let flat = [u, v, elevation];
+        Some(std::array::from_fn(|i| flat[i] * (1. - g.globeness) + sphere[i] * g.globeness))
+    }
+
     /// For a `Globe` projection: perspective scale factor `d / w` (`camera_to_center / clip_w`) at
     /// `(lng, lat)` in degrees. Returns `1.0` for non-globe projections.
     pub(crate) fn globe_perspective_scale(&self, lng: f64, lat: f64) -> f64 {
