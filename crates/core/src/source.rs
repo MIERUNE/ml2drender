@@ -247,7 +247,7 @@ pub(crate) enum Data {
 
 #[derive(Clone)]
 pub(crate) enum TileData {
-    Vector(Arc<Vec<mvt::Layer>>),
+    Vector(Arc<mvt::CachedLayers>),
     Raster(Rc<image::Texture>),
     Dem(Rc<render::dem::SharedDem>),
 }
@@ -255,7 +255,7 @@ pub(crate) enum TileData {
 impl TileData {
     pub(crate) fn bytes(&self) -> usize {
         match self {
-            Self::Vector(layers) => layers.iter().map(mvt::Layer::bytes).sum(),
+            Self::Vector(layers) => layers.bytes(),
             Self::Raster(tex) => tex.bytes(),
             Self::Dem(dem) => dem.bytes(),
         }
@@ -659,7 +659,7 @@ impl Source {
                 } else {
                     geojson_tile_rows.borrow_mut().remove(&canonical);
                 }
-                VectorLayers::Ready(Arc::new(vec![layer]))
+                VectorLayers::Ready(Arc::new(vec![layer].into()))
             })
             .clone()
     }
@@ -1088,9 +1088,13 @@ impl Source {
                     .map(TileData::bytes)
                     .sum();
                 let buckets: usize = vector.buckets.borrow().values().map(buckets_bytes).sum();
-                tiles + buckets
+                tiles + buckets + vector.vector_layers.borrow().values().map(VectorLayers::bytes).sum::<usize>()
             }
-            SourceStorage::GeoJson { vector, .. } => vector.buckets.borrow().values().map(buckets_bytes).sum(),
+            SourceStorage::GeoJson { vector, geojson_tile_rows, .. } => {
+                vector.buckets.borrow().values().map(buckets_bytes).sum::<usize>()
+                    + vector.vector_layers.borrow().values().map(VectorLayers::bytes).sum::<usize>()
+                    + geojson_tile_rows.borrow().values().map(crate::vec_bytes).sum::<usize>()
+            }
             SourceStorage::Raster { tiled } => tiled
                 .tiles
                 .values()
@@ -1158,7 +1162,12 @@ impl Source {
                 tiled.other_density.remove(&id);
                 tiled.stale_tiles.remove(&id);
                 slice_last_used.get_mut().retain(|(data, _), _| *data != id);
-                vector.vector_layers.get_mut().retain(|&(data, _, _), _| data != id);
+                vector.vector_layers.get_mut().retain(|&(data, _, _), layers| {
+                    if data == id {
+                        freed += layers.bytes();
+                    }
+                    data != id
+                });
                 vector.buckets.get_mut().retain(|&(data, _, _), buckets| {
                     if data == id {
                         freed += buckets_bytes(buckets);
@@ -1178,7 +1187,13 @@ impl Source {
                     return 0;
                 }
                 let mut freed = 0;
-                vector.vector_layers.get_mut().retain(|&(d, t, _), _| !(d == data && t == tile));
+                vector.vector_layers.get_mut().retain(|&(d, t, _), layers| {
+                    if d == data && t == tile {
+                        freed += layers.bytes();
+                        return false;
+                    }
+                    true
+                });
                 vector.buckets.get_mut().retain(|&(d, t, _), buckets| {
                     if d == data && t == tile {
                         freed += buckets_bytes(buckets);
@@ -1196,8 +1211,15 @@ impl Source {
                     return 0;
                 }
                 let mut freed = 0;
-                vector.vector_layers.get_mut().retain(|&(data, _, _), _| data != id);
-                geojson_tile_rows.get_mut().retain(|tile, _| *tile != id);
+                vector.vector_layers.get_mut().retain(|&(data, _, _), layers| {
+                    if data == id {
+                        freed += layers.bytes();
+                    }
+                    data != id
+                });
+                if let Some(rows) = geojson_tile_rows.get_mut().remove(&id) {
+                    freed += crate::vec_bytes(&rows);
+                }
                 vector.buckets.get_mut().retain(|&(data, _, _), buckets| {
                     if data == id {
                         freed += buckets_bytes(buckets);
@@ -1284,13 +1306,13 @@ mod tests {
         let SourceStorage::Vector { tiled, vector, slice_last_used, .. } = &mut src.storage else {
             panic!("expected Vector storage");
         };
-        tiled.tiles.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
-        tiled.other_density.insert(data, Some(TileData::Vector(Arc::new(Vec::new()))));
+        tiled.tiles.insert(data, Some(TileData::Vector(Arc::default())));
+        tiled.other_density.insert(data, Some(TileData::Vector(Arc::default())));
         tiled.stale_tiles.insert(data);
         vector
             .vector_layers
             .get_mut()
-            .insert((data, child, PointBuffer::Geometry), VectorLayers::Ready(Arc::new(Vec::new())));
+            .insert((data, child, PointBuffer::Geometry), VectorLayers::Ready(Arc::default()));
         vector.buckets.get_mut().insert((data, child, child.z), Rc::new(std::cell::RefCell::new(HashMap::default())));
         stamp(tiled.last_used.get_mut(), data, clock);
         stamp(slice_last_used.get_mut(), (data, child), clock);

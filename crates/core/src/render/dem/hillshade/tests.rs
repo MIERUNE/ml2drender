@@ -166,6 +166,22 @@ fn hillshade_simd_matches_scalar_across_all_methods() {
         let r = crate::Renderer::new(&style.to_string(), crate::View::tile(0, 0, 0, 256)).unwrap();
         let params = HillshadeParams::new(&r.style.layers[0], &r.ctx(), false).unwrap();
         let s4 = simd::Standard::new(&params, None, 1.0, 1.0);
+        if method == "basic" {
+            let tex = Texture::from_premultiplied(
+                2,
+                2,
+                vec![[128, 128, 0, 255], [129, 128, 0, 255], [127, 129, 0, 255], [128, 127, 0, 255]],
+                false,
+            );
+            let k = crate::render::x4::K::new();
+            for u in [0.251, 0.36, 0.475, 0.632] {
+                let v = 0.433;
+                let p = tex.sample(u, v, params.filter, params.filter, 0.);
+                let expected = params.shade([p[0], p[1]].map(|c| (c - 128. / 255.) * 9.5));
+                let got = s4.shade_direct(&tex, f32x4_splat(u), f32x4_splat(v), f32x4_splat(9.5), None, &k);
+                assert_eq!(got.map(f32x4_extract_lane::<0>), expected);
+            }
+        }
         for chunk in slopes.as_chunks::<4>().0 {
             let d = [
                 f32x4(chunk[0][0], chunk[1][0], chunk[2][0], chunk[3][0]),

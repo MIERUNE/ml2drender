@@ -8,6 +8,7 @@ use super::{
 };
 
 mod build;
+#[cfg(feature = "cpu-extrusion")]
 mod buildings;
 mod cpu;
 #[cfg(feature = "gpu-prototype")]
@@ -24,7 +25,8 @@ mod tests;
 mod tile;
 
 use crate::hash::HashMap;
-pub(super) use buildings::{Building, Buildings, RoofShape};
+#[cfg(feature = "cpu-extrusion")]
+pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall};
 pub(crate) use cpu::draw;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use extrusion::{ExtrusionLight, ExtrusionMesh, gpu_extrusions};

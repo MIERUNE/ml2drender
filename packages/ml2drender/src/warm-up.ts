@@ -37,15 +37,22 @@ function streetMap(): StyleSpecification {
   return {
     version: 8,
     glyphs: 'warm-up:{fontstack}/{range}',
-    sources: { map: { type: 'geojson', data: { type: 'FeatureCollection', features: [
-      feature('area', 'Polygon', [
-        [[-90, -60], [90, -60], [100, 40], [0, 70], [-90, -60]], [[0, -20], [20, -10], [20, 0], [0, -20]],
-      ]),
-      feature('road', 'LineString', [[-120, 0], [-40, 30], [60, 25], [120, -40]]),
-      feature('place', 'Point', [0, -40]),
-    ] } } },
+    sprite: 'warm-up:sprite',
+    sources: {
+      points: { type: 'vector', tiles: ['warm-up:mvt/{z}/{x}/{y}'], maxzoom: 0 },
+      picture: { type: 'raster', tiles: ['warm-up:png/{z}/{x}/{y}'], maxzoom: 0 },
+      map: { type: 'geojson', data: { type: 'FeatureCollection', features: [
+        feature('area', 'Polygon', [
+          [[-90, -60], [90, -60], [100, 40], [0, 70], [-90, -60]], [[0, -20], [20, -10], [20, 0], [0, -20]],
+        ]),
+        feature('road', 'LineString', [[-120, 0], [-40, 30], [60, 25], [120, -40]]),
+        feature('place', 'Point', [0, -40]),
+      ] } },
+    },
     layers: [
-      { id: 'background', type: 'background', paint: { 'background-color': '#fff' } },
+      { id: 'picture', type: 'raster', source: 'picture' },
+      { id: 'point', type: 'circle', source: 'points', 'source-layer': 'p' },
+      { id: 'icon', type: 'symbol', source: 'points', 'source-layer': 'p', layout: { 'icon-image': 'dot' } },
       layer('area', 'fill', 'area', {}, { 'fill-color': '#abc', 'fill-opacity': 0.9 }),
       layer('border', 'line', 'area', {}, { 'line-color': '#00f', 'line-dasharray': [2, 2] }),
       layer('road', 'line', 'road', { 'line-cap': 'round', 'line-join': 'round' }, {
@@ -69,8 +76,24 @@ function streetMap(): StyleSpecification {
  */
 export async function warmUp({ wasm, memoryLimit }: Pick<InitOptions, 'wasm' | 'memoryLimit'> = {}): Promise<void> {
   const pbf = glyphs();
+  // MVT v2 layer "p", extent 4096, with a single MoveTo at (512, 512).
+  const tile = Uint8Array.of(26, 16, 10, 1, 112, 18, 9, 24, 1, 34, 5, 9, 128, 8, 128, 8, 120, 2);
+  // One opaque white pixel for both the raster tile and the sprite sheet.
+  const png = Uint8Array.of(
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0,
+    0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99,
+    248, 15, 4, 0, 9, 251, 3, 253, 251, 94, 107, 43, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+    96, 130,
+  );
+  const sprite = new TextEncoder().encode('{"dot":{"x":0,"y":0,"width":1,"height":1,"pixelRatio":1}}');
   const renderer = await MapRenderer.init(streetMap(), {
-    wasm, memoryLimit, cache: { ttlMs: 0 }, loadResource: async () => pbf,
+    // The default positive TTL gives this throwaway renderer its own instance.
+    wasm, memoryLimit, loadResource: async url => {
+      if (url.startsWith('warm-up:mvt/')) return tile;
+      if (url.startsWith('warm-up:png/') || url.endsWith('.png')) return png;
+      if (url.endsWith('.json')) return sprite;
+      return pbf;
+    },
   });
   try {
     await (await renderer.renderTile({ z: 0, x: 0, y: 0, tileSize: 256 })).toPng();

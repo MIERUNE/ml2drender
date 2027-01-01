@@ -188,11 +188,13 @@ fn interior_block_range_guarantees_in_bounds_bilinear_indices() {
         (4, 0, 16, 0.0, 0.25, 0.0),
         (3, 0, 16, 0.5, 0.01, 0.0),
         (256, 0, 0, 0.5, 0.01, 0.0),
+        (256, 3, 64, -1.0e25, 0.01, 0.0),
+        (256, 3, 64, 0.0, 1e-300, 0.0),
         (256, 0, 64, f64::NAN, 0.01, 0.0),
         (256, 0, 64, 0.5, f64::INFINITY, 0.0),
     ];
     for (dim, x0, n_blocks, row, gx, p0x) in cases {
-        let (b0, b1) = simd::interior_block_range(row, gx, p0x, x0, n_blocks, dim as f64, dim);
+        let (b0, b1) = crate::render::x4::interior_block_range(row, gx, p0x, x0, n_blocks, dim as f64, dim);
         assert!(b0 <= b1 && b1 <= n_blocks);
         for b in b0..b1 {
             for lane in 0..4 {

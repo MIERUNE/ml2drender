@@ -31,7 +31,7 @@ pub(in crate::render::dem) fn draw(
             let px = x4::sample_pixels_raw::<3>((&dem.data, dem.stride, dem.stride, ramp.filter), u_coord, v_coord, k);
             let el =
                 f32x4_sub(f32x4_add(f32x4_add(f32x4_mul(px[0], u0), f32x4_mul(px[1], u1)), f32x4_mul(px[2], u2)), u3);
-            ramp.shade_el4(el, &mut last, k)
+            ramp.shade_el4::<false>(el, &mut last, k)
         };
         let (pts, uv) = quad_geometry(ctx, tile);
         let (a, b) = ([1, 0, 2], [1, 2, 3]);
@@ -154,7 +154,7 @@ pub(in crate::render::dem) fn draw_direct<'a>(
                     let u = dem.unpack;
                     let part = |i: usize| f32x4_mul(px[i], f(u[i]));
                     let el = f32x4_sub(f32x4_add(f32x4_add(part(0), part(1)), part(2)), f(u[3]));
-                    let s = ramp.shade_el4(el, &mut last, &k_simd);
+                    let s = ramp.shade_el4::<false>(el, &mut last, &k_simd);
                     let i = row_base + col;
                     if let Some(px) = s.uniform
                         && (!dst.cull

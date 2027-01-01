@@ -141,58 +141,6 @@ impl Shade {
     }
 }
 
-/// Compute the subrange `start..end` of 4-pixel blocks within `0..n_blocks` where every pixel
-/// evaluates strictly inside `[1.0, dim - 2]` in texel space (guaranteeing `0 <= floor(t - 0.5) < dim - 1`
-/// even after `f64` incremental stepping across up to 16,384 blocks).
-#[inline]
-pub(super) fn interior_block_range(
-    row: f64,
-    gx: f64,
-    p0x: f64,
-    x0: usize,
-    n_blocks: usize,
-    scale: f64,
-    dim: usize,
-) -> (usize, usize) {
-    if dim < 4 || n_blocks == 0 || n_blocks > 16_384 || !row.is_finite() || !gx.is_finite() {
-        return (0, 0);
-    }
-    let lo_b = 1.0_f64;
-    let hi_b = (dim - 2) as f64;
-    let eval = |x: usize| (row + gx * (x as f64 + 0.5 - p0x)) * scale;
-    let v_first = eval(x0);
-    let v_last = eval(x0 + n_blocks * 4 - 1);
-    if !v_first.is_finite() || !v_last.is_finite() {
-        return (0, 0);
-    }
-    if v_first >= lo_b && v_first <= hi_b && v_last >= lo_b && v_last <= hi_b {
-        return (0, n_blocks);
-    }
-    let slope = gx * scale;
-    if slope == 0.0 {
-        return (0, 0);
-    }
-    let t_a = (lo_b - v_first) / slope;
-    let t_b = (hi_b - v_first) / slope;
-    let (t_min, t_max) = if t_a <= t_b { (t_a, t_b) } else { (t_b, t_a) };
-    if !t_min.is_finite() || !t_max.is_finite() || t_max < 3.0 {
-        return (0, 0);
-    }
-    let mut b0 = (t_min.max(0.0).ceil() as usize).div_ceil(4);
-    let mut b1 = (((t_max - 3.0).floor() as usize) / 4 + 1).min(n_blocks);
-    let ok = |x: usize| {
-        let v = eval(x);
-        v.is_finite() && v >= lo_b && v <= hi_b
-    };
-    while b0 < b1 && (!ok(x0 + b0 * 4) || !ok(x0 + b0 * 4 + 3)) {
-        b0 += 1;
-    }
-    while b0 < b1 && (!ok(x0 + (b1 - 1) * 4) || !ok(x0 + (b1 - 1) * 4 + 3)) {
-        b1 -= 1;
-    }
-    if b0 < b1 { (b0, b1) } else { (0, 0) }
-}
-
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -354,7 +302,7 @@ pub(super) fn draw_opaque_const_row(
     if !t.cull {
         let n_blocks = (x1.saturating_sub(x0) / 4).min(t.px.len().saturating_sub(row_base + x0) / 4);
         let (in_start, in_end) = if pow2_w {
-            interior_block_range(plane.row[0], plane.gx[0], plane.p0x, x0, n_blocks, lvl.w as f64, lvl.w)
+            x4::interior_block_range(plane.row[0], plane.gx[0], plane.p0x, x0, n_blocks, lvl.w as f64, lvl.w)
         } else {
             (0, 0)
         };
@@ -492,8 +440,10 @@ pub(super) fn draw_opaque_row(
 
             if n_blocks > 0 {
                 let (in_start, in_end) = if pow2 {
-                    let (bx0, bx1) = interior_block_range(p.row[0], p.gx[0], p.p0x, x0, n_blocks, lvl.w as f64, lvl.w);
-                    let (by0, by1) = interior_block_range(p.row[1], p.gx[1], p.p0x, x0, n_blocks, lvl.h as f64, lvl.h);
+                    let (bx0, bx1) =
+                        x4::interior_block_range(p.row[0], p.gx[0], p.p0x, x0, n_blocks, lvl.w as f64, lvl.w);
+                    let (by0, by1) =
+                        x4::interior_block_range(p.row[1], p.gx[1], p.p0x, x0, n_blocks, lvl.h as f64, lvl.h);
                     let s = bx0.max(by0);
                     let e = bx1.min(by1);
                     if s < e { (s, e) } else { (0, 0) }

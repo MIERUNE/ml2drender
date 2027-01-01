@@ -10,6 +10,7 @@ publish = false
 crate-type = ["staticlib"]
 
 [features]
+default = ["word-breaks"]
 font-faces = ["ml2drender/font-faces", "word-breaks"]
 word-breaks = ["ml2drender/word-breaks"]
 

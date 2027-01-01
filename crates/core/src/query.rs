@@ -7,6 +7,8 @@ pub(crate) use extrusion::BuildingTile;
 mod fill;
 mod line;
 mod source;
+#[cfg(feature = "cpu-extrusion")]
+mod surface;
 mod symbol;
 mod tile;
 
@@ -32,8 +34,6 @@ pub(super) fn supports_layer(ty: &crate::LayerType) -> bool {
     crate::layer_traits::traits(ty).queryable
 }
 
-// CPU redraw paths do not build extrusion hits. Tile decoding must still
-// retain the properties when the same renderer can prepare a WebGPU frame.
 pub(super) fn needs_properties(ty: &crate::LayerType) -> bool {
     crate::layer_traits::traits(ty).hit_properties
 }
@@ -231,6 +231,8 @@ enum Shape {
     Fill(fill::Polygon),
     Line(line::Line),
     Symbol(QueryBox),
+    #[cfg(feature = "cpu-extrusion")]
+    Surface(surface::Triangle, Option<Arc<crate::render::extrusion::TileRoof>>),
 }
 
 impl Shape {
@@ -240,6 +242,8 @@ impl Shape {
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
             Self::Symbol(hit) => hit.bounds,
+            #[cfg(feature = "cpu-extrusion")]
+            Self::Surface(tri, _) => surface::bounds(*tri),
         }
     }
 
@@ -249,6 +253,8 @@ impl Shape {
             Self::Fill(polygon) => polygon.intersects(layer, clip, bounds),
             Self::Line(line) => line.intersects(layer, clip, bounds),
             Self::Symbol(hit) => hit.intersects(bounds),
+            #[cfg(feature = "cpu-extrusion")]
+            Self::Surface(tri, _) => surface::intersects(*tri, bounds),
         }
     }
 }
@@ -286,7 +292,7 @@ impl LayerIndex {
             info: LayerInfo {
                 id: layer.id().to_owned(),
                 kind: match layer.layer_type() {
-                    #[cfg(feature = "gpu-prototype")]
+                    #[cfg(feature = "cpu-extrusion")]
                     crate::LayerType::FillExtrusion => "fill-extrusion",
                     crate::LayerType::Fill => "fill",
                     crate::LayerType::Line => "line",
@@ -560,6 +566,8 @@ impl FeatureIndex {
         } else {
             (None, None)
         };
+        #[cfg(feature = "cpu-extrusion")]
+        let cpu_hit = self.cpu_building(bounds);
         for (_i, layer) in self.layers.iter().enumerate().rev() {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
@@ -609,8 +617,19 @@ impl FeatureIndex {
                 })
                 .map_err(json_error)
             };
+            #[cfg(feature = "cpu-extrusion")]
+            if layer.info.kind == "fill-extrusion"
+                && !layer.records.is_empty()
+                && bounds[0] == bounds[2]
+                && bounds[1] == bounds[3]
+            {
+                if let Some((_, record)) = cpu_hit.filter(|&(i, _)| i == _i) {
+                    emit_record(&layer.info, record)?;
+                }
+                continue;
+            }
             #[cfg(feature = "gpu-prototype")]
-            if layer.info.kind == "fill-extrusion" {
+            if !layer.buildings.is_empty() {
                 if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
                     if let Some((_, record)) = nearest.filter(|&(i, _)| i == _i) {
                         emit_record(&layer.info, record)?;

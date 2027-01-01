@@ -47,6 +47,8 @@ pub(crate) struct Inputs {
     /// Draw positions of the missing layers.
     layers: Vec<usize>,
     transform: Transform,
+    #[cfg(feature = "cpu-extrusion")]
+    tiled: bool,
     size: (usize, usize),
     tiles: Vec<(String, ResolvedTiles)>,
     /// Whether the retained frame lacks the same layers.
@@ -130,6 +132,8 @@ impl Renderer {
             hits,
             layers,
             transform: transform.clone(),
+            #[cfg(feature = "cpu-extrusion")]
+            tiled: self.tiled(),
             size,
             tiles: frame.into_tiles(),
             scrolling,
@@ -208,6 +212,12 @@ impl Renderer {
         size: (usize, usize),
     ) -> Vec<(usize, Arc<LayerIndex>)> {
         let ctx = self.ctx_for(transform);
+        #[cfg(feature = "cpu-extrusion")]
+        let ctx = {
+            let mut ctx = ctx;
+            ctx.tiled = inputs.tiled;
+            ctx
+        };
         let mut index = FeatureIndex::default();
         let mut built = Vec::new();
         for &i in &inputs.layers {

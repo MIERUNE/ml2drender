@@ -95,7 +95,12 @@ impl ColorRamp {
 
     #[inline]
     fn sample(&self, dem: &Dem, x: f32, y: f32) -> Rgba {
-        let (a, b, f) = self.lookup(dem.decode_rgb(dem.sample_rgb(x, y, self.filter)));
+        self.interpolate(dem.decode_rgb(dem.sample_rgb(x, y, self.filter)))
+    }
+
+    #[inline]
+    fn interpolate(&self, el: f32) -> Rgba {
+        let (a, b, f) = self.lookup(el);
         std::array::from_fn(|i| (a[i] as f32 / 255.0 * (1.0 - f) + b[i] as f32 / 255.0 * f) * self.opacity)
     }
 }
@@ -146,6 +151,43 @@ fn pack(v: f64, f: [f64; 4]) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(simd)]
+    #[test]
+    fn opaque_ramp_rounds_after_interpolation() {
+        use crate::render::{v128::*, x4};
+        for n in [3, 4] {
+            let elevations = [0., 10., 30., 40.][..n].to_vec();
+            let colors = [[1, 255, 11, 255], [0, 0, 100, 255], [255, 255, 0, 255], [60, 20, 0, 255]][..n].to_vec();
+            let ramp = ColorRamp {
+                simd: simd::ColorRampSimd::new(&elevations, &colors, 1.),
+                elevations,
+                colors,
+                opacity: 1.,
+                filter: Filter::Linear,
+            };
+            let mut target = Target::new(4, 1);
+            let mut last = 0;
+            let k = x4::K::new();
+            for els in [
+                [5_f32.next_down(), 5., 5_f32.next_up(), 9.],
+                [11., 19., 20., 27.],
+                [0., 5., 20., 30.],
+                [30., 31., 35., 40_f32.next_down()],
+            ] {
+                let [a, b, c, d] = els;
+                ramp.store_opaque_el4(
+                    &mut target,
+                    0,
+                    f32x4(a, b, c, d),
+                    &mut last,
+                    f32x4_splat(0.5_f32.next_down()),
+                    &k,
+                );
+                assert_eq!(target.px, els.map(|el| raster::opaque_pixel(ramp.interpolate(el)).unwrap()));
+            }
+        }
+    }
 
     #[test]
     fn pack_dem_rounds_negative_half_steps_toward_positive_infinity() {

@@ -220,16 +220,15 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
     let shared = |key| !ctx.has_paint_transition_key(layer.index, key) && layer.paint(key).is_feature_constant();
     let shared_weight = shared(Paint::HeatmapWeight);
     let shared_radius = shared(Paint::HeatmapRadius);
-    // On a globe, all world-wrap copies of a canonical tile map onto the same sphere; splat each once.
+    // On a globe, all world-wrap copies of a canonical tile map onto the same sphere; splat points once.
+    // Lines and polygons are cut at the antimeridian opposite the view, so each copy draws its own part.
     let mut seen_tiles = crate::hash::HashSet::default();
     // Reuse up to four vertices across all 18 triangles per globe point.
     // Allocate only when a triangle reaches the visible hemisphere.
     let mut clipped: Vec<([f64; 2], [f32; 2])> = Vec::new();
     let mut gx_buf: Vec<f32> = Vec::new();
     for tf in tiles {
-        if globe_warp.is_some() && !seen_tiles.insert(tf.tile.canonical) {
-            continue;
-        }
+        let repeated = globe_warp.is_some() && !seen_tiles.insert(tf.tile.canonical);
         let features = ctx.bucket_features(layer, tf, None);
         if features.is_empty() {
             continue;
@@ -258,7 +257,7 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
                 });
                 continue;
             }
-            if !s.is_finite() {
+            if repeated || !s.is_finite() {
                 continue;
             }
             let val0 = weight * GAUSS_COEF;
