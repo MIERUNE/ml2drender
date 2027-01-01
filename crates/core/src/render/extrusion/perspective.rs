@@ -133,15 +133,18 @@ struct Canvas<'a> {
     target: &'a mut Target,
     /// Premultiplied RGBA of the nearest surface. Empty for opaque solid layers.
     colors: Vec<[u8; 4]>,
+    /// Mixed solid colors keep the depth winner's opacity in the existing alpha byte.
+    alpha: u8,
 }
 
 impl Canvas<'_> {
     /// `depth` is one over the distance to the camera.
     #[inline(always)]
     fn put(&mut self, x: usize, y: usize, depth: f32, rgb: impl FnOnce() -> [u8; 3]) {
+        let alpha = self.alpha;
         self.put_rgba(x, y, depth, || {
             let [r, g, b] = rgb();
-            [r, g, b, 255]
+            [r, g, b, alpha]
         });
     }
 
@@ -171,7 +174,7 @@ impl Canvas<'_> {
         if self.target.cull {
             return (from..to).for_each(|x| self.put(x, y, depth, || [r, g, b]));
         }
-        let color = u32::from_ne_bytes([r, g, b, 255]);
+        let color = u32::from_ne_bytes([r, g, b, self.alpha]);
         let row = y * self.target.w;
         let depths = &mut self.target.depth[row + from..row + to];
         if self.colors.is_empty() {
@@ -291,7 +294,7 @@ pub(super) fn draw(
     tiles: &[TileFeatures],
     buildings: &Buildings,
     light: &LightParams,
-    opacity: f32,
+    opacity: Option<f32>,
     shadows: Option<(&Field, &Grid)>,
 ) {
     let (clip, target, mut index) = match output {
@@ -307,8 +310,8 @@ pub(super) fn draw(
         if target.depth.is_empty() {
             target.depth = vec![0.; target.w * target.h];
         }
-        let colors = if patterned || opacity < 1. { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
-        Canvas { target, colors }
+        let colors = if patterned || opacity != Some(1.) { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
+        Canvas { target, colors, alpha: 255 }
     });
 
     let t = ctx.transform;
@@ -331,6 +334,12 @@ pub(super) fn draw(
     let (mut screen, mut base_pts, mut top_pts, mut placed) = (Vec::new(), Vec::new(), Vec::new(), None);
 
     buildings.visit(|i, building| {
+        let alpha = if opacity.is_some() { 255 } else { (building.opacity * 255.).round().max(1.) as u8 };
+        if let Some(canvas) = &mut canvas {
+            canvas.alpha = alpha;
+        }
+        // Patterns already use alpha for the sprite. Apply a varying opacity before packing.
+        let pack = |rgba: [f32; 4]| pack(if opacity.is_some() { rgba } else { rgba.map(|v| v * building.opacity) });
         let tile = &tiles[i].tile;
         if placed.as_ref().is_none_or(|&(of, _)| of != i) {
             placed = Some((i, super::tile_to_screen(layer, ctx, tile)));
@@ -437,7 +446,7 @@ pub(super) fn draw(
                                         pack(texture.roof(p, light.pattern_light(facing, 1., shadow)))
                                     } else {
                                         let [r, g, b] = round(light.surface(building.roof, facing, 1., shadow));
-                                        [r, g, b, 255]
+                                        [r, g, b, alpha]
                                     }
                                 });
                             }
@@ -719,7 +728,7 @@ pub(super) fn draw(
                                     }
                                 });
                             } else if plain && let Some(flat_rgb) = flat {
-                                let flat_px = [flat_rgb[0], flat_rgb[1], flat_rgb[2], 255];
+                                let flat_px = [flat_rgb[0], flat_rgb[1], flat_rgb[2], alpha];
                                 setup.runs_dyn(&mut |y, left, right| {
                                     let cy = y as f64 + 0.5;
                                     let d = depth[1] * cy + depth[2];
@@ -775,7 +784,7 @@ pub(super) fn draw(
                                                     from[1] + delta[1] * v,
                                                     from[2] + delta[2] * v,
                                                 ]);
-                                                *px = [cr, cg, cb, 255];
+                                                *px = [cr, cg, cb, alpha];
                                                 *nearest = qf;
                                             }
                                         }
@@ -795,7 +804,7 @@ pub(super) fn draw(
                                                     from[1] + delta[1] * v,
                                                     from[2] + delta[2] * v,
                                                 ]);
-                                                *px = [cr, cg, cb, 255];
+                                                *px = [cr, cg, cb, alpha];
                                                 *nearest = qf;
                                             }
                                         }
@@ -837,7 +846,7 @@ pub(super) fn draw(
                                                 ];
                                                 let z = building.base + h_span * v;
                                                 let [cr, cg, cb] = round(dim(rgb, ground([cx, cy], 1. / q), z as f32));
-                                                *px = [cr, cg, cb, 255];
+                                                *px = [cr, cg, cb, alpha];
                                                 *nearest = qf;
                                             }
                                         }
@@ -920,13 +929,13 @@ pub(super) fn draw(
         }
     });
 
-    let Some(Canvas { target, colors }) = canvas else { return };
+    let Some(Canvas { target, colors, .. }) = canvas else { return };
     for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
         let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
         if patterned {
             for (px, &src) in pixels.iter_mut().zip(row) {
                 if src[3] != 0 {
-                    *px = raster::blend_pixel(*px, src.map(|v| f32::from(v) / 255. * opacity));
+                    *px = raster::blend_pixel(*px, src.map(|v| f32::from(v) / 255. * opacity.unwrap_or(1.)));
                 }
             }
             continue;
@@ -935,23 +944,18 @@ pub(super) fn draw(
         let tail = if cfg!(simd) { row.len() / 4 * 4 } else { 0 };
         #[cfg(simd)]
         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            use fearless_simd::{f32x4, prelude::*, u32x4};
-            let splat = |v| f32x4::splat(simd, v);
+            use fearless_simd::{prelude::*, u32x4};
             for (dest, group) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
                 if *group == [[0; 4]; 4] {
                     continue;
                 }
                 let source = u32x4::from_slice(simd, &group.map(u32::from_le_bytes));
-                let [r, g, b] = [0, 8, 16].map(|shift| {
-                    let channel = ((source >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<_>>();
-                    channel / splat(255.) * splat(opacity)
-                });
-                let keep = !source.simd_eq(u32x4::splat(simd, 0));
-                crate::render::simd::blend(simd, dest, [r, g, b, splat(opacity)], keep);
+                super::blend_surfaces4(simd, dest, source, opacity);
             }
         });
         for (px, &[r, g, b, a]) in pixels.iter_mut().zip(row).skip(tail) {
             if a != 0 {
+                let opacity = opacity.unwrap_or(f32::from(a) / 255.);
                 let [r, g, b] = [r, g, b].map(|c| f32::from(c) / 255. * opacity);
                 *px = raster::blend_pixel(*px, [r, g, b, opacity]);
             }
