@@ -457,6 +457,12 @@ pub extern "C" fn renderer_set_view(
     })
 }
 
+/// Tilt the camera before asking for its needs (see `Renderer::set_pitch`).
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_set_pitch(r: u32, pitch: f64) -> u32 {
+    with_renderer(r, |renderer| renderer.set_pitch(pitch).into())
+}
+
 /// The map option `maxZoom` (see `Renderer::set_max_zoom`).
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_set_max_zoom(r: u32, max_zoom: f64) {

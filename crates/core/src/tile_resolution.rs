@@ -1,8 +1,8 @@
 //! Viewport tile coverage, ancestor/preview fallback resolution, and overzoom layer slicing.
 
-#[cfg(feature = "gpu-prototype")]
-use super::{ActiveProjection, View};
-use super::{Data, Renderer, Source, SourceKind, TileData, TileJson, mvt, render, stamp, style, tile};
+use super::{
+    ActiveProjection, Data, Renderer, Source, SourceKind, TileData, TileJson, View, mvt, render, stamp, style, tile,
+};
 use crate::hash::HashMap;
 use crate::reproject::Warp;
 use crate::tile::{RenderTile, TileId, Transform};
@@ -249,7 +249,6 @@ impl Renderer {
         } else {
             t.covering_tiles_of(cover_z, Self::viewport_box(t, cover_z), [0.0; 2])
         };
-        #[cfg(feature = "gpu-prototype")]
         if let Some(corners) = self.tilted_ground() {
             t.retain_shown(cover_z, &corners, &mut tiles);
         }
@@ -324,15 +323,13 @@ impl Renderer {
         if let Some(warp) = self.active_warp().filter(|w| !raster && w.is_globe() && w.globeness() < 0.9999) {
             out.retain(|tile| warp.world_range(tile).is_none_or(|[lo, hi]| lo < crate::render::EXTENT && hi > 0.0));
         }
-        #[cfg(feature = "gpu-prototype")]
         if raster {
             out = self.coarser_in_the_distance(out, tile_size, minzoom);
         }
         out.into_iter().collect()
     }
 
-    /// The view of the GPU's camera and its center in the world, if it is tilted and the map does not bend.
-    #[cfg(feature = "gpu-prototype")]
+    /// The view of the camera and its center in the world, if it is tilted and the map does not bend.
     fn tilted_view(&self) -> Option<(View, [f64; 2])> {
         let t = &self.transform;
         let (view, center) = match self.projection.active() {
@@ -341,22 +338,23 @@ impl Renderer {
                 let [lng, lat] = view.center;
                 (*view, [tile::mercator_x(lng), tile::mercator_y(lat)].map(|v| v * t.world_size))
             }
-            None => (self.view, t.center),
+            // On the GPU, what stands on terrain.
+            #[cfg(feature = "gpu-prototype")]
+            None if self.gpu_view => (self.view, t.center),
             _ => return None,
         };
-        (self.gpu_view && self.gpu_pitch != 0. && !view.tiled && !t.identity).then_some((view, center))
+        (self.pitch != 0. && !view.tiled && !t.identity).then_some((view, center))
     }
 
     /// The corners in the world of the ground that a tilted camera shows. `None` if the tiles need not be fewer than
     /// those around it.
-    #[cfg(feature = "gpu-prototype")]
     fn tilted_ground(&self) -> Option<Vec<[f64; 2]>> {
         let t = &self.transform;
         if let Some(reach) = &t.reach {
             return Some(reach.corners.iter().map(|&p| t.screen_to_world(p)).collect());
         }
         let (view, center) = self.tilted_view().filter(|(view, _)| view.margin == 0 && self.active_warp().is_some())?;
-        let (sin, cos) = self.gpu_pitch.to_radians().sin_cos();
+        let (sin, cos) = self.pitch.to_radians().sin_cos();
         let [w, h] = [view.width, view.height].map(f64::from);
         let origin = t.screen_to_world([0.; 2]);
         let corner = |x: f64, y: f64| {
@@ -369,7 +367,6 @@ impl Renderer {
     }
 
     /// The zoom of the tiles in the middle of a tilted view of images or elevations. Those farther away can be coarser.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn middle_zoom(&self, src: &Source) -> Option<u8> {
         let Data::Tiled(tiles) = &src.data else { return None };
         self.tilted_view()?;
@@ -378,7 +375,6 @@ impl Renderer {
 
     /// Replace the tiles of images and elevations that a tilted camera shows smaller than those in the middle by
     /// their ancestors, as long as these are not wider on the screen than tiles without a tilt can be.
-    #[cfg(feature = "gpu-prototype")]
     fn coarser_in_the_distance(
         &self,
         tiles: BTreeSet<RenderTile>,
@@ -388,7 +384,7 @@ impl Renderer {
         let t = &self.transform;
         let Some((view, center)) = self.tilted_view() else { return tiles };
         let zoom = t.zoom + (512. / tile_size).log2();
-        let shrinks = self.gpu_pitch.to_radians().sin() / (1.5 * f64::from(view.height));
+        let shrinks = self.pitch.to_radians().sin() / (1.5 * f64::from(view.height));
         // An ancestor fits all of its descendants or none, so the results never overlap.
         let fits = |tile: TileId, wrap: i32| {
             let nearest = t.lowest(tile, wrap, center);
@@ -677,6 +673,23 @@ impl Renderer {
 mod tests {
     use super::PointBuffer;
     use crate::View;
+
+    #[cfg(feature = "cpu-extrusion")]
+    #[test]
+    fn tilted_buildings_and_tile_selection_use_the_same_world() {
+        let style = r#"{"version":8,"sources":{},"layers":[]}"#;
+        for (lng, bearing) in [(0., 90.), (180., -90.), (-220.3, 90.), (499.7, -90.)] {
+            let view = View { center: [lng, 0.], bearing, tiled: false, ..View::tile(0, 0, 0, 512) };
+            let mut r = crate::Renderer::new(style, view).unwrap();
+            assert!(r.set_pitch(60.));
+            let (_, center) = r.tilted_view().unwrap();
+            let warp = r.active_warp().unwrap();
+            let output = r.transform.reprojected(warp.clone());
+            let (level, _) = output.before_tilt().unwrap();
+            assert_eq!(level.center, center, "lng={lng}, bearing={bearing}");
+            assert_eq!(center[0], crate::tile::mercator_x(lng) * level.world_size);
+        }
+    }
 
     #[test]
     fn only_tiles_with_wide_or_unknown_labels_keep_a_whole_tile_of_points() {

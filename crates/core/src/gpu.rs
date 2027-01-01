@@ -667,10 +667,11 @@ impl Renderer {
     /// the CPU follow. Return whether they show the same as the GPU's, which those with terrain do not.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
-        if pitch != self.gpu_pitch && (0.0..=60.).contains(&pitch) {
-            self.gpu_pitch = pitch;
-            self.refresh_style_projection();
-        } else {
+        let previous = self.pitch;
+        if !self.set_pitch(pitch) {
+            return false;
+        }
+        if pitch == previous {
             // An edit can also add terrain to a tilted map or remove it.
             let (view, tilted) = match self.projection.active() {
                 Some(ActiveProjection::Globe { view, warp }) => (*view, warp.globeness() == 0.),

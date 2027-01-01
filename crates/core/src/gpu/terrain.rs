@@ -261,7 +261,7 @@ impl Renderer {
         }
         let (near, far) = self.gpu.ground();
         let far = far.map(|(grid, skip)| (&**grid, *skip));
-        let camera = Camera::new(t, self.gpu_pitch, near.map(|grid| &**grid), false).with_far(far);
+        let camera = Camera::new(t, self.pitch, near.map(|grid| &**grid), false).with_far(far);
         let part = |h: f64| camera.elevation(h) / camera.altitude();
         let ranges = near.iter().map(|grid| grid.range).chain(far.map(|(grid, _)| grid.range));
         let [low, high] = ranges.fold([0_f64; 2], |[low, high], [lo, hi]| [low.min(part(lo)), high.max(part(hi))]);
