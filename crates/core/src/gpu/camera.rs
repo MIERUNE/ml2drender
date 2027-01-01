@@ -317,7 +317,10 @@ pub(crate) struct Camera<'a> {
     /// The middle of the picture of the ground, which has the same place in the world.
     middle: [f64; 2],
     focus_z: f64,
+    /// Output pixels per meter in the middle of the view.
     scale: f64,
+    /// Meters around the world at the latitude of the middle of the view.
+    span: f64,
     focal: f64,
     sin: f64,
     cos: f64,
@@ -372,6 +375,7 @@ impl<'a> Camera<'a> {
             middle: t.pixel_size().map(|d| d as f64 * 0.5),
             focus_z,
             scale,
+            span: CIRCUMFERENCE / ((0.5 - focus[1]) * std::f64::consts::TAU).cosh(),
             focal: 1.5 * t.viewport_size[1] * t.pixel_ratio,
             sin,
             cos,
@@ -585,8 +589,7 @@ impl<'a> Camera<'a> {
         if self.scale == 0. {
             return rows;
         }
-        let dx = g.step[0] * self.t.world_size * self.t.pixel_ratio / self.scale;
-        let dy = g.step[1] * self.t.world_size * self.t.pixel_ratio / self.scale;
+        let [dx, dy] = g.step.map(|step| step * self.span);
         let point = |x, y| {
             let pos = [
                 (g.origin[0] + g.step[0] * x as f64) * self.t.world_size,

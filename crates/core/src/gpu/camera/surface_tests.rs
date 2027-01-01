@@ -123,3 +123,18 @@ fn pitched_terrain_and_relative_lines_share_the_output_target() {
         assert!(top[1] < b[1] && top[2] < b[2]);
     }
 }
+
+#[test]
+fn slopes_do_not_depend_on_the_tiles_that_cover_the_view() {
+    let grid = HeightField::new([9.9, 59.9, 10.1, 60.1], [3, 3], (0..9).map(|i| i as f32 * 900.).collect()).unwrap();
+    let light = |t: &Transform| -> Vec<_> {
+        let mesh = Camera::new(t, 0., Some(&grid), false).ground_mesh(true);
+        mesh.iter().map(|v| f64::from(f32::from_bits(v[3]))).collect()
+    };
+    let flat = light(&Transform::new([10., 60.], 8., 0., 512., 512., 1.));
+    for t in [projected(Warp::new(&geographic()).unwrap().0), globe(1.)] {
+        let ours = light(&t);
+        assert_eq!(ours.len(), flat.len());
+        ours.iter().zip(&flat).for_each(|(a, b)| assert!((a - b).abs() < 1e-4, "{a} != {b}"));
+    }
+}
