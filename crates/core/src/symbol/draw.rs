@@ -654,7 +654,8 @@ fn collect_pass_items(
                     Some(Some(v)) => {
                         let a_tile = [int16(sym.anchor[0]), int16(sym.anchor[1])];
                         let t_anchor = [a_tile[0] + translation[0], a_tile[1] + translation[1]];
-                        let dr = globe_dist_ratio(t_anchor);
+                        // GL JS leaves the translation out for labels that lie on the map.
+                        let dr = globe_dist_ratio(if pitched.is_some() { a_tile } else { t_anchor });
                         let persp = if globe_warp.is_some() { (0.5 + 0.5 * dr).clamp(0.0, 4.0) } else { 1.0 };
                         let render_size = text_size.for_feature(
                             t.zoom,
@@ -940,6 +941,7 @@ fn draw_pass(
 struct PassStyle {
     is_text: bool,
     pitch_with_map: bool,
+    tilted: bool,
     halo_const: Option<f64>,
     glyph_overlap: bool,
     icon_size_const: f64,
@@ -954,7 +956,8 @@ impl PassStyle {
         };
         let letter_spacing = if is_text { constant(K::TextLetterSpacing) } else { 0.0 };
         let glyph_overlap = letter_spacing * ONE_EM < 0.0 || halo_const.unwrap_or(f64::INFINITY) > 1.0;
-        Self { is_text, pitch_with_map, halo_const, glyph_overlap, icon_size_const: constant(K::IconSize) }
+        let tilted = ctx.pitch != 0.;
+        Self { is_text, pitch_with_map, tilted, halo_const, glyph_overlap, icon_size_const: constant(K::IconSize) }
     }
 
     fn modes(&self, bucket: &SymbolBucket) -> impl Iterator<Item = Mode> + use<> {
@@ -963,6 +966,7 @@ impl PassStyle {
         let halo = is_sdf && self.halo_const.unwrap_or(1.0) != 0.0;
         // Glyphs are always LINEAR; images inside text only when transformed or sized by zoom.
         let linear = self.pitch_with_map
+            || self.tilted
             || if is_text {
                 matches!(
                     bucket.text_size,
@@ -1099,11 +1103,13 @@ impl Paint {
 /// Default SDF edge gamma for icons (matching GL JS).
 pub(super) const ICON_EDGE_GAMMA: f32 = 0.105;
 
-/// Base SDF antialiasing width in device pixels for a text or icon pass.
+/// Base SDF antialiasing width in device pixels for a text or icon pass. Symbols that lie on tilted ground
+/// are foreshortened by the pitch, so that one pixel covers more of them (`u_gamma_scale`).
 #[inline]
-pub(super) fn sdf_gamma_base(ctx: &Ctx, is_text: bool) -> f32 {
+pub(super) fn sdf_gamma_base(ctx: &Ctx, is_text: bool, pitch_with_map: bool) -> f32 {
     let edge = if is_text { ctx.text_quality.edge_gamma() } else { ICON_EDGE_GAMMA };
-    edge / ctx.transform.pixel_ratio as f32
+    let edge = edge / ctx.transform.pixel_ratio as f32;
+    if pitch_with_map && ctx.pitch != 0. { edge / ctx.pitch.to_radians().cos() as f32 } else { edge }
 }
 
 /// Convert `SizeData::shader_size` to the quad scale factor (glyphs are laid out at 24px).
@@ -1158,7 +1164,7 @@ fn draw_symbol(
     }
     let font_scale = symbol_font_scale(size, m.is_text);
     // The globe shader scales this width by each pixel's depth.
-    let gamma_base = sdf_gamma_base(ctx, m.is_text);
+    let gamma_base = sdf_gamma_base(ctx, m.is_text, pitch_with_map);
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
     let uniform_sincos = item.uniform_sincos();

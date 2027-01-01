@@ -348,7 +348,7 @@ pub(crate) fn gpu_labels(
                 to_screen: on_globe.map_or([scale[0], scale[1], corner[0], corner[1]], |(_, to_screen)| to_screen),
                 globe: on_globe.map(|(globe, _)| globe),
                 upright,
-                gamma: sdf_gamma_base(ctx, is_text),
+                gamma: sdf_gamma_base(ctx, is_text, pitched),
                 linear: !mixed && first.filter == Filter::Linear,
                 passes: if mixed {
                     vec![[true; 2]]

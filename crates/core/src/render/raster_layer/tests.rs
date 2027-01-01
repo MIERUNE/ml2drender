@@ -375,3 +375,23 @@ fn direct_image_matches_scalar_sampling_across_odd_rows() {
         assert_eq!(got.px, expected.px);
     }
 }
+
+#[test]
+fn tilted_sampling_blurs_only_along_the_long_axis() {
+    use super::sampling::{row_shrinks, sample_anisotropic};
+    // Black and white columns, one texel wide.
+    let n = 64;
+    let px = (0..n * n).map(|i| if i % n % 2 == 0 { [0, 0, 0, 255] } else { [255; 4] }).collect();
+    let tex = Texture::from_premultiplied(n, n, px, true);
+    let at = [10.5 / n as f32, 20.5 / n as f32];
+    let sample = |dx: f64, dy: f64| sample_anisotropic(&tex, Filter::Linear, at, [dx / 64., 0.], [0., dy / 64.])[0];
+    assert!(sample(1., 4.) < 0.01, "the columns stay sharp where only the rows are squeezed");
+    assert!((sample(4., 1.) - 0.5).abs() < 0.01, "columns that share a pixel are averaged");
+    // Squeezed both ways it reads a smaller level.
+    assert!((sample(4., 4.) - 0.5).abs() < 0.01);
+
+    let row = |y: f64, step: f64| (0..8).map(|i| [0.3 + i as f64 * step, y]).collect::<Vec<_>>();
+    assert!(!row_shrinks(&row(0.5, 0.009), &row(0.505, 0.009), 100.));
+    assert!(row_shrinks(&row(0.5, 0.01), &row(0.53, 0.01), 100.), "the rows are apart by three texels");
+    assert!(row_shrinks(&row(f64::NAN, 0.01), &row(0.5, 0.01), 100.));
+}
