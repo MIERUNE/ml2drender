@@ -417,6 +417,11 @@ pub(super) fn draw(
                     let cell_m = shadows.map_or(0., |(_, g)| m_per_px * g.scale) as f32;
                     let slope = |n: [f32; 3]| (light.facing(n), 0.5 * cell_m * n[0].hypot(n[1]) / n[2].max(0.1));
                     let plain = (!roof.curved()).then(|| slope(roof.at(middle).1));
+                    // A plane has one color in the sun and one in the shade. Facing away from the sun they are equal.
+                    let lit = plain.map(|(facing, _)| round(light.surface(building.roof, facing, 1., 0.)));
+                    let shadows = shadows.filter(|_| plain.is_none_or(|(facing, _)| facing > 0.));
+                    let shaded =
+                        shadows.and(plain).map(|(facing, _)| round(light.surface(building.roof, facing, 1., 1.)));
                     let corner = |p: Point| {
                         let w = distance(f64::from(roof.at(p).0));
                         let [x, y] = at(p, w);
@@ -445,7 +450,13 @@ pub(super) fn draw(
                                     if let Some(texture) = &pattern {
                                         pack(texture.roof(p, light.pattern_light(facing, 1., shadow)))
                                     } else {
-                                        let [r, g, b] = round(light.surface(building.roof, facing, 1., shadow));
+                                        let known = match shadow {
+                                            0. => lit,
+                                            1. => shaded,
+                                            _ => None,
+                                        };
+                                        let [r, g, b] = known
+                                            .unwrap_or_else(|| round(light.surface(building.roof, facing, 1., shadow)));
                                         [r, g, b, alpha]
                                     }
                                 });
