@@ -7,6 +7,7 @@ import { diffRows, joinRows, type Rows } from './row-runs.ts';
 import { indexedCollections, sameValue } from './snapshot.ts';
 
 type Fields = Record<string, unknown>;
+export type SourceBatches = Map<number, Iterable<unknown[]>>;
 
 /** A source taken out of a snapshot. `overlay` is its index there, or -1 for the base style. */
 export interface DetachedSource {
@@ -128,12 +129,18 @@ function remember(known: KnownSources, scope: string | null, id: string, source:
 /** Describe the sources against those sent before. Call `sent` once the message has been posted. */
 export function encodeSources(
   known: KnownSources, snapshot: Snapshot, detached: readonly DetachedSource[], reuse?: readonly string[],
-): { sources: SentSource[]; batches?: Map<number, unknown[]>; sent: () => void } {
+): { sources: SentSource[]; batches?: SourceBatches; sent: () => void } {
   // Use the position in this submission, since even duplicate IDs must reach validation.
-  let batches: Map<number, unknown[]> | undefined;
+  let batches: SourceBatches | undefined;
+  function batch(index: number, parts: Iterable<unknown[]>) {
+    (batches ??= new Map()).set(index, parts);
+  }
+  function* slices(rows: unknown[]) {
+    for (let i = 0; i < rows.length; i += 1024) yield rows.slice(i, i + 1024);
+  }
   function separate(index: number, rows: unknown[]) {
     if (rows.length < 16384 || typeof MessageChannel === 'undefined') return rows;
-    (batches ??= new Map()).set(index, rows);
+    batch(index, slices(rows));
     return [];
   }
   // A scope can appear twice in a declaration that the worker will reject.
@@ -147,10 +154,12 @@ export function encodeSources(
     const prior = indexedSource(previous);
     if (current) {
       const { data, ...settings } = source;
-      return { overlay, scope, id, source: settings, indexed: transferFeatures(current, prior) };
+      const send = current.size >= 16384 && typeof MessageChannel !== 'undefined'
+        ? (parts: Iterable<unknown[]>) => batch(index, parts) : undefined;
+      return { overlay, scope, id, source: settings, indexed: transferFeatures(current, prior, send) };
     }
-    if (prior) return { overlay, scope, id, source };
-    const before = previous && features(previous);
+    // A FeatureSet's features getter materializes the entire old collection.
+    const before = !prior && previous ? features(previous) : undefined;
     const after = features(source);
     if (!after) return { overlay, scope, id, source };
     if (!before) {
@@ -179,7 +188,10 @@ export function attachSources(
     const previous = known.get(scope)?.get(id);
     let next = source ?? previous!;
     if (indexed) {
-      next = { ...next, data: receiveFeatures(indexed, indexedSource(previous)) };
+      const wire = !batch ? indexed : indexed.kind === 'replace'
+        ? { ...indexed, chunks: batch as typeof indexed.chunks }
+        : { ...indexed, edits: batch as typeof indexed.edits };
+      next = { ...next, data: receiveFeatures(wire, indexedSource(previous)) };
     } else if (rows) next = withFeatures(next, joinRows(features(previous!)!, batch ? { ...rows, added: batch } : rows));
     else if (batch) next = withFeatures(next, batch);
     remember(known, scope, id, next);

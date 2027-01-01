@@ -29,7 +29,7 @@ impl Source {
     // when the edit needs them. The host can satisfy needs() from its tile cache.
     fn include_layer_inputs(&mut self, layer: &style::Layer, queries: bool) -> bool {
         let Some(name) = layer.source_layer() else { return false };
-        if self.all_layers() {
+        if self.all_layers() || !crate::layer_traits::traits(layer.layer_type()).drawn {
             return false;
         }
         let Some(requirements) = self.requirements_mut() else { return false };
