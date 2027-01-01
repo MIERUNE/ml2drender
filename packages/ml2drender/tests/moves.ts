@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { InitOptions, MapSession, MapSnapshot, SnapshotOptions, StyleSpecification } from '../src/index.ts';
 import { capture, planEdits, planMoves } from '../src/snapshot.ts';
-import { serializeStylePatch, StyleSnapshot } from '../src/api.ts';
+import { StyleSnapshot } from '../src/api.ts';
 
 const view = { center: [0, 0] as [number, number], width: 32, height: 32, zoom: 2 };
 
@@ -38,7 +38,7 @@ function checkPlanner() {
     }
     assert.deepEqual(order, next);
     if (moves.length) {
-      log.record(serializeStylePatch(moves, log.revision));
+      log.record(moves);
       const replay = JSON.parse(log.replay!);
       assert.equal(replay.baseRevision, 0);
       assert.equal(replay.revision, log.revision);

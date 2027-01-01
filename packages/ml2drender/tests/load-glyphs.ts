@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import {
   createCache, createMapSession, type GlyphLoader, type GlyphRequest, type InitOptions, MapRenderer, type StyleSpecification,
 } from '../src/index.ts';
+import { ContinuousRenderer } from '../internal/continuous.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 
@@ -554,7 +555,7 @@ for (const byCodePoint of [false, true]) {
 {
   const gate = Promise.withResolvers<void>();
   let invalidated = 0;
-  const r = await MapRenderer.init(styleWithText('ABあ'), {
+  const r = await ContinuousRenderer.init(styleWithText('ABあ'), {
     wasm,
     cache: { ttlMs: 300_000 },
     onInvalidate: () => { invalidated++; },

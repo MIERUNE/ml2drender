@@ -1,4 +1,5 @@
-import { MapRenderer, type InitOptions, type StyleSpecification } from '@ml2drender/wasm';
+import { MapRenderer, type StyleSpecification } from '@ml2drender/wasm';
+import { type ContinuousOptions, ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 import { markers, center } from './trajectory.ts';
 
 export async function scene(
@@ -12,7 +13,7 @@ export async function scene(
   const metadata = new TextEncoder().encode(JSON.stringify({
     square: {x: 0, y: 0, width: 10, height: 10, pixelRatio: 1},
   }));
-  return (options: Partial<InitOptions> = {}) => MapRenderer.init({...style, sprite: 'local://sprite'}, {
+  return (options: ContinuousOptions = {}) => ContinuousRenderer.init({...style, sprite: 'local://sprite'}, {
     wasm, ...options, loadResource: async url => {
       await wait;
       return url.endsWith('.png') ? png : metadata;

@@ -1,6 +1,6 @@
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {MapRenderer} from '../packages/ml2drender/src/index.ts';
+import {ContinuousRenderer} from '../packages/ml2drender/internal/continuous.ts';
 import {trajectory} from '../examples/browser/replay/trajectory.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -28,7 +28,7 @@ for (const name of ['bright', 'basic']) {
   let peak = 0;
   for (let round = 0; round <= 5; round++) {
     now = 0;
-    const r = await MapRenderer.init(style, {wasm, loadResource, cache: {ttlMs: Infinity}, symbolFadeDuration: 180});
+    const r = await ContinuousRenderer.init(style, {wasm, loadResource, cache: {ttlMs: Infinity}, symbolFadeDuration: 180});
     await r.renderView(frames[0].view);
     for (const {phase, view, time} of frames) {
       now = time;

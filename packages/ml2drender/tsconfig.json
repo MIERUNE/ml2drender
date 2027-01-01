@@ -11,5 +11,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["src", "tests/api-types.ts"]
+  "include": ["src", "internal", "tests/api-types.ts"]
 }

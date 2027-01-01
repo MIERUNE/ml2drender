@@ -273,14 +273,20 @@ try {
     dispose(this: object) { live.delete(this); dispose.call(this); },
   });
   const loadResource = async () => points;
-  const edits = [{ type: 'paint' as const, id: 'points', property: 'circle-radius', value: 6 }];
 
   const once = await MapRenderer.init(style, { cache: { ttlMs: 0 }, loadResource });
   await Promise.all([once.renderView(view), once.renderView(view)]);
-  await once.editLayers(edits);
-  await once.renderView(view);
-  await once.setStyle(style);
   assert.equal(count(), 0, 'a TTL of 0 keeps no core');
+
+  // Nor does a session, whether it replaces the style or edits it.
+  const edited = createMapSession({ cache: { ttlMs: 0 }, loadResource });
+  for (const radius of [5, 6]) {
+    const layers = style.layers.map(l => l.id === 'points' ? { ...l, paint: { ...l.paint, 'circle-radius': radius } } as typeof l : l);
+    assert.equal((await edited.submit({ style: { ...style, layers }, view })).status, 'applied');
+    assert.ok(await edited.render());
+  }
+  assert.equal(count(), 0, 'a session with a TTL of 0 keeps no core');
+  edited.dispose();
 
   const kept = await MapRenderer.init(style, { cache: { ttlMs: 20 }, loadResource });
   await kept.renderView(view);
@@ -312,7 +318,7 @@ try {
 }
 
 // Overlapping renders on one renderer fetch concurrently, deduplicate shared URLs, isolate aborts,
-// serialize writes, and keep per-render state independent.
+// and keep per-render state independent.
 {
   const vectorStyle: StyleSpecification = {
     version: 8,
@@ -406,8 +412,7 @@ try {
   assert.equal(signals.get(urlShared2)?.aborted, true, 'aborting the last waiter aborts the shared download');
   abortable.dispose();
 
-  // 3. Writes wait for in-flight concurrent renders and block later renders until applied;
-  //    concurrent renders with distinct globalState do not leak state across each other.
+  // 3. Concurrent renders with distinct globalState do not leak state across each other.
   const stateStyle: StyleSpecification = {
     version: 8,
     state: { bg: { default: '#ffffff' } },
@@ -430,19 +435,16 @@ try {
   const redRender = stateRenderer.renderView(view, { globalState: { bg: '#ff0000' } });
   const blueRender = stateRenderer.renderView(view, { globalState: { bg: '#0000ff' } });
   await startedStateFetch;
-  const editPromise = stateRenderer.editLayers([{ type: 'paint', id: 'bg', property: 'background-color', value: '#00ff00' }]);
-  const greenRender = stateRenderer.renderView(view);
+  const whiteRender = stateRenderer.renderView(view);
   releaseStateFetch();
-  const [redImg, blueImg, greenImg] = await Promise.all([redRender, blueRender, greenRender]);
-  await editPromise;
+  const [redImg, blueImg, whiteImg] = await Promise.all([redRender, blueRender, whiteRender]);
   assert.deepEqual([...redImg.data.subarray(0, 4)], [255, 0, 0, 255]);
   assert.deepEqual([...blueImg.data.subarray(0, 4)], [0, 0, 255, 255]);
-  assert.deepEqual([...greenImg.data.subarray(0, 4)], [0, 255, 0, 255]);
+  assert.deepEqual([...whiteImg.data.subarray(0, 4)], [255, 255, 255, 255]);
   stateRenderer.dispose();
 
   // 4. Native MapSession enables concurrentDraws: submitting a camera pan while a render is
   //    waiting on I/O reuses the existing native renderer and shares the in-flight download.
-  const { createMapSession } = await import('../src/index.ts');
   let sessionFetches = 0;
   let releaseSessionFetch!: () => void;
   let sessionFetchStarted!: () => void;

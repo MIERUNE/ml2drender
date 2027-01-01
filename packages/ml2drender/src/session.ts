@@ -809,9 +809,8 @@ export function createSession(initialize: Initialize, options: SnapshotOptions, 
           backend.setStyle(...prepareStyle(next, backend.sourceFilters, input.overlays?.length ? 'composed' : 'session'));
         }
       } else if (staged) {
-        // init() is lazy. Materialize a fresh core without fetching resources or invoking editLayers('[]').
-        if (backend.prepare) backend.prepare();
-        else backend.editLayers('[]', edits);
+        // init() is lazy. Materialize a fresh core without fetching resources.
+        backend.prepare?.();
       }
       if (images !== (staged ? undefined : previous!.images)) {
         path = 'images';

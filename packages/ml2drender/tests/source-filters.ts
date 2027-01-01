@@ -5,8 +5,9 @@ import type { MapRenderer, InitOptions } from '../src/index.ts';
 import type { MapSession } from '../src/session.ts';
 
 type Options = Pick<InitOptions, 'sourceFilters' | 'cache'>;
+type Filters = Record<string, unknown>;
 interface Entry {
-  init(style: StyleSpecification, options: Options): Promise<Pick<MapRenderer, 'renderView' | 'setStyle' | 'setFilter' | 'projected' | 'dispose'>>;
+  init(style: StyleSpecification, options: Options): Promise<Pick<MapRenderer, 'renderView' | 'projected' | 'dispose'>>;
   createMapSession(options: Options): MapSession;
 }
 
@@ -47,14 +48,25 @@ export async function checkSourceFilters({ init, createMapSession }: Entry): Pro
     const renderer = await init(style, { sourceFilters, cache });
     const at = async (year?: number) => drawn(await renderer.renderView(view, year ? { globalState: { year } } : undefined));
     assert.deepEqual([await at(), await at(1900), await at(1700), await at()], [[0, 1, 2], [0, 3], [0], [0, 1, 2]]);
-    await renderer.setFilter('b', null);
-    assert.deepEqual([await at(), await at(1900)], [[0, 1, 2], [0, 3]]);
-    await renderer.setFilter('a', ['==', 'class', 'b']);
-    await renderer.setFilter('b', false);
-    assert.deepEqual([await at(), await at(1900)], [[2], []]);
-    await renderer.setStyle({ ...style, layers: [style.layers[0]] });
-    assert.deepEqual([await at(), await at(1900)], [[0, 1], [0, 3]]);
     renderer.dispose();
+
+    // A session's edits keep them too.
+    const session = createMapSession({ sourceFilters, cache });
+    const edited = async (filters: Filters, year?: number) => {
+      const layers = style.layers.filter(({ id }) => id in filters).map(layer => ({ ...layer, filter: filters[layer.id] }) as typeof layer);
+      const outcome = await session.submit({ style: { ...style, layers }, view, globalState: year ? { year } : undefined });
+      assert.ok(outcome.status === 'applied', JSON.stringify(outcome));
+      return drawn((await session.render())!.image);
+    };
+    const a = ['==', 'class', 'a'];
+    for (const [filters, now, later] of [
+      [{ a, b: true }, [0, 1, 2], [0, 3]],
+      [{ a: ['==', 'class', 'b'], b: false }, [2], []],
+      [{ a }, [0, 1], [0, 3]],
+    ] as [Filters, number[], number[]][]) {
+      assert.deepEqual([await edited(filters), await edited(filters, 1900)], [now, later]);
+    }
+    session.dispose();
   }
 
   // The data and the style for GL JS are those given.
@@ -74,7 +86,7 @@ export async function checkSourceFilters({ init, createMapSession }: Entry): Pro
   plain.dispose();
   filtered.dispose();
 
-  // A vector style can keep its original JSON until the first edit or export.
+  // A vector style can keep its original JSON until the first export.
   // Neither caller mutations nor the renderer's filter member belong in toStyle.
   const vector: StyleSpecification = {
     version: 8, sources: { s: { type: 'vector', tiles: [tiles('s')] } },
@@ -90,8 +102,7 @@ export async function checkSourceFilters({ init, createMapSession }: Entry): Pro
   assert.deepEqual(first.layers, expected);
   assert.ok(!Object.hasOwn(first, 'ml2drender:source-filters'));
   first.layers.length = 0;
-  await lazy.setFilter('dots', ['has', 'start']);
-  assert.deepEqual(project().layers, [{ ...expected[0], filter: ['has', 'start'] }]);
+  assert.deepEqual(project().layers, expected);
   lazy.dispose();
 
   const session = createMapSession({ sourceFilters });

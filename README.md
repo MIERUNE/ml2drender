@@ -898,14 +898,6 @@ For other changes, such as different layers or sources, create another renderer.
 a [session](#declarative-map-sessions): it accepts a new style at any time, draws while resources load and
 animates changes.
 
-These members of `MapRenderer` are deprecated and will be removed in 2.0:
-
-| Deprecated | Use instead |
-|---|---|
-| `editLayers`, `setPaintProperty`, `setLayoutProperty`, `setFilter`, `setLayerZoomRange` | `globalState`, another renderer, or a session |
-| `setStyle` | Another renderer, or a session |
-| `onInvalidate`, `onError`, `symbolFadeDuration`, `isLoading`, `isFading` | A session, including [projected views](#use-a-projected-crs-in-a-session). |
-
 ### Keep an overlay across base style changes
 
 Give each fragment a stable, nonempty `scope`. The base and every overlay may reuse the

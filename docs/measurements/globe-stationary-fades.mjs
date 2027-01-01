@@ -1,7 +1,7 @@
 // Compare stationary icon fades with an offline GL JS satellite backdrop.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { MapRenderer } from '../../packages/ml2drender/src/index.ts';
+import { ContinuousRenderer } from '../../packages/ml2drender/internal/continuous.ts';
 
 const files = process.argv.slice(2, 4);
 const mode = process.argv[4] ?? 'stationary';
@@ -36,7 +36,7 @@ function median(values) {
 let now = 0;
 performance.now = () => now;
 for (const [width, height, pixelRatio] of [[512, 384, 1], [1062, 420, 2]]) {
-  const renderers = await Promise.all(modules.map(wasm => MapRenderer.init(structuredClone(style), {
+  const renderers = await Promise.all(modules.map(wasm => ContinuousRenderer.init(structuredClone(style), {
     wasm, cache: { ttlMs: Infinity }, symbolFadeDuration: 200, loadResource,
   })));
   const totals = [];

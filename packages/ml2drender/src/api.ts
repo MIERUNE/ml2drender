@@ -227,8 +227,7 @@ export interface RenderOptions {
   signal?: AbortSignal;
 }
 
-/** One atomic layer mutation passed to `MapRenderer.editLayers`.
- * @deprecated See `MapRenderer.editLayers`. */
+/** A change to one layer, part of a session's edit batch. */
 export type LayerEdit =
   | { type: 'paint'; id: string; property: string; value: unknown }
   | { type: 'layout'; id: string; property: string; value: unknown }
@@ -280,7 +279,7 @@ export interface ProjectedRenderer {
    * `getTile`, whose URL templates (`{z}/{x}/{y}` of the CRS's grid) `tiles` gives for each source: vector and
    * GeoJSON sources become vector sources (layers of a GeoJSON source read the layer named after it), raster and
    * image sources raster sources, raster-dem sources terrarium ones, all of 512 px tiles. Layers of other sources
-   * (video) are left out. The style includes successful edits since `init` or the last `setStyle`.
+   * (video) are left out.
    */
   toStyle(options: { tiles: (source: string) => string }): StyleSpecification;
 }
@@ -309,7 +308,7 @@ export interface RenderedImage {
   height: number;
   /** Row-major, 8-bit RGBA pixels. */
   data: Uint8ClampedArray<ArrayBuffer>;
-  /** Whether this frame was drawn with missing resources (progressive mode with `onInvalidate`). */
+  /** Whether this frame was drawn with missing resources (a progressive session). */
   readonly isLoading: boolean;
   /** Whether this frame needs another render to advance symbol or raster fades. */
   readonly isFading: boolean;
@@ -350,7 +349,7 @@ export interface InitOptions {
    * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
    * The last render in each batch releases them, except for glyphs in `cache.shared`.
    * Infinity never expires. Default: 5 minutes.
-   * A Wasm session, or a renderer with onInvalidate, keeps drawing expired tiles, images and source
+   * A Wasm session keeps drawing expired tiles, images and source
    * documents while it downloads them again, then asks for a redraw. Its sprites and glyphs do not expire.
    * With 0, a render also drops each layer bucket once drawn, which lowers its peak memory
    * (e.g. on Cloudflare Workers, whose 128 MB includes WASM memory, which never shrinks).
@@ -358,7 +357,7 @@ export interface InitOptions {
    */
   /**
    * Filters of vector and GeoJSON sources by source ID. A feature must pass both the source filter and the layer filter.
-   * The two are evaluated independently, including after `setStyle` and layer edits.
+   * The two are evaluated independently, including after a session changes the style.
    * To change it between renders, read `global-state` and pass `globalState` (a default can be declared in the
    * style's `state`): this rebuilds the layers of the source, but does not load or decode tiles again.
    *
@@ -532,8 +531,8 @@ export interface StyleMutator {
   setStyle(styleJson: string, snapshot: StyleSnapshot): void;
   /** For `prepareStyle`. */
   readonly sourceFilters?: string;
-  /** Apply a direct edit array or a revisioned session patch atomically. */
-  editLayers(editsJson: string, captured?: readonly StyleEdit[]): void;
+  /** Apply a patch of `serializeStylePatch` atomically. `captured` holds the same edits, which the backend keeps. */
+  editLayers(patchJson: string, captured: readonly StyleEdit[]): void;
   /** Materialize and validate a fresh lazy core without applying an empty edit batch. */
   prepare?(): void;
   /** Apply a session's captured image set atomically and retain it for cache expiry. */
@@ -550,8 +549,6 @@ export interface RenderDriver {
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** A draw waiting on resources does not delay a later draw on the same backend. */
   readonly concurrentDraws?: boolean;
-  /** Direct callers share the native renderer's queue. A session owns its idle backend exclusively. */
-  enqueueWrite?(write: () => void): Promise<void>;
   /** Stop discovering resources for the previous camera until the new revision draws. */
   pauseDiscovery?(): void;
   /** Clear failure backoff for failed background downloads and return whether any can be retried. */
@@ -795,22 +792,18 @@ function nonnegative(value: number, name: string): number {
   return value;
 }
 
-export function serializeLayerEdits(edits: readonly LayerEdit[]): string {
-  return JSON.stringify(normalizeEdits(edits, false));
-}
-
 export function serializeStylePatch(edits: readonly StyleEdit[], baseRevision: number): string {
-  return JSON.stringify({ baseRevision, revision: baseRevision + 1, edits: normalizeEdits(edits, true) });
+  return JSON.stringify({ baseRevision, revision: baseRevision + 1, edits: normalizeEdits(edits) });
 }
 
-function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
+function normalizeEdits(edits: readonly StyleEdit[]) {
   if (!Array.isArray(edits)) throw new TypeError('edits must be an array');
   return edits.map((edit) => {
     if (!edit || typeof edit !== 'object' || Array.isArray(edit)) {
       throw new TypeError('each layer edit must be an object');
     }
     if (edit.type === 'set-state-default' || edit.type === 'remove-state-declaration') {
-      if (!session || typeof edit.key !== 'string' || (edit.type === 'set-state-default' && edit.value === undefined)) {
+      if (typeof edit.key !== 'string' || (edit.type === 'set-state-default' && edit.value === undefined)) {
         throw new TypeError('Invalid state declaration edit');
       }
       return edit;
@@ -818,12 +811,12 @@ function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
     if (typeof edit.id !== 'string' || !edit.id) {
       throw new TypeError('layer edit id must be a non-empty string');
     }
-    if (session && edit.type === 'update-source-data' && edit.diff) {
+    if (edit.type === 'update-source-data' && edit.diff) {
       return { type: 'update-geojson', id: edit.id, ...edit.diff };
     }
-    if (session && (edit.type === 'move-layer' || edit.type === 'update-source-data'
+    if (edit.type === 'move-layer' || edit.type === 'update-source-data'
       || edit.type === 'add-layer' || edit.type === 'remove-layer'
-      || edit.type === 'add-source' || edit.type === 'remove-source')) return edit;
+      || edit.type === 'add-source' || edit.type === 'remove-source') return edit;
     if (edit.type === 'paint' || edit.type === 'layout') {
       if (typeof edit.property !== 'string' || !edit.property) {
         throw new TypeError(`${edit.type} edit property must be a non-empty string`);
@@ -845,27 +838,6 @@ function normalizeEdits(edits: readonly StyleEdit[], session: boolean) {
   });
 }
 
-function applyEditsToStyleSnapshot(style: StyleSpecification, edits: Iterable<LayerEdit>): void {
-  const layers = new Map(style.layers.map(layer => [layer.id, layer]));
-  for (const edit of edits) {
-    const layer = layers.get(edit.id) as Record<string, unknown> | undefined;
-    if (!layer) continue;
-    if (edit.type === 'paint' || edit.type === 'layout') {
-      const bucket = (layer[edit.type] && typeof layer[edit.type] === 'object' ? layer[edit.type] : (layer[edit.type] = {})) as Record<string, unknown>;
-      if (edit.value === null || edit.value === undefined) delete bucket[edit.property];
-      else bucket[edit.property] = structuredClone(edit.value);
-    } else if (edit.type === 'filter') {
-      if (edit.filter === null || edit.filter === undefined) delete layer.filter;
-      else layer.filter = structuredClone(edit.filter);
-    } else if (edit.type === 'zoom-range') {
-      if (edit.min === null || edit.min === undefined) delete layer.minzoom;
-      else layer.minzoom = edit.min;
-      if (edit.max === null || edit.max === undefined) delete layer.maxzoom;
-      else layer.maxzoom = edit.max;
-    }
-  }
-}
-
 // Match LayerEditor: freeze direct references before applying any edits.
 // Only the fields present on the original parent override the child. Paint is local.
 function resolveLayerRefs(layers: LayerSpecification[]): LayerSpecification[] {
@@ -881,7 +853,7 @@ function resolveLayerRefs(layers: LayerSpecification[]): LayerSpecification[] {
     for (const [key, value] of Object.entries(parent)) {
       if (inherited.has(key)) resolved[key] = value;
     }
-    // toStyle edits layout objects in place. A child must own its copy.
+    // Callers of toStyle can edit its layers in place. A child must own its copy.
     return structuredClone(resolved) as LayerSpecification;
   });
 }
@@ -899,7 +871,7 @@ function restoresOriginal(layer: LayerSpecification, edit: LayerEdit): boolean {
   return JSON.stringify(original) === JSON.stringify(value);
 }
 
-/** Keep one successful write per field since setStyle, shared by replay and toStyle(). */
+/** A style with one successful write per field since it was set, for replay on a new core. */
 export class StyleSnapshot {
   #captured: StyleSpecification | string;
   readonly glyphs: string | undefined;
@@ -949,14 +921,9 @@ export class StyleSnapshot {
     this.#captured = captureProjectionStyle(style, json);
   }
 
-  /** Sessions own immutable captures, so a large data update needs no second
-   * JSON parse. For caller-owned direct edits use the submitted JSON. */
-  record(json: string, captured?: readonly StyleEdit[]): readonly StyleEdit[] {
-    if (json === '[]') return [];
-    const patch = captured ? { revision: this.#revision + 1, edits: captured }
-      : JSON.parse(json) as LayerEdit[] | { revision: number; edits: StyleEdit[] };
-    const edits = Array.isArray(patch) ? patch : patch.edits;
-    if (!Array.isArray(patch)) this.#revision = patch.revision;
+  /** Sessions own immutable captures, so a large data update needs no second JSON parse. */
+  record(edits: readonly StyleEdit[]): void {
+    this.#revision++;
     for (const edit of edits) {
       if (edit.type === 'set-state-default' || edit.type === 'remove-state-declaration') {
         const original = this.#base.state;
@@ -1015,13 +982,12 @@ export class StyleSnapshot {
       else this.#edits.set(key, edit);
     }
     this.#replay = undefined;
-    return edits;
   }
 
   /** Serialize lazily. A zero-TTL renderer can reuse the same batch across draws. */
   get replay(): string | undefined {
     if (this.#replay) return this.#replay;
-    if (!this.#revision && !this.#edits.size) return undefined;
+    if (!this.#revision) return undefined;
     const edits: StyleEdit[] = [];
     for (const id of this.#originalSources ?? []) {
       if (this.#addedSources.has(id) || !Object.hasOwn(this.#base.sources, id)) edits.push({ type: 'remove-source', id });
@@ -1034,21 +1000,11 @@ export class StyleSnapshot {
     }
     for (const edit of this.#edits.values()) edits.push(edit);
     // A new handle starts at zero, including after a round trip to the base style.
-    return this.#replay = JSON.stringify(this.#revision ? { baseRevision: 0, revision: this.#revision, edits } : edits);
+    return this.#replay = JSON.stringify({ baseRevision: 0, revision: this.#revision, edits });
   }
 
   toStyle(name: string, tiles: (source: string) => string): StyleSpecification {
-    const result = projectedStyle(this.#base, name, tiles);
-    if (this.#defaults.size) {
-      const state = Object.assign(Object.create(null), result.state);
-      for (const edit of this.#defaults.values()) {
-        if (edit.type === 'remove-state-declaration') delete state[edit.key];
-        else state[edit.key] = { default: structuredClone(edit.value) };
-      }
-      result.state = state;
-    }
-    if (this.#edits.size) applyEditsToStyleSnapshot(result, this.#edits.values());
-    return result;
+    return projectedStyle(this.#base, name, tiles);
   }
 }
 
@@ -1069,55 +1025,6 @@ export abstract class BaseMapRenderer {
    */
   dispose(): void {
     this.#backend.dispose();
-  }
-
-  /**
-   * Replace the style while keeping compatible cached tiles, sprites and glyphs.
-   * Throws without altering the current style if the new style is invalid.
-   * @deprecated Create a renderer per style. To change the style of a map on screen, use `createMapSession`.
-   */
-  async setStyle(style: StyleSpecification): Promise<void> {
-    const [json, snapshot] = prepareStyle(style, this.#backend.sourceFilters);
-    await this.#write(() => this.#backend.setStyle(json, snapshot));
-  }
-
-  /**
-   * Apply a batch of layer edits atomically, reusing cached tiles and unaffected layer buckets.
-   * Throws without altering the current style if any edit is invalid.
-   * @deprecated To draw variants of a style, read `global-state` in it and pass `globalState` to each render, or create another renderer.
-   * To change the style of a map on screen, use `createMapSession`.
-   */
-  async editLayers(edits: readonly LayerEdit[]): Promise<void> {
-    const json = serializeLayerEdits(edits);
-    await this.#write(() => this.#backend.editLayers(json));
-  }
-
-  #write(write: () => void): void | Promise<void> {
-    return this.#backend.enqueueWrite ? this.#backend.enqueueWrite(write) : write();
-  }
-
-  /** Set a layer paint property (`null` restores the default).
-   * @deprecated See {@link editLayers}. */
-  async setPaintProperty(id: string, property: string, value: unknown): Promise<void> {
-    await this.editLayers([{ type: 'paint', id, property, value }]);
-  }
-
-  /** Set a layer layout property (`null` restores the default).
-   * @deprecated See {@link editLayers}. */
-  async setLayoutProperty(id: string, property: string, value: unknown): Promise<void> {
-    await this.editLayers([{ type: 'layout', id, property, value }]);
-  }
-
-  /** Replace a layer filter (`null` removes it).
-   * @deprecated See {@link editLayers}. */
-  async setFilter(id: string, filter: unknown): Promise<void> {
-    await this.editLayers([{ type: 'filter', id, filter }]);
-  }
-
-  /** Set inclusive `min` and exclusive `max` zoom bounds on a layer (`null` removes that bound).
-   * @deprecated See {@link editLayers}. */
-  async setLayerZoomRange(id: string, min: number | null, max: number | null): Promise<void> {
-    await this.editLayers([{ type: 'zoom-range', id, min, max }]);
   }
 
   /** Fetch required resources and return a new RGBA image of a Web Mercator camera. */
