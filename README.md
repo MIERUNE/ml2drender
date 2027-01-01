@@ -115,7 +115,7 @@ await tokyo.render({ bbox: [-10000, -40000, 0, -30000], size: 512 });
 const utm54n = epsg('EPSG:32654').projjson;
 ```
 
-The same catalog is available in [Python](crates/python/README.md) and [Swift](crates/apple/README.md) through `Crs.epsg(6677)`. Rust callers can add the [`ml2d-epsg` workspace crate](crates/epsg) and pass the PROJJSON string returned by `ml2d_epsg::epsg(6677)` to `Projection::parse`. The WASM binary has no catalog dependency.
+The same catalog is available in [Python](crates/python/README.md) and [Swift](crates/apple/README.md) through `Crs.epsg(6677)`. Rust callers can add the [`ml2d-epsg` workspace crate](https://github.com/MIERUNE/ml2drender/tree/main/crates/epsg) and pass the PROJJSON string returned by `ml2d_epsg::epsg(6677)` to `Projection::parse`. The WASM binary has no catalog dependency.
 
 You can also supply your own PROJJSON. For cameras or tiles, add the tile grid used by your map.
 
