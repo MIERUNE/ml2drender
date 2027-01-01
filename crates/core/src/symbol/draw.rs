@@ -289,9 +289,9 @@ pub fn draw_symbol_layer(
     }
     let res = Resolved::for_view(layer, ctx, &first.tile);
     let draws = |alignment: &str| upright.is_none_or(|standing| standing == (alignment != "map"));
-    let show_icon = has_icon && draws(&res.icon_pitch_alignment) && pass_shows(layer, ctx, &first.tile, false);
+    let show_icon = has_icon && draws(res.icon_pitch_alignment) && pass_shows(layer, ctx, &first.tile, false);
     let show_text =
-        (has_text || has_fallback) && draws(&res.text_pitch_alignment) && pass_shows(layer, ctx, &first.tile, true);
+        (has_text || has_fallback) && draws(res.text_pitch_alignment) && pass_shows(layer, ctx, &first.tile, true);
     if !show_icon && !show_text && !has_cells {
         return;
     }
