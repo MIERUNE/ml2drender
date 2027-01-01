@@ -105,7 +105,7 @@ Without a value in `globalState` or in the style's `state`, the comparison fails
 
 ### Images in a projected CRS
 
-The optional [`@ml2drender/epsg` workspace package](packages/ml2drender-epsg/README.md) supplies offline PROJJSON definitions to both JS renderers. Use `epsgCodes.includes(code)` to check availability. The renderer uses the supplied ellipsoid without changing datums.
+The private [`@ml2drender/epsg` workspace package](packages/ml2drender-epsg/README.md) supplies offline PROJJSON definitions to both JS renderers. Use `epsgCodes.includes(code)` to check availability. The renderer uses the supplied ellipsoid without changing datums.
 
 ```ts
 import { epsg, epsgCodes } from '@ml2drender/epsg';
@@ -1297,6 +1297,9 @@ The default WASM benchmark includes the six GL JS real-world maps. Run just
 these cases with `pnpm bench base=../base head=. --filter real-world --paired --thread-cpu`.
 The default view benchmark retains styles, sprites and glyphs and reloads tiles.
 It uses the same glyph substitutions as the other street benchmarks.
+The default build draws no buildings, so their cases are skipped unless every
+variant also names a module built with `--features cpu-extrusion`:
+`<name>=<dir>:<wasm>:<extrusion wasm>` (an empty `<wasm>` means the default path).
 
 `node scripts/compare-wasm.ts before.wasm after.wasm` compares RGBA between
 two builds. It replays untimed camera and state updates on one renderer per

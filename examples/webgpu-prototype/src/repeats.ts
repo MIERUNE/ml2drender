@@ -69,7 +69,7 @@ fn shade(image: vec4f, tint: vec4f, v: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
 
 const HIDDEN = 'vec4f(0, 0, 0, 1)';
 
-export const fillPattern = (view: string) => `${view}
+export const fillPattern = (view: string, projected = false) => `${view}
 @group(1) @binding(2) var<storage, read> imageClasses: array<u32>;
 @group(1) @binding(3) var<storage, read> images: array<vec4f>;
 fn pickImage(slot: u32) -> u32 {
@@ -85,14 +85,14 @@ struct Out {
   @location(1) @interpolate(flat) tint: vec4f,
   @location(2) v: vec2f,
 }
-@vertex fn vertex(@location(0) p: vec2f, @location(1) flags: u32) -> Out {
+@vertex fn vertex(@location(0) p: vec2f, @location(1) flags: u32${projected ? ", @location(2) uv: vec2f" : ""}) -> Out {
   let slot = flags & 0x3fffffff;
   let image = images[pickImage(slot)];
   let tint = color0(slot);
   if (image.y == 0 || (image.z > 0 && image.w == 0) || (image.z < 0 && tint.a == 0)) {
     return Out(${HIDDEN}, vec4f(), vec4f(), vec2f());
   }
-  return Out(project(p), image, tint, repeats(image, p));
+  return Out(project(p), image, tint, ${projected ? 'uv' : 'repeats(image, p)'});
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   let dx = dpdx(in.v);
@@ -102,7 +102,7 @@ struct Out {
 }`;
 
 /** The outline of a fill with a pattern, or with a color of its own if `along` is negative. `edges` finds its pixels. */
-export const outlinePattern = (edges: string) => `${edges}
+export const outlinePattern = (edges: string, projected = false) => `${edges}
 @group(1) @binding(3) var<storage, read> imageClasses: array<u32>;
 @group(1) @binding(4) var<storage, read> images: array<vec4f>;
 fn pickImage(slot: u32) -> u32 {
@@ -124,7 +124,9 @@ struct Out {
   let slot = edge.slot & 0x3fffffff;
   let image = images[pickImage(slot)];
   if (!edge.shows || image.y == 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec4f()); }
-  let v = vec4f(repeats(image, corner(i / 6)), repeats(image, corner(i / 6 + 1)));
+  ${projected ? `let k = i / 6 * 5 + 3;
+  let v = bitcast<vec4f>(vec4u(vertices[k], vertices[k+1], vertices[k+5], vertices[k+6]));`
+    : 'let v = vec4f(repeats(image, corner(i / 6)), repeats(image, corner(i / 6 + 1)));'}
   return Out(edge.position, color0(slot), edge.ends, image, v);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
@@ -149,16 +151,22 @@ struct Out { @builtin(position) position: vec4f, @location(0) v: vec2f }
     return Out(project(p), repeats(view.color, vec2f(p.x, clamp(p.y, 0, 8192))));
   }
   let p = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 8192;
+  if (view.along < 0) {
+    let xy = p * view.size / 8192;
+    let rotated = vec2f(dot(view.offset.xy, xy), dot(vec2f(-view.offset.y, view.offset.x), xy));
+    let uv = (view.offset.zw - rotated * view.along) * abs(view.color.z) / sizeOf(view.color);
+    return Out(vec4f(place(p), 0, 1), uv);
+  }
   return Out(vec4f(place(p), 0, 1), repeats(view.color, p));
 }
-@fragment fn fragment(in: Out) -> @location(0) vec4f { return cell(view.color, in.v) * view.color.w; }`;
+@fragment fn fragment(in: Out) -> @location(0) vec4f { if (foreign(in.position)) { discard; } return cell(view.color, in.v) * view.color.w; }`;
 
 /** A square of ground with one color. */
 export const world = (view: string) => `${view}
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   return vec4f(place(vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 8192), 0, 1);
 }
-@fragment fn fragment() -> @location(0) vec4f { return view.color; }`;
+@fragment fn fragment(@builtin(position) p: vec4f) -> @location(0) vec4f { if (foreign(p)) { discard; } return view.color; }`;
 
 /**
  * Lines whose color or coverage varies along them. For `view.dash`: CSS pixels at the integer zoom for each tile unit,
@@ -226,6 +234,7 @@ struct Out {
     if (dash.y < 0 && soft <= 0.5) { dash.y = 0; }
     x = along * repeats - longer * stroke.w * view.dash.y * repeats;
   }`}
+  if (view.dash.y < 0) { x = along; }
   return Out(moved(p, shift), color, vec4f(stroke.xyz, soft), vec4f(side, x, progress), dash.xy, row);
 }
 fn distanceIn(at: u32, x: f32, y: u32) -> f32 {

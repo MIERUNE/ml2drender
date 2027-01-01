@@ -33,9 +33,31 @@ pub const EXTENT: f64 = 8192.0;
 pub const CLIP_START: &str = "geojsonvt_clip_start";
 pub const CLIP_END: &str = "geojsonvt_clip_end";
 
+/// Units for the optional third coordinate of a GeoJSON line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HeightMode {
+    #[default]
+    None,
+    Ground,
+    Absolute,
+}
+
+impl HeightMode {
+    pub(crate) fn read(source: &J) -> Self {
+        match source.get("heightMode").and_then(J::as_str) {
+            Some("ground") => Self::Ground,
+            Some("absolute") => Self::Absolute,
+            _ => Self::None,
+        }
+    }
+}
+
 /// A line or ring: `[x, y, importance]` in unit mercator space, plus metrics.
+/// Elevated lines retain all their vertices, including vertical bends that
+/// would disappear under 2D simplification. Their third slot holds meters.
 #[derive(Debug, Clone)]
 struct Slice {
+    elevated: bool,
     points: Vec<[f64; 3]>,
     /// Length (lines) or absolute area (rings) in unit space.
     size: f64,
@@ -77,6 +99,7 @@ pub struct Options {
     // A layer-keyed override applies only when the property exists.
     pub layer_promote_id: Option<String>,
     pub line_metrics: bool,
+    pub(crate) height_mode: HeightMode,
     /// `cluster: true`: point clustering instead of tiling.
     pub cluster: Option<crate::supercluster::Options>,
     /// True for the built-in `identity` projection (`[-90..90]×[-90..90]`, no wrapping).
@@ -252,7 +275,9 @@ pub(crate) fn valid_update(data: &J) -> bool {
     }
 }
 
-fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, identity: bool) -> Option<Slice> {
+fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, options: &Options) -> Option<Slice> {
+    let identity = options.identity;
+    let elevated = options.height_mode != HeightMode::None;
     let ring = ring.as_array()?;
     let mut points = Vec::with_capacity(ring.len());
     let mut size = 0.0;
@@ -264,7 +289,8 @@ fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, identity: bool) -
         } else {
             (project_x(lng), project_y(lat))
         };
-        points.push([x, y, 0.0]);
+        let height = if elevated { p.get(2).and_then(J::as_f64).unwrap_or(0.) } else { 0. };
+        points.push([x, y, height]);
         if j > 0 {
             size += if is_polygon { (x0 * y - x * y0) / 2.0 } else { ((x - x0).powi(2) + (y - y0).powi(2)).sqrt() };
         }
@@ -274,13 +300,15 @@ fn convert_line(ring: &J, sq_tolerance: f64, is_polygon: bool, identity: bool) -
     if points.is_empty() {
         return None;
     }
-    let last = points.len() - 1;
-    points[0][2] = 1.0;
-    if sq_tolerance > 0.0 && last > 1 {
-        simplify(&mut points, 0, last, sq_tolerance);
+    if !elevated {
+        let last = points.len() - 1;
+        points[0][2] = 1.0;
+        if sq_tolerance > 0.0 && last > 1 {
+            simplify(&mut points, 0, last, sq_tolerance);
+        }
+        points[last][2] = 1.0;
     }
-    points[last][2] = 1.0;
-    Some(Slice { points, size: size.abs(), start: 0.0, end: size.abs() })
+    Some(Slice { elevated, points, size: size.abs(), start: 0.0, end: size.abs() })
 }
 
 impl GeoJsonIndex {
@@ -396,6 +424,11 @@ impl GeoJsonIndex {
             hidden: None,
             edits: None,
         }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn height_mode(&self) -> HeightMode {
+        self.options.height_mode
     }
 
     pub fn maxzoom(&self) -> u8 {
@@ -626,6 +659,14 @@ impl TileClip {
                         s: &Slice,
                         is_polygon: bool,
                         is_outer: bool| {
+            if s.elevated {
+                if is_polygon && needs_rewind(&s.points, is_outer) {
+                    out.push(s.points.iter().rev().map(tp));
+                } else {
+                    out.push(s.points.iter().map(tp));
+                }
+                return;
+            }
             if tolerance > 0.0 && s.size < if is_polygon { sq } else { tolerance } {
                 return;
             }
@@ -667,6 +708,10 @@ impl TileClip {
                     if g.is_empty() {
                         continue;
                     }
+                    #[cfg(feature = "gpu-prototype")]
+                    if l.elevated {
+                        g.z = l.points.iter().map(|p| p[2] as f32).collect();
+                    }
                     g.line_length = l.size * self.z2 * EXTENT;
                     let mut props = (*f.props).clone();
                     // At zero tolerance a repeated point can survive simplification.
@@ -687,7 +732,16 @@ impl TileClip {
                 for l in lines {
                     add_line(&mut g, scratch, l, false, false);
                 }
-                (GeomType::LineString, Geometry::Ready(g.finish()))
+                let g = g.finish();
+                #[cfg(feature = "gpu-prototype")]
+                let g = if lines.first().is_some_and(|l| l.elevated) {
+                    let mut g = g;
+                    g.z = lines.iter().flat_map(|l| l.points.iter().map(|p| p[2] as f32)).collect();
+                    g
+                } else {
+                    g
+                };
+                (GeomType::LineString, Geometry::Ready(g))
             }
             Geom::Polygons(polys) => {
                 let mut g = crate::mvt::PathBuilder::default();
@@ -696,7 +750,27 @@ impl TileClip {
                         add_line(&mut g, scratch, r, true, i == 0);
                     }
                 }
-                (GeomType::Polygon, Geometry::Ready(g.finish()))
+                let g = g.finish();
+                #[cfg(feature = "gpu-prototype")]
+                let g = if polys.iter().flatten().next().is_some_and(|r| r.elevated) {
+                    let mut g = g;
+                    let mut heights = Vec::new();
+                    for poly in polys {
+                        for (i, r) in poly.iter().enumerate() {
+                            let mut z = r.points.iter().map(|p| p[2] as f32);
+                            if needs_rewind(&r.points, i == 0) {
+                                heights.extend(z.rev());
+                            } else {
+                                heights.extend(&mut z);
+                            }
+                        }
+                    }
+                    g.z = heights.into_boxed_slice();
+                    g
+                } else {
+                    g
+                };
+                (GeomType::Polygon, Geometry::Ready(g))
             }
         };
         if matches!(&geometry, Geometry::Ready(paths) if paths.is_empty()) {
@@ -800,11 +874,7 @@ impl GeometryRef<'_> {
             })
         };
         let lines = |ls: &J, poly: bool| -> Vec<Slice> {
-            ls.as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|l| convert_line(l, sq_tolerance, poly, o.identity))
-                .collect()
+            ls.as_array().into_iter().flatten().filter_map(|l| convert_line(l, sq_tolerance, poly, o)).collect()
         };
         let geom = match self.kind {
             Some("Point") => match point(coords) {
@@ -812,9 +882,7 @@ impl GeometryRef<'_> {
                 None => Geom::Points(Vec::new()),
             },
             Some("MultiPoint") => Geom::Points(coords.as_array().into_iter().flatten().filter_map(point).collect()),
-            Some("LineString") => {
-                Geom::Lines(convert_line(coords, sq_tolerance, false, o.identity).into_iter().collect())
-            }
+            Some("LineString") => Geom::Lines(convert_line(coords, sq_tolerance, false, o).into_iter().collect()),
             Some("MultiLineString") if o.line_metrics => {
                 for l in lines(coords, false) {
                     emit(Geom::Lines(vec![l]));
@@ -946,18 +1014,19 @@ fn clip(f: &GFeature, start: f64, end: f64, axis: Axis, track_metrics: bool) -> 
 }
 
 fn clip_line(g: &Slice, out: &mut Vec<Slice>, start: f64, end: f64, axis: Axis, is_polygon: bool, track_metrics: bool) {
-    let new_slice = || Slice { points: vec![], size: g.size, start: g.start, end: g.end };
+    let new_slice = || Slice { elevated: g.elevated, points: vec![], size: g.size, start: g.start, end: g.end };
     let mut slice = new_slice();
     let pts = &g.points;
     let ax_of = |p: &[f64; 3]| if axis == Axis::X { p[0] } else { p[1] };
     let intersect = |s: &mut Slice, p: &[f64; 3], q: &[f64; 3], v: f64| -> f64 {
+        let z = |t: f64| if g.elevated { p[2] + (q[2] - p[2]) * t } else { 1. };
         if axis == Axis::X {
             let t = (v - p[0]) / (q[0] - p[0]);
-            s.points.push([v, p[1] + (q[1] - p[1]) * t, 1.0]);
+            s.points.push([v, p[1] + (q[1] - p[1]) * t, z(t)]);
             t
         } else {
             let t = (v - p[1]) / (q[1] - p[1]);
-            s.points.push([p[0] + (q[0] - p[0]) * t, v, 1.0]);
+            s.points.push([p[0] + (q[0] - p[0]) * t, v, z(t)]);
             t
         }
     };

@@ -80,6 +80,7 @@ for (const name of ['raster', 'image', 'image in perspective', 'hillshade', 'col
     else same(state, far <= 2 ? 300 : 40);
     assert.equal(state.skipped, '[]');
     assert.ok(state.shown > 500, 'the layer shows');
+    if (state.changed !== undefined) assert.ok(state.changed > 500, `${state.name} changed only ${state.changed} pixels`);
     if (state.name === 'again') assert.equal(state.uploaded, 0);
   }
 });
@@ -173,6 +174,7 @@ for (const [name, layout, paint] of [
     t.diagnostic(JSON.stringify(state));
     same(state);
     assert.ok(state.labels > 2000, 'the labels show');
+    if (state.changed !== undefined) assert.ok(state.changed > 100, `${state.name} changed only ${state.changed} pixels`);
   }
 });
 
@@ -457,6 +459,31 @@ test('a tilted flat map agrees with the CPU up to its far edge', async t => {
     for (const { images, ...state } of await run('globe', name, false, 'mercator', 50)) {
       t.diagnostic(JSON.stringify({ layer: name, ...state }));
       if (state.name === 'again') assert.equal(state.uploaded, 0);
+      assert.equal(state.skipped, '[]');
+      assert.equal(state.wrong, 0);
+      assert.ok(state.lost < 1500 && state.missed < 1500, `${state.lost} and ${state.missed} pixels differ`);
+    }
+  }
+});
+
+test('a globe that turns into a flat map shows every layer at any turn of the longitude', async t => {
+  for (const name of ['turnedFill', 'turnedRaster', 'turnedHills'] as const) for (const pitch of [0, 45]) {
+    for (const { images, ...state } of await run('globe', name, false, 'globe', pitch)) {
+      if (!state.name.includes('center')) continue;
+      t.diagnostic(JSON.stringify({ layer: name, pitch, ...state }));
+      assert.equal(state.skipped, '[]');
+      assert.equal(state.wrong, 0);
+      assert.ok(state.shown > 10000, 'the layer shows');
+      assert.ok(state.lost < 1500 && state.missed < 1500, `${state.lost} and ${state.missed} pixels differ`);
+    }
+  }
+});
+
+test('a tilted flat map shows the worlds near and far', async t => {
+  for (const name of ['worlds', 'worldsRaster', 'worldsHeatmap'] as const) {
+    for (const { images, ...state } of await run('globe', name, false, 'mercator', 60)) {
+      if (!state.name.includes('bearing')) continue;
+      t.diagnostic(JSON.stringify({ layer: name, ...state }));
       assert.equal(state.skipped, '[]');
       assert.equal(state.wrong, 0);
       assert.ok(state.lost < 1500 && state.missed < 1500, `${state.lost} and ${state.missed} pixels differ`);
@@ -802,3 +829,32 @@ for (const layers of ['line', 'both'] as const) test(`stages of a change of line
 });
 
 test('no errors were reported', () => assert.deepEqual(errors, []));
+
+test('projected layers sample imagery and elevation across the globe transition and back to Mercator', async t => {
+  const frames = await run('projectedPictures');
+  for (const f of frames) t.diagnostic(JSON.stringify(f));
+  for (const f of frames) {
+    assert.deepEqual(f.skipped, []);
+    assert.ok(f.hits);
+    assert.ok(f.shown > 5000);
+    assert.ok(f.far < 40);
+  }
+});
+
+test('projected layers keep their widths, label placement and hits across camera changes', async t => {
+  const results = await run('projectedLayers');
+  for (const frame of results) t.diagnostic(JSON.stringify(frame));
+  for (const f of results) {
+    assert.deepEqual(f.skipped, []);
+    const scale = f.stage === 'rotated' ? 4 : 1;
+    assert.equal(f.length, 384 * 192 * 4 * scale);
+    // Globe cells approximate curved edges. Require the same accuracy again
+    // after leaving the explicit CRS, and keep the tighter planar budget.
+    if (f.stage === 'globe' || f.stage === 'return') {
+      assert.ok(f.far < 40 && f.changed < 0.005 * f.length / 4);
+    } else assert.ok(f.changed < 40 * scale);
+    assert.ok(f.circle > 240 * scale && f.circle < 330 * scale);
+    assert.ok(f.road > 400 && f.fill > 1000 && f.text > 10);
+    for (const [cpu, gpu] of f.hits) assert.deepEqual(gpu, cpu);
+  }
+});

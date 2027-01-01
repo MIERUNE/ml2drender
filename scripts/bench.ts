@@ -5,9 +5,11 @@
 // (CI uses base=… pr=.). Exits 1 if the last variant
 // is slower than the one before it by > threshold.
 //
-// Usage: pnpm bench <name>=<checkout>[:<wasm>] ... [--samples 15] [--threshold 0.1] [--png <dir>]
+// Usage: pnpm bench <name>=<checkout>[:<wasm>[:<extrusion wasm>]] ... [--samples 15] [--threshold 0.1] [--png <dir>]
 //   TypeScript checkouts need `pnpm install`. For WASM checkouts, <wasm> (relative to the current directory)
 //   defaults to <checkout>/target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm (`pnpm build:wasm` there).
+//   That build draws no buildings. Their cases need a second module of every variant, built with
+//   `--features cpu-extrusion`, and are skipped without it: base=../base::base-extrusion.wasm head=.::head-extrusion.wasm
 // Example, working tree vs main: git worktree add ../main main && (cd ../main && pnpm install) && pnpm bench main=../main head=.
 // Fresh resources per draw and a warm shared instance: --zero-ttl
 // Long runs, including initialization once per series: pnpm bench main=../main head=. --tiles 1024 --samples 3
@@ -78,11 +80,12 @@ if (tileGrids && (tileCount || omt || tokyoMvt)) throw new Error('--tile-grids u
 if (tokyoMvt && (omt || tileCount)) throw new Error('--tokyo-mvt requires view benchmarks without --omt');
 const variants = args.map((arg) => {
   const [name, spec] = arg.split('=');
-  const [dir, wasm] = spec.split(':');
+  const [dir, wasm, extrusion] = spec.split(':');
   const ts = existsSync(join(dir, 'packages/ml2drender/src/core/renderer.ts'));
-  return {name, dir: resolve(dir), wasm: ts ? undefined : resolve(wasm ?? join(dir, 'target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm'))};
+  return {name, dir: resolve(dir), wasm: ts ? undefined : resolve(wasm || join(dir, 'target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm')),
+    extrusion: !ts && extrusion ? resolve(extrusion) : undefined};
 });
-if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>] head=<checkout>[:<wasm>] [--samples N] [--retry-samples N] [--tiles N | --tile-grids] [--threshold R] [--memory-threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl] [--omt dir | --tokyo-mvt file]');
+if (variants.length < 2) throw new Error('usage: node scripts/bench.ts base=<checkout>[:<wasm>[:<extrusion wasm>]] head=<checkout>[:<wasm>[:<extrusion wasm>]] [--samples N] [--retry-samples N] [--tiles N | --tile-grids] [--threshold R] [--memory-threshold R] [--png dir] [--filter regex] [--paired] [--pixels] [--thread-cpu] [--zero-ttl] [--omt dir | --tokyo-mvt file]');
 
 interface View {center: [number, number]; zoom: number; bearing?: number; width: number; height: number; pixelRatio?: number; margin?: number}
 interface Tile {z: number; x: number; y: number; tileSize: number; pixelRatio?: number; margin?: number}
@@ -501,11 +504,12 @@ globalThis.fetch = async (input: RequestInfo | URL) => {
 // type check: its node_modules may be absent).
 const tsc = join(root, 'packages/ml2drender/node_modules/.bin/tsc');
 const loaded = await Promise.all(variants.map(async (v) => {
-  if (!v.wasm) return {...v, api: (await import(pathToFileURL(join(v.dir, 'packages/ml2drender/src/index.ts')).href)) as Api, module: undefined};
+  if (!v.wasm) return {...v, api: (await import(pathToFileURL(join(v.dir, 'packages/ml2drender/src/index.ts')).href)) as Api, module: undefined, extrusionModule: undefined};
   const out = mkdtempSync(join(tmpdir(), 'ml2drender-bench-'));
   execFileSync(tsc, ['--noCheck', '--skipLibCheck', '--rewriteRelativeImportExtensions', '--target', 'es2024', '--module', 'esnext', '--outDir', out, join(v.dir, 'packages/ml2drender/src/index.ts')]);
   const api: Api = await import(pathToFileURL(join(out, 'index.js')).href);
-  return {...v, api, module: await WebAssembly.compile(readFileSync(v.wasm))};
+  return {...v, api, module: await WebAssembly.compile(readFileSync(v.wasm)),
+    extrusionModule: v.extrusion ? await WebAssembly.compile(readFileSync(v.extrusion)) : undefined};
 }));
 
 // Interquartile range relative to the median: how noisy a measurement was.
@@ -547,7 +551,13 @@ for (const c of selected) {
     rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable)${' |'.repeat(against.length + 2)}`);
     continue;
   }
-  const runs = loaded.map((v) => ({v, renderer: undefined as Renderer | undefined, times: [] as number[], elapsed: 0, first: [] as number[], peak: 0, peakTile: '-', hash: '',
+  // A default build skips buildings without an error, which would time an empty map.
+  const extrusion = c.style.startsWith('buildings');
+  if (extrusion && loaded.some((v) => v.module && !v.extrusionModule)) {
+    rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (needs modules with cpu-extrusion)${' |'.repeat(against.length + 2)}`);
+    continue;
+  }
+  const runs = loaded.map((v) => ({v, module: extrusion ? v.extrusionModule : v.module, renderer: undefined as Renderer | undefined, times: [] as number[], elapsed: 0, first: [] as number[], peak: 0, peakTile: '-', hash: '',
     changed: 0, maxRgba: 0, maxPremul: 0}));
   // Series in the default run take longer per sample: fewer samples and one warmup.
   const caseSamples = c.series && !seriesOnly ? Math.min(samples, 9) : samples;
@@ -574,7 +584,7 @@ for (const c of selected) {
         const init = now();
         const cache = warm ? {ttlMs: Infinity, tiles: c.keepParent ? 'parent' : 'none'}
           : c.fresh ? {ttlMs: 0, shared: run.v.api.createCache?.()} : {ttlMs: zeroTtl ? 0 : Infinity};
-        const renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache});
+        const renderer = await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.module, cache});
         const elapsed = now() - init;
         run.renderer = renderer;
         if (warm) await draw(renderer, c.view!, c.crs);
@@ -592,7 +602,7 @@ for (const c of selected) {
             if (!trial.renderer.renderTile) throw new Error('--tiles requires renderTile');
             const start = now();
             if (c.fresh) {
-              trial.renderer = trial.run.renderer = await trial.run.v.api.MapRenderer.init(styles[c.style], {wasm: trial.run.v.module, cache: trial.cache});
+              trial.renderer = trial.run.renderer = await trial.run.v.api.MapRenderer.init(styles[c.style], {wasm: trial.run.module, cache: trial.cache});
             }
             const image = await trial.renderer.renderTile!(xyz);
             trial.elapsed += now() - start;
@@ -628,7 +638,7 @@ for (const c of selected) {
         const views = inPlace ? Array<View[]>(repeats).fill(once).flat() : once;
         run.elapsed = 0;
         for (let pass = 0; pass < (inPlace ? 1 : repeats); pass++) {
-          const target = pass ? await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.v.module, cache}) : renderer;
+          const target = pass ? await run.v.api.MapRenderer.init(styles[c.style], {wasm: run.module, cache}) : renderer;
           if (c.then) {
             const initial = await draw(target, c.view, c.crs);
             hash?.update(initial.data);
@@ -638,6 +648,10 @@ for (const c of selected) {
             const image = await draw(target, view, c.crs);
             if (hash && ['japanese', 'akihabara', 'lineLabels', 'labels', 'uniqueLabels'].includes(c.style) && !image.data.some(Boolean)) {
               throw new Error('Empty label image in ' + c.name);
+            }
+            if (hash && extrusion) {
+              const colors = new Uint32Array(image.data.buffer, image.data.byteOffset, image.data.byteLength / 4);
+              if (colors.every((color) => color === colors[0])) throw new Error('No buildings in ' + c.name);
             }
             hash?.update(image.data);
           }

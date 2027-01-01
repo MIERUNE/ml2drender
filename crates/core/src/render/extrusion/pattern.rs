@@ -36,9 +36,12 @@ impl<'a> Pattern<'a> {
     // Undo the roof projection before calling this. Subtract the layer translation
     // too, so the pattern moves with the building.
     pub(super) fn roof(&self, p: Point, light: [f32; 3]) -> [f32; 4] {
-        let world = self.transform.screen_to_world(p);
-        let tile = [0, 1].map(|k| (world[k] - self.origin[k]) * self.units);
-        self.sample(self.grid.pos(self.size, tile, p), light)
+        let uv = self.grid.screen_pos(self.size, p).unwrap_or_else(|| {
+            let world = self.transform.screen_to_world(p);
+            let tile = [0, 1].map(|k| (world[k] - self.origin[k]) * self.units);
+            self.grid.pattern_pos(self.size, tile)
+        });
+        self.sample(uv, light)
     }
 
     pub(super) fn wall(&self, along: f64, height: f64, light: [f32; 3]) -> [f32; 4] {

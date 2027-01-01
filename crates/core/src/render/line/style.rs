@@ -310,6 +310,21 @@ impl<'a> LineStyle<'a> {
         })
     }
 
+    /// Thin strokes in flat Mercator use the distances of the tessellated line, in tile units.
+    pub(super) fn flat_dash<'d>(
+        &self,
+        texture: &'d super::Dash,
+        width: f64,
+        tile: &RenderTile,
+    ) -> Option<line_segment::DashPaint<'d>> {
+        let gamma = (1.0 / self.dpr / texture.length) as f32;
+        (!texture.is_solid(gamma, width as f32)).then(|| line_segment::DashPaint {
+            texture,
+            gamma: gamma / width as f32,
+            scale: dash_along_scale(self.ctx.transform.zoom, tile) / texture.length / width,
+        })
+    }
+
     /// The painter of a stroke thin enough to draw from its centre line.
     pub(super) fn thin_painter(
         &self,

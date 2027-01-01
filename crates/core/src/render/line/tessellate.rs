@@ -519,6 +519,77 @@ impl Builder {
     }
 }
 
+/// Call `emit` with the points of a path and the distances that `Builder::add_line` gives its
+/// vertices there, without building the strip. Consecutive calls can repeat a point where the
+/// distance restarts.
+pub(super) fn walk_distances(vertices: &[P], is_polygon: bool, overscaling: f64, mut emit: impl FnMut(P, f64)) {
+    let Some(range) = trim_path(vertices, is_polygon) else { return };
+    let vertices = &vertices[range];
+    let len = vertices.len();
+    let corner = sharp_corner_offset(overscaling);
+    let mut distance = 0.0;
+    let mut visit = |step: f64, p: P| {
+        distance += step;
+        // Stored as an integer of half the distance.
+        emit(p, ((distance * 0.5) as i64 as f64) * 2.0);
+        if distance > MAX_LINE_DISTANCE / 2.0 {
+            distance = 0.0;
+            emit(p, 0.0);
+        }
+    };
+    // A segment and its length.
+    let segment = |a: P, b: P| (sub(b, a), dist(a, b));
+    let is_sharp = |(a, a_len): (P, f64), (b, b_len): (P, f64)| {
+        // Most corners turn by less than 60 degrees, which needs no unit vectors.
+        if a[0] * b[0] + a[1] * b[1] > 0.5 * a_len * b_len {
+            return false;
+        }
+        let (a, b) = (perp(unit(a)), perp(unit(b)));
+        let mut join = add(a, b);
+        if join != [0.0, 0.0] {
+            join = unit(join);
+        }
+        join[0] * b[0] + join[1] * b[1] < COS_HALF_SHARP_CORNER
+    };
+    // The segment before the current point, and where its undrawn part starts: at its first point or
+    // at an extra one near a sharp corner.
+    let mut before = is_polygon.then(|| segment(vertices[len - 2], vertices[0]));
+    let mut from = is_polygon.then(|| (vertices[len - 2], before.unwrap().1));
+    for (i, &cur) in vertices.iter().enumerate() {
+        let next = if i < len - 1 { Some(vertices[i + 1]) } else { is_polygon.then(|| vertices[1]) };
+        if next == Some(cur) {
+            continue;
+        }
+        let after = next.map(|next| segment(cur, next));
+        let sharp = before.zip(after).is_some_and(|(a, b)| is_sharp(a, b));
+        // The extra point on the way to a point at a distance of `l`.
+        let near = |end: P, l: f64| {
+            (sharp && l > 2.0 * corner).then(|| {
+                let d = mult(sub(end, cur), corner / l);
+                [cur[0] + d[0].round(), cur[1] + d[1].round()]
+            })
+        };
+        if let Some((start, rest)) = from {
+            let extra = if i > 0 { near(start, rest) } else { None };
+            if let Some(p) = extra {
+                visit(dist(start, p), p);
+            }
+            visit(extra.map_or(rest, |p| dist(p, cur)), cur);
+        } else {
+            visit(0.0, cur);
+        }
+        let Some((next, after)) = next.zip(after) else { break };
+        before = Some(after);
+        from = Some((cur, after.1));
+        if i < len - 1
+            && let Some(p) = near(next, after.1)
+        {
+            visit(dist(cur, p), p);
+            from = Some((p, dist(p, next)));
+        }
+    }
+}
+
 /// How much larger a tile is drawn than the source's last zoom level intends.
 pub(super) fn overscaling(tile: &crate::tile::RenderTile) -> f64 {
     2f64.powi(tile.overscaled_z as i32 - tile.canonical.z as i32)

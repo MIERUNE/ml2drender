@@ -16,6 +16,51 @@ impl RasterParams {
         vec![self.opacity, self.brightness_low, range, self.saturation, self.contrast, a, b, c]
     }
 
+    /// Projected images may cross the antimeridian or use different mip levels in a single quad.
+    pub(crate) fn projected_image(
+        &self,
+        warp: &crate::reproject::Warp,
+        coordinates: &[P; 4],
+        texture: &Rc<Texture>,
+        bytes: &mut Vec<u8>,
+    ) -> (Vec<Picture>, Vec<[usize; 4]>) {
+        let [w, h] = warp.size;
+        let corners = coordinates.map(|[x, y]| [crate::tile::mercator_x(x), crate::tile::mercator_y(y)]);
+        let start = bytes.len();
+        let mut samples = crate::render::direct::GpuSamples::new(bytes, warp);
+        let mut clips = Vec::new();
+        let mut pictures: Vec<Picture> = Vec::new();
+        super::projected::image_samples(warp, corners, crate::image_warp(&corners), texture, |i, u, v, lambda| {
+            let (level, filter) = texture.level_index(self.mag, Filter::Linear, lambda);
+            let nearest = filter == Filter::Nearest;
+            let id = pictures
+                .iter()
+                .position(|p| p.nearest == nearest && matches!(p.pixels, Pixels::Image(_, l) if l == level))
+                .unwrap_or_else(|| {
+                    clips.push([w, h, 0, 0]);
+                    pictures.push(Picture {
+                        pixels: Pixels::Image(Rc::clone(texture), level),
+                        nearest,
+                        vertices: [[0., 0.], [1., 0.], [0., 1.], [0., 1.], [1., 0.], [1., 1.]]
+                            .map(|[x, y]| [0., 0., x, y, 1.])
+                            .into(),
+                        place: [0.; 2],
+                        under: None,
+                        owner: None,
+                        globe: None,
+                        flat: None,
+                    });
+                    pictures.len() - 1
+                });
+            samples.set(i, id, (u, v), &mut clips[id]);
+        });
+        if pictures.is_empty() {
+            bytes.truncate(start);
+        }
+        (pictures, clips)
+    }
+
+    /// The triangles of a quad, one picture for each level of the texture that they need.
     /// The level of a texture in the middle of a tile on a globe, of which it shows a part of this
     /// side, and whether to read single texels.
     fn level_on(&self, ctx: &Ctx, tile: &RenderTile, texture: &Texture, part: f64) -> (usize, bool) {
@@ -72,7 +117,7 @@ impl RasterParams {
         owner: Option<RenderTile>,
     ) -> Vec<Picture> {
         let (w, h) = texture.size();
-        if let Some(globe) = ctx.globe {
+        if ctx.globe.is_some() || ctx.transform.is_projected() {
             let (level, nearest) = self.level_on(ctx, &quad.tile, texture, 1.);
             return vec![Picture {
                 under: fade.and_then(|fade| {
@@ -86,8 +131,8 @@ impl RasterParams {
                 vertices: Vec::new(),
                 place: [0.; 2],
                 owner,
-                globe: Some(globe.numbers(&quad.tile, [0.; 2])),
-                flat: Some(placement(ctx, &quad.tile, [0.; 2])),
+                globe: ctx.globe.map(|globe| globe.numbers(&quad.tile, [0.; 2])),
+                flat: ctx.globe.map(|_| placement(ctx, &quad.tile, [0.; 2])),
             }];
         }
         let (g, vertices) = quad.vertices(ctx);

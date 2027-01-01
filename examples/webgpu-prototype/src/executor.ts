@@ -1,3 +1,4 @@
+import { ProjectedBoundary } from './output.ts';
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
 import { SceneMSAA } from './msaa.ts';
 import { Composites, type Group } from './composite.ts';
@@ -61,7 +62,7 @@ interface Header {
     owner?: [number, number] | null; label?: Label; repeat?: Repeat | null; sheet?: number | null;
     /** Of a background: a premultiplied color, or an image like those of a pattern. */
     color?: [number, number, number, number]; picture?: Picture;
-    /** What puts the tile on a globe, and one if this draws all of a sphere. */
+    /** What puts the tile on a globe, and one if this draws all of a sphere, or less than zero for so many worlds of a flat map. */
     globe?: number[] | null; disk?: number;
     /** Of buildings on a globe: the ambient light and intensity, the light that comes from a direction, and that direction in the frame of the tile and on the flat map. */
     globeLight?: { explicitAmbient: boolean; ambient: number[]; direct: number[]; onGlobe: number[]; onMap: number[] };
@@ -85,7 +86,8 @@ interface Header {
   images: { image: number; start: number; width: number; height: number }[];
   unusedImages: number[];
   /** Tiles with their number and corners. Later ones own the pixels that they share with earlier ones. */
-  covers: Cover[][];
+  boundary?: [number, number] | null;
+  covers: (Cover[] | { pixels: number; uv?: boolean })[];
   /** Bent::numbers in crates/core/src/gpu/bent.rs, if a globe has terrain. */
   bent: number[] | null;
   /** Layers with an opacity or a blend mode of their own. */
@@ -103,11 +105,11 @@ type Kind = 'background' | 'globe' | 'air' | 'world' | 'sheets' | 'circle' | 'po
 /** Kinds without paint that slots choose. */
 type Flat = 'background' | 'globe' | 'air' | 'world' | 'sheets' | 'circle';
 /** Shapes that read the sheet. */
-type Repeated = 'fillPattern' | 'outlinePattern' | 'dash' | 'linePattern' | 'gradient';
+type Repeated = 'projectedFillPattern' | 'projectedOutlinePattern' | 'fillPattern' | 'outlinePattern' | 'dash' | 'linePattern' | 'gradient';
 /** Layers with a texture. That of a heatmap is the sum of its kernels. */
 type Textured = 'raster' | 'hillshade' | 'relief' | 'heatmap';
 const TEXTURED: readonly string[] = ['raster', 'hillshade', 'relief', 'heatmap'] satisfies Textured[];
-interface Picture { image: number; numbers: number; nearest: boolean; place: [number, number];
+interface Picture { direct?: boolean; image: number; numbers: number; nearest: boolean; place: [number, number];
   /** What shows below a tile that is new: the scale and the corner of its part, and how much of the tile shows. */
   under?: { image: number; nearest: boolean; place: [number, number, number, number] } | null }
 interface Image { texture: GPUTexture; view: GPUTextureView; binds: Map<GPUBuffer, GPUBindGroup> }
@@ -215,6 +217,8 @@ fn cellCorner(i: u32) -> vec2f {
   let y = select(select(f32(at.y) * 8192 / f32(n), 32768, at.y > i32(n)), -32768, at.y < 0);
   return vec2f(f32(at.x) * 8192 / f32(n), y);
 }
+/** Corner i of all that a globe shows. If 'along' is less than zero, that is so many worlds of a flat map side by side. */
+fn worldCorner(i: u32) -> vec2f { return cellCorner(i) * vec2f(max(-view.along, 1), 1); }
 fn foreign(p: vec4f) -> bool { return view.owner != 0 && textureLoad(owners, vec2i(p.xy), 0).x != view.owner; }`;
 const VIEW_CLASSES = `${PLACE}
 @group(1) @binding(0) var<storage, read> classes: array<u32>;
@@ -253,14 +257,14 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat)
 
 // A line of one pixel, like `gl.LINES`. Backends choose its pixels differently, so this covers more and
 // keeps those that the CPU draws (`line_solid` in crates/core/src/render/raster/scan.rs).
-const EDGES = `${COLOR_VIEW}
+const edges = (stride: number) => `${COLOR_VIEW}
 /** Position and slot of each vertex. The highest bit of the slot starts an edge to the next vertex. */
 @group(1) @binding(2) var<storage, read> vertices: array<u32>;
-fn corner(i: u32) -> vec2f { return bitcast<vec2f>(vec2u(vertices[i * 3], vertices[i * 3 + 1])); }
+fn corner(i: u32) -> vec2f { return bitcast<vec2f>(vec2u(vertices[i * ${stride}], vertices[i * ${stride} + 1])); }
 fn screen(p: vec4f) -> vec2f { return (p.xy / p.w * vec2f(0.5, -0.5) + 0.5) * view.size; }
 struct Edge { position: vec4f, ends: vec4f, slot: u32, shows: bool }
 fn edgeOf(i: u32) -> Edge {
-  let slot = vertices[i / 6 * 3 + 2];
+  let slot = vertices[i / 6 * ${stride} + 2];
   let nothing = Edge(vec4f(0, 0, 0, 1), vec4f(), slot, false);
   if (slot >> 31 == 0) { return nothing; }
   var start = project(corner(i / 6));
@@ -310,6 +314,7 @@ fn onLine(position: vec2f, ends: vec4f) -> vec2f {
   if (p.x < min(a.x, b.x) || p.x >= max(a.x, b.x) || ceil(center) - 0.5 != p.y) { return vec2f(0); }
   return vec2f(1 - smoothstep(0, 1, abs(p.y - center)), t);
 }`;
+const EDGES = edges(3);
 const OUTLINE = `${EDGES}
 struct Out {
   @builtin(position) position: vec4f,
@@ -384,6 +389,7 @@ const GLOBE_COVER = `${PLACE}
 const GLOBE = `${PLACE}
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   // In a transition, the two ends of the flat map are apart behind a pole. The last column is between them.
+  if (view.along < 0) { return project(worldCorner(i)); }
   if (view.along == 0) {
     let n = u32(view.globe[6].x);
     let cell = i / 6;
@@ -1224,6 +1230,8 @@ export class Executor {
   /** Of pictures on a globe, which need no vertices. */
   readonly #globePictures: Partial<Record<Kind, GPURenderPipeline>>;
   /** By size and tiles. */
+  readonly #boundary: ProjectedBoundary;
+  #projectedCovers = new Map<number, GPUTexture>();
   #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer; places: GPUBuffer }>();
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   #viewData = new Float32Array(16 * 64);
@@ -1234,6 +1242,7 @@ export class Executor {
 
   private constructor(device: GPUDevice, canvas: HTMLCanvasElement | OffscreenCanvas) {
     this.#device = device;
+    this.#boundary = new ProjectedBoundary(device);
     this.#composites = new Composites(device, 'rgba8unorm');
     const context = canvas.getContext('webgpu');
     if (!context || !('configure' in context)) throw new Error('WebGPU canvas is unavailable');
@@ -1293,7 +1302,7 @@ export class Executor {
         vertex: {
           module, entryPoint,
           buffers: formats.length ? [{
-            arrayStride: code === BUILDING ? 48 : formats[0]![0] === 'uint32x2' ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
+            arrayStride: code === BUILDING ? 48 : formats[0]![0] === 'uint32x2' ? 8 : formats.at(-1)![1] + (textured ? 12 : formats.at(-1)![0] === 'float32x2' ? 8 : 4),
             stepMode: code === BUILDING || formats[0]![0] === 'uint32x2' || code === CIRCLE || code === POINT || distances || hides ? 'instance' : 'vertex',
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
@@ -1408,6 +1417,9 @@ export class Executor {
       dash: pipeline(repeats.strip(COLOR_VIEW, 'dash'), 6, STRIP, {}, { sheet: 1 }),
       linePattern: pipeline(repeats.strip(VIEW, 'linePattern'), 6, STRIP, {}, { sheet: 1 }),
       gradient: pipeline(repeats.strip(VIEW, 'gradient'), 6, GRADED, {}, { sheet: 1 }),
+      projectedFillPattern: pipeline(repeats.fillPattern(COLOR_VIEW, true), 4,
+        [['float32x2', 0], ['uint32', 8], ['float32x2', 12]], {}, { sheet: 1 }),
+      projectedOutlinePattern: pipeline(repeats.outlinePattern(edges(5), true), 5, [], {}, { sheet: 1 }),
       fillPattern: pipeline(repeats.fillPattern(COLOR_VIEW), 4, [['float32x2', 0], ['uint32', 8]], {}, { sheet: 1 }),
       outlinePattern: pipeline(repeats.outlinePattern(EDGES), 5, [], {}, { sheet: 1 }),
       sheets: pipeline(repeats.sheets(PLACE), 0, [], {}, { sheet: 1 }),
@@ -1536,6 +1548,28 @@ export class Executor {
       this.#device.queue.writeTexture({ texture }, payload, { offset: start, bytesPerRow: width * 4 }, [width, height]);
       this.#images.set(image, { texture, view: texture.createView(), binds: new Map() });
     }
+    // A payload offset can be reused for a different camera. Refresh these
+    // textures on every new frame, keeping them for redraws of this frame.
+    for (const [i, texture] of this.#projectedCovers) {
+      const cover = header.covers[i];
+      if (!cover || Array.isArray(cover) || texture.width !== header.width || texture.height !== header.height
+        || texture.format !== (cover.uv ? 'rg32uint' : 'r16uint')) {
+        texture.destroy();
+        this.#projectedCovers.delete(i);
+      }
+    }
+    header.covers.forEach((cover, i) => {
+      if (Array.isArray(cover)) return;
+      const { width, height } = header;
+      const texture = this.#projectedCovers.get(i) ?? this.#device.createTexture({
+        size: [width, height], format: cover.uv ? 'rg32uint' : 'r16uint',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      this.#projectedCovers.set(i, texture);
+      const bytesPerRow = cover.uv ? width * 8 : Math.ceil(width / 2) * 4;
+      this.#device.queue.writeTexture({ texture }, payload, { offset: cover.pixels, bytesPerRow }, [width, height]);
+    });
+    this.#boundary.prepare(header, payload);
     this.uploaded += payload.byteLength;
     return header;
   }
@@ -1621,7 +1655,7 @@ export class Executor {
           : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
           : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
           : globeLight ? [...globeLight.ambient, +globeLight.explicitAmbient]
-          : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
+          : picture ? [+picture.nearest, ...picture.place, Number(!!picture.direct), pixelRatio]
           : [...(spanShift?.map((d, k) => d - (k ? region.y : region.x)) ?? onGround ?? [intensity ?? 0, 0]), 0, 0, pixelRatio]))], i * 64);
     });
     const whole = new Uint32Array(data.buffer, data.byteOffset, data.length);
@@ -1711,7 +1745,7 @@ export class Executor {
     };
     const encoder = this.#device.createCommandEncoder();
     // Tiles on a globe have no corners here.
-    const owned = this.#cover(encoder, parts.flatMap(region => covers.map(tiles => tiles.map(([tile, corners, globe, turn, place]): Cover =>
+    const owned = this.#cover(encoder, parts.flatMap(region => covers.map(tiles => !Array.isArray(tiles) ? tiles : tiles.map(([tile, corners, globe, turn, place]): Cover =>
       globe ? [tile, [], this.#globeWithin(globe, region), turn!, this.#within(place!, region)]
         : [tile, corners.map(([x, y]) => [(x - region.x) * region.scale, (y - region.y) * region.scale])]))), width, height, views.buffer);
     let heats = new Map<number, Image>();
@@ -1801,7 +1835,8 @@ export class Executor {
       }
       if (kind === 'globe') {
         pass.setStencilReference(mark);
-        pass.draw(draws[i]!.disk ? 3 : cellCorners(globe!) / globe![24]! * (globe![24]! + 1));
+        const { disk = 0 } = draws[i]!;
+        pass.draw(disk > 0 ? 3 : disk < 0 ? cellCorners(globe!) : cellCorners(globe!) / globe![24]! * (globe![24]! + 1));
         return;
       }
       if (kind === 'world' || kind === 'sheets') {
@@ -1831,7 +1866,7 @@ export class Executor {
         }
         pass.setBindGroup(1, bind);
         if (!picture) {
-          pass.draw(globe && !draws[i]!.disk ? cellCorners(globe) : 3);
+          pass.draw(globe && (draws[i]!.disk ?? 0) <= 0 ? cellCorners(globe) : 3);
           return;
         }
         if (globe && !pieces[0]![1]) {
@@ -1866,7 +1901,7 @@ export class Executor {
         return;
       }
       if (sheet !== undefined) pass.setBindGroup(2, this.#texels(sheet));
-      if (kind === 'outline' || kind === 'outlinePattern') {
+      if (kind === 'outline' || kind === 'outlinePattern' || kind === 'projectedOutlinePattern') {
         for (const [first, count] of pieces) pass.draw(count * 6, 1, first * 6);
         return;
       }
@@ -2056,6 +2091,7 @@ export class Executor {
     }
     if (!painted) pass = begin('clear');
     pass?.end();
+    this.#boundary.smooth(encoder, canvasTexture);
     this.#device.queue.submit([encoder.finish()]);
   }
 
@@ -2137,7 +2173,9 @@ export class Executor {
     const format = packed?.[outline ? 1 : 0] ? 64 : 0;
     switch (kind) {
       case 'outline': return format | m1;
+      case 'projectedFillPattern':
       case 'fillPattern': return format | m0 | ((buffers.shade2 ? m2 : m1) << 2);
+      case 'projectedOutlinePattern':
       case 'outlinePattern': return format | (buffers.shade2 ? m1 : m0) | ((buffers.shade2 ? m2 : m1) << 2);
       default: return format | m0 | (m1 << 2) | (m2 << 4);
     }
@@ -2155,7 +2193,9 @@ export class Executor {
     const image = shade2 ? [c2, s2] : [c1, s1];
     const buffers = {
       fillPattern: [c0, shade0, ...image],
+      projectedFillPattern: [c0, shade0, ...image],
       outlinePattern: [...outlined, vertex, ...image],
+      projectedOutlinePattern: [...outlined, vertex, ...image],
       linePattern: strip,
       gradient: strip,
       fill: [c0, shade0],
@@ -2239,6 +2279,7 @@ export class Executor {
     const spare = [...old].flatMap(([key, cover]) => keys.includes(key) ? [] : [cover]);
     this.#covers = new Map();
     const binds = covers.map((tiles, i) => {
+      if (!Array.isArray(tiles)) return this.#viewGroup(views, this.#projectedCovers.get(i)!.createView());
       let cover = this.#covers.get(keys[i]!) ?? old.get(keys[i]!);
       const bind = (texture: GPUTexture) => this.#viewGroup(views, texture.createView());
       if (!cover) {

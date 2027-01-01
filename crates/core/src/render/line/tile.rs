@@ -3,7 +3,7 @@
 use super::atlas::DashEntry;
 use super::strip::VertexScratch;
 use super::style::{LinePaint, LineStyle, MIN_OPACITY};
-use super::tessellate::{MAX_OFFSET_MITER_LENGTH, P};
+use super::tessellate::{MAX_OFFSET_MITER_LENGTH, P, walk_distances};
 use super::warped::{WarpedTile, edge_anchored_into};
 use super::{FeatureLines, LineBucket, LineGeom, TessellatedLines, bounds_i16_overlap};
 use crate::expression::{
@@ -125,8 +125,7 @@ impl<'a> LineTile<'a> {
             return self.thin_layout.is_some_and(|l| l.is_eligible())
                 && (self.shared.is_none() || self.painter.is_some());
         }
-        self.thin_warp
-            && self.quad.is_some()
+        (self.affine.is_some() || (self.thin_warp && self.quad.is_some()))
             && self.thin_layout.is_some_and(|l| l.is_eligible() && l.cap != line_segment::Cap::Square)
             && self.shared.is_none_or(|v| {
                 v.width * style.dpr <= 3.0
@@ -212,10 +211,10 @@ impl<'a> LineTile<'a> {
         let (Some(layout), LineGeom::Raw(raw)) = (self.thin_layout, geom) else { return Some(0) };
         let style = paints.style;
         // Cache constant painter for shared paint + constant dasharray.
-        let shared_dash_painter = self
-            .thin_warp
+        let can_dash = (self.affine.is_some() || (self.thin_warp && self.quad.is_some()))
+            && layout.cap != line_segment::Cap::Square;
+        let shared_dash_painter = can_dash
             .then_some(())
-            .filter(|_| self.quad.is_some() && layout.cap != line_segment::Cap::Square)
             .and_then(|_| self.shared.zip(self.dash.flatten()))
             .filter(|&(v, _)| v.width * style.dpr <= 3.0)
             .and_then(|(v, di)| Some((style.thin_painter(v, layout, false, &self.tf.tile, self.clip)?, di)));
@@ -231,19 +230,17 @@ impl<'a> LineTile<'a> {
                     self.draw_thin(&painter, target, geom, i, scratch);
                 }
                 Some(di) => {
-                    let Some(quad) = self.quad.filter(|_| self.thin_warp && layout.cap != line_segment::Cap::Square)
-                    else {
-                        return Some(i);
-                    };
-                    if values.width * style.dpr > 3.0 {
+                    if !can_dash || values.width * style.dpr > 3.0 {
                         return Some(i);
                     }
                     let texture = dashes[di].texture();
                     if texture.length <= 0.0 {
+                        if self.affine.is_some() {
+                            return Some(i);
+                        }
                         continue;
                     }
                     let width = style.dash_width(f, &self.tf.tile, values.width);
-                    let dash = style.projected_dash(texture, width);
                     let local_painter;
                     let painter = match &shared_dash_painter {
                         Some((p, _)) => p,
@@ -255,6 +252,31 @@ impl<'a> LineTile<'a> {
                             &local_painter
                         }
                     };
+                    if let Some(affine) = self.affine {
+                        match style.flat_dash(texture, width, &self.tf.tile) {
+                            Some(dash) => {
+                                let LineScratch { segments, unpacked, .. } = &mut *scratch;
+                                for path in raw.paths(fl, unpacked) {
+                                    segments.clear_pts();
+                                    let mut previous = None;
+                                    walk_distances(path, fl.is_polygon(), bucket.overscaling, |p, distance| {
+                                        if previous.replace((p, distance)) == Some((p, distance)) {
+                                            return;
+                                        }
+                                        let sp = affine.apply(p);
+                                        if sp[0].is_finite() && sp[1].is_finite() {
+                                            segments.push_dash(sp, distance);
+                                        }
+                                    });
+                                    painter.draw_path(target, self.mask, fl.is_polygon(), segments, Some(dash));
+                                }
+                            }
+                            None => self.draw_thin(painter, target, geom, i, scratch),
+                        }
+                        continue;
+                    }
+                    let Some(quad) = self.quad else { return Some(i) };
+                    let dash = style.projected_dash(texture, width);
                     let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
                     if !self.draw_quad_paths(
                         painter,

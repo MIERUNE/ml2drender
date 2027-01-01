@@ -78,18 +78,21 @@ impl TilePattern {
 
     /// The pattern position of a vertex at tile position `pos`, drawn at output pixel `screen`.
     pub fn pos(&self, size: [f32; 2], pos: [f64; 2], screen: [f64; 2]) -> [f32; 2] {
-        let Some(((origin, turn), k)) = self.screen else {
-            return self.pattern_pos(size, pos);
-        };
+        self.screen_pos(size, screen).unwrap_or_else(|| self.pattern_pos(size, pos))
+    }
+
+    /// Projected patterns need only the screen pixel, so callers can skip inverse projection.
+    pub(super) fn screen_pos(&self, size: [f32; 2], screen: [f64; 2]) -> Option<[f32; 2]> {
+        let ((origin, turn), k) = self.screen?;
         let screen = match turn {
             Some((s, c)) => [screen[0] * c + screen[1] * s, screen[1] * c - screen[0] * s],
             None => screen,
         };
-        std::array::from_fn(|i| {
+        Some(std::array::from_fn(|i| {
             let size = size[i] as f64;
             // The origin reduced to one repeat keeps the varying small (f32).
             ((screen[i] / k + (origin[i] / k).rem_euclid(size)) / size) as f32
-        })
+        }))
     }
 
     /// `get_pattern_pos` for a vertex at tile position `pos` and pattern display size `size`.

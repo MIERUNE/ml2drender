@@ -48,10 +48,11 @@ function styleText(): Promise<string> {
   return text;
 }
 
-const engineOf = (side: Side) => activeEngine(state[side], state.globe, !!crs, !!navigator.gpu);
+/** Why a side that should use WebGPU draws on the CPU for now. */
 const gpuError: Partial<Record<Side, string>> = {};
+const engineOf = (side: Side) => activeEngine(state[side], state.globe, !!crs, !!navigator.gpu && !gpuError[side]);
 const ms = (value: number) => value < 1000 ? `${value.toFixed(0)} ms` : `${(value / 1000).toFixed(1)} s`;
-function showReport(side: Side, { message, error, skipped, loadedMs, frameMs }: Report) {
+function showReport(side: Side, { message, error, skipped, missing, loadedMs, frameMs }: Report) {
   const output = $('.stats', $(`#top-${side}`));
   output.classList.toggle('error', !!error);
   const parts: (string | Node)[] = [];
@@ -64,11 +65,12 @@ function showReport(side: Side, { message, error, skipped, loadedMs, frameMs }: 
   if (!error && frameMs !== undefined) add(state[side] === 'tiles' && !state.globe ? 'Tile' : 'Frame', frameMs);
   if (!parts.length) parts.push(message);
   if (skipped?.length) parts.push(' · Skipped ' + skipped.length + (skipped.length === 1 ? ' layer' : ' layers'));
-  const fallback = state[side] === 'webgpu' && engineOf(side) !== 'webgpu';
-  if (!error && (fallback || gpuError[side])) {
-    parts.push(!navigator.gpu || gpuError[side] ? ' · WebGPU unavailable' : ' · CPU for this projection');
+  if (!error && state[side] === 'webgpu' && engineOf(side) !== 'webgpu') {
+    const reason = gpuError[side] ?? (navigator.gpu ? undefined : 'This browser does not support it');
+    parts.push(reason ? ` · WebGPU unavailable: ${reason}` : ' · CPU for this projection');
   }
-  output.title = gpuError[side] ?? skipped?.join('\n') ?? '';
+  if (missing) parts.push(' · Some downloads failed, retrying');
+  output.title = missing ?? skipped?.join('\n') ?? '';
   output.replaceChildren(...parts);
 }
 
@@ -105,6 +107,31 @@ showZoom();
 const save = () => history.replaceState(null, '', toHash(state));
 const visible = (side: Side) => side === 'b' || state.layout !== 'single';
 
+// A device can be lost for a moment, as after sleep or a driver reset. Start it again at once, then
+// draw on the CPU between two later attempts. Give up after that: each attempt reloads the map.
+const GPU_RETRY_MS = [0, 5000, 30_000];
+const gpuRetry: Partial<Record<Side, { failures: number; at: number; timer?: ReturnType<typeof setTimeout> }>> = {};
+function recoverGpu(side: Side, { message }: Error) {
+  const last = gpuRetry[side];
+  const failures = last && performance.now() - last.at < 60_000 ? last.failures : 0;
+  const retry = gpuRetry[side] = { failures: failures + 1, at: performance.now(), timer: undefined as ReturnType<typeof setTimeout> | undefined };
+  const wait = GPU_RETRY_MS[failures];
+  if (wait !== 0) gpuError[side] = message;
+  if (wait) {
+    retry.timer = setTimeout(() => {
+      delete gpuError[side];
+      apply([side]);
+    }, wait);
+  }
+  apply([side]);
+}
+
+function forgetGpuFailures(side: Side) {
+  clearTimeout(gpuRetry[side]?.timer);
+  delete gpuRetry[side];
+  delete gpuError[side];
+}
+
 async function draw(side: Side) {
   if (!visible(side)) return panes[side].clear();
   const { style } = state;
@@ -114,9 +141,7 @@ async function draw(side: Side) {
     if (parsed?.version !== 8 || !parsed.sources || !Array.isArray(parsed.layers)) throw new Error('A style needs version 8, sources and layers.');
     await panes[side].show(state.graticule ? withGraticule(parsed) : parsed, engineOf(side), {
       onGpuFailure(error) {
-        gpuError[side] = String(error);
-        state[side] = 'continuous';
-        apply([side]);
+        recoverGpu(side, error);
       },
       localFonts: state.localFonts, overlapGlyphs: state.overlapGlyphs, globe: state.globe,
       crs: state.globe ? undefined : crs, camera: () => state.camera, peer: panes[side === 'a' ? 'b' : 'a'].map,
@@ -246,7 +271,7 @@ for (const side of sides) {
   const bar = $(`#top-${side}`);
   bar.append($<HTMLTemplateElement>('#pane-bar').content.cloneNode(true));
   $('.engine', bar).onchange = event => {
-    delete gpuError[side];
+    forgetGpuFailures(side);
     state[side] = (event.target as HTMLSelectElement).value as Engine;
     apply([side]);
   };

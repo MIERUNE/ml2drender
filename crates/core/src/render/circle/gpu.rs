@@ -68,7 +68,7 @@ pub(crate) fn prepare<'a>(
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
     index: Option<&mut crate::FeatureIndex>,
 ) -> Result<Prepared, Error> {
-    if sort_across_tiles(layer, tiles) {
+    if ctx.transform.is_projected() || sort_across_tiles(layer, tiles) {
         return Ok(Prepared::Pixels(in_pixels(layer, in_view, index)));
     }
     tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {

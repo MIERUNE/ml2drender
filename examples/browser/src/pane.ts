@@ -5,7 +5,7 @@ import type { Camera } from './crs.ts';
 import { workerStyleForMode } from './mode.ts';
 import type { Crs } from './projections.ts';
 import { tileMargin } from './tile-options.ts';
-import { TileWorker } from './worker-client.ts';
+import { GpuError, TileWorker } from './worker-client.ts';
 
 export type Engine = 'continuous' | 'webgpu' | 'tiles' | 'gl';
 
@@ -13,6 +13,8 @@ export interface Report {
   message: string;
   error?: boolean;
   skipped?: string[];
+  /** Why a download failed, until everything the view needs has arrived. */
+  missing?: string;
   /** The first complete picture since the pane was last set up. */
   loadedMs?: number;
   frameMs?: number;
@@ -29,7 +31,7 @@ export interface SharedView {
   globe: boolean;
   /** The other map can drive the camera in the comparison view. */
   peer: MapLibreMap;
-  onGpuFailure: (error: unknown) => void;
+  onGpuFailure: (error: GpuError) => void;
   /** The flat map's CRS, or undefined for Web Mercator. */
   crs?: Crs;
   /** The camera for a map that changes its projection. */
@@ -59,11 +61,16 @@ export class Pane {
   private stop?: () => void;
   private margin = 0;
   private skipped?: string[];
+  private missing?: string;
 
   constructor(name: string, container: HTMLElement, wasm: Promise<WebAssembly.Module>, report: (report: Report) => void) {
     this.scheme = `ml2d-${name}`;
     this.wasm = wasm;
     this.report = report;
+    this.worker.onDownloadError = message => {
+      this.missing = message;
+      this.update('Loading');
+    };
     wasm.then(module => this.worker.setModule(module), () => {});
     this.map = new MapLibreMap({
       container, style: empty(), minZoom: 0, maxZoom: 22, maxPitch: 0, dragRotate: false, pitchWithRotate: false,
@@ -151,6 +158,7 @@ export class Pane {
 
   private done() {
     this.loadedMs ??= performance.now() - this.started;
+    this.missing = undefined;
     this.update('Ready');
   }
 
@@ -162,7 +170,7 @@ export class Pane {
 
   private update(message: string) {
     const sorted = [...this.frames].sort((a, b) => a - b);
-    this.report({ message, skipped: this.skipped, loadedMs: this.loadedMs, frameMs: sorted[sorted.length >> 1] });
+    this.report({ message, skipped: this.skipped, missing: this.missing, loadedMs: this.loadedMs, frameMs: sorted[sorted.length >> 1] });
   }
 
   clear() {
@@ -179,7 +187,7 @@ export class Pane {
     const revision = ++this.revision;
     const fail = (error: unknown) => {
       if (revision !== this.revision) return;
-      if (engine === 'webgpu') onGpuFailure(error);
+      if (error instanceof GpuError) onGpuFailure(error);
       else this.fail(error);
     };
     this.stop?.();
@@ -187,6 +195,7 @@ export class Pane {
     this.override = undefined;
     this.frames = [];
     this.skipped = undefined;
+    this.missing = undefined;
     this.loadedMs = undefined;
     this.started = 0;
     this.report({ message: 'Loading' });

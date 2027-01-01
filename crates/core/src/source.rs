@@ -132,6 +132,7 @@ impl GeoJsonConfig {
                 promote_id: o.promote_id,
                 layer_promote_id: o.layer_promote_id,
                 line_metrics: o.line_metrics,
+                height_mode: Default::default(),
                 identity,
             },
         }
@@ -303,10 +304,20 @@ impl CompiledSource {
         (Self { kind, dem_factors, data, attribution, requirements: Default::default() }, promote)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_source(
         source: VmSource,
         identity_proj: bool,
         script_check: &(dyn Fn(&str) -> bool + Sync),
+    ) -> (Self, Option<PromoteId>) {
+        Self::from_source_height(source, identity_proj, script_check, geojson::HeightMode::None)
+    }
+
+    pub(crate) fn from_source_height(
+        source: VmSource,
+        identity_proj: bool,
+        script_check: &(dyn Fn(&str) -> bool + Sync),
+        mode: geojson::HeightMode,
     ) -> (Self, Option<PromoteId>) {
         let mut attribution = None;
         let (kind, data) = match source {
@@ -315,7 +326,10 @@ impl CompiledSource {
             VmSource::RasterDem(src) => return Self::tiled(SourceKind::RasterDem, src),
             VmSource::GeoJson(mut src) => {
                 attribution = src.options.attribution.take().map(Rc::from);
-                let config = GeoJsonConfig::from_options(src.options, identity_proj);
+                let mut config = GeoJsonConfig::from_options(src.options, identity_proj);
+                if cfg!(feature = "gpu-prototype") {
+                    config.options.height_mode = mode;
+                }
                 let data = match src.data {
                     J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
                     data => Data::GeoJson {

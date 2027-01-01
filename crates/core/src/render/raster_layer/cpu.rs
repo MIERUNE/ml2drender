@@ -124,6 +124,11 @@ pub(crate) fn draw_quad(
         {
             let shade4 = simd::Shade::new(params, neutral);
             let tri = |t: [usize; 3]| (t.map(|i| pts[i]), t.map(|i| uv2[i]));
+            use crate::render::{v128::v128, x4};
+            let mut run4 = |&[u, v]: &[v128; 2], k: &x4::K| {
+                let c = if opaque { shade4.shade_uv_opaque(level, u, v, k) } else { shade4.shade_uv(level, u, v, k) };
+                x4::Shaded { draw: k.all_ones, c, uniform: None }
+            };
             if let Some(q) = raster::convex_quad(a, b, &pts) {
                 if let Some(quad) = raster::QuadSetup::new(target.clip, q, tri(a), tri(b)) {
                     let k = crate::render::x4::K::new();
@@ -133,14 +138,8 @@ pub(crate) fn draw_quad(
                         && level.0.w >= 2
                         && level.0.h >= 2
                         && level.0.px.len() >= level.0.w * level.0.h;
-                    let mut run4 = |t: &[crate::render::v128::v128; 2], k: &crate::render::x4::K| {
-                        let c = if opaque {
-                            shade4.shade_uv_opaque(level, t[0], t[1], k)
-                        } else {
-                            shade4.shade_uv(level, t[0], t[1], k)
-                        };
-                        crate::render::x4::Shaded { draw: k.all_ones, c, uniform: None }
-                    };
+                    let copy_nearest = opaque && params.opacity == 1.0 && level.1 == Filter::Nearest;
+                    let blend_linear = neutral && level.1 == Filter::Linear && (0.0..=1.0).contains(&params.opacity);
                     quad.setup.runs(|y, x0, x1| {
                         let (cut, l, r) = quad.row(y, x0, x1);
                         if full_opaque {
@@ -159,18 +158,28 @@ pub(crate) fn draw_quad(
                                 return;
                             }
                         }
-                        crate::render::x4::row_pub(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, &mut run4);
+                        if copy_nearest {
+                            let copy = |t: &mut Target, i, &[u, v]: &[v128; 2], keep| {
+                                simd::copy_nearest4(t, i, level.0, u, v, keep, &k);
+                            };
+                            x4::row_with(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, copy);
+                        } else if blend_linear {
+                            let blend = |t: &mut Target, i, &[u, v]: &[v128; 2], keep| {
+                                let linear = (level.0, Filter::Linear);
+                                let c = if opaque {
+                                    shade4.shade_uv_opaque(linear, u, v, &k)
+                                } else {
+                                    shade4.shade_uv(linear, u, v, &k)
+                                };
+                                simd::blend_neutral4(t, i, c, keep, &k);
+                            };
+                            x4::row_with(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, blend);
+                        } else {
+                            x4::row_pub(target, mask, &k, y, x0, x1, cut, l, r, &mut shade, &mut run4);
+                        }
                     });
                 }
             } else {
-                let mut run4 = |t: &[crate::render::v128::v128; 2], k: &crate::render::x4::K| {
-                    let c = if opaque {
-                        shade4.shade_uv_opaque(level, t[0], t[1], k)
-                    } else {
-                        shade4.shade_uv(level, t[0], t[1], k)
-                    };
-                    crate::render::x4::Shaded { draw: k.all_ones, c, uniform: None }
-                };
                 for t in [a, b] {
                     let (p, v) = tri(t);
                     crate::render::x4::triangle(target, mask, p, v, &mut shade, &mut run4);

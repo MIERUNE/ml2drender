@@ -83,6 +83,11 @@ pub(crate) fn check_source(id: &str, source: J) -> Result<crate::VmSource, Error
     if source["type"] == "geojson" && !source["data"].is_string() && !crate::geojson::valid_update(&source["data"]) {
         return Err(invalid_source(id));
     }
+    if source["type"] == "geojson"
+        && source.get("heightMode").is_some_and(|v| !matches!(v.as_str(), Some("none" | "absolute" | "ground")))
+    {
+        return Err(invalid_source(id));
+    }
     crate::VmSource::parse(id, source).map_err(Error::StyleDiagnostics)
 }
 
@@ -437,10 +442,15 @@ impl Renderer {
         id: &'a str,
         source: J,
     ) -> Result<(LayerEdit<'a>, Source, Option<crate::PromoteId>), Error> {
+        let height = crate::geojson::HeightMode::read(&source);
         let parsed = check_source(id, source)?;
         let edit = LayerEdit::add_source(id, &parsed).ok_or_else(|| invalid_source(id))?;
-        let (def, promote) =
-            crate::CompiledSource::from_source(parsed, self.style.identity_proj, self.style.script_check());
+        let (def, promote) = crate::CompiledSource::from_source_height(
+            parsed,
+            self.style.identity_proj,
+            self.style.script_check(),
+            height,
+        );
         Ok((edit, Source::from_compiled(def), promote))
     }
 

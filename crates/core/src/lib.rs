@@ -1599,7 +1599,7 @@ impl Renderer {
             let Some(id) = layer.source() else { continue };
             let Some(html) = self.sources.get(id).and_then(|s| s.attribution.as_deref()) else { continue };
             if *layer.layer_type() == LayerType::Background
-                || !self.draws_layer(layer)
+                || !self.loads_layer(layer)
                 || seen.contains(id)
                 || html.trim().is_empty()
                 || layer.is_hidden(&ctx)
@@ -1646,6 +1646,11 @@ impl Renderer {
             && (*layer.layer_type() != LayerType::FillExtrusion || !self.active_warp().is_some_and(|w| w.is_globe()))
     }
 
+    /// Whether the source of a layer is needed. WebGPU frames also draw the buildings that the CPU leaves out on a globe.
+    fn loads_layer(&self, layer: &style::Layer) -> bool {
+        self.draws_layer(layer) || (cfg!(feature = "gpu-prototype") && layer_traits::traits(layer.layer_type()).drawn)
+    }
+
     /// Sources referenced by layers visible at the current zoom.
     fn used_sources(&self) -> BTreeSet<&str> {
         if let Some(id) = &self.export {
@@ -1656,7 +1661,7 @@ impl Renderer {
             .style
             .layers
             .iter()
-            .filter(|l| self.draws_layer(l) && !l.is_hidden(&eval_ctx))
+            .filter(|l| self.loads_layer(l) && !l.is_hidden(&eval_ctx))
             .filter_map(|l| l.source());
         #[cfg(feature = "gpu-prototype")]
         let used = used.chain(self.terrain_source().map(|(id, _)| id));
@@ -1693,6 +1698,10 @@ impl Renderer {
 
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
+        #[cfg(feature = "gpu-prototype")]
+        {
+            ctx.pitch = self.gpu.ground_pitch.unwrap_or_else(|| self.tilt());
+        }
         #[cfg(feature = "label-reports")]
         {
             ctx.keep_label_text = self.label_reports;
@@ -2200,6 +2209,12 @@ impl Renderer {
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> =
             self.style.layers.iter().map(|l| self.draws_layer(l) && !l.is_hidden(&visible_ctx)).collect();
+        #[cfg(feature = "gpu-prototype")]
+        if self.gpu.ground_pitch.is_some() {
+            for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
+                *show &= *layer.layer_type() != LayerType::FillExtrusion && self.line_height(layer).is_none();
+            }
+        }
         let candidates = self.take_frame_candidates();
         let view = draw_view::DrawView::new(self, &visible);
         let [w, h] = view.size;

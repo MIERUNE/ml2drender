@@ -8,10 +8,10 @@ test('numbers, numeric strings and authority codes give independent definitions'
   assert.deepEqual(japan, epsg('6677'));
   assert.deepEqual(japan, epsg(6677));
   assert.deepEqual(japan, epsg('epsg:6677'));
-  assert.equal(japan.projjson.coordinate_system.axis[0].direction, 'north');
-  japan.projjson.coordinate_system.axis[0].direction = 'south';
-  assert.equal(epsg(6677).projjson.coordinate_system.axis[0].direction, 'north');
-  assert.equal(epsg(6678).projjson.coordinate_system.axis[0].direction, 'north');
+  assert.equal(japan.projjson.coordinate_system!.axis[0].direction, 'north');
+  japan.projjson.coordinate_system!.axis[0].direction = 'south';
+  assert.equal(epsg(6677).projjson.coordinate_system!.axis[0].direction, 'north');
+  assert.equal(epsg(6678).projjson.coordinate_system!.axis[0].direction, 'north');
 });
 
 test('catalog contains all WGS 84 UTM zones and Japanese plane rectangular systems', () => {
@@ -32,7 +32,8 @@ test('catalog contains all WGS 84 UTM zones and Japanese plane rectangular syste
 
 test('malformed inputs and missing definitions are distinguishable', () => {
   for (const invalid of [0, -1, NaN, Infinity, 4326.5, null, {}, 'EPSG:', '1e3', ' 4326', '4326x', 'ESRI:4326']) {
-    assert.throws(() => epsg(invalid), TypeError);
+    // Exercise invalid callers from plain JavaScript too.
+    assert.throws(() => Reflect.apply(epsg, undefined, [invalid]), TypeError);
   }
   assert.throws(() => epsg(999999), { name: 'RangeError', message: /EPSG:999999/ });
 });

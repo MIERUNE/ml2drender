@@ -49,6 +49,20 @@ function difference(actual: Uint8Array, executor: Executor, fresh: Frame, probes
   return { pixels, far, max, hits };
 }
 
+/** Compare two GPU frames at the same camera. Ignore small rounding differences. */
+function changedPixels(a: Uint8Array, b: Uint8Array) {
+  let count = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    for (let k = i; k < i + 4; k++) {
+      if (Math.abs(a[k]! - b[k]!) > 8) {
+        count++;
+        break;
+      }
+    }
+  }
+  return count;
+}
+
 const all = (list: Shape[], ...changed: Shape[]) => list.map(f => changed.find(c => c.id === f.id) ?? f);
 /** One parcel in the background, recognizably changed. */
 const other = (list: Shape[]): Shape => {
@@ -82,7 +96,9 @@ const CASES = {
   raster: [{ type: 'raster' }, source('photo', 'raster', { tileSize: 256 }), [
     { view: { zoom: 12.4 } }, { view: { zoom: 11.6, pixelRatio: 2 } }, { view: { zoom: 12, pixelRatio: 1 } }, { paint: ['raster-opacity', 0.6] }, { paint: ['raster-hue-rotate', 70] },
     { paint: ['raster-saturation', -0.5] }, { paint: ['raster-saturation', 0.5] }, { paint: ['raster-contrast', 0.3] },
-    { paint: ['raster-brightness-min', 0.2] }, { paint: ['raster-resampling', 'nearest'] }, { view: { zoom: 12.3 } }, ...turns, ...mixed]],
+    { paint: ['raster-brightness-min', 0.2] }, { paint: ['raster-brightness-max', 0.75] },
+    // At integer zoom texel centres can coincide with pixel centres for both filters.
+    { view: { zoom: 12.3 } }, { paint: ['raster-resampling', 'nearest'] }, ...turns, ...mixed]],
   image: [{ type: 'raster' }, corners([80, 90], [400, 60], [430, 350], [110, 380]), [
     { view: { zoom: 11 } }, { view: { zoom: 9 } }, { view: { zoom: 12.5 } }, { paint: ['raster-opacity', 0.5] }, ...turns]],
   'image in perspective': [{ type: 'raster' }, corners([150, 90], [340, 100], [450, 400], [60, 350]), [{ view: { zoom: 11 } }, ...turns]],
@@ -90,10 +106,17 @@ const CASES = {
     { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['hillshade-exaggeration', 0.8] },
     ...['basic', 'combined', 'igor', 'multidirectional'].map(m => ({ paint: ['hillshade-method', m] }) as Step),
     { paint: ['hillshade-illumination-direction', [270, 315, 0, 45]] }, { paint: ['hillshade-highlight-color', ['#fff', '#fc8', '#8cf', '#f8f']] },
-    { paint: ['hillshade-method', 'standard'] }, { paint: ['hillshade-accent-color', '#804'] }, ...turns, ...mixed]],
+    { view: { bearing: 35 } }, { paint: ['hillshade-illumination-anchor', 'map'] },
+    { paint: ['hillshade-illumination-altitude', [20, 45, 60, 80]] }, { paint: ['hillshade-illumination-anchor', 'viewport'] },
+    { paint: ['hillshade-method', 'standard'] }, { paint: ['hillshade-accent-color', '#0ff'] }, ...turns, ...mixed]],
   'color relief': [{ type: 'color-relief', paint: { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], 100, '#036', 300, '#6a4', 500, '#fc8', 700, '#fff'] } },
     source('hills', 'raster-dem', { tileSize: 256 }), [
-      { view: { zoom: 12.4 } }, { view: { zoom: 12 } }, { paint: ['color-relief-opacity', 0.5] }, ...turns, ...mixed]],
+      { view: { zoom: 12.4 } }, { view: { zoom: 12 } },
+      // Distinct stops become a single hard edge at the DEM's 0.1 m precision.
+      { paint: ['color-relief-color', ['interpolate', ['linear'], ['elevation'], 400, '#036', 400.04, '#fc8']] },
+      { paint: ['color-relief-color', ['interpolate', ['linear'], ['elevation'],
+        150, '#124', 210, '#387', 350, 'rgba(80,190,40,0.4)', 550, '#fc8', 650, '#fff']] },
+      { paint: ['color-relief-opacity', 0.5] }, ...turns, ...mixed]],
   heatmap: [{ type: 'heatmap', paint: { 'heatmap-radius': 25 } }, { type: 'geojson', data: { type: 'FeatureCollection', features: points(900) } }, [
     { paint: ['heatmap-intensity', 0.5] }, { paint: ['heatmap-weight', by(0, 1.5)] }, { paint: ['heatmap-radius', by(8, 40)] },
     { paint: ['heatmap-opacity', 0.7] }, { paint: ['heatmap-color', ['interpolate', ['linear'], ['heatmap-density'], 0, '#ffd', 0.4, '#f80', 1, '#400']] },
@@ -154,6 +177,8 @@ const WORLD_LINES = { type: 'geojson', data: { type: 'FeatureCollection', featur
   { type: 'Feature', id: i + 1, properties: { kind: i % 3, name: `Line number ${i + 1}` }, geometry: { type: 'LineString', coordinates: i < 7 ? [[-179, i * 25 - 75], [0, i * 25 - 70], [179, i * 25 - 75]] : [[i * 50 - 520, -80], [i * 50 - 500, 0], [i * 50 - 520, 80]] } })) } };
 const TEXT = { 'text-field': ['get', 'name'], 'text-font': ['Test Font'], 'text-size': 15 };
 const INK = { 'text-color': by('#a00', '#00a'), 'text-halo-color': '#fff', 'text-halo-width': 1.5 };
+const TURNED: Step[] = [[180, 20], [200, -30], [-200, 50], [540, 0]].map(([x, y]) => ({ view: { zoom: 11.4, center: [x!, y!] } }));
+const WORLDS: Step[] = [{ view: { zoom: 0.4, center: [10, 0], bearing: 90 } }, { view: { zoom: 0.6, center: [200, 20], bearing: -90 } }, { view: { zoom: 0.8, bearing: 60 } }];
 const GLOBES = {
   background: [[], {}, [{ view: { zoom: 0.5, center: [139, 60] } }, { paint: ['background-opacity', 0.5] }, { paint: ['background-pattern', 'dot'] }, ...spins]],
   atmosphere: [[], {}, [{ view: { zoom: 0.5, center: [139, 60] } }, { view: { zoom: 1 } }, { paint: ['background-opacity', 0.5] }, { paint: ['background-color', '#024'] }, { paint: ['background-opacity', undefined] }, ...spins]],
@@ -180,6 +205,14 @@ const GLOBES = {
       { view: { zoom: 16 } }, { view: { zoom: 16.6, bearing: 70 } }, { paint: ['fill-extrusion-opacity', 0.6] }, { view: { center: [10.001, 20.001], pixelRatio: 2 } }]],
   worldImage: [[{ type: 'raster' }], { type: 'image', url: 'https://local/picture', coordinates: [[-180, 85], [180, 85], [180, -85], [-180, -85]] }, spins],
   hillshade: [[{ type: 'hillshade' }], source('hills', 'raster-dem', { tileSize: 256 }), spins],
+  /** Where a globe turns into a flat map, at longitudes of more than half a turn. */
+  turnedFill: [[{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]) } }], source('squares', 'vector'), TURNED],
+  turnedRaster: [[{ type: 'raster' }], source('photo', 'raster', { tileSize: 256 }), TURNED],
+  turnedHills: [[{ type: 'hillshade' }], source('hills', 'raster-dem', { tileSize: 256 }), TURNED],
+  /** Several worlds one behind the other, if the map is tilted. */
+  worlds: [[{ type: 'fill', 'source-layer': 'squares', paint: { 'fill-color': by('#f00', '#00f', ['%', ['id'], 3]), 'fill-opacity': 0.5 } }], source('squares', 'vector'), WORLDS],
+  worldsRaster: [[{ type: 'raster', paint: { 'raster-opacity': 0.5 } }], source('photo', 'raster', { tileSize: 256, maxzoom: 0 }), WORLDS],
+  worldsHeatmap: [[{ type: 'heatmap', paint: { 'heatmap-radius': 25 } }], WORLD, WORLDS],
   relief: [[{ type: 'color-relief', paint: { 'color-relief-color': ['interpolate', ['linear'], ['elevation'], 100, '#036', 300, '#6a4', 500, '#fc8', 700, '#fff'] } }], source('hills', 'raster-dem', { tileSize: 256 }), spins],
   circle: [[{ type: 'circle', paint: { 'circle-radius': by(8, 14), 'circle-color': by('#f00', '#00f'), 'circle-opacity': 0.7 } }], WORLD, [
     ...spins, { paint: ['circle-stroke-width', 3] }, { paint: ['circle-pitch-scale', 'viewport'] }, { paint: ['circle-pitch-alignment', 'map'] }, { paint: ['circle-radius', 30] },
@@ -257,7 +290,102 @@ const ANIMATIONS = {
   background: [[{ id: 'layer', type: 'background', paint: { 'background-color': '#f00' } }], {}, after(1000, { paint: ['background-color', '#00f'] })],
 } satisfies Record<string, [object[], object, (Step & { at: number; late?: boolean })[]]>;
 
+const geographic = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } };
+
 const tests = {
+  async projectedPictures() {
+    const stats = [];
+    for (const name of ['raster', 'image in perspective', 'hillshade', 'color relief'] as const) {
+      const [layer, data] = CASES[name];
+      const core = new Core(wasm, {
+        version: 8, projection: { type: 'globe' },
+        sources: { picture: data, parcel: { type: 'geojson', data: middle() } },
+        layers: [
+          { id: 'paper', type: 'background', paint: { 'background-color': '#202020' } },
+          { ...layer, id: 'picture', source: 'picture' },
+          { id: 'parcel', type: 'fill', source: 'parcel', paint: { 'fill-color': '#00ff00' } },
+        ],
+      }, view());
+      const e = await gpu();
+      for (const stage of ['mercator', 'transition', 'geographic', 'return']) {
+        if (stage === 'geographic') {
+          core.setProjectedView(geographic, [...toLngLat(0, 512), ...toLngLat(512, 0)], { ...view(), bearing: 25 });
+        } else core.setView({ ...view(), zoom: stage === 'transition' ? 11.6 : 12 });
+        core.provide(answer(NONE));
+        const cpu = core.render();
+        e.prepare(core.gpuFrame());
+        e.present();
+        const actual = await e.pixels();
+        // Count visible texture pixels away from the green parcel and plain background.
+        let shown = 0;
+        for (let i = 0; i < actual.length; i += 4) {
+          if (actual[i] !== 32 && actual[i] !== 0) shown++;
+        }
+        stats.push({ name, stage, shown, ...difference(actual, e, cpu), skipped: e.skipped });
+      }
+      core.free();
+      e.destroy();
+    }
+    return stats;
+  },
+
+  async projectedLayers() {
+    const camera: View = { center: [0, 60], zoom: 1, width: 384, height: 192 };
+    const feature = (id: number, type: string, coordinates: unknown) =>
+      ({ type: 'geojson', data: { type: 'Feature', id, properties: {}, geometry: { type, coordinates } } });
+    const doc = {
+      version: 8, projection: { type: 'globe' }, glyphs: '/{fontstack}/{range}',
+      sources: {
+        area: feature(1, 'Polygon', [[[-51, 43], [-8, 43], [-8, 75], [-51, 75], [-51, 43]]]),
+        path: feature(2, 'LineString', [[-58, 54], [40, 54], [40, 76]]),
+        spot: feature(3, 'Point', [0, 60]), title: feature(4, 'Point', [24, 69]),
+        picture: { type: 'raster', tiles: ['/photo/{z}/{x}/{y}'], maxzoom: 0 },
+      },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#102030' } },
+        { id: 'area', type: 'fill', source: 'area', paint: { 'fill-color': 'blue' } },
+        { id: 'image', type: 'raster', source: 'picture', paint: { 'raster-opacity': 0.25 } },
+        { id: 'road', type: 'line', source: 'path', paint: { 'line-color': 'lime', 'line-width': 5 } },
+        { id: 'spot', type: 'circle', source: 'spot', paint: { 'circle-color': 'red', 'circle-radius': 10, 'circle-pitch-scale': 'viewport' } },
+        { id: 'title', type: 'symbol', source: 'title', layout: { 'text-field': 'North', 'text-font': ['Shapes'],
+          'text-size': 13, 'icon-image': 'dot', 'icon-pitch-alignment': 'map', 'text-offset': [0, 1] },
+          paint: { 'text-color': 'white' } },
+      ],
+    };
+    const core = new Core(wasm, doc, camera);
+    const e = await gpu();
+    const stats = [];
+    for (const stage of ['globe', 'geographic', 'rotated', 'return']) {
+      const view = { ...camera, bearing: stage === 'rotated' ? 24 : 0, pixelRatio: stage === 'rotated' ? 2 : 1 };
+      if (stage === 'geographic' || stage === 'rotated') core.setProjectedView(geographic, [-60, 30, 60, 90], view);
+      else core.setView(view);
+      core.supply().provide(() => ({ width: 8, height: 8, rgba: new Uint8Array(256).fill(255) }));
+      const cpu = core.render();
+      e.prepare(core.gpuFrame());
+      e.present();
+      const data = await e.pixels();
+      let changed = 0, far = 0, circle = 0, fill = 0, road = 0, text = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const [r, g, b] = [data[i]!, data[i + 1]!, data[i + 2]!];
+        if (r > 230 && g < 10) circle++;
+        if (b > 230 && r < 100) fill++;
+        if (g > 230 && r < 20) road++;
+        if (r > 200 && g > 200 && b > 200) text++;
+        const alpha = cpu.bytes[i + 3]! / 255;
+        const error = Math.max(...[0, 1, 2, 3].map(k => Math.abs(data[i + k]! - cpu.bytes[i + k]! * (k === 3 ? 1 : alpha))));
+        if (error > 6) changed++;
+        if (error > 32) far++;
+      }
+      const probes = [[192, 96], [192, 104], [192, 109], [112, 96], [192, 115]];
+      const hits = probes.map(([x, y]) => [cpu.hits.at(x!, y!), e.hits(x!, y!)]);
+      stats.push({ stage, changed, far, circle, fill, road, text, hits, skipped: e.skipped, length: data.length });
+      cpu.hits.free();
+    }
+    core.free();
+    e.destroy();
+    return stats;
+  },
+
   /** Check reuse against a new renderer, including a write only received in a skipped frame. */
   async heatCache() {
     const line = (id: number, x: number) => ({ type: 'Feature', id, properties: {},
@@ -340,7 +468,9 @@ const tests = {
     const start = (layers = doc.layers) => new Core(wasm, { ...doc, layers }, camera).supply().provide(answer(missing));
     let core = start();
     const executor = await gpu();
-    const out: (Difference & { name: string; uploaded: number; shown: number; skipped: string })[] = [];
+    const out: (Difference & { name: string; uploaded: number; shown: number; skipped: string; changed?: number })[] = [];
+    const checkPaint = ['hillshade', 'raster', 'color relief', 'heatmap'].includes(name);
+    let previous: Uint8Array | undefined;
     for (const step of [{ name: 'first' }, ...steps, { name: 'again' }].slice(0, count) as Step[]) {
       const kind = step.paint ? 'paint' : 'layout';
       const change = step[kind];
@@ -365,7 +495,9 @@ const tests = {
       const { pixels: shown } = difference(actual, executor, without.render());
       fresh.free();
       without.free();
-      out.push({ name: step.name ?? JSON.stringify(step), uploaded, ...result, shown, skipped: JSON.stringify(skipped) });
+      const changed = step.paint && previous ? changedPixels(actual, previous) : undefined;
+      if (checkPaint) previous = actual;
+      out.push({ name: step.name ?? JSON.stringify(step), uploaded, ...result, shown, changed, skipped: JSON.stringify(skipped) });
     }
     core.free();
     executor.destroy();
@@ -1982,8 +2114,9 @@ const tests = {
     let camera = view();
     const core = new Core(wasm, doc, camera).supply();
     const executor = await gpu();
-    const out: (Difference & { name: string; uploaded: number; labels: number })[] = [];
-    const check = async (name: string) => {
+    const out: (Difference & { name: string; uploaded: number; labels: number; changed?: number })[] = [];
+    let previous: Uint8Array | undefined;
+    const check = async (name: string, paintEdit = false) => {
       const { uploaded } = executor;
       executor.redraw();
       const actual = await executor.pixels();
@@ -1994,13 +2127,15 @@ const tests = {
       const bare = new Core(wasm, { ...doc, layers: doc.layers.filter(l => l.id !== 'labels') }, camera);
       const without = difference(actual, executor, bare.render(), []);
       bare.free();
-      out.push({ name, uploaded, ...result, labels: without.pixels });
+      const changed = paintEdit && previous ? changedPixels(actual, previous) : undefined;
+      previous = actual;
+      out.push({ name, uploaded, ...result, labels: without.pixels, changed });
     };
     const symbols = doc.layers[2] as unknown as { paint: Record<string, unknown>; layout: Record<string, unknown> };
     const edit = async (type: 'paint' | 'layout', property: string, value: unknown) => {
       executor.change(core, () => core.edit([{ type, id: 'labels', property, value }]));
       symbols[type][property] = value;
-      await check(`${property} ${JSON.stringify(value)}`);
+      await check(`${property} ${JSON.stringify(value)}`, type === 'paint');
     };
     executor.change(core, () => {});
     await check('first');
@@ -2009,6 +2144,7 @@ const tests = {
     await edit('paint', 'text-halo-blur', 1);
     await edit('paint', 'text-opacity', 0.6);
     await edit('paint', 'icon-opacity', 0.5);
+    if (symbols.layout['icon-image'] === 'mark') await edit('paint', 'icon-halo-blur', 1);
     await edit('layout', 'text-size', 19);
     for (const [x, y, name] of [[262, 251, 'No 1'], [262.4, 251.7, 'Renamed 1']] as const) {
       const moved = label(1, x, y, name);
@@ -2017,7 +2153,7 @@ const tests = {
       await check(`moved ${x} ${y} ${name}`);
     }
     const [lng, lat] = camera.center;
-    for (const change of [{ center: [lng + 0.01, lat] }, { center: [lng + 0.0123456, lat + 0.0034567] }, { zoom: 12.37 }, { zoom: 11.6 }, { width: 400, zoom: 12.8 }, { pixelRatio: 2 }, { pixelRatio: 1.5, width: 401 }] as const) {
+    for (const change of [{ center: [lng + 0.01, lat] }, { center: [lng + 0.0123456, lat + 0.0034567] }, { zoom: 12.37 }, { zoom: 11.6 }, { width: 400, zoom: 12.8 }, { pixelRatio: 2 }, { pixelRatio: 1.5, width: 401 }, { bearing: 27 }] as const) {
       camera = { ...camera, ...change } as View;
       // Images and glyphs are laid out again for another pixel ratio.
       executor.change(core, () => { core.setView(camera); core.supply(); });
