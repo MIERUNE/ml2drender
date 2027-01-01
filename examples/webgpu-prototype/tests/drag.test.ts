@@ -846,7 +846,7 @@ test('projected layers keep their widths, label placement and hits across camera
   for (const frame of results) t.diagnostic(JSON.stringify(frame));
   for (const f of results) {
     assert.deepEqual(f.skipped, []);
-    const scale = f.stage === 'rotated' ? 4 : 1;
+    const scale = f.stage === 'rotated' || f.stage === 'rotatedPitch' ? 4 : 1;
     assert.equal(f.length, 384 * 192 * 4 * scale);
     // Globe cells approximate curved edges. Require the same accuracy again
     // after leaving the explicit CRS, and keep the tighter planar budget.
@@ -856,5 +856,11 @@ test('projected layers keep their widths, label placement and hits across camera
     assert.ok(f.circle > 240 * scale && f.circle < 330 * scale);
     assert.ok(f.road > 400 && f.fill > 1000 && f.text > 10);
     for (const [cpu, gpu] of f.hits) assert.deepEqual(gpu, cpu);
+    // The road at latitude 54 moves from y=115 to y=106 at 60 degrees.
+    if (f.stage === 'pitched') {
+      assert.deepEqual(f.hits[1]![1], [3, 2]);
+      assert.deepEqual(f.hits[4]![1], []);
+    }
+    if (f.stage === 'geographic' || f.stage === 'level') assert.deepEqual(f.hits[4]![1], [2]);
   }
 });

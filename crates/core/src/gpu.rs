@@ -667,6 +667,15 @@ impl Renderer {
     /// the CPU follow. Return whether they show the same as the GPU's, which those with terrain do not.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
+        if let Some(ActiveProjection::Projected(view, _)) = self.projection.active() {
+            let supported = !view.tiled && view.margin == 0;
+            if pitch != self.gpu_pitch && (0.0..=60.).contains(&pitch) {
+                self.gpu_pitch = pitch;
+                // Rebuild before needs(), even when only the pitch changed.
+                self.set_projected_view(&view.clone()).expect("previously validated projected view");
+            }
+            return (pitch == 0. || (supported && pitch == self.gpu_pitch)) && !self.lifts_ground();
+        }
         if pitch != self.gpu_pitch && (0.0..=60.).contains(&pitch) {
             self.gpu_pitch = pitch;
             self.refresh_style_projection();
@@ -742,10 +751,13 @@ impl Renderer {
         if margin {
             return unsupported("a margin");
         }
-        if matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
-            && (pitch != 0. || self.lifts_ground())
-        {
-            return unsupported("a projected CRS with pitch or terrain");
+        if let Some(ActiveProjection::Projected(view, _)) = self.projection.active() {
+            if self.lifts_ground() {
+                return unsupported("a projected CRS with terrain");
+            }
+            if view.tiled && pitch != 0. {
+                return unsupported("a projected tile with pitch");
+            }
         }
         // Without a time, show the values that paint transitions lead to.
         self.step_paint_transitions(now_ms);
@@ -938,7 +950,7 @@ impl Renderer {
         let reuse_styles = extrusion_frame.is_some() && extrusion_frame == meshes.extrusion_frame;
         let light = std::cell::OnceCell::new();
         let scene_light = || light.get_or_init(|| render::ExtrusionLight::new(self.style.light.as_deref(), &ctx));
-        if (globe.is_none() && pitch != 0.) || meshes.grid.is_some() {
+        if (globe.is_none() && projected.is_none() && pitch != 0.) || meshes.grid.is_some() {
             if self.tiled() || self.transform.identity {
                 return unsupported("pitch and terrain require a Mercator viewport");
             }
@@ -1347,26 +1359,47 @@ impl Renderer {
                         let animation = clocks.rasters.as_mut().map(|(fades, now)| (&mut **fades, *now));
                         if let Some(warp) = projected.as_ref().and_then(|t| t.warp()) {
                             let start = out.len();
-                            let (pictures, numbers, bounds, cover) =
-                                if let Data::Image { coordinates, texture: Some(Some(tex)), .. } = &src.data {
-                                    let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx) else {
-                                        return Ok(());
-                                    };
-                                    let (pictures, bounds) =
-                                        params.projected_image(warp, coordinates, tex, &mut out.payload);
-                                    (pictures, params.numbers(), bounds, Vec::new())
-                                } else {
-                                    let Some((pictures, numbers, cover)) =
-                                        self.gpu_pictures(layer, &ctx, src, (w, h), i, animation)
-                                    else {
-                                        return Ok(());
-                                    };
-                                    if pictures.is_empty() {
-                                        return Ok(());
-                                    }
-                                    let bounds = render::gpu_samples(warp, &cover, &mut out.payload);
-                                    (pictures, numbers, bounds, cover)
+                            let (pictures, numbers, bounds, cover) = if *layer.layer_type() == LayerType::Raster {
+                                let Some(params) = render::raster_layer::RasterParams::new(layer, &ctx) else {
+                                    return Ok(());
                                 };
+                                let (pictures, bounds) = match &src.data {
+                                    Data::Image { coordinates, texture: Some(Some(tex)), .. } => {
+                                        params.projected_image(warp, coordinates, tex, &mut out.payload)
+                                    }
+                                    Data::Tiled(_) => {
+                                        let (resolved, fades) =
+                                            self.resolve_raster(src, i, params.fade_duration, animation);
+                                        let tiles: Vec<_> = resolved
+                                            .iter()
+                                            .filter_map(|(_, id)| {
+                                                let Some(Some(crate::source::TileData::Raster(tex))) = src.tile(id)
+                                                else {
+                                                    return None;
+                                                };
+                                                Some((*id, tex))
+                                            })
+                                            .collect();
+                                        if tiles.is_empty() {
+                                            return Ok(());
+                                        }
+                                        params.projected_tiles(warp, &tiles, &fades, &mut out.payload)
+                                    }
+                                    _ => return Ok(()),
+                                };
+                                (pictures, params.numbers(), bounds, Vec::new())
+                            } else {
+                                let Some((pictures, numbers, cover)) =
+                                    self.gpu_pictures(layer, &ctx, src, (w, h), i, animation)
+                                else {
+                                    return Ok(());
+                                };
+                                if pictures.is_empty() {
+                                    return Ok(());
+                                }
+                                let bounds = render::gpu_samples(warp, &cover, &mut out.payload);
+                                (pictures, numbers, bounds, cover)
+                            };
                             let kind = match layer.layer_type() {
                                 LayerType::Raster => "raster",
                                 LayerType::Hillshade => "hillshade",

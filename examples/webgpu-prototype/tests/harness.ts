@@ -307,9 +307,9 @@ const tests = {
         ],
       }, view());
       const e = await gpu();
-      for (const stage of ['mercator', 'transition', 'geographic', 'return']) {
-        if (stage === 'geographic') {
-          core.setProjectedView(geographic, [...toLngLat(0, 512), ...toLngLat(512, 0)], { ...view(), bearing: 25 });
+      for (const stage of ['mercator', 'transition', 'geographic', 'pitched', 'return']) {
+        if (stage === 'geographic' || stage === 'pitched') {
+          core.setProjectedView(geographic, [...toLngLat(0, 512), ...toLngLat(512, 0)], { ...view(), bearing: 25, pitch: stage === 'pitched' ? 55 : 0 });
         } else core.setView({ ...view(), zoom: stage === 'transition' ? 11.6 : 12 });
         core.provide(answer(NONE));
         const cpu = core.render();
@@ -355,9 +355,11 @@ const tests = {
     const core = new Core(wasm, doc, camera);
     const e = await gpu();
     const stats = [];
-    for (const stage of ['globe', 'geographic', 'rotated', 'return']) {
-      const view = { ...camera, bearing: stage === 'rotated' ? 24 : 0, pixelRatio: stage === 'rotated' ? 2 : 1 };
-      if (stage === 'geographic' || stage === 'rotated') core.setProjectedView(geographic, [-60, 30, 60, 90], view);
+    for (const stage of ['globe', 'geographic', 'pitched', 'rotatedPitch', 'rotated', 'level', 'return']) {
+      const rotated = stage === 'rotated' || stage === 'rotatedPitch';
+      const view = { ...camera, bearing: rotated ? 24 : 0, pixelRatio: rotated ? 2 : 1,
+        pitch: stage === 'pitched' ? 60 : stage === 'rotatedPitch' ? 35 : 0 };
+      if (stage !== 'globe' && stage !== 'return') core.setProjectedView(geographic, [-60, 30, 60, 90], view);
       else core.setView(view);
       core.supply().provide(() => ({ width: 8, height: 8, rgba: new Uint8Array(256).fill(255) }));
       const cpu = core.render();

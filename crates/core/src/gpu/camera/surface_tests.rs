@@ -17,7 +17,7 @@ fn geographic() -> ProjectedView {
 }
 
 #[test]
-fn projected_perspective_stays_internal_until_draping_and_picking_are_ready() {
+fn projected_gpu_pitch_keeps_the_terrain_and_software_guards() {
     let view = View { zoom: 2., tiled: false, ..View::tile(0, 0, 0, 128) };
     let mut r =
         crate::Renderer::new(r#"{"version":8,"projection":{"type":"globe"},"sources":{},"layers":[]}"#, view).unwrap();
@@ -26,11 +26,7 @@ fn projected_perspective_stays_internal_until_draping_and_picking_are_ready() {
             r.set_projected_view(&geographic()).unwrap();
         }
         assert!(matches!(r.render_at_pitch(30.), Err(Error::Unsupported(_))));
-        if crs {
-            assert!(matches!(r.gpu_frame_at_pitch(30.), Err(Error::Unsupported(_))));
-        } else {
-            r.gpu_frame_at_pitch(30.).unwrap();
-        }
+        r.gpu_frame_at_pitch(30.).unwrap();
         r.set_terrain([-2., -2., 2., 2.], [2, 2], vec![20.; 4]).unwrap();
         assert!(matches!(r.render_at_pitch(0.), Err(Error::Unsupported(_))));
         assert!(matches!(r.gpu_frame(), Err(Error::Unsupported(_))));
@@ -136,5 +132,46 @@ fn slopes_do_not_depend_on_the_tiles_that_cover_the_view() {
         let ours = light(&t);
         assert_eq!(ours.len(), flat.len());
         ours.iter().zip(&flat).for_each(|(a, b)| assert!((a - b).abs() < 1e-4, "{a} != {b}"));
+    }
+}
+
+#[test]
+fn pitched_output_matches_the_surface_camera_after_rotation() {
+    use ml2d_projection::test_crs::{WGS84, projected as crs};
+    let mut equal_earth = geographic();
+    equal_earth.projjson = crs("Equal Earth", WGS84, &[]);
+    equal_earth.bbox = [-2e6, -1e6, 2e6, 1e6];
+    for view in [geographic(), equal_earth] {
+        let flat = projected(Warp::new(&view).unwrap().0);
+        for pitch in [0., 35., 60.] {
+            let camera = Camera::new(&flat, pitch, None, false);
+            let (warp, _) = Warp::for_camera(&view, None, pitch).unwrap();
+            let tilted = projected(warp);
+            let warp = tilted.warp().unwrap();
+            let surface = Camera::new(&tilted, pitch, None, false);
+            close(camera.scale, surface.scale);
+            let mut batch = Vec::new();
+            let mut expected = Vec::new();
+            for [x, y] in [[0, 0], [150, 65], [320, 160], [600, 261]] {
+                let world = warp.pixel_world().nth(y * warp.size[0] + x).unwrap();
+                let p = [world[0] * flat.world_size, world[1] * flat.world_size, 0.];
+                let q = camera.line_segment([p, p], false).unwrap()[0];
+                let actual = surface.line_segment([p, p], false).unwrap()[0];
+                close(q[0], actual[0]);
+                close(q[1], actual[1]);
+                let screen = warp.world_to_screen(world);
+                close(screen[0], q[0]);
+                close(screen[1], q[1]);
+                assert!((screen[0] - x as f64 - 0.5).abs() < 0.5, "{screen:?}");
+                assert!((screen[1] - y as f64 - 0.5).abs() < 0.5, "{screen:?}");
+                batch.push(world);
+                expected.push(screen);
+            }
+            warp.world_to_screen_batch(&mut batch);
+            for (q, p) in batch.iter().zip(expected) {
+                close(q[0], p[0]);
+                close(q[1], p[1]);
+            }
+        }
     }
 }

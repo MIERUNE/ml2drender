@@ -16,6 +16,81 @@ impl RasterParams {
         vec![self.opacity, self.brightness_low, range, self.saturation, self.contrast, a, b, c]
     }
 
+    /// A tilted tile can span several mip levels. Select the child and fading
+    /// parent independently, using the same neighboring pixels as the CPU.
+    pub(crate) fn projected_tiles(
+        &self,
+        warp: &crate::reproject::Warp,
+        tiles: &[(TileId, &Rc<Texture>)],
+        fades: &crate::hash::HashMap<TileId, ParentFade>,
+        bytes: &mut Vec<u8>,
+    ) -> (Vec<Picture>, Vec<[usize; 4]>) {
+        let [w, h] = warp.size;
+        let mut samples = crate::render::direct::GpuSamples::new(bytes, warp);
+        let grid = DirectTiles::build(tiles, |&tex| tex);
+        let mut cursor = TileCursor::new();
+        let mut clips = Vec::new();
+        let mut pictures = Vec::new();
+        let mut ids = crate::hash::HashMap::default();
+        // Most scanline runs use one tile and one pair of mip levels.
+        let mut last = None;
+        let [mut prev, mut curr, mut next] = std::array::from_fn(|_| Vec::with_capacity(w));
+        warp.fill_inner_world_row(0, &mut curr);
+        for row in 0..h {
+            if row + 1 < h {
+                warp.fill_inner_world_row(row + 1, &mut next);
+            }
+            for (col, &p) in curr.iter().enumerate() {
+                let Some((x, y)) = world_unit(p, false) else { continue };
+                let Some(hit) = cursor.resolve(&grid, x, y, |id, tex| (tex, fades.get(&id))) else { continue };
+                let (texture, fade) = hit.value;
+                let sample = |tex: &Texture, scale| {
+                    let rho2 =
+                        super::sampling::globe_pixel_rho2(row, col, w, p, &prev, &curr, &next, row + 1 < h, scale, tex);
+                    let (level, filter) = tex.level_index_from_rho2(self.mag, Filter::Linear, rho2);
+                    (level, filter == Filter::Nearest)
+                };
+                let child = sample(texture, hit.scale);
+                let parent = fade.map(|f| sample(&f.tex, (1u32 << f.parent_id.z) as f64));
+                let key = (hit.id, child, parent);
+                let id = if let Some((previous, id)) = last
+                    && previous == key
+                {
+                    id
+                } else {
+                    let id = *ids.entry(key).or_insert_with(|| {
+                        let under = fade.zip(parent).and_then(|(f, (level, nearest))| {
+                            let [scale, x, y] = f.part(&hit.id)?;
+                            Some(Under {
+                                pixels: Pixels::Image(Rc::clone(&f.tex), level),
+                                nearest,
+                                place: [scale as f32, x as f32, y as f32, f.t],
+                            })
+                        });
+                        clips.push([w, h, 0, 0]);
+                        pictures.push(Picture {
+                            pixels: Pixels::Image(Rc::clone(texture), child.0),
+                            nearest: child.1,
+                            under,
+                            vertices: Vec::new(),
+                            place: [0.; 2],
+                            owner: None,
+                            globe: None,
+                            flat: None,
+                        });
+                        pictures.len() - 1
+                    });
+                    last = Some((key, id));
+                    id
+                };
+                samples.set(row * w + col, id, hit.uv(), &mut clips[id]);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+            std::mem::swap(&mut curr, &mut next);
+        }
+        (pictures, clips)
+    }
+
     /// Projected images may cross the antimeridian or use different mip levels in a single quad.
     pub(crate) fn projected_image(
         &self,
@@ -41,9 +116,7 @@ impl RasterParams {
                     pictures.push(Picture {
                         pixels: Pixels::Image(Rc::clone(texture), level),
                         nearest,
-                        vertices: [[0., 0.], [1., 0.], [0., 1.], [0., 1.], [1., 0.], [1., 1.]]
-                            .map(|[x, y]| [0., 0., x, y, 1.])
-                            .into(),
+                        vertices: Vec::new(),
                         place: [0.; 2],
                         under: None,
                         owner: None,

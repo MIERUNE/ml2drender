@@ -336,9 +336,10 @@ impl ProjectionState {
     fn take_suspended(
         &mut self,
         view: &reproject::ProjectedView,
+        pitch: f64,
     ) -> Option<(reproject::ProjectedView, Rc<reproject::Warp>, View)> {
         let views = self.suspended.as_mut()?;
-        let index = views.iter().position(|(v, _, _)| v == view)?;
+        let index = views.iter().position(|(v, warp, _)| v == view && warp.has_crs_pitch(pitch))?;
         Some(views.remove(index))
     }
 
@@ -1035,7 +1036,7 @@ impl Renderer {
         }
     }
 
-    /// The pitch in degrees at which a globe shows. Only the WebGPU prototype has one.
+    /// Camera pitch in degrees, set by the WebGPU prototype.
     fn tilt(&self) -> f64 {
         #[cfg(feature = "gpu-prototype")]
         return self.gpu_pitch;
@@ -1432,11 +1433,13 @@ impl Renderer {
     /// rendered directly into the projected output; image sources are rendered in Mercator and
     /// warped. Call `needs()` again afterwards.
     pub fn set_projected_view(&mut self, view: &reproject::ProjectedView) -> Result<(), Error> {
-        if matches!(self.projection.active(), Some(ActiveProjection::Projected(v, _)) if v == view) {
+        let pitch = if view.tiled || view.margin != 0 { 0. } else { self.tilt() };
+        if matches!(self.projection.active(), Some(ActiveProjection::Projected(v, warp)) if v == view && warp.has_crs_pitch(pitch))
+        {
             return Ok(());
         }
         let tiled = self.tiled();
-        let cached = self.projection.take_suspended(view);
+        let cached = self.projection.take_suspended(view, pitch);
         let (next, mercator) = if let Some((v, warp, camera)) = cached {
             (ActiveProjection::Projected(v, warp), Some(camera))
         } else {
@@ -1444,7 +1447,7 @@ impl Renderer {
                 Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
                 _ => None,
             };
-            let (warp, camera) = reproject::Warp::for_camera(view, previous)?;
+            let (warp, camera) = reproject::Warp::for_camera(view, previous, pitch)?;
             (ActiveProjection::Projected(view.clone(), Rc::new(warp)), camera)
         };
         self.projection.suspend_current(view, self.view);

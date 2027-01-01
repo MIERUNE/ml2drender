@@ -152,13 +152,14 @@ export class Core {
     this.#tilt(view);
   }
   setProjectedView(projjson: object, bbox: [number, number, number, number], view: View) {
-    if (view.pitch || this.#terrain) throw new Error('Projected views require zero pitch and no terrain');
+    if (this.#terrain) throw new Error('Projected views do not support terrain');
+    if (view.pitch !== undefined && !(view.pitch >= 0 && view.pitch <= 60)) throw new Error('GPU pitch must be in 0..=60 degrees');
     const [ok, out] = call(this.#w, JSON.stringify(projjson), (p, n) => this.#w.renderer_set_projected_view(
       this.#handle, p, n, ...bbox, view.bearing ?? 0, view.width, view.height, view.pixelRatio ?? 1, 0, 0));
     if (!ok) throw new Error(text(out));
     this.#tilt(view);
   }
-  /** A tilted globe needs other tiles, so this comes before `provide`. */
+  /** A tilted view needs other tiles, so this comes before `provide`. */
   #tilt({ pitch = 0 }: View) {
     this.#pitch = pitch;
     this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, pitch);

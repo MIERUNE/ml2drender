@@ -10,13 +10,15 @@ The [terminal map](../../examples/terminal/README.md) is an experimental second 
 
 ## Composing a projection with pitch and terrain
 
-The WebGPU prototype already supports a tilted globe with style terrain. Its globe shader, terrain mesh and mark placement still use their own camera. Explicit PROJJSON output draws at zero pitch. The software perspective entry point currently accepts Mercator viewports.
+The WebGPU prototype already supports a tilted globe with style terrain. Its globe shader, terrain mesh and mark placement still use their own camera. Explicit PROJJSON viewports support a flat surface at 0–60 degrees of pitch in the WebGPU prototype. The software perspective entry point currently accepts Mercator viewports.
 
 The shared camera has an internal path for testing projected surfaces. Use an untilted output transform. The source tile cover can have a different center, bearing and pixel ratio. The camera takes its target from the inverse projection of the output center and samples the DEM there. On a planar CRS it derives one local height scale from the square root of the absolute projection Jacobian determinant in device pixels per square meter. This preserves area scale locally even if the two axes have different scales. On a sphere it lifts points along the local radius and interpolates homogeneous coordinates during the transition to Mercator. Apply pitch and near-plane clipping before perspective division.
 
 Lines and terrain triangles use the same eye coordinates. The regular-grid shortcut assumes constant screen steps, so it is disabled for these transforms. A missing inverse at the target gives no surface. Vertices beyond the existing globe horizon are rejected. Triangles that straddle a projection boundary still need subdivision and clipping.
 
-Before enabling pitched PROJJSON output, compute tile coverage for the tilted view, drape textures using per-vertex coordinates, and use the same depth and inverse mapping for picking. The flat ground inverse cannot recover a point on a curved surface. Check labels and collision placement against the visible surface, including the far grid, before enabling that combination in either public API.
+For a flat CRS plane, the warp applies perspective after bearing. The inverse mesh covers the tilted footprint before requesting tiles. Raster tiles and fading parents select mip levels independently from neighboring output pixels. Vectors, label anchors and feature queries use the same forward transform. Changes in pitch invalidate screen positions while preserving CRS geometry.
+
+Terrain on a projected surface still needs height-dependent coverage, texture draping and picking against the visible depth. The flat ground inverse cannot recover a point on a curved surface. Check labels and collision placement against the visible surface, including the far grid, before enabling that combination in either public API.
 
 ## First experiment — a terminal map
 

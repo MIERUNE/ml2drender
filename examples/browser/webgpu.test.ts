@@ -88,11 +88,12 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   await ready();
   assert.equal(await select.inputValue(), 'webgpu');
   await page.locator('#projection [data-value=globe]').click();
-  await page.waitForFunction(() => document.querySelector<HTMLOptionElement>('#top-b option[value=webgpu]')?.disabled);
+  await page.waitForFunction(() => location.hash.includes('view=globe'));
   await ready();
-  assert.equal(await select.inputValue(), 'continuous');
+  assert.equal(await select.inputValue(), 'webgpu');
+  assert.deepEqual(await center('b'), await center('a'));
   await page.locator('#projection [data-value=flat]').click();
-  await page.waitForFunction(() => document.querySelector<HTMLSelectElement>('#top-b .engine')?.value === 'webgpu');
+  await page.waitForFunction(() => location.hash.includes('view=flat'));
   await ready();
   assert.deepEqual(await center('b'), [255, 68, 0, 255]);
   await select.selectOption('continuous');
@@ -100,8 +101,8 @@ test('compare CPU and WebGPU frames, switch views and restore the renderer', asy
   assert.deepEqual(await center('b'), [255, 68, 0, 255]);
   await page.goto(base + '?projection#map=4/0/0&layout=single&style=liberty&view=EPSG:8857&b=webgpu');
   await ready();
-  assert.equal(await select.inputValue(), 'continuous');
-  assert.match(await page.locator('#top-b .stats').innerText(), /CPU for this projection/);
+  assert.equal(await select.inputValue(), 'webgpu', await page.locator('#top-b .stats').innerText());
+  assert.deepEqual(await center('b'), [255, 68, 0, 255]);
 
   // The initial upload alone needs more Wasm memory than the 128 MiB CPU default.
   // A fallback can still produce the right pixels, so check the selected engine too.

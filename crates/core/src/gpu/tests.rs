@@ -3550,7 +3550,7 @@ fn projected_output_retains_its_own_point_and_box_queries() {
 }
 
 #[test]
-fn projected_crs_uses_output_geometry_and_rejects_uncomposed_cameras() {
+fn projected_crs_uses_output_geometry_and_rejects_terrain() {
     let styles = [
         json!({"id":"land","type":"fill","source":"s","paint":{"fill-color":"red"}}),
         json!({"id":"edge","type":"line","source":"s","paint":{"line-width":2}}),
@@ -3568,8 +3568,8 @@ fn projected_crs_uses_output_geometry_and_rejects_uncomposed_cameras() {
         tiled: false,
     };
     r.set_projected_view(&crs).unwrap();
-    assert!(r.gpu_frame_at_pitch(10.).is_err());
     let mut gpu = Gpu::default();
+    gpu.apply(&r.gpu_frame_at_pitch(10.).unwrap());
     gpu.apply(&r.gpu_frame().unwrap());
     assert_eq!(gpu.header["skipped"], json!([]));
     for kind in ["fill", "line"] {
@@ -3588,4 +3588,64 @@ fn projected_crs_uses_output_geometry_and_rejects_uncomposed_cameras() {
     r.set_projected_view(&crs).unwrap();
     r.set_gpu_terrain([-1., -1., 1., 1.], [2, 2], vec![1.; 4]).unwrap();
     assert!(r.gpu_frame().is_err());
+}
+
+#[test]
+fn projected_pitch_expands_the_cover_and_updates_hits_before_drawing() {
+    // Only the tilted view crosses the equator into a new row of raster tiles.
+    let doc = json!({"version":8,"sources":{
+        "s":{"type":"geojson","data":{"type":"Point","coordinates":[0.,0.5]}},
+        "r":{"type":"raster","tiles":["/r/{z}/{x}/{y}"],"tileSize":512}},
+        "layers":[{"id":"photo","type":"raster","source":"r"},
+                  {"id":"north","type":"circle","source":"s","paint":{"circle-radius":5}}]});
+    let mut r = Renderer::new(&doc.to_string(), view()).unwrap();
+    r.enable_feature_queries();
+    r.reuse_projected_views(true);
+    let mut crs = crate::reproject::ProjectedView {
+        projjson: ml2d_projection::test_crs::geographic(),
+        bbox: [-1., -2.5, 1., -0.5],
+        width: 256,
+        height: 256,
+        pixel_ratio: 2.,
+        margin: 0,
+        bearing: 0.,
+        tiled: false,
+    };
+    r.set_projected_view(&crs).unwrap();
+    let mut gpu = Gpu::default();
+    let flat = r.view.height;
+    for (step, pitch) in [0., 60., 0., 60.].into_iter().enumerate() {
+        assert!(r.set_gpu_pitch(pitch));
+        r.set_projected_view(&crs).unwrap();
+        let cover = r.view.height;
+        if pitch == 0. {
+            assert_eq!(cover, flat);
+        } else {
+            assert!(cover > 2 * flat);
+        }
+        if step == 1 {
+            assert!(!r.needs().is_empty());
+        }
+        loop {
+            let needs = r.needs();
+            if needs.is_empty() {
+                break;
+            }
+            for resource in needs {
+                r.provide(&resource.url, None);
+            }
+        }
+        gpu.apply(&r.gpu_frame_at_pitch(pitch).unwrap());
+        assert_eq!(gpu.header["skipped"], json!([]));
+        // The point is one viewport height north of center. Derive its CSS
+        // location independently of Warp and compare the published hit index.
+        let y = 128. - 128. * 384. / (384. + 256. * 60f64.to_radians().sin());
+        let idx = r.take_feature_index().unwrap();
+        let hit = idx.query_json(&json!({"bounds":[128.,y,128.,y]}).to_string()).unwrap();
+        assert_eq!(hit.contains("north"), pitch == 60., "{pitch}: {hit}");
+    }
+    crs.tiled = true;
+    r.set_projected_view(&crs).unwrap();
+    assert!(!r.set_gpu_pitch(30.));
+    assert!(matches!(r.gpu_frame_at_pitch(30.), Err(Error::Unsupported(_))));
 }

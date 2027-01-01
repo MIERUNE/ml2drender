@@ -122,7 +122,7 @@ impl Warp {
         // On a sphere the orthographic domain is a disk. Rotation preserves the cell's
         // half-diagonal. The larger axis scale bounds it in CRS units, even for a
         // non-square pixel. Leave a guard for rounding at the horizon.
-        let horizon = sphere.map(|(r, [lon, lat])| {
+        let horizon = sphere.filter(|_| self.perspective.is_none()).map(|(r, [lon, lat])| {
             let [l, b, right, t] = self.bbox;
             let dx = (right - l).abs() / self.full_size[0] as f64;
             let dy = (t - b).abs() / self.full_size[1] as f64;
