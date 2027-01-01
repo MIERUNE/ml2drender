@@ -94,6 +94,17 @@ Try a 2D wind barbs layer between a fill and its labels. This exercises a reason
 
 Compare the command format with the [rendering backend experiments](rendering-backends.md). Keep Rust bucket layouts private. A layer that needs arbitrary pixel shading may need a different interface. Decide whether to expose a public plugin API after testing a second use case.
 
+## Could SVG and glTF be optional output backends?
+
+Try loading each exporter on its first request. Share registration and lifetime management with custom layers. A layer contributes drawing commands, while an exporter consumes batches at the [stage that fits its output](rendering-backends.md#where-to-separate-drawing-from-preparation).
+
+| Backend | Input from core | First check |
+| --- | --- | --- |
+| [SVG](rendering-backends.md#candidate-svg-export) | Projected paths, placed symbols, images and clips in style order for one settled view | Export a dashed road across two tiles. Check that the dash phase continues across the seam and that the road stays editable as a path. |
+| [glTF / GLB](rendering-backends.md#candidate-gltf-export) | Styled geometry in local meters for an area and reference zoom, before camera projection | Export a polygon spanning two tiles. Check its dimensions and ensure the mesh has no internal seam. Report screen-only layers such as the wind barbs as unsupported. |
+
+Run [tile joining](rendering-backends.md#join-tile-pieces-for-export) only for exports that need whole features. Keep the format writers in the optional modules. Compare output and peak memory with static builds. Verify that ordinary raster draws allocate no export buffers and record no extra commands.
+
 ## Native packaging options
 
 Keep static linking available for Rust, CLI, Node, Python and Apple. Evaluate optional packages for Node and Python against a full static install. A Rust dynamic library per platform could expose a versioned C function table to both bindings. Compare loading that library directly with registering it through a Node addon or Python extension. Use the same operations and tests as Wasm, with a host-specific ABI.
