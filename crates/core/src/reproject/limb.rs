@@ -88,6 +88,15 @@ impl Limb {
 }
 
 impl Warp {
+    /// Pixel to update, inward neighbor and coverage for the GPU edge pass.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn gpu_boundary(&self) -> impl ExactSizeIterator<Item = [u32; 3]> + '_ {
+        self.boundary_pixels().iter().map(|p| {
+            let neighbor = if p.center_inside { p.idx } else { p.neighbor.unwrap_or(p.idx) };
+            [p.idx as u32, neighbor as u32, p.cov16 as u32]
+        })
+    }
+
     /// Cached subpixel boundary entries (`0 < cov < 1`) for non-globe bounded projections.
     pub(super) fn boundary_pixels(&self) -> &[BoundaryPixel] {
         let slot = usize::from(self.offset != 0);

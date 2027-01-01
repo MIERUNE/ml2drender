@@ -79,7 +79,65 @@ impl LineBucket {
     }
 }
 
+fn projected<S: Shapes>(
+    shapes: &S,
+    bucket: &LineBucket,
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    clip: [usize; 4],
+    out: &mut super::super::gpu::Projected,
+) {
+    let style = LineStyle::new(layer, ctx, &Target::new(0, 0));
+    let mut dashes = Vec::new();
+    let tile = LineTile::new(&style, tf, (clip, Some(tf.mask)), None, &mut dashes);
+    let painter = StripPainter::new(&style, &tile, clip, ctx.tile_to_world(&tf.tile), None);
+    let mut rotations = None;
+    let mut get_rotations = || Rc::clone(rotations.get_or_insert_with(|| ctx.rotations(&tf.tile)));
+    let mut scratch = S::Scratch::default();
+    let mut vertices = super::strip::VertexScratch::default();
+    bucket.with_triangles(|tess| {
+        for (slot, &line) in tess.lines.iter().enumerate() {
+            let (base, mesh) = out.start();
+            let at = mesh.indices.len();
+            shapes.add(slot, base, mesh, &mut scratch);
+            let f = shapes.feature(slot);
+            let dash =
+                tile.dash.unwrap_or_else(|| style.dash(&mut dashes, Some(f), &tf.tile)).map(|i| dashes[i].texture());
+            let start = base as usize * S::STRIDE;
+            if painter
+                .project_gpu(
+                    &mut vertices,
+                    f,
+                    dash,
+                    tess.slice(line),
+                    &mut get_rotations,
+                    base,
+                    &mut mesh.vertices[start..],
+                    S::STRIDE,
+                    &mut mesh.indices[at..],
+                )
+                .is_none()
+            {
+                mesh.vertices.truncate(start);
+                mesh.indices.truncate(at);
+            }
+        }
+    });
+}
+
 impl Shapes for LineBucket {
+    fn project(
+        self: &Rc<Self>,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        clip: [usize; 4],
+        out: &mut super::super::gpu::Projected,
+    ) {
+        projected(&**self, self, layer, ctx, tf, clip, out)
+    }
+
     const KIND: &'static str = "line";
     /// The position, both extrusion vectors in a byte for each axis, and the slot with two flags.
     const STRIDE: usize = 4;
@@ -116,6 +174,17 @@ impl Shapes for LineBucket {
 struct Dashed(Rc<LineBucket>);
 
 impl Shapes for Dashed {
+    fn project(
+        self: &Rc<Self>,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        clip: [usize; 4],
+        out: &mut super::super::gpu::Projected,
+    ) {
+        projected(&**self, &self.0, layer, ctx, tf, clip, out)
+    }
+
     const KIND: &'static str = "dash";
     const LAYER: &'static str = LineBucket::KIND;
     /// Like a solid line, with the distance along it before the slot, and how much longer the line is
@@ -162,6 +231,17 @@ struct Graded {
 }
 
 impl Shapes for Graded {
+    fn project(
+        self: &Rc<Self>,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        clip: [usize; 4],
+        out: &mut super::super::gpu::Projected,
+    ) {
+        projected(&**self, &self.lines.0, layer, ctx, tf, clip, out)
+    }
+
     const KIND: &'static str = "gradient";
     const LAYER: &'static str = LineBucket::KIND;
     /// Like a dashed line, with the progress and the row before the slot.
@@ -281,7 +361,7 @@ pub(crate) fn prepare<'a>(
         shapes.repeat = Some(Repeat::Line {
             along: super::style::dash_along_scale(ctx.transform.zoom, &shapes.tile),
             pattern,
-            offset: EXTENT / ctx.tile_px(&shapes.tile),
+            offset: if ctx.transform.is_projected() { -1. } else { EXTENT / ctx.tile_px(&shapes.tile) },
             soft: if gradient.is_some() { 1. } else { 1. / ctx.transform.pixel_ratio },
             dash,
             gradient: gradient.transpose()?,

@@ -7,6 +7,8 @@ interface Exports extends MemoryExports {
     width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;
+  renderer_set_projected_view(handle: number, ptr: number, len: number, left: number, bottom: number,
+    right: number, top: number, bearing: number, width: number, height: number, ratio: number, margin: number, tiled: number): number;
   renderer_set_view(handle: number, lng: number, lat: number, zoom: number, bearing: number,
     width: number, height: number, pixelRatio: number, margin: number, tiled: number): void;
   renderer_enable_feature_queries(handle: number): void;
@@ -147,6 +149,13 @@ export class Core {
   }
   setView(view: View) {
     this.#w.renderer_set_view(this.#handle, ...args(view));
+    this.#tilt(view);
+  }
+  setProjectedView(projjson: object, bbox: [number, number, number, number], view: View) {
+    if (view.pitch || this.#terrain) throw new Error('Projected views require zero pitch and no terrain');
+    const [ok, out] = call(this.#w, JSON.stringify(projjson), (p, n) => this.#w.renderer_set_projected_view(
+      this.#handle, p, n, ...bbox, view.bearing ?? 0, view.width, view.height, view.pixelRatio ?? 1, 0, 0));
+    if (!ok) throw new Error(text(out));
     this.#tilt(view);
   }
   /** A tilted globe needs other tiles, so this comes before `provide`. */
