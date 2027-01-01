@@ -68,6 +68,17 @@ impl ExtrusionLight {
         self.shade(rgb, self.incidence(normal), ao as f32, gradient as f32)
     }
 
+    /// What multiplies the image of a pattern, which takes the peak for a color of middle brightness.
+    pub(crate) fn pattern(&self, normal: Vertex, ao: f64, gradient: f64) -> [f32; 3] {
+        let ambient = 1. - self.intensity;
+        let direct = ((0.5 + self.intensity).max(1.) - ambient) * (self.incidence(normal) * self.radius).min(1.) as f32;
+        self.direct.map(|color| {
+            let color = color as f32;
+            let minimum = if self.explicit_ambient { 0. } else { 0.3 * (1. - color) };
+            (color * (ambient * (1. - ao as f32) + direct) * gradient as f32).clamp(minimum, 1.)
+        })
+    }
+
     fn shade(&self, rgb: [f32; 3], cos: f64, ao: f32, gradient: f32) -> [f32; 3] {
         let luminance = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
         let peak = (1. - luminance + self.intensity).max(1.);

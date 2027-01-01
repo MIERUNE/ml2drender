@@ -18,6 +18,7 @@ use crate::gpu::{
 use crate::query::BuildingTile;
 use crate::render::changes::{Changes, Revision};
 use crate::render::light::Occlusion;
+use crate::sprite::StyleImage;
 use std::{ops::Range, sync::Arc};
 type Vertex = [f64; 3];
 
@@ -274,8 +275,21 @@ pub(crate) struct TileMesh {
     pub(crate) pattern: Option<PatternView>,
 }
 
+/// The image of a building in a layer with a pattern.
+fn image_of<'a>(
+    layer: &Layer,
+    ctx: &Ctx<'a>,
+    tf: &TileFeatures,
+    feature: &BucketFeature,
+) -> Option<&'a Rc<StyleImage>> {
+    let pattern = layer.paint(Paint::FillExtrusionPattern);
+    let name = ctx.eval_paint(layer, pattern, Some(feature), &tf.tile, ctx.transform.zoom.floor());
+    let image = ctx.images.get(pattern::image_name(&name)?)?;
+    (image.w > 0 && image.h > 0).then_some(image)
+}
+
 /// `None` if the building does not show.
-/// `shared` gives the images of a layer with a pattern.
+/// `shared` takes the images of a layer with a pattern.
 fn style_of(
     layer: &Layer,
     ctx: &Ctx,
@@ -302,13 +316,8 @@ fn style_of(
     }
     let image = match shared {
         Some(shared) => {
-            let pattern = layer.paint(Paint::FillExtrusionPattern);
-            let name = ctx.eval_paint(layer, pattern, Some(feature), &tf.tile, ctx.transform.zoom.floor());
-            let [at, size, ratio, _] = shared.image(ctx, &name, 1., 0.);
             // Like on the CPU, a building without its image is not there.
-            if size == 0. {
-                return None;
-            }
+            let [at, size, ratio, _] = shared.sprite(image_of(layer, ctx, tf, feature)?, 1.);
             Some([at as u32, size as u32, ratio.abs().to_bits()])
         }
         None => None,
