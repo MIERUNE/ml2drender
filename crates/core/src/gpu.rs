@@ -13,7 +13,7 @@ use crate::{
     render::{
         self,
         circle::gpu::CircleRow,
-        gpu::picture::{Picture, Pixels},
+        gpu::picture::{Picture, Pixels, Upload},
         gpu::{
             Classes, Geometry, HeldShades, HeldTile, Outline, PaintInputs, Repeat, Replaced, Rule, Shade, Shades,
             Shared, TileShapes,
@@ -36,6 +36,8 @@ use std::sync::{Arc, Weak};
 
 pub(crate) mod bent;
 pub(crate) mod camera;
+mod header;
+use header::{Cover, Create, Draw, Numbers, Resize};
 pub(crate) mod relief;
 pub(crate) mod terrain;
 
@@ -246,13 +248,15 @@ impl Meshes {
 enum Run {
     Surface(Arc<Vec<[u32; 4]>>, Range<usize>),
     Words(Vec<u32>),
+    Pixels(Upload),
 }
 
 impl Run {
-    fn words(&self) -> &[u32] {
+    fn part(&self) -> GpuFramePart<'_> {
         match self {
-            Self::Surface(rows, run) => rows[run.clone()].as_flattened(),
-            Self::Words(words) => words,
+            Self::Surface(rows, run) => GpuFramePart::Words(rows[run.clone()].as_flattened()),
+            Self::Words(words) => GpuFramePart::Words(words),
+            Self::Pixels(upload) => GpuFramePart::Bytes(upload.read().2.as_flattened()),
         }
     }
 }
@@ -278,7 +282,7 @@ impl GpuFrame {
         let mut cursor = 0;
         let runs = self.runs.iter().flat_map(move |(at, run)| {
             let before = &self.payload[std::mem::replace(&mut cursor, *at)..*at];
-            [GpuFramePart::Bytes(before), GpuFramePart::Words(run.words())]
+            [GpuFramePart::Bytes(before), run.part()]
         });
         let rest = self.runs.last().map_or(0, |(at, _)| *at);
         std::iter::once(GpuFramePart::Bytes(&self.head)).chain(runs).chain([GpuFramePart::Bytes(&self.payload[rest..])])
@@ -298,12 +302,11 @@ impl GpuFrame {
 
 #[derive(Default)]
 struct Writer {
-    // Small writes and images are copied as they arrive. Surfaces and new meshes
-    // are whole vectors already, so they stay where they are.
+    // Only copy small writes. Meshes, surfaces and images stay in their original allocations.
     payload: Vec<u8>,
     runs: Vec<(usize, Run)>,
     run_bytes: usize,
-    writes: Vec<J>,
+    writes: Vec<header::Write>,
 }
 
 impl Writer {
@@ -319,46 +322,49 @@ impl Writer {
     }
 
     /// Keep the original allocation, including for partial terrain updates.
-    fn owned_words(&mut self, mesh: u32, buffer: &str, at: usize, words: Vec<u32>) {
+    fn owned_words(&mut self, mesh: u32, buffer: &'static str, at: usize, words: Vec<u32>) {
         let start = self.len();
         self.run(Run::Words(words));
         self.record(mesh, buffer, at * 4, start);
     }
 
     fn run(&mut self, run: Run) {
-        self.run_bytes += std::mem::size_of_val(run.words());
+        self.run_bytes += match run.part() {
+            GpuFramePart::Words(words) => size_of_val(words),
+            GpuFramePart::Bytes(bytes) => bytes.len(),
+        };
         self.runs.push((self.payload.len(), run));
     }
 
-    fn finish(self, header: &str) -> GpuFrame {
-        let size = header.len().next_multiple_of(4);
-        let mut head = Vec::with_capacity(4 + size);
-        head.extend_from_slice(&(size as u32).to_le_bytes());
-        head.extend_from_slice(header.as_bytes());
-        head.resize(4 + size, b' ');
+    fn finish(self, header: &impl serde::Serialize) -> GpuFrame {
+        let mut head = vec![0; 4];
+        serde_json::to_writer(&mut head, header).expect("serializable GPU header");
+        head.resize(head.len().next_multiple_of(4), b' ');
+        let size = (head.len() - 4) as u32;
+        head[..4].copy_from_slice(&size.to_le_bytes());
         GpuFrame { head, payload: self.payload, runs: self.runs }
     }
 
     /// Write to `offset` of a buffer. `offset` and the length are multiples of four.
-    fn write(&mut self, mesh: u32, buffer: &str, offset: usize, bytes: impl Iterator<Item = [u8; 4]>) {
+    fn write(&mut self, mesh: u32, buffer: &'static str, offset: usize, bytes: impl Iterator<Item = [u8; 4]>) {
         let start = self.len();
         self.payload.extend(bytes.flatten());
         self.record(mesh, buffer, offset, start);
     }
 
-    fn record(&mut self, mesh: u32, buffer: &str, offset: usize, start: usize) {
+    fn record(&mut self, mesh: u32, buffer: &'static str, offset: usize, start: usize) {
         let length = self.len() - start;
         if length == 0 {
             return;
         }
-        self.writes.push(json!({"mesh":mesh,"buffer":buffer,"offset":offset,"start":start,"length":length}));
+        self.writes.push(header::Write { mesh, buffer, offset, start, length, scatter_end: None });
     }
 
-    fn words(&mut self, mesh: u32, buffer: &str, at: usize, v: &[u32]) {
+    fn words(&mut self, mesh: u32, buffer: &'static str, at: usize, v: &[u32]) {
         self.write(mesh, buffer, at * 4, v.iter().map(|w| w.to_le_bytes()));
     }
 
-    fn words_u16(&mut self, mesh: u32, buffer: &str, at: usize, v: &[u32]) {
+    fn words_u16(&mut self, mesh: u32, buffer: &'static str, at: usize, v: &[u32]) {
         let pairs = v.chunks(2).map(|pair| {
             let a = (pair[0] as u16).to_le_bytes();
             let b = pair.get(1).map_or(0u16, |&w| w as u16).to_le_bytes();
@@ -419,7 +425,7 @@ fn translucent(shade: &Shade) -> bool {
 /// Write how a channel changed.
 fn update(
     out: &mut Writer,
-    resizes: &mut Vec<J>,
+    resizes: &mut Vec<Resize>,
     (id, k): (u32, usize),
     held: &mut HeldShades,
     new: Shades,
@@ -496,12 +502,12 @@ fn update(
             let old_mode = class_mode(&held.classes);
             let new_mode = class_mode(&new.classes);
             if new_mode != old_mode {
-                resizes.push(json!({
-                    "mesh": id,
-                    "channel": k,
-                    "classMode": new_mode,
-                    "classSize": if new_mode == CLASS_INDEXED { slots * 4 } else { 0 },
-                }));
+                resizes.push(Resize::Classes {
+                    mesh: id,
+                    channel: k,
+                    class_mode: new_mode,
+                    class_size: if new_mode == CLASS_INDEXED { slots * 4 } else { 0 },
+                });
                 if new_mode == CLASS_INDEXED {
                     let classes = &new.classes.as_ref().expect("indexed classes").1;
                     out.words(id, CLASS[k], 0, classes);
@@ -517,7 +523,7 @@ fn update(
                     out.shades(id, k, run.start, &new.shades[run], packed);
                 }
             } else {
-                resizes.push(json!({"mesh": id, "channel": k, "size": new.shades.len() * stride, "packed": packed}));
+                resizes.push(Resize::Shades { mesh: id, channel: k, size: new.shades.len() * stride, packed });
                 out.shades(id, k, 0, &new.shades, packed);
             }
             *held = new;
@@ -530,7 +536,7 @@ fn update(
 fn vertex_buffer<const N: usize>(
     out: &mut Writer,
     next: &mut u32,
-    creates: &mut Vec<J>,
+    creates: &mut Vec<Create>,
     drops: &mut Vec<u32>,
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
@@ -544,7 +550,7 @@ fn vertex_buffer<const N: usize>(
 
 fn write_vertices<const N: usize>(
     next: &mut u32,
-    creates: &mut Vec<J>,
+    creates: &mut Vec<Create>,
     drops: &mut Vec<u32>,
     old: Option<(u32, usize, impl AsRef<[[u32; N]]>)>,
     rows: &[[u32; N]],
@@ -562,13 +568,13 @@ fn write_vertices<const N: usize>(
     }
     let cap = if prev_cap > 0 && rows.len() > prev_cap { rows.len().max(prev_cap + prev_cap / 2) } else { rows.len() };
     *next += 1;
-    creates.push(json!({"mesh":*next,"vertices":cap * std::mem::size_of::<[u32; N]>()}));
+    creates.push(Create::Vertices { mesh: *next, vertices: cap * size_of::<[u32; N]>() });
     write(*next, cap, &[]);
     (*next, cap)
 }
 
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
-fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &str, old: &[[u32; N]], new: &[[u32; N]]) {
+fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &'static str, old: &[[u32; N]], new: &[[u32; N]]) {
     for run in changed_records(old, new) {
         out.words(id, buffer, run.start * N, new[run].as_flattened());
     }
@@ -1395,7 +1401,7 @@ impl Renderer {
                             if pictures.is_empty() {
                                 out.payload.truncate(start);
                             } else {
-                                samples.push(json!({"pixels":start,"uv":true}));
+                                samples.push(Cover::Samples { pixels: start, uv: true });
                                 tiles.push((
                                     (layer.index, render::dummy_tile()),
                                     Part::Pictures(kind, pictures, numbers),
@@ -1489,19 +1495,19 @@ impl Renderer {
         let added = meshes.sheet.take_new();
         if sizes != [0, 0] {
             let room = sizes.map(|n| (n + n / 2).max(1024));
-            let bytes = |[quads, texels]: [usize; 2]| json!({"quads":quads * 4,"texels":texels * 4});
+            let bytes = |[quads, texels]: [usize; 2]| header::Sheet { quads: quads * 4, texels: texels * 4 };
             let sheet = match &mut meshes.sheet_room {
                 Some((id, held)) => {
                     if sizes.iter().zip(&*held).any(|(n, held)| n > held) {
                         // Leave the one that still fits as it is.
                         *held = [0, 1].map(|k| if sizes[k] > held[k] { room[k] } else { held[k] });
-                        grows.push(json!({"mesh":*id,"sheet":bytes(*held)}));
+                        grows.push(Create::Sheet { mesh: *id, sheet: bytes(*held) });
                     }
                     *id
                 }
                 None => {
                     meshes.next += 1;
-                    creates.push(json!({"mesh":meshes.next,"sheet":bytes(room)}));
+                    creates.push(Create::Sheet { mesh: meshes.next, sheet: bytes(room) });
                     meshes.sheet_room = Some((meshes.next, room));
                     meshes.next
                 }
@@ -1528,7 +1534,7 @@ impl Renderer {
                 // After so many layers, it matters little if an old mark hides a pixel of an outline.
                 mark = if outside(&part) || matches!(part, Part::Globe(_)) { mark % (NO_MARK - 1) + 1 } else { mark };
             }
-            let mut lift = J::Null;
+            let mut lift = None;
             let (owner, shapes) = match part {
                 Part::Shapes(owner, shapes) => (owner, *shapes),
                 Part::Lifted(mut shapes, shrinks) => {
@@ -1538,7 +1544,7 @@ impl Renderer {
                         Some(Relief::Flat(flat)) => flat.numbers().to_vec(),
                         _ => Vec::new(),
                     };
-                    lift = json!({"near":near,"far":far,"numbers":numbers});
+                    lift = Some(header::Lift { near, far, numbers: Numbers(numbers) });
                     (shapes.clip, shapes.on_ground) = (view_clip, Some([false, shrinks]));
                     (None, *shapes)
                 }
@@ -1546,21 +1552,37 @@ impl Renderer {
                     let globe = globe.expect("a globe");
                     let mut draw = json!({"kind":"globe","mesh":0,"clip":clip,"mark":mark,"pieces":[],"color":color});
                     on_whole_globe(&mut draw, globe, &self.transform);
-                    draws.push(draw);
+                    draws.push(Draw::Other(draw));
                     continue;
                 }
                 Part::Background(color) => {
-                    draws.push(json!({"kind":"background","mesh":0,"clip":clip,"toScreen":color,"mark":0,"pieces":[]}));
+                    draws.push(Draw::Other(
+                        json!({"kind":"background","mesh":0,"clip":clip,"toScreen":color,"mark":0,"pieces":[]}),
+                    ));
                     continue;
                 }
                 Part::Sheets(parts) => {
                     for render::background::gpu::Sheeted { turn, to_screen, globe, fill } in parts {
                         let (kind, color, repeat) = match fill {
-                            Ok((image, offset, along)) => ("sheets", image, json!({"offset":offset,"along":along})),
-                            Err(color) => ("world", color, J::Null),
+                            Ok((image, offset, along)) => {
+                                ("sheets", image, Some(header::SheetRepeat { offset: offset.map(f64::from), along }))
+                            }
+                            Err(color) => ("world", color, None),
                         };
-                        draws.push(json!({"kind":kind,"mesh":0,"clip":clip,"toScreen":to_screen,"turn":turn,"mark":0,
-                            "pieces":[],"sheet":sheet,"color":color,"repeat":repeat,"owner":world_owner,"globe":globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice)}));
+                        draws.push(Draw::Sheet {
+                            kind,
+                            mesh: 0,
+                            clip,
+                            to_screen,
+                            turn,
+                            mark: 0,
+                            pieces: [],
+                            sheet,
+                            color: color.map(f64::from),
+                            repeat,
+                            owner: world_owner,
+                            globe: globe.map(Numbers::boxed),
+                        });
                     }
                     continue;
                 }
@@ -1574,7 +1596,7 @@ impl Renderer {
                     if let Some(globe) = globe.filter(|globe| !globe.covers_view) {
                         on_whole_globe(&mut draw, globe, &self.transform);
                     }
-                    draws.push(draw);
+                    draws.push(Draw::Other(draw));
                     meshes.numbers.insert(key.0, (id, cap, numbers));
                     continue;
                 }
@@ -1595,11 +1617,12 @@ impl Renderer {
                         let mut image = |pixels: &Pixels| {
                             let i = images.iter().position(|i| i.pixels.same(pixels)).unwrap_or_else(|| {
                                 meshes.next += 1;
-                                let (width, height, texels) = pixels.read();
+                                let upload = pixels.upload();
+                                let (width, height, _) = upload.read();
                                 let start = out.len();
-                                out.payload.extend(texels.as_flattened());
+                                out.run(Run::Pixels(upload));
                                 let id = meshes.next;
-                                new_images.push(json!({"image":id,"start":start,"width":width,"height":height}));
+                                new_images.push(header::Image { image: id, start, width, height });
                                 images.push(Image { id, pixels: pixels.clone(), used: false });
                                 images.len() - 1
                             });
@@ -1607,15 +1630,32 @@ impl Renderer {
                             images[i].id
                         };
                         let id_of = image(&picture.pixels);
-                        let under = picture.under.map(
-                            |under| json!({"image":image(&under.pixels),"nearest":under.nearest,"place":under.place}),
-                        );
+                        let under = picture.under.map(|under| header::Under {
+                            image: image(&under.pixels),
+                            nearest: under.nearest,
+                            place: under.place.map(f64::from),
+                        });
                         let count = picture.vertices.len();
                         let (turn, to_screen) = picture.flat.unwrap_or(([1., 0.], [1., 1., 0., 0.]));
-                        draws.push(json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":to_screen,"mark":0,
-                            "turn":turn,"owner":owner,"pieces":[[first,count]],"globe":picture.globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice),
-                            "picture":{"image":id_of,"direct":projected.is_some(),
-                            "numbers":numbers,"nearest":picture.nearest,"place":picture.place,"under":under}}));
+                        draws.push(Draw::Picture {
+                            kind,
+                            mesh: id,
+                            clip,
+                            to_screen,
+                            mark: 0,
+                            turn,
+                            owner,
+                            pieces: [[first, count]],
+                            globe: picture.globe.map(Numbers::boxed),
+                            picture: header::Picture {
+                                image: id_of,
+                                direct: projected.is_some(),
+                                numbers,
+                                nearest: picture.nearest,
+                                place: picture.place.map(f64::from),
+                                under,
+                            },
+                        });
                         first += count;
                     }
                     continue;
@@ -1630,7 +1670,7 @@ impl Renderer {
                         &rows,
                     );
                     let clip = if upright { view_clip } else { clip };
-                    draws.push(json!({"kind":"circle","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]],"upright":upright}));
+                    draws.push(Draw::Other(json!({"kind":"circle","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]],"upright":upright})));
                     meshes.circles.insert(key.0, (id, cap, rows));
                     continue;
                 }
@@ -1645,14 +1685,16 @@ impl Renderer {
                             let count = grid.index_count();
                             let index16 = grid.vertex_count() <= 65535;
                             let index_bytes = if index16 { count.div_ceil(2) * 4 } else { count * 4 };
-                            creates.push(json!({
-                                "mesh": meshes.next,
-                                "vertex": grid.vertex_count() * 16,
-                                "index": index_bytes,
-                                "index16": index16,
-                                "class": 0,
-                                "shades": [],
-                            }));
+                            creates.push(Create::Mesh {
+                                mesh: meshes.next,
+                                vertex: grid.vertex_count() * 16,
+                                index: index_bytes,
+                                index16,
+                                class: 0,
+                                modes: None,
+                                packed: None,
+                                shades: Vec::new(),
+                            });
                             let indices = grid.indices();
                             if index16 {
                                 out.words_u16(meshes.next, "index", 0, &indices);
@@ -1690,8 +1732,10 @@ impl Renderer {
                         (Some(bent), _) => bent.pieces(level),
                         _ => Vec::new(),
                     };
-                    draws.push(json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"base":base(clear),
-                        "mark":0,"pieces":pieces,"grid":view.map(camera::GridView::uniforms),"bent":bent.is_some()}));
+                    draws.push(Draw::Other(
+                        json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"base":base(clear),
+                        "mark":0,"pieces":pieces,"grid":view.map(camera::GridView::uniforms),"bent":bent.is_some()}),
+                    ));
                     continue;
                 }
                 Part::Buildings(rows, view, ground, wall, patch) => {
@@ -1753,7 +1797,7 @@ impl Renderer {
                             });
                         }
                     }
-                    draws.push(draw);
+                    draws.push(Draw::Other(draw));
                     meshes.buildings.insert(slot, (id, cap, rows));
                     continue;
                 }
@@ -1764,9 +1808,23 @@ impl Renderer {
                     let ([dx, dy, dz, intensity], [r, g, b], direct) = scene_light().uniforms();
                     let direction = [dx, dy, dz].map(f64::from);
                     let [x, y, z] = globe.expect("a globe").in_tile(&tile, direction);
-                    draws.push(json!({"kind":"extrusion","mesh":id,"clip":clip,"toScreen":place.to_screen,"turn":place.turn,
-                        "mark":0,"pieces":[[0,rows.len()]],"globe":place.numbers.as_slice(),
-                        "globeLight":{"explicitAmbient":scene_light().explicit_ambient,"ambient":[r,g,b,intensity],"direct":direct,"onGlobe":[x,y,z],"onMap":direction}}));
+                    draws.push(Draw::GlobeBuilding {
+                        kind: "extrusion",
+                        mesh: id,
+                        clip,
+                        to_screen: place.to_screen,
+                        turn: place.turn,
+                        mark: 0,
+                        pieces: [[0, rows.len()]],
+                        globe: Numbers::boxed(place.numbers),
+                        globe_light: header::GlobeLight {
+                            explicit_ambient: scene_light().explicit_ambient,
+                            ambient: [r, g, b, intensity].map(f64::from),
+                            direct: direct.map(f64::from),
+                            on_globe: [x, y, z],
+                            on_map: direction,
+                        },
+                    });
                     meshes.globe_buildings.insert(key, (id, cap, rows));
                     continue;
                 }
@@ -1782,8 +1840,14 @@ impl Renderer {
                             drops.extend(before.map(|(id, _)| id));
                             meshes.next += 1;
                             let [instance, record, paint] = new.capacity;
-                            creates.push(json!({"mesh":meshes.next,
-                                "label":{"instance":instance * 8,"record":record * 24,"paint":paint * 24}}));
+                            creates.push(Create::Label {
+                                mesh: meshes.next,
+                                label: header::LabelBuffers {
+                                    instance: instance * 8,
+                                    record: record * 24,
+                                    paint: paint * 24,
+                                },
+                            });
                             (meshes.next, None)
                         }
                     };
@@ -1794,9 +1858,24 @@ impl Renderer {
                     let clip = if labels.upright { view_clip } else { clip };
                     for [halo, fill] in &labels.passes {
                         let globe = labels.globe.as_ref();
-                        draws.push(json!({"mesh":id,"kind":"label","pieces":[[0, new.instances.len()]],"clip":clip,
-                            "toScreen":labels.to_screen,"mark":0,"upright":labels.upright,"globe":globe.map(|g| g.0.as_slice()),"turn":globe.map(|g| g.1),"label":{"sheet":meshes.sheet_room.map(|(id, _)| id),
-                            "gamma":labels.gamma,"linear":labels.linear,"halo":halo,"fill":fill}}));
+                        draws.push(Draw::Label {
+                            mesh: id,
+                            kind: "label",
+                            pieces: [[0, new.instances.len()]],
+                            clip,
+                            to_screen: labels.to_screen,
+                            mark: 0,
+                            upright: labels.upright,
+                            globe: globe.map(|g| Numbers::boxed(g.0)),
+                            turn: globe.map(|g| g.1),
+                            label: header::Label {
+                                sheet,
+                                gamma: labels.gamma.into(),
+                                linear: labels.linear,
+                                halo: *halo,
+                                fill: *fill,
+                            },
+                        });
                     }
                     meshes.labels.insert(key, (id, new));
                     continue;
@@ -1840,16 +1919,16 @@ impl Renderer {
                     let modes: Vec<u32> = channels.iter().map(|c| class_mode(&c.classes)).collect();
                     let sizes: Vec<_> =
                         channels.iter().map(|c| c.shades.len() * if c.packed { 4 } else { 16 }).collect();
-                    creates.push(json!({
-                        "mesh": id,
-                        "vertex": vertices as usize * shapes.stride * 4,
-                        "index": index_bytes,
-                        "index16": index16,
-                        "class": hashes.len() * 4,
-                        "modes": modes,
-                        "packed": channels.iter().map(|c| c.packed).collect::<Vec<_>>(),
-                        "shades": sizes,
-                    }));
+                    creates.push(Create::Mesh {
+                        mesh: id,
+                        vertex: vertices as usize * shapes.stride * 4,
+                        index: index_bytes,
+                        index16,
+                        class: hashes.len() * 4,
+                        modes: Some(modes),
+                        packed: Some(channels.iter().map(|c| c.packed).collect()),
+                        shades: sizes,
+                    });
                     out.owned_words(id, "vertex", 0, mesh.vertices);
                     if index16 {
                         out.words_u16(id, "index", 0, &mesh.indices);
@@ -1857,7 +1936,7 @@ impl Renderer {
                         out.owned_words(id, "index", 0, mesh.indices);
                     }
                     for (k, channel) in channels.iter().enumerate() {
-                        if modes[k] == CLASS_INDEXED {
+                        if class_mode(&channel.classes) == CLASS_INDEXED {
                             let classes = &channel.classes.as_ref().expect("indexed classes").1;
                             out.words(id, CLASS[k], 0, classes);
                         }
@@ -1879,51 +1958,55 @@ impl Renderer {
             };
             // An interior leaves its mark, and an outline avoids it.
             let (interior, avoid) = if shapes.outline == Outline::Outside { (mark, mark) } else { (0, NO_MARK) };
-            let repeat = match &shapes.repeat {
-                None => J::Null,
-                Some(Repeat::Fill { offset, along, outlined }) => {
-                    json!({"offset":offset,"along":along,"outlined":outlined})
+            let repeat = shapes.repeat.as_ref().map(|repeat| match *repeat {
+                Repeat::Fill { offset, along, outlined } => {
+                    header::Repeat::Fill { offset: offset.map(f64::from), along, outlined }
                 }
-                Some(Repeat::Line { along, offset, soft, dash, gradient, .. }) => {
-                    json!({"along":along,"shift":offset,"soft":soft,"dash":dash,"gradient":gradient})
-                }
-            };
-            let draw = |kind, pieces, mark| {
-                let mut draw = json!({"mesh":id,"kind":kind,"pieces":pieces,"clip":shapes.clip,"toScreen":shapes.to_screen,
-                    "mark":mark,"turn":shapes.turn,"owner":owner,"globe":shapes.globe.as_ref().map(<[f32; render::globe::NUMBERS]>::as_slice)});
-                if !repeat.is_null() {
-                    (draw["repeat"], draw["sheet"]) = (repeat.clone(), json!(sheet));
-                }
-                draw
-            };
+                Repeat::Line { along, offset, soft, dash, gradient, .. } => header::Repeat::Line {
+                    along,
+                    shift: offset,
+                    soft,
+                    dash: dash.map(|v| v.map(f64::from)),
+                    gradient: gradient.map(|v| v.map(f64::from)),
+                },
+            });
             let (kind, outline) = match shapes.repeat {
                 Some(Repeat::Fill { .. }) if projected.is_some() => ("projectedFillPattern", "projectedOutlinePattern"),
                 Some(Repeat::Fill { .. }) => ("fillPattern", "outlinePattern"),
                 Some(Repeat::Line { pattern: true, .. }) => ("linePattern", ""),
                 _ => (shapes.kind, "outline"),
             };
-            let mut interior = draw(kind, held.layout.pieces(usize::from(shapes.indexed)), interior);
-            if let Some(on_ground) = shapes.on_ground {
-                interior["onGround"] = json!(on_ground.map(u8::from));
-            }
-            if !lift.is_null() {
-                (interior["lift"], interior["upright"]) = (lift, json!(true));
-            }
-            if let Some(intensity) = shapes.intensity {
-                interior["intensity"] = json!(intensity);
-            }
-            draws.push(interior);
+            let draw = |kind, pieces, mark, inside: bool, lift: Option<header::Lift>| Draw::Shapes {
+                mesh: id,
+                kind,
+                pieces,
+                clip: shapes.clip,
+                to_screen: shapes.to_screen,
+                mark,
+                turn: shapes.turn,
+                owner,
+                globe: shapes.globe.map(Numbers::boxed),
+                repeat: repeat.clone(),
+                sheet: repeat.as_ref().map(|_| sheet),
+                on_ground: shapes.on_ground.filter(|_| inside).map(|v| v.map(u8::from)),
+                upright: lift.as_ref().map(|_| true),
+                lift,
+                intensity: shapes.intensity.filter(|_| inside).map(f64::from),
+            };
+            draws.push(draw(kind, held.layout.pieces(usize::from(shapes.indexed)), interior, true, lift));
             if shapes.outline != Outline::None {
-                outlines.push(draw(outline, held.layout.pieces(0), avoid));
+                outlines.push(draw(outline, held.layout.pieces(0), avoid, false, None));
             }
             meshes.live.insert(key, (id, held));
         }
         draws.append(&mut outlines);
         if let Some(globe) = globe.filter(|globe| globe.has_ends()) {
             let mut starts = Vec::with_capacity(draws.len());
-            for draw in std::mem::take(&mut draws) {
+            for mut draw in std::mem::take(&mut draws) {
                 starts.push(draws.len());
-                draws.extend(on_both_sides(globe, draw, ["/globe", "/turn", "/toScreen"]));
+                let other = draw.other_side(globe);
+                draws.push(draw);
+                draws.extend(other);
             }
             firsts.iter_mut().for_each(|first| first.0 = starts[first.0]);
         }
@@ -1934,12 +2017,12 @@ impl Renderer {
             .filter(|((first, _), end)| first < end)
             .filter_map(|((first, layer), end)| {
                 let (opacity, blend) = composites.get(layer)?;
-                Some(json!({"first":first,"end":end,"opacity":opacity,"blend":blend.name()}))
+                Some(header::Group { first: *first, end, opacity: *opacity, blend: blend.name() })
             })
             .collect();
         if let Some(air) = air {
             let [x, y, z] = air.sun;
-            draws.push(json!({"kind":"air","mesh":0,"clip":view_clip,"upright":true,"toScreen":[x,y,z,air.blend],"mark":0,"pieces":[],"air":[air.camera[2],air.focal],"tilt":air.tilt.unwrap_or([0., 1.])}));
+            draws.push(Draw::Other(json!({"kind":"air","mesh":0,"clip":view_clip,"upright":true,"toScreen":[x,y,z,air.blend],"mark":0,"pieces":[],"air":[air.camera[2],air.focal],"tilt":air.tilt.unwrap_or([0., 1.])})));
         }
         drops.extend(old.into_values().map(|(id, _)| id));
         drops.extend(old_grids.into_iter().flatten().map(|(id, _)| id));
@@ -1960,23 +2043,25 @@ impl Renderer {
             if let Some(globe) = globe {
                 let numbers = |i: usize| {
                     let (turn, to_screen) = render::gpu::placement(&ctx, &cover[i], [0.; 2]);
-                    json!([i + 1, [], globe.numbers(&cover[i], [0.; 2]).as_slice(), turn, to_screen])
+                    let mut of = globe.numbers(&cover[i], [0.; 2]);
+                    let tile = header::GlobeTile(i + 1, [], Numbers(of), turn, to_screen);
+                    let mut other = to_screen;
+                    let copy = globe
+                        .other_side(&mut of, turn, &mut other)
+                        .then(|| header::GlobeTile(i + 1, [], Numbers(of), turn, other));
+                    std::iter::once(tile).chain(copy)
                 };
                 let mut left = cover.clone();
                 globe.once(&mut left);
-                let tiles = order.into_iter().filter(|&i| left.contains(&cover[i])).map(numbers);
-                return tiles.flat_map(|tile| on_both_sides(globe, tile, ["/2", "/3", "/4"])).collect::<Vec<_>>();
+                let tiles = order.into_iter().filter(|&i| left.contains(&cover[i])).flat_map(numbers);
+                return Cover::Globe(tiles.collect());
             }
-            let quad = |i: usize| json!([i + 1, ctx.tile_corners(&cover[i])]);
-            order.into_iter().map(quad).collect::<Vec<_>>()
+            Cover::Quads(order.into_iter().map(|i| (i + 1, ctx.tile_corners(&cover[i]))).collect())
         };
-        let mut covers: Vec<_> =
-            covers
-                .iter()
-                .map(|tiles| {
-                    if projected.is_some() { output::owners(&mut out, &ctx, tiles, w, h) } else { json!(quads(tiles)) }
-                })
-                .collect();
+        let mut covers: Vec<_> = covers
+            .iter()
+            .map(|tiles| if projected.is_some() { output::owners(&mut out, &ctx, tiles, w, h) } else { quads(tiles) })
+            .collect();
         covers.extend(samples);
         let boundary = projected.as_ref().and_then(|t| t.warp()).filter(|w| !w.all_valid).and_then(|warp| {
             let pixels = warp.gpu_boundary();
@@ -1992,42 +2077,35 @@ impl Renderer {
         let map = transform.reach.as_ref().map(|reach| {
             let far = |i: usize, sign: f64| reach.corners.iter().map(|p| p[i] * sign).fold(f64::NEG_INFINITY, f64::max);
             let shown = [-far(0, -1.), -far(1, -1.), far(0, 1.), far(1, 1.)];
-            json!({"size":[w, h],"margin":margin,"shown":shown})
+            header::Map { size: [w, h], margin, shown }
         });
         // The terrain covers the globe, and nothing is beside it.
         let clear = if seen.is_some_and(|seen| !seen.covers_view) { [0; 4] } else { clear };
-        let header =
-            json!({"width":w - 2 * margin[0],"height":h - 2 * margin[1],"map":map,"drape":drape.map(|d|d.0),"pixelRatio":transform.pixel_ratio,"clear":clear,"creates":creates,"grows":grows,"resizes":resizes,"writes":out.writes,
-            "draws":draws,"drops":drops,"covers":covers,"boundary":boundary,"bent":bent.map(|bent| bent.numbers()),"hidesMarks":hides_marks,"groups":groups,"pending":pending,"skipped":skipped,"images":new_images,"unusedImages":unused_images})
-            .to_string();
+        let header = header::Header {
+            width: w - 2 * margin[0],
+            height: h - 2 * margin[1],
+            map,
+            drape: drape.map(|d| d.0),
+            pixel_ratio: transform.pixel_ratio,
+            clear,
+            creates,
+            grows,
+            resizes,
+            writes: std::mem::take(&mut out.writes),
+            draws,
+            drops,
+            covers,
+            boundary,
+            bent: bent.map(|b| Numbers(b.numbers())),
+            hides_marks,
+            groups,
+            pending,
+            skipped,
+            images: new_images,
+            unused_images,
+        };
         Ok((out.finish(&header), index, inputs))
     }
-}
-
-/// A draw, and the same for the copy of its tile at the other end of the world if the end is within the tile.
-/// The names are those of the numbers for the globe, the turn and the place.
-fn on_both_sides(globe: &render::globe::GlobeCamera, mut draw: J, [numbers, turn, place]: [&str; 3]) -> Vec<J> {
-    let read = |draw: &J, name| draw.pointer(name)?.as_array()?.iter().map(J::as_f64).collect::<Option<Vec<_>>>();
-    let Some(mut of) = read(&draw, numbers).map(|v| v.into_iter().map(|v| v as f32).collect::<Vec<_>>()) else {
-        return vec![draw];
-    };
-    match draw["kind"].as_str() {
-        Some("point" | "kernel" | "label") => render::globe::GlobeCamera::is_mark(&mut of),
-        Some("fill" | "fillPattern") if globe.globeness < 0.98 => render::globe::GlobeCamera::has_no_pole(&mut of),
-        _ => {}
-    }
-    *draw.pointer_mut(numbers).expect("numbers") = json!(of);
-    let pair = |v: Vec<f64>| <[f64; 2]>::try_from(v).ok();
-    let four = |v: Vec<f64>| <[f64; 4]>::try_from(v).ok();
-    let place_of = read(&draw, turn).and_then(pair).zip(read(&draw, place).and_then(four));
-    let Some((turned, mut to_screen)) = place_of else { return vec![draw] };
-    if !globe.other_side(&mut of, turned, &mut to_screen) {
-        return vec![draw];
-    }
-    let mut other = draw.clone();
-    *other.pointer_mut(numbers).expect("numbers") = json!(of);
-    *other.pointer_mut(place).expect("a place") = json!(to_screen);
-    vec![draw, other]
 }
 
 /// Let a draw cover the globe and nothing beside it. A tilted flat map has as many worlds side by side as `tiles`, the

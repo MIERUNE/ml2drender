@@ -1,9 +1,8 @@
 //! Exact output-pixel tile ownership in a projected view.
-use super::{RenderTile, Writer};
-use serde_json::{Value, json};
+use super::{Cover, RenderTile, Writer};
 
 /// Curved tile boundaries use the exact output-pixel ownership of the software backend.
-pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[RenderTile], w: usize, h: usize) -> Value {
+pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[RenderTile], w: usize, h: usize) -> Cover {
     let start = out.len();
     let stride = w.next_multiple_of(2);
     let offset = out.payload.len();
@@ -21,7 +20,7 @@ pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[Render
         } else {
             warp.for_each_covered_run(draw);
         }
-        return json!({"pixels":start});
+        return Cover::Pixels { pixels: start };
     }
     let masks = ctx.masks(tiles, w, h);
     if let Some(map) = masks.first().and_then(|m| m.owners()) {
@@ -30,7 +29,7 @@ pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[Render
                 *dst = (id.wrapping_add(1) as u16).to_le_bytes();
             }
         }
-        return json!({"pixels":start});
+        return Cover::Pixels { pixels: start };
     }
     for (i, mask) in masks.iter().enumerate() {
         let owner = ((i + 1) as u16).to_le_bytes();
@@ -51,5 +50,5 @@ pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[Render
             }
         }
     }
-    json!({"pixels":start})
+    Cover::Pixels { pixels: start }
 }

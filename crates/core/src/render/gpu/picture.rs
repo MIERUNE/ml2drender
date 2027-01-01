@@ -1,8 +1,9 @@
 //! Textured triangles shared by raster, hillshade and color relief.
-use crate::image::Texture;
-use crate::render::dem::DemTile;
+use crate::image::{Level, Texture};
+use crate::render::dem::{Dem, DemTile};
 use crate::tile::RenderTile;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Where the pixels of a texture come from. Clones keep them alive, so that a new one never takes the
 /// address of one that the consumer holds.
@@ -25,14 +26,29 @@ impl Pixels {
         }
     }
 
-    /// The width, the height and the rows.
+    pub(crate) fn upload(&self) -> Upload {
+        match self {
+            Self::Image(texture, level) => Upload::Level(Arc::clone(texture.stored_level(*level))),
+            Self::Slopes(dem, zoom, identity) => {
+                Upload::Level(Arc::clone(dem.slopes(*zoom, *identity).stored_level(0)))
+            }
+            Self::Heights(dem) => Upload::Heights(Arc::clone(dem.shared_elevations())),
+        }
+    }
+}
+
+/// Keep the uploaded rows alive without retaining a tile's neighbors or other mip levels.
+pub(crate) enum Upload {
+    Level(Arc<Level>),
+    Heights(Arc<Dem>),
+}
+
+impl Upload {
     pub(crate) fn read(&self) -> (usize, usize, &[[u8; 4]]) {
-        let level = match self {
-            Self::Image(texture, level) => texture.mip_level(*level),
-            Self::Slopes(dem, zoom, identity) => dem.slopes(*zoom, *identity).mip_level(0),
-            Self::Heights(dem) => return dem.elevations().rows(),
-        };
-        (level.w, level.h, &level.px)
+        match self {
+            Self::Level(level) => (level.w, level.h, &level.px),
+            Self::Heights(dem) => dem.rows(),
+        }
     }
 }
 

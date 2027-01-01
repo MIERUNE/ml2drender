@@ -12,7 +12,7 @@ render-tests = []
 # Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
 scene-capture = []
 # Private experiment: fills as buffers and draws for a WebGPU executor.
-gpu-prototype = ["cpu-extrusion"]
+gpu-prototype = ["cpu-extrusion", "dep:serde"]
 # Experimental zero-pitch building rendering. Standard 2D builds skip this layer.
 cpu-extrusion = []
 perspective = ["gpu-prototype"]
@@ -36,6 +36,7 @@ icu_segmenter = { version = "2.4", default-features = false, features = ["compil
 ml2drender-style = { package = "ml-style-vm", version = "0.2.3" }
 serde_json.workspace = true
 serde_core = "1"
+serde = { version = "1", features = ["derive"], optional = true }
 indexmap = "2"
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"
