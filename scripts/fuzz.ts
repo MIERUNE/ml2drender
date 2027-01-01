@@ -6,10 +6,12 @@ import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 const target = process.env.FUZZ_TARGET ?? 'resource';
-if (target !== 'resource' && target !== 'style' && target !== 'webp') {
-  throw new Error('FUZZ_TARGET must be resource, style or webp.');
+if (!['resource', 'style', 'webp', 'projection', 'font', 'edits'].includes(target)) {
+  throw new Error('Unknown FUZZ_TARGET: ' + target);
 }
-const { pkg, externs, overflow, source } = target === 'webp'
+const { pkg, externs, overflow, source } = target === 'projection'
+  ? { pkg: 'ml2d-projection', externs: ['ml2d_projection'], overflow: 'on', source: 'fuzz/projection.rs' }
+  : target === 'webp'
   ? { pkg: 'ml2d-webp', externs: ['ml2d_webp'], overflow: 'on', source: 'crates/webp/tests/fuzz/webp.rs' }
   : { pkg: 'ml2drender', externs: ['ml2drender', 'serde_json'], overflow: 'off', source: `fuzz/${target}.rs` };
 const runtime = process.env.LIBFUZZER;
@@ -23,6 +25,7 @@ mkdirSync(seeds, { recursive: true });
 
 const messages = execFileSync('cargo', [
   'rustc', '--locked', '--release', '--target-dir', root, '-p', pkg, '--lib',
+  ...(target === 'font' ? ['--features', 'font-faces'] : []),
   '--message-format=json-render-diagnostics', '--', '-Cdebug-assertions=on', `-Coverflow-checks=${overflow}`, '-Cpasses=sancov-module',
   '-Cllvm-args=-sanitizer-coverage-level=3', '-Cllvm-args=-sanitizer-coverage-inline-8bit-counters',
   '-Cllvm-args=-sanitizer-coverage-pc-table', '-Cllvm-args=-sanitizer-coverage-trace-compares',
@@ -60,6 +63,31 @@ if (target === 'webp') {
   }
   seed('rgba', Buffer.from([0, 1, 2, 3, 0, 1, 2, 3, 255]));
   seed('runs', Buffer.from([1, 64, 1, 2, 3, 255, 0, 0, 0, 0, 0]));
+} else if (target === 'projection') {
+  for (const code of [4326, 3857, 32654, 2056, 2154]) {
+    const json = readFileSync(`crates/epsg/data/${code}.json`);
+    seed(String(code), json);
+    const point = Buffer.alloc(16);
+    point.writeDoubleLE(179.99);
+    point.writeDoubleLE(-89.99, 8);
+    seed(`polar-${code}`, Buffer.concat([point, json]));
+  }
+  for (const method of ['Orthographic', 'Equal Earth', 'Mollweide']) {
+    seed(method, Buffer.from(JSON.stringify({type: 'ProjectedCRS', base_crs: {datum: {ellipsoid: {radius: 6378137}}},
+      conversion: {method: {name: method}, parameters: []}})));
+  }
+} else if (target === 'font') {
+  for (const [i, path] of files('fixtures/render/assets/fonts', /\.(woff2|ttf)$/).entries()) {
+    const bytes = readFileSync(path);
+    if (bytes.length <= 262144) seed('face-' + i, bytes);
+  }
+} else if (target === 'edits') {
+  const paint = {type: 'paint', id: 'l', property: 'line-width', value: 8};
+  seed('paint', Buffer.from(JSON.stringify([paint])));
+  seed('rollback', Buffer.from(JSON.stringify([paint, {...paint, id: 'missing'}])));
+  const feature = {type: 'Feature', id: 1, properties: {name: 'a'},
+    geometry: {type: 'LineString', coordinates: [[-10, 20], [30, -15]]}};
+  seed('geometry', Buffer.from(JSON.stringify([{type: 'update-geojson', id: 's', upsert: [feature]}])));
 } else if (target === 'style') {
   // A subset keeps the first pass short. Every seed must fit in -max_len.
   const styles = files('fixtures/render/tests', /style\.json$/).filter(path => readFileSync(path).length < 4096);
@@ -83,6 +111,6 @@ if (target === 'webp') {
 }
 const args = process.argv.slice(2);
 if (args.every(arg => arg.startsWith('-'))) args.push(corpus, seeds);
-const run = spawnSync(binary, [`-artifact_prefix=${out}/`, '-timeout=10', '-rss_limit_mb=2048', '-max_len=32768', ...args], { stdio: 'inherit' });
+const run = spawnSync(binary, [`-artifact_prefix=${out}/`, '-timeout=10', '-rss_limit_mb=2048', target === 'font' ? '-max_len=262144' : '-max_len=32768', ...args], { stdio: 'inherit' });
 if (run.error) throw run.error;
 process.exitCode = run.status ?? 1;
