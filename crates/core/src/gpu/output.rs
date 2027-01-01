@@ -1,5 +1,6 @@
-//! Exact output-pixel tile ownership in a projected view.
+//! Which tile owns each pixel of a projected view.
 use super::{Cover, RenderTile, Writer};
+use crate::render::EXTENT;
 
 /// Curved tile boundaries use the exact output-pixel ownership of the software backend.
 pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[RenderTile], w: usize, h: usize) -> Cover {
@@ -51,4 +52,59 @@ pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[Render
         }
     }
     Cover::Pixels { pixels: start }
+}
+
+/// How far in pixels the straight pieces of an outline may be from the edge of a tile.
+const FLAT: f64 = 1. / 16.;
+/// An edge in more pieces than this is not a smooth curve, for example where the projection is cut.
+const MAX_PIECES: usize = 64;
+
+/// The same ownership as `owners`, from the outlines of the tiles instead of a number for every pixel. `None` where
+/// outlines do not tell it: outside the projection, past the latitudes of Mercator, and on a tilted plane or terrain.
+///
+/// Every edge has the same number of pieces, so that neighbors share the points of their common edge.
+pub(super) fn outlines(ctx: &crate::render::Ctx, tiles: &[RenderTile]) -> Option<Cover> {
+    if tiles.is_empty() || !ctx.transform.warp()?.shows_plain_tiles() {
+        return None;
+    }
+    let mut pieces = 1;
+    while !tiles.iter().all(|tile| {
+        let points = edge_points(ctx, tile, 2 * pieces);
+        (0..points.len()).step_by(2).all(|i| {
+            let [a, mid, b] = [0, 1, 2].map(|k| points[(i + k) % points.len()]);
+            // Also false for a point that has no place.
+            (0..2).all(|k| ((a[k] + b[k]) / 2. - mid[k]).abs() <= FLAT)
+        })
+    }) {
+        pieces *= 2;
+        if pieces > MAX_PIECES {
+            return None;
+        }
+    }
+    let mut order: Vec<usize> = (0..tiles.len()).collect();
+    // One of a higher zoom owns the pixels that it shares with its parents.
+    order.sort_by_key(|&i| tiles[i].canonical.z);
+    let fans = order.into_iter().flat_map(|i| {
+        let points = edge_points(ctx, &tiles[i], pieces);
+        let middle = place(ctx, &tiles[i], [EXTENT / 2.; 2]);
+        let next = (points[1..].iter().chain(&points[..1])).copied().collect::<Vec<_>>();
+        (0..points.len()).step_by(2).map(move |k| (i + 1, [middle, points[k], points[k + 1], next[k + 1]]))
+    });
+    Some(Cover::Quads(fans.collect()))
+}
+
+fn place(ctx: &crate::render::Ctx, tile: &RenderTile, p: [f64; 2]) -> [f64; 2] {
+    ctx.transform.world_to_screen(ctx.tile_to_world(tile)(p))
+}
+
+/// Points around a tile, clockwise from its first corner, with `pieces` on each edge.
+fn edge_points(ctx: &crate::render::Ctx, tile: &RenderTile, pieces: usize) -> Vec<[f64; 2]> {
+    let corners = [[0., 0.], [EXTENT, 0.], [EXTENT, EXTENT], [0., EXTENT]];
+    (0..4 * pieces)
+        .map(|i| {
+            let [a, b]: [[f64; 2]; 2] = [corners[i / pieces], corners[(i / pieces + 1) % 4]];
+            let t = (i % pieces) as f64 / pieces as f64;
+            place(ctx, tile, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+        })
+        .collect()
 }
