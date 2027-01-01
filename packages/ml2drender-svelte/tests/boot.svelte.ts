@@ -30,6 +30,7 @@ const props = $state<{ state: HarnessState; view: Camera; customStyle?: StyleSpe
     mounted: true,
     base: 'white',
     globe: false,
+    crs: 'none',
     overlays: [],
     dot: false,
     locked: false,

@@ -12,6 +12,7 @@ export interface HarnessState {
   mounted: boolean;
   base: 'white' | 'black';
   globe: boolean;
+  crs: 'none' | 'ortho';
   overlays: HarnessOverlay[];
   dot: boolean;
   locked: boolean;

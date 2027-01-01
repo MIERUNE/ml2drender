@@ -1,8 +1,11 @@
 import {
-  attachMapCanvas, attachMapPicking, createOverlayCollector, type MapCanvasController, type MapCanvasProjection,
-  type MapCanvasSession, type MapPickingOptions, type MapPointerEvent, type MapSnapshot, type SubmitOutcome, type View, type ViewportSize,
+  createOverlayCollector, type MapCanvasController, type MapCanvasProjection,
+  type MapPickingOptions, type MapPointerEvent, type MapSnapshot, type SubmitOutcome, type View, type ViewportSize,
 } from '@ml2drender/wasm';
-import { createBrowserSession, type BrowserSession, type BrowserSessionOptions } from '@ml2drender/wasm/browser';
+import {
+  createBrowserSession, createInvalidLog, mountFrameworkMapHost, sameCrs,
+  type BrowserSession, type BrowserSessionOptions,
+} from '@ml2drender/wasm/browser';
 import {
   useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref,
 } from 'react';
@@ -40,30 +43,15 @@ export interface MapProps extends Omit<MapSnapshot, 'view' | 'overlays'> {
   children?: ReactNode;
 }
 
-/** A failed download is only requested again by a later draw, which a map at rest never makes. */
-const LOADING_REDRAW_MS = 5000;
-
 const defaultSession = ({ onClick, onHover, sessionOptions }: MapProps) => createBrowserSession({
   immutable: true, queryable: !!(onClick || onHover), overlayErrorPolicy: 'retain-last-valid', ...sessionOptions,
 });
-
-/** Log what is invalid in a declaration once, though each camera update of it reports it again. */
-function createInvalidLog(): (outcome: SubmitOutcome) => void {
-  let logged = '';
-  return outcome => {
-    if (!('diagnostics' in outcome)) return;
-    const invalid = outcome.status === 'rejected' ? outcome.diagnostics : outcome.diagnostics.filter(({ code }) => code === 'invalid');
-    const text = JSON.stringify(invalid);
-    if (invalid.length && text !== logged) console.error('Map update has invalid parts', invalid);
-    logged = text;
-  };
-}
 
 type Declaration = Omit<MapSnapshot, 'view'>;
 
 /** Whether only the view can differ. Small records are often written inline in JSX, so compare their entries. */
 function sameDeclaration(a: Declaration, b: Declaration): boolean {
-  return a.style === b.style && a.overlays === b.overlays && a.featureState === b.featureState
+  return a.style === b.style && sameCrs(a.crs, b.crs) && a.overlays === b.overlays && a.featureState === b.featureState
     && sameEntries(a.sourceVersions, b.sourceVersions) && sameEntries(a.slots, b.slots)
     && sameEntries(a.images, b.images) && sameEntries(a.globalState, b.globalState);
 }
@@ -143,16 +131,44 @@ function createHost() {
       return { center, zoom, bearing, ...size };
     };
 
-    const current = submit = () => {
+    const mounted = mountFrameworkMapHost({
+      canvas,
+      session: own,
+      collector,
+      connectPresented: target => presented.connect(target),
+      interactive,
+      initialCrs: props().crs !== undefined,
+      projection: () => props().projection ?? 'mercator',
+      getView: fullView,
+      onViewChange({ center, zoom, bearing }) {
+        // Without the flush, a second event in the same frame starts from the old view.
+        flushSync(() => props().onViewChange?.({ center, zoom, bearing }));
+      },
+      onResize(next) {
+        size = next;
+        schedule();
+      },
+      onCollectorChange: schedule,
+      pickLayers: () => props().pickLayers,
+      onClick: () => props().onClick,
+      onHover: () => props().onHover,
+      onError: () => props().sessionOptions?.onError,
+    });
+    controller = mounted.controller;
+
+    submit = () => {
       const view = fullView();
       if (!view) return;
-      const { style, sourceVersions, slots, images, globalState, featureState } = props();
-      const next = { style, sourceVersions, slots, images, globalState, featureState, overlays: collector.getSnapshot() };
+      const { style, crs, sourceVersions, slots, images, globalState, featureState } = props();
+      const next: Declaration = { style, crs, sourceVersions, slots, images, globalState, featureState, overlays: collector.getSnapshot() };
+      const crsChanged = declared !== undefined ? !sameCrs(declared.crs, next.crs) : (!accepted && next.crs !== undefined);
+      if (crsChanged) mounted.markCrsChanged();
       const unchangedDeclaration = declared !== undefined && sameDeclaration(declared, next);
       if (unchangedDeclaration && submittedView && sameView(submittedView, view)) return;
       const submission = unchangedDeclaration
         ? own.submitView(view)
         : own.submit({ ...next, view });
+      mounted.trackSubmission(submission);
       declared = next;
       submittedView = view;
       void submission.then(outcome => {
@@ -166,50 +182,11 @@ function createHost() {
       });
     };
 
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const drawn: MapCanvasSession = {
-      ...own,
-      async render(nowMs, hints) {
-        clearTimeout(retry);
-        const frame = await own.render(nowMs, hints);
-        clearTimeout(retry);
-        if (frame?.isLoading && submit === current) retry = setTimeout(() => canvasController.scheduleDraw(), LOADING_REDRAW_MS);
-        return frame;
-      },
-    };
-    const canvasController = controller = attachMapCanvas(drawn, canvas, {
-      projection: () => props().projection ?? 'mercator',
-      getView: fullView,
-      onViewChange: interactive
-        ? ({ center, zoom, bearing }) => {
-            // Without the flush, a second event in the same frame starts from the old view.
-            flushSync(() => props().onViewChange?.({ center, zoom, bearing }));
-          }
-        : undefined,
-      onResize(next) {
-        size = next;
-        schedule();
-      },
-    });
-    const disconnect = presented.connect(own);
-    const unsubscribe = collector.subscribe(schedule);
-    const detachPicking = attachMapPicking(own, canvas, {
-      get layers() { return props().pickLayers; },
-      get onClick() { return props().onClick; },
-      get onHover() { return props().onHover; },
-      get onError() { return props().sessionOptions?.onError; },
-    });
-
     return () => {
       submit = undefined;
       session = undefined;
       controller = undefined;
-      clearTimeout(retry);
-      unsubscribe();
-      disconnect();
-      detachPicking();
-      canvasController.dispose();
-      own.dispose();
+      mounted.dispose();
     };
   }
 

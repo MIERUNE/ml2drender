@@ -111,18 +111,6 @@ export function getPresentedMap(): { readonly current: DisplayedMap | undefined 
   return getMapContext().presented;
 }
 
-/** Log what is invalid in a declaration once, though each camera update of it reports it again. */
-export function createInvalidLog(): (outcome: SubmitOutcome) => void {
-  let logged = '';
-  return outcome => {
-    if (!('diagnostics' in outcome)) return;
-    const invalid = outcome.status === 'rejected' ? outcome.diagnostics : outcome.diagnostics.filter(({ code }) => code === 'invalid');
-    const text = JSON.stringify(invalid);
-    if (invalid.length && text !== logged) console.error('Map update has invalid parts', invalid);
-    logged = text;
-  };
-}
-
 // Compare small inline declarations while reading their reactive fields. Keep
 // only scalar values, since a proxy may be mutated between effects. For large
 // data keep tracking dependencies but submit conservatively instead of retaining

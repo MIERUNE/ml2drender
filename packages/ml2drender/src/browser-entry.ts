@@ -1,9 +1,14 @@
-import type { View } from './api.ts';
-import { attachMapCanvas, type MapCanvasController, type MapCanvasOptions, type MapCanvasSession, type ViewportSize } from './browser.ts';
+import type { Crs, View } from './api.ts';
+import {
+  attachMapCanvas, type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection,
+  type MapCanvasSession, type ViewportSize,
+} from './browser.ts';
+import type { OverlayCollector } from './collector.ts';
 import { defaultLang } from './ideographs.ts';
 import { createMapSession, type GlyphLoader, type SessionOptions } from './index.ts';
 import { BROWSER_MEMORY_LIMIT, supportsMemoryLimit } from './wasm-memory.ts';
 import type { WorkerReady, WorkerStart } from './map-worker.ts';
+import { attachMapPicking, type MapPickingOptions, type MapPointerEvent } from './picking.ts';
 import type { MapSession, MapSnapshot, SubmitOutcome } from './session.ts';
 import { createWorkerSession, type WorkerMapSession } from './worker-session.ts';
 
@@ -33,6 +38,142 @@ export interface BrowserMap {
 
 /** A failed download is only requested again by a later draw, which a map at rest never makes. */
 const LOADING_REDRAW_MS = 5000;
+
+function withLoadingRetry(
+  session: BrowserSession,
+  scheduleDraw: () => void,
+  isActive: () => boolean,
+): { session: MapCanvasSession; cancel: () => void } {
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  return {
+    session: {
+      ...session,
+      async render(nowMs, hints) {
+        clearTimeout(retry);
+        const frame = await session.render(nowMs, hints);
+        clearTimeout(retry);
+        if (frame?.isLoading && isActive()) retry = setTimeout(scheduleDraw, LOADING_REDRAW_MS);
+        return frame;
+      },
+    },
+    cancel() { clearTimeout(retry); },
+  };
+}
+
+/**
+ * Log what is invalid in a declaration once, though each camera update of it reports it again.
+ * @internal
+ */
+export function createInvalidLog(): (outcome: SubmitOutcome) => void {
+  let logged = '';
+  return outcome => {
+    if (!('diagnostics' in outcome)) return;
+    const invalid = outcome.status === 'rejected' ? outcome.diagnostics : outcome.diagnostics.filter(({ code }) => code === 'invalid');
+    const text = JSON.stringify(invalid);
+    if (invalid.length && text !== logged) console.error('Map update has invalid parts', invalid);
+    logged = text;
+  };
+}
+
+function sameJsonValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => sameJsonValue(v, b[i]));
+  }
+  const left = Object.entries(a), right = b as Record<string, unknown>;
+  return left.length === Object.keys(b).length && left.every(([key, value]) => Object.hasOwn(b, key) && sameJsonValue(value, right[key]));
+}
+
+/**
+ * Structural equality for CRS definitions so inline PROJJSON/grid objects do not trigger redundant submissions.
+ * @internal
+ */
+export function sameCrs(a: Crs | undefined, b: Crs | undefined): boolean {
+  return sameJsonValue(a, b);
+}
+
+/**
+ * Options for mounting a framework `<Map>` component onto a canvas.
+ * @internal
+ */
+export interface FrameworkMapHostOptions {
+  canvas: HTMLCanvasElement;
+  session: BrowserSession;
+  collector: OverlayCollector;
+  connectPresented: (session: BrowserSession) => () => void;
+  interactive: boolean;
+  initialCrs: boolean;
+  projection: () => MapCanvasProjection;
+  getView: () => View | undefined;
+  onViewChange: (view: View) => void;
+  onResize: (size: ViewportSize) => void;
+  onCollectorChange: () => void;
+  pickLayers: () => MapPickingOptions['layers'];
+  onClick: () => ((event: MapPointerEvent) => void) | undefined;
+  onHover: () => ((event: MapPointerEvent | undefined) => void) | undefined;
+  onError: () => ((error: unknown) => void) | undefined;
+}
+
+/**
+ * Mounted canvas, picking, presentation, and CRS-transition guard for a framework `<Map>` component.
+ * @internal
+ */
+export interface FrameworkMapHost {
+  readonly controller: MapCanvasController;
+  markCrsChanged(): void;
+  trackSubmission(submission: Promise<SubmitOutcome>): void;
+  dispose(): void;
+}
+
+/**
+ * Shared canvas, picking, retry, and CRS-transition lifecycle for React and Svelte `<Map>` components.
+ * @internal
+ */
+export function mountFrameworkMapHost(options: FrameworkMapHostOptions): FrameworkMapHost {
+  let disposed = false;
+  // Gestures need the projection math of a presented frame on the new grid.
+  let gridRevision = options.initialCrs ? Infinity : 0;
+  let latest: Promise<SubmitOutcome> | undefined;
+  const retry = withLoadingRetry(options.session, () => controller.scheduleDraw(), () => !disposed);
+  const controller = attachMapCanvas(retry.session, options.canvas, {
+    projection: options.projection,
+    getView: () => gridRevision > (options.session.presented.getSnapshot()?.revision ?? 0) ? undefined : options.getView(),
+    onViewChange: options.interactive ? options.onViewChange : undefined,
+    onResize: options.onResize,
+  });
+  const disconnect = options.connectPresented(options.session);
+  const unsubscribe = options.collector.subscribe(options.onCollectorChange);
+  const detachPicking = attachMapPicking(options.session, options.canvas, {
+    get layers() { return options.pickLayers(); },
+    get onClick() { return options.onClick(); },
+    get onHover() { return options.onHover(); },
+    get onError() { return options.onError(); },
+  });
+  return {
+    controller,
+    markCrsChanged() {
+      controller.motion.cancel();
+      gridRevision = Infinity;
+    },
+    trackSubmission(submission) {
+      latest = submission;
+      void submission.then(outcome => {
+        if (disposed || outcome.status === 'disposed' || latest !== submission) return;
+        if (gridRevision === Infinity) gridRevision = 'revision' in outcome ? outcome.revision : 0;
+      });
+    },
+    dispose() {
+      disposed = true;
+      retry.cancel();
+      unsubscribe();
+      disconnect();
+      detachPicking();
+      controller.dispose();
+      options.session.dispose();
+    },
+  };
+}
 
 function serveGlyphs(loadGlyphs: GlyphLoader): { port: MessagePort; close: () => void } {
   const { port1, port2 } = new MessageChannel();
@@ -189,19 +330,9 @@ export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
       else if (outcome.status === 'rejected') console.error('Map update rejected', outcome.diagnostics);
     }, sessionOptions.onError ?? console.error);
   };
-  let retry: ReturnType<typeof setTimeout> | undefined;
   let disposed = false;
-  const drawn: MapCanvasSession = {
-    ...session,
-    async render(nowMs, hints) {
-      clearTimeout(retry);
-      const frame = await session.render(nowMs, hints);
-      clearTimeout(retry);
-      if (frame?.isLoading && !disposed) retry = setTimeout(() => controller.scheduleDraw(), LOADING_REDRAW_MS);
-      return frame;
-    },
-  };
-  const controller = attachMapCanvas(drawn, canvas, {
+  const retry = withLoadingRetry(session, () => controller.scheduleDraw(), () => !disposed);
+  const controller = attachMapCanvas(retry.session, canvas, {
     projection, interactive, dragRotate, inertia, pixelPan, adaptivePixelRatio, doubleClickZoom, keyboard,
     reducedMotion, pixelRatio, now, scheduleFrame, cancelFrame, ResizeObserver,
     onError: sessionOptions.onError,
@@ -227,7 +358,7 @@ export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
     },
     dispose() {
       disposed = true;
-      clearTimeout(retry);
+      retry.cancel();
       controller.dispose();
       session.dispose();
     },

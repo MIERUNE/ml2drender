@@ -1,6 +1,6 @@
 <script lang="ts">
   import {
-    type MapCanvasProjection, type MapSnapshot, type StyleSpecification,
+    type Crs, type MapCanvasProjection, type MapSnapshot, type StyleSpecification,
   } from '@ml2drender/wasm';
   import { createBrowserSession } from '@ml2drender/wasm/browser';
   import { Map, Marker, Overlay, type Camera, type OverlayProps } from '../src/index.ts';
@@ -32,6 +32,20 @@
   const dotLayers: OverlayProps['layers'] = [
     { id: 'dot', type: 'circle', source: 'at', paint: { 'circle-radius': 6, 'circle-color': '#ff00ff' } },
   ];
+  const makeOrtho = (): Crs => ({
+    projjson: {
+      type: 'ProjectedCRS',
+      base_crs: { datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } },
+      conversion: {
+        method: { name: 'Orthographic' },
+        parameters: [
+          { name: 'Latitude of natural origin', value: 0 },
+          { name: 'Longitude of natural origin', value: 0 },
+        ],
+      },
+    },
+    tileMatrixSet: { origin: [-2e7, 2e7] as [number, number], extentAtZoom0: 4e7 },
+  });
 
   let {
     state: current,
@@ -46,6 +60,7 @@
   } = $props();
 
   const projection = $derived<MapCanvasProjection>(current.globe ? 'globe' : 'mercator');
+  const crs = $derived(current.crs === 'ortho' ? makeOrtho() : undefined);
   const style = $derived(
     customStyle ?? makeBase(current.base === 'black' ? '#000000' : '#ffffff', current.globe),
   );
@@ -81,6 +96,7 @@
 {#if current.mounted}
   <Map
     {style}
+    {crs}
     slots={current.overlays.length ? { ...slots } : slots}
     {view}
     {projection}
