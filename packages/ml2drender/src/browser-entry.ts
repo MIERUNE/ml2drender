@@ -106,7 +106,7 @@ export function createBrowserSession({ execution = 'worker', ...options }: Brows
   };
   worker.addEventListener('error', failed);
   worker.addEventListener('message', started);
-  const session = createWorkerSession(worker, { loadResource, onError, onResourceError, immutable });
+  const session = createWorkerSession(worker, { loadResource, onError, onResourceError, immutable, wasm: rest.wasm });
   let disposed = false;
   function dispose() {
     disposed = true;
@@ -142,28 +142,42 @@ export function createBrowserSession({ execution = 'worker', ...options }: Brows
 export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
   const {
     canvas, onViewChange, onSubmit,
-    style, center, zoom, bearing, overlays, images, slots, globalState, featureState, sourceVersions,
+    style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, sourceVersions,
     projection, interactive, dragRotate, inertia, pixelPan, adaptivePixelRatio, doubleClickZoom, keyboard,
     reducedMotion, pixelRatio, now, scheduleFrame, cancelFrame, ResizeObserver, ...sessionOptions
   } = options;
-  let state: BrowserMapState = { style, center, zoom, bearing, overlays, images, slots, globalState, featureState, sourceVersions };
+  let state: BrowserMapState = { style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, sourceVersions };
   let size: ViewportSize | undefined;
   const session = createBrowserSession(sessionOptions);
 
   const view = (): View | undefined => size && { center: [...state.center], zoom: state.zoom, bearing: state.bearing, ...size };
   // Whether anything but the camera and size may have changed since the last full submission.
   let changed = true;
-  // Until a declaration is accepted there is none to move, so each submission carries all of it.
-  let accepted = false;
+  // Gestures need the projection math of a presented frame on the new grid.
+  let gridRevision = crs ? Infinity : 0;
+  let latest: Promise<SubmitOutcome> | undefined;
+  // Until a declaration is accepted there is none to move.
+  let lastValid: View | undefined;
   const submit = () => {
     const current = view();
     if (!current) return;
     const { center: _c, zoom: _z, bearing: _b, ...declared } = state;
-    const submission = changed || !accepted ? session.submit({ ...declared, view: current }) : session.submitView(current);
+    const submission = changed || !lastValid ? session.submit({ ...declared, view: current }) : session.submitView(current);
+    latest = submission;
     changed = false;
     void submission.then(outcome => {
       if (outcome.status === 'disposed') return;
-      if (outcome.status === 'applied') accepted = true;
+      if ('revision' in outcome) {
+        lastValid = current;
+      }
+      if (latest === submission) {
+        if (gridRevision === Infinity) gridRevision = 'revision' in outcome ? outcome.revision : 0;
+        // A rejected center can have no forward projection. Keep gestures usable.
+        if (outcome.status === 'rejected' && state.crs && lastValid) {
+          const { center, zoom, bearing } = lastValid;
+          state = { ...state, center, zoom, bearing };
+        }
+      }
       if (onSubmit) onSubmit(outcome);
       else if (outcome.status === 'rejected') console.error('Map update rejected', outcome.diagnostics);
     }, sessionOptions.onError ?? console.error);
@@ -184,7 +198,7 @@ export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
     projection, interactive, dragRotate, inertia, pixelPan, adaptivePixelRatio, doubleClickZoom, keyboard,
     reducedMotion, pixelRatio, now, scheduleFrame, cancelFrame, ResizeObserver,
     onError: sessionOptions.onError,
-    getView: view,
+    getView: () => gridRevision > (session.presented.getSnapshot()?.revision ?? 0) ? undefined : view(),
     onResize(next) { size = next; submit(); },
     onViewChange(next) {
       state = { ...state, center: next.center, zoom: next.zoom, bearing: next.bearing };
@@ -195,6 +209,10 @@ export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
   return {
     session, controller,
     update(next) {
+      if ('crs' in next) {
+        controller.motion.cancel();
+        gridRevision = Infinity;
+      }
       state = { ...state, ...next };
       const keys = Object.keys(next);
       if (!keys.length || keys.some(key => key !== 'center' && key !== 'zoom' && key !== 'bearing')) changed = true;

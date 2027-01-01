@@ -1271,6 +1271,8 @@ mod tests {
 
         let north = Projection::globe([0.0, 90.0], 667.9, 768.0, 362.0, 1.0);
         let [n_min, n_max] = north.globe_visible_y_range().unwrap();
+        let tilted = Projection::globe([0., 0.], 667.9, 768., 362., 1.).tilted(30., 0.);
+        assert_eq!(tilted.globe_visible_y_range(), None);
         assert_eq!(n_min, f64::NEG_INFINITY);
         assert!(n_max.is_finite() && n_max < 0.5);
 

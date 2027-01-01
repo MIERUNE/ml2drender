@@ -44,8 +44,7 @@ pub(crate) fn globe_extrusions(
     }
     let fixed = |k| ctx.paint(layer, k, None, &dummy_tile());
     let gradient = fixed(Paint::FillExtrusionVerticalGradient).is_truthy();
-    let wall_ao = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallIntensity)).clamp(0., 1.);
-    let wall_radius = num(&fixed(Paint::FillExtrusionAmbientOcclusionWallRadius)).max(0.);
+    let Occlusion { intensity: wall_ao, radius: wall_radius } = Occlusion::walls(layer, ctx);
     let rounding = layer
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)

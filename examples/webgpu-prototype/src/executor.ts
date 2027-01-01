@@ -1260,7 +1260,7 @@ export class Executor {
         ...(perspective ?? rotation ?? (grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
           : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
           : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
-          : globeLight ? [...globeLight.ambient, +!!globeLight.explicitAmbient]
+          : globeLight ? [...globeLight.ambient, +globeLight.explicitAmbient]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
           : [...(spanShift ?? onGround ?? [intensity ?? 0, 0]), 0, 0, pixelRatio]))], i * 64));
     // For flat Mercator views every tile has the same shadow offset in

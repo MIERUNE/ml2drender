@@ -1,12 +1,12 @@
 import { mercatorLat, mercatorY, type ReadonlyView, type View } from './api.ts';
 import {
-  clampGlobeLat, clampZoom, constrainY, globeWeight, transformGlobeView, transformMercatorView, worldSize,
-  type GlobeProjection,
+  clampGlobeLat, clampZoom, constrainY, globeWeight, transformGlobeView, transformMercatorView, transformProjectedView, worldSize,
+  type GlobeProjection, type ProjectedPlane,
 } from './camera.ts';
 
 /** Target camera fields. Omitted fields retain their visible starting values. */
 export interface MercatorMotionOptions {
-  /** Longitude and latitude in degrees. Travel to the nearest world copy. */
+  /** Longitude and latitude in degrees. An explicit CRS follows its projected grid. */
   center?: readonly [lng: number, lat: number];
   /** Target zoom, clamped to -2 through 22. */
   zoom?: number;
@@ -64,10 +64,10 @@ export function createGlobeMotion(projection: GlobeProjection = 'globe'): Mercat
   return createCameraMotion(() => projection);
 }
 
-/** Internal motion factory supporting dynamic Mercator/globe projection switching in `attachMapCanvas`. */
-export function createCameraMotion(getProjection: () => 'mercator' | GlobeProjection): MercatorMotion {
+/** Resolve the projection at the start of each command. */
+export function createCameraMotion(getProjection: () => 'mercator' | GlobeProjection | ProjectedPlane): MercatorMotion {
   let active: symbol | undefined;
-  function begin(startMs: number, durationMs: number, at: (t: number) => View): MercatorAnimation {
+  function begin(startMs: number, durationMs: number, at: (t: number) => View | undefined): MercatorAnimation {
     if (!Number.isFinite(startMs) || !Number.isFinite(durationMs) || durationMs < 0) {
       throw new RangeError('Expected a finite start time and finite non-negative durationMs');
     }
@@ -83,6 +83,10 @@ export function createCameraMotion(getProjection: () => 'mercator' | GlobeProjec
         if (nowMs < latest) return undefined;
         const end = durationMs === 0 || nowMs >= startMs + durationMs;
         const view = at(end ? 1 : Math.max(0, (nowMs - startMs) / durationMs));
+        if (!view) {
+          active = undefined;
+          return undefined;
+        }
         latest = nowMs;
         done = end;
         return { view, done, isCurrent: () => active === id && latest === nowMs };
@@ -91,8 +95,38 @@ export function createCameraMotion(getProjection: () => 'mercator' | GlobeProjec
     };
   }
 
+  function moveProjected(plane: ProjectedPlane, view: ReadonlyView, target: MercatorMotionOptions, now: number, fly: boolean) {
+    const start: View = { ...view, center: [...view.center] };
+    const { zoom, bearing = 0, width, height } = start;
+    const { zoom: z = zoom, bearing: angle = bearing } = target;
+    const center: View['center'] = [...(target.center ?? start.center)];
+    if (![...center, z, angle].every(Number.isFinite)) throw new RangeError('Expected finite camera targets');
+    const a = plane.forward(start.center), b = plane.forward(center);
+    if (!a || !b) throw new RangeError('Center is outside the CRS');
+    const endZoom = target.zoom === undefined ? zoom : clampZoom(z);
+    const turn = shortest(angle - bearing);
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const distance = Math.hypot(dx, dy) / plane.unit(zoom);
+    const arc = fly ? flight(zoom, endZoom, distance, width, height) : undefined;
+    return begin(now, target.durationMs ?? arc?.durationMs ?? 500, t => {
+      const k = ease(t, false);
+      const sample = arc?.at(k);
+      const level = sample?.level ?? zoom + k * (endZoom - zoom);
+      // Interpolate by scale so a double-click anchor stays still throughout the zoom.
+      const fraction = sample?.fraction ?? (endZoom === zoom ? k
+        : Math.expm1((zoom - level) * Math.LN2) / Math.expm1((zoom - endZoom) * Math.LN2));
+      const point = t === 1 ? center : t === 0 || !distance ? start.center
+        : plane.inverse(a[0] + fraction * dx, a[1] + fraction * dy);
+      if (!point) return undefined;
+      const next: View = { ...start, center: [...point], zoom: t === 1 ? endZoom : level };
+      if (turn) next.bearing = bearing + turn * k;
+      return next;
+    });
+  }
+
   function move(view: ReadonlyView, target: MercatorMotionOptions, now: number, fly: boolean) {
     const proj = getProjection();
+    if (typeof proj === 'object') return moveProjected(proj, view, target, now, fly);
     const start = proj === 'mercator' ? transformMercatorView(view, {}) : transformGlobeView(view, { projection: proj });
     const { center: [lng, lat], zoom, bearing = 0, width, height } = start;
     const constrain = (rawLat: number, z: number) => {
@@ -143,7 +177,8 @@ export function createCameraMotion(getProjection: () => 'mercator' | GlobeProjec
     flyTo: (view, target, now) => move(view, target, now, true),
     panInertia(view, [vx, vy], now) {
       const proj = getProjection();
-      const start = proj === 'mercator' ? transformMercatorView(view, {}) : transformGlobeView(view, { projection: proj });
+      const start = typeof proj === 'object' ? { ...view, center: [...view.center] as [number, number] }
+        : proj === 'mercator' ? transformMercatorView(view, {}) : transformGlobeView(view, { projection: proj });
       const velocity = Math.hypot(vx, vy);
       if (!Number.isFinite(velocity)) throw new RangeError('Expected a finite pan velocity');
       // GL JS drag pan defaults. A constant deceleration determines the
@@ -154,9 +189,11 @@ export function createCameraMotion(getProjection: () => 'mercator' | GlobeProjec
       const cx = start.width / 2, cy = start.height / 2;
       return begin(now, seconds * 1000, t => {
         const s = velocity ? distance * ease(t, true) / velocity : 0;
+        const pan = { from: [cx, cy], to: [cx + vx * s, cy + vy * s] } as const;
+        if (typeof proj === 'object') return transformProjectedView(proj, start, pan);
         return proj === 'mercator'
           ? transformMercatorView(start, { from: [0, 0], to: [vx * s, vy * s] })
-          : transformGlobeView(start, { from: [cx, cy], to: [cx + vx * s, cy + vy * s], projection: proj });
+          : transformGlobeView(start, { ...pan, projection: proj });
       });
     },
     cancel() { active = undefined; },
