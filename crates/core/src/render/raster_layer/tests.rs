@@ -350,32 +350,6 @@ fn neutral_scanlines_match_generic_quad_with_masks_and_occlusion() {
     }
 }
 
-#[test]
-fn direct_image_matches_scalar_sampling_across_odd_rows() {
-    let view =
-        crate::View { zoom: 2., width: 35, height: 33, bearing: 13., tiled: false, ..crate::View::tile(0, 0, 0, 35) };
-    let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
-    let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
-    let data = (0..143u8).flat_map(|v| [v, 255 - v, v.rotate_left(3), v.wrapping_mul(11)]).collect();
-    let tex = Texture::new(&crate::image::Image { w: 13, h: 11, data }, false);
-    for mag in [Filter::Nearest, Filter::Linear] {
-        let params = RasterParams { mag, opacity: 0.65, contrast: 1.2, ..RasterParams::default_paint() };
-        let mut got = Target::cleared(35, 33, [17, 38, 49, 93]);
-        let mut expected = Target::cleared(35, 33, [17, 38, 49, 93]);
-        assert!(draw_direct_image(&mut got, &warp, corners, [0., 0., 1.], &tex, &params));
-        // Unit-square homography and magnification throughout the center of the globe.
-        let mut row = Vec::new();
-        for y in 0..33 {
-            warp.fill_inner_world_row(y, &mut row);
-            for (x, &[u, v]) in row.iter().enumerate() {
-                let texel = tex.sample(u as f32, v as f32, mag, Filter::Linear, 0.);
-                expected.blend(y * 35 + x, params.shade(texel, false));
-            }
-        }
-        assert_eq!(got.px, expected.px);
-    }
-}
-
 #[cfg(feature = "gpu-prototype")]
 #[test]
 fn projected_raster_selects_child_and_parent_mips_along_the_tilt() {
@@ -411,4 +385,30 @@ fn projected_raster_selects_child_and_parent_mips_along_the_tilt() {
     assert_eq!(at(64), (0, 0, true, true));
     let (child, parent, mag, parent_mag) = at(20);
     assert!(child >= 1 && child == parent + 1 && !mag && !parent_mag);
+}
+
+#[test]
+fn direct_image_matches_scalar_sampling_across_odd_rows() {
+    let view =
+        crate::View { zoom: 2., width: 35, height: 33, bearing: 13., tiled: false, ..crate::View::tile(0, 0, 0, 35) };
+    let (warp, _) = crate::reproject::Warp::new_globe(&view, 1.);
+    let corners = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+    let data = (0..143u8).flat_map(|v| [v, 255 - v, v.rotate_left(3), v.wrapping_mul(11)]).collect();
+    let tex = Texture::new(&crate::image::Image { w: 13, h: 11, data }, false);
+    for mag in [Filter::Nearest, Filter::Linear] {
+        let params = RasterParams { mag, opacity: 0.65, contrast: 1.2, ..RasterParams::default_paint() };
+        let mut got = Target::cleared(35, 33, [17, 38, 49, 93]);
+        let mut expected = Target::cleared(35, 33, [17, 38, 49, 93]);
+        assert!(draw_direct_image(&mut got, &warp, corners, [0., 0., 1.], &tex, &params));
+        // Unit-square homography and magnification throughout the center of the globe.
+        let mut row = Vec::new();
+        for y in 0..33 {
+            warp.fill_inner_world_row(y, &mut row);
+            for (x, &[u, v]) in row.iter().enumerate() {
+                let texel = tex.sample(u as f32, v as f32, mag, Filter::Linear, 0.);
+                expected.blend(y * 35 + x, params.shade(texel, false));
+            }
+        }
+        assert_eq!(got.px, expected.px);
+    }
 }

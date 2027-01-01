@@ -722,8 +722,6 @@ impl Warp {
     ) -> (Warp, Option<View>) {
         let mut warp =
             Self::frame(proj, crs_key, [x0, y0, x1, y1], bearing, out, margin, pixel_ratio, globe, globeness);
-        // The inverse mesh and source cover must see the tilted footprint too.
-        warp.perspective = Self::crs_pitch(pitch).map(|p| crate::query::Plane::new(warp.full_size, p));
         // The Mercator camera's rotation (`Transform::new`), and the Mercator view below has it too.
         let (sin, cos) = (-bearing.to_radians()).sin_cos();
         let (rows, css_size) = (warp.size[1].div_ceil(GRID) + 1, warp.css_size);
@@ -731,6 +729,8 @@ impl Warp {
         if !globe {
             warp.caps = [1.0, -1.0].map(|side| warp.proj.reaches_pole(side));
         }
+        // The inverse mesh and source cover must see the tilted footprint too.
+        warp.perspective = Self::crs_pitch(pitch).map(|p| crate::query::Plane::new(warp.full_size, p));
         let Some([reference_lng, _]) = warp.reference_point(rows) else {
             return (warp, None);
         };
