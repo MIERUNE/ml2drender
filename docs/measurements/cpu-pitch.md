@@ -95,3 +95,17 @@ This comparison uses the same 132 buildings and the release example above on mac
 For both shadow scenes (`shadows` and `profiles`), the optimized renderer beat `cf5e87ca` in all six runs at every angle. The unchanged ground pass varied by up to 7.4% between those two builds. The orthographic `tile-opacity` scene uses a separate rendering path. It still took 13.6% longer than the version that gave translucent buildings full-strength shadows.
 
 All 13 RGBA checksums matched `cf5e87ca`, including `5446012d94fb0a3e` for `tile-opacity`. The example's PNG output also matched byte for byte at 0°, 1°, 15°, 30°, 37.5°, 45°, 50°, 55° and 60°.
+
+## Rasterizing flat roofs with two opacities
+
+The orthographic `tile-opacity` scene now uses the four-pixel flat-roof pass to record both the visible roof and the highest caster in the more opaque group. A shorter building can cast a darker shadow even where a taller roof hides it. The SIMD maximum used for ground AO also updates the second height buffer. Partial groups and the padding outside the material window keep the per-pixel calculation.
+
+I ran the zero-pitch example on macOS arm64 in all six orders of the three builds, twice per order. These are median thread CPU times over 12 runs per build, each with one warm-up and 21 timed frames.
+
+| Build | Median (ms) | Range of run medians (ms) | RGBA checksum |
+|---|---:|---:|---|
+| Full-strength shadows (`df450726`) | 3.594 | 3.144–4.476 | `5b3d8d4903279896` |
+| Weighted shadows, scalar roof centers (`d0da82dd`) | 4.756 | 3.750–5.200 | `5446012d94fb0a3e` |
+| Weighted shadows, SIMD roof centers | 3.850 | 3.409–4.539 | `5446012d94fb0a3e` |
+
+The SIMD version took 19.0% less time than `d0da82dd` and was faster in all 12 comparisons. It still took 7.1% longer than the version that gave all buildings full-strength shadows. The other four zero-pitch scenes kept their checksums. This optimization applies when grounded buildings have two opacities, flat roofs and a shared ray step.

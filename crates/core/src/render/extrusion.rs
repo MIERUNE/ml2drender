@@ -1129,9 +1129,18 @@ fn flat_centers<S: fearless_simd::Simd>(
         *h = keep.select(z, old).to_array();
         *owner = keep.select(id, u32x4::from_slice(simd, owner)).to_array();
     }
-    let strength = f32x4::splat(simd, strength);
-    for e in emitters.as_chunks_mut::<4>().0 {
-        *e = strength.max_precise(f32x4::from_slice(simd, e)).to_array();
+    raise_span(simd, emitters, strength);
+}
+
+/// The AO and shadow maxima are independent of which roof wins the depth test.
+#[cfg(simd)]
+#[inline(always)]
+fn raise_span<S: fearless_simd::Simd>(simd: S, values: &mut [f32], level: f32) {
+    use fearless_simd::{f32x4, prelude::*};
+    debug_assert!(values.len().is_multiple_of(4));
+    let level = f32x4::splat(simd, level);
+    for v in values.as_chunks_mut::<4>().0 {
+        *v = level.max_precise(f32x4::from_slice(simd, v)).to_array();
     }
 }
 
@@ -1385,12 +1394,12 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
             return;
         }
         let mut tails = [c_lo..c_hi, 0..0];
-        if flat && normal_buf.is_empty() && visible_y && !columns.as_ref().is_some_and(|c| c.mixed()) {
+        if flat && normal_buf.is_empty() && visible_y && !columns.as_ref().is_some_and(|c| c.weighted.is_some()) {
             let win_lo = c_lo.max(window.x0);
             let win_hi = c_hi.min(window.x1);
             if win_lo + 4 <= win_hi {
                 let count = (win_hi - win_lo) / 4 * 4;
-                if let Some(cols) = columns.as_deref_mut() {
+                if let Some(cols) = columns.as_deref_mut().filter(|c| c.stronger.is_none()) {
                     let mut x = win_lo;
                     let end = win_lo + count;
                     while x < end {
@@ -1443,6 +1452,13 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
                     }
                 } else {
                     let i = row + win_lo;
+                    // Two grounded opacity classes share the ordinary flat-roof pass.
+                    // Even a hidden roof can be the tallest of the stronger casters.
+                    if let Some(([_, high], stronger)) = columns.as_deref_mut().and_then(|c| c.stronger.as_mut())
+                        && shape.opacity == *high
+                    {
+                        raise_span(simd, &mut stronger[i..i + count], shape.height);
+                    }
                     let heights = &mut height_buf[i..i + count];
                     let vi = window.index(win_lo, y);
                     let owners = &mut roof_ids[vi..vi + count];
@@ -2966,7 +2982,7 @@ impl ShadowSweep {
                 return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
                     self.run_simd(simd, [heights, stronger], *alpha, None));
             }
-            if !columns.mixed() && self.shared_steps() && self.k >= 1e-4 {
+            if columns.weighted.is_none() && self.shared_steps() && self.k >= 1e-4 {
                 self.run_intervals(heights, columns)
             } else {
                 let mut shadow = vec![0.; heights.len()];
@@ -3346,14 +3362,6 @@ impl ShadowColumns {
             columns.weighted = Some(Casters::default());
         }
         Some(columns)
-    }
-
-    fn mixed(&self) -> bool {
-        #[cfg(simd)]
-        if self.stronger.is_some() {
-            return true;
-        }
-        self.weighted.is_some()
     }
 
     fn caster(&mut self, idx: usize, top: f32, shape: &FeatureShape, hi: f32) {
@@ -4137,6 +4145,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn two_opacity_flat_roofs_keep_hidden_casters_across_the_clip() {
+        use super::{FeatureShape, RoofFace, RoofWindow, ShadowSweep};
+        let shapes = [(20., 0.2), (12., 0.8), (8., 0.8)].map(|(height, opacity)| FeatureShape {
+            faces: 0..1,
+            bbox: [0., 0., 19., 4.],
+            height,
+            base: 0.,
+            opacity,
+            color: [0; 3],
+            roof: Roof::horizontal(f64::from(height)),
+        });
+        let faces = [RoofFace::Quad([[0., 0.], [19., 0.], [19., 4.], [0., 4.]])];
+        // Two full groups, three tail pixels and padding on both sides.
+        let window = RoofWindow { x0: 3, y0: 1, x1: 14, y1: 3 };
+        let draw = |normals: &mut [[f32; 3]]| {
+            let sweep = ShadowSweep::new(19, 4, [0., 1.], 1.);
+            let mut columns = sweep.columns(&shapes, false, None).unwrap();
+            let mut heights = [-1.; 76];
+            let mut emitters = [0.; 76];
+            let mut ids = [u32::MAX; 22];
+            let mut masks = [0; 22];
+            for (id, shape) in shapes.iter().enumerate() {
+                super::rasterize_roof(
+                    &shapes,
+                    &faces,
+                    window,
+                    RoofWindow { x0: 0, y0: 0, x1: 19, y1: 4 },
+                    shape.opacity,
+                    1.,
+                    (0., 0., 19, 4),
+                    &mut heights,
+                    Some(&mut columns),
+                    &mut emitters,
+                    normals,
+                    &mut ids,
+                    &mut masks,
+                    id as u32,
+                );
+            }
+            (heights, ids, emitters, columns.stronger.unwrap().1)
+        };
+        let actual = draw(&mut []);
+        // Requesting normals forces the per-pixel path.
+        assert_eq!(actual, draw(&mut [[0.; 3]; 22]));
+        assert_eq!(actual.0, [20.; 76]);
+        assert_eq!(actual.1, [0; 22]);
+        assert_eq!(actual.2, [0.8; 76]);
+        assert_eq!(actual.3, [12.; 76]);
     }
 
     #[test]
