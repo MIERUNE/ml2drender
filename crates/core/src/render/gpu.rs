@@ -73,9 +73,10 @@ impl Channel {
         matches!(self, Self::Image | Self::Dash)
     }
 
-    /// Whether values are premultiplied RGBA colors in `[0, 1]`, packed as 4-byte RGBA8 on the GPU.
+    /// Only line and fill palettes without translucent colors can use RGBA8.
+    /// Circle fill and stroke retain float precision through blur and AA.
     pub(crate) fn is_color(self) -> bool {
-        matches!(self, Self::Color | Self::Faint)
+        matches!(self, Self::Color)
     }
 }
 
@@ -442,6 +443,9 @@ pub(crate) struct HeldShades {
     pub(crate) shades: Vec<Shade>,
     /// The rule that chose a shade for each slot.
     pub(crate) classes: Option<(Rule, Vec<u32>)>,
+    pub(crate) color: bool,
+    /// Number of semi-transparent colors, updated only for changed slots.
+    pub(crate) translucent: usize,
     /// Whether this channel is uploaded as 4-byte RGBA8 (`unpack4x8unorm`) instead of `vec4f`.
     pub(crate) packed: bool,
 }
@@ -951,7 +955,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             h.kind == S::KIND
                 && h.hashes.len() == count
                 && h.channels.len() == channels.len()
-                && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.packed == ch.is_color())
+                && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.color == ch.is_color())
         });
         let slots = comparable.and_then(|held| match changed.as_deref() {
             Some(changed) => replaced(shapes, &mut scratch, held, changed.iter().copied()),

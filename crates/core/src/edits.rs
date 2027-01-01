@@ -29,7 +29,7 @@ impl Source {
     // when the edit needs them. The host can satisfy needs() from its tile cache.
     fn include_layer_inputs(&mut self, layer: &style::Layer, queries: bool) -> bool {
         let Some(name) = layer.source_layer() else { return false };
-        if self.all_layers() {
+        if self.all_layers() || !crate::layer_traits::traits(layer.layer_type()).drawn {
             return false;
         }
         let Some(requirements) = self.requirements_mut() else { return false };
@@ -114,7 +114,7 @@ fn apply_order_changes(
     bucket_inputs: &mut HashMap<usize, BucketInputs>,
     paint_transitions: &mut PaintTransitions,
     raster_fades: &mut Option<Box<RasterFades>>,
-    shadow_strips: &mut crate::render::extrusion::Kept,
+    #[cfg(feature = "cpu-extrusion")] shadow_strips: &mut crate::render::extrusion::Kept,
     scratch: &mut DeclarationScratch,
 ) {
     let mut retired = HashSet::default();
@@ -122,6 +122,7 @@ fn apply_order_changes(
     for &i in changes.removed() {
         let layer = &style.layers[i];
         retired.insert(layer.index);
+        #[cfg(feature = "cpu-extrusion")]
         if layer.layer_type() == &LayerType::FillExtrusion {
             shadow_strips.remove(layer.id());
         }
@@ -538,6 +539,7 @@ impl Renderer {
                 &mut self.bucket_inputs,
                 &mut self.paint_transitions,
                 &mut self.raster_fades,
+                #[cfg(feature = "cpu-extrusion")]
                 self.shadow_strips.get_mut(),
                 &mut scratch,
             );

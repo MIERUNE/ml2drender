@@ -19,7 +19,9 @@ It runs on iOS 15+ and macOS 12+, arm64 only (iOS devices, iOS simulators on App
 
 ## Usage
 
-The API is that of the JavaScript packages ([`@ml2drender/wasm` and `@ml2drender/node`](https://github.com/Kanahiro/ml2drender#javascript-api)) and the [Python package](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), with Swift names: the same calls draw the same pixels.
+The API is that of the JavaScript packages ([`@ml2drender/wasm` and `@ml2drender/node`](https://github.com/Kanahiro/ml2drender#javascript-api)) and the [Python package](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), with Swift names.
+
+Swift, Python and Node use the ICU4X dictionary to wrap Thai, Lao, Khmer and Burmese labels. WebAssembly uses the host’s `Intl.Segmenter` when available. Different dictionaries can change line breaks, label collisions and the resulting pixels.
 
 A `MapRenderer` draws images of a style. It is an actor, and fetches the resources the images need (TileJSON, GeoJSON, sprites, tiles, glyph ranges) concurrently with `URLSession.shared`. You can override fetching with an async `loadResource` closure. Styles, PROJJSON and OGC tile grids are JSON `Data`.
 
@@ -103,7 +105,7 @@ The symbols carry documentation comments, which Xcode shows in Quick Help and Do
 
 Tiles (`renderTile`) get their labels placed so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Render tiles with no `margin`: each then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it. Other views place labels for the image alone, as MapLibre GL JS does.
 
-Flat views show `fill-extrusion` buildings in perspective, like MapLibre GL JS. Tiles show their roofs from straight above, so that neighbors join. Buildings in the same layer can cast shadows on the ground and on each other. Views and tiles in other projections do the same. Globes skip this layer. Unknown layer types are skipped.
+The standard build skips `fill-extrusion` layers. Unknown layer types are skipped.
 
 Errors are `Ml2drenderError`: a `style` that is not a JSON object with a `layers` array, and invalid or out-of-range arguments, throw `.invalidArgument(message)` (the JavaScript packages' `TypeError` and `RangeError`); rendering errors throw `.renderFailed(message)`; the default loader throws `.httpStatus(status, url:)`. A panic of the core becomes `.renderFailed` instead of ending the app. The C ABI under the package (`Ml2drenderFFI`, `include/ml2drender.h`) is not a public API.
 

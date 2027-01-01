@@ -10,6 +10,7 @@ mod coordinates;
 pub mod dem;
 mod densify;
 mod direct;
+#[cfg(feature = "cpu-extrusion")]
 pub mod extrusion;
 mod fill;
 #[cfg(feature = "gpu-prototype")]
@@ -63,6 +64,7 @@ pub(crate) use densify::{BEND_PX, Cubic, EDGE_STEPS, SmoothGrids, densify_grid_b
 use densify::{CUBIC_HALF, CUBIC_PX, CheckedEdges, OrthoBend, OrthoChords, SMOOTH_GRID, densify_into, mid, subdivide};
 pub use densify::{Granularity, Split, densify};
 use densify::{PROJECTED_SEGMENT, UNPROJECTED};
+#[cfg(feature = "cpu-extrusion")]
 pub use extrusion::draw_fill_extrusion;
 pub use fill::draw_fill;
 use fill::query_fill;
@@ -209,6 +211,9 @@ pub struct Ctx<'a> {
     #[cfg(feature = "font-faces")]
     pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
     pub images: &'a crate::sprite::ImageMap,
+    #[cfg(feature = "cpu-extrusion")]
+    pub(crate) tiled: bool,
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) light: Option<&'a ex::style::RootProperties<ex::style::Light>>,
     global_state: Option<&'a ex::GlobalState>,
     pub(crate) source_state: Option<ex::GlobalState>,
@@ -238,6 +243,7 @@ pub struct Ctx<'a> {
     queryable: bool,
     pub(crate) keep_buckets: bool,
     /// Shadows of extrusions from earlier frames.
+    #[cfg(feature = "cpu-extrusion")]
     pub(crate) shadow_strips: Option<&'a RefCell<extrusion::Kept>>,
     /// Lay text out in the output's character cells instead of glyphs.
     #[cfg(feature = "scene-capture")]
@@ -257,6 +263,9 @@ impl<'a> Ctx<'a> {
             #[cfg(feature = "label-reports")]
             keep_label_text: false,
             images,
+            #[cfg(feature = "cpu-extrusion")]
+            tiled: false,
+            #[cfg(feature = "cpu-extrusion")]
             light: None,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
@@ -275,6 +284,7 @@ impl<'a> Ctx<'a> {
             bucket_inputs: None,
             queryable: false,
             keep_buckets: true,
+            #[cfg(feature = "cpu-extrusion")]
             shadow_strips: None,
             #[cfg(feature = "scene-capture")]
             cells: None,
@@ -709,6 +719,7 @@ pub fn color(v: &Value, opacity: f64) -> Rgba {
 }
 
 /// Straight RGB for light and extrusion colors, whose alpha is ignored.
+#[cfg(feature = "cpu-extrusion")]
 fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
     v.as_color()?;
     let [r, g, b, a] = color(v, 1.);
