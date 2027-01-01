@@ -53,6 +53,6 @@ Keep the existing GL JS-compatible GeoJSON path. A direct path that does not rou
 
 The renderer does not transform datums. The host converts coordinates to the datum of the map before passing them in.
 
-An extra batch type adds code and a second path to test. It is justified by inputs the tiled path cannot serve well, such as columnar data, coordinates already in the CRS of the output, or grids that are not quadtrees. Measure before assuming that skipping internal tiles makes edits faster.
+An extra batch type adds code and a second path to test. It is justified by inputs the tiled path cannot serve well, such as columnar data, coordinates already in the CRS of the output, or grids that are not quadtrees. A [prototype on WebGPU](../measurements/untiled-batches.md) supports this for a projected CRS, where it removed the rebuild on each pan and edit. In Web Mercator, edits through tiles were already as small.
 
 Before adoption, work through the [source abstraction issue](../issues/source-abstraction.md) and meet its acceptance criteria. Leave the public API and batch representation open until those checks establish what must be shared.

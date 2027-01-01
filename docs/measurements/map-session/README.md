@@ -6,7 +6,7 @@ status: stable
 
 # MapSession verification
 
-Tested on macOS arm64 with Node.js 26.13.0 and Rust 1.100.1, 2026-12-22. The implementation covers style, view, state and [displayed coordinates](../../issues/interactive-map-api.md) from [ADR 0002](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md). The session also composes scoped overlays and runtime images. The host handles gestures.
+Tested on macOS arm64 with Node.js 26.13.0 and Rust 1.100.1, 2026-12-22. The implementation covers style, view, state and [displayed coordinates](../../map-sessions.md) from [ADR 0002](https://github.com/MIERUNE/ml-style-vm/blob/89f818d388cba46aed3e89ed041b0593caec16f8/docs/adr/0002-reactive-state-and-control-api.md). The session also composes scoped overlays and runtime images. The host handles gestures.
 
 ## Package checks
 

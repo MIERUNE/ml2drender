@@ -6,7 +6,7 @@ status: stable
 
 # Retained frames and partial redraws
 
-The [frame invalidation refactor](../issues/core-cleanup-and-hotspots.md#frame-invalidation) moves partial redraws into `crates/core/src/retained.rs`. This replay compares the production Wasm build from `e574407` with the refactor using the same TypeScript session host.
+The [frame invalidation refactor](../issues/frame-reuse.md#when-each-one-is-dropped) moves partial redraws into `crates/core/src/retained.rs`. This replay compares the production Wasm build from `e574407` with the refactor using the same TypeScript session host.
 
 ## Results
 

@@ -20,7 +20,7 @@ Two parts of the current code matter for hierarchical sources. A [`Resource`](..
 
 ### What makes the tile assumption harder to remove
 
-Checked at `d1d65741`. None of this blocks untiled input today, but each further optimization on top of it adds code to change later.
+Checked at `d1d65741`. None of this blocks untiled input today, but each further optimization on top of it adds code to change later. The [first prototype](../measurements/untiled-batches.md) drew fills and lines next to this code without changing the frame format.
 
 | Area | Current unit | Direction that keeps the option open |
 | --- | --- | --- |
@@ -92,7 +92,7 @@ Display precision alone may not need an untiled path. `GeoJsonIndex` keeps the s
 
 The values follow from the circumference of Web Mercator, 40,075,017 m. They are calculated, not measured. Two options need no new input type.
 
-- **Raise `maxzoom` on sources that are edited.** This works today. Measure tile cutting, edit time and memory on a large collection before changing a default, because more zoom levels then have their own tiles.
+- **Raise `maxzoom` on sources that are edited.** This works today. Do it only on those sources. Tiles are simplified below `maxzoom`, so with 22 a map at zoom 18 can move a line by up to 0.375 px, about 9 cm in Tokyo, where the default of 18 keeps every vertex. Setting `tolerance: 0` avoids this. Measure tile cutting, edit time and memory on a large collection before changing a default, because more zoom levels then have their own tiles.
 - **Cut from the source coordinates at the zoom of the view.** This removes the limit for every GeoJSON source, but it departs from the zoom at which GL JS stops cutting tiles. Check styles that read `line-gradient`, dashes and labels across the change.
 
 Vector tiles cannot gain precision this way. Their coordinates were rounded when the tiles were made.
@@ -109,7 +109,23 @@ Each candidate should fail in a way that tells us something.
 | Tile grid that is not a quadtree | Use scales that are not powers of two or a projected CRS. | Tile borders show seams, or buckets are not reused. |
 | Windowed raster | Split a reference image into windows with the neighboring samples the filter needs. | Resampling shows the storage boundaries. |
 
-Start with an untiled vector layer drawn between MVT layers in one renderer. Use one batch of fills and lines on the WebGPU path, and carry an edit through upload, presentation and picking. Leave symbols out at first, since their layout and placement depend most on tiles. Do this before connecting the WebGPU prototype to `MapSession`, which would carry the tile keys into the session. The prototype tests coordinate precision, columnar input and draw order. Do not assume that it will speed up edits, which [spatial invalidation](spatial-invalidation.md) tracks for the existing path. Compare it with a full scan at the same precision, and compare the GeoJSON path separately with its own tiled reference.
+### What the first prototype showed
+
+One batch of fills and lines drew on the WebGPU path in a projected CRS, with edits and picking. The [results](../measurements/untiled-batches.md) answer some of the questions above.
+
+- **A batch needs no tile.** The frame format and the executor did not change. Connecting WebGPU to `MapSession` does not have to wait, as long as the tile key stays out of the public API.
+- **Keep data, mesh and placement apart.** A camera move then changes only the placement, and a pan uploads no vertices.
+- **Edits are cheap, and already were in Web Mercator.** Moving one of 100,000 polygons sent 740 bytes against 680 through tiles. In a projected view the tiled path sent 88 MB.
+
+Before merging such a path, work through these in order.
+
+1. Share the detection of changes and the evaluation of paint with tiles instead of keeping two copies.
+2. Give a wide collection several origins. At 30 km from a single one the error reaches 0.125 px at a close zoom.
+3. Avoid sending the whole mesh again after many features have moved.
+4. Measure a drag in a browser from input to presentation. The results so far cover only the preparation of a frame.
+5. Draw points, then labels, whose layout and placement depend most on tiles.
+
+Columnar input and drawing between MVT layers in a full style remain to be tested. Compare the GeoJSON path separately with its own tiled reference.
 
 Then feed the same ordered batch to Wasm and to a native host. Try contiguous coordinates with offsets for parts and features, stable IDs, and attribute columns that distinguish missing values from nulls. Validate lengths and offsets once per batch. Compare an edit of one feature, keyed by ID and base revision, with replacing the whole batch. A patch against the wrong revision should trigger resynchronization. Connections, byte ranges, cancellation and scheduling stay in the host.
 

@@ -22,4 +22,4 @@ For operations supported by multiple hosts, use the same interpretation of views
 
 Identical method signatures would impose JavaScript conventions on Python and Swift. Independent implementations of projection or layout would create multiple sources of rendering behavior. Share adapters where practical and test the observable contract elsewhere.
 
-For a shared feature, replay the same style, resource bytes, view and state. Compare requests, dimensions, errors and decoded pixels. Use `pnpm test:parity` for Node.js and Wasm. Record Python and Swift coverage separately. For interactive APIs also check [presentation and query timing](../issues/interactive-map-api.md).
+For a shared feature, replay the same style, resource bytes, view and state. Compare requests, dimensions, errors and decoded pixels. Use `pnpm test:parity` for Node.js and Wasm. Record Python and Swift coverage separately. For interactive APIs also check [presentation and query timing](../map-sessions.md).
