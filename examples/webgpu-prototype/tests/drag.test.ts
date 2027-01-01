@@ -464,6 +464,31 @@ test('a tilted flat map agrees with the CPU up to its far edge', async t => {
   }
 });
 
+test('a globe that turns into a flat map shows every layer at any turn of the longitude', async t => {
+  for (const name of ['turnedFill', 'turnedRaster', 'turnedHills'] as const) for (const pitch of [0, 45]) {
+    for (const { images, ...state } of await run('globe', name, false, 'globe', pitch)) {
+      if (!state.name.includes('center')) continue;
+      t.diagnostic(JSON.stringify({ layer: name, pitch, ...state }));
+      assert.equal(state.skipped, '[]');
+      assert.equal(state.wrong, 0);
+      assert.ok(state.shown > 10000, 'the layer shows');
+      assert.ok(state.lost < 1500 && state.missed < 1500, `${state.lost} and ${state.missed} pixels differ`);
+    }
+  }
+});
+
+test('a tilted flat map shows the worlds near and far', async t => {
+  for (const name of ['worlds', 'worldsRaster', 'worldsHeatmap'] as const) {
+    for (const { images, ...state } of await run('globe', name, false, 'mercator', 60)) {
+      if (!state.name.includes('bearing')) continue;
+      t.diagnostic(JSON.stringify({ layer: name, ...state }));
+      assert.equal(state.skipped, '[]');
+      assert.equal(state.wrong, 0);
+      assert.ok(state.lost < 1500 && state.missed < 1500, `${state.lost} and ${state.missed} pixels differ`);
+    }
+  }
+});
+
 test('the terrain of a style agrees with a grid of the same hills', async t => {
   const { states, others, parents, nothing, zero } = await run('styleTerrain');
   for (const { images, ...state } of states) {

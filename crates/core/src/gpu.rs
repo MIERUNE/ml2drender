@@ -1427,7 +1427,7 @@ impl Renderer {
                 Part::Globe(color) => {
                     let globe = globe.expect("a globe");
                     let mut draw = json!({"kind":"globe","mesh":0,"clip":clip,"mark":mark,"pieces":[],"color":color});
-                    on_whole_globe(&mut draw, globe);
+                    on_whole_globe(&mut draw, globe, &self.transform);
                     draws.push(draw);
                     continue;
                 }
@@ -1454,7 +1454,7 @@ impl Renderer {
                     let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
                     let mut draw = json!({"kind":"heatmap","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift});
                     if let Some(globe) = globe.filter(|globe| !globe.covers_view) {
-                        on_whole_globe(&mut draw, globe);
+                        on_whole_globe(&mut draw, globe, &self.transform);
                     }
                     draws.push(draw);
                     meshes.numbers.insert(key.0, (id, cap, numbers));
@@ -1896,14 +1896,27 @@ fn on_both_sides(globe: &render::globe::GlobeCamera, mut draw: J, [numbers, turn
     vec![draw, other]
 }
 
-/// Let a draw cover the globe and nothing beside it.
-fn on_whole_globe(draw: &mut J, globe: &render::globe::GlobeCamera) {
-    let (numbers, turn, to_screen) = globe.world();
+/// Let a draw cover the globe and nothing beside it. A tilted flat map has as many worlds side by side as `tiles`, the
+/// view whose tiles it shows.
+fn on_whole_globe(draw: &mut J, globe: &render::globe::GlobeCamera, tiles: &Transform) {
+    let (numbers, turn, mut to_screen) = globe.world();
+    // The outline of a whole globe is that of a sphere, whatever the cells are.
+    let mut disk = i64::from(globe.globeness == 1.);
+    if globe.globeness == 0. {
+        let [w, h] = tiles.pixel_size().map(|n| n as f64);
+        let worlds = [[0., 0.], [w, 0.], [0., h], [w, h]]
+            .map(|p| ((tiles.screen_to_world(p)[0] - globe.flat.center[0]) / tiles.world_size).round() as i64);
+        let (first, last) = worlds.iter().fold((0, 0), |(a, b), &n| (n.min(a), n.max(b)));
+        let start = first as f64 * globe.flat.world_size * globe.flat.pixel_ratio;
+        to_screen[2] += start * turn[0];
+        to_screen[3] += start * turn[1];
+        // Less than zero is how many worlds the shader draws as one.
+        disk = first - last - 1;
+    }
     draw["toScreen"] = json!(to_screen);
     draw["turn"] = json!(turn);
     draw["globe"] = json!(numbers.as_slice());
-    // The outline of a whole globe is that of a sphere, whatever the cells are.
-    draw["disk"] = json!(u8::from(globe.globeness == 1.));
+    draw["disk"] = json!(disk);
 }
 
 /// Index the hits of a layer, or leave them for later if all are needed. The changes that updated its
