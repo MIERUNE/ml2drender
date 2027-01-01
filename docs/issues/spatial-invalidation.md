@@ -73,17 +73,19 @@ The first interactive edit also draws the whole frame unless an eligible pan has
 
 ### Edits inside a large collection
 
-Submission still [grows with the collection](../measurements/edit-in-place.md) because the session scans it to find the change. Test an explicit patch from hosts that already know what changed. Grow the collection tenfold with the edit fixed, and require the edit time to stay nearly flat.
+Submission of a mutable collection can still [grow with the collection](../measurements/edit-in-place.md) because the session scans it to find the change. Compare the same edit through a mutable collection and [`FeatureSet`](../../packages/ml2drender/src/feature-set.ts) with stable IDs. Grow the collection tenfold while holding the visible features and the edit fixed. Measure the first edit and subsequent moves separately, including submission, query completion and presentation.
 
 In-place updates apply to tiles with more than 256 features, when an edit changes at most 24 rows, removes none and preserves the number of clipped features for each changed row in each tile and world copy. A point that enters or leaves a buffered tile forces a rebuild there. Measure how often real drags trigger this fallback.
 
-When a tile is patched, its fill buckets stay and note the changed features. The next draw or query reads only those features again and [replaces their polygons](../measurements/fill-bucket-patches.md). This needs Web Mercator, square corners, a constant `fill-sort-key` and a bucket that keeps its features, which queries or feature-dependent paint require. The bucket is rebuilt if a feature starts or stops matching the filter, changes its number of polygons, or if replaced geometry fills a quarter of it. Lines and symbols are still rebuilt.
+An eligible tile can [replace individual polygons](../measurements/fill-bucket-patches.md) and [update lines](../../crates/core/src/render/line/patch.rs). Both paths need an unwarped view, a constant sort key and a bucket that keeps per-feature data. Fills also need square corners and the same polygon count. A change in filter membership rebuilds the bucket. [Point labels](../../crates/core/src/symbol/layout/patch.rs) can reuse layout when the replacement preserves the required counts, ordering and shared icon properties. Placement can still change elsewhere.
+
+During a long drag, distinguish a tile rebuild from a bucket rebuild. The [bucket edit tracker](../../crates/core/src/render/patch.rs) accepts at most 256 distinct stale features. Its space check requests a rebuild when unused elements exceed both 4,096 and a quarter of the tracked length.
 
 ### Changes shared by several consumers
 
-The GeoJSON update reports changed rows with old and new bounds, without reference to drawing. The list of features patched in each tile does not outlive that step unless a retained frame and queries are both in use. An edit also discards the line and symbol buckets of every tile it touches, so moving one of many lines prepares the others again. Fill buckets [replace the edited features](#edits-inside-a-large-collection) where they can. Circles have no bucket and are evaluated on every draw.
+The GeoJSON update reports changed rows with old and new bounds. [`apply_geojson_update`](../../crates/core/src/source.rs) attempts each affected tile independently. A small neighbor can rebuild while the large tile keeps its [eligible buckets](../../crates/core/src/render/bucket.rs). CPU circles read the source points when drawn.
 
-A backend that keeps geometry in GPU buffers would need more. It has to learn what changed since the revision it last read, find each feature at a stable position in its buffers, and rebuild when the history no longer reaches back that far. Feature-state and style changes need the same treatment. Leave the interface open until such a consumer exists, and avoid new code that spends this information on the CPU redraw alone.
+The WebGPU prototype uses a bounded [change log](../../crates/core/src/render/changes.rs) to update retained geometry. Exercise a drag across a tile boundary with skipped frames, a feature-state change and an undo. Compare RGBA and ordered hits with a fresh renderer after each presented frame. Count tile rebuilds, bucket patches and bytes uploaded, including when a consumer falls behind the log.
 
 ### Pans
 
@@ -101,7 +103,7 @@ The [first fractional DPR replay](../measurements/pan-regions.md#fractional-dpr-
 
 ### Labels, projections and output
 
-Moving a label can change collisions far from the edit, so symbol layers need a rule for how far placement changes spread. Projected views need painted bounds in output space, including both sides of a seam. For stationary edits (`dx === 0 && dy === 0`), `#491` added opt-in `reusePixelBuffer` to patch only dirty rectangles into a retained host buffer; on pan frames (`dx != 0 || dy != 0`), reusing the host buffer via `out.set(bytes)` measured faster in V8 than shifting in place with `copyWithin` plus patching vertical strips. Wiring direct pixel-pan hints (`renderer_set_pixel_pan`) into `MapSession` and `attachMapCanvas` remains open. The [Canvas replay](../measurements/edit-in-place.md#canvas-updates) uses the changed rectangles to reduce uploads for stationary edits. The [continuous demo](../measurements/edit-in-place.md#continuous-pans) keeps bitmap transfers for navigation.
+Moving a label can change collisions far from the edit, so symbol layers need a rule for how far placement changes spread. Projected views need painted bounds in output space, including both sides of a seam. For stationary edits, `reusePixelBuffer` can patch dirty rectangles into a retained host buffer. On pan frames, reusing the host buffer via `out.set(bytes)` measured faster in V8 than shifting in place with `copyWithin` plus patching vertical strips. The [canvas adapter](../../packages/ml2drender/src/browser.ts) supplies a pan origin to the [Wasm backend](../../packages/ml2drender/src/wasm-backend.ts). The [Canvas replay](../measurements/edit-in-place.md#canvas-updates) uses the changed rectangles to reduce uploads for stationary edits. The [continuous demo](../measurements/edit-in-place.md#continuous-pans) keeps bitmap transfers for navigation.
 
 ## Decision criteria
 

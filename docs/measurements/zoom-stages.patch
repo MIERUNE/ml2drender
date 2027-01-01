@@ -1,0 +1,184 @@
+--- a/crates/core/src/lib.rs
++++ b/crates/core/src/lib.rs
+@@ -3,4 +3,10 @@
+ //! Host loop: `new` → while `needs()` is non-empty { fetch each; `provide` } → `render`.
+ //! Minimal use: `Renderer::new(style, View::tile(z, x, y, 512))` → one XYZ tile image.
++
++// Optional observer in the browser benchmark only.
++#[link(wasm_import_module = "ml2drender")]
++unsafe extern "C" {
++    fn bench_stage(stage: u32);
++}
+
+ use expression::analysis::PropertyKeys;
+@@ -2246,4 +2252,5 @@
+         };
+         let placement_margin = view.placement.as_deref().map_or(0.0, Transform::margin);
++        unsafe { bench_stage(1) };
+         let placed = self.prepare_frame_symbols(
+             &view,
+@@ -2257,4 +2264,5 @@
+             return None;
+         }
++        unsafe { bench_stage(3) };
+         let mut fade_background = None;
+         let mut save = animation
+@@ -2455,4 +2463,5 @@
+             return None;
+         }
++        unsafe { bench_stage(0) };
+         let retain_after = full_target
+             && RetainedFrame::fades_settled(animation.map(|(f, _)| &*f), raster_animation.map(|(rf, _)| &*rf));
+--- a/crates/core/src/render_passes.rs
++++ b/crates/core/src/render_passes.rs
+@@ -242,4 +242,5 @@
+             plan.labels = labels;
+         }
++        unsafe { crate::bench_stage(2) };
+         let placement_input = self.placement_input(&symbol_layers);
+         let inputs = symbol::placement::Inputs::new(ctx, &placement_input, self.tiled());
+--- a/packages/ml2drender/src/wasm-bridge.ts
++++ b/packages/ml2drender/src/wasm-bridge.ts
+@@ -9,4 +9,9 @@
+ } from './wasm-memory.ts';
+ import { markWordStarts } from './words.ts';
++
++declare global {
++  var readFrameTime: (() => number[]) | undefined;
++  var frameSamples: number[][] | undefined;
++}
+
+ export interface WasmExports extends CacheExports, MemoryExports {
+@@ -147,12 +152,34 @@
+   let flag: Int32Array | undefined;
+   const memory = limit ? createWasmMemory(module, limit) : undefined;
++  // Exclusive wall times in the worker, including any pauses in the phone profile.
++  const elapsed = [0, 0, 0, 0, 0, 0];
++  let stage = -1, last = 0;
++  function mark(next: number) {
++    const now = performance.now();
++    if (stage >= 0) elapsed[stage] = elapsed[stage]! + now - last;
++    stage = next;
++    last = now;
++  }
+   const instance = await WebAssembly.instantiate(module, {
+     env: memory ? { memory } : {},
+     ml2drender: {
++      bench_stage: (next: number) => { if (stage >= 0) mark(next); },
+       interrupted: () => flag ? Atomics.load(flag, 0) : 0,
+       word_starts: (ptr: number, len: number) => markWordStarts(new Uint16Array(wasm.memory.buffer, ptr >>> 0, len)),
+     },
+   });
+-  const wasm = instance.exports as unknown as WasmExports;
++  const measured = { ...instance.exports };
++  for (const [name, fn] of Object.entries(measured)) {
++    const group = name.startsWith('renderer_render') ? 0 : name.endsWith('_needs') ? 4
++      : name.startsWith('renderer_provide') ? 5 : -1;
++    if (group < 0 || typeof fn !== 'function') continue;
++    measured[name] = (...args: number[]) => {
++      mark(group);
++      try { return fn(...args); } finally { mark(-1); }
++    };
++  }
++  const wasm = measured as unknown as WasmExports;
++  globalThis.readFrameTime = () => [...elapsed, wasm.memory.buffer.byteLength / 65536,
++    performance.timeOrigin + performance.now()];
+   if (memory && (wasm.memory !== memory || !wasm.init_memory_limit?.(limit))) {
+     throw new Error('This WASM build could not initialize memoryLimit');
+--- a/packages/ml2drender/src/worker-session.ts
++++ b/packages/ml2drender/src/worker-session.ts
+@@ -157,4 +157,5 @@
+
+ interface WireFrame {
++  readonly time?: number[];
+   readonly revision: number;
+   readonly sequence: number;
+@@ -691,4 +692,5 @@
+   }
+
++  const timings = new WeakMap<object, number[]>();
+   function materializeFrame(wire: WireFrame, camera?: ScreenCamera): MapFrame {
+     if (wire.revision > latestRevision) latestRevision = wire.revision;
+@@ -726,4 +728,5 @@
+       readImage: () => Promise.resolve(image),
+     };
++    if (wire.time) timings.set(frame, wire.time);
+     frames.set(frame, { revision: wire.revision, sequence: wire.sequence, camera });
+     return frame;
+@@ -952,4 +955,9 @@
+         if (disposed) return false;
+         send({ type: 'present', sequence: meta.sequence });
++        const times = timings.get(frame);
++        if (times) {
++          const delay = performance.timeOrigin + performance.now() - times[7]!;
++          (globalThis.frameSamples ??= []).push([...times.slice(0, 7), delay]);
++        }
+         displayed = makePresented(frame, meta.camera);
+         rememberPlane(displayed, meta.camera);
+@@ -1234,4 +1242,5 @@
+             }
+             const wire: WireFrame = {
++              time: globalThis.readFrameTime?.(),
+               revision: frame.revision,
+               sequence: frame.sequence,
+--- a/docs/measurements/gl-js-experience/page.ts
++++ b/docs/measurements/gl-js-experience/page.ts
+@@ -249,4 +249,8 @@
+   /** The runner moves the mouse 600 px to the left. In a zoom it only sets the pace. */
+   begin(next: 'drag' | 'zoom', x: number, by = 0) {
++    if (engineName !== 'ml2drender') throw new Error('The stage replay needs --engines ml2drender');
++    const samples = globalThis.frameSamples;
++    if (!samples?.length) throw new Error('The worker has no frame timings');
++    samples.splice(0, samples.length - 1);
+     frames = []; inputs = [];
+     mode = next; inputStart = x; released = 0; blocked = 0;
+@@ -276,5 +280,16 @@
+     const complete = frames.some(({ image }) => image) ? (await judge(released)).complete : 0;
+     mode = undefined;
++    const samples = globalThis.frameSamples!;
++    if (samples.length < 2) throw new Error('No frame was presented');
++    const initial = samples[0]!, final = samples.at(-1)!;
++    const costs = final.map((v, i) => v - initial[i]!);
++    const intervals = samples.slice(1).map((s, index) => s.slice(0, 6).map((v, i) => v - samples[index]![i]!));
++    const sum = (a: number[]) => a.reduce((n, v) => n + v, 0);
++    const longest = intervals.reduce((max, v) => sum(v) > sum(max) ? v : max);
+     return {
++      samples: intervals.length, pages: final[6], sendToPresent95: percentile(samples.slice(1).map(s => s[7]!), 0.95),
++      setup: costs[0], layout: costs[1], placement: costs[2], draw: costs[3], needs: costs[4], provide: costs[5],
++      longest: sum(longest), maxSetup: longest[0], maxLayout: longest[1], maxPlacement: longest[2],
++      maxDraw: longest[3], maxNeeds: longest[4], maxProvide: longest[5],
+       p50: percentile(response, 0.5), p95: percentile(response, 0.95), inputs: inputs.length, positions: positions.size, frames: moving,
+       blocked: pace, gpu: percentile(gpu, 0.95), settled: Math.max(0, complete),
+--- a/docs/measurements/gl-js-experience/run.ts
++++ b/docs/measurements/gl-js-experience/run.ts
+@@ -1,6 +1,6 @@
+ // Compare how a map loads and moves in ml2drender and MapLibre GL JS, in the same Chrome. See ../gl-js-experience.md.
+ // node docs/measurements/gl-js-experience/run.ts <recorded resources> [--runs 5] [--filter <regex>] [--engines a,b]
+-//   [--software] [--pictures <directory>] [--json <file>]
+-import { execFileSync, fork, type ChildProcess } from 'node:child_process';
++//   [--offline] [--software] [--pictures <directory>] [--json <file>]
++import { fork, type ChildProcess } from 'node:child_process';
+ import { createHash } from 'node:crypto';
+ import { once } from 'node:events';
+@@ -20,5 +20,5 @@
+ const { values: opts, positionals: [recorded] } = parseArgs({ allowPositionals: true, options: {
+   runs: { type: 'string', default: '5' }, filter: { type: 'string', default: '' }, engines: { type: 'string', default: 'ml2drender,maplibre' },
+-  software: { type: 'boolean', default: false }, pictures: { type: 'string' }, json: { type: 'string' },
++  offline: { type: 'boolean', default: false }, software: { type: 'boolean', default: false }, pictures: { type: 'string' }, json: { type: 'string' },
+ } });
+ if (!recorded || !(Number(opts.runs) >= 1)) throw new Error('Usage: run.ts <recorded resources> [--runs 5] [--filter <regex>]');
+@@ -90,4 +90,5 @@
+     const url = searchParams.get('url')!;
+     try {
++      if (opts.offline) throw new Error('Missing recorded resource');
+       await download(url);
+       bundle = undefined;
+@@ -182,7 +183,5 @@
+     }
+     const drag = await move('drag'), zoomIn = await move('zoom', 1.5), zoomOut = await move('zoom', -2.5);
+-    const rss = execFileSync('ps', ['-o', 'rss=', '-p', (await processes()).filter(p => p.type === 'renderer' || p.type === 'GPU').map(p => p.id).join(',')], { encoding: 'utf8' });
+-    const memory = rss.trim().split(/\s+/).reduce((sum, kb) => sum + Number(kb) / 1024, 0);
+-    return { cold, drag, zoomIn, zoomOut, memory: { mib: memory }, unrecorded: await page.evaluate(() => window.api.unrecorded()), renderer };
++    return { cold, drag, zoomIn, zoomOut, unrecorded: await page.evaluate(() => window.api.unrecorded()), renderer };
+   } finally {
+     if (slower) {
