@@ -77,11 +77,20 @@ func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayR
 
 ## API
 
-The symbols carry documentation comments, which Xcode shows in Quick Help and DocC builds into a reference.
+All image and encoded output methods, including projected draws, accept optional `globalState:` and `featureState:` arguments as UTF-8 JSON `Data`. The former is an object, the latter an array of entries with a source ID, optional `sourceLayer`, feature ID and state object. Omitting either argument restores its defaults for that draw. Overlapping draws can use different values.
+
+```swift
+let image = try await renderer.renderView(
+    view,
+    globalState: Data(#"{"theme":"dark"}"#.utf8),
+    featureState: Data(#"[{"source":"places","id":1,"state":{"selected":true}}]"#.utf8)
+)
+```
 
 | | |
 |---|---|
 | `MapRenderer(style:loadResource:cacheTTL:cacheTiles:sourceFilters:onResourceError:lineBreaking:)` | A renderer of `style` (the style JSON as `Data`), fixed for its life. `loadResource` is an optional `MapRenderer.Loader`, `@Sendable (String) async throws -> Data?`. Decoded resources are reused by renders within `cacheTTL` seconds (default 300) of when they started being kept; `0` disables reuse (and lowers peak memory), `.infinity` never expires. `cacheTiles` (a `TileRetention`) is what is kept when the last overlapping render finishes: the tile cache (`.lru`, default), at most one overzoom vector parent per source (`.parent`) or no tiles (`.none`); the last two release layer buckets and keep the style, TileJSON, sprites and glyphs until `cacheTTL` expires. `sourceFilters` is a JSON object of filters of vector and GeoJSON sources by source ID (as `Data`): a feature must pass both the source filter and the layer filter. Each can use legacy syntax or expressions. `onResourceError` receives a `ResourceFailure` (`url`, `kind`, `message`) for each downloaded resource that could not be read, such as an HTML page served instead of a tile. The map is still drawn, as if the resource were empty or missing. Throw to fail the renders that wait for it. Not called for `nil` or failed downloads. `lineBreaking` is where labels may break into lines: by UAX #14 (`.unicode`, default) or like GL JS (`.glJs`). An actor: safe to call from any task. |
+| `await renderer.dispose()` | Release the cache and reject new draws. Pending draws may finish and existing images remain usable. Repeated calls are safe. |
 | `try await renderer.renderView(view)` | A `RenderedImage` of the Web Mercator camera `view`, after loading the resources it needs. |
 | `try await renderer.renderTile(tile)` | A `RenderedImage` of the XYZ tile `tile`. Its labels are placed so that tiles join (see below). |
 | `try await renderer.render(box)` | A `RenderedImage` of the `LngLatBox` `box`. |
@@ -95,6 +104,8 @@ The symbols carry documentation comments, which Xcode shows in Quick Help and Do
 | `Crs(projjson:tileMatrixSet:name:)` | A CRS: `projjson` is the PROJJSON as `Data` (for the supported methods, see [Projected coordinate reference systems](https://github.com/Kanahiro/ml2drender#projected-coordinate-reference-systems)); anything but a JSON object throws `invalidArgument`. `tileMatrixSet` is the CRS's tile grid, which tiles and cameras need. `name` is the name MapLibre GL JS knows it by (`addProjection`), which `toStyle` needs. |
 | `TileMatrixSet.quad(originX:originY:extentAtZoom0:)` | MapLibre GL JS's tile grid for a CRS (`addProjection`): tile 0/0/0 is a square of side `extentAtZoom0` whose top-left corner is (`originX`, `originY`) (min x, max y), in CRS units. Each zoom level splits every tile into four. Use it when the tiles are shown by MapLibre GL JS (pass the grid given to `addProjection`). |
 | `TileMatrixSet.ogc(json)` | An OGC 2D TileMatrixSet (2.0) as JSON `Data`, for a published grid, or for one `quad` cannot describe: scales not halved at each level, tiles not square or not 2^z × 2^z, a fixed list of levels. |
+| `try projected.project(LngLat(lng, lat))` | Degrees to CRS coordinates `(x, y)`, or `nil` outside the domain. No grid is required. |
+| `try projected.unproject(x: x, y: y)` | CRS coordinates to `LngLat` in degrees, or `nil` where the inverse has no point. |
 | `try await projected.render(box)` | A `RenderedImage` of the `ProjectedBox` `box`. An unsupported CRS throws `renderFailed`. |
 | `try await projected.renderTile(tile)` | Tile `z/x/y` of the CRS's grid, `tileSize` CSS pixels wide and as high as the grid's tiles are. Its labels are placed so that tiles join (see below). In an OGC set, `z` is an index of its `tileMatrices`. Without a `tileMatrixSet` it throws `invalidArgument`. |
 | `try await projected.renderView(view)` | The camera `view` in the CRS: the same area as MapLibre GL JS draws with that center, zoom and bearing once the CRS is registered with `addProjection`. At zoom 0, a tile of the grid's first level (tile 0/0/0 of a `quad` grid) is 512 CSS pixels wide. Without a `tileMatrixSet` it throws `invalidArgument`. |

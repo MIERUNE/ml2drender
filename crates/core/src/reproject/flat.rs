@@ -8,6 +8,8 @@ pub(super) struct Flat {
     /// Each row is a linear function of a pixel position: the Mercator x and y (world = 1), and what both are
     /// divided by.
     rows: [[f64; 3]; 3],
+    /// The divisor at the end of the map, somewhat below the horizon.
+    end: f64,
     /// How far rasters and DEMs are drawn from their place (world = 1), to keep the alignment to pixels that they
     /// have without a tilt (`Transform::aligned_offset`).
     raster_shift: [f64; 2],
@@ -20,15 +22,15 @@ impl Flat {
         let rows = std::array::from_fn(|i| [right[i] - origin[i], below[i] - origin[i], origin[i]]);
         let [x0, y0, x1, y1] = warp.bbox;
         let t = Transform::new(warp.proj.center(), zoom, bearing, x1 - x0, y1 - y0, warp.pixel_ratio);
-        Some(Self { rows, raster_shift: t.aligned_offset().map(|d| d / t.world_size) })
+        Some(Self { rows, end: warp.proj.flat_end(), raster_shift: t.aligned_offset().map(|d| d / t.world_size) })
     }
 
-    /// The Mercator position (world = 1) at a pixel position, NaN above the horizon and off the map.
+    /// The Mercator position (world = 1) at a pixel position, NaN from just below the horizon and off the map.
     #[inline]
     pub(super) fn at(&self, x: f64, y: f64) -> [f64; 2] {
         let [mx, my, w] = self.rows.map(|[a, b, c]| a * x + b * y + c);
         let [mx, my] = [mx / w, my / w];
-        if w > 0.0 && (0.0..=1.0).contains(&my) { [mx, my.min(1.0 - 1e-9)] } else { [f64::NAN; 2] }
+        if w > self.end && (0.0..=1.0).contains(&my) { [mx, my.min(1.0 - 1e-9)] } else { [f64::NAN; 2] }
     }
 
     /// Where rasters are read for the centers of the pixels `xs` of a row.

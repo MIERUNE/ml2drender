@@ -163,8 +163,8 @@ pub(crate) fn screen_scale(t: &Transform, width: usize, height: usize) -> P {
 
 /// Draw higher zooms first, then top to bottom and left to right on screen.
 fn tile_draw_order(transform: &Transform) -> impl Fn(&RenderTile, &RenderTile) -> std::cmp::Ordering {
-    // Transform already stores the negative of the camera bearing.
-    let (sin, cos) = transform.bearing_rad.sin_cos();
+    // Transform already gives the negative of the camera bearing.
+    let (sin, cos) = transform.heading_rad().sin_cos();
     let rotated = move |tile: &RenderTile| {
         let (x, y) = (tile.canonical.x as f64, tile.canonical.y as f64);
         (cos * x - sin * y, sin * x + cos * y)
@@ -604,7 +604,8 @@ fn collect_pass_items(
                 }
             }
         }
-        let sorted = bucket.sort_features_by_y.then(|| super::placement::sorted_symbol_indexes(bucket, map_angle));
+        let sorted =
+            bucket.sort_features_by_y.then(|| super::placement::sorted_symbol_indexes(bucket, t.heading_rad()));
         let natural = sorted.is_none().then(in_order).into_iter().flatten();
         let ordered = sorted.iter().flat_map(|order| order.iter()).flat_map(|&ii| {
             let inst = &bucket.instances[ii];
@@ -684,7 +685,7 @@ fn collect_pass_items(
                             let px_to_tile = EXTENT / (512.0 * 2f64.powf(t.zoom - tile.overscaled_z as f64));
                             let mut tshift = [shift[0] * px_to_tile * corr, shift[1] * px_to_tile * corr];
                             if res.text_rotation_alignment != "map" {
-                                tshift = rotate(tshift, -t.bearing_rad);
+                                tshift = rotate(tshift, -t.heading_rad());
                             }
                             [t_anchor[0] + tshift[0], t_anchor[1] + tshift[1]]
                         } else {
@@ -1145,7 +1146,7 @@ fn globe_size(ctx: &Ctx, bucket: &SymbolBucket, sym: &PlacedSymbol, item: &Item,
 /// The tile coordinates and the angle of a quad that lies on the ground of a globe.
 fn on_ground(ctx: &Ctx, bucket: &SymbolBucket, item: &Item, (at, angle): (P, f64), rotate_with_map: bool) -> (P, f64) {
     if let Positions::Tile(..) = item.positions {
-        return (at, angle + if rotate_with_map { 0.0 } else { -ctx.transform.bearing_rad });
+        return (at, angle + if rotate_with_map { 0.0 } else { -ctx.transform.heading_rad() });
     }
     // Along a line, the anchor and angle are specific to each glyph.
     let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
@@ -1181,8 +1182,11 @@ fn draw_symbol(
     let fs = font_scale as f32;
     let globe_pitched = globe_warp.filter(|_| pitch_with_map);
     let uniform_sincos = item.uniform_sincos();
+    let axes = (t.roll_deg != 0. && !rotate_with_map && matches!(item.positions, Positions::Tile(..)))
+        .then(|| super::ground_axes(ctx));
     let pitched = |warp: &crate::reproject::Warp, at: (P, f64)| {
-        let (anchor, angle) = on_ground(ctx, bucket, item, at, rotate_with_map);
+        // With axes of its own, the label turns only by the angle of its glyphs.
+        let (anchor, angle) = if axes.is_some() { at } else { on_ground(ctx, bucket, item, at, rotate_with_map) };
         let world = to_world(anchor);
         let to_tile = EXTENT / ctx.tile_px(&bucket.tile);
         let scale = warp.globe_pitched_correction(world.map(|x| x / t.world_size)) * to_tile;
@@ -1230,7 +1234,8 @@ fn draw_symbol(
                 uniform_pitched.unwrap_or_else(|| pitched(warp, (placed.pos, placed.angle)));
             let offsets = placed.offsets(font_scale, rotation);
             let pts: [P; 4] = std::array::from_fn(|i| {
-                let r = offsets[i];
+                let [x, y] = offsets[i];
+                let r = axes.map_or([x, y], |[east, south]| [0, 1].map(|k| x * east[k] + y * south[k]));
                 let world = to_world([anchor_tile[0] + r[0] * proj_scale, anchor_tile[1] + r[1] * proj_scale]);
                 let (screen, scale) = warp.globe_symbol_vertex(world.map(|s| s / t.world_size));
                 inverse_depth[i] = scale;

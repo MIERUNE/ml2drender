@@ -10,6 +10,7 @@ mod layers;
 mod output;
 mod projected;
 mod redraw;
+mod roll;
 mod sources;
 mod state;
 mod symbols;

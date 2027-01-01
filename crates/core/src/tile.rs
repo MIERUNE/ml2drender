@@ -82,6 +82,7 @@ impl PartialEq for Transform {
             pan,
             bearing_deg,
             bearing_rad,
+            roll_deg,
             width,
             height,
             pixel_ratio,
@@ -97,6 +98,7 @@ impl PartialEq for Transform {
             && *pan == other.pan
             && *bearing_deg == other.bearing_deg
             && *bearing_rad == other.bearing_rad
+            && *roll_deg == other.roll_deg
             && *width == other.width
             && *height == other.height
             && *pixel_ratio == other.pixel_ratio
@@ -121,9 +123,12 @@ pub struct Transform {
     /// World-pixel position of the screen center.
     pub center: [f64; 2],
     pub(crate) pan: Option<PixelPan>,
-    /// Clockwise camera bearing for style filters, before conversion to screen rotation.
+    /// How far the map is turned on the screen: the bearing and the roll. What GL JS calls the bearing is `heading_deg`.
     pub bearing_deg: f64,
+    /// The negative of `bearing_deg`.
     pub bearing_rad: f64,
+    /// The part of `bearing_deg` that turns the screen after the camera is tilted.
+    pub roll_deg: f64,
     pub width: f64,
     pub height: f64,
     pub pixel_ratio: f64,
@@ -141,6 +146,21 @@ pub struct Transform {
 }
 
 impl Transform {
+    /// The same view with `roll` of its turn after the tilt.
+    pub(crate) fn rolled(self, roll_deg: f64) -> Self {
+        Self { roll_deg, ..self }
+    }
+
+    /// The bearing of the camera, for style filters and for what follows the viewport on the ground.
+    pub fn heading_deg(&self) -> f64 {
+        self.bearing_deg - self.roll_deg
+    }
+
+    /// The negative of `heading_deg`, like `bearing_rad`.
+    pub fn heading_rad(&self) -> f64 {
+        if self.roll_deg == 0. { self.bearing_rad } else { self.bearing_rad + self.roll_deg.to_radians() }
+    }
+
     pub fn new(center: [f64; 2], zoom: f64, bearing_deg: f64, width: f64, height: f64, pixel_ratio: f64) -> Transform {
         let mut t = Transform::unconstrained(center, zoom, bearing_deg, width, height, pixel_ratio);
         // Like MapLibre's `_constrain` for an unrotated mercator map: keep the world filling
@@ -174,6 +194,7 @@ impl Transform {
             pan: None,
             bearing_deg,
             bearing_rad,
+            roll_deg: 0.,
             width,
             height,
             pixel_ratio,
@@ -207,6 +228,7 @@ impl Transform {
             pan: None,
             bearing_deg,
             bearing_rad,
+            roll_deg: 0.,
             width,
             height,
             pixel_ratio,
@@ -307,7 +329,8 @@ impl Transform {
         let warp = self.warp.as_deref().filter(|w| w.globeness() == 0.)?;
         let ([lng, lat], (pitch, ..)) = (warp.globe_center()?, warp.tilt()?);
         let [w, h] = warp.size.map(|n| (n - 2 * warp.margin) as f64 / self.pixel_ratio);
-        let mut t = Transform::unconstrained([lng, lat], self.zoom, self.bearing_deg, w, h, self.pixel_ratio);
+        let mut t = Transform::unconstrained([lng, lat], self.zoom, self.bearing_deg, w, h, self.pixel_ratio)
+            .rolled(self.roll_deg);
         let margin = 2. * warp.margin as f64 / self.pixel_ratio;
         (t.width, t.height) = (w + margin, h + margin);
         Some((t, pitch))
@@ -429,10 +452,11 @@ impl Transform {
         [x * c - y * s + self.center[0], x * s + y * c + self.center[1]]
     }
 
-    /// How far the corner of a tile that is lowest on the screen lies below a point of the world, in CSS pixels.
+    /// How far the corner of a tile that is closest to a tilted camera lies below a point of the world, in CSS pixels
+    /// of the view without a tilt or roll.
     pub(crate) fn lowest(&self, tile: TileId, wrap: i32, center: [f64; 2]) -> f64 {
         let side = self.world_size / 2f64.powi(tile.z.into());
-        let (s, c) = self.rot[1];
+        let (s, c) = (-self.heading_rad()).sin_cos();
         let [x, y] = [f64::from(wrap) * self.world_size + f64::from(tile.x) * side, f64::from(tile.y) * side];
         let below = |dx: f64, dy: f64| (y + dy - center[1]) * c - (x + dx - center[0]) * s;
         [below(0., 0.), below(side, 0.), below(0., side), below(side, side)].into_iter().fold(f64::MIN, f64::max)

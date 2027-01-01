@@ -342,6 +342,7 @@
     "line-pitch/pitch15": {"max_diff_pixels": 1},
     "line-pitch/pitch30": {"max_diff_pixels": 1},
     "projection/globe/circle-pitch-alignment/map-scale-map": {"max_diff_pixels": 2},
+    "line-overlap": {"max_diff_pixels": 1, "reason": "Antialiasing of a thin line near the far edge of a 2500 pixel wide view."},
     "projection/globe/circle-pitch-alignment/map-scale-viewport": {"max_diff_pixels": 2, "max_hyab_rmse": 0.005862},
     "projection/globe/circle-pitch-alignment/viewport-scale-map": {"max_diff_pixels": 2},
     "projection/globe/circle-pitch-alignment/viewport-scale-viewport": {"max_diff_pixels": 2},

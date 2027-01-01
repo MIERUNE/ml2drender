@@ -202,18 +202,27 @@ fn tile_matrix(projjson: &str, grid: &str, z: u32, x: u32, y: u32) -> PyResult<(
     })
 }
 
-/// (lng, lat) in degrees in the CRS `projjson` (PROJJSON text); NaN where the CRS has no point.
-/// Raises for a CRS the core does not support.
-#[pyfunction]
-fn project(projjson: &str, lng: f64, lat: f64) -> PyResult<(f64, f64)> {
+fn with_projection<T>(projjson: &str, convert: impl FnOnce(&ml2drender::Projection) -> T) -> PyResult<T> {
     LAST_PROJECTION.with_borrow_mut(|last| {
         if last.as_ref().is_none_or(|(key, _)| key != projjson) {
             let projection = ml2drender::Projection::parse(projjson).map_err(error)?;
             *last = Some((projjson.to_owned(), projection));
         }
-        let [x, y] = last.as_ref().unwrap().1.forward(lng, lat);
-        Ok((x, y))
+        Ok(convert(&last.as_ref().unwrap().1))
     })
+}
+
+/// (lng, lat) in degrees in the CRS `projjson` (PROJJSON text); NaN where the CRS has no point.
+/// Raises for a CRS the core does not support.
+#[pyfunction]
+fn project(projjson: &str, lng: f64, lat: f64) -> PyResult<(f64, f64)> {
+    with_projection(projjson, |p| p.forward(lng, lat).into())
+}
+
+/// CRS coordinates in degrees; `None` where the inverse has no point. Raises like `project`.
+#[pyfunction]
+fn unproject(projjson: &str, x: f64, y: f64) -> PyResult<Option<(f64, f64)>> {
+    with_projection(projjson, |p| p.inverse([x, y]).map(Into::into))
 }
 
 /// Encodes without the GIL (the bytes are immutable), so that `asyncio.to_thread` runs in parallel.
@@ -269,6 +278,7 @@ fn ml2drender_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(epsg_codes, m)?)?;
     m.add_function(wrap_pyfunction!(tile_matrix, m)?)?;
     m.add_function(wrap_pyfunction!(project, m)?)?;
+    m.add_function(wrap_pyfunction!(unproject, m)?)?;
     m.add_function(wrap_pyfunction!(encode_png, m)?)?;
     m.add_function(wrap_pyfunction!(encode_webp, m)?)?;
     m.add_function(wrap_pyfunction!(encode_jpeg, m)?)?;
