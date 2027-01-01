@@ -420,6 +420,22 @@ impl Warp {
         Self { relief: Some(Rc::new(relief)), ..Self::new_tilted_globe(view, 0., pitch).0 }
     }
 
+    /// Share the CRS, domain and inverse grid of the ground.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn with_relief(&self, relief: crate::gpu::relief::Relief) -> Self {
+        debug_assert_eq!(self.margin, 0);
+        Self { relief: Some(Rc::new(relief)), ..self.without_margin() }
+    }
+
+    /// Markers that need perspective scaling and a visibility test at their anchor.
+    pub(crate) fn perspective_marks(&self) -> bool {
+        #[cfg(feature = "gpu-prototype")]
+        if self.relief.is_some() {
+            return true;
+        }
+        self.is_globe()
+    }
+
     #[cfg(feature = "gpu-prototype")]
     pub(crate) fn relief(&self) -> Option<&crate::gpu::relief::Relief> {
         self.relief.as_deref()

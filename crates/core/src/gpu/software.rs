@@ -138,11 +138,24 @@ impl Renderer {
         // Color and depth take eight bytes per pixel, plus a possible mask
         // and translucent surface for raised geometry.
         let bytes = if raised && !globe { 13 } else { 8 };
-        if width.saturating_mul(height) > (32 << 20) / bytes {
+        // Marks on a projected map need its depth too.
+        let projected_marks = self.gpu.ground().0.is_some()
+            && matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
+            && {
+                let mut ctx = self.ctx();
+                ctx.pitch = pitch;
+                self.has_terrain_marks(&ctx)
+            };
+        let depth_bytes = if projected_marks { super::relief::projected_depth_bytes([width, height]) } else { 0 };
+        if width.saturating_mul(height) > ((32 << 20) - depth_bytes) / bytes {
             return Err(Error::Unsupported("software perspective scratch buffers exceed 32 MiB".into()));
         }
         let globe_ground = self.software_globe_ground();
-        let lift = self.software_lift(pitch, draped.as_ref(), globe_ground.as_ref());
+        let lift = if projected_marks {
+            self.projected_lift(pitch)
+        } else {
+            self.software_lift(pitch, draped.as_ref(), globe_ground.as_ref())
+        };
         self.gpu.lifted.clone_from(&lift);
         // Neither the retained flat frame nor the drape is a valid base for
         // the other. Keep tile and symbol buckets across both kinds of frame.
@@ -448,6 +461,18 @@ impl Renderer {
         Some(Arc::new(Bent::with_picture(eye, near, far, true).expect("output-sized picture")))
     }
 
+    /// The same as `software_lift` for a map in an explicit CRS.
+    fn projected_lift(&self, pitch: f64) -> Option<Rc<Warp>> {
+        let Some(ActiveProjection::Projected(_, warp)) = self.projection.active() else { return None };
+        let t = self.transform.reprojected(warp.clone());
+        let near = self.gpu.ground().0?;
+        let same = |r: &Relief| matches!(r, Relief::Flat(old) if old.is_of(&t, pitch, near, None));
+        self.gpu.lifted.as_ref().filter(|warp| warp.relief().is_some_and(same)).cloned().or_else(|| {
+            let flat = Flat::projected(&t, pitch, near, None)?;
+            Some(Rc::new(warp.with_relief(Relief::Flat(flat.into()))))
+        })
+    }
+
     /// The camera of labels and circles that stand on uneven ground. `None` leaves them in the picture of the ground.
     fn software_lift(&self, pitch: f64, draped: Option<&Draped>, globe: Option<&Arc<Bent>>) -> Option<Rc<Warp>> {
         let held = self.gpu.lifted.as_ref();
@@ -727,7 +752,12 @@ fn shade(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], p: [Point; 
     });
 }
 
-fn rasterize([w, h]: [usize; 2], depth: &mut [f32], p: [Point; 3], mut paint: impl FnMut(usize, f64, [f64; 3])) {
+pub(super) fn rasterize(
+    [w, h]: [usize; 2],
+    depth: &mut [f32],
+    p: [Point; 3],
+    mut paint: impl FnMut(usize, f64, [f64; 3]),
+) {
     for_each_pixel(w, h, p.map(|[x, y, _]| [x as f64, y as f64]), |x, y, b| {
         let i = y * w + x;
         let z = dot(b, p.map(|v| v[2] as f64));

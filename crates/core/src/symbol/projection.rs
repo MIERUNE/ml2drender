@@ -73,7 +73,7 @@ impl<'a> LineProjector<'a> {
         let quad = ctx
             .transform
             .warp()
-            .filter(|w| !w.is_globe() && w.world_range(&bucket.tile).is_none())
+            .filter(|w| !w.perspective_marks() && w.world_range(&bucket.tile).is_none())
             .and_then(|_| ctx.tile_screen_quad(&bucket.tile));
         LineProjector {
             bucket,

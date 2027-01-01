@@ -907,18 +907,19 @@ for (const kind of ['building', 'circle', 'bridge'] as const) test(`pitched glob
   }
 });
 
-test('upright terrain labels move with the ground on CPU and WebGPU', async t => {
-  const states = await run('uprightTerrain');
+for (const kind of ['label', 'icon', 'circle'] as const) test(`upright terrain ${kind}s move with the ground on CPU and WebGPU`, async t => {
+  const states = await run('uprightTerrain', kind);
   for (const state of states) {
     t.diagnostic(JSON.stringify(state));
     const { left, right, skipped, cpu, gpu } = state;
     assert.deepEqual(skipped, []);
     assert.ok(left.height > 12 && Math.abs(left.height - right.height) <= 2);
+    if (kind === 'circle') assert.ok(Math.abs(left.height - 20) <= 1);
     assert.ok(Math.abs(left.y - right.y) <= 2);
     assert.deepEqual(cpu, [7]);
     assert.deepEqual(gpu, cpu);
   }
-  for (const name of ['mercator', 'globe']) {
+  for (const name of ['mercator', 'globe', 'geographic', 'equalEarth']) {
     const [level, peak, restored] = states.filter(s => s.projection === name);
     assert.ok(peak!.left.y + 8 < level!.left.y);
     assert.deepEqual(restored, level);
