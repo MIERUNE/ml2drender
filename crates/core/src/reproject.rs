@@ -189,6 +189,9 @@ pub struct Warp {
     /// The heights of a flat map, for what stands on it.
     #[cfg(feature = "gpu-prototype")]
     relief: Option<Rc<crate::gpu::relief::Relief>>,
+    /// The height of the view in output pixels, if this shows more than the view.
+    #[cfg(feature = "gpu-prototype")]
+    view_height: Option<f64>,
 }
 
 /// How far past Mercator's edge (world = 1) a polar cap reaches: within millimeters of the pole.
@@ -249,7 +252,12 @@ impl Warp {
     /// Explicit CRS strokes keep their screen-space width.
     pub(crate) fn plane(&self) -> Option<crate::query::Plane> {
         let ([sin, cos], ..) = self.proj.tilt().filter(|_| self.globe && self.globeness == 0.)?;
-        Some(crate::query::Plane::new(self.size, [sin, cos]))
+        let plane = crate::query::Plane::new(self.size, [sin, cos]);
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(height) = self.view_height {
+            return Some(crate::query::Plane { center: self.crs_to_screen([0.; 2]), focal: 1.5 * height, ..plane });
+        }
+        Some(plane)
     }
 
     pub(crate) fn has_crs_pitch(&self, pitch: f64) -> bool {
@@ -567,10 +575,15 @@ impl Warp {
 
     /// The same with a camera that is tilted by a pitch in degrees.
     pub(crate) fn new_tilted_globe(view: &View, globeness: f64, pitch: f64) -> (Warp, Option<View>) {
+        Self::new_wider_globe(view, globeness, pitch, [0.; 4])
+    }
+
+    /// The same with so many more output pixels on the left, at the top, on the right and at the bottom.
+    pub(crate) fn new_wider_globe(view: &View, globeness: f64, pitch: f64, more: [f64; 4]) -> (Warp, Option<View>) {
         let zoom = view.zoom.max(tile::MIN_ZOOM);
         let (proj, radius_px, dist_px, planet_scale) = Self::globe_projection(view, globeness, pitch);
         let (hw, hh) = (view.width as f64 / 2.0, view.height as f64 / 2.0);
-        let bbox = [-hw, -hh, hw, hh];
+        let mut bbox = [-hw, -hh, hw, hh];
         let crs_key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
@@ -588,6 +601,17 @@ impl Warp {
             (view.width as f64 * view.pixel_ratio).round().max(1.0) as usize,
             (view.height as f64 * view.pixel_ratio).round().max(1.0) as usize,
         ];
+        let mut out = out;
+        if more != [0.; 4] {
+            let [l, t, r, b] = more;
+            out = [out[0] + (l + r) as usize, out[1] + (t + b) as usize];
+            // The output turns around its middle, which is no longer the center of the view.
+            let (sin, cos) = (-view.bearing.to_radians()).sin_cos();
+            let [x, y] = [(r - l) / 2. / view.pixel_ratio, (b - t) / 2. / view.pixel_ratio];
+            let middle = [x * cos + y * sin, x * sin - y * cos];
+            let half = out.map(|n| n as f64 / 2. / view.pixel_ratio);
+            bbox = [middle[0] - half[0], middle[1] - half[1], middle[0] + half[0], middle[1] + half[1]];
+        }
         let margin = (view.margin as f64 * view.pixel_ratio).round() as usize;
         let (mut warp, mercator) = Self::build(
             Rc::new(proj),
@@ -602,6 +626,10 @@ impl Warp {
             globeness,
             0.,
         );
+        #[cfg(feature = "gpu-prototype")]
+        if more != [0.; 4] {
+            warp.view_height = Some((view.height as f64 * view.pixel_ratio).round());
+        }
         warp.planet_scale = planet_scale;
         warp.find_poles(view);
         (warp, mercator)
@@ -881,6 +909,8 @@ impl Warp {
             caps: [false; 2],
             #[cfg(feature = "gpu-prototype")]
             relief: None,
+            #[cfg(feature = "gpu-prototype")]
+            view_height: None,
         }
     }
 
@@ -930,6 +960,8 @@ impl Warp {
             caps: self.caps,
             #[cfg(feature = "gpu-prototype")]
             relief: self.relief.clone(),
+            #[cfg(feature = "gpu-prototype")]
+            view_height: self.view_height,
         }
     }
 

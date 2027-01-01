@@ -49,7 +49,7 @@ Set `fill-extrusion-ambient-occlusion-wall-intensity` and `-wall-radius` to dark
 
 ### Software perspective
 
-The experimental Rust features `perspective` and `gpu-prototype` include the software camera. Call `prepare_perspective_at_pitch(pitch)` on a viewport, then poll `needs()` and supply resources until settled. For globe terrain, call `settle_gpu_ground()` before each poll so the cover can follow the elevations. Draw with `render_at_pitch(pitch)` or `render_at_pitch_ms`. The prototype's Wasm wrapper exposes `core.renderPerspective()` and uses this path in `render()` and `renderAt()` for terrain, elevated lines, and visible buildings on the globe or in tilted PROJJSON views. The regular 2D build is unchanged.
+The experimental Rust features `perspective` and `gpu-prototype` include the software camera. Call `prepare_perspective_at_pitch(pitch)` on a viewport, then poll `needs()` and supply resources until settled. For terrain in Mercator and on the globe, call `settle_gpu_ground()` before each poll so the cover can follow the elevations. Draw with `render_at_pitch(pitch)` or `render_at_pitch_ms`. The prototype's Wasm wrapper exposes `core.renderPerspective()` and uses this path in `render()` and `renderAt()` for terrain, elevated lines, and visible buildings on the globe or in tilted PROJJSON views. The regular 2D build is unchanged.
 
 | Viewport at 0–60° pitch | Software | WebGPU |
 | --- | --- | --- |
@@ -57,7 +57,9 @@ The experimental Rust features `perspective` and `gpu-prototype` include the sof
 | Explicit PROJJSON | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
 | Globe and transition | Terrain, buildings and elevated lines | Terrain, buildings and elevated lines |
 
-On Mercator and globe terrain, both backends place viewport-aligned text and icons at the height of their anchors. Map-aligned text and icons follow the ground. The software renderer shares placement and hit boxes across the two passes, then releases the ground picture and depth buffer before drawing upright labels over the scene. Software circles remain on the ground.
+On Mercator and globe terrain, both backends place viewport-aligned text and icons at the height of their anchors. Map-aligned text and icons follow the ground. Circles do the same by their `circle-pitch-alignment`. Hills hide the upright ones behind them. The software renderer shares placement across the two passes and draws upright labels and circles straight into the output, below or above buildings by the order of the layers. Fills and lines above such a layer still end up below it, since they are part of the ground picture. In a PROJJSON view, labels and circles remain on the ground.
+
+In Mercator, the software renderer draws the ground picture with the tilted camera, and with as many more pixels on each side as the relief needs. It first finds the nearest ground at each output pixel and then reads the picture once, so the map reaches as far as the terrain.
 
 Globe lines with GeoJSON `heightMode` set to `absolute` or `ground` follow the camera through the transition. Heights are in meters above sea level or above the sampled terrain, respectively. The core subdivides each line to follow the globe and clips it at the horizon. Both backends limit the packed vertices of elevated globe lines to 8 MiB per frame.
 

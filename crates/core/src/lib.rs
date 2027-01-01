@@ -1049,7 +1049,7 @@ impl Renderer {
     fn tilts_flat_map(&self, view: &View) -> bool {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
         #[cfg(feature = "gpu-prototype")]
-        let level = !self.lifts_ground();
+        let level = self.gpu.drapes || !self.lifts_ground();
         #[cfg(not(feature = "gpu-prototype"))]
         let level = true;
         self.pitch != 0.
@@ -1072,13 +1072,21 @@ impl Renderer {
                 }
             }
             let clamped = View { zoom, ..view };
+            #[cfg(feature = "gpu-prototype")]
+            let more = self.drape_picture(&clamped, globeness);
+            #[cfg(not(feature = "gpu-prototype"))]
+            let more = [0.; 4];
             let (warp, mercator) =
-                reproject::Warp::new_tilted_globe(&clamped, globeness, if view.tiled { 0. } else { self.pitch });
+                reproject::Warp::new_wider_globe(&clamped, globeness, if view.tiled { 0. } else { self.pitch }, more);
             #[cfg(feature = "gpu-prototype")]
             let mercator = self.over_relief(&clamped, &warp, mercator);
             self.view = mercator.unwrap_or(clamped);
             self.replace_projection(Some(ActiveProjection::Globe { view, warp: Rc::new(warp) }));
         } else {
+            #[cfg(feature = "gpu-prototype")]
+            {
+                self.gpu.draped = None;
+            }
             self.view = view;
             self.replace_projection(None);
         }
@@ -1729,6 +1737,11 @@ impl Renderer {
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
         ctx.pitch = self.style_pitch();
+        #[cfg(feature = "gpu-prototype")]
+        {
+            ctx.stands =
+                self.gpu.software_lift.as_ref().map(|_| transform.warp().is_some_and(|w| w.relief().is_some()));
+        }
         #[cfg(feature = "label-reports")]
         {
             ctx.keep_label_text = self.label_reports;
@@ -2239,7 +2252,9 @@ impl Renderer {
         #[cfg(feature = "gpu-prototype")]
         if self.gpu.ground_pitch.is_some() {
             for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
-                *show &= *layer.layer_type() != LayerType::FillExtrusion && self.line_height(layer).is_none();
+                *show &= *layer.layer_type() != LayerType::FillExtrusion
+                    && self.line_height(layer).is_none()
+                    && !self.stands_apart(layer);
             }
         }
         let candidates = self.take_frame_candidates();
@@ -2334,20 +2349,27 @@ impl Renderer {
             Vec::new()
         };
         let placement_margin = view.placement.as_deref().map_or(0.0, Transform::margin);
+        // Labels are placed where they are on uneven ground, also those that are part of its picture.
         #[cfg(feature = "gpu-prototype")]
-        let label_ctx = self.gpu.software_labels.as_ref().map(|labels| self.ctx_for(&labels.camera));
+        let lifted = self.gpu.lifted_camera(t);
         #[cfg(feature = "gpu-prototype")]
-        let placement_ctx = label_ctx.as_ref().unwrap_or(out_ctx);
+        let lift_ctx = lifted.as_ref().map(|t| self.ctx_for(t));
+        #[cfg(feature = "gpu-prototype")]
+        let place_ctx = lift_ctx.as_ref().unwrap_or(out_ctx);
         #[cfg(not(feature = "gpu-prototype"))]
-        let placement_ctx = out_ctx;
+        let place_ctx = out_ctx;
         let placed = self.prepare_frame_symbols(
             &view,
-            placement_ctx,
+            place_ctx,
             &mut frame,
             prepare.is_some(),
             animation.as_mut().map(|(f, t)| (&mut **f, *t)),
             &mut visible,
         );
+        #[cfg(feature = "gpu-prototype")]
+        if lifted.is_some() {
+            self.gpu.placed.replace(Some(placed.clone()));
+        }
         if interrupt.is_some_and(|stop| stop()) {
             return None;
         }
@@ -2554,8 +2576,6 @@ impl Renderer {
         if let Some(idx) = &mut index {
             idx.finish();
         }
-        #[cfg(feature = "gpu-prototype")]
-        let retain_after = retain_after && self.gpu.software_labels.is_none();
         let dems = if retain_after { ctx.take_dem_tiles() } else { Default::default() };
         let query_layers =
             retain_after.then(|| index.as_deref().map(|idx| idx.snapshot_layers(&self.style.layers))).flatten();
@@ -2579,10 +2599,6 @@ impl Renderer {
             ));
             FrameOutput::Retained(pixels, None)
         } else {
-            #[cfg(feature = "gpu-prototype")]
-            if let Some(labels) = &mut self.gpu.software_labels {
-                labels.placed = placed;
-            }
             FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
         };
         self.keep_hit_inputs(hit_inputs);

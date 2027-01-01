@@ -263,6 +263,10 @@ pub struct Ctx<'a> {
     /// For a GPU: the sphere on which the shader puts the flat map of `transform`.
     #[cfg(feature = "gpu-prototype")]
     pub(crate) globe: Option<&'a globe::GlobeCamera>,
+    /// While the CPU draws uneven ground: whether this is the camera for what stands on it, and not the one for the
+    /// picture that is laid on it. Labels are drawn with one of them.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) stands: Option<bool>,
 }
 
 type SourceMatches = HashMap<(usize, RenderTile, String), Vec<Option<bool>>>;
@@ -305,6 +309,8 @@ impl<'a> Ctx<'a> {
             paint_transitions: None,
             #[cfg(feature = "gpu-prototype")]
             globe: None,
+            #[cfg(feature = "gpu-prototype")]
+            stands: None,
         }
     }
 
