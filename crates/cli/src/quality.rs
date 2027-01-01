@@ -128,12 +128,14 @@ impl Policy {
 }
 
 fn accepts(case: &Value, limits: Limits) -> bool {
+    // The limits are measured with SIMD, which rounds differently.
+    let slack = if cfg!(feature = "scalar") { 1e-6 } else { 0. };
     let pixels = case["size"][0].as_f64().unwrap() * case["size"][1].as_f64().unwrap();
     // The reference must satisfy BOTH limits. Reconstruct the count from the
     // unrounded fraction in hyab.json, never the formatted failure message.
     case["refs"].as_object().unwrap().values().any(|sample| {
         (sample["diff"].as_f64().unwrap() * pixels).round() <= limits.max_diff_pixels as f64
-            && (sample["squares"].as_f64().unwrap() / pixels).sqrt() <= limits.max_hyab_rmse
+            && (sample["squares"].as_f64().unwrap() / pixels).sqrt() <= limits.max_hyab_rmse + slack
     })
 }
 

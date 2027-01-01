@@ -70,10 +70,13 @@ jobs:
           name: wasm-render-report
           path: target/test-report/wasm/render
       # The native and WASM tests above all use SIMD. An empty RUSTFLAGS overrides .cargo/config.toml, which turns it on.
+      # Few changes break only the other code, so main alone pays for this.
       - name: Build without SIMD
+        if: github.event_name == 'push'
         run: RUSTFLAGS="" cargo build --locked -p ml2drender-cli --features scalar --profile wasm --target wasm32-wasip1
       - id: scalar
         name: Render without SIMD
+        if: github.event_name == 'push'
         run: node scripts/render-wasm.ts
       - if: ${{ failure() && steps.scalar.conclusion == 'failure' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
