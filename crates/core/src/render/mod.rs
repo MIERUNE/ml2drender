@@ -34,6 +34,8 @@ mod pattern;
 mod point_bucket;
 pub mod raster;
 pub mod raster_layer;
+#[cfg(feature = "cpu-extrusion")]
+mod roof;
 mod rounded;
 #[cfg(simd)]
 mod simd;
