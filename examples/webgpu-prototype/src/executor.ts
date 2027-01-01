@@ -58,8 +58,8 @@ interface Header {
     /** View-relative Mercator origin and sample offsets in device pixels. */
     /** The premultiplied color of a ground without paint, from the background of a style. */
     base?: number[] | null;
-    /** Of buildings: the mesh with a record for each face, and the numbers of PatternView in crates/core/src/render/fill/extrusion.rs. */
-    pattern?: { mesh: number; corner: number[]; along: number; rise: number };
+    /** Of buildings: the mesh with a record for each face, and the numbers of PatternView in crates/core/src/render/fill/extrusion.rs, which are in the mesh on a globe. */
+    pattern?: { mesh: number; corner?: number[]; along?: number; rise?: number };
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
     /** The cosine and the sine of the angle by which the tile is turned. */
     turn?: [number, number];
@@ -721,13 +721,13 @@ const BUILDING = building(false);
 const PATTERNED_BUILDING = building(true);
 
 // GlobeCamera::raise and ExtrusionLight::uniforms, so that neither the camera nor the light changes a vertex.
-const GLOBE_BUILDING = `${PLACE}
-struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f,
+const globeBuilding = (patterned: boolean) => `${PLACE}${patterned ? repeats.onGlobeBuildings(1) : ''}
+struct Out { @invariant @builtin(position) position: vec4f, @location(0) color: vec4f,
   /** How far the point is below the plane through the horizon, its height, and how far it is beyond the end of the flat map. */
   @location(1) normal: vec3f, @location(2) sun: vec3f, @location(3) shade: vec2f,
-  @location(4) hidden: vec3f }
-@vertex fn vs(@location(0) p: vec3f, @location(1) color: vec4f, @location(2) normal: vec4f, @location(3) shade: vec4f) -> Out {
-  let g = view.globe;
+  @location(4) hidden: vec3f,${patterned ? ' @location(5) @interpolate(flat) image: vec4f, @location(6) repeat: vec2f' : ''} }
+@vertex fn vs(@location(0) p: vec3f, @location(1) color: vec4f, @location(2) normal: vec4f, @location(3) shade: vec4f${patterned ? ', @builtin(vertex_index) i: u32' : ''}) -> Out {
+  let g = view.globe;${patterned ? ' let record = patterns[2 + i / 3];' : ''}
   let height = p.z / 6371008.8;
   let f = place(p.xy);
   let up = (height - g[8].w) * 3 / g[8].z;
@@ -742,7 +742,7 @@ struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f,
   let local = vec3f(dot(east, view.offset.xyz), dot(south, view.offset.xyz), dot(v, view.offset.xyz));
   let sun = mix(vec3f(view.offset.w, view.color.w, view.along), local, g[4].w);
   return Out(vec4f(xyw.xy, xyw.z - 0.01, xyw.z), color, n, sun, shade.xy,
-    vec3f(-2 * dot(g[2], round), height, (g[7].x - p.x) * g[7].y));
+    vec3f(-2 * dot(g[2], round), height, (g[7].x - p.x) * g[7].y)${patterned ? ', imageOf(record), onBuilding(record, p, shade.zw)' : ''});
 }
 @fragment fn fs(in: Out) -> @location(0) vec4f {
   let g = view.globe;
@@ -751,16 +751,21 @@ struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f,
   if (in.hidden.z > 0 || (g[4].w > 0.2 && below * below * far > in.hidden.y * (2 + in.hidden.y) * (far - 1))) { discard; }
   // Normalize after interpolation, as on a flat map, especially on curved roofs.
   let facing = clamp(dot(normalize(in.normal), in.sun), 0., 1.);
+  let intensity = view.dash.w;
+  let minimum = select(0.3 * (vec3f(1.) - view.color.rgb), vec3f(0.), view.ratio > 0.);${patterned ? `
+  let light = (1. - intensity) * (1. - in.shade.y) + (max(0.5 + intensity, 1.) - (1. - intensity)) * facing;
+  let ink = cell(in.image, in.repeat);
+  return vec4f(ink.rgb * clamp(view.color.rgb * light * in.shade.x, minimum, vec3f(1.)), ink.a) * in.color.a;` : `
   let base = in.color.rgb / max(in.color.a, 1e-6);
   let luminance = dot(base, vec3f(0.2126, 0.7152, 0.0722));
-  let intensity = view.dash.w;
   let direct = (max(1. - luminance + intensity, 1.) - (1. - intensity)) * facing;
   let light = (1 - in.shade.y) * view.dash.rgb + view.color.rgb * direct;
-  let minimum = select(0.3 * (vec3f(1.) - view.color.rgb), vec3f(0.), view.ratio > 0.);
   let lit = clamp((base + vec3f(0.03)) * light * in.shade.x, minimum, vec3f(1.));
-  return vec4f(lit * in.color.a, in.color.a);
+  return vec4f(lit * in.color.a, in.color.a);`}
 }
 `;
+const GLOBE_BUILDING = globeBuilding(false);
+const PATTERNED_GLOBE_BUILDING = globeBuilding(true);
 
 /** Read the pictures of the ground. */
 const MAPS = `
@@ -1301,8 +1306,8 @@ export class Executor {
   readonly #farSidesLayout: GPUBindGroupLayout;
   readonly #facesLayout: GPUBindGroupLayout;
   readonly #patternsLayout: GPUBindGroupLayout;
-  readonly #patternedPipeline: (samples: 1 | 4) => GPURenderPipeline;
-  readonly #patterned: Partial<Record<1 | 4, GPURenderPipeline>> = {};
+  readonly #patternedPipeline: (samples: 1 | 4, globe: boolean) => GPURenderPipeline;
+  readonly #patterned: Record<string, GPURenderPipeline> = {};
   readonly #farSidesPipeline: (globe: boolean) => GPURenderPipeline;
   readonly #farSidesPipelines: GPURenderPipeline[] = [];
   readonly #hidingPipeline: (kind: 'label' | 'point' | 'circle') => GPURenderPipeline;
@@ -1420,7 +1425,7 @@ export class Executor {
       const depthOnly = separateDepth && mode === 'depth';
       if (flatBuilding) groups.push(faces);
       if (flatBuilding && !depthOnly) groups.push(shadowLayout);
-      if (code === PATTERNED_BUILDING) groups.push(patterns);
+      if (code === PATTERNED_BUILDING || code === PATTERNED_GLOBE_BUILDING) groups.push(patterns);
       if (distances) groups.push(device.createBindGroupLayout({ entries: [
         ...[0, 1].map(binding => ({ binding, visibility: GPUShaderStage.VERTEX, buffer: readOnly })),
         { binding: 2, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'depth', multisampled: distances === 4 } },
@@ -1444,7 +1449,7 @@ export class Executor {
           }] : [],
         },
         multisample: { count },
-        depthStencil: flatBuilding || code === GLOBE_BUILDING || code === PLANE || code === DRAPE || code === GLOBE_TERRAIN ? {
+        depthStencil: flatBuilding || code === GLOBE_BUILDING || code === PATTERNED_GLOBE_BUILDING || code === PLANE || code === DRAPE || code === GLOBE_TERRAIN ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
           depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal',
           stencilReadMask: stencilMask, stencilWriteMask: stencilMask, stencilFront: stencil, stencilBack: stencil,
@@ -1515,8 +1520,8 @@ export class Executor {
       return [pipeline(code, 0, vertex, {}, { mode: 'depth', count, stencilMask: 0 }),
         pipeline(code, 0, vertex, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 })];
     };
-    this.#patternedPipeline = count => this.#patterned[count] ??=
-      pipeline(PATTERNED_BUILDING, 0, [], { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 });
+    this.#patternedPipeline = (count, globe) => this.#patterned[`${count}/${globe}`] ??=
+      pipeline(globe ? PATTERNED_GLOBE_BUILDING : PATTERNED_BUILDING, 0, globe ? onGlobe : [], { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 });
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
     const heat = (code: string, layouts: GPUBindGroupLayout[], arrayStride: number, attributes: GPUVertexAttribute[]) => {
@@ -1896,10 +1901,10 @@ export class Executor {
         data.set(ray, at + 60);
         if (d.heights) data[at + 63] = 1 / d.heights[1];
       }
-      if (d.pattern) {
+      if (d.pattern?.corner) {
         data.set(d.pattern.corner, at + 16);
-        data[at + 20] = d.pattern.along;
-        data[at + 21] = d.pattern.rise;
+        data[at + 20] = d.pattern.along!;
+        data[at + 21] = d.pattern.rise!;
       }
       if (d.ao) {
         data[at + 12] = d.shadow!;
@@ -2326,7 +2331,7 @@ export class Executor {
           entries: [{ binding: 0, resource: { buffer: this.#bent! } }] }));
         // The prepass is that of plain buildings.
         const pattern = step === 0 ? undefined : d.pattern;
-        const pipeline = pattern ? this.#patternedPipeline(samples) : d.bent ? this.#bentPipeline(samples, step === 0 ? 'depth' : opaque(d) ? 'opaque' : 'shade', far) : own ?? (this.#building[`${samples}/${!!d.globe}`] ??= this.#buildingPipelines(samples, !!d.globe))[step]!;
+        const pipeline = pattern ? this.#patternedPipeline(samples, !!d.globe) : d.bent ? this.#bentPipeline(samples, step === 0 ? 'depth' : opaque(d) ? 'opaque' : 'shade', far) : own ?? (this.#building[`${samples}/${!!d.globe}`] ??= this.#buildingPipelines(samples, !!d.globe))[step]!;
         surfaceState.pipeline(pipeline);
         if (step !== 0 && !own && !d.globe && !d.bent) {
           shadowBind ??= this.#device.createBindGroup({ layout: pipeline.getBindGroupLayout(2),
@@ -2336,9 +2341,9 @@ export class Executor {
         const mesh = this.#meshes.get(d.mesh)!;
         const buffers = mesh.buffers;
         this.#bindView(scene, views.bind, j);
+        if (pattern) surfaceState.bind(d.globe ? 1 : 3, this.#patterns(this.#meshes.get(pattern.mesh)!, d.sheet!));
         if (d.kind === 'extrusion' && !d.globe) {
           surfaceState.bind(1, this.#faces(mesh));
-          if (pattern) surfaceState.bind(3, this.#patterns(this.#meshes.get(pattern.mesh)!, d.sheet!));
           scene.draw(d.pieces[0]![1] * 2);
           return;
         }

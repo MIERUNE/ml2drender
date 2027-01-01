@@ -158,11 +158,63 @@ pub(crate) struct PatternView {
     pub(crate) rise: f64,
 }
 
+/// How far around a ring its walls are, as the tile counts it, and those to the left, above, and both.
+#[derive(Default)]
+struct Around([f64; 4]);
+
+/// The place of a wall in the pattern.
+struct Reach {
+    ends: [[f64; 2]; 2],
+    distances: [f64; 2],
+    /// Bits that tell that the pattern goes on from the tile to the left or above.
+    first: u32,
+}
+
+impl Around {
+    /// Like on the CPU and in GL JS, a pattern goes around the ring in whole units, from the second end of each wall
+    /// to the first, and a tile leaves out walls along a cut. To have no seam, all tiles with a part of a wall place
+    /// its pattern as the first of them does.
+    fn wall(&mut self, p: [f64; 2], q: [f64; 2], len: f64) -> Reach {
+        let first = usize::from(p[0].min(q[0]) < 0.) | usize::from(p[1].min(q[1]) < 0.) << 1;
+        let mut reach = Reach { ends: [p, q], distances: [0.; 2], first: first as u32 };
+        for (k, distance) in self.0.iter_mut().enumerate() {
+            let there = |p: [f64; 2]| [p[0] + (k & 1) as f64 * EXTENT, p[1] + (k >> 1) as f64 * EXTENT];
+            if on_boundary([there(p), there(q)]) {
+                continue;
+            }
+            if *distance + len > 32768. {
+                *distance = 0.;
+            }
+            if k == first {
+                reach.distances = [(*distance + len).round(), distance.round()];
+            }
+            *distance += len;
+        }
+        reach
+    }
+}
+
+impl Reach {
+    /// How far around the ring a point of the wall is, in halves of a unit.
+    fn at(&self, v: [f64; 2]) -> u16 {
+        let [p, q] = self.ends;
+        let axis = usize::from((q[1] - p[1]).abs() > (q[0] - p[0]).abs());
+        let t = ((v[axis] - p[axis]) / (q[axis] - p[axis])).clamp(0., 1.);
+        let [from, to] = self.distances;
+        (2. * (from + t * (to - from))).round() as u16
+    }
+}
+
 impl PatternView {
     fn new(ctx: &Ctx, tile: &RenderTile) -> Self {
         let grid = pattern::TilePattern::new(ctx, tile);
         let rise = -((1u64 << tile.canonical.z) as f64) / (512. * 8.);
         Self { corner: grid.corner(), along: grid.tile_ratio, rise }
+    }
+
+    /// The same numbers in front of the records of a tile on a globe, which has no room in its uniforms.
+    fn records(&self) -> [[u32; 4]; 2] {
+        [self.corner.map(f32::to_bits), [(self.along as f32).to_bits(), (self.rise as f32).to_bits(), 0, 0]]
     }
 }
 
@@ -730,34 +782,14 @@ fn build_mesh(
             for &len in lens {
                 let ring = &points[offset..offset + len];
                 offset += len;
-                // As the tile counts it, and those to the left, above, and both.
-                let mut distances = [0_f64; 4];
+                let mut around = Around::default();
                 for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
                     let [dx, dy] = [q[0] - p[0], q[1] - p[1]];
                     let len = dx.hypot(dy);
                     if len == 0. {
                         continue;
                     }
-                    // Like on the CPU and in GL JS, a pattern goes around the ring in whole units, from the second
-                    // end of each wall to the first, and a tile leaves out walls along a cut. To have no seam, all
-                    // tiles with a part of a wall place its pattern as the first of them does.
-                    let first = usize::from(p[0].min(q[0]) < 0.) | usize::from(p[1].min(q[1]) < 0.) << 1;
-                    let mut reach = [0.; 2];
-                    if image.is_some() {
-                        for (k, distance) in distances.iter_mut().enumerate() {
-                            let there = |p: [f64; 2]| [p[0] + (k & 1) as f64 * EXTENT, p[1] + (k >> 1) as f64 * EXTENT];
-                            if on_boundary([there(p), there(q)]) {
-                                continue;
-                            }
-                            if *distance + len > 32768. {
-                                *distance = 0.;
-                            }
-                            if k == first {
-                                reach = [(*distance + len).round(), distance.round()];
-                            }
-                            *distance += len;
-                        }
-                    }
+                    let reach = image.map(|_| around.wall(p, q, len));
                     if base == 0. && contacts {
                         effects.contact(p, q, len, opacity);
                     }
@@ -802,19 +834,13 @@ fn build_mesh(
                         let cz = ((anchor + c[2]) as f32).to_bits();
                         rows.push([ax, ay, az, wall_rgba]);
                         rows.push([dx, dy, dz, wall_h]);
-                        let Some([at, size, ratio]) = image else {
+                        let (Some([at, size, ratio]), Some(reach)) = (image, &reach) else {
                             rows.push([WALL_TAG, cz, wall_rgba, 0]);
                             return;
                         };
                         rows.push([WALL_TAG, cz, wall_rgba, (foot as f32).to_bits()]);
-                        let axis = usize::from((q[1] - p[1]).abs() > (q[0] - p[0]).abs());
-                        let [from, to] = [a, d].map(|v| {
-                            let t = ((v[axis] - p[axis]) / (q[axis] - p[axis])).clamp(0., 1.);
-                            let along = reach[0] + t * (reach[1] - reach[0]);
-                            (2. * along).round().min(65535.) as u32
-                        });
-                        let size = size | (first as u32) << 24;
-                        patterns.push([at, size, ratio, from | to << 16]);
+                        let [from, to] = [a, d].map(|v| u32::from(reach.at([v[0], v[1]])));
+                        patterns.push([at, size | reach.first << 24, ratio, from | to << 16]);
                     });
                 }
             }

@@ -183,6 +183,7 @@ impl Renderer {
                             &tiles,
                             clip,
                             &camera,
+                            None,
                             index.as_deref_mut(),
                             Some(&mut raster),
                         )

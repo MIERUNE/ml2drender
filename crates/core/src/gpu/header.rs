@@ -199,6 +199,12 @@ pub(super) struct GlobeLight {
     pub on_map: [f64; 3],
 }
 
+/// The mesh of `GlobeBuildings::patterns`.
+#[derive(Clone, Serialize)]
+pub(super) struct GlobePattern {
+    pub mesh: u32,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(untagged, rename_all_fields = "camelCase")]
 pub(super) enum Draw {
@@ -226,6 +232,9 @@ pub(super) enum Draw {
         pieces: [[usize; 2]; 1],
         globe: Box<Numbers>,
         globe_light: GlobeLight,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pattern: Option<GlobePattern>,
+        sheet: Option<u32>,
     },
     Shapes {
         mesh: u32,

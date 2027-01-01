@@ -59,7 +59,7 @@ The experimental Rust features `perspective` and `gpu-prototype` include the sof
 
 The software globe uses one tilted map at output resolution. The rasterizer streams triangles from a row of grid nodes and depth-tests them against the nearer hills. Feature queries intersect the retained height grids. The original map remains visible where the ground picture runs out, including at the horizon. Steep slopes and silhouettes can differ from the WebGPU result. Elevated lines remain unsupported on the software globe.
 
-The software globe projects roofs and walls with the WebGPU globe camera. It streams each triangle directly into the rasterizer and uses the same horizon clipping for drawing and picking. A building on terrain takes its foundation height from the grid. Both backends interpolate normals before lighting curved roofs. Globe buildings support neither patterns nor shadows or ambient occlusion on the ground.
+The software globe projects roofs and walls with the WebGPU globe camera. It streams each triangle directly into the rasterizer and uses the same horizon clipping for drawing and picking. A building on terrain takes its foundation height from the grid. Both backends interpolate normals before lighting curved roofs. Globe buildings have no shadows or ambient occlusion on the ground, and the software globe does not draw those with [patterns](#patterns-of-buildings).
 
 With `projection.type` set to `globe`, the camera transitions to Mercator between zooms 11 and 12. Buildings with `minzoom: 14` therefore use the Mercator path. Use `vertical-perspective` to keep the spherical camera at street level.
 
@@ -435,7 +435,7 @@ Circles are points in tile units, 12 bytes each, with a slot for each feature. T
 
 Circles are still sent in pixels if `circle-sort-key` depends on the feature and the view has several tiles, because circles of one tile may then lie between those of another. Each visible point then supplies one 32-byte instance with everything the shader needs, from the CPU renderer's own evaluation, ordering and culling. Every frame visits the points and builds the hits, a pan can change all instances, and a change in the visible count replaces the buffer.
 
-Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Patterns of buildings on a globe and collision boxes remain unsupported. Terrain requires the layer order described above, and is left out on a globe that is seen from so far away that heights hardly show. The demo has no automatic CPU fallback.
+Mercator views and a [globe](#globe) support rotation, raster imagery, hillshade, color relief, heatmaps, vector layers and extrusions. The executor lists omitted layers and their reasons in `skipped`. Collision boxes remain unsupported. Terrain requires the layer order described above, and is left out on a globe that is seen from so far away that heights hardly show. The demo has no automatic CPU fallback.
 
 
 ### Clipping, pictures and heatmaps
@@ -522,7 +522,9 @@ The sheet of the labels also holds the images of patterns, rows of dashes and th
 
 Only a layer with a pattern has a second buffer, with 16 bytes for each face: where its image is, its size and pixel ratio, and how far around the footprint the two ends of a wall are. Plain buildings keep their 48 bytes for each face and their shader. An edit sends the faces and the records of the buildings that it changes, and a pan, a turn or a translation sends none. A wall in two tiles takes its place in the pattern from the first of them, so that it has no seam, unless the building reaches beyond the buffer of a tile and is cut there.
 
-A globe and an orthographic tile output leave such a layer out. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
+On a globe, each triangle has such a record, and how far around the footprint a vertex is fits in two bytes that its 24 had to spare. The test of [buildings on a globe](#globe) compares patterns there with the flat map.
+
+An orthographic tile output and a PROJJSON view leave such a layer out, and the software globe rejects it. `node --test --test-name-pattern='patterned buildings' tests/drag.test.ts` compares flat and tilted views with the CPU, with a new renderer and with level terrain through edits of images, heights and paint.
 
 ### Opacity and blending of whole layers
 

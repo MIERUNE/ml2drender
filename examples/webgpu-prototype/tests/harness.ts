@@ -1128,14 +1128,14 @@ const tests = {
   async globeTerrain(show = false) {
     const names = ['land', 'edges', 'town', 'dots', 'disks'];
     /** Areas, roads and towers around a place, `step` degrees apart. */
-    const doc = (projection: unknown, exaggeration: number, [lng, lat]: [number, number], step: number, only = names, photo = false) => {
+    const doc = (projection: unknown, exaggeration: number, [lng, lat]: [number, number], step: number, only = names, photo = false, pattern = false) => {
       const at = Array.from({ length: 441 }, (_, i) => [i, lng + (i % 21 - 10) * step, Math.max(-89, Math.min(89, lat + (10 - Math.floor(i / 21)) * step * 0.8))] as const);
       const square = (x: number, y: number, size: number) => [[[x - size, y - size], [x + size, y - size], [x + size, y + size], [x - size, y + size], [x - size, y - size]]];
       const data = (list: (readonly [number, number, number])[], size: number, from: number) => ({ type: 'geojson', data: { type: 'FeatureCollection',
         features: list.map(([i, x, y]) => ({ type: 'Feature', id: from + i, properties: {}, geometry: size ? { type: 'Polygon', coordinates: square(x, y, size) } : { type: 'Point', coordinates: [x, y] } })) } });
       const layers = [{ id: 'land', type: 'fill', source: 'land', paint: { 'fill-color': ['match', ['%', ['id'], 3], 0, '#3060c0', 1, '#c0a030', '#208040'], 'fill-antialias': false } },
         { id: 'edges', type: 'line', source: 'land', paint: { 'line-color': '#fff', 'line-width': 3 } },
-        { id: 'town', type: 'fill-extrusion', source: 'town', paint: { 'fill-extrusion-height': step * 20000, 'fill-extrusion-color': '#a04080' } },
+        { id: 'town', type: 'fill-extrusion', source: 'town', paint: { 'fill-extrusion-height': step * 20000, 'fill-extrusion-color': '#a04080', ...(pattern ? { 'fill-extrusion-pattern': 'dot' } : {}) } },
         { id: 'disks', type: 'circle', source: 'spots', filter: ['==', ['%', ['id'], 2], 0], paint: { 'circle-radius': 12, 'circle-color': '#000', 'circle-pitch-alignment': 'map', 'circle-pitch-scale': 'map' } },
         { id: 'dots', type: 'circle', source: 'spots', filter: ['==', ['%', ['id'], 2], 1], paint: { 'circle-radius': 6, 'circle-color': '#e02020' } }];
       return { version: 8, projection: { type: projection }, ...(exaggeration && { terrain: { source: 'hills', exaggeration } }),
@@ -1149,6 +1149,7 @@ const tests = {
     const out = [];
     for (const [name, projection, exaggeration, other, otherExaggeration, center, step, photo, cameras] of [
       ['close', 'vertical-perspective', 3, 'mercator', 3, tokyo, 0.02, false, [{ zoom: 13, pitch: 55 }, { zoom: 13, pitch: 55, center: [139.703, 35.602] }, { zoom: 13.4, pitch: 40, bearing: 70 }, { zoom: 13, pitch: 0, bearing: 0 }]],
+      ['close with patterns', 'vertical-perspective', 3, 'mercator', 3, tokyo, 0.02, false, [{ zoom: 13, pitch: 55 }, { zoom: 13.4, pitch: 40, bearing: 70 }]],
       ['close in a transition', HALF, 3, 'mercator', 3, tokyo, 0.02, false, [{ zoom: 13, pitch: 55 }, { zoom: 13, pitch: 30, bearing: -120 }]],
       ['level', 'vertical-perspective', 1e-9, 'vertical-perspective', 0, tokyo, 8, false, [{ zoom: 1, pitch: 0 }, { zoom: 2.4, pitch: 0, bearing: 30 }, { zoom: 5, pitch: 50 }, { zoom: 3, pitch: 40, center: [100, 72] }]],
       ['level in a transition', HALF, 1e-9, HALF, 0, tokyo, 8, false, [{ zoom: 2.6, pitch: 0 }, { zoom: 4.5, pitch: 45, bearing: 100 }]],
@@ -1157,8 +1158,8 @@ const tests = {
       ['far away', 'vertical-perspective', 3, 'vertical-perspective', 0, tokyo, 8, false, [{ zoom: 0.5, pitch: 60 }]],
     ] as [string, unknown, number, unknown, number, [number, number], number, boolean, Partial<View>[]][]) {
       const views = cameras.map(camera => ({ ...view(), center, pixelRatio: 1, ...camera }));
-      const only = photo ? [] : names;
-      const cores = [doc(projection, exaggeration, center, step, only, photo), doc(other, otherExaggeration, center, step, only, photo)].map(style => new Core(wasm, style, views[0]!));
+      const only = photo ? [] : names, pattern = name.includes('patterns');
+      const cores = [doc(projection, exaggeration, center, step, only, photo, pattern), doc(other, otherExaggeration, center, step, only, photo, pattern)].map(style => new Core(wasm, style, views[0]!));
       const executors = [await gpu(), await gpu()];
       for (const camera of views) {
         const shots = [];
@@ -1247,13 +1248,14 @@ const tests = {
       return { type: 'Feature', id: i + 1, properties: { roof, height: height * (1 + i % 4), base: i === 8 ? height : 0 },
         geometry: { type: 'Polygon', coordinates: [ring] } };
     }) });
-    const style = (projection: unknown, size: number, height: number, light?: object) => ({ version: 8, projection: { type: projection }, ...(light ? { light } : {}),
+    const style = (projection: unknown, size: number, height: number, light?: object, pattern = false) => ({ version: 8, projection: { type: projection }, ...(light ? { light } : {}),
       sources: { s: { type: 'geojson', data: city(size, height) } },
       layers: [{ id: 'sky', type: 'background', paint: { 'background-color': 'white' } },
         { id: 'b', type: 'fill-extrusion', source: 's', layout: { 'fill-extrusion-roof-shape': ['get', 'roof'] }, paint: {
           'fill-extrusion-color': ['match', ['%', ['id'], 3], 0, '#10a080', 1, '#d77f40', '#4060d0'], 'fill-extrusion-opacity': 0.8,
           'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-base': ['get', 'base'], 'fill-extrusion-roof-height': height / 2,
           'fill-extrusion-ambient-occlusion-wall-intensity': 0.7, 'fill-extrusion-ambient-occlusion-wall-radius': height / 3,
+          ...(pattern ? { 'fill-extrusion-pattern': ['match', ['%', ['id'], 3], 0, 'dot', 'mark'] } : {}),
         } }] });
     const base = { center: at as unknown as [number, number], width: 512, height: 512 };
     const shot = async (core: Core, executor: Executor, change: () => void) => {
@@ -1267,30 +1269,38 @@ const tests = {
     const states = [];
     const TRANSITION = ['interpolate', ['linear'], ['zoom'], 10, 'vertical-perspective', 22, 'mercator'];
     const map = { anchor: 'map', position: [1.2, 90, 50], color: '#ffe0c0', intensity: 0.6 };
-    for (const [name, projection, light] of [['globe', 'vertical-perspective'], ['light', 'vertical-perspective', map], ['transition', TRANSITION, { ...map, anchor: 'viewport' }]] as [string, unknown, object?][]) {
+    for (const [name, projection, light, pattern] of [['globe', 'vertical-perspective'], ['light', 'vertical-perspective', map], ['transition', TRANSITION, { ...map, anchor: 'viewport' }],
+      ['pattern', 'vertical-perspective', map, true], ['pattern in a transition', TRANSITION, { ...map, anchor: 'viewport' }, true]] as [string, unknown, object?, boolean?][]) {
       const cameras = [{ pitch: 50, bearing: 0 }, { pitch: 60, bearing: 130 }, { pitch: 0, bearing: 0 }, { pitch: 30, bearing: -70, center: [at[0] + 0.0004, at[1] - 0.0003] as [number, number] }];
-      const [round, flat] = [projection, 'mercator'].map(p => new Core(wasm, style(p, 0.0009, 25, light), { ...base, ...cameras[0]!, zoom: 16.3 }).supply());
+      const [round, flat] = [projection, 'mercator'].map(p => new Core(wasm, style(p, 0.0009, 25, light, pattern), { ...base, ...cameras[0]!, zoom: 16.3 }).supply());
       const [left, plain] = [await gpu(), await gpu()];
       for (const camera of cameras) {
         const move = (core: Core) => () => core.setView({ ...base, zoom: 16.3, ...camera });
         const right = await shot(flat!, plain, move(flat!));
         const got = await shot(round!, left, move(round!));
         const again = await shot(round!, left, () => {});
-        const cpu = round!.render();
+        // The CPU has no patterns on a globe, and says so.
+        let cpu: ReturnType<Core['render']> | undefined, refused = '';
+        try {
+          cpu = round!.render();
+        } catch (error) {
+          refused = String(error);
+        }
         let shown = 0, far = 0, cpuFar = 0;
         const cpuWrong = got.ids.filter((ids, i) => {
+          if (!cpu) return false;
           const x = (i & 63) * 8 + 4.5, y = (i >> 6) * 8 + 4.5;
           return String(ids) !== String(cpu.hits.at(x, y));
         }).length;
-        cpu.hits.free();
+        cpu?.hits.free();
         for (let i = 0; i < got.pixels.length; i += 4) {
           const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(got.pixels[i + k]! - right.pixels[i + k]!)));
-          if ([0, 1, 2, 3].some(k => Math.abs(got.pixels[i + k]! - cpu.bytes[i + k]!) > 8)) cpuFar++;
+          if (cpu && [0, 1, 2, 3].some(k => Math.abs(got.pixels[i + k]! - cpu.bytes[i + k]!) > 8)) cpuFar++;
           if (Math.min(right.pixels[i]!, right.pixels[i + 1]!, right.pixels[i + 2]!) < 250) shown++;
           if (d > 6) far++;
         }
         const wrong = got.ids.filter((ids, i) => String(ids) !== String(right.ids[i])).length;
-        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, cpuFar, cpuWrong, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
+        states.push({ name, camera: JSON.stringify(camera), shown, far, wrong, cpuFar, cpuWrong, refused, again: again.uploaded, skipped: got.skipped, images: [got.image, right.image] });
       }
       left.destroy();
       plain.destroy();

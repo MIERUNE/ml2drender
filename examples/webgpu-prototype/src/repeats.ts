@@ -71,21 +71,34 @@ fn shade(image: vec4f, tint: vec4f, v: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
   return tint * smoothstep(0.75 - gamma, 0.75 + gamma, c.a);
 }`;
 
+const records = (group: number) => `
+@group(${group}) @binding(0) var<storage, read> patterns: array<vec4u>;
+${repeating(group, 1)}
+fn imageOf(record: vec4u) -> vec4f { return vec4f(f32(record.x), f32(record.y & 0xffffff), bitcast<f32>(record.z), 1); }
+/** What the tile to the left or above adds, if the pattern of a wall goes on from there. */
+fn before(record: vec4u) -> vec2f { return vec2f(vec2u(record.y >> 24, record.y >> 25) & vec2u(1)) * 8192; }`;
+
 /**
  * The patterns of buildings, with a record for each face as in ExtrusionMesh::patterns of the CPU's code. The fields of
  * the view for a grid of terrain have `corner`, `along` and how many units of the tile a meter of a wall is.
  */
-export const onBuildings = (group: number) => `
-@group(${group}) @binding(0) var<storage, read> patterns: array<vec4u>;
-${repeating(group, 1)}
-fn imageOf(record: vec4u) -> vec4f { return vec4f(f32(record.x), f32(record.y & 0xffffff), bitcast<f32>(record.z), 1); }
+export const onBuildings = (group: number) => `${records(group)}
 fn onRoof(record: vec4u, p: vec2f) -> vec2f {
   return repeatsFrom(imageOf(record), p, vec4f(view.origin, view.stepX), view.stepY.x);
 }
 fn onWall(record: vec4u, second: bool, height: f32) -> vec2f {
   let along = f32(select(record.w & 0xffff, record.w >> 16, second)) / 2;
-  let before = vec2f(vec2u(record.y >> 24, record.y >> 25) & vec2u(1)) * 8192;
-  return onRoof(record, vec2f(along, height * view.stepY.y) - before);
+  return onRoof(record, vec2f(along, height * view.stepY.y) - before(record));
+}`;
+
+/** The same on a globe, with the records of GlobeBuildings::patterns. */
+export const onGlobeBuildings = (group: number) => `${records(group)}
+/** 'around' has the two bytes of how far around the footprint a vertex of a wall is. */
+fn onBuilding(record: vec4u, p: vec3f, around: vec2f) -> vec2f {
+  let numbers = bitcast<vec4f>(patterns[1]);
+  let along = dot(round(around * 255), vec2f(1, 256)) / 2;
+  let wall = vec2f(along, (p.z - bitcast<f32>(record.w)) * numbers.y) - before(record);
+  return repeatsFrom(imageOf(record), select(p.xy, wall, (record.y & 0x4000000) != 0), bitcast<vec4f>(patterns[0]), numbers.x);
 }`;
 
 const HIDDEN = 'vec4f(0, 0, 0, 1)';
