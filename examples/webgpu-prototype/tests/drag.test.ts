@@ -516,6 +516,17 @@ test('heatmaps of lines and areas lie on a tilted flat map as on level terrain, 
   }
 });
 
+test('level terrain shows every kind of background as a map without terrain does', async t => {
+  for (const { images, ...state } of await run('terrainBackgrounds')) {
+    t.diagnostic(JSON.stringify(state));
+    const { projection, name, nth, far, shown, skipped } = state;
+    if (projection === 'mercator' || nth) assert.equal(skipped, '[]');
+    assert.ok(shown > 0.15, 'the map shows');
+    // A picture of the ground has softer edges, and a pattern is full of them.
+    assert.ok(far < (name === 'pattern' ? 0.4 * shown : 0.005), `${far} of all pixels differ`);
+  }
+});
+
 test('the terrain of a style agrees with a grid of the same hills', async t => {
   const { states, others, parents, nothing, zero } = await run('styleTerrain');
   for (const { images, ...state } of states) {

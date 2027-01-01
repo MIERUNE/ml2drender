@@ -964,7 +964,10 @@ impl Renderer {
                 let ty = layer.layer_type();
                 let layer_traits = crate::layer_traits::traits(ty);
                 match ty {
-                    LayerType::Background if i == 0 => {}
+                    // Without ground layers, one color needs no picture of the ground.
+                    LayerType::Background if i == 0 && render::background::clear(layer, &ctx, w, h).is_some() => {}
+                    LayerType::Background if !buildings => drape = Some(camera.drape()),
+                    LayerType::Background => _ = refused.insert(i, "ground layers above extrusions"),
                     LayerType::FillExtrusion => {
                         buildings = true;
                         if scene_light().shadow > 0.
@@ -980,11 +983,7 @@ impl Renderer {
                     _ if layer_traits.drawn && !layer_traits.surface => drape = Some(camera.drape()),
                     _ if layer_traits.clipped_to_tiles && !buildings => drape = Some(camera.drape()),
                     _ if layer_traits.clipped_to_tiles => _ = refused.insert(i, "ground layers above extrusions"),
-                    _ if layer_traits.projects
-                        && !layer_traits.queryable
-                        && *ty != LayerType::Background
-                        && !buildings =>
-                    {
+                    _ if layer_traits.projects && !layer_traits.queryable && !buildings => {
                         drape = Some(camera.drape());
                     }
                     _ => _ = refused.insert(i, "this layer type with pitch or terrain"),
@@ -1096,9 +1095,6 @@ impl Renderer {
                         {
                             clear = color;
                             return Ok(());
-                        }
-                        if drape.is_some() {
-                            return unsupported("draped scenes require a solid background");
                         }
                         let part = match render::background::solid_color(layer, &ctx, w, h) {
                             Some(color) => Part::Background(color),
