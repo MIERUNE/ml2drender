@@ -1,6 +1,6 @@
 //! Mapbox Vector Tile (protobuf) decoding and encoding.
 
-use crate::expression::{Properties, TagTable, TagValue, Value, analysis::PropertyKeys};
+use crate::expression::{Properties, PropertyRef, TagTable, TagValue, Value, analysis::PropertyKeys};
 use crate::hash::IndexSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1005,11 +1005,15 @@ pub fn encode(layers: &[Layer]) -> Vec<u8> {
     let mut tags = Vec::new();
     let mut feature = Vec::new();
     let mut value = Vec::new();
+    let mut seen_keys: Vec<&str> = Vec::new();
     for l in layers {
         let mut out = Vec::new();
         // MVT tag indices are the insertion positions in the layer's dictionaries.
-        let mut keys = IndexSet::default();
+        let mut keys: IndexSet<Arc<str>> = IndexSet::default();
         let mut values = IndexSet::default();
+        let intern_key = |keys: &mut IndexSet<Arc<str>>, k: &str| -> usize {
+            keys.get_index_of(k).unwrap_or_else(|| keys.insert_full(Arc::from(k)).0)
+        };
         for f in &l.features {
             geom.clear();
             encode_geometry(&mut geom, &f.geometry, f.ty);
@@ -1017,10 +1021,70 @@ pub fn encode(layers: &[Layer]) -> Vec<u8> {
                 continue;
             }
             tags.clear();
-            for (k, v) in f.properties.to_object().iter() {
-                let Some(index) = intern_value(&mut values, &mut value, v) else { continue };
-                varint(&mut tags, keys.insert_full(k.clone()).0 as u64);
-                varint(&mut tags, index as u64);
+            match &f.properties {
+                Properties::Object(obj) => {
+                    for (k, v) in obj.iter() {
+                        let Some(index) = intern_value(&mut values, &mut value, PropertyRef::from(v)) else {
+                            continue;
+                        };
+                        let key_idx = keys.get_index_of(k.as_ref()).unwrap_or_else(|| keys.insert_full(k.clone()).0);
+                        varint(&mut tags, key_idx as u64);
+                        varint(&mut tags, index as u64);
+                    }
+                }
+                Properties::Tags(tr) => {
+                    let table = tr.table();
+                    let pairs = tr.pairs();
+                    if pairs.len() <= 1 {
+                        for (ki, vi) in pairs {
+                            let (Some(k), Some(v)) = (table.key(ki), table.value(vi)) else { continue };
+                            let Some(index) = intern_value(&mut values, &mut value, v) else { continue };
+                            varint(&mut tags, intern_key(&mut keys, k) as u64);
+                            varint(&mut tags, index as u64);
+                        }
+                    } else {
+                        // Match `to_object()`: keep the first position of each key while taking
+                        // the last valid value for duplicate keys without allocating a map.
+                        seen_keys.clear();
+                        let mut has_dup = false;
+                        for (ki, vi) in pairs.clone() {
+                            let (Some(k), Some(_)) = (table.key(ki), table.value(vi)) else { continue };
+                            if seen_keys.contains(&k) {
+                                has_dup = true;
+                                break;
+                            }
+                            seen_keys.push(k);
+                        }
+                        if !has_dup {
+                            for (ki, vi) in pairs {
+                                let (Some(k), Some(v)) = (table.key(ki), table.value(vi)) else { continue };
+                                let Some(index) = intern_value(&mut values, &mut value, v) else { continue };
+                                varint(&mut tags, intern_key(&mut keys, k) as u64);
+                                varint(&mut tags, index as u64);
+                            }
+                        } else {
+                            for (k, v) in f.properties.to_object().iter() {
+                                let Some(index) = intern_value(&mut values, &mut value, PropertyRef::from(v)) else {
+                                    continue;
+                                };
+                                let key_idx =
+                                    keys.get_index_of(k.as_ref()).unwrap_or_else(|| keys.insert_full(k.clone()).0);
+                                varint(&mut tags, key_idx as u64);
+                                varint(&mut tags, index as u64);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for (k, v) in f.properties.to_object().iter() {
+                        let Some(index) = intern_value(&mut values, &mut value, PropertyRef::from(v)) else {
+                            continue;
+                        };
+                        let key_idx = keys.get_index_of(k.as_ref()).unwrap_or_else(|| keys.insert_full(k.clone()).0);
+                        varint(&mut tags, key_idx as u64);
+                        varint(&mut tags, index as u64);
+                    }
+                }
             }
             feature.clear();
             if let Some(id) = f.id.as_ref().and_then(FeatureId::wire_id) {
@@ -1068,21 +1132,22 @@ fn put_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn intern_value(values: &mut IndexSet<Vec<u8>>, out: &mut Vec<u8>, v: &Value) -> Option<usize> {
+fn intern_value(values: &mut IndexSet<Vec<u8>>, out: &mut Vec<u8>, v: PropertyRef<'_>) -> Option<usize> {
     out.clear();
     match v {
-        Value::Null => return None,
-        Value::Bool(b) => put_varint(out, 7 << 3, *b as u64),
-        Value::String(s) => put_bytes(out, 1, s.as_bytes()),
-        &Value::Number(n) if n.fract() == 0.0 && n.abs() < 9.2e18 => match n >= 0.0 {
+        PropertyRef::Null => return None,
+        PropertyRef::Bool(b) => put_varint(out, 7 << 3, b as u64),
+        PropertyRef::String(s) => put_bytes(out, 1, s.as_str().as_bytes()),
+        PropertyRef::Number(n) if n.fract() == 0.0 && n.abs() < 9.2e18 => match n >= 0.0 {
             true => put_varint(out, 5 << 3, n as u64),
             false => put_varint(out, 6 << 3, ((n as i64) << 1 ^ (n as i64) >> 63) as u64),
         },
-        Value::Number(n) => {
+        PropertyRef::Number(n) => {
             out.push(3 << 3 | 1);
             out.extend_from_slice(&n.to_le_bytes());
         }
-        v => put_bytes(out, 1, v.to_json().to_string().as_bytes()),
+        PropertyRef::Other(v) => put_bytes(out, 1, v.to_json().to_string().as_bytes()),
+        _ => put_bytes(out, 1, v.to_value().to_json().to_string().as_bytes()),
     }
     // Keep the scratch buffer for repeated values. New entries take ownership of the bytes.
     Some(values.get_index_of(out.as_slice()).unwrap_or_else(|| values.insert_full(std::mem::take(out)).0))

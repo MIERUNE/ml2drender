@@ -930,15 +930,20 @@ fn skip_far(
 ) -> Vec<(usize, usize, usize)> {
     labels.iter().for_each(|l| done[l.at.0][l.at.1][l.at.2] = true);
     let mut kept: Vec<[f64; 4]> = Vec::new();
+    let mut union = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let mut hidden = Vec::new();
     let second = labels.iter().filter(|l| l.second);
     for &Candidate { at, area, drawn, .. } in first.iter().map(|&(_, l)| &labels[l]).chain(second).rev() {
-        if !drawn && !kept.iter().any(|&k| touch(area, k)) {
+        if !drawn && (kept.is_empty() || !touch(area, union) || !kept.iter().any(|&k| touch(area, k))) {
             continue;
         }
         // Two labels inside the tile need no check against each other.
         if !inside_tile(area, tile) {
             kept.push(area);
+            union[0] = union[0].min(area[0]);
+            union[1] = union[1].min(area[1]);
+            union[2] = union[2].max(area[2]);
+            union[3] = union[3].max(area[3]);
         }
         done[at.0][at.1][at.2] = false;
         if !drawn {
