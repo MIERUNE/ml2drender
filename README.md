@@ -105,7 +105,7 @@ Without a value in `globalState` or in the style's `state`, the comparison fails
 
 ### Images in a projected CRS
 
-The optional [`@ml2drender/epsg` workspace package](packages/ml2drender-epsg/README.md) supplies offline PROJJSON definitions to both JS renderers. Use `epsgCodes.includes(code)` to check availability. The renderer uses the supplied ellipsoid without changing datums.
+The private [`@ml2drender/epsg` workspace package](packages/ml2drender-epsg/README.md) supplies offline PROJJSON definitions to both JS renderers. Use `epsgCodes.includes(code)` to check availability. The renderer uses the supplied ellipsoid without changing datums.
 
 ```ts
 import { epsg, epsgCodes } from '@ml2drender/epsg';

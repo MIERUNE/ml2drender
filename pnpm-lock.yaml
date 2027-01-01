@@ -366,7 +366,14 @@ importers:
         specifier: 6.0.3
         version: 6.0.3
 
-  packages/ml2drender-epsg: {}
+  packages/ml2drender-epsg:
+    devDependencies:
+      '@types/node':
+        specifier: 24.19.2
+        version: 24.19.2
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
 
   packages/ml2drender-node:
     devDependencies:

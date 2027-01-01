@@ -227,7 +227,7 @@ impl Texture {
     }
 
     fn from_level_opaque(base: Level, mipmaps: bool, opaque: bool) -> Self {
-        let max_mip = if mipmaps { base.w.max(base.h).ilog2() } else { 0 };
+        let max_mip = if mipmaps { base.w.max(base.h).max(1).ilog2() } else { 0 };
         Texture { base, max_mip, opaque, mips: OnceCell::new() }
     }
 
@@ -661,6 +661,12 @@ mod tests {
             assert!(!premultiply(&mut src, None));
             assert_eq!(src, expected);
         }
+    }
+
+    #[test]
+    fn empty_texture_has_only_the_base_level() {
+        let tex = Texture::from_level(Level { w: 0, h: 0, px: Vec::new() }, true);
+        assert!(std::ptr::eq(tex.mip_level(usize::MAX), &tex.base));
     }
 
     #[test]

@@ -2,24 +2,26 @@ import assert from 'node:assert/strict';
 
 // Build a dictionary from recurring pairs of words, numbers and punctuation.
 // Keeping numbers separate lets nearby UTM zones share long stretches of JSON.
-export function pack(definitions) {
-  const words = new Map();
+export function pack(definitions: string[]) {
+  const words = new Map<string, number>();
   let rows = definitions.map(text => {
     assert(!text.includes('~'), 'Reserved EPSG dictionary marker');
-    return text.match(/[A-Za-z]+|[0-9]+|[^A-Za-z0-9]+/g).map(word => {
+    const tokens = text.match(/[A-Za-z]+|[0-9]+|[^A-Za-z0-9]+/g);
+    assert(tokens);
+    return tokens.map(word => {
       if (!words.has(word)) words.set(word, words.size);
-      return words.get(word);
+      return words.get(word)!;
     });
   });
-  const symbols = [...words.keys()];
+  const symbols: (string | [number, number])[] = [...words.keys()];
   // In each pass merge repeated pairs, preferring the more common pair when
   // two overlap. Both children always precede their parent in the dictionary.
   for (;;) {
-    const pairs = new Map();
+    const pairs = new Map<string, { count: number; id?: number }>();
     const counts = rows.map(row => row.slice(1).map((right, i) => {
       const key = row[i] + ',' + right;
       if (!pairs.has(key)) pairs.set(key, { count: 0 });
-      const pair = pairs.get(key);
+      const pair = pairs.get(key)!;
       pair.count++;
       return pair;
     }));
@@ -47,9 +49,9 @@ export function pack(definitions) {
   for (const row of [...rows, ...symbols]) {
     if (Array.isArray(row)) for (const id of row) uses[id]++;
   }
-  const dictionary = [];
-  const encoded = [];
-  const join = row => row.map(id => encoded[id]).join('');
+  const dictionary: string[] = [];
+  const encoded: string[] = [];
+  const join = (row: number[]) => row.map(id => encoded[id]).join('');
   for (const [id, symbol] of symbols.entries()) {
     const text = Array.isArray(symbol) ? join(symbol) : symbol;
     if ((text.length - 3) * (uses[id] - 1) > 20) {
