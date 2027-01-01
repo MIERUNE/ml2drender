@@ -3,6 +3,7 @@ use super::*;
 use crate::render::gpu::picture::{Picture, Pixels, Under};
 use std::rc::Rc;
 
+use crate::render::{globe::GlobeCamera, gpu::placement};
 fn vertex(([x, y], [u, v, q]): (P, [f32; 3])) -> [f32; 5] {
     [x as f32, y as f32, u, v, q]
 }
@@ -15,6 +16,52 @@ impl RasterParams {
         vec![self.opacity, self.brightness_low, range, self.saturation, self.contrast, a, b, c]
     }
 
+    /// The level of a texture in the middle of a tile on a globe, of which it shows a part of this
+    /// side, and whether to read single texels.
+    fn level_on(&self, ctx: &Ctx, tile: &RenderTile, texture: &Texture, part: f64) -> (usize, bool) {
+        let side = ctx.tile_px(tile) * ctx.transform.pixel_ratio;
+        let (w, h) = texture.size();
+        let lambda = (w.max(h) as f64 * part / side).log2() as f32;
+        let (level, filter) = texture.level_index(self.mag, Filter::Linear, lambda);
+        (level, filter == Filter::Nearest)
+    }
+
+    /// An image on a globe, cut into a mesh that stays while the camera moves.
+    pub(crate) fn picture_on(&self, ctx: &Ctx, globe: &GlobeCamera, quad: &Quad, texture: &Rc<Texture>) -> Picture {
+        let (low, high) = quad.corners.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(low, high), p| {
+            ([low[0].min(p[0]), low[1].min(p[1])], [high[0].max(p[0]), high[1].max(p[1])])
+        });
+        let side = (high[0] - low[0]).max(high[1] - low[1]) / EXTENT;
+        let count = 2f64.powi(quad.tile.canonical.z.into());
+        let middle = (f64::from(quad.tile.canonical.x) + (low[0] + high[0]) / 2. / EXTENT) / count;
+        let nearest = (ctx.transform.center[0] / ctx.transform.world_size - middle).round() as i32;
+        let wrap = if globe.globeness == 0. { quad.tile.wrap } else { nearest };
+        let overscaled_z = quad.tile.canonical.z.max(ctx.transform.zoom.max(0.) as u8);
+        let tile = RenderTile { wrap, overscaled_z, ..quad.tile };
+        let n = (f64::from(globe.grid(&tile).cells) * side).ceil().clamp(if quad.subdivided { 16. } else { 1. }, 128.);
+        let mut vertices = Vec::with_capacity((n * n) as usize * 6);
+        for (y, x) in (0..n as usize).flat_map(|y| (0..n as usize).map(move |x| (y, x))) {
+            let corner = |dx, dy| vertex(quad.at([(x + dx) as f64 / n, (y + dy) as f64 / n]));
+            let [a, b, c, d] = [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)];
+            vertices.extend([b, a, c, b, c, d]);
+        }
+        let (level, nearest) = self.level_on(ctx, &tile, texture, 1. / side);
+        let mut numbers = globe.numbers(&tile, [0.; 2]);
+        // An image of the world may go on beyond its edge.
+        numbers[27] = 1.;
+        globe.set_end(&mut numbers, &tile, [low[0], high[0]]);
+        Picture {
+            pixels: Pixels::Image(Rc::clone(texture), level),
+            nearest,
+            vertices,
+            place: [0.; 2],
+            under: None,
+            owner: None,
+            globe: Some(numbers),
+            flat: Some(placement(ctx, &tile, [0.; 2])),
+        }
+    }
+
     /// The triangles of a quad, one picture for each level of the texture that they need.
     pub(crate) fn pictures(
         &self,
@@ -24,8 +71,26 @@ impl RasterParams {
         fade: Option<&ParentFade>,
         owner: Option<RenderTile>,
     ) -> Vec<Picture> {
-        let (g, vertices) = quad.vertices(ctx);
         let (w, h) = texture.size();
+        if let Some(globe) = ctx.globe {
+            let (level, nearest) = self.level_on(ctx, &quad.tile, texture, 1.);
+            return vec![Picture {
+                under: fade.and_then(|fade| {
+                    let [scale, x, y] = fade.part(&quad.tile.canonical)?;
+                    let (level, nearest) = self.level_on(ctx, &quad.tile, &fade.tex, scale);
+                    let place = [scale as f32, x as f32, y as f32, fade.t];
+                    Some(Under { pixels: Pixels::Image(Rc::clone(&fade.tex), level), nearest, place })
+                }),
+                pixels: Pixels::Image(Rc::clone(texture), level),
+                nearest,
+                vertices: Vec::new(),
+                place: [0.; 2],
+                owner,
+                globe: Some(globe.numbers(&quad.tile, [0.; 2])),
+                flat: Some(placement(ctx, &quad.tile, [0.; 2])),
+            }];
+        }
+        let (g, vertices) = quad.vertices(ctx);
         // Like the CPU, both triangles of a plain tile use the level of the first one.
         let plain = g == 1 && quad.warp == [0., 0., 1.];
         let fade = fade.and_then(|fade| Some((fade, fade.part(&quad.tile.canonical)?)));
@@ -61,6 +126,8 @@ impl RasterParams {
                         vertices: rows.into(),
                         place: [0.; 2],
                         owner,
+                        globe: None,
+                        flat: None,
                     }),
                 }
             }

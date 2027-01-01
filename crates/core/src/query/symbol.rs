@@ -48,6 +48,9 @@ struct Hit<'a> {
     feature: &'a BucketSymbol,
     rank: usize,
     shape: QueryBox,
+    /// `LayerIndex::stands`.
+    #[cfg(feature = "gpu-prototype")]
+    stands: ([f64; 2], f64),
 }
 
 // Share the sort implementations across full and partial redraws with different source accessors.
@@ -95,12 +98,24 @@ impl FeatureIndex {
                 if l < r && t < b && overlaps(hit.bounds, self.clip) {
                     let feature = &bucket.features[bucket.instances[i].feature];
                     by_key |= bucket.can_overlap && feature.sort_key().is_some();
+                    #[cfg(feature = "gpu-prototype")]
+                    let stands = if self.hides_marks {
+                        let world = ctx.tile_to_world(&bucket.tile)(bucket.instances[i].anchor);
+                        // What lies on terrain is painted over by all buildings.
+                        let lies = hit.lies && ctx.transform.warp().is_some_and(|warp| warp.relief().is_some());
+                        let scale = if lies { f64::INFINITY } else { ctx.scale_at(world) };
+                        (ctx.transform.world_to_screen(world), scale)
+                    } else {
+                        ([0.; 2], 1.)
+                    };
                     hits.push(Hit {
                         tile: bucket.tile,
                         layer,
                         feature,
                         rank: rank.get(i).copied().unwrap_or(i),
                         shape: hit,
+                        #[cfg(feature = "gpu-prototype")]
+                        stands,
                     });
                 }
             }
@@ -115,7 +130,14 @@ impl FeatureIndex {
         for group in hits.chunk_by(|a, b| a.tile == b.tile && a.feature.f.index == b.feature.f.index) {
             let Hit { tile, layer, feature, .. } = group[0];
             let tf = TileFeatures { tile, layer, mask: &mask, buckets: None };
-            self.active().shapes.extend(group.iter().map(|h| Shape::Symbol(h.shape)));
+            for hit in group {
+                self.active().shapes.push(Shape::Symbol(hit.shape));
+                #[cfg(feature = "gpu-prototype")]
+                {
+                    self.scale_there = hit.stands.1;
+                    self.stand(hit.stands.0);
+                }
+            }
             self.finish_feature(&tf, &feature.f);
         }
     }

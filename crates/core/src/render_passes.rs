@@ -69,14 +69,32 @@ impl Renderer {
 
     /// The sky and glow around a globe, including while a removed one fades out.
     pub(crate) fn draw_atmosphere(&self, target: &mut render::raster::Target, warp: &reproject::Warp, zoom: f64) {
-        let Some(ActiveProjection::Globe { view, .. }) = self.projection.active() else { return };
+        self.with_atmosphere(zoom, |atmosphere, view, env, departing| {
+            atmosphere.draw(target, view, warp, env, &self.paint_transitions, departing, self.keep_buckets);
+        });
+    }
+
+    /// The same for a GPU.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn air(&self, warp: &reproject::Warp, zoom: f64) -> Option<render::atmosphere::Air> {
+        self.with_atmosphere(zoom, |atmosphere, view, env, departing| {
+            atmosphere.air(view, warp, env, &self.paint_transitions, departing)
+        })?
+    }
+
+    fn with_atmosphere<R>(
+        &self,
+        zoom: f64,
+        f: impl FnOnce(&render::atmosphere::Atmosphere, &crate::View, &expression::Environment<'_>, bool) -> R,
+    ) -> Option<R> {
+        let Some(ActiveProjection::Globe { view, .. }) = self.projection.active() else { return None };
         let current = self.style.atmosphere.as_ref();
-        let Some(atmosphere) = current.or(self.paint_transitions.departing_atmosphere()) else { return };
+        let atmosphere = current.or(self.paint_transitions.departing_atmosphere())?;
         let mut env = expression::Environment::at_zoom(zoom);
         if let Some(state) = &self.global_state {
             env = env.with_global_state(state.clone());
         }
-        atmosphere.draw(target, view, warp, &env, &self.paint_transitions, current.is_none(), self.keep_buckets);
+        Some(f(atmosphere, view, &env, current.is_none()))
     }
 
     /// Without `keep_buckets`: the last layer drawing each (source, layout group)'s buckets, and
@@ -556,6 +574,9 @@ impl Renderer {
             })
             .collect();
         let identity = !direct && self.transform.identity;
+        // Like GL JS, keep the borders next to a parent that fills in as they are. Of a tilted view it is a part.
+        #[cfg(feature = "gpu-prototype")]
+        let mixed = !direct && self.middle_zoom(src).is_some();
         resolved
             .iter()
             .enumerate()
@@ -578,8 +599,14 @@ impl Renderer {
                     }
                 }
                 let cache_key = (t.canonical, t.wrap);
-                let dem_key: source::DemTileKey =
-                    (*data_id, neighbors.map(|entry| entry.map(|(_, id, _, _)| id)), identity, direct);
+                let ids = neighbors.map(|entry| [entry.map(|(_, id, _, _)| id), None]);
+                #[cfg(feature = "gpu-prototype")]
+                let (ids, others) = {
+                    let mut ids = ids;
+                    let others = if mixed { Self::other_neighbors(resolved, t, &raw, &mut ids) } else { Vec::new() };
+                    (ids, others)
+                };
+                let dem_key: source::DemTileKey = (*data_id, ids, identity, direct);
                 if self.keep_buckets
                     && let Some(dem_tiles) = src.dem_tiles()
                     && let Some((cached_key, cached)) = dem_tiles.borrow().get(&cache_key)
@@ -589,7 +616,19 @@ impl Renderer {
                 }
                 let neighbors = neighbors.into_iter().flatten();
                 let neighbors = neighbors.filter_map(|(j, _, dx, dy)| Some((Rc::clone(raw[j]?), dx, dy))).collect();
-                let tile = Rc::new(render::dem::DemTile::new(Rc::clone(center), neighbors));
+                #[cfg(feature = "gpu-prototype")]
+                let borders = others.into_iter().filter_map(|(j, side)| {
+                    let u = &resolved[j].0;
+                    let scale = 2f64.powi(i32::from(t.canonical.z) - i32::from(u.canonical.z));
+                    let [x, y] = [world_x(t) as f64, f64::from(t.canonical.y)];
+                    let across = 2f64.powi(u.canonical.z.into());
+                    let [u, v] = [f64::from(u.wrap) * across + f64::from(u.canonical.x), f64::from(u.canonical.y)];
+                    Some((Rc::clone(raw[j]?), side, [u * scale - x, v * scale - y], scale))
+                });
+                let tile = render::dem::DemTile::new(Rc::clone(center), neighbors);
+                #[cfg(feature = "gpu-prototype")]
+                let tile = tile.with_borders(borders.collect());
+                let tile = Rc::new(tile);
                 if self.keep_buckets
                     && let Some(dem_tiles) = src.dem_tiles()
                 {
@@ -598,6 +637,46 @@ impl Renderer {
                 Some(tile)
             })
             .collect()
+    }
+
+    /// The tiles of other zooms next to `t` where none of its own is, up to twice as fine, and their sides.
+    #[cfg(feature = "gpu-prototype")]
+    fn other_neighbors(
+        resolved: &[(RenderTile, TileId)],
+        t: &RenderTile,
+        raw: &[Option<&Rc<render::dem::SharedDem>>],
+        ids: &mut [[Option<TileId>; 2]; 8],
+    ) -> Vec<(usize, [isize; 2])> {
+        // Where a tile lies among those of a zoom.
+        let place = |t: &RenderTile, z: u8| {
+            let [x, y] = [i64::from(t.canonical.x) + (i64::from(t.wrap) << t.canonical.z), t.canonical.y.into()];
+            [x, y].map(|v| if t.canonical.z >= z { v >> (t.canonical.z - z) } else { v << (z - t.canonical.z) })
+        };
+        let [x, y] = place(t, t.canonical.z);
+        let mut out = Vec::new();
+        for (slot, ids) in ids.iter_mut().enumerate().filter(|(_, ids)| ids[0].is_none()) {
+            let i = (slot + usize::from(slot >= 4)) as isize;
+            let side = [i % 3 - 1, i / 3 - 1];
+            let next = [x + side[0] as i64, y + side[1] as i64];
+            for (j, (u, id)) in resolved.iter().enumerate().filter(|(j, _)| raw[*j].is_some()) {
+                let near = if u.canonical.z < t.canonical.z {
+                    place(u, u.canonical.z) == next.map(|v| v >> (t.canonical.z - u.canonical.z))
+                } else {
+                    // Of the four in the place of the neighbor, those that touch this tile.
+                    let [a, b] = place(u, u.canonical.z);
+                    let touches = |v: i64, side: isize| side == 0 || (v & 1 == 0) == (side == 1);
+                    u.canonical.z == t.canonical.z + 1
+                        && [a >> 1, b >> 1] == next
+                        && touches(a, side[0])
+                        && touches(b, side[1])
+                };
+                if near && let Some(free) = ids.iter_mut().find(|id| id.is_none()) {
+                    *free = Some(*id);
+                    out.push((j, side));
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn draw_dem_layer(
@@ -637,7 +716,13 @@ impl Renderer {
         let raster = *layer.layer_type() == LayerType::Raster;
         let params = if raster { Some(RasterParams::new(layer, ctx)?) } else { None };
         if let (Some(params), Data::Image { coordinates, texture: Some(Some(tex)), .. }) = (&params, &src.data) {
-            let quads = render::raster_layer::image_quads(coordinates, ctx, size)?;
+            let mut quads = render::raster_layer::image_quads(coordinates, ctx, size)?;
+            if let Some(globe) = ctx.globe {
+                let quad = quads.next()?;
+                let copies = globe.copies(&quad.tile, &self.transform);
+                let pictures = copies.map(|tile| params.picture_on(ctx, globe, &Quad { tile, ..quad }, tex)).collect();
+                return Some((pictures, params.numbers(), Vec::new()));
+            }
             let mut pictures: Vec<_> = quads.flat_map(|quad| params.pictures(ctx, &quad, tex, None, None)).collect();
             pictures.retain(|p| p.shows(size));
             return Some((pictures, params.numbers(), Vec::new()));
@@ -646,8 +731,19 @@ impl Renderer {
             Some(params) => self.resolve_raster(src, layer_index, params.fade_duration, animation),
             None => (self.resolve(src).0, HashMap::default()),
         };
-        let mixed = resolved.iter().any(|(tile, _)| tile.canonical.z != resolved[0].0.canonical.z);
-        let owner = |tile: &RenderTile| mixed.then_some(*tile);
+        let mut resolved = resolved;
+        if let Some(globe) = ctx.globe {
+            let mut tiles = resolved.iter().map(|(tile, _)| *tile).collect();
+            globe.once(&mut tiles);
+            resolved.retain(|(tile, _)| tiles.contains(tile));
+        }
+        // Only tiles above each other need to know which pixels are theirs. Along their edges the owners and the
+        // triangles can differ by a pixel.
+        let within = |a: &RenderTile, b: &RenderTile| {
+            a.wrap == b.wrap && a.canonical.z > b.canonical.z && a.canonical.parent_at(b.canonical.z) == b.canonical
+        };
+        let tiles: Vec<_> = resolved.iter().map(|(tile, _)| *tile).collect();
+        let owner = |tile: &RenderTile| tiles.iter().any(|t| within(t, tile) || within(tile, t)).then_some(*tile);
         let (mut pictures, numbers) = if let Some(params) = params {
             let mut pictures = Vec::new();
             for (tile, id) in &resolved {
@@ -659,7 +755,13 @@ impl Renderer {
         } else {
             let dems =
                 ctx.dem_tiles(layer.source().unwrap_or_default(), || self.backfilled_dems(src, &resolved, false));
-            render::dem::DemStyle::new(layer, ctx, None)?.prepare(ctx, &resolved, &dems, owner)?
+            render::dem::DemStyle::new(layer, ctx, None)?.prepare(
+                ctx,
+                &resolved,
+                &dems,
+                self.middle_zoom(src),
+                owner,
+            )?
         };
         pictures.retain(|p| p.shows(size));
         Some((pictures, numbers, resolved.iter().map(|(tile, _)| *tile).collect()))

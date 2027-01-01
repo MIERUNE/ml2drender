@@ -8,7 +8,38 @@ pub(super) struct Line {
     mask: usize,
 }
 
+/// The camera of a tilted flat map. Its lines are as wide as on the map, and so thinner in the distance.
+#[derive(Clone, Copy)]
+pub(crate) struct Plane {
+    /// The middle of the output.
+    pub(crate) center: Point,
+    /// Its distance from the camera.
+    pub(crate) focal: f64,
+    /// The sine and cosine of the pitch.
+    pub(crate) pitch: [f64; 2],
+}
+
+impl Plane {
+    /// Where a point of the output is without the pitch.
+    fn untilted(&self, [x, y]: Point) -> Point {
+        let [u, v] = [x - self.center[0], y - self.center[1]];
+        let [sin, cos] = self.pitch;
+        let part = 1. / (1. + v * sin / cos / self.focal);
+        [u * part, v * part / cos]
+    }
+
+    /// How much larger the map is at most than without the pitch.
+    fn most(&self) -> f64 {
+        1. + self.center[1] * self.pitch[0] / self.pitch[1] / self.focal
+    }
+}
+
 impl FeatureIndex {
+    /// Take the following lines of the layer for those of a tilted map.
+    pub(crate) fn line_plane(&mut self, plane: Option<Plane>) {
+        self.active().plane = plane;
+    }
+
     /// A break in the projection must never create a segment across the map.
     pub(crate) fn line_path(&mut self, points: impl Iterator<Item = Option<Point>>, radius: f64) {
         if !radius.is_finite() || radius <= 0. {
@@ -29,7 +60,8 @@ impl FeatureIndex {
                 continue;
             }
             let [l, t, r, b] = bounds;
-            let bounds_px = [l - radius, t - radius, r + radius, b + radius];
+            let reach = radius * layer.plane.map_or(1., |plane| plane.most());
+            let bounds_px = [l - reach, t - reach, r + reach, b + reach];
             let end = layer.line_points.len();
             if end - start >= 2 && overlaps(bounds_px, clip) {
                 layer.shapes.push(Shape::Line(Line {
@@ -51,6 +83,21 @@ impl Line {
     pub(super) fn intersects(&self, layer: &LayerIndex, clip: Bounds, query: Bounds) -> bool {
         let points = &layer.line_points[self.points.clone()];
         layer.intersects_tile(self.mask, clip, self.bounds, query, |rect| {
+            if let Some(plane) = layer.plane
+                && rect[0] == rect[2]
+                && rect[1] == rect[3]
+            {
+                let [x, y] = plane.untilted([rect[0], rect[1]]);
+                let near = |pair: &[Point]| {
+                    crate::render::line::intersects(
+                        plane.untilted(pair[0]),
+                        plane.untilted(pair[1]),
+                        self.radius,
+                        [x, y, x, y],
+                    )
+                };
+                return points.windows(2).any(near);
+            }
             points.windows(2).any(|pair| crate::render::line::intersects(pair[0], pair[1], self.radius, rect))
         })
     }

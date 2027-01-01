@@ -14,7 +14,9 @@ mod direct;
 pub mod extrusion;
 pub(crate) mod fill;
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, gpu_extrusions};
+pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, GlobeBuildings, globe_extrusions, gpu_extrusions};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod globe;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
 pub mod heatmap;
@@ -252,6 +254,9 @@ pub struct Ctx<'a> {
     pub cells: Option<&'a crate::scene::TextCells>,
     /// Active paint transitions at the current animation timestamp, if any.
     paint_transitions: Option<&'a crate::transition::PaintTransitions>,
+    /// For a GPU: the sphere on which the shader puts the flat map of `transform`.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) globe: Option<&'a globe::GlobeCamera>,
 }
 
 type SourceMatches = HashMap<(usize, RenderTile, String), Vec<Option<bool>>>;
@@ -291,6 +296,8 @@ impl<'a> Ctx<'a> {
             #[cfg(feature = "scene-capture")]
             cells: None,
             paint_transitions: None,
+            #[cfg(feature = "gpu-prototype")]
+            globe: None,
         }
     }
 

@@ -18,6 +18,18 @@ pub(super) fn picture(
     place: [f32; 2],
     owner: Option<RenderTile>,
 ) -> Picture {
+    if let Some(globe) = ctx.globe {
+        return Picture {
+            under: None,
+            pixels,
+            nearest: filter == Filter::Nearest,
+            vertices: Vec::new(),
+            place,
+            owner,
+            globe: Some(globe.numbers(tile, [0.; 2])),
+            flat: Some(crate::render::gpu::placement(ctx, tile, [0.; 2])),
+        };
+    }
     let (points, uv) = quad_geometry(ctx, tile);
     let vertex = |i: usize| [points[i][0] as f32, points[i][1] as f32, uv[i][0], uv[i][1], 1.];
     Picture {
@@ -27,6 +39,8 @@ pub(super) fn picture(
         vertices: [1, 0, 2, 1, 2, 3].map(vertex).into(),
         place,
         owner,
+        globe: None,
+        flat: None,
     }
 }
 
@@ -37,6 +51,7 @@ impl DemStyle<'_> {
         ctx: &Ctx,
         resolved: &[(RenderTile, TileId)],
         dems: &[Option<Rc<DemTile>>],
+        zoom: Option<u8>,
         owner: impl Fn(&RenderTile) -> Option<RenderTile>,
     ) -> Option<(Vec<Picture>, Vec<f32>)> {
         let mut tiles = resolved.iter().zip(dems).filter_map(|((t, _), d)| Some((t, d.as_ref()?))).peekable();
@@ -44,7 +59,7 @@ impl DemStyle<'_> {
         Some(match self {
             Self::Hillshade(params) => {
                 let pictures = tiles.map(|(t, dem)| params.picture(ctx, t, dem, owner(t))).collect();
-                (pictures, params.numbers())
+                (pictures, params.numbers(zoom))
             }
             Self::ColorRelief(layer) => {
                 let ramp = ColorRamp::new(layer, ctx, first.elevations());
@@ -83,13 +98,14 @@ mod tests {
         let dems = [None, Some(Rc::clone(&dem))];
         let prepare = |layer: &Layer| {
             let paint = DemStyle::new(layer, &ctx, None).unwrap();
-            let (mut pictures, numbers) = paint.prepare(&ctx, &resolved, &dems, |tile| Some(*tile)).unwrap();
+            let (mut pictures, numbers) = paint.prepare(&ctx, &resolved, &dems, Some(2), |tile| Some(*tile)).unwrap();
             assert_eq!(pictures.len(), 1);
             let picture = pictures.pop().unwrap();
             assert_eq!(picture.owner, Some(tile));
             (picture.pixels, numbers)
         };
-        let (slopes, _) = prepare(&r.style.layers[0]);
+        let (slopes, shade) = prepare(&r.style.layers[0]);
+        assert_eq!(shade.last(), Some(&2.));
         let (elevations, ramp) = prepare(&r.style.layers[1]);
         assert!(matches!(&slopes, Pixels::Slopes(d, ..) if Rc::ptr_eq(d, &dem)));
         assert!(matches!(&elevations, Pixels::Heights(d) if Rc::ptr_eq(d, &dem)));

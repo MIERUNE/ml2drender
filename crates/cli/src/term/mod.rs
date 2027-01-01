@@ -1018,7 +1018,7 @@ fn text_cells(vp: &Viewport) -> ml2drender::TextCells {
 
 #[cfg(not(target_os = "wasi"))]
 fn fallback_screen_camera(camera: &Camera, vp: &Viewport) -> ScreenCamera {
-    ScreenCamera { view: camera.view(vp), projection: ScreenProjection::Mercator }
+    ScreenCamera { view: camera.view(vp), projection: ScreenProjection::Mercator, pitch: 0. }
 }
 
 #[cfg(not(target_os = "wasi"))]

@@ -2,6 +2,7 @@
 import { SceneMSAA } from './msaa.ts';
 import { Composites, type Group } from './composite.ts';
 import { GroundEffects } from './ground-effects.ts';
+import { GroundMaps, MOST, regions, type GroundMap, type Region } from './ground-maps.ts';
 import type { Frame, Hits } from './core.ts';
 import * as pictures from './pictures.ts';
 import * as repeats from './repeats.ts';
@@ -26,6 +27,8 @@ interface Header {
   pixelRatio: number;
   /** sin(pitch), cos(pitch), focal length and near distance in device pixels. */
   drape: [number, number, number, number] | null;
+  /** The picture of the ground, in whose pixels its layers are, unless it is as large as the view. */
+  map: GroundMap | null;
   clear: [number, number, number, number];
   /** `shades` has the size of one buffer for each channel: the color, the stroke of a line or the outline color of a fill, and the width that scales dashes. */
   creates: (MeshSizes | { mesh: number; vertices: number } | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
@@ -49,6 +52,8 @@ interface Header {
     perspective?: [number, number, number, number];
     light?: { dir: [number, number, number, number]; ambient: [number, number, number, number]; direct: [number, number, number, number]; gradient: number; explicitAmbient: boolean };
     /** View-relative Mercator origin and sample offsets in device pixels. */
+    /** The premultiplied color of a ground without paint, from the background of a style. */
+    base?: number[] | null;
     grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
     /** The cosine and the sine of the angle by which the tile is turned. */
     turn?: [number, number];
@@ -56,15 +61,33 @@ interface Header {
     owner?: [number, number] | null; label?: Label; repeat?: Repeat | null; sheet?: number | null;
     /** Of a background: a premultiplied color, or an image like those of a pattern. */
     color?: [number, number, number, number]; picture?: Picture;
+    /** What puts the tile on a globe, and one if this draws all of a sphere. */
+    globe?: number[] | null; disk?: number;
+    /** Of buildings on a globe: the ambient light and intensity, the light that comes from a direction, and that direction in the frame of the tile and on the flat map. */
+    globeLight?: { explicitAmbient: boolean; ambient: number[]; direct: number[]; onGlobe: number[]; onMap: number[] };
+    /** The atmosphere, whose sun and strength are in `toScreen`: the distance of the camera from the center of the globe, and its focal length. */
+    air?: [number, number]; tilt?: number[];
+    /** Whether the circles lie on the ground of the globe, and whether they shrink with the distance. */
+    onGround?: [number, number];
+    /** Whether it stands on terrain and faces the camera, instead of being in the picture of the ground. */
+    upright?: boolean;
+    /** Whether this is ground of a globe, whose place comes from Header.bent. */
+    bent?: boolean;
+    /** The meshes of the ground on which circles stand, and, on a flat map, Flat::numbers in crates/core/src/gpu/relief.rs. */
+    lift?: { near: number; far: number | null; numbers: number[] };
     /** The factor of all weights, for the kernels before a heatmap. */
     intensity?: number;
     /** Segment and polygon strip instances after a heatmap's color ramp. */
     spans?: number; spanShift?: [number, number] }[];
+  /** Whether buildings hide the circles and labels behind them. */
+  hidesMarks: boolean;
   /** New RGBA textures and those that nothing shows any more. */
   images: { image: number; start: number; width: number; height: number }[];
   unusedImages: number[];
   /** Tiles with their number and corners. Later ones own the pixels that they share with earlier ones. */
-  covers: [number, [number, number][]][][];
+  covers: Cover[][];
+  /** Bent::numbers in crates/core/src/gpu/bent.rs, if a globe has terrain. */
+  bent: number[] | null;
   /** Layers with an opacity or a blend mode of their own. */
   groups: Group[];
   /** Layers that this frame leaves out. */
@@ -73,10 +96,12 @@ interface Header {
   pending: boolean;
   drops: number[];
 }
+/** On a globe, the numbers, `turn` and `toScreen` of a draw instead of corners. */
+type Cover = [number, [number, number][], number[]?, [number, number]?, [number, number, number, number]?];
 /** The kind `circle` is for circles in pixels, which sort across tiles or are rotated, and `point` for those of one tile. */
-type Kind = 'background' | 'world' | 'sheets' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'label' | Textured | 'kernel' | Repeated;
+type Kind = 'background' | 'globe' | 'air' | 'world' | 'sheets' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'label' | Textured | 'kernel' | Repeated;
 /** Kinds without paint that slots choose. */
-type Flat = 'background' | 'world' | 'sheets' | 'circle';
+type Flat = 'background' | 'globe' | 'air' | 'world' | 'sheets' | 'circle';
 /** Shapes that read the sheet. */
 type Repeated = 'fillPattern' | 'outlinePattern' | 'dash' | 'linePattern' | 'gradient';
 /** Layers with a texture. That of a heatmap is the sum of its kernels. */
@@ -98,12 +123,98 @@ interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Rec
 
 const PLACE = `
 struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, dash: vec4f, ratio: f32, owner: u32, turn: vec2f,
-  offset: vec4f, color: vec4f, along: f32, modes: u32 }
+  offset: vec4f, color: vec4f, along: f32, modes: u32,
+  /** How many times smaller the output is than the shapes. */
+  smaller: f32,
+  /** GlobeCamera::numbers in crates/core/src/render/globe.rs. All are zero on a flat map. */
+  globe: array<vec4f, 9> }
 @group(0) @binding(0) var<uniform> view: View;
 /** Which tile owns each pixel, for tiles that do not own a rectangle. */
 @group(0) @binding(1) var owners: texture_2d<u32>;
 fn turned(p: vec2f) -> vec2f { return vec2f(p.x * view.turn.x - p.y * view.turn.y, p.x * view.turn.y + p.y * view.turn.x); }
 fn place(p: vec2f) -> vec2f { return turned(p) * view.scale + view.shift; }
+/** The difference on the globe from the middle of the tile, without the cancellation of large numbers. */
+fn globePoint(q: vec2f) -> vec3f {
+  let g = view.globe;
+  let a = (q.x - 4096) * g[4].x / 2;
+  let b = (4096 - q.y) * g[4].x / 2;
+  let h = sinh(b);
+  let s = sin(a);
+  let grow = 2 * h * h + g[4].y * 2 * h * sqrt(1 + h * h);
+  let c = g[4].z / (1 + grow);
+  return vec3f(2 * s * cos(a) * c, 2 * h * sqrt(1 + h * h) * c * g[4].z, -g[4].z * grow / (1 + grow) - 2 * s * s * c);
+}
+/**
+ * Where a point of the tile is after a move by 'shift' CSS pixels. On a globe, z is negative behind the horizon,
+ * so that the near plane clips it.
+ */
+fn moved(p: vec2f, shift: vec2f) -> vec4f {
+  let g = view.globe;
+  if (g[6].w == 0) { return vec4f(place(p) + turned(shift) * view.pixel, 0, 1); }
+  // Nothing of a tile that is the whole world shows outside.
+  if (g[6].w == 2 && (p.x < 0 || p.x > 8192)) { return vec4f(0, 0, -1e6, 1); }
+  // Nor does what is beyond the end of the flat map. A cell on both sides of it ends there.
+  let beyond = (g[7].x - p.x) * g[7].y;
+  if (beyond > g[7].z || (g[7].w != 0 && abs(p.y) >= 30000)) { return vec4f(0, 0, -1e6, 1); }
+  // A pole of the flat map is its edge.
+  var at = vec3f(0, sign(-p.y) - g[4].y, -g[4].z);
+  var q = vec2f(select(p.x, g[7].x, beyond > 0), p.y);
+  if (abs(p.y) >= 30000) { q = vec2f(q.x, select(0.0, 8192.0, p.y > 0)) + g[5].zw; } else {
+    // The width of a line is that in the middle of the view, whatever the latitude.
+    let here = (4096 - p.y) * g[4].x / 2;
+    let wide = select(g[5].x * (cosh(2 * here) + g[4].y * sinh(2 * here)) / g[4].z, 1, all(shift == vec2f(0)));
+    q += g[5].zw + shift * g[5].y * mix(1, wide, g[4].w);
+    at = globePoint(q);
+  }
+  return blended(q, at);
+}
+/** The point of the globe that is 'at' from the middle of the tile, or in a transition between it and the flat 'q'. */
+fn blended(q: vec2f, at: vec3f) -> vec4f {
+  let g = view.globe;
+  let part = g[4].w;
+  let v = vec4f(at, 1);
+  let round = vec4f(dot(g[0], v), dot(g[1], v), dot(g[2], v), dot(g[3], v));
+  if (part == 1) { return round; }
+  // place has the translation already.
+  // The camera is one and a half times as far away as the output is high.
+  let f = place(q - g[5].zw);
+  let xyw = mix(vec3f(f.x, f.y * g[8].x, 1 + f.y * g[8].y / 3), round.xyw, part);
+  return vec4f(xyw.xy, select(0.5 * xyw.z, min(round.z, xyw.z), part > 0.2), xyw.z);
+}
+/** Whether the ray through a pixel meets the sphere. This is exact, unlike the outline of the cells. */
+fn onSphere(p: vec2f) -> bool {
+  let tilt = view.globe[8];
+  let ray = vec3f(p.x - view.size.x / 2, view.size.y / 2 - p.y, 1.5 * view.size.y);
+  let near = (tilt.z + tilt.x) * ray.z - tilt.y * ray.y;
+  return near > 0 && near * near >= dot(ray, ray) * tilt.z * (tilt.z + 2 * tilt.x);
+}
+fn project(p: vec2f) -> vec4f { return moved(p, vec2f(0)); }
+/** A point of the ground on a globe that is 'offset' CSS pixels from the point p, whatever the latitude. */
+fn aside(p: vec2f, offset: vec2f) -> vec4f {
+  let g = view.globe;
+  let q = p + g[5].zw;
+  let at = globePoint(q);
+  let v = at + vec3f(0, g[4].yz);
+  let east = normalize(vec3f(v.z, 0, -v.x));
+  let south = vec3f(-east.z * v.y, east.z * v.x - east.x * v.z, east.x * v.y);
+  let angle = tan(offset * g[4].x * g[5].y * g[5].x);
+  let t = east * angle.x + south * angle.y;
+  let n = sqrt(1 + dot(t, t));
+  return blended(q + offset * g[5].y, at + t / n - v * (dot(t, t) / (n * (n + 1))));
+}
+/** Corner i of the squares into which a mark on a globe is cut, from -1 to 1. */
+fn squareCorner(i: u32) -> vec2f {
+  let corner = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
+  return vec2f(vec2u(i / 6 % 4, i / 24) + corner) / 2 - 1;
+}
+/** Corner i of the triangles of a tile on a globe, which go on to a pole. */
+fn cellCorner(i: u32) -> vec2f {
+  let n = u32(view.globe[6].x);
+  let corner = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
+  let at = vec2i(vec2u(i / 6 % n, i / 6 / n) + corner) - vec2i(0, i32(view.globe[6].y));
+  let y = select(select(f32(at.y) * 8192 / f32(n), 32768, at.y > i32(n)), -32768, at.y < 0);
+  return vec2f(f32(at.x) * 8192 / f32(n), y);
+}
 fn foreign(p: vec4f) -> bool { return view.owner != 0 && textureLoad(owners, vec2i(p.xy), 0).x != view.owner; }`;
 const VIEW_CLASSES = `${PLACE}
 @group(1) @binding(0) var<storage, read> classes: array<u32>;
@@ -133,7 +244,7 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat)
   // Outlines and lines still multiply coverage before rounding.
   if ((view.modes & 64u) == 0u) { color = unpack4x8unorm(pack4x8unorm(color)); }
   if (color.a == 0.0) { return Out(vec4f(0, 0, 0, 1), vec4f()); }
-  return Out(vec4f(place(p), 0, 1), color);
+  return Out(project(p), color);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -146,14 +257,25 @@ const EDGES = `${COLOR_VIEW}
 /** Position and slot of each vertex. The highest bit of the slot starts an edge to the next vertex. */
 @group(1) @binding(2) var<storage, read> vertices: array<u32>;
 fn corner(i: u32) -> vec2f { return bitcast<vec2f>(vec2u(vertices[i * 3], vertices[i * 3 + 1])); }
-fn screen(i: u32) -> vec2f { return (place(corner(i)) * vec2f(0.5, -0.5) + 0.5) * view.size; }
+fn screen(p: vec4f) -> vec2f { return (p.xy / p.w * vec2f(0.5, -0.5) + 0.5) * view.size; }
 struct Edge { position: vec4f, ends: vec4f, slot: u32, shows: bool }
 fn edgeOf(i: u32) -> Edge {
   let slot = vertices[i / 6 * 3 + 2];
   let nothing = Edge(vec4f(0, 0, 0, 1), vec4f(), slot, false);
   if (slot >> 31 == 0) { return nothing; }
-  let a = screen(i / 6);
-  let b = screen(i / 6 + 1);
+  var start = project(corner(i / 6));
+  var stop = project(corner(i / 6 + 1));
+  // Only the part in front of the horizon.
+  if (max(start.z, stop.z) < 0) { return nothing; }
+  let cut = start.z / (start.z - stop.z);
+  if (start.z < 0) { start = mix(start, stop, cut); } else if (stop.z < 0) { stop = mix(start, stop, cut); }
+  // And of the camera.
+  let near = vec2f(start.w, stop.w) - 0.01;
+  if (max(near.x, near.y) < 0) { return nothing; }
+  let ahead = near.x / (near.x - near.y);
+  if (near.x < 0) { start = mix(start, stop, ahead); } else if (near.y < 0) { stop = mix(start, stop, ahead); }
+  let a = screen(start);
+  let b = screen(stop);
   if (max(a.x, b.x) < -1.0 || min(a.x, b.x) > view.size.x + 1.0 ||
       max(a.y, b.y) < -1.0 || min(a.y, b.y) > view.size.y + 1.0) { return nothing; }
   let d = b - a;
@@ -232,8 +354,14 @@ struct Out {
   if (color.a == 0.0 || stroke.x <= 0.0) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec3f(), vec2f()); }
   let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
   let extrude = vec4f(bytes) / 63;
-  let shift = stroke.w * side.y * extrude.zw + stroke.x * extrude.xy;
-  return Out(vec4f(place(p) + turned(shift) * view.pixel, 0, 1), color, stroke.xyz, side);
+  // Where the output is smaller, an edge is as soft in its pixels, and a line thinner than one is fainter.
+  let soft = stroke.z * view.smaller;
+  let grown = (soft - stroke.z) / 2;
+  let width = select(2 * stroke.x - stroke.z, stroke.x - stroke.y, stroke.y > 0);
+  let faint = select(1.0, clamp(width / soft, 0, 1), view.smaller > 1);
+  let reach = stroke.x + grown;
+  let shift = stroke.w * side.y * extrude.zw + reach * extrude.xy;
+  return Out(moved(p, shift), color * faint, vec3f(reach, stroke.y - grown, soft), side);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
@@ -247,6 +375,80 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat)
 @vertex fn vertex(@location(0) p: vec2f, @location(1) tile: f32) -> Out { return Out(vec4f(p, 0, 1), u32(tile)); }
 @fragment fn fragment(in: Out) -> @location(0) u32 { return in.tile; }`;
 
+// The same for tiles on a globe. The number of the tile is in `along`.
+const GLOBE_COVER = `${PLACE}
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return project(cellCorner(i)); }
+@fragment fn fragment() -> @location(0) u32 { return u32(view.along); }`;
+
+// The ground of a globe. If it is not in transition, `along` is one, and its outline that of the sphere.
+const GLOBE = `${PLACE}
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  // In a transition, the two ends of the flat map are apart behind a pole. The last column is between them.
+  if (view.along == 0) {
+    let n = u32(view.globe[6].x);
+    let cell = i / 6;
+    let last = cell % (n + 1) == n;
+    let p = cellCorner(select(cell - cell / (n + 1), cell / (n + 1) * n, last) * 6 + i % 6);
+    return project(select(p, vec2f(select(8192.0, 0.0, p.x > 0), p.y), last));
+  }
+  return vec4f(vec2f(vec2u(i & 1u, i >> 1u)) * 4.0 - 1.0, 0, 1);
+}
+@fragment fn fragment(@builtin(position) p: vec4f) -> @location(0) vec4f {
+  if (view.along > 0 && !onSphere(p.xy)) { discard; }
+  return view.color;
+}`;
+
+// The formulas of crates/core/src/render/atmosphere.rs, which follow atmosphere.fragment.glsl of GL JS.
+const AIR = `
+struct Air { sun: vec3f, blend: f32, camera: f32, focal: f32, size: vec2f, tilt: vec2f }
+@group(0) @binding(0) var<uniform> air: Air;
+const PI = 3.14159265358979;
+const GROUND = 6371000.0;
+const TOP = 6471000.0;
+const RAYLEIGH = vec3f(5.5e-6, 13e-6, 22.4e-6);
+const MIE = 21e-6;
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(vec2f(vec2u(i & 1u, i >> 1u)) * 4.0 - 1.0, 0, 1);
+}
+/** Below the ground, no light is left long before the exponent ends. */
+fn density(p: vec3f, step: f32) -> vec2f { return exp(min((GROUND - length(p)) / vec2f(8000, 1200), vec2f(30))) * step; }
+@fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let p = vec3f(position.x - air.size.x / 2, air.size.y / 2 - position.y, -air.focal);
+  let far = length(p);
+  // The center of the globe is on the z axis.
+  let ray = vec3f(p.x, p.y * air.tilt.y - p.z * air.tilt.x, p.y * air.tilt.x + p.z * air.tilt.y) / far;
+  // Half of the way through a sphere, from the distance between its center and the ray.
+  let side = air.camera * length(ray.xy);
+  let middle = air.camera * -ray.z;
+  let reach = (TOP - side) * (TOP + side);
+  if (reach < 0 || middle < 0) { discard; }
+  let near = max(middle - sqrt(reach), 0);
+  let deep = (GROUND - side) * (GROUND + side);
+  let step = (select(middle + sqrt(reach), middle - sqrt(max(deep, 0)), deep >= 0) - near) / 5;
+  var depth = vec2f();
+  var molecular = vec3f();
+  var aerosol = vec3f();
+  for (var i = 0; i < 5; i++) {
+    let p = vec3f(0, 0, air.camera) + ray * (near + step * (f32(i) + 0.5));
+    let here = density(p, step);
+    depth += here;
+    let b = dot(p, air.sun);
+    let part = (sqrt(max(b * b - dot(p, p) + TOP * TOP, 0)) - b) / 3;
+    var light = vec2f();
+    for (var j = 0; j < 3; j++) { light += density(p + air.sun * (part * (f32(j) + 0.5)), part); }
+    let left = exp(-MIE * (depth.y + light.y) - RAYLEIGH * (depth.x + light.x));
+    molecular += here.x * left;
+    aerosol += here.y * left;
+  }
+  const G = 0.758;
+  let mu = dot(ray, air.sun);
+  let phase = 3 / (16 * PI) * (1 + mu * mu);
+  let mie = 2 * phase * (1 - G * G) / (pow(1 + G * G - 2 * G * mu, 1.5) * (2 + G * G));
+  let color = pow(1 - exp(-22 * (phase * RAYLEIGH * molecular + mie * MIE * aerosol)), vec3f(1 / 2.2));
+  let thick = length(RAYLEIGH) * length(molecular) + MIE * length(aerosol);
+  return vec4f(color, max(1 - exp(-thick / 2.2), max(color.r, max(color.g, color.b)))) * air.blend;
+}`;
+
 // A background higher in the stack uses the four transform words as a premultiplied color.
 const BACKGROUND = `
 @group(0) @binding(0) var<uniform> color: vec4f;
@@ -256,12 +458,21 @@ const BACKGROUND = `
 @fragment fn fs() -> @location(0) vec4f { return color; }
 `;
 
+/** The color of a ground that the host has set. */
+const GROUND = [202 / 255, 219 / 255, 184 / 255, 1];
+const opaque = ({ base }: Header['draws'][number]) => !base || base[3]! >= 1;
+
 const SURFACE = `
 struct SurfaceView {
   transform: vec4f, pixel: vec2f, size: vec2f, camera: vec4f,
   groundMix: f32, terrain: f32, focus: f32, scale: f32,
   origin: vec2f, stepX: vec2f, stepY: vec2f, rotation: vec4f,
-  lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f, shadowRay: vec4f,
+  lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
+  /** The color of the ground where nothing is painted. */
+  base: vec4f,
+  /** Of each picture of the ground: its corner from that of the view, its scale, and whether it is there. */
+  maps: array<vec4f, 3>,
+  shadowRay: vec4f,
 }
 @group(0) @binding(0) var<uniform> view: SurfaceView;
 struct Surface {
@@ -285,7 +496,7 @@ fn projectSurface(p: vec3f, word: u32) -> Surface {
     }
     return Surface(pos, unpack4x8unorm(word), vec2f(1));
   }
-  let base = vec4f(202, 219, 184, 255) / 255.0;
+  let base = view.base;
   if (view.terrain == 2.0) {
     // The GPU clips before dividing by w. Interpolate the light in
     // perspective directly, using the same metric slopes as the CPU.
@@ -421,23 +632,173 @@ fn unpackNormal(xy: vec2f) -> vec3f { return vec3f(xy, sqrt(max(0.0, 1.0 - dot(x
 }
 `;
 
+// GlobeCamera::raise and ExtrusionLight::uniforms, so that neither the camera nor the light changes a vertex.
+const GLOBE_BUILDING = `${PLACE}
+struct Out { @builtin(position) position: vec4f, @location(0) color: vec4f,
+  /** How far the point is below the plane through the horizon, its height, and how far it is beyond the end of the flat map. */
+  @location(1) normal: vec3f, @location(2) sun: vec3f, @location(3) shade: vec2f,
+  @location(4) hidden: vec3f }
+@vertex fn vs(@location(0) p: vec3f, @location(1) color: vec4f, @location(2) normal: vec4f, @location(3) shade: vec4f) -> Out {
+  let g = view.globe;
+  let height = p.z / 6371008.8;
+  let f = place(p.xy);
+  let up = (height - g[8].w) * 3 / g[8].z;
+  let ground = vec3f(f.x, f.y * g[8].x + up * g[8].y, 1 + (f.y * g[8].y - up * g[8].x) / 3);
+  let at = globePoint(p.xy + g[5].zw);
+  let v = at + vec3f(0, g[4].yz);
+  let round = vec4f(at + v * height, 1);
+  let xyw = mix(ground, vec3f(dot(g[0], round), dot(g[1], round), dot(g[3], round)), g[4].w);
+  let n = normal.xyz;
+  let east = normalize(vec3f(v.z, 0, -v.x));
+  let south = vec3f(-east.z * v.y, east.z * v.x - east.x * v.z, east.x * v.y);
+  let local = vec3f(dot(east, view.offset.xyz), dot(south, view.offset.xyz), dot(v, view.offset.xyz));
+  let sun = mix(vec3f(view.offset.w, view.color.w, view.along), local, g[4].w);
+  return Out(vec4f(xyw.xy, xyw.z - 0.01, xyw.z), color, n, sun, shade.xy,
+    vec3f(-2 * dot(g[2], round), height, (g[7].x - p.x) * g[7].y));
+}
+@fragment fn fs(in: Out) -> @location(0) vec4f {
+  let g = view.globe;
+  let far = 1 + g[8].z * (g[8].z + 2 * g[8].x) + g[8].w * (2 + 2 * g[8].z * g[8].x + g[8].w);
+  let below = max(in.hidden.x, 0);
+  if (in.hidden.z > 0 || (g[4].w > 0.2 && below * below * far > in.hidden.y * (2 + in.hidden.y) * (far - 1))) { discard; }
+  // Normalize after interpolation, as on a flat map, especially on curved roofs.
+  let facing = clamp(dot(normalize(in.normal), in.sun), 0., 1.);
+  let base = in.color.rgb / max(in.color.a, 1e-6);
+  let luminance = dot(base, vec3f(0.2126, 0.7152, 0.0722));
+  let intensity = view.dash.w;
+  let direct = (max(1. - luminance + intensity, 1.) - (1. - intensity)) * facing;
+  let light = (1 - in.shade.y) * view.dash.rgb + view.color.rgb * direct;
+  let minimum = select(0.3 * (vec3f(1.) - view.color.rgb), vec3f(0.), view.ratio > 0.);
+  let lit = clamp((base + vec3f(0.03)) * light * in.shade.x, minimum, vec3f(1.));
+  return vec4f(lit * in.color.a, in.color.a);
+}
+`;
+
+/** Read the pictures of the ground. */
+const MAPS = `
+@group(1) @binding(0) var near: texture_2d<f32>;
+@group(1) @binding(1) var middle: texture_2d<f32>;
+@group(1) @binding(2) var whole: texture_2d<f32>;
+@group(1) @binding(3) var smoothly: sampler;
+@group(1) @binding(4) var nearDark: texture_2d<f32>;
+@group(1) @binding(5) var middleDark: texture_2d<f32>;
+@group(1) @binding(6) var wholeDark: texture_2d<f32>;
+/** What is painted at a point, and how dark buildings make it. */
+struct Paint { ink: vec4f, dark: f32 }
+/** The same of the ground with a color of its own. */
+fn covered(p: Paint, base: vec4f) -> vec4f {
+  let color = p.ink + base * (1.0 - p.ink.a);
+  return vec4f(color.rgb * (1.0 - p.dark), color.a + (1.0 - color.a) * p.dark);
+}
+/** The point is in pixels from the corner of the view. */
+fn paintAt(xy: vec2f) -> Paint {
+  let dx = dpdx(xy) / view.size;
+  let dy = dpdy(xy) / view.size;
+  // The finest picture that has the point.
+  for (var i = 0; i < 3; i++) {
+    let map = view.maps[i];
+    let uv = (xy - map.xy) * map.z / view.size;
+    if (map.w == 0 || any(uv < vec2f(0)) || any(uv >= vec2f(1))) { continue; }
+    var d = 0.0;
+    if (i == 0) { d = textureSampleLevel(nearDark, smoothly, uv, 0.0).r; }
+    if (i == 1) { d = textureSampleLevel(middleDark, smoothly, uv, 0.0).r; }
+    if (i == 2) { d = textureSampleLevel(wholeDark, smoothly, uv, 0.0).r; }
+    if (i == 0) { return Paint(textureSampleGrad(near, smoothly, uv, dx * map.z, dy * map.z), d); }
+    if (i == 1) { return Paint(textureSampleGrad(middle, smoothly, uv, dx * map.z, dy * map.z), d); }
+    return Paint(textureSampleGrad(whole, smoothly, uv, dx * map.z, dy * map.z), d);
+  }
+  return Paint(vec4f(), 0.0);
+}
+`;
+
 // Invert the perspective division at the fragment depth, just like
 // Drape::map_point. This also works for triangles clipped at the near plane.
-const DRAPE = TERRAIN + `
-@group(1) @binding(0) var ground: texture_2d<f32>;
-@group(1) @binding(1) var linearSampler: sampler;
-@group(1) @binding(2) var darkness: texture_2d<f32>;
+const DRAPE = TERRAIN + MAPS + `
 @fragment fn fs(in: Surface) -> @location(0) vec4f {
   let center = view.size * 0.5;
   let w = select(view.camera.w / (1.0 - in.pos.z), 1.0 / in.pos.w, view.terrain == 2.0);
   let p = (in.pos.xy - center) * (w / view.camera.z);
   let xy = center + vec2f(p.x, p.y * view.camera.y + (view.camera.z - w) * view.camera.x);
-  if (any(xy < vec2f(0)) || any(xy >= view.size)) { return illuminate(in.color, in.lighting); }
-  let uv = xy / view.size;
-  let ink = textureSampleLevel(ground, linearSampler, uv, 0.0);
-  let d = textureSampleLevel(darkness, linearSampler, uv, 0.0).r;
-  let base = ink + in.color * (1.0 - ink.a);
-  return illuminate(vec4f(base.rgb * (1.0 - d), base.a + (1.0 - base.a) * d), in.lighting);
+  return illuminate(covered(paintAt(xy), in.color), in.lighting);
+}
+`;
+
+// Bent and Eye in crates/core/src/gpu/bent.rs. The numbers are relative to the middle of a tile near the center, and in
+// its units.
+const BENT = `
+struct Bent {
+  /** From the frame of the tile on a sphere to output pixels, with the weight of the globe. */
+  round: array<vec4f, 3>,
+  /** The same for the flat map, whose heights are in z.w. The last number is a meter in radii. */
+  flatX: vec4f, flatY: vec4f,
+  /** The angle of a unit, the sine and the cosine of the latitude of the tile, and the height at the center. */
+  tile: vec4f,
+  /** The sine and the cosine of the pitch, the distance and the nearest distance. */
+  camera: vec4f,
+  /** Half of the view, and what the picture of the ground has more on each side. */
+  middle: vec4f,
+  /** The distance of the camera of that picture, how far things are raised, and the two ends of the world. */
+  above: vec4f,
+  nearStep: vec4f, nearSize: vec4f, farStep: vec4f, farSize: vec4f,
+  /** From output pixels on the flat map to units, and the center there. Then a meter and the radius in pixels. */
+  fromFlat: vec4f, center: vec4f,
+}
+/** Where a point is at a height in meters, relative to the center. Rows beyond 65533 are the poles. */
+fn bentAt(u: vec2f, h: f32, pole: f32) -> vec3f {
+  let sinT = bent.tile.y;
+  let cosT = bent.tile.z;
+  var at = vec3f(0, pole - sinT, -cosT);
+  if (pole == 0) {
+    let a = u.x * bent.tile.x / 2;
+    let b = -u.y * bent.tile.x / 2;
+    let s = sinh(b);
+    let twice = 2 * s * sqrt(1 + s * s);
+    let grow = 2 * s * s + sinT * twice;
+    let c = cosT / (1 + grow);
+    let sinA = sin(a);
+    at = vec3f(2 * sinA * cos(a) * c, twice * c * cosT, -cosT * grow / (1 + grow) - 2 * sinA * sinA * c);
+  }
+  let v = vec4f(at + (at + vec3f(0, sinT, cosT)) * (h * bent.flatY.w), 1);
+  let p = vec3f(u, 1);
+  return vec3f(dot(bent.round[0], v), dot(bent.round[1], v), dot(bent.round[2], v))
+    + vec3f(dot(bent.flatX.xyz, p), dot(bent.flatY.xyz, p), h * bent.flatX.w);
+}
+/** x and y from the middle of the output, with y up, and the distance from the camera, before the division by that. */
+fn bentSeen(p: vec3f) -> vec3f {
+  let c = bent.camera;
+  let z = p.z - bent.tile.w;
+  return vec3f(p.x * c.z, (p.y * c.y + z * c.x) * c.z, c.z + p.y * c.x - z * c.y);
+}`;
+
+// The ground of a globe, in front of its camera. `above` is where the picture of the ground has it.
+const GLOBE_TERRAIN = `${SURFACE}
+${MAPS}
+@group(2) @binding(0) var<uniform> bent: Bent;
+${BENT}
+struct Ground { @builtin(position) position: vec4f, @location(0) above: vec3f, @location(1) light: f32 }
+fn ground(p: vec3f, word: u32, step: vec4f, size: vec4f) -> Ground {
+  let row = word >> 16u;
+  let pole = select(0.0, 1.0, row == 0xffffu) - select(0.0, 1.0, row == 0xfffeu);
+  // On the flat map, a pole is the edge of the grid.
+  let cell = vec2f(f32(word & 65535u), select(f32(row), select(0, size.y - 1, pole < 0), pole != 0));
+  let place = step.xy + cell * step.zw;
+  // The flat map also ends in the west and in the east.
+  let u = vec2f(clamp(place.x, bent.above.z, bent.above.w), place.y);
+  let at = bentSeen(bentAt(u, p.z, pole));
+  let low = bentAt(u, 0, pole);
+  // Each cell is as wide as the parallel there allows.
+  let meters = step.zw * bent.tile.x / bent.flatY.w / cosh(clamp(u.y * bent.tile.x - atanh(bent.tile.y), -10, 10));
+  let slope = p.xy / meters;
+  let cosine = (1.0 + dot(slope, vec2f(0.55, 0.45))) * inverseSqrt(1.0 + dot(slope, slope));
+  let light = mix(1.0, 0.55 + 0.45 * clamp(cosine, 0.0, 1.2), view.groundMix);
+  return Ground(vec4f(at.xy / bent.middle.xy, at.z - bent.camera.w, at.z),
+    vec3f(low.x * bent.above.x, -low.y * bent.above.x, bent.above.x - low.z), light);
+}
+@vertex fn nearby(@location(0) p: vec3f, @location(1) word: u32) -> Ground { return ground(p, word, bent.nearStep, bent.nearSize); }
+@vertex fn distant(@location(0) p: vec3f, @location(1) word: u32) -> Ground { return ground(p, word, bent.farStep, bent.farSize); }
+@fragment fn fs(in: Ground) -> @location(0) vec4f {
+  let color = covered(paintAt(bent.middle.xy + in.above.xy / in.above.z), view.base);
+  return vec4f(color.rgb * in.light, color.a);
 }
 `;
 
@@ -449,30 +810,159 @@ struct Disk {
   @location(1) @interpolate(flat) fill: vec4f,
   @location(2) @interpolate(flat) stroke: vec4f,
   @location(3) @interpolate(flat) edge: f32,
+  /** Within a circle that lies on a globe, whose size is zero. */
+  @location(4) at: vec2f,
 }
 @fragment fn fs(d: Disk) -> @location(0) vec4f {
-  let dist = length((d.position.xy - d.params.xy) / d.params.z);
+  let dist = length(select(d.at, (d.position.xy - d.params.xy) / d.params.z, d.params.z > 0));
   let blur = d.params.w;
   let a = smoothstep(0.0, blur, 1.0 - dist);
   let t = select(0.0, smoothstep(-blur, 0.0, dist - d.edge), d.edge >= 0.0);
   return a * mix(d.fill, d.stroke, t);
 }`;
 
+/** Whether a mark at an output pixel is behind the far side of a building, so that one in it still shows. `near` is how
+ * large things look there. The same as `is_behind_building` in crates/core/src/query/extrusion.rs. */
+const BEHIND = (group: number) => `
+@group(${group}) @binding(0) var farSides: texture_depth_2d;
+fn behindBuilding(at: vec2f, near: f32) -> bool {
+  if (any(at < vec2f(0)) || any(at >= vec2f(textureDimensions(farSides)))) { return false; }
+  return textureLoad(farSides, vec2i(at), 0) < 1 - 0.01 * 1.002 * near;
+}`;
+
 // Circles that sort across tiles or are rotated: one instance per point, in circle-sort-key order.
-const CIRCLE = `${DISK}
+const circle = (hides = false) => `${DISK}
+${hides ? BEHIND(1) : ''}
 struct View { transform: vec4f, pixel: vec2f, size: vec2f }
 @group(0) @binding(0) var<uniform> view: View;
 @vertex fn vs(@builtin(vertex_index) i: u32, @location(0) params: vec4f,
-              @location(1) fill: vec4f, @location(2) stroke: vec4f, @location(3) edge: f32) -> Disk {
+              @location(1) fill: vec4f, @location(2) stroke: vec4f, @location(3) edge: f32, @location(4) near: f32) -> Disk {
+  ${hides ? 'if (behindBuilding(params.xy, near)) { return Disk(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec4f(), 0, vec2f()); }' : ''}
   let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
-  let screen = params.xy + (vec2f(corner) * 2.0 - 1.0) * params.z;
-  return Disk(vec4f(screen * view.transform.xy + view.transform.zw, 0, 1), params, fill, stroke, edge);
+  // The transform is that to clip space, and the output can be smaller than the pixels of the circles.
+  let clip = params.xyz * vec3f(view.transform.xy, view.transform.x) + vec3f(view.transform.zw, 0);
+  let own = vec4f((clip.xy * vec2f(1, -1) + 1) / 2 * view.size, clip.z / 2 * view.size.x, params.w);
+  let screen = own.xy + (vec2f(corner) * 2.0 - 1.0) * own.z;
+  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), own, fill, stroke, edge, vec2f());
 }
 `;
+const CIRCLE = circle();
+
+// Relief::place and Relief::hides, with the heights that the grids of the ground have.
+const LIFT = (depth: string) => `
+@group(2) @binding(0) var<storage, read> nearGround: array<vec4u>;
+@group(2) @binding(1) var<storage, read> farGround: array<vec4u>;
+@group(2) @binding(2) var distances: ${depth};
+/** The cell of a point: that of the near grid, or of the far one if i is 4. */
+fn cellOf(i: u32, p: vec2f) -> vec2f {
+  let d = p - view.globe[i].xy;
+  let along = view.globe[i + 1];
+  return vec2f(dot(d, along.xy), dot(d, along.zw));
+}
+fn covered(i: u32, cell: vec2f) -> bool { return all(cell >= vec2f(-1e-3)) && all(cell <= view.globe[i].zw - 0.999); }
+fn sampleOf(far: bool, x: u32, y: u32) -> f32 {
+  if (far) { return bitcast<f32>(farGround[y * u32(view.globe[4].z) + x].z); }
+  return bitcast<f32>(nearGround[y * u32(view.globe[2].z) + x].z);
+}
+fn height(p: vec2f) -> f32 {
+  let other = cellOf(4, p);
+  var cell = cellOf(2, p);
+  let far = !covered(2, cell) && covered(4, other);
+  cell = select(cell, other, far);
+  let last = select(view.globe[2].zw, view.globe[4].zw, far) - 1;
+  cell = clamp(cell, vec2f(0), last);
+  let at = min(vec2u(cell), vec2u(last) - 1);
+  let f = cell - vec2f(at);
+  let a = sampleOf(far, at.x, at.y);
+  let d = sampleOf(far, at.x + 1, at.y + 1);
+  if (f.x >= f.y) { return a * (1 - f.x) + sampleOf(far, at.x + 1, at.y) * (f.x - f.y) + d * f.y; }
+  return a * (1 - f.y) + sampleOf(far, at.x, at.y + 1) * (f.y - f.x) + d * f.x;
+}
+/** The output pixel and the distance from the camera of a point at a height, in pixels from the focus. */
+fn standing(q: vec2f, z: f32) -> vec3f {
+  let camera = view.globe[0];
+  let w = camera.z - q.y * camera.x - z * camera.y;
+  return vec3f(vec2f(q.x, q.y * camera.y - z * camera.x) * (camera.z / w) + view.size / 2, w);
+}
+/** Where a point of the tile is in the output, and how large things look there. Zero if the ground hides it. */
+fn lifted(p: vec2f) -> vec3f {
+  let camera = view.globe[0];
+  let ground = view.globe[1];
+  let q = turned(p) * view.scale + view.shift - ground.zw - view.size / 2;
+  let z = (height(q) - ground.x) * ground.y;
+  let at = standing(q, z);
+  if (at.z <= camera.w) { return vec3f(0); }
+  let above = standing(q, z + view.globe[6].x * at.z / camera.z);
+  if (above.z <= camera.w) { return vec3f(0); }
+  if (all(above.xy >= vec2f(0)) && all(above.xy < view.size)
+    && textureLoad(distances, vec2i(above.xy), 0) < 1 - camera.w / above.z) { return vec3f(0); }
+  return vec3f(at.xy, camera.z / at.z);
+}`;
+
+// The same on a globe.
+const LIFT_ON_GLOBE = (depth: string) => `
+@group(2) @binding(0) var<storage, read> nearGround: array<vec4u>;
+@group(2) @binding(1) var<storage, read> farGround: array<vec4u>;
+@group(2) @binding(2) var distances: ${depth};
+@group(2) @binding(3) var<uniform> bent: Bent;
+${BENT}
+fn covered(cell: vec2f, size: vec4f) -> bool { return all(cell >= vec2f(-1e-3)) && all(cell <= size.xy - 0.999); }
+fn sampleOf(far: bool, x: u32, y: u32) -> f32 {
+  if (far) { return bitcast<f32>(farGround[y * u32(bent.farSize.x) + x].z); }
+  return bitcast<f32>(nearGround[y * u32(bent.nearSize.x) + x].z);
+}
+fn height(u: vec2f) -> f32 {
+  let other = (u - bent.farStep.xy) / bent.farStep.zw;
+  var cell = (u - bent.nearStep.xy) / bent.nearStep.zw;
+  let far = bent.farSize.z != 0 && !covered(cell, bent.nearSize) && covered(other, bent.farSize);
+  cell = select(cell, other, far);
+  let last = select(bent.nearSize.xy, bent.farSize.xy, far) - 1;
+  cell = clamp(cell, vec2f(0), last);
+  let at = min(vec2u(cell), vec2u(last) - 1);
+  let f = cell - vec2f(at);
+  let a = sampleOf(far, at.x, at.y);
+  let d = sampleOf(far, at.x + 1, at.y + 1);
+  if (f.x >= f.y) { return a * (1 - f.x) + sampleOf(far, at.x + 1, at.y) * (f.x - f.y) + d * f.y; }
+  return a * (1 - f.y) + sampleOf(far, at.x, at.y + 1) * (f.y - f.x) + d * f.x;
+}
+/** Whether the globe itself is in front of a point. Only for one outside the view, where no distances are. */
+fn behindGlobe(p: vec3f) -> bool {
+  let r = bent.center.w;
+  if (r == 0) { return false; }
+  let c = bent.camera;
+  let eye = vec3f(0, -c.z * c.x, bent.tile.w + c.z * c.y + r);
+  let ray = p + vec3f(0, 0, r) - eye;
+  let b = dot(eye, ray);
+  let a = dot(ray, ray);
+  let root = b * b - a * (dot(eye, eye) - r * r);
+  return root > 0 && b < 0 && -b - sqrt(root) < a * 0.999;
+}
+/** Where a point of the tile is in the output, and how large things look there. Zero if the ground hides it. */
+fn lifted(p: vec2f) -> vec3f {
+  let q = turned(p) * view.scale + view.shift - bent.middle.zw - view.size / 2;
+  var u = vec2f(dot(bent.fromFlat.xy, q), dot(bent.fromFlat.zw, q)) + bent.center.xy;
+  // A globe has one world, whichever copy the tile is of.
+  let world = bent.above.w - bent.above.z;
+  u.x -= world * floor((u.x - bent.above.z) / world);
+  let h = height(u);
+  let at = bentSeen(bentAt(u, h, 0));
+  if (at.z <= bent.camera.w) { return vec3f(0); }
+  let there = bentAt(u, h + bent.above.y * at.z / bent.camera.z / bent.center.z, 0);
+  let above = bentSeen(there);
+  if (above.z <= bent.camera.w) { return vec3f(0); }
+  let pixel = above.xy / above.z * vec2f(1, -1) + view.size / 2;
+  if (all(pixel >= vec2f(0)) && all(pixel < view.size)) {
+    if (textureLoad(distances, vec2i(pixel), 0) < 1 - bent.camera.w / above.z) { return vec3f(0); }
+  } else if (behindGlobe(there)) { return vec3f(0); }
+  return vec3f(at.xy / at.z * vec2f(1, -1) + view.size / 2, bent.camera.z / at.z);
+}`;
 
 // The circles of one tile, in tile units. The view maps them to pixels, so that a pan moves none.
-const POINT = `${DISK}
+// On terrain, `depth` is the type of the texture with the distance of the ground.
+const point = (depth = '', bent = false, hides = false) => `${DISK}
 ${VIEW}
+${hides ? BEHIND(depth ? 3 : 2) : ''}
+${depth && (bent ? LIFT_ON_GLOBE : LIFT)(depth)}
 /** How far a circle reaches, its soft edge, and where its stroke starts. */
 @group(1) @binding(2) var<storage, read> diskClasses: array<u32>;
 @group(1) @binding(3) var<storage, read> disks: array<vec4f>;
@@ -491,28 +981,52 @@ fn pickStroke(slot: u32) -> u32 {
   return strokeClasses[slot];
 }
 @vertex fn vs(@builtin(vertex_index) i: u32, @location(0) p: vec2f, @location(1) flags: u32) -> Disk {
-  let nothing = Disk(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec4f(), 0);
+  let nothing = Disk(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec4f(), 0, vec2f());
   // Room to spare has no flag.
   if (flags >> 31 == 0) { return nothing; }
   let slot = flags & 0x3fffffff;
   let disk = disks[pickDisk(slot)];
   if (disk.x <= 0) { return nothing; }
-  let center = turned(p) * view.scale + view.shift;
+  let fill = colors[pick0(slot)];
+  let stroke = strokeColors[pickStroke(slot)];
+  var center = turned(p) * view.scale + view.shift;
+  var size = disk.x / max(view.smaller, 1);
+  var near = 1.0;
+  ${depth && `
+  let on = lifted(p);
+  if (on.z <= 0) { return nothing; }
+  center = on.xy;
+  near = on.z;
+  size *= select(1, on.z, view.dash.y != 0);`}
+  if (view.globe[6].w != 0) {
+    let on = project(p);
+    if (on.z < 0 || on.w <= 0) { return nothing; }
+    // w is the distance from the camera, which is one in the middle of a flat map.
+    near = 1 / on.w;
+    center = (on.xy / on.w * vec2f(1, -1) + 1) / 2 * view.size;
+    ${hides ? 'if (behindBuilding(center, near)) { return nothing; }' : ''}
+    if (view.dash.x != 0) {
+      let at = squareCorner(i);
+      let reach = disk.x / (view.ratio * max(view.smaller, 1)) * select(on.w, 1, view.dash.y != 0);
+      return Disk(aside(p, at * reach), vec4f(0, 0, 0, disk.y), fill, stroke, disk.z, at);
+    }
+    size *= select(1, near, view.dash.y != 0);
+  }
+  ${hides ? 'if (behindBuilding(center, near)) { return nothing; }' : ''}
   let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
-  let screen = center + (vec2f(corner) * 2.0 - 1.0) * disk.x;
-  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, disk.xy), colors[pick0(slot)],
-    strokeColors[pickStroke(slot)], disk.z);
+  let screen = center + (vec2f(corner) * 2.0 - 1.0) * size;
+  return Disk(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(center, size, disk.y), fill, stroke, disk.z, vec2f());
 }
 `;
+const POINT = point();
 
 // Upright glyphs use the CPU's pixel-center rules. Rotated ones interpolate
 // texture coordinates on the triangles used by the CPU's symbol renderer.
-const LABEL = `
-struct View { scale: vec2f, shift: vec2f, pixel: vec2f, size: vec2f, label: vec4f, ratio: f32 }
+const label = (hides = false) => `${PLACE}
+${hides ? BEHIND(3) : ''}
 struct Quad { tl: u32, br: u32, fixedTl: u32, fixedBr: u32, least: u32, x: f32, y: f32, w: f32, h: f32, texels: u32, size: u32, kind: u32, tr: u32, bl: u32 }
 struct Record { at: vec2f, scale: f32, paint: u32, rotation: vec2f }
 struct Paint { fill: u32, halo: u32, opacity: f32, width: f32, blur: f32, shown: f32 }
-@group(0) @binding(0) var<uniform> view: View;
 @group(1) @binding(0) var<storage, read> records: array<Record>;
 @group(1) @binding(1) var<storage, read> paints: array<Paint>;
 @group(2) @binding(0) var<storage, read> quads: array<Quad>;
@@ -523,7 +1037,7 @@ struct Out {
   @location(1) @interpolate(flat) edge: vec4f,
   /** The quad, the paint, and what the instance leaves out. */
   @location(2) @interpolate(flat) which: vec3u,
-  @location(3) @interpolate(linear) uv: vec2f,
+  @location(3) uv: vec2f,
 }
 fn pair(v: u32) -> vec2f { return vec2f(vec2i(i32(v << 16) >> 16, i32(v) >> 16)); }
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) which: vec2u) -> Out {
@@ -532,12 +1046,23 @@ fn pair(v: u32) -> vec2f { return vec2f(vec2i(i32(v << 16) >> 16, i32(v) >> 16))
   let paint = paints[record.paint];
   if (paint.opacity < 0.1) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec3u(), vec2f()); }
   let scale = max(pair(quad.least) / 256, vec2f(record.scale));
+  ${hides ? `
+  // The core puts how large things look there into the length.
+  var near = length(record.rotation);
+  let c = select(record.rotation / near, vec2f(1, 0), record.rotation.y == 0 && record.rotation.x > 0);
+  var stands = record.at * view.scale + view.shift;
+  if (view.globe[6].w != 0) {
+    let on = moved(record.at, vec2f());
+    near = 1 / on.w;
+    stands = (on.xy / on.w * vec2f(1, -1) + 1) / 2 * view.size;
+  }
+  if (behindBuilding(stands, near)) { return Out(vec4f(0, 0, 0, 1), vec4f(), vec4f(), vec3u(), vec2f()); }`
+    : 'let c = record.rotation;'}
   let a = (record.at + pair(quad.tl) / 32 * scale + pair(quad.fixedTl) / 16) * view.scale + view.shift;
   let b = (record.at + pair(quad.br) / 32 * scale + pair(quad.fixedBr) / 16) * view.scale + view.shift;
   let corner = vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1);
   // Preserve the CPU's pixel-center rules for upright rectangles. For other
   // quads use the CPU triangle diagonal and interpolate the actual UVs.
-  let c = record.rotation;
   let upright = all(c == vec2f(1, 0)) && all(pair(quad.tr) == vec2f(pair(quad.br).x, pair(quad.tl).y))
     && all(pair(quad.bl) == vec2f(pair(quad.tl).x, pair(quad.br).y)) && all(b > a);
   var p = select(a - 1, b + 1, corner == vec2u(1));
@@ -548,9 +1073,15 @@ fn pair(v: u32) -> vec2f { return vec2f(vec2i(i32(v << 16) >> 16, i32(v) >> 16))
     let r = vec2f(c.x * v.x - c.y * v.y, c.y * v.x + c.x * v.y);
     p = (record.at + r) * view.scale + view.shift;
   }
-  let gamma = view.label.x / record.scale;
-  let halo = (paint.blur * 1.19 / 8 + view.label.x) / record.scale;
+  let gamma = view.dash.x / record.scale;
+  let halo = (paint.blur * 1.19 / 8 + view.dash.x) / record.scale;
   let edge = (6 - paint.width / record.scale) / 8;
+  if (view.globe[6].w != 0) {
+    let fixed = select(pair(quad.fixedTl), pair(quad.fixedBr), corner == vec2u(1));
+    let v = pair(array(quad.tl, quad.tr, quad.bl, quad.br)[corner.x + 2u * corner.y]) / 32 * scale + fixed / 16;
+    return Out(moved(record.at, vec2f(c.x * v.x - c.y * v.y, c.y * v.x + c.x * v.y)), vec4f(), vec4f(gamma, halo, edge, 0),
+      vec3u(which.x, record.paint, which.y >> 29), vec2f(corner));
+  }
   return Out(vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1), vec4f(a, b), vec4f(gamma, halo, edge, select(0., 1., upright)), vec3u(which.x, record.paint, which.y >> 29), vec2f(corner));
 }
 /** A glyph has two empty pixels around it, of which the outer one is never the nearest. */
@@ -574,9 +1105,11 @@ fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
   }
   let quad = quads[in.which.x];
   let paint = paints[in.which.y];
+  // An edge is as soft on the ground of a globe, whatever its distance.
+  let depth = 1 / in.position.w;
   let opacity = paint.opacity * paint.shown;
   let t = vec2f(quad.x, quad.y) + uv * vec2f(quad.w, quad.h);
-  if (quad.kind == 2 && view.label.y == 0 && (in.which.z & 1) == 0) {
+  if (quad.kind == 2 && view.dash.y == 0 && (in.which.z & 1) == 0) {
     let i = vec2i(floor(t));
     return icon(quad, i.x, i.y) * opacity;
   }
@@ -597,13 +1130,14 @@ fn icon(quad: Quad, x: i32, y: i32) -> vec4f {
   }
   var fill = vec4f();
   var halo = vec4f();
-  if (view.label.w != 0 && (in.which.z & 2) == 0) { fill = unpack4x8unorm(paint.fill) * opacity * smoothstep(0.75 - in.edge.x, 0.75 + in.edge.x, distance); }
-  if (view.label.z != 0 && (in.which.z & 4) == 0) {
-    let soft = in.edge.y;
+  if (view.dash.w != 0 && (in.which.z & 2) == 0) { fill = unpack4x8unorm(paint.fill) * opacity * smoothstep(0.75 - in.edge.x * depth, 0.75 + in.edge.x * depth, distance); }
+  if (view.dash.z != 0 && (in.which.z & 4) == 0) {
+    let soft = in.edge.y * depth;
     halo = unpack4x8unorm(paint.halo) * opacity * min(smoothstep(in.edge.z - soft, in.edge.z + soft, distance), 1 - smoothstep(0.75, 0.75 + 2 * soft, distance));
   }
   return fill + (1 - fill.a) * halo;
 }`;
+const LABEL = label();
 
 function parse(bytes: Uint8Array<ArrayBuffer>): [Header, Uint8Array<ArrayBuffer>] {
   const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true);
@@ -614,6 +1148,14 @@ function parse(bytes: Uint8Array<ArrayBuffer>): [Header, Uint8Array<ArrayBuffer>
 const STRIP: [GPUVertexFormat, number][] = [['float32x2', 0], ['sint8x4', 8], ['float32', 12], ['float32', 16], ['uint32', 20]];
 /** With the progress and the row of the gradient. */
 const GRADED: [GPUVertexFormat, number][] = [...STRIP.slice(0, 4), ['float32', 20], ['uint32', 24], ['uint32', 28]];
+
+/** A scale and a shift to output pixels, as those to clip space. */
+const toClip = ([sx, sy, tx, ty]: [number, number, number, number], width: number, height: number) =>
+  [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height];
+/** The vertices of `cellCorner`. */
+/** Vertices of a mark that lies on a globe: squareCorner in PLACE. */
+const SQUARES = 96;
+const cellCorners = (globe: number[]) => globe[24]! * (globe[24]! + globe[25]! + globe[26]!) * 6;
 
 const SHEET = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC;
 
@@ -627,6 +1169,20 @@ export class Executor {
   #stencilView?: GPUTextureView;
   #depth?: GPUTexture;
   #depthView?: GPUTextureView;
+  /** The distance of the ground without buildings, for circles that it may hide. */
+  #distances?: GPUTexture;
+  readonly #liftedPipelines: Partial<Record<string, GPURenderPipeline>> = {};
+  readonly #liftedPipeline: (samples: 1 | 4, bent: boolean, hides: boolean) => GPURenderPipeline;
+  /** The distance of the far sides of buildings, for the marks that they hide. */
+  #farSides?: GPUTexture;
+  readonly #farSidesLayout: GPUBindGroupLayout;
+  readonly #farSidesPipeline: (globe: boolean) => GPURenderPipeline;
+  readonly #farSidesPipelines: GPURenderPipeline[] = [];
+  readonly #hidingPipeline: (kind: 'label' | 'point' | 'circle') => GPURenderPipeline;
+  readonly #hidingPipelines: Partial<Record<Kind, GPURenderPipeline>> = {};
+  /** Header.bent. */
+  #bent?: GPUBuffer;
+  readonly #bentPipeline: (samples: 1 | 4, mode: 'depth' | 'opaque' | 'shade', far: boolean) => GPURenderPipeline;
   #samples: 1 | 4 = 1;
   #msaa?: SceneMSAA;
   readonly #terrainPipeline: (samples: 1 | 4, mode: 'depth' | 'opaque' | 'shade', draped: boolean) => GPURenderPipeline;
@@ -637,11 +1193,7 @@ export class Executor {
     this.#samples = samples;
   }
 
-  #ground?: {
-    texture: GPUTexture; view: GPUTextureView; sampler: GPUSampler;
-    bind: GPUBindGroup; darknessView: GPUTextureView;
-    draws: string; meshes: Set<number>;
-  };
+  #ground?: GroundMaps;
   /** Number of times this executor repainted its flat map texture. */
   groundPasses = 0;
   #effects?: GroundEffects;
@@ -656,8 +1208,8 @@ export class Executor {
     if (!(mix >= 0 && mix <= 1)) throw new RangeError('Ground lighting must be between 0 and 1');
     this.#groundLighting = mix;
   }
-  readonly #buildingPipelines: (samples: 1 | 4) => GPURenderPipeline[];
-  readonly #building: Partial<Record<1 | 4, GPURenderPipeline[]>> = {};
+  readonly #buildingPipelines: (samples: 1 | 4, globe: boolean) => GPURenderPipeline[];
+  readonly #building: Partial<Record<string, GPURenderPipeline[]>> = {};
   readonly #noCover: GPUTextureView;
   readonly #zeroClass: GPUBuffer;
   readonly #nearestSampler: GPUSampler;
@@ -668,11 +1220,13 @@ export class Executor {
   /** Number of density passes actually encoded, across all heatmap layers. */
   densityPasses = 0;
   #coverPipeline?: GPURenderPipeline;
+  #globeCoverPipeline?: GPURenderPipeline;
+  /** Of pictures on a globe, which need no vertices. */
+  readonly #globePictures: Partial<Record<Kind, GPURenderPipeline>>;
   /** By size and tiles. */
-  #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer }>();
+  #covers = new Map<string, { texture: GPUTexture; bind: GPUBindGroup; views: GPUBuffer; places: GPUBuffer }>();
   #views?: { buffer: GPUBuffer; bind: GPUBindGroup };
   #viewData = new Float32Array(16 * 64);
-  #viewWords = new Uint32Array(this.#viewData.buffer);
   /** Prepared but not presented. The buffers still hold what is on screen. */
   #pending: PreparedFrame[] = [];
   #shown?: { header: Header; hits?: Hits };
@@ -696,6 +1250,8 @@ export class Executor {
       { binding: 0, visibility: both, buffer: { type: 'uniform', hasDynamicOffset: true } },
       { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint' } },
     ] });
+    const farSides = this.#farSidesLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'depth' } }] });
     this.#noCover = this.#coverTexture(1, 1).createView();
     this.#zeroClass = this.#buffer(4, GPUBufferUsage.STORAGE);
     this.#nearestSampler = device.createSampler({ minFilter: 'nearest', magFilter: 'nearest', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
@@ -704,7 +1260,8 @@ export class Executor {
     const shadowLayout = device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
     ] });
-    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState, { mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff } = {}) => {
+    const pipeline = (code: string, storages: number, formats: [GPUVertexFormat, number][], stencil: GPUStencilFaceState,
+      { over = 'one-minus-src-alpha', mode = 'shade', count = 1, textured = false, sheet = 0, stencilMask = 0xff, distances, bent = false, entryPoint, hides = false }: { over?: GPUBlendFactor; mode?: 'shade' | 'depth' | 'opaque'; count?: number; textured?: boolean; sheet?: number; stencilMask?: number; distances?: 1 | 4; bent?: boolean; hides?: boolean; entryPoint?: string } = {}) => {
       const module = device.createShaderModule({ code });
       const readOnly = { type: 'read-only-storage' as const };
       const storage = Array.from({ length: storages }, () => readOnly);
@@ -719,23 +1276,30 @@ export class Executor {
       if (storages) groups.push(layout(...storage));
       if (sheet) groups.push(layout(...Array.from({ length: sheet }, () => readOnly)));
       if (code === BUILDING) groups.push(shadowLayout);
-      if (code === DRAPE) groups.push(device.createBindGroupLayout({ entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
-        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+      if (distances) groups.push(device.createBindGroupLayout({ entries: [
+        ...[0, 1].map(binding => ({ binding, visibility: GPUShaderStage.VERTEX, buffer: readOnly })),
+        { binding: 2, visibility: GPUShaderStage.VERTEX, texture: { sampleType: 'depth', multisampled: distances === 4 } },
+        ...(bent ? [{ binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: 'uniform' as const } }] : []),
       ] }));
+      if (hides) groups.push(farSides);
+      if (code === DRAPE || code === GLOBE_TERRAIN) groups.push(device.createBindGroupLayout({ entries: [
+        ...Array.from({ length: MOST }, (_, binding) => ({ binding, visibility: GPUShaderStage.FRAGMENT, texture: {} })),
+        { binding: MOST, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+        ...Array.from({ length: MOST }, (_, i) => ({ binding: MOST + 1 + i, visibility: GPUShaderStage.FRAGMENT, texture: {} })),
+      ] }));
+      if (code === GLOBE_TERRAIN) groups.push(layout({ type: 'uniform' }));
       return device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: groups }),
         vertex: {
-          module,
+          module, entryPoint,
           buffers: formats.length ? [{
-            arrayStride: code === BUILDING ? 48 : code === LABEL ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
-            stepMode: code === BUILDING || code === LABEL || code === CIRCLE || code === POINT ? 'instance' : 'vertex',
+            arrayStride: code === BUILDING ? 48 : formats[0]![0] === 'uint32x2' ? 8 : formats.at(-1)![1] + (textured ? 12 : 4),
+            stepMode: code === BUILDING || formats[0]![0] === 'uint32x2' || code === CIRCLE || code === POINT || distances || hides ? 'instance' : 'vertex',
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
         multisample: { count },
-        depthStencil: code === BUILDING || code === PLANE || code === DRAPE ? {
+        depthStencil: code === BUILDING || code === GLOBE_BUILDING || code === PLANE || code === DRAPE || code === GLOBE_TERRAIN ? {
           format: 'depth24plus-stencil8', depthWriteEnabled: mode !== 'shade',
           depthCompare: mode === 'opaque' ? 'less' : mode === 'depth' ? 'less-equal' : 'equal',
           stencilReadMask: stencilMask, stencilWriteMask: stencilMask, stencilFront: stencil, stencilBack: stencil,
@@ -746,7 +1310,7 @@ export class Executor {
             format: 'rgba8unorm',
             ...(mode === 'depth' ? { writeMask: 0 } : {}),
             blend: {
-              color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+              color: { srcFactor: 'one', dstFactor: over },
               alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
             },
           }],
@@ -757,6 +1321,8 @@ export class Executor {
     // triangles. Terrain uses stencil bit 0 and extrusions use bit 1 so both
     // share one merged 3D render pass without clearing stencil between them.
     const formats: [GPUVertexFormat, number][] = [['float32x3', 0], ['uint32', 12]];
+    const onGlobe: typeof formats = [['float32x3', 0], ['unorm8x4', 12], ['snorm8x4', 16], ['unorm8x4', 20]];
+    const inTile: typeof formats = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
     const terrain = new Map<string, GPURenderPipeline>();
     this.#terrainPipeline = (samples, mode, draped) => {
       const key = [samples, mode, draped].join('/');
@@ -769,10 +1335,41 @@ export class Executor {
       }
       return result;
     };
-    this.#buildingPipelines = count => {
-      const records: [GPUVertexFormat, number][] = [['uint32x4', 0], ['uint32x4', 16], ['uint32x4', 32]];
-      return [pipeline(BUILDING, 0, records, {}, { mode: 'depth', count, stencilMask: 0 }),
-        pipeline(BUILDING, 0, records, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 })];
+    const points: [GPUVertexFormat, number][] = [['float32x2', 0], ['uint32', 8]];
+    const circles: typeof points = [['float32x4', 0], ['unorm8x4', 16], ['unorm8x4', 20], ['float32', 24], ['float32', 28]];
+    this.#liftedPipeline = (samples, bent, hides) => this.#liftedPipelines[`${samples}/${bent}/${hides}`] ??= pipeline(
+      point(samples === 4 ? 'texture_depth_multisampled_2d' : 'texture_depth_2d', bent, hides), 6,
+      points, {}, { distances: samples, bent, hides });
+    this.#hidingPipeline = kind => this.#hidingPipelines[kind] ??= kind === 'label' ? pipeline(label(true), 2, [['uint32x2', 0]], {}, { sheet: 2, hides: true })
+      : kind === 'point' ? pipeline(point('', false, true), 6, points, {}, { hides: true }) : pipeline(circle(true), 0, circles, {}, { hides: true });
+    this.#farSidesPipeline = globe => this.#farSidesPipelines[+globe] ??= (() => {
+      const module = device.createShaderModule({ code: globe ? GLOBE_BUILDING : BUILDING });
+      const attributes = (globe ? onGlobe : inTile).map(([format, offset], shaderLocation) => ({ format, offset, shaderLocation }));
+      return device.createRenderPipeline({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [view] }),
+        vertex: { module, buffers: [{ arrayStride: globe ? 24 : 48, stepMode: globe ? 'vertex' : 'instance', attributes }] },
+        // Only what faces away from the camera.
+        primitive: { frontFace: 'cw', cullMode: 'front' },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' },
+        // Globe fragments clip at the horizon. Flat depth needs no shading or shadow texture.
+        ...(globe ? { fragment: { module, targets: [] } } : {}),
+      });
+    })();
+    this.#bentPipeline = (count, mode, far) => {
+      const key = ['bent', count, mode, far].join('/');
+      let result = terrain.get(key);
+      if (!result) {
+        result = pipeline(GLOBE_TERRAIN, 0, formats, mode === 'shade' ? { compare: 'not-equal', passOp: 'replace' } : {},
+          { mode, count, stencilMask: mode === 'shade' ? 0x01 : 0, entryPoint: far ? 'distant' : 'nearby' });
+        terrain.set(key, result);
+      }
+      return result;
+    };
+    this.#buildingPipelines = (count, globe) => {
+      const code = globe ? GLOBE_BUILDING : BUILDING;
+      const vertex = globe ? onGlobe : inTile;
+      return [pipeline(code, 0, vertex, {}, { mode: 'depth', count, stencilMask: 0 }),
+        pipeline(code, 0, vertex, { compare: 'not-equal', passOp: 'replace' }, { count, stencilMask: 0x02 })];
     };
     const textured = (code: string, corners = true) =>
       pipeline(code, 0, corners ? [['float32x2', 0], ['float32x3', 8]] : [], {}, { textured: true });
@@ -787,7 +1384,15 @@ export class Executor {
     };
     this.#heatSpans = heat(pictures.heatSpans(PLACE), [], 32, [
       { shaderLocation: 0, offset: 0, format: 'float32x4' }, { shaderLocation: 1, offset: 16, format: 'float32x4' }]);
+    this.#globePictures = {
+      raster: textured(pictures.raster(PLACE, true), false),
+      hillshade: textured(pictures.hillshade(PLACE, true), false),
+      relief: textured(pictures.relief(PLACE, true), false),
+    };
     this.#pipelines = {
+      // Where a transition folds the ground, it shows once.
+      globe: pipeline(GLOBE, 0, [], { compare: 'not-equal', passOp: 'replace' }),
+      air: pipeline(AIR, 0, [], {}, { over: 'one-minus-src' }),
       raster: textured(pictures.raster(PLACE)),
       hillshade: textured(pictures.hillshade(PLACE)),
       relief: textured(pictures.relief(PLACE)),
@@ -795,8 +1400,8 @@ export class Executor {
       kernel: heat(pictures.kernel(VIEW), [layout({ type: 'read-only-storage' }, { type: 'read-only-storage' })], 12, [
         { shaderLocation: 0, offset: 0, format: 'float32x2' }, { shaderLocation: 1, offset: 8, format: 'uint32' }]),
       background: pipeline(BACKGROUND, 0, [], {}),
-      circle: pipeline(CIRCLE, 0, [['float32x4', 0], ['unorm8x4', 16], ['unorm8x4', 20], ['float32', 24]], {}),
-      point: pipeline(POINT, 6, [['float32x2', 0], ['uint32', 8]], {}),
+      circle: pipeline(CIRCLE, 0, circles, {}),
+      point: pipeline(POINT, 6, points, {}),
       fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
       line: pipeline(LINE, 4, [['float32x2', 0], ['sint8x4', 8], ['uint32', 12]], {}),
@@ -950,13 +1555,19 @@ export class Executor {
     // Keep the released handle until a new frame succeeds. Its at() reports
     // a failed presentation, while a frame without queries simply returns [].
     this.#shown?.hits?.free();
-    try {
-      edit();
-    } finally {
+    const draw = () => {
       this.prepare(core.gpuFrame());
       this.#drain();
       this.redraw();
+    };
+    try {
+      edit();
+    } catch (error) {
+      // What went wrong first matters more than that no frame follows.
+      try { draw(); } catch { /* The same trouble. */ }
+      throw error;
     }
+    draw();
   }
 
   /** Forget everything, so that the frames of another core can follow. */
@@ -967,55 +1578,63 @@ export class Executor {
     for (const { buffers } of this.#meshes.values()) for (const buffer of Object.values(buffers)) buffer.destroy();
     for (const { texture } of this.#images.values()) texture.destroy();
     for (const map of [this.#meshes, this.#images]) map.clear();
-    this.#ground?.texture.destroy();
+    this.#ground?.destroy();
     this.#ground = undefined;
     this.#effects?.release();
     for (const d of this.#densities) d.texture.destroy();
     this.#densities = [];
   }
 
-  /** Draw the presented frame again, for example after the canvas was cleared. */
-  redraw() {
-    const { width, height, pixelRatio, clear, draws, drape, covers, groups = [] } = this.#shown!.header;
-    const canvas = this.#context.canvas;
-    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
-    const views = this.#view(draws.length);
-    const wordsNeeded = draws.length * 64;
-    if (this.#viewData.length < wordsNeeded) {
-      this.#viewData = new Float32Array(Math.max(wordsNeeded, this.#viewData.length * 2));
-      this.#viewWords = new Uint32Array(this.#viewData.buffer);
-    }
-    const data = this.#viewData.subarray(0, wordsNeeded);
-    data.fill(0);
-    draws.forEach(({ kind, toScreen: [sx, sy, tx, ty], repeat, label, picture, intensity, spanShift, grid, perspective, rotation }, i) =>
-      data.set(kind === 'background' ? [sx, sy, tx, ty] : kind === 'point' ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [sx, sy, tx, ty, 0, 0, width, height, label.gamma, +label.linear, +label.halo, +label.fill, pixelRatio] : [2 * sx / width, -2 * sy / height, 2 * tx / width - 1, 1 - 2 * ty / height,
+  #within([sx, sy, tx, ty]: [number, number, number, number], { x, y, scale }: Region): [number, number, number, number] {
+    return [sx * scale, sy * scale, (tx - x) * scale, (ty - y) * scale];
+  }
+
+  /** GlobeCamera::numbers for a part of the picture of the ground, whose x and y in clip space differ. */
+  #globeWithin(globe: number[], { x, y, scale }: Region): number[] {
+    const { width, height, map, bent } = this.#shown!.header;
+    // Without terrain, a globe is drawn in the view itself.
+    if (!bent) return globe;
+    const [w, h] = map?.size ?? [width, height];
+    const [a, b] = [w * scale / width, h * scale / height];
+    const [left, top] = [a - 2 * x * scale / width - 1, 1 - b + 2 * y * scale / height];
+    return globe.map((v, i) => i < 4 ? v * a + globe[i + 12]! * left : i < 8 ? v * b + globe[i + 8]! * top : v);
+  }
+
+  /** The same for a turn around the middle of the picture of the ground, which the shader adds to that of the output. */
+  #turnedWithin([c, s, x, y]: [number, number, number, number], region: Region, width: number, height: number) {
+    const [mx, my] = this.#shown!.header.map?.margin ?? [0, 0];
+    const { scale } = region;
+    return [c * scale, s * scale, (x + mx + width / 2 - region.x) * scale - width / 2, (y + my + height / 2 - region.y) * scale - height / 2];
+  }
+
+  /** The uniforms of all draws for one picture of the ground, or for the view itself. */
+  #place(data: Float32Array, region: Region, parts: Region[], ray: number[] | undefined) {
+    const { width, height, draws, drape, map, groups } = this.#shown!.header;
+    const pixelRatio = this.#shown!.header.pixelRatio * region.scale;
+    const maps = parts.flatMap(({ x, y, scale }) => [x - (map?.margin[0] ?? 0), y - (map?.margin[1] ?? 0), scale, 1]);
+    draws.forEach(({ kind, toScreen, repeat, label, picture, intensity, spanShift, grid, perspective, rotation, globe, air, onGround, tilt, globeLight, upright, lift }, i) => {
+      // Surfaces are in the view already.
+      const [sx, sy, tx, ty] = upright || ['background', 'terrain', 'extrusion'].includes(kind) ? toScreen : this.#within(toScreen, region);
+      data.set(kind === 'background' ? [sx, sy, tx, ty] : air ? [sx, sy, tx, ty, ...air, width, height, ...tilt!] : lift ? [sx, sy, tx, ty, 0, 0, width, height, ...onGround!, 0, 0, pixelRatio] : kind === 'point' && !globe ? [sx, sy, tx, ty, 0, 0, width, height] : label ? [...(globe ? toClip([sx, sy, tx, ty], width, height) : [sx, sy, tx, ty]), 2 * pixelRatio / width, -2 * pixelRatio / height, width, height, label.gamma / region.scale, +label.linear, +label.halo, +label.fill, pixelRatio] : [...toClip([sx, sy, tx, ty], width, height),
         2 * pixelRatio / width, -2 * pixelRatio / height, width, height,
-        ...(perspective ?? rotation ?? (grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
+        ...(perspective ?? (rotation && [...this.#turnedWithin(rotation, region, width, height), ...(tilt ?? [])]) ?? (grid ? [...grid.camera, this.#groundLighting, 2, grid.focus, grid.scale, ...grid.origin, ...grid.x, ...grid.y]
           : kind === 'terrain' ? [...(drape ?? [0, 0, 0, 0]), this.#groundLighting, 1]
           : repeat?.soft ? [repeat.along, repeat.shift!, repeat.soft, repeat.dash ? 0 : 1, pixelRatio]
+          : globeLight ? [...globeLight.ambient, +globeLight.explicitAmbient]
           : picture ? [+picture.nearest, ...picture.place, 0, pixelRatio]
-          : spanShift ? [...spanShift, 0, 0, pixelRatio]
-          : [intensity ?? 0, 0, 0, 0, pixelRatio]))], i * 64));
-    // For flat Mercator views every tile has the same shadow offset in
-    // device pixels per meter. Terrain uses different foundation elevations.
-    const effectIndex = draws.findIndex(d => d.kind === 'effects');
-    let effectEnd = effectIndex;
-    while (draws[effectEnd]?.kind === 'effects') effectEnd++;
-    const caster = effectIndex < 0 ? undefined : draws.slice(effectIndex, effectEnd)
-      .find(d => d.shadow && d.pieces[0]![1] > 2 * (d.contacts ?? 0));
-    let ray: number[] | undefined;
-    if (caster && !draws.some(d => d.grid)) {
-      const [x, y] = caster.sun!;
-      const [c, s] = caster.rotation!;
-      ray = [x * c - y * s, x * s + y * c, caster.shadow!, 0];
-    }
-    const whole = this.#viewWords;
-    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, light }, i) => {
-      if (kind === 'extrusion' && ray) {
-        data.set(ray, i * 64 + 44);
-        if (heights) data[i * 64 + 47] = 1 / heights[1];
+          : [...(spanShift?.map((d, k) => d - (k ? region.y : region.x)) ?? onGround ?? [intensity ?? 0, 0]), 0, 0, pixelRatio]))], i * 64);
+    });
+    const whole = new Uint32Array(data.buffer, data.byteOffset, data.length);
+    draws.forEach(({ mesh, kind, turn, owner, repeat, color, picture, perspective, rotation, heights, shadow, ao, sun, tilt, light, globe, disk, globeLight, base, lift, upright }, i) => {
+      if (kind === 'terrain') {
+        data.set(base ?? GROUND, i * 64 + 44); // SurfaceView.base
+        data.set(maps, i * 64 + 48); // SurfaceView.maps
       }
-      if (ao) data.set([shadow!, ...ao, 0, ...sun!], i * 64 + 12);
+      if (kind === 'extrusion' && ray) {
+        data.set(ray, i * 64 + 60);
+        if (heights) data[i * 64 + 63] = 1 / heights[1];
+      }
+      if (ao) data.set([shadow!, ...ao, 0, ...sun!, 0, 0, ...(tilt ?? [0, 0, 0, 0])], i * 64 + 12);
       if (perspective && rotation) {
         data.set(heights!, i * 64 + 14); // SurfaceView.focus and scale
         data.set(rotation, i * 64 + 24); // SurfaceView.rotation
@@ -1026,12 +1645,20 @@ export class Executor {
           data.set([+light.explicitAmbient, light.gradient, 1, 0], i * 64 + 40);
         }
       }
+      if (kind === 'heatmap') data[i * 64 + 26] = 1 / region.scale;
       if (!turn) return;
       data.set(repeat?.offset ?? repeat?.gradient ?? (picture && (picture.under?.place ?? [0, 0, 0, 1])) ?? [], i * 64 + 16);
       data.set(color ?? repeat?.dash ?? [+(picture?.under?.nearest ?? 0)], i * 64 + 20);
-      data[i * 64 + 24] = repeat?.outlined ? -repeat.along : repeat?.along ?? 0;
+      data[i * 64 + 24] = repeat?.outlined ? -repeat.along : repeat?.along ?? disk ?? 0;
       const m = this.#meshes.get(mesh);
       if (m?.modes) whole[i * 64 + 25] = this.#modes(kind as Kind, m);
+      if (globeLight) {
+        const [x, y, z] = globeLight.onMap;
+        data.set([...globeLight.onGlobe, x!, ...globeLight.direct, y!, z!], i * 64 + 16);
+      }
+      data[i * 64 + 26] = 1 / region.scale;
+      if (globe) data.set(globeLight || upright ? globe : this.#globeWithin(globe, region), i * 64 + 28);
+      else if (lift) data.set(lift.numbers, i * 64 + 28);
       whole[i * 64 + 13] = owner?.[1] ?? 0;
       data.set(turn, i * 64 + 14);
     });
@@ -1042,7 +1669,34 @@ export class Executor {
         if (draws[i]!.kind === 'raster') data[i * 64 + 21] = 1; // view.color.y
       }
     }
-    this.#device.queue.writeBuffer(views.buffer, 0, data);
+  }
+
+  /** Draw the presented frame again, for example after the canvas was cleared. */
+  redraw() {
+    const { width, height, clear, draws, drape, map, covers, groups, bent, hidesMarks } = this.#shown!.header;
+    const canvas = this.#context.canvas;
+    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+    const parts = drape ? regions(map, width, height) : [{ x: map?.margin[0] ?? 0, y: map?.margin[1] ?? 0, scale: 1 }];
+    const views = this.#view(draws.length * parts.length);
+    const words = draws.length * parts.length * 64;
+    if (this.#viewData.length < words) this.#viewData = new Float32Array(Math.max(words, this.#viewData.length * 2));
+    const all = this.#viewData.subarray(0, words).fill(0);
+    // For flat Mercator views every tile has the same shadow offset in
+    // device pixels per meter. Terrain uses different foundation elevations.
+    const effectIndex = draws.findIndex(d => d.kind === 'effects');
+    let effectEnd = effectIndex;
+    while (draws[effectEnd]?.kind === 'effects') effectEnd++;
+    const caster = effectIndex < 0 ? undefined : draws.slice(effectIndex, effectEnd)
+      .find(d => d.shadow && d.pieces[0]![1] > 2 * (d.contacts ?? 0));
+    let ray: number[] | undefined;
+    if (caster && parts.length === 1 && !draws.some(d => d.grid)) {
+      const [x, y] = caster.sun!;
+      const [c, s] = caster.rotation!;
+      ray = [x * c - y * s, x * s + y * c, caster.shadow!, 0];
+    }
+    parts.forEach((region, i) => this.#place(all.subarray(i * draws.length * 64, (i + 1) * draws.length * 64), region, parts, ray));
+    this.#device.queue.writeBuffer(views.buffer, 0, all);
+    if (bent) this.#device.queue.writeBuffer(this.#bent ??= this.#buffer(bent.length * 4, GPUBufferUsage.UNIFORM), 0, new Float32Array(bent));
     // Flat passes always clear and discard stencil. Allocate lazily so pure 3D or
     // cached-ground draped frames never create an unused stencil8 texture.
     const attachment = GPUTextureUsage.RENDER_ATTACHMENT;
@@ -1056,11 +1710,19 @@ export class Executor {
       return this.#stencilView!;
     };
     const encoder = this.#device.createCommandEncoder();
-    const transient: GPUBuffer[] = [];
-    const owned = this.#cover(encoder, covers, width, height, views.buffer, transient);
-    const heats = this.#heat(encoder, draws, views.bind, width, height, pixelRatio);
+    // Tiles on a globe have no corners here.
+    const owned = this.#cover(encoder, parts.flatMap(region => covers.map(tiles => tiles.map(([tile, corners, globe, turn, place]): Cover =>
+      globe ? [tile, [], this.#globeWithin(globe, region), turn!, this.#within(place!, region)]
+        : [tile, corners.map(([x, y]) => [(x - region.x) * region.scale, (y - region.y) * region.scale])]))), width, height, views.buffer);
+    let heats = new Map<number, Image>();
     const [r, g, b, a] = clear.map(v => v / 255) as Header['clear'];
     this.#composites.prepare(groups, width, height);
+    // What stands on the ground comes after its picture, and can be a part of a layer.
+    const part = (upright: boolean) => !drape ? groups.map((g, at) => ({ ...g, at })) : groups.flatMap((g, at) => {
+      const own = draws.flatMap((d, i) => i >= g.first && i < g.end && !!d.upright === upright ? [i] : []);
+      return own.length ? [{ ...g, first: own[0]!, end: own.at(-1)! + 1, at }] : [];
+    });
+    const [flatGroups, viewGroups] = [part(false), part(true)];
     const canvasTexture = this.#context.getCurrentTexture();
     const target = canvasTexture.createView();
     const begin = (loadOp: GPULoadOp) => encoder.beginRenderPass({
@@ -1080,29 +1742,71 @@ export class Executor {
     // The layers have independent contact radii and intensities, but
     // all contribute to one max mask, composited once before the buildings.
     if (effectIndex < 0) this.#effects?.release();
-    const effectLayers = () => draws.slice(effectIndex, effectEnd).map((d, i) => ({
-      offset: (effectIndex + i) * 256, vertices: this.#meshes.get(d.mesh)!.buffers.vertex!,
+    const effectLayers = (part: number) => draws.slice(effectIndex, effectEnd).map((d, i) => ({
+      offset: (part * draws.length + effectIndex + i) * 256, vertices: this.#meshes.get(d.mesh)!.buffers.vertex!,
       rows: d.pieces[0]![1], contacts: d.contacts ?? 0, mesh: d.mesh,
-      transform: [...d.toScreen, ...d.rotation!], shadow: d.shadow!, sun: d.sun!, ao: d.ao!,
+      transform: [...this.#within(d.toScreen, parts[part]!), ...this.#turnedWithin(d.rotation!, parts[part]!, width, height)], shadow: d.shadow!, sun: d.sun!, ao: d.ao!,
+      place: [parts[part]!.scale, d.tilt],
     }));
-    const darken = (view: GPUTextureView) => {
+    const darken = (view: GPUTextureView, part = 0) => {
       if (effectIndex < 0) return;
       this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
-      this.#effects.draw(encoder, view, width, height, views.bind, effectLayers(), !!ray);
+      this.#effects.draw(encoder, view, width, height, views.bind, effectLayers(part), !!ray);
     };
-    const flat = (pass: GPURenderPassEncoder, i: number) => {
-      const { mesh: id, kind, mark, pieces, label, sheet, picture, owner, clip: [x0, y0, x1, y1] } = draws[i]!;
+    // The far sides of all buildings, whatever the order of the layers.
+    let hiding: GPUBindGroup | undefined;
+    if (!hidesMarks) {
+      this.#farSides?.destroy();
+      this.#farSides = undefined;
+    } else {
+      if (this.#farSides?.width !== width || this.#farSides.height !== height) {
+        this.#farSides?.destroy();
+        this.#farSides = this.#device.createTexture({ size: [width, height], format: 'depth32float',
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+      }
+      const view = this.#farSides.createView();
+      const pass = encoder.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view, depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' } });
+      draws.forEach((d, j) => {
+        if (d.kind !== 'extrusion') return;
+        pass.setPipeline(this.#farSidesPipeline(!!d.globe));
+        pass.setBindGroup(0, views.bind, [j * 256]);
+        pass.setVertexBuffer(0, this.#meshes.get(d.mesh)!.buffers.vertex!);
+        if (d.globe) pass.draw(d.pieces[0]![1]);
+        else pass.draw(6, d.pieces[0]![1] / 3);
+      });
+      pass.end();
+      hiding = this.#device.createBindGroup({ layout: this.#farSidesLayout, entries: [{ binding: 0, resource: view }] });
+    }
+    // The same for all circles of a frame.
+    let standsOn: GPUBindGroup | undefined;
+    const flat = (pass: GPURenderPassEncoder, i: number, part = 0) => {
+      const { mesh: id, kind, mark, pieces, label, sheet, picture, owner, globe, clip: [x0, y0, x1, y1] } = draws[i]!;
       if (kind === 'kernel' || kind === 'extrusion' || kind === 'terrain' || kind === 'effects') return;
-      pass.setPipeline(this.#pipelines[kind]);
-      pass.setScissorRect(x0, y0, x1 - x0, y1 - y0);
-      pass.setBindGroup(0, owner ? owned[owner[0]]! : views.bind, [i * 256]);
-      if (kind === 'background') {
+      const { lift } = draws[i]!;
+      // What lies in the picture of the ground is below the buildings anyway.
+      const stands = hiding && (!drape || draws[i]!.upright) && (kind === 'label' || kind === 'point' || kind === 'circle') && kind;
+      if (stands) pass.setBindGroup(kind === 'label' || lift ? 3 : kind === 'point' ? 2 : 1, hiding!);
+      if (lift) pass.setPipeline(this.#liftedPipeline(samples, !!bent, !!stands));
+      else if (stands) pass.setPipeline(this.#hidingPipeline(stands));
+      else pass.setPipeline(picture && globe && !pieces[0]![1] ? this.#globePictures[kind]! : this.#pipelines[kind]);
+      const { x, y, scale } = draws[i]!.upright ? { x: 0, y: 0, scale: 1 } : parts[part]!;
+      const [left, right] = [x0, x1].map(v => Math.max(0, Math.min(width, Math.round((v - x) * scale)))) as [number, number];
+      const [top, bottom] = [y0, y1].map(v => Math.max(0, Math.min(height, Math.round((v - y) * scale)))) as [number, number];
+      if (left >= right || top >= bottom) return;
+      pass.setScissorRect(left, top, right - left, bottom - top);
+      pass.setBindGroup(0, owner ? owned[part * covers.length + owner[0]]! : views.bind, [(part * draws.length + i) * 256]);
+      if (kind === 'background' || kind === 'air') {
         pass.draw(3);
+        return;
+      }
+      if (kind === 'globe') {
+        pass.setStencilReference(mark);
+        pass.draw(draws[i]!.disk ? 3 : cellCorners(globe!) / globe![24]! * (globe![24]! + 1));
         return;
       }
       if (kind === 'world' || kind === 'sheets') {
         if (kind === 'sheets') pass.setBindGroup(1, this.#texels(sheet));
-        pass.draw(6);
+        pass.draw(globe ? cellCorners(globe) : 6);
         return;
       }
       const mesh = this.#meshes.get(id)!;
@@ -1127,7 +1831,11 @@ export class Executor {
         }
         pass.setBindGroup(1, bind);
         if (!picture) {
-          pass.draw(3);
+          pass.draw(globe && !draws[i]!.disk ? cellCorners(globe) : 3);
+          return;
+        }
+        if (globe && !pieces[0]![1]) {
+          pass.draw(cellCorners(globe));
           return;
         }
         pass.setVertexBuffer(0, vertex!);
@@ -1146,7 +1854,15 @@ export class Executor {
       }
       if (kind === 'point') {
         pass.setVertexBuffer(0, vertex!);
-        for (const [first, count] of pieces) pass.draw(6, count, 0, first);
+        if (lift) {
+          const ground = (id: number) => ({ buffer: this.#meshes.get(id)!.buffers.vertex! });
+          pass.setBindGroup(2, standsOn ??= this.#device.createBindGroup({
+            layout: this.#liftedPipeline(samples, !!bent, !!hiding).getBindGroupLayout(2), entries: [
+              { binding: 0, resource: ground(lift.near) }, { binding: 1, resource: ground(lift.far ?? lift.near) },
+              { binding: 2, resource: this.#distances!.createView({ aspect: 'depth-only' }) },
+              ...(bent ? [{ binding: 3, resource: { buffer: this.#bent! } }] : [])] }));
+        }
+        for (const [first, count] of pieces) pass.draw(draws[i]!.onGround?.[0] ? SQUARES : 6, count, 0, first);
         return;
       }
       if (sheet !== undefined) pass.setBindGroup(2, this.#texels(sheet));
@@ -1160,84 +1876,70 @@ export class Executor {
       for (const [first, count] of pieces) pass.drawIndexed(count, 1, first);
     };
     // A layer that is composited as a whole has a pass of its own.
-    const enter = (pass: GPURenderPassEncoder, i: number) => {
+    const enter = (pass: GPURenderPassEncoder, i: number, groups = viewGroups) => {
       if (!groups.some(g => g.first === i)) return pass;
       pass.end();
       return this.#composites.begin(encoder, stencilView());
     };
-    const leave = (pass: GPURenderPassEncoder, i: number, texture: GPUTexture, resume: (loadOp: GPULoadOp) => GPURenderPassEncoder) => {
-      const group = groups.findIndex(g => g.end === i + 1);
-      if (group < 0) return pass;
+    const leave = (pass: GPURenderPassEncoder, i: number, texture: GPUTexture, resume: (loadOp: GPULoadOp) => GPURenderPassEncoder, groups = viewGroups) => {
+      const group = groups.find(g => g.end === i + 1);
+      if (!group) return pass;
       pass.end();
-      this.#composites.finish(encoder, texture, groups[group]!, group);
+      this.#composites.finish(encoder, texture, group, group.at);
       return resume('load');
     };
     // Render the ordinary fill, outline, line and dash draws in style order.
     // The transparent texture covers the same extent as the flat hit index.
-    if (this.#ground && (!drape || this.#ground.texture.width !== width || this.#ground.texture.height !== height)) {
-      this.#ground.texture.destroy();
+    const kept = this.#ground;
+    if (kept && (!drape || kept.width !== width || kept.height !== height || kept.textures.length !== parts.length)) {
+      kept.destroy();
       this.#ground = undefined;
     }
     if (drape) {
-      let darknessView = this.#noDarkness;
-      if (effectIndex >= 0) {
-        this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
-        darknessView = this.#effects.renderMask(encoder, width, height, views.bind, effectLayers(), !!ray);
-      }
-      if (!this.#ground) {
-        const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid) ? 'opaque' : 'shade', true);
-        const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
-          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC });
-        const view = texture.createView();
-        const sampler = this.#device.createSampler({ minFilter: 'linear', magFilter: 'linear' });
-        const bind = this.#device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(1),
-          entries: [{ binding: 0, resource: view }, { binding: 1, resource: sampler }, { binding: 2, resource: darknessView }],
-        });
-        this.#ground = { texture, view, sampler, bind, darknessView, draws: '', meshes: new Set() };
-      } else if (this.#ground.darknessView !== darknessView) {
-        const pipeline = this.#terrainPipeline(samples, draws.some(d => !!d.grid) ? 'opaque' : 'shade', true);
-        this.#ground.bind = this.#device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(1),
-          entries: [{ binding: 0, resource: this.#ground.view }, { binding: 1, resource: this.#ground.sampler }, { binding: 2, resource: darknessView }],
-        });
-        this.#ground.darknessView = darknessView;
-      }
+      const ground = this.#ground ??= new GroundMaps(this.#device,
+        this.#terrainPipeline(samples, 'opaque', true).getBindGroupLayout(1), parts.length, width, height);
+      if (effectIndex >= 0) this.#effects ??= new GroundEffects(this.#device, this.#pipelines.fill.getBindGroupLayout(0));
+      ground.darken(parts.map((_, part) => effectIndex < 0 ? this.#noDarkness
+        : this.#effects!.renderMask(encoder, width, height, views.bind, effectLayers(part), !!ray, part)));
       // Transforms, clips, dashes and draw order can change without a mesh
       // write. Compare only the small draw descriptors, never vertex data.
       // Exclude `effects` so shadow/AO/building edits do not repaint the 2D ground map.
-      const map = draws.filter(d => d.kind !== 'terrain' && d.kind !== 'extrusion' && d.kind !== 'effects');
-      const signature = JSON.stringify([pixelRatio, map, covers, groups]);
-      if (signature !== this.#ground.draws) {
-        const { view, texture } = this.#ground;
-        const resume = (loadOp: GPULoadOp) => encoder.beginRenderPass({
-          label: 'ground map',
-          colorAttachments: [{ view, clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }],
-          depthStencilAttachment: { view: stencilView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
+      const onMap = draws.filter(d => d.kind !== 'terrain' && d.kind !== 'extrusion' && d.kind !== 'effects' && !d.upright);
+      const signature = JSON.stringify([this.#shown!.header.pixelRatio, onMap, covers, flatGroups, parts]);
+      if (signature !== ground.draws) {
+        ground.views.forEach((view, part) => {
+          heats = this.#heat(encoder, draws, views.bind, width, height, parts, part);
+          const resume = (loadOp: GPULoadOp) => encoder.beginRenderPass({
+            label: 'ground map',
+            colorAttachments: [{ view, clearValue: [0, 0, 0, 0], loadOp, storeOp: 'store' }],
+            depthStencilAttachment: { view: stencilView(), stencilLoadOp: 'clear', stencilStoreOp: 'discard' },
+          });
+          let pass = resume('clear');
+          draws.forEach((draw, i) => {
+            if (draw.upright) return;
+            pass = enter(pass, i, flatGroups);
+            flat(pass, i, part);
+            pass = leave(pass, i, ground.textures[part]!, resume, flatGroups);
+          });
+          pass.end();
         });
-        let ground = resume('clear');
-        draws.forEach((_, i) => {
-          ground = enter(ground, i);
-          flat(ground, i);
-          ground = leave(ground, i, texture, resume);
-        });
-        ground.end();
-        this.#ground.draws = signature;
-        this.#ground.meshes = new Set(map.map(d => d.mesh));
+        ground.shrink(encoder);
+        ground.draws = signature;
+        ground.meshes = new Set(onMap.map(d => d.mesh));
         // Glyph and icon texels can change without changing label instances.
-        for (const draw of map) if (draw.label) this.#ground.meshes.add(draw.label.sheet);
+        for (const draw of onMap) if (draw.label) ground.meshes.add(draw.label.sheet);
         this.groundPasses++;
       }
-    }
+    } else heats = this.#heat(encoder, draws, views.bind, width, height, parts, 0);
     // The ground draws in a draped view have already gone into the map
-    // texture. Only terrain and extrusions remain in the main pass.
+    // texture. Only terrain, extrusions and what stands there remain in the main pass.
     const surface = (i: number) => draws[i]?.kind === 'extrusion' || draws[i]?.kind === 'terrain';
     const next = (i: number) => {
-      if (drape) while (i < draws.length && !surface(i)) i++;
+      if (drape) while (i < draws.length && !surface(i) && !draws[i]!.upright) i++;
       return i;
     };
     let pass: GPURenderPassEncoder | undefined;
-    let hasDepth = false, haveRoofs = false, painted = false;
+    let hasDepth = false, haveRoofs = false, painted = false, begun = false;
     let shadowBind: GPUBindGroup | undefined;
     for (let i = next(0); i < draws.length;) {
       if (!surface(i)) {
@@ -1254,22 +1956,21 @@ export class Executor {
           flat(pass, i);
           pass = leave(pass, i, canvasTexture, begin);
         }
-        i++;
+        i = next(i + 1);
         continue;
       }
       pass?.end();
       pass = undefined;
       const aa = samples === 4 ? this.#msaa ??= new SceneMSAA(this.#device, width, height) : undefined;
-      const [depth, color] = this.#building[samples] ??= this.#buildingPipelines(samples);
-      shadowBind ??= this.#device.createBindGroup({ layout: color!.getBindGroupLayout(1),
-        entries: [{ binding: 0, resource: this.#effects?.heights ?? this.#noDarkness }] });
       // Merge consecutive terrain and extrusion draws into a single render pass
       // so 4x MSAA color and depth stay on-chip in TBDR tile memory.
       let runEnd = i;
-      while (surface(runEnd)) runEnd = next(runEnd + 1);
+      // Circles on the terrain need its distances before buildings are in front.
+      const keep = !hasDepth && draws[i]!.kind === 'terrain' && draws.some(d => d.lift);
+      while (keep ? draws[runEnd]?.kind === 'terrain' : surface(runEnd)) runEnd = next(runEnd + 1);
       const moreSurface = runEnd <= lastSurface;
       if (!hasDepth) {
-        const usage = moreSurface ? attachment : transientUsage;
+        const usage = keep ? attachment | GPUTextureUsage.COPY_SRC : moreSurface ? attachment : transientUsage;
         if (this.#depth?.usage !== usage) {
           this.#depth?.destroy();
           this.#depth = this.#device.createTexture({ size: [width, height], sampleCount: samples,
@@ -1277,28 +1978,41 @@ export class Executor {
           this.#depthView = this.#depth.createView();
         }
       }
-      const resolve = Boolean(aa && !painted);
+      // The samples stay if buildings follow at once.
+      const goesOn = keep && surface(runEnd);
+      const resolve = Boolean(aa && !painted) && !goesOn;
       const scene = encoder.beginRenderPass({
         label: 'terrain and buildings',
         colorAttachments: [{
           view: aa?.view ?? target, resolveTarget: resolve ? target : undefined,
-          loadOp: (aa || !painted) ? 'clear' : 'load',
+          loadOp: !begun && (aa || !painted) ? 'clear' : 'load',
           clearValue: painted ? [0, 0, 0, 0] : { r, g, b, a }, storeOp: resolve ? 'discard' : 'store',
         }],
         depthStencilAttachment: { view: this.#depthView!, depthClearValue: 1,
-          depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: moreSurface ? 'store' : 'discard',
-          stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: moreSurface ? 'store' : 'discard' },
+          depthLoadOp: hasDepth ? 'load' : 'clear', depthStoreOp: moreSurface || keep ? 'store' : 'discard',
+          stencilLoadOp: haveRoofs ? 'load' : 'clear', stencilStoreOp: moreSurface || keep ? 'store' : 'discard' },
       });
-      const draw = (j: number) => {
+      const draw = (j: number, own?: GPURenderPipeline, step = 1) => {
         const d = draws[j]!;
+        // The second mesh of a bent ground is that of the distance.
+        const far = draws[j - 1]?.kind === 'terrain';
+        if (d.bent) scene.setBindGroup(2, this.#device.createBindGroup({ layout: this.#bentPipeline(samples, 'opaque', false).getBindGroupLayout(2),
+          entries: [{ binding: 0, resource: { buffer: this.#bent! } }] }));
+        const pipeline = d.bent ? this.#bentPipeline(samples, step === 0 ? 'depth' : opaque(d) ? 'opaque' : 'shade', far) : own ?? (this.#building[`${samples}/${!!d.globe}`] ??= this.#buildingPipelines(samples, !!d.globe))[step]!;
+        scene.setPipeline(pipeline);
+        if (!own && !d.globe && !d.bent) {
+          shadowBind ??= this.#device.createBindGroup({ layout: pipeline.getBindGroupLayout(1),
+            entries: [{ binding: 0, resource: this.#effects?.heights ?? this.#noDarkness }] });
+          scene.setBindGroup(1, shadowBind);
+        }
         const mesh = this.#meshes.get(d.mesh)!;
         const buffers = mesh.buffers;
         scene.setVertexBuffer(0, buffers.vertex!);
         scene.setBindGroup(0, views.bind, [j * 256]);
-        if (d.grid) {
+        if (d.grid || d.bent) {
           scene.setIndexBuffer(buffers.index!, mesh.indexFormat ?? 'uint32');
           for (const [first, count] of d.pieces) scene.drawIndexed(count, 1, first);
-        } else if (d.kind === 'extrusion') scene.draw(6, d.pieces[0]![1] / 3);
+        } else if (d.kind === 'extrusion' && !d.globe) scene.draw(6, d.pieces[0]![1] / 3);
         else scene.draw(d.pieces[0]![1]);
       };
       while (i < runEnd) {
@@ -1308,37 +2022,41 @@ export class Executor {
         // The indexed grid is opaque even under a transparent map texture.
         // Shade the closest sample in one pass. Transparent planes and
         // buildings still need the depth prepass to avoid blending twice.
-        const grid = draws[i]!.grid;
+        const grid = (draws[i]!.grid || draws[i]!.bent) && opaque(draws[i]!);
         if (!haveRoofs && !grid) {
-          scene.setPipeline(terrain ? this.#terrainPipeline(samples, 'depth', false) : depth);
-          if (terrain) draw(i);
+          if (terrain) draws.forEach((d, j) => { if (d.kind === 'terrain') draw(j, this.#terrainPipeline(samples, 'depth', false), 0); });
           else {
-            scene.setBindGroup(1, shadowBind);
             // All layers share depth, including those above a 2D overlay.
-            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j); });
+            draws.forEach((d, j) => { if (d.kind === 'extrusion') draw(j, undefined, 0); });
             haveRoofs = true;
           }
         }
         hasDepth = true;
-        if (terrain) {
-          scene.setPipeline(this.#terrainPipeline(samples, grid ? 'opaque' : 'shade', !!this.#ground));
-          if (!grid) scene.setStencilReference(1);
-          if (this.#ground) scene.setBindGroup(1, this.#ground.bind);
-        } else {
-          scene.setPipeline(color);
-          scene.setBindGroup(1, shadowBind);
-          scene.setStencilReference(2);
-        }
-        for (; i < end; i = next(i + 1)) draw(i);
+        const how = grid ? 'opaque' : 'shade';
+        const ground = !terrain ? undefined : draws[i]!.bent ? this.#bentPipeline(samples, how, false) : this.#terrainPipeline(samples, how, !!this.#ground);
+        if (!terrain) scene.setStencilReference(2);
+        else if (!grid) scene.setStencilReference(1);
+        if (terrain && this.#ground) scene.setBindGroup(1, this.#ground.bind);
+        for (; i < end; i = next(i + 1)) draw(i, ground);
       }
       scene.end();
+      if (keep) {
+        const kept = this.#distances;
+        if (kept?.width !== width || kept.height !== height || kept.sampleCount !== samples) {
+          kept?.destroy();
+          this.#distances = this.#device.createTexture({ size: [width, height], sampleCount: samples, format: 'depth24plus-stencil8',
+            usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING | (samples === 4 ? GPUTextureUsage.RENDER_ATTACHMENT : 0) });
+        }
+        encoder.copyTextureToTexture({ texture: this.#depth! }, { texture: this.#distances! }, [width, height]);
+      }
+      begun = goesOn;
+      if (begun) continue;
       if (aa && painted) aa.composite(encoder, target);
       painted = true;
     }
     if (!painted) pass = begin('clear');
     pass?.end();
     this.#device.queue.submit([encoder.finish()]);
-    for (const buf of transient) buf.destroy();
   }
 
   /** Feature IDs under a point of the presented frame, topmost first. */
@@ -1514,41 +2232,82 @@ export class Executor {
   }
 
   /** Which tile owns each pixel, kept while the tiles stay in place. */
-  #cover(encoder: GPUCommandEncoder, covers: Header['covers'], width: number, height: number, views: GPUBuffer, transient: GPUBuffer[]) {
+  #cover(encoder: GPUCommandEncoder, covers: Header['covers'], width: number, height: number, views: GPUBuffer) {
+    const keys = covers.map(tiles => JSON.stringify([width, height, tiles]));
     const old = this.#covers;
+    // A camera that moves uses the textures of the last frame again.
+    const spare = [...old].flatMap(([key, cover]) => keys.includes(key) ? [] : [cover]);
     this.#covers = new Map();
-    const binds = covers.map(tiles => {
-      const key = JSON.stringify([width, height, tiles]);
-      let cover = this.#covers.get(key) ?? old.get(key);
+    const binds = covers.map((tiles, i) => {
+      let cover = this.#covers.get(keys[i]!) ?? old.get(keys[i]!);
       const bind = (texture: GPUTexture) => this.#viewGroup(views, texture.createView());
       if (!cover) {
-        const texture = this.#coverTexture(width, height);
-        this.#coverPipeline ??= this.#coverPass();
-        const rows = new Float32Array(tiles.flatMap(([tile, corners]) => [0, 1, 2, 0, 2, 3].flatMap(i => {
-          const [x, y] = corners[i]!;
-          return [x / width * 2 - 1, 1 - y / height * 2, tile];
-        })));
-        const vertices = this.#buffer(rows.byteLength, GPUBufferUsage.VERTEX);
-        transient.push(vertices);
-        this.#device.queue.writeBuffer(vertices, 0, rows);
+        const at = spare.findIndex(({ texture }) => texture.width === width && texture.height === height);
+        const last = at < 0 ? undefined : spare.splice(at, 1)[0];
+        const texture = last?.texture ?? this.#coverTexture(width, height);
+        last?.places.destroy();
         const pass = encoder.beginRenderPass({ colorAttachments: [
           { view: texture.createView(), clearValue: [0, 0, 0, 0], loadOp: 'clear', storeOp: 'store' }] });
-        pass.setPipeline(this.#coverPipeline);
-        pass.setVertexBuffer(0, vertices);
-        pass.draw(tiles.length * 6);
+        const places = tiles[0]?.[2] ? this.#coverGlobe(pass, tiles, width, height) : this.#coverFlat(pass, tiles, width, height);
         pass.end();
-        cover = { texture, bind: bind(texture), views };
-      } else if (cover.views !== views) cover = { texture: cover.texture, bind: bind(cover.texture), views };
-      this.#covers.set(key, cover);
+        cover = { texture, places, views, bind: last?.views === views ? last.bind : bind(texture) };
+      } else if (cover.views !== views) cover = { ...cover, bind: bind(cover.texture), views };
+      this.#covers.set(keys[i]!, cover);
       return cover.bind;
     });
-    for (const [key, { texture }] of old) if (!this.#covers.has(key)) texture.destroy();
+    for (const { texture, places } of spare) {
+      texture.destroy();
+      places.destroy();
+    }
     return binds;
   }
 
+  #coverFlat(pass: GPURenderPassEncoder, tiles: Cover[], width: number, height: number) {
+    const rows = new Float32Array(tiles.flatMap(([tile, corners]) => [0, 1, 2, 0, 2, 3].flatMap(i => {
+      const [x, y] = corners[i]!;
+      return [x / width * 2 - 1, 1 - y / height * 2, tile];
+    })));
+    const vertices = this.#buffer(rows.byteLength, GPUBufferUsage.VERTEX);
+    this.#device.queue.writeBuffer(vertices, 0, rows);
+    pass.setPipeline(this.#coverPipeline ??= this.#coverPass());
+    pass.setVertexBuffer(0, vertices);
+    pass.draw(tiles.length * 6);
+    return vertices;
+  }
+
+  /** The cells that the shapes and pictures of each tile have, so that no edge differs. */
+  #coverGlobe(pass: GPURenderPassEncoder, tiles: Cover[], width: number, height: number) {
+    const data = new Float32Array(tiles.length * 64);
+    tiles.forEach(([tile, , globe, turn, place], i) => {
+      data.set([...toClip(place!, width, height), 0, 0, width, height], i * 64);
+      data.set(turn!, i * 64 + 14);
+      data[i * 64 + 24] = tile;
+      data.set(globe!, i * 64 + 28);
+    });
+    const places = this.#buffer(data.byteLength, GPUBufferUsage.UNIFORM);
+    this.#device.queue.writeBuffer(places, 0, data);
+    if (!this.#globeCoverPipeline) {
+      const module = this.#device.createShaderModule({ code: GLOBE_COVER });
+      this.#globeCoverPipeline = this.#device.createRenderPipeline({
+        layout: this.#device.createPipelineLayout({ bindGroupLayouts: [this.#pipelines.fill.getBindGroupLayout(0)] }),
+        vertex: { module }, fragment: { module, targets: [{ format: 'r16uint' }] },
+      });
+    }
+    pass.setPipeline(this.#globeCoverPipeline);
+    const bind = this.#viewGroup(places, this.#noCover);
+    tiles.forEach(([, , globe], i) => {
+      pass.setBindGroup(0, bind, [i * 256]);
+      pass.draw(cellCorners(globe!));
+    });
+    return places;
+  }
+
   /** Add up the kernels before each heatmap. The key is the heatmap's index. */
-  #heat(encoder: GPUCommandEncoder, draws: Header['draws'], views: GPUBindGroup, width: number, height: number, ratio: number) {
+  #heat(encoder: GPUCommandEncoder, draws: Header['draws'], views: GPUBindGroup, width: number, height: number, parts: Region[], part: number) {
     const out = new Map<number, Image>();
+    const { map, pixelRatio } = this.#shown!.header;
+    const start = part * draws.length;
+    const count = draws.filter(d => d.kind === 'heatmap').length;
     let first = 0;
     draws.forEach(({ kind }, i) => {
       if (kind !== 'heatmap') {
@@ -1556,18 +2315,19 @@ export class Executor {
         return;
       }
       const size: [number, number] = [Math.floor(width / 4), Math.floor(height / 4)];
-      let image = this.#densities[out.size];
+      const slot = part * count + out.size;
+      let image = this.#densities[slot];
       if (image?.texture.width !== size[0] || image.texture.height !== size[1]) {
         image?.texture.destroy();
         const texture = this.#device.createTexture({ size, format: 'r16float',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-        image = this.#densities[out.size] = { texture, view: texture.createView(), binds: new Map(),
+        image = this.#densities[slot] = { texture, view: texture.createView(), binds: new Map(),
           inputs: '', kernels: new Set(), spanMesh: 0 };
       }
       // Even with unchanged buffers, uniforms, piece ranges and the order
       // of the additions affect the sum. Include the full viewport before truncation.
       const kernels = draws.slice(first, i);
-      const inputs = JSON.stringify([width, height, ratio, kernels, draws[i]]);
+      const inputs = JSON.stringify([width, height, pixelRatio, parts[part], map?.margin, kernels, draws[i]]);
       out.set(i, image);
       first = i + 1;
       if (image.inputs === inputs) return;
@@ -1581,20 +2341,20 @@ export class Executor {
       pass.setPipeline(this.#pipelines.kernel);
       for (let j = i - kernels.length; j < i; j++) {
         const mesh = this.#meshes.get(draws[j]!.mesh)!;
-        pass.setBindGroup(0, views, [j * 256]);
+        pass.setBindGroup(0, views, [(start + j) * 256]);
         pass.setBindGroup(1, mesh.binds.kernel ??= this.#bind('kernel', mesh.buffers));
         pass.setVertexBuffer(0, mesh.buffers.vertex!);
-        for (const [start, count] of draws[j]!.pieces) pass.draw(6, count, 0, start);
+        for (const [first, count] of draws[j]!.pieces) pass.draw(draws[j]!.globe ? SQUARES : 6, count, 0, first);
       }
       if (spans) {
         pass.setPipeline(this.#heatSpans);
-        pass.setBindGroup(0, views, [i * 256]);
+        pass.setBindGroup(0, views, [(start + i) * 256]);
         pass.setVertexBuffer(0, this.#meshes.get(mesh)!.buffers.vertex!, SPAN_OFFSET);
-        for (const [start, count] of draws[i]!.pieces) pass.draw(6, count, 0, start);
+        for (const [first, count] of draws[i]!.pieces) pass.draw(6, count, 0, first);
       }
       pass.end();
     });
-    for (const { texture } of this.#densities.splice(out.size)) texture.destroy();
+    for (const { texture } of this.#densities.splice(parts.length * count)) texture.destroy();
     return out;
   }
 

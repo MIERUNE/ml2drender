@@ -25,6 +25,62 @@ fn sort_across_tiles(layer: &Layer, tiles: &[TileFeatures]) -> bool {
     tiles.len() > 1 && !layer.layout(ex::style::Layout::CircleSortKey).is_feature_constant()
 }
 
+/// How circles lie on a globe: the same for the picture and for the hits.
+struct OnGlobe<'a> {
+    warp: &'a crate::reproject::Warp,
+    world_size: f64,
+    /// `circle-pitch-alignment: map`.
+    flat_on_ground: bool,
+    /// `circle-pitch-scale: map`.
+    shrinks: bool,
+}
+
+/// The values of `circle-pitch-alignment` and `circle-pitch-scale` that follow the map.
+fn follows_map(layer: &Layer, ctx: &Ctx) -> [bool; 2] {
+    use ex::style::Paint;
+    let is = |key, value| ctx.paint(layer, key, None, &dummy_tile()).as_str() == Some(value);
+    [is(Paint::CirclePitchAlignment, "map"), !is(Paint::CirclePitchScale, "viewport")]
+}
+
+impl<'a> OnGlobe<'a> {
+    fn new(layer: &Layer, ctx: &Ctx<'a>) -> Option<Self> {
+        let warp = ctx.transform.warp().filter(|w| w.is_globe())?;
+        let [flat_on_ground, shrinks] = follows_map(layer, ctx);
+        Some(Self { warp, world_size: ctx.transform.world_size, flat_on_ground, shrinks })
+    }
+
+    /// The size on the screen of a circle around the world point `p`.
+    fn size(&self, p: [f64; 2], size: f64) -> f64 {
+        if self.shrinks { size * self.warp.globe_perspective_scale(p.map(|v| v / self.world_size)) } else { size }
+    }
+
+    fn hides(&self, p: [f64; 2]) -> bool {
+        self.warp.hides(p.map(|v| v / self.world_size))
+    }
+
+    /// The corners of the parts of a circle with a radius in CSS pixels, if it lies on the ground.
+    fn grid(&self, p: [f64; 2], radius: f64) -> Option<CircleGrid> {
+        if !self.flat_on_ground {
+            return None;
+        }
+        let m = p.map(|v| v / self.world_size);
+        let mut angle = radius / self.warp.globe_radius_px().max(1e-6);
+        if !self.shrinks {
+            angle /= self.warp.globe_perspective_scale(m);
+        }
+        let at = |i: usize| (-1. + 2. * i as f64 / CIRCLE_STEPS as f64) * angle;
+        Some(std::array::from_fn(|y| std::array::from_fn(|x| self.warp.globe_rotate_to_screen(m, at(x), at(y)))))
+    }
+
+    /// The hit of a circle at `center` in the output with a radius in CSS pixels.
+    fn hit(&self, center: [f64; 2], p: [f64; 2], radius: f64, dpr: f64) -> Hit {
+        match self.grid(p, radius) {
+            Some(grid) => Hit::globe(center, grid),
+            None => Hit::flat(center, self.size(p, radius * dpr)),
+        }
+    }
+}
+
 // A map-aligned circle on a globe uses the same subdivided tangent plane
 // for rasterization and picking. Omit any quad crossing the horizon.
 const CIRCLE_STEPS: usize = 4;

@@ -55,13 +55,18 @@ pub(crate) struct Picture {
     pub(crate) under: Option<Under>,
     /// The tile, if others own a part of its pixels.
     pub(crate) owner: Option<RenderTile>,
+    /// What the shader needs to put vertices on a globe, or to make those of a tile there if there are none.
+    pub(crate) globe: Option<[f32; crate::render::globe::NUMBERS]>,
+    /// Where that tile is on the flat map, like `TileShapes`.
+    pub(crate) flat: Option<([f64; 2], [f64; 4])>,
 }
 
 impl Picture {
     /// Whether a part may lie in an output of this size.
     pub(crate) fn shows(&self, (w, h): (usize, usize)) -> bool {
-        [w, h].into_iter().enumerate().all(|(k, size)| {
-            self.vertices.iter().any(|v| v[k] > 0.) && self.vertices.iter().any(|v| v[k] < size as f32)
-        })
+        self.globe.is_some()
+            || [w, h].into_iter().enumerate().all(|(k, size)| {
+                self.vertices.iter().any(|v| v[k] > 0.) && self.vertices.iter().any(|v| v[k] < size as f32)
+            })
     }
 }

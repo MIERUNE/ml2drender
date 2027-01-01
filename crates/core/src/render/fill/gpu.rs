@@ -3,6 +3,7 @@ use super::*;
 use crate::Error;
 use crate::render::{
     changes::ChangeLog,
+    globe::{Grid, POLE, cut_segment, cut_triangle},
     gpu::{Channel, HeldTile, Keys, Mesh, Outline, Repeat, Shapes, Shared, TileShapes, tile_shapes},
 };
 
@@ -30,10 +31,81 @@ pub(crate) struct Shaper {
     pub(super) earcut: Option<earcut::Earcut<f64>>,
     pub(super) holes: Vec<u32>,
     pub(super) scratch: Vec<u32>,
+    /// How the shape is cut for a globe.
+    grid: Grid,
+    cut: [Vec<[f64; 2]>; 4],
+    path: Vec<[f64; 2]>,
+    /// The index of the vertex at each place.
+    known: crate::HashMap<[u32; 2], u32>,
 }
 
 /// A vertex from which an edge of the outline leads to the next one.
 const EDGE: u32 = 1 << 31;
+
+impl FillBucket {
+    /// The polygon in cells of a grid, with a fan to the pole if the tile goes on to one.
+    fn add_cut(&self, polygon: &FillPolygon, slot: u32, base: u32, mesh: &mut Mesh, shaper: &mut Shaper) {
+        let Shaper { earcut, holes, scratch, grid, cut, path, known } = shaper;
+        let points = &self.points[polygon.points.clone()];
+        let rings = &self.ring_lens[polygon.ring_lens.clone()];
+        let first = mesh.vertices.len() / Self::STRIDE;
+        let bits = |p: [f64; 2]| p.map(|v| (v as f32).to_bits());
+        known.clear();
+        let shows = |p: [f64; 2]| {
+            (!grid.whole || (0. ..=EXTENT).contains(&p[0]))
+                && (!grid.north || p[1] >= 0.)
+                && (!grid.south || p[1] <= EXTENT)
+        };
+        let mut start = 0;
+        for &len in rings {
+            let ring = &points[start..start + len];
+            start += len;
+            path.clear();
+            for (i, &p) in ring.iter().enumerate() {
+                path.push(p);
+                let q = ring[(i + 1) % len];
+                if q != p {
+                    cut_segment(p, q, grid.cell(), path);
+                }
+            }
+            path.extend(ring.first());
+            for (i, &p) in path.iter().enumerate() {
+                let edge = path.get(i + 1).is_some_and(|&q| q != p && shows(p) && shows(q));
+                let [x, y] = bits(p);
+                known.entry([x, y]).or_insert((mesh.vertices.len() / Self::STRIDE - first) as u32 + base);
+                mesh.vertices.extend([x, y, slot | if edge { EDGE } else { 0 }]);
+            }
+        }
+        let mut storage = self.triangles.borrow_mut();
+        let triangles = polygon.ensure_triangles(points, rings, &mut storage, earcut, holes, scratch);
+        for t in triangles.as_chunks::<3>().0 {
+            cut_triangle(t.map(|i| points[i as usize]), *grid, cut, |part| {
+                let mut index = |p: [f64; 2]| {
+                    let at = bits(p);
+                    *known.entry(at).or_insert_with(|| {
+                        mesh.vertices.extend([at[0], at[1], slot]);
+                        (mesh.vertices.len() / Self::STRIDE - 1 - first) as u32 + base
+                    })
+                };
+                let a = index(part[0]);
+                let mut last = index(part[1]);
+                for &p in &part[2..] {
+                    let next = index(p);
+                    mesh.indices.extend([a, last, next]);
+                    last = next;
+                }
+                for (i, &p) in part.iter().enumerate() {
+                    let q = part[(i + 1) % part.len()];
+                    for (reaches, edge, pole) in [(grid.north, 0., POLE), (grid.south, EXTENT, -POLE)] {
+                        if reaches && p[1] == edge && q[1] == edge && p[0] != q[0] {
+                            mesh.indices.extend([index(p), index(q), index([p[0], pole])]);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
 
 impl Shapes for FillBucket {
     const KIND: &'static str = "fill";
@@ -54,8 +126,21 @@ impl Shapes for FillBucket {
         &self.edits.log
     }
 
-    fn add(&self, slot: usize, mut base: u32, mesh: &mut Mesh, Shaper { earcut, holes, scratch }: &mut Shaper) {
+    fn set_grid(shaper: &mut Shaper, grid: Grid) {
+        shaper.grid = grid;
+    }
+
+    fn add(&self, slot: usize, mut base: u32, mesh: &mut Mesh, shaper: &mut Shaper) {
         assert!((slot as u32) < EDGE >> 1, "too many fills in a tile");
+        if shaper.grid.cuts() {
+            for polygon in &self.polygons[self.groups[slot].1.clone()] {
+                let before = mesh.vertices.len();
+                self.add_cut(polygon, slot as u32, base, mesh, shaper);
+                base += ((mesh.vertices.len() - before) / Self::STRIDE) as u32;
+            }
+            return;
+        }
+        let Shaper { earcut, holes, scratch, .. } = shaper;
         let vertex = |p: [f64; 2], edge| {
             [(p[0] as f32).to_bits(), (p[1] as f32).to_bits(), slot as u32 | if edge { EDGE } else { 0 }]
         };

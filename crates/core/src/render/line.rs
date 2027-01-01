@@ -299,7 +299,7 @@ fn cached_lines(layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Rc<LineBu
     }
     drop(bucket);
     // Only buckets under this key are kept for edits.
-    let key = BucketKey::geometry(layer, ctx);
+    let key = BucketKey::in_tile(layer, ctx, &tf.tile);
     let bucket = tf.take_bucket::<LineBucket>(key)?.patched(layer, ctx, tf)?;
     Some(tf.return_bucket(key, bucket))
 }
@@ -464,7 +464,10 @@ impl LineBucket {
             let lines_start = b.line_starts.len();
             b.vertex_base = vertices_start;
             paths.load_with_loader(tf, index, None, &loader);
-            for line in paths.iter() {
+            #[cfg_attr(not(feature = "gpu-prototype"), allow(clippy::unused_enumerate_index))]
+            for (_k, line) in paths.iter().enumerate() {
+                #[cfg(feature = "gpu-prototype")]
+                (b.lead = paths.leads.get(_k).copied());
                 joints.add_line(&mut b, line, f.ty == GeomType::Polygon, overscaling);
             }
             if b.vertices.len() > vertices_start {

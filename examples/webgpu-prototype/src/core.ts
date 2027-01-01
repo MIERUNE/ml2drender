@@ -17,6 +17,8 @@ interface Exports extends MemoryExports {
     data: number, length: number, found: number): void;
   renderer_add_image(handle: number, name: number, nameLength: number, rgba: number, length: number, width: number, height: number,
     options: number, optionsLength: number): number;
+  renderer_gpu_pitch(handle: number, pitch: number): number;
+  renderer_gpu_hide_marks(handle: number, hide: number): void;
   renderer_gpu_frame_pitched(handle: number, pitch: number): number;
   renderer_gpu_terrain(handle: number, west: number, south: number, east: number, north: number,
     columns: number, rows: number, ptr: number, len: number): number;
@@ -91,7 +93,9 @@ export interface Terrain {
 }
 
 export class Core {
-  #pitch: number;
+  #pitch = 0;
+  /** Whether a frame of the CPU shows the same as one of the GPU. */
+  #same = true;
   #terrain = false;
   readonly #w: Exports;
   readonly #handle: number;
@@ -100,7 +104,7 @@ export class Core {
     if (!handle) throw new Error(text(out));
     this.#w = w;
     this.#handle = handle;
-    this.#pitch = view.pitch ?? 0;
+    this.#tilt(view);
     if (queries) w.renderer_enable_feature_queries(handle);
   }
   /** Provide the glyphs and images of labels. Call again when an edit brings new characters. */
@@ -143,8 +147,15 @@ export class Core {
   }
   setView(view: View) {
     this.#w.renderer_set_view(this.#handle, ...args(view));
-    this.#pitch = view.pitch ?? 0;
+    this.#tilt(view);
   }
+  /** A tilted globe needs other tiles, so this comes before `provide`. */
+  #tilt({ pitch = 0 }: View) {
+    this.#pitch = pitch;
+    this.#same = !!this.#w.renderer_gpu_pitch(this.#handle, pitch);
+  }
+  /** Let buildings hide the circles and labels behind them. In GL JS, and by default, layers above show all of them. */
+  hideMarksBehindBuildings(hide: boolean) { this.#w.renderer_gpu_hide_marks(this.#handle, +hide); }
   setTerrain(grid?: Terrain) {
     const { bounds, columns, rows, elevations } = grid ?? {
       bounds: [0, 0, 0, 0] as const, columns: 0, rows: 0, elevations: new Float32Array(),
@@ -188,7 +199,7 @@ export class Core {
   }
   /** Straight-alpha RGBA from the CPU renderer. */
   render(): Frame {
-    if (this.#pitch !== 0 || this.#terrain) throw new Error('The CPU view cannot represent pitch or terrain');
+    if (!this.#same || this.#terrain) throw new Error('The CPU view cannot represent terrain');
     return this.#frame(this.#w.renderer_render(this.#handle, 0));
   }
   #frame(ok: number, read = output): Frame {

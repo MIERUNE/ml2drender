@@ -599,6 +599,12 @@ pub struct Renderer {
     defer_hits: bool,
     #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
+    /// The pitch of a globe in degrees.
+    #[cfg(feature = "gpu-prototype")]
+    gpu_pitch: f64,
+    /// Whether frames are for a GPU, which can show terrain.
+    #[cfg(feature = "gpu-prototype")]
+    gpu_view: bool,
     hit_inputs: Vec<query::deferred::Inputs>,
     /// Whether the camera changed since the last frame.
     camera_moved: bool,
@@ -805,6 +811,10 @@ impl Renderer {
             feature_index: None,
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
+            #[cfg(feature = "gpu-prototype")]
+            gpu_pitch: 0.,
+            #[cfg(feature = "gpu-prototype")]
+            gpu_view: false,
             defer_hits: false,
             hit_inputs: Vec::new(),
             camera_moved: false,
@@ -1025,12 +1035,46 @@ impl Renderer {
         }
     }
 
+    /// The pitch in degrees at which a globe shows. Only the WebGPU prototype has one.
+    fn tilt(&self) -> f64 {
+        #[cfg(feature = "gpu-prototype")]
+        return self.gpu_pitch;
+        #[cfg(not(feature = "gpu-prototype"))]
+        0.
+    }
+
+    /// Whether the view is that of a tilted flat map without terrain. That is a globe before it bends.
+    #[cfg(feature = "gpu-prototype")]
+    fn tilts_flat_map(&self, view: &View) -> bool {
+        let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
+        self.gpu_pitch != 0.
+            && self.style.globeness_with_state(zoom, self.global_state.as_ref()) == 0.
+            && !view.tiled
+            && !self.style.is_identity_with_state(zoom, self.global_state.as_ref())
+            && !self.lifts_ground()
+    }
+
+    #[cfg(not(feature = "gpu-prototype"))]
+    fn tilts_flat_map(&self, _: &View) -> bool {
+        false
+    }
+
     fn apply_style_projection(&mut self, view: View) {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
         let globeness = self.style.globeness_with_state(zoom, self.global_state.as_ref());
-        if globeness > 0.0 && view.width > 0 && view.height > 0 {
+        if (globeness > 0.0 || self.tilts_flat_map(&view)) && view.width > 0 && view.height > 0 {
+            let mut view = view;
+            if globeness == 0. {
+                // The center stays as far from the poles as without a pitch.
+                let t = Transform::new(view.center, zoom, 0., view.width.into(), view.height.into(), 1.);
+                if (tile::mercator_y(view.center[1]) * t.world_size - t.center[1]).abs() > 1e-6 {
+                    view.center[1] = tile::mercator_lat(t.center[1] / t.world_size);
+                }
+            }
             let clamped = View { zoom, ..view };
-            let (warp, mercator) = reproject::Warp::new_globe(&clamped, globeness);
+            let (warp, mercator) = reproject::Warp::new_tilted_globe(&clamped, globeness, self.tilt());
+            #[cfg(feature = "gpu-prototype")]
+            let mercator = self.over_relief(&clamped, &warp, mercator);
             self.view = mercator.unwrap_or(clamped);
             self.replace_projection(Some(ActiveProjection::Globe { view, warp: Rc::new(warp) }));
         } else {
@@ -1065,6 +1109,10 @@ impl Renderer {
             }
         };
         self.transform.set_margin(v.margin);
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(reach) = self.ground_reach() {
+            self.transform.set_reach(Some(reach));
+        }
     }
 
     #[cfg(feature = "scene-capture")]
@@ -1604,12 +1652,15 @@ impl Renderer {
             return BTreeSet::from([id.as_str()]);
         }
         let eval_ctx = self.eval_context(self.transform.zoom);
-        self.style
+        let used = self
+            .style
             .layers
             .iter()
             .filter(|l| self.draws_layer(l) && !l.is_hidden(&eval_ctx))
-            .filter_map(|l| l.source())
-            .collect()
+            .filter_map(|l| l.source());
+        #[cfg(feature = "gpu-prototype")]
+        let used = used.chain(self.terrain_source().map(|(id, _)| id));
+        used.collect()
     }
 
     /// Freeze a loaded GeoJSON source's tile IDs for GL JS render tests.
@@ -1867,6 +1918,9 @@ impl Renderer {
         now_ms: Option<f64>,
         interrupt: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<(FrameOutput, bool)>, Error> {
+        // The CPU draws no terrain, and so no more than the view from above.
+        #[cfg(feature = "gpu-prototype")]
+        self.forget_reach();
         if self.tiled() {
             return self.render_output(oldest).map(|rgba| Some((rgba, false)));
         }

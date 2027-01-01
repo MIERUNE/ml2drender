@@ -5,7 +5,7 @@ use crate::render::gpu::picture::{Picture, Pixels};
 
 impl HillshadeParams {
     /// In the order that the shader reads.
-    pub(in crate::render::dem) fn numbers(&self) -> Vec<f32> {
+    pub(in crate::render::dem) fn numbers(&self, zoom: Option<u8>) -> Vec<f32> {
         let mut out = vec![
             f32::from(self.method),
             self.exaggeration,
@@ -18,6 +18,7 @@ impl HillshadeParams {
         for ((light, shadow), highlight) in self.lights.iter().zip(&self.shadows).zip(&self.highlights) {
             out.extend([light, shadow, highlight].into_iter().flatten());
         }
+        out.push(zoom.map_or(-1., f32::from));
         out
     }
 

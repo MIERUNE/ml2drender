@@ -228,7 +228,7 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
     let mut clipped: Vec<([f64; 2], [f32; 2])> = Vec::new();
     let mut gx_buf: Vec<f32> = Vec::new();
     for tf in tiles {
-        let repeated = globe_warp.is_some() && !seen_tiles.insert(tf.tile.canonical);
+        let repeated = globe_warp.is_some_and(|w| w.globeness() >= 0.9999) && !seen_tiles.insert(tf.tile.canonical);
         let features = ctx.bucket_features(layer, tf, None);
         if features.is_empty() {
             continue;
@@ -271,6 +271,10 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
                     // clipped in clip space against the globe horizon plane (`clip_d >= 0`).
                     let wp = to_world(p);
                     let m = [wp[0] / t.world_size, wp[1] / t.world_size];
+                    // In a transition the flat part differs between copies of the world.
+                    if warp.globeness() < 0.9999 && warp.central_x().is_some_and(|c| (m[0] - c).abs() > 0.5) {
+                        continue;
+                    }
                     let angle_scale = (radius * s) as f64 / warp.globe_radius_px().max(1e-6);
                     const EXTRUDES: [f64; 4] = [-1.0, -3.0 / 7.0, 3.0 / 7.0, 1.0];
                     const N: usize = 3;

@@ -131,6 +131,8 @@ pub struct Style {
     /// Compiled root `light` section, if declared in the style.
     #[cfg(feature = "cpu-extrusion")]
     pub(crate) light: Option<Rc<ex::style::RootProperties<ex::style::Light>>>,
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) terrain: Option<Rc<ex::style::RootProperties<ex::style::Terrain>>>,
     pub(crate) atmosphere: Option<Rc<crate::render::atmosphere::Atmosphere>>,
     /// Global state keys read by `projection.type`.
     pub projection_state_keys: std::collections::BTreeSet<String>,
@@ -208,6 +210,8 @@ impl Style {
             #[cfg(feature = "cpu-extrusion")]
             light,
             projection_state_keys,
+            #[cfg(feature = "gpu-prototype")]
+            terrain: parts.terrain.map(Rc::new),
             atmosphere,
             editor,
             transition,

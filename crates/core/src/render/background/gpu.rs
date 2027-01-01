@@ -6,12 +6,18 @@ use crate::render::{EXTENT, RenderTile, pattern};
 pub(crate) struct Sheeted {
     pub(crate) turn: [f64; 2],
     pub(crate) to_screen: [f64; 4],
+    pub(crate) globe: Option<[f32; crate::render::globe::NUMBERS]>,
     /// `Channel::Image` with the numbers of `TilePattern`, or a color.
     pub(crate) fill: Result<(crate::render::gpu::Shade, [f32; 4], f64), [f32; 4]>,
 }
 
 /// A background that is not one color everywhere.
-pub(crate) fn prepare(layer: &Layer, ctx: &Ctx, shared: &crate::render::gpu::Shared) -> Vec<Sheeted> {
+pub(crate) fn prepare(
+    layer: &Layer,
+    ctx: &Ctx,
+    view: &crate::tile::Transform,
+    shared: &crate::render::gpu::Shared,
+) -> Vec<Sheeted> {
     let t = ctx.transform;
     let opacity = opacity(layer, ctx);
     if has_pattern(layer) {
@@ -20,15 +26,23 @@ pub(crate) fn prepare(layer: &Layer, ctx: &Ctx, shared: &crate::render::gpu::Sha
         if image[1] == 0. {
             return Vec::new();
         }
-        let z = t.zoom.floor().max(0.) as u8;
-        let part = |(x, y, wrap): (i32, i32, i32)| {
+        // On a globe, larger tiles would end on this side of it, where the pattern does not go on.
+        let z = t.zoom.floor().max(if ctx.globe.is_some() { 2. } else { 0. }) as u8;
+        let tile = |(x, y, wrap): (i32, i32, i32)| {
             let canonical = crate::tile::TileId { z, x: x as u32, y: y as u32 };
-            let tile = RenderTile { overscaled_z: z, wrap, canonical };
+            RenderTile { overscaled_z: z, wrap, canonical }
+        };
+        let mut tiles = view.covering_tiles(z as i32).into_iter().map(tile).collect();
+        if let Some(globe) = ctx.globe {
+            globe.once(&mut tiles);
+        }
+        let part = |tile: RenderTile| {
             let pattern = pattern::TilePattern::new(ctx, &tile);
             let (turn, to_screen) = crate::render::gpu::placement(ctx, &tile, [0.; 2]);
-            Sheeted { turn, to_screen, fill: Ok((image, pattern.corner(), pattern.tile_ratio)) }
+            let globe = ctx.globe.map(|globe| globe.numbers(&tile, [0.; 2]));
+            Sheeted { turn, to_screen, globe, fill: Ok((image, pattern.corner(), pattern.tile_ratio)) }
         };
-        return t.covering_tiles(z as i32).into_iter().map(part).collect();
+        return tiles.into_iter().map(part).collect();
     }
     // The world has an end in the north and in the south only.
     let color = solid(layer, ctx, opacity);
@@ -43,7 +57,7 @@ pub(crate) fn prepare(layer: &Layer, ctx: &Ctx, shared: &crate::render::gpu::Sha
     let world = |i: i64| {
         let at = i as f64 * length;
         let to_screen = [length / EXTENT, length / EXTENT, a[0] + at * turn[0], a[1] + at * turn[1]];
-        Sheeted { turn, to_screen, fill: Err(color) }
+        Sheeted { turn, to_screen, globe: None, fill: Err(color) }
     };
     (first..=last).map(world).collect()
 }

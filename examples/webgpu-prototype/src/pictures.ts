@@ -3,17 +3,20 @@
 
 const PI = 'const PI = 3.14159265358979;';
 
-/** Triangles in output pixels with one texture. `view` is the common prefix, which this extends. */
-const picture = (view: string) => `${view}
+/** Triangles in output pixels or in units of a tile, or a whole tile on a globe, with one texture. `view` is the common prefix, which this extends. */
+const picture = (view: string, globe: boolean) => `${view}
 ${PI}
 @group(1) @binding(0) var<storage, read> numbers: array<f32>;
 @group(1) @binding(1) var image: texture_2d<f32>;
 @group(1) @binding(3) var nearestSampler: sampler;
 @group(1) @binding(4) var linearSampler: sampler;
-struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linear) uvq: vec3f }
-@vertex fn vertex(@location(0) p: vec2f, @location(1) uvq: vec3f) -> Out {
-  return Out(vec4f(p * view.scale + view.shift, 0, 1), uvq);
-}
+struct Out { @builtin(position) position: vec4f, @location(0) uvq: vec3f }
+${globe ? `@vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
+  let p = cellCorner(i);
+  return Out(project(p), vec3f(clamp(p / 8192, vec2f(0), vec2f(1)), 1));
+}` : `@vertex fn vertex(@location(0) p: vec2f, @location(1) uvq: vec3f) -> Out {
+  return Out(project(p), uvq);
+}`}
 fn sampled(uv: vec2f) -> vec4f {
   if (view.dash.x != 0) { return textureSampleLevel(image, nearestSampler, uv, 0.0); }
   return textureSampleLevel(image, linearSampler, uv, 0.0);
@@ -21,7 +24,7 @@ fn sampled(uv: vec2f) -> vec4f {
 fn color4(i: u32) -> vec4f { return vec4f(numbers[i], numbers[i + 1], numbers[i + 2], numbers[i + 3]); }
 `;
 
-export const raster = (view: string) => `${picture(view)}
+export const raster = (view: string, globe = false) => `${picture(view, globe)}
 /** What shows below a tile that is new: \`view.offset\` has the scale and the corner of its part, and how much of the tile shows. */
 @group(1) @binding(2) var parent: texture_2d<f32>;
 fn bilinear(tex: texture_2d<f32>, uv: vec2f) -> vec4f {
@@ -57,7 +60,7 @@ fn belowAt(uv: vec2f) -> vec4f {
   return vec4f((numbers[1] + numbers[2] * rgb) * alpha, alpha);
 }`;
 
-export const hillshade = (view: string) => `${picture(view)}
+export const hillshade = (view: string, globe = false) => `${picture(view, globe)}
 struct Light { ray: vec4f, shadow: vec4f, highlight: vec4f }
 fn light(i: u32) -> Light {
   let at = 10 + i * 12;
@@ -68,6 +71,10 @@ fn aspect(d: vec2f) -> f32 {
   return PI / 2 * select(-1.0, 1.0, d.y > 0);
 }
 fn wrap(x: f32) -> f32 { return x - 2 * floor(x / 2); }
+/** How much steeper the slopes in a texture are than the ground, as a power of two: more at low zooms. */
+fn gain(zoom: f32) -> f32 {
+  return min(zoom - 15, 0) * select(select(0.3, 0.35, zoom < 4.5), 0.4, zoom < 2);
+}
 /** The cosine of the angle between the light and the ground. */
 fn facing(d: vec2f, ray: vec4f) -> f32 {
   return clamp((ray.x - (d.y * ray.z * ray.y - d.x * ray.w * ray.y)) / sqrt(1 + dot(d, d)), 0, 1);
@@ -82,7 +89,11 @@ fn lit(shade: f32, l: Light) -> vec4f {
   let size = vec2f(textureDimensions(image));
   var slope = (sampled((in.uvq.xy * (size - 2) + 1) / size).xy - 128.0 / 255) * 8;
   // How long a Mercator unit is on the ground.
-  if (view.dash.z > 0) { slope *= cosh(PI * (1 - 2 * (view.dash.y + in.uvq.y * view.dash.z))); }
+  if (view.dash.z > 0) {
+    slope *= cosh(PI * (1 - 2 * (view.dash.y + in.uvq.y * view.dash.z)));
+    let middle = numbers[10 + 12 * u32(numbers[5])];
+    if (middle >= 0) { slope *= exp2(gain(round(-log2(view.dash.z))) - gain(middle)); }
+  }
   let strength = numbers[1];
   let azimuth = numbers[2];
   let first = light(0);
@@ -119,7 +130,7 @@ fn lit(shade: f32, l: Light) -> vec4f {
   }
 }`;
 
-export const relief = (view: string) => `${picture(view)}
+export const relief = (view: string, globe = false) => `${picture(view, globe)}
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   if (foreign(in.position)) { discard; }
   // The texture has two texels more on each side than the tile.
@@ -144,16 +155,20 @@ export const relief = (view: string) => `${picture(view)}
 
 /** Adds the kernels of points in a target of a quarter of the size. */
 export const kernel = (view: string) => `${view}
-struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(linear) p: vec2f, @location(1) @interpolate(flat) peak: f32 }
+struct Out { @builtin(position) position: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) peak: f32 }
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) center: vec2f, @location(1) flags: u32) -> Out {
   let kernel = colors[pick0(flags & 0x3fffffff)];
   let peak = kernel.x * view.dash.x * 0.3989423;
   const ZERO = 1.0 / 255 / 16;
   if (flags >> 31 == 0 || !(peak > ZERO)) { return Out(vec4f(0, 0, 0, 1), vec2f(), 0); }
-  let corner = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1;
+  let round = view.globe[6].w != 0;
+  let corner = select(vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1, squareCorner(i), round);
   // Up to where the kernel falls to ZERO.
   let p = corner * sqrt(-2 * log(ZERO / peak)) / 3;
-  return Out(vec4f(place(center) + turned(p * kernel.y) * view.pixel, 0, 1), p, peak);
+  // Of a tile across the end of a flat map, each copy has the points on its side.
+  if (round && moved(center, vec2f(0)).z < -1e5) { return Out(vec4f(0, 0, 0, 1), vec2f(), 0); }
+  if (round) { return Out(aside(center, p * kernel.y), p, peak); }
+  return Out(moved(center, p * kernel.y), p, peak);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f { return vec4f(in.peak * exp(-4.5 * dot(in.p, in.p)), 0, 0, 0); }`;
 
@@ -167,10 +182,12 @@ struct Span {
 }
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) frame: vec4f, @location(1) data: vec4f) -> Span {
   let corner = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1;
-  let p = corner * (data.xy + 4 * data.z);
-  let shifted = vec4f(frame.xy + view.dash.xy, frame.zw);
+  // A picture of the distant ground is smaller than the view.
+  let size = vec4f(data.xyz / view.smaller, data.w);
+  let p = corner * (size.xy + 4 * size.z);
+  let shifted = vec4f((frame.xy + view.dash.xy) / view.smaller, frame.zw);
   let screen = shifted.xy + p.x * frame.zw + p.y * vec2f(-frame.w, frame.z);
-  return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, data);
+  return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, size);
 }
 fn cdf(x: f32) -> f32 {
   let t = 1 / (1 + 0.2316419 * abs(x));
@@ -198,6 +215,7 @@ export const heatmap = (view: string) => `${view}
 @group(1) @binding(1) var density: texture_2d<f32>;
 @group(1) @binding(4) var linearSampler: sampler;
 @vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  if (view.globe[6].w != 0 && view.along == 0) { return project(cellCorner(i)); }
   return vec4f(vec2f(vec2u(i & 1u, i >> 1u)) * 4.0 - 1.0, 0, 1);
 }
 fn ramp(i: i32) -> vec4f {
@@ -205,6 +223,7 @@ fn ramp(i: i32) -> vec4f {
   return vec4f(numbers[at], numbers[at + 1], numbers[at + 2], numbers[at + 3]);
 }
 @fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  if (view.along > 0 && !onSphere(position.xy)) { discard; }
   let d = textureSampleLevel(density, linearSampler, position.xy / view.size, 0.0).r;
   let t = min(d, 2) * 256 - 0.5;
   return mix(ramp(i32(floor(t))), ramp(i32(floor(t)) + 1), fract(t)) * numbers[0];

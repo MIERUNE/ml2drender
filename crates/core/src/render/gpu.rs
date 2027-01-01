@@ -6,6 +6,7 @@
 pub(crate) mod picture;
 
 use super::changes::{ChangeLog, Changes, Revision};
+use super::globe::{Grid, NUMBERS};
 use super::*;
 use crate::Error;
 use crate::expression::{
@@ -313,6 +314,8 @@ pub(crate) trait Shapes {
     fn slots(&self) -> usize;
     fn feature(&self, slot: usize) -> &BucketFeature;
     fn log(&self) -> &ChangeLog<usize>;
+    /// How to cut the triangles that follow, for shapes that are not cut before.
+    fn set_grid(_: &mut Self::Scratch, _: Grid) {}
     /// Append the triangles of `slot`, whose first vertex gets the index `base`.
     fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, scratch: &mut Self::Scratch);
 }
@@ -404,6 +407,7 @@ impl Layout {
 #[derive(Clone)]
 pub(crate) struct HeldTile {
     pub(crate) kind: &'static str,
+    pub(crate) grid: Grid,
     pub(crate) revision: Revision,
     pub(crate) layout: Layout,
     /// Of each slot's geometry, to recognize it in a bucket that was built again.
@@ -509,6 +513,9 @@ pub(crate) enum Repeat {
 
 pub(crate) struct TileShapes {
     pub(crate) kind: &'static str,
+    /// How the tile is cut for a globe, and what the shader needs to put it there.
+    pub(crate) grid: Grid,
+    pub(crate) globe: Option<[f32; NUMBERS]>,
     pub(crate) stride: usize,
     pub(crate) indexed: bool,
     pub(crate) editable: bool,
@@ -527,6 +534,8 @@ pub(crate) struct TileShapes {
     pub(crate) repeat: Option<Repeat>,
     /// For the kind `kernel`.
     pub(crate) intensity: Option<f32>,
+    /// On a globe, whether circles lie on the ground, and whether they shrink with the distance.
+    pub(crate) on_ground: Option<[bool; 2]>,
     /// The features of the source layer whose hits changed. `None` if any may have.
     pub(crate) features: Option<Vec<usize>>,
 }
@@ -908,10 +917,17 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let mut scratch = S::Scratch::default();
     let mut out = Vec::new();
     for tf in tiles {
+        let grid = ctx.globe.map_or(Grid { cells: 1, ..Grid::default() }, |globe| globe.grid(&tf.tile));
+        S::set_grid(&mut scratch, grid);
         let rectangle = if S::CLIPPED { tf.mask.rectangle_clip(clip) } else { Some(clip) };
-        let owned = rectangle.is_none();
-        let clip = rectangle.unwrap_or_else(|| tf.mask.bounding_clip(clip));
-        if owned && !tf.mask.has_pixel_inside(clip) {
+        // Masks are those of the flat map.
+        let owned = rectangle.is_none() || ctx.globe.is_some();
+        let clip = match rectangle {
+            _ if ctx.globe.is_some() => clip,
+            Some(clip) => clip,
+            None => tf.mask.bounding_clip(clip),
+        };
+        if owned && ctx.globe.is_none() && !tf.mask.has_pixel_inside(clip) {
             continue;
         }
         if clip[0] >= clip[2] || clip[1] >= clip[3] {
@@ -929,6 +945,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         let count = shapes.slots();
         let comparable = held.filter(|h| {
             h.kind == S::KIND
+                && h.grid == grid
                 && h.hashes.len() == count
                 && h.channels.len() == channels.len()
                 && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.color == ch.is_color())
@@ -956,9 +973,12 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             }
             shades.push((inputs, new, painter.channel.is_color()));
         }
-        let (turn, to_screen) = placement(ctx, &tf.tile, ctx.translate(layer, S::LAYER, &tf.tile));
+        let shift = ctx.translate(layer, S::LAYER, &tf.tile);
+        let (turn, to_screen) = placement(ctx, &tf.tile, shift);
         out.push(TileShapes {
             kind: S::KIND,
+            grid,
+            globe: ctx.globe.map(|globe| globe.numbers(&tf.tile, shift)),
             stride: S::STRIDE,
             indexed: S::INDEXED,
             editable,
@@ -973,6 +993,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             outline: Outline::None,
             repeat: None,
             intensity: None,
+            on_ground: None,
             features: hits.map(|slots| slots.iter().map(|&slot| shapes.feature(slot).index).collect()),
         });
     }

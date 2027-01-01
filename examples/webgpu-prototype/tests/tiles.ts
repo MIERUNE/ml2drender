@@ -15,12 +15,22 @@ const photo = (z: number, x: number, y: number) => pixels((px, py) => {
   return [stripe * 90 + 60 + (x % 2) * 80, Math.round(py / 2) + (y % 2) * 60, Math.round(px / 2) + (z % 3) * 40, alpha];
 });
 
+/** The height of the hills in meters at a place in Mercator, whose world is one wide. */
+export const hillAt = (x: number, y: number) => {
+  const [u, v] = [x * 4096 * 6, y * 4096 * 6];
+  return 400 + 300 * Math.sin(u) * Math.cos(v) + 80 * Math.sin(u * 3 + v);
+};
 /** Hills in the encoding "mapbox", which continue in the next tile. */
 const hills = (z: number, x: number, y: number) => pixels((px, py) => {
-  const at = (v: number, tile: number) => (tile + (v + 0.5) / SIDE) / 2 ** z * 4096 * 6;
-  const height = 400 + 300 * Math.sin(at(px, x)) * Math.cos(at(py, y)) + 80 * Math.sin(at(px, x) * 3 + at(py, y));
+  const height = hillAt((x + (px + 0.5) / SIDE) / 2 ** z, (y + (py + 0.5) / SIDE) / 2 ** z);
   const code = Math.round((height + 10000) * 10);
   return [code >> 16, code >> 8 & 255, code & 255, 255];
+});
+
+/** The hills in colors, which also continue in the next tile and look the same at each zoom. */
+const ground = (z: number, x: number, y: number) => pixels((px, py) => {
+  const height = hillAt((x + (px + 0.5) / SIDE) / 2 ** z, (y + (py + 0.5) / SIDE) / 2 ** z);
+  return [height / 4, 220 - height / 5, 90, 255];
 });
 
 const varint = (v: number): number[] => v > 127 ? [v % 128 | 128, ...varint(Math.floor(v / 128))] : [v];
@@ -46,6 +56,9 @@ const squares = (z: number, x: number, y: number) => {
     const [left, top] = [i * 1024 + 101, j * 1024 + 61];
     // A buffer of 256 units.
     const box = [left, top, left + 1100, top + 900].map(v => Math.max(-256, Math.min(4352, v)));
+    // Where the world ends, the first squares begin at the edge, and none is outside.
+    if (y === 0) box[1] = j === 0 ? 0 : Math.max(box[1]!, 0);
+    if (y === 2 ** z - 1) box[3] = Math.min(box[3]!, 4096);
     const [x0, y0, x1, y1] = box as [number, number, number, number];
     if (x0 < x1 && y0 < y1) list.push(feature(1000 * (z % 2) + (x % 2) * 100 + (y % 2) * 50 + (i + 1) * 6 + j + 2, [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]));
   }
@@ -58,5 +71,5 @@ export const answer = (missing: (z: number, x: number, y: number) => boolean) =>
   const [kind, ...tile] = url.split('/').slice(-4);
   const [z, x, y] = tile.map(Number) as [number, number, number];
   if (missing(z, x, y)) return null;
-  return { photo, hills, squares }[kind as 'photo' | 'hills' | 'squares'](z, x, y);
+  return { photo, hills, ground, squares }[kind as 'photo' | 'hills' | 'ground' | 'squares'](z, x, y);
 };

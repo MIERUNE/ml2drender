@@ -20,13 +20,7 @@ pub(crate) fn draw(
     let clip = target.clip;
     #[cfg(feature = "scene-capture")]
     let capturing = scene.is_some();
-    let globe_warp = ctx.transform.warp().filter(|w| w.is_globe());
-    let pitch_with_map = globe_warp.is_some()
-        && ctx.paint(layer, crate::expression::style::Paint::CirclePitchAlignment, None, &dummy_tile()).as_str()
-            == Some("map");
-    let scale_with_map = globe_warp.is_some()
-        && ctx.paint(layer, crate::expression::style::Paint::CirclePitchScale, None, &dummy_tile()).as_str()
-            != Some("viewport");
+    let globe = OnGlobe::new(layer, ctx);
     let draw_feature = |tf: &TileFeatures,
                         to_world: &dyn Fn([f64; 2]) -> [f64; 2],
                         tr: [f64; 2],
@@ -74,26 +68,9 @@ pub(crate) fn draw(
                 (c.iter().any(|&x| x >= 0.5 / 255.0)).then_some(c)
             };
             let mut shade = |e: &[f32; 2]| shade_at(e[0] * e[0] + e[1] * e[1]);
-            if let Some(warp) = globe_warp
-                && pitch_with_map
-            {
-                // `circle-pitch-alignment: map` on a globe: subdivide `[-1, 1]^2` onto the
-                // sphere's surface tangent frame (`granularitySettingsGlobe.circle = 3`).
-                let m = [shifted[0] / ctx.transform.world_size, shifted[1] / ctx.transform.world_size];
-                let persp = warp.globe_perspective_scale(m);
-                let mut angle_scale = (radius + stroke_width) as f64 / warp.globe_radius_px().max(1e-6);
-                if !scale_with_map {
-                    angle_scale /= persp;
-                }
-                const N: usize = CIRCLE_STEPS;
-                let mut grid = [[None; N + 1]; N + 1];
-                for gy in 0..=N {
-                    let ey = -1.0 + 2.0 * gy as f64 / N as f64;
-                    for gx in 0..=N {
-                        let ex = -1.0 + 2.0 * gx as f64 / N as f64;
-                        grid[gy][gx] = warp.globe_rotate_to_screen(m, ex * angle_scale, ey * angle_scale);
-                    }
-                }
+            // Subdivided like the circles of GL JS (`granularitySettingsGlobe.circle = 3`).
+            let grid = globe.as_ref().and_then(|globe| globe.grid(shifted, f64::from(radius + stroke_width)));
+            if let Some(grid) = grid {
                 for (p, uv) in circle_triangles(&grid) {
                     raster::triangle(target, None, p, uv, &mut shade);
                 }
@@ -102,13 +79,7 @@ pub(crate) fn draw(
                 }
                 continue;
             }
-            let size = match globe_warp {
-                Some(warp) if scale_with_map => {
-                    let m = [shifted[0] / ctx.transform.world_size, shifted[1] / ctx.transform.world_size];
-                    base_size * warp.globe_perspective_scale(m)
-                }
-                _ => base_size,
-            };
+            let size = globe.as_ref().map_or(base_size, |globe| globe.size(shifted, base_size));
             if let Some(index) = &mut index {
                 index.circle(Hit::flat(c, size));
             }

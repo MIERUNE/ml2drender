@@ -3,6 +3,7 @@
 use super::{Bounds, BucketFeature, Error, FeatureIndex, LayerIndex, Record, TileFeatures, tile::overlaps};
 use crate::gpu::{
     Surface,
+    bent::Bent,
     camera::{Drape, GridView, HeightField, Tilt},
 };
 use crate::hash::HashMap;
@@ -128,8 +129,11 @@ fn triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = Triangle> {
 }
 
 pub(super) enum Terrain {
-    Grid(Arc<HeightField>, Box<GridView>),
+    /// The near one and that of the distance.
+    Grids(Vec<(Arc<HeightField>, GridView)>),
     Projected(Vec<Triangle>),
+    /// On a globe.
+    Bent(Arc<Bent>),
 }
 
 impl FeatureIndex {
@@ -140,14 +144,33 @@ impl FeatureIndex {
         self.terrain = Some(Terrain::Projected(triangles));
     }
 
-    pub(crate) fn grid_terrain(&mut self, grid: Arc<HeightField>, view: GridView, drape: Option<Drape>) {
+    pub(crate) fn grid_terrain(&mut self, grids: Vec<(Arc<HeightField>, GridView)>, drape: Option<Drape>) {
         self.drape = drape;
-        self.terrain = Some(Terrain::Grid(grid, Box::new(view)));
+        self.terrain = Some(Terrain::Grids(grids));
+    }
+
+    pub(crate) fn bent_terrain(&mut self, ground: Arc<Bent>, drape: Drape) {
+        self.drape = Some(drape);
+        self.terrain = Some(Terrain::Bent(ground));
+    }
+
+    /// The depth of the ground at a pixel of a view of some size, and the pixel of the picture of the ground there.
+    pub(super) fn ground_at(&self, bounds: Bounds, center: [f64; 2]) -> (Option<f64>, Option<[f64; 2]>) {
+        let at = [bounds[0], bounds[1]];
+        if let Some(Terrain::Bent(ground)) = &self.terrain {
+            let found = ground.pick(at);
+            return (found.map(|(_, w)| ground.depth(w)), found.map(|(m, _)| ground.in_picture(m)));
+        }
+        let depth = self.terrain_depth(bounds);
+        (depth, self.drape.and_then(|d| d.map_point(center, at, depth?)))
     }
 
     pub(crate) fn terrain_depth(&self, bounds: Bounds) -> Option<f64> {
         match self.terrain.as_ref()? {
-            Terrain::Grid(grid, view) => view.depth(grid, [bounds[0], bounds[1]]),
+            Terrain::Bent(ground) => ground.pick([bounds[0], bounds[1]]).map(|(_, w)| ground.depth(w)),
+            Terrain::Grids(grids) => {
+                grids.iter().filter_map(|(grid, view)| view.depth(grid, [bounds[0], bounds[1]])).min_by(f64::total_cmp)
+            }
             Terrain::Projected(tris) => {
                 tris.iter().filter_map(|&tri| depth(tri, bounds[0], bounds[1])).min_by(f64::total_cmp)
             }
@@ -169,6 +192,33 @@ impl FeatureIndex {
         }
         Some((layer, record))
     }
+    /// Note where the circle or the label stands that was added last.
+    pub(super) fn stand(&mut self, [x, y]: [f64; 2]) {
+        if self.hides_marks {
+            let at = [x as f32, y as f32, self.scale_there as f32];
+            self.active().stands.push(at);
+        }
+    }
+
+    /// `behindBuilding` in executor.ts. The far side of a building has to be in front, so that it does not hide what
+    /// stands in it.
+    pub(super) fn is_behind_building(&self, [x, y, scale]: [f32; 3]) -> bool {
+        let [x, y] = [x, y].map(|v| f64::from(v).floor() + 0.5);
+        let [r, b] = [0, 1].map(|k| self.clip[k + 2] - 2. * self.ground_margin[k]);
+        if !(x >= 0. && y >= 0. && x < r && y < b) {
+            return false;
+        }
+        let there = 1. - NEAR * BEHIND * f64::from(scale);
+        self.layers.iter().filter(|l| l.info.kind == "fill-extrusion").any(|layer| {
+            layer.buildings.iter().any(|placement| {
+                placement.any_candidate([x, y, x, y], |id| {
+                    let mut far = placement.triangles(id).filter(|&tri| is_far_side(tri));
+                    far.any(|tri| depth(tri, x, y).is_some_and(|z| z < there))
+                })
+            })
+        })
+    }
+
     pub(crate) fn buildings(&mut self, surface: &Surface, tile: &Arc<BuildingTile>, tilt: Option<Tilt>) {
         // A tile can be visible with all its buildings outside the viewport.
         // Preserve empty layers without retaining the entire tile in that frame.
@@ -177,6 +227,16 @@ impl FeatureIndex {
             self.active().buildings.push(placement);
         }
     }
+}
+
+/// The near plane as a part of the distance of the middle of the view.
+const NEAR: f64 = 0.01;
+/// By how much a mark has to be farther away than a wall.
+const BEHIND: f64 = 1.002;
+
+/// Whether the outside of a surface faces away from the camera.
+fn is_far_side([a, b, c]: Triangle) -> bool {
+    (b[0] - a[0]) * (c[1] - a[1]) < (b[1] - a[1]) * (c[0] - a[0])
 }
 
 impl Placement {

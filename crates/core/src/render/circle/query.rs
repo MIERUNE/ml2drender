@@ -23,6 +23,7 @@ pub(in crate::render) fn query(
             let sw = num(&ctx.eval(layer.paint(Paint::CircleStrokeWidth), None, &dummy, ctx.transform.zoom)) as f32;
             (r, sw)
         });
+    let globe = OnGlobe::new(layer, ctx);
     let const_pad = const_size.and_then(|(r, sw)| pad_px(r as f64, sw as f64, dpr));
     let index_feature =
         |tf: &TileFeatures, to_world: &dyn Fn([f64; 2]) -> [f64; 2], tr: [f64; 2], f: &BucketFeature, size: f64| {
@@ -31,11 +32,19 @@ pub(in crate::render) fn query(
                 let Some(c) = ctx.transform.on_map(w) else {
                     continue;
                 };
-                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]]) };
-                if !c[0].is_finite() {
+                let shifted = [w[0] + tr[0], w[1] + tr[1]];
+                let c = if tr == [0.0; 2] { c } else { ctx.transform.world_to_screen(shifted) };
+                if !c[0].is_finite() || globe.as_ref().is_some_and(|globe| globe.hides(shifted)) {
                     continue;
                 }
-                index.circle(Hit::flat(c, size));
+                #[cfg(feature = "gpu-prototype")]
+                if index.hides_marks {
+                    index.scale_there = ctx.scale_at(shifted);
+                }
+                index.circle(match &globe {
+                    Some(globe) => globe.hit(c, shifted, size / dpr, dpr),
+                    None => Hit::flat(c, size),
+                });
             }
             index.finish_feature(tf, f);
         };
@@ -71,6 +80,11 @@ impl Hit {
         let radius =
             grid.iter().flatten().flatten().map(|p| (p[0] - center[0]).hypot(p[1] - center[1])).fold(0., f64::max);
         Self { center, radius, grid: Some(Box::new(grid)) }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn center(&self) -> [f64; 2] {
+        self.center
     }
 
     pub(crate) fn bounds(&self) -> Bounds {

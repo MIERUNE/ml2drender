@@ -167,27 +167,30 @@ impl Quad {
         }
     }
 
+    /// The vertex at the fractional position `f` in tile units, and `[u, v, 1] / w`.
+    fn at(&self, f: P) -> (P, [f32; 3]) {
+        let [tl, tr, br, bl] = self.corners;
+        let w = self.warp;
+        let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
+        let den = w[0] * f[0] + w[1] * f[1] + 1.0;
+        let across = [tr[0] - tl[0] + w[0] * tr[0], tr[1] - tl[1] + w[0] * tr[1]];
+        let down = [bl[0] - tl[0] + w[1] * bl[0], bl[1] - tl[1] + w[1] * bl[1]];
+        let projective =
+            [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
+        let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
+        (lerp(projective, bilinear, w[2]), [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
+    }
+
     /// How many times each side is divided, and the vertices row by row: their place in output pixels
     /// and `[u, v, 1] / w`.
     fn vertices(&self, ctx: &Ctx) -> (usize, Vec<(P, [f32; 3])>) {
         let to_world = ctx.tile_to_world(&self.tile);
         let off = ctx.transform.aligned_offset();
-        let [tl, tr, br, bl] = self.corners;
-        let w = self.warp;
-        // Vertex shader for a mesh vertex at fractional tile position `f`.
         let vertex = |f: P| -> (P, [f32; 3]) {
-            let lerp = |a: P, b: P, t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-            let bilinear = lerp(lerp(tl, tr, f[0]), lerp(bl, br, f[0]), f[1]);
-            let den = w[0] * f[0] + w[1] * f[1] + 1.0;
-            let across = [tr[0] - tl[0] + w[0] * tr[0], tr[1] - tl[1] + w[0] * tr[1]];
-            let down = [bl[0] - tl[0] + w[1] * bl[0], bl[1] - tl[1] + w[1] * bl[1]];
-            let projective =
-                [(across[0] * f[0] + down[0] * f[1] + tl[0]) / den, (across[1] * f[0] + down[1] * f[1] + tl[1]) / den];
-            let pos = lerp(projective, bilinear, w[2]);
+            let (pos, uvq) = self.at(f);
             let wp = to_world(pos);
-            let s = ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]);
-            let ratio = 1.0 / den + (1.0 - 1.0 / den) * w[2];
-            (s, [(f[0] * ratio) as f32, (f[1] * ratio) as f32, ratio as f32])
+            (ctx.transform.world_to_screen([wp[0] + off[0], wp[1] + off[1]]), uvq)
         };
         let g: usize = if self.subdivided { 16 } else { 1 };
         let verts = (0..=g)

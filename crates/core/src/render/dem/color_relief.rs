@@ -135,19 +135,6 @@ impl Dem {
     }
 }
 
-/// `packDEMData`: an elevation in the DEM's 8-bit encoding.
-fn pack(v: f64, f: [f64; 4]) -> [u8; 3] {
-    let min = [f[0], f[1], f[2]].into_iter().filter(|&x| x != 0.0).fold(f64::INFINITY, f64::min);
-    if min == f64::INFINITY {
-        return [0; 3];
-    }
-    let scaled = (v + f[3]) / min;
-    // Math.round chooses the higher integer even for negative ties.
-    let scaled = if scaled.fract() == -0.5 { scaled.ceil() } else { scaled.round() };
-    let ch = |factor: f64| if factor == 0.0 { 0 } else { ((scaled * min / factor).floor() % 256.0) as i64 as u8 };
-    [ch(f[0]), ch(f[1]), ch(f[2])]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

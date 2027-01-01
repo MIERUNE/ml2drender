@@ -44,10 +44,13 @@ pub(crate) fn clear(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[u8;
 pub(crate) fn solid_color(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Option<[f32; 4]> {
     let covered = match ctx.transform.warp() {
         Some(world) => world.all_valid,
+        #[cfg(feature = "gpu-prototype")]
+        None if ctx.globe.is_some() => ctx.globe.is_some_and(|globe| globe.covers_view),
         None => covers_view(ctx.transform, w, h),
     };
-    if has_pattern(layer) || !covered {
-        return None;
-    }
-    Some(solid(layer, ctx, opacity(layer, ctx)))
+    covered.then(|| paint(layer, ctx)).flatten()
+}
+
+pub(crate) fn paint(layer: &Layer, ctx: &Ctx) -> Option<[f32; 4]> {
+    (!has_pattern(layer)).then(|| solid(layer, ctx, opacity(layer, ctx)))
 }
