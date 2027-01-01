@@ -366,6 +366,17 @@ test('a taller building shadows a lower roof without shadowing itself or changin
   }
 });
 
+test('a tower shadows a lower roof on a tilted map, also in the distance and after a resize', async t => {
+  const [light, ...dark] = await run('tiltedRoofShadows');
+  t.diagnostic(JSON.stringify({ light, dark }));
+  for (const frame of dark) light!.forEach((row, i) => {
+    const [shaded, lit] = frame[i]!;
+    for (const point of [...row, shaded!, lit!]) assert.deepEqual(point.hits, [10 * i + 2]);
+    assert.ok(shaded!.color < row[0]!.color - 50, 'the shadow shows');
+    assert.equal(lit!.color, row[1]!.color);
+  });
+});
+
 test('roof styles, rounding, wall AO and ground shadows survive edits', async t => {
   const frames = await run('roofStyles');
   for (const f of frames) t.diagnostic(JSON.stringify(f));
@@ -461,6 +472,8 @@ test('a tilted flat map agrees with the CPU up to its far edge', async t => {
       if (state.name === 'again') assert.equal(state.uploaded, 0);
       assert.equal(state.skipped, '[]');
       assert.equal(state.wrong, 0);
+      // On the CPU, heatmaps of lines and areas keep their radius in pixels at any distance.
+      if (['heatmapLines', 'heatmapAreas'].includes(name)) continue;
       assert.ok(state.lost < 1500 && state.missed < 1500, `${state.lost} and ${state.missed} pixels differ`);
     }
   }
@@ -488,6 +501,18 @@ test('a tilted flat map shows the worlds near and far', async t => {
       assert.equal(state.wrong, 0);
       assert.ok(state.lost < 1500 && state.missed < 1500, `${state.lost} and ${state.missed} pixels differ`);
     }
+  }
+});
+
+test('heatmaps of lines and areas lie on a tilted flat map as on level terrain, and small pans keep them', async t => {
+  for (const { images, ...state } of await run('tiltedHeat')) {
+    t.diagnostic(JSON.stringify(state));
+    assert.equal(state.skipped, '[]');
+    // The two sample thin bands in the distance differently, unless there are enough pixels.
+    const most = state.ratio > 1 ? 0.03 : 0.25;
+    assert.ok(state.rows.every((part, row) => part < (row === 0 ? most : 0.01)), `${state.rows} of each quarter differ`);
+    assert.deepEqual(state.again, [0, 0, 0, 0], 'a pan shows what a new map does');
+    if (!state.world && state.nth === 2) assert.ok(state.uploaded < state.whole / 10, `${state.uploaded} bytes for a small pan`);
   }
 });
 

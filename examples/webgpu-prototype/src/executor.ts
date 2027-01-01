@@ -81,7 +81,9 @@ interface Header {
     /** The factor of all weights, for the kernels before a heatmap. */
     intensity?: number;
     /** Segment and polygon strip instances after a heatmap's color ramp. */
-    spans?: number; spanShift?: [number, number] }[];
+    spans?: number; spanShift?: [number, number];
+    /** If those are on a flat map that the shader tilts: the sine and the cosine of the pitch, the focal length, and the middle of that map. */
+    spanTilt?: number[] }[];
   /** Whether buildings hide the circles and labels behind them. */
   hidesMarks: boolean;
   /** New RGBA textures and those that nothing shows any more. */
@@ -639,10 +641,20 @@ fn buildingVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
 @fragment fn fs(in: BuildingOut) -> @location(0) vec4f {
   var sun = 1.;
   let p = in.receiver;
-  if (view.shadowRay.z > 0. && all(p.xy >= vec2f(0.)) && all(p.xy < view.size)) {
-    let h = textureLoad(casterHeight, vec2i(p.xy), 0).r;
+  var at = p.xy;
+  // How many pixels of the map a texel of the mask covers.
+  var texel = 1.;
+  if (view.wallParams.w != 0.) {
+    // The mask is tilted, as in GroundEffects.
+    let d = p.xy - view.size * 0.5;
+    let w = 1. - d.y * view.camera.x / view.camera.z;
+    at = select(vec2f(-1.), view.size * 0.5 + vec2f(d.x, d.y * view.camera.y) / w, w > 0.);
+    texel = max(w, w * w / view.camera.y);
+  }
+  if (view.shadowRay.z > 0. && all(at >= vec2f(0.)) && all(at < view.size)) {
+    let h = textureLoad(casterHeight, vec2i(at), 0).r;
     // Allow for half-float height quantization and a texel of slope.
-    let bias = max(0.01, abs(p.z) * 0.001) + view.shadowRay.w * (1. - in.flatInfo.z);
+    let bias = max(0.01, abs(p.z) * 0.001) + view.shadowRay.w * texel * (1. - in.flatInfo.z);
     if (h > p.z + bias) { sun -= view.shadowRay.z; }
   }
   if (view.wallParams.z == 0.0) { return vec4f(in.tiledColor.rgb * sun, in.tiledColor.a); }
@@ -1731,6 +1743,8 @@ export class Executor {
     const { width, height, draws, drape, map, groups, bent, pixelRatio } = this.#shown!.header;
     const data = this.#viewData, whole = this.#viewWords;
     const ratio = pixelRatio * region.scale;
+    // Without a draped ground, the shadow masks are in the tilted view.
+    const shadowsTilt = draws.some(d => d.kind === 'effects' && d.tilt);
     const mx = map?.margin[0] ?? 0, my = map?.margin[1] ?? 0;
     // Each draw has a zeroed 256-byte slot. Write the common prefix once, then the
     // fields of View or SurfaceView, without constructing arrays for each draw.
@@ -1845,9 +1859,20 @@ export class Executor {
           data[at + 40] = +light.explicitAmbient;
           data[at + 41] = light.gradient;
           data[at + 42] = 1;
+          data[at + 43] = +shadowsTilt;
         }
       }
-      if (kind === 'heatmap') data[at + 26] = 1 / region.scale;
+      if (kind === 'heatmap') {
+        data[at + 26] = 1 / region.scale;
+        if (d.spanTilt) {
+          const [sin, cos, focal, x, y] = d.spanTilt;
+          data[at + 8] = d.spanShift![0] - x!;
+          data[at + 9] = d.spanShift![1] - y!;
+          data[at + 16] = sin!;
+          data[at + 17] = cos!;
+          data[at + 18] = focal!;
+        }
+      }
       if (!d.turn) continue;
       whole[at + 13] = d.owner?.[1] ?? 0;
       data.set(d.turn, at + 14);

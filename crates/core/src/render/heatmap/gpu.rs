@@ -70,7 +70,8 @@ pub(crate) struct Heat {
 }
 
 /// The kernels of `layer` and how they differ from what is `held`. `None` if nothing shows. On a globe, `in_view` has
-/// the tiles as the camera shows them, for lines and areas, which are in pixels.
+/// the tiles as the camera shows them, for lines and areas, which are in pixels. On a tilted flat map, it has them from
+/// above, with all of the ground that shows.
 pub(crate) fn gpu_heatmap<'a>(
     layer: &Layer,
     (ctx, tiles): (&Ctx, &[TileFeatures]),
@@ -90,9 +91,9 @@ pub(crate) fn gpu_heatmap<'a>(
     let ramp = color_ramp(layer, ctx);
     let mut numbers: Vec<_> =
         std::iter::once(opacity).chain(ramp.into_iter().flatten()).map(|v| [v.to_bits()]).collect();
-    let t = ctx.transform;
+    let (view_ctx, view_tiles) = in_view.unwrap_or((ctx, tiles));
+    let t = view_ctx.transform;
     let cacheable = mode != geometry::Mode::Point
-        && in_view.is_none()
         && t.warp().is_none()
         && [Paint::HeatmapWeight, Paint::HeatmapRadius]
             .into_iter()
@@ -105,6 +106,11 @@ pub(crate) fn gpu_heatmap<'a>(
         size: t.pixel_size(),
         tiles: Vec::new(),
     };
+    // What the spans of a tile depend on, if they are kept.
+    let constant = |tf: &TileFeatures, bucket: &PointBucket| {
+        let paint = |key| num(&ctx.paint(layer, key, None, &tf.tile)) as f32;
+        (tf.tile, bucket.edits.log.now(), paint(Paint::HeatmapRadius), paint(Paint::HeatmapWeight) * intensity)
+    };
     let mut buckets = Vec::new();
     let shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
         let bucket = PointBucket::of(layer, ctx, tf, None);
@@ -112,14 +118,8 @@ pub(crate) fn gpu_heatmap<'a>(
             return (!bucket.is_empty()).then(|| Rc::new(Points(bucket, mode)));
         }
         // A segment can cross the tile without a single vertex inside it.
-        if cacheable {
-            let paint = |key| num(&ctx.paint(layer, key, None, &tf.tile)) as f32;
-            inputs.tiles.push((
-                tf.tile,
-                bucket.edits.log.now(),
-                paint(Paint::HeatmapRadius),
-                paint(Paint::HeatmapWeight) * intensity,
-            ));
+        if cacheable && in_view.is_none() {
+            inputs.tiles.push(constant(tf, &bucket));
         }
         let points =
             bucket.features().iter().any(|f| !mode.extended(f.ty) && tf.points_in_tile(f.index).next().is_some());
@@ -128,9 +128,12 @@ pub(crate) fn gpu_heatmap<'a>(
     })?;
 
     // The points of a tile that shows on both sides of a globe are there once, but not its lines and areas.
-    let (view_ctx, tiles) = in_view.unwrap_or((ctx, tiles));
+    let tiles = view_tiles;
     if in_view.is_some() && mode != geometry::Mode::Point {
         buckets = tiles.iter().map(|tf| PointBucket::of(layer, ctx, tf, None)).collect();
+        if cacheable {
+            inputs.tiles = tiles.iter().zip(&buckets).map(|(tf, bucket)| constant(tf, bucket)).collect();
+        }
     }
 
     let mut center = t.center;
