@@ -1696,7 +1696,8 @@ impl Renderer {
                         None => {
                             meshes.next += 1;
                             let count = grid.index_count();
-                            let index16 = grid.vertex_count() <= 65535;
+                            // Triangle lists can use every u16 index, including 65535.
+                            let index16 = grid.vertex_count() <= usize::from(u16::MAX) + 1;
                             let index_bytes = if index16 { count.div_ceil(2) * 4 } else { count * 4 };
                             creates.push(Create::Mesh {
                                 mesh: meshes.next,
