@@ -567,13 +567,47 @@ impl Bands {
 /// Row-by-row coverage of a whole polygon from the outline of its triangles.
 #[derive(Default)]
 pub struct Scan {
-    /// (first row, last row, base, dx, dy, inv_dy, winding)
-    edges: Vec<(i64, i64, [f64; 2], f64, f64, f64, i32)>,
+    edges: Vec<ScanEdge>,
     /// Pixel column in the high bits, positive winding in the low bit.
     cuts: Vec<u32>,
 }
 
 const SCAN_LIMIT: f64 = (1 << 20) as f64;
+
+/// An active edge, sorted by its first row. The sign of the original
+/// vertical delta also gives the winding, even after choosing the base.
+struct ScanEdge {
+    first: i32,
+    end: i32,
+    base: [f64; 2],
+    dx: f64,
+    dy: f64,
+    inv_dy: f64,
+}
+
+impl ScanEdge {
+    /// Rows first..end, with the same base point as Setup. Orient dx
+    /// toward increasing y once so each row can use cut_at_pos directly.
+    #[inline]
+    fn new(a: [f64; 2], b: [f64; 2], first: i32, end: i32) -> Self {
+        let base = if (b[0], b[1]) < (a[0], a[1]) { b } else { a };
+        let dy = b[1] - a[1];
+        let dx = if dy < 0.0 { a[0] - b[0] } else { b[0] - a[0] };
+        Self { first, end, base, dx, dy, inv_dy: 1.0 / dy.abs() }
+    }
+
+    #[inline]
+    fn left(&self) -> bool {
+        self.dy < 0.0
+    }
+
+    #[inline]
+    fn cut(&self, lo: i32, hi: i32, cy: f64) -> i32 {
+        let term = self.dx * (cy - self.base[1]);
+        let x = cut_at_pos(lo as i64, hi as i64, self.base[0], self.dy.abs(), self.inv_dy, term);
+        (x as i32).clamp(lo, hi)
+    }
+}
 
 /// At integer zoom a Mercator tile often has a common subpixel translation
 /// from the latitude round trip. Even a vertex almost on a pixel center is
@@ -611,7 +645,7 @@ impl Scan {
     // pixel-center tests as the general sweep, even when the chains cross.
     #[inline]
     fn quad(
-        clip: [usize; 4],
+        [lo, top, hi, bottom]: [i32; 4],
         p: &[[f64; 2]],
         outline: &[[u32; 2]],
         f: &mut impl FnMut(usize, usize, usize, usize),
@@ -634,28 +668,27 @@ impl Scan {
         } else {
             return false;
         };
-        let [lo, top, hi, bottom] = clip.map(|x| x as i64);
-        let row = |p: &[f64; 2]| ((p[1] - 0.5).floor() as i64 + 1).max(top).min(bottom);
+        let row = |p: &[f64; 2]| ((p[1] - 0.5).floor() as i32 + 1).max(top).min(bottom);
         let mut y = row(a);
         let end = row(c);
         if y >= end {
             return true;
         }
         let (r, l) = (row(b), row(d));
-        let mut left = edge_of(*d, *a);
-        let mut right = edge_of(*a, *b);
+        let mut left = ScanEdge::new(*d, *a, y, l);
+        let mut right = ScanEdge::new(*a, *b, y, r);
         loop {
             if y == l {
-                left = edge_of(*c, *d);
+                left = ScanEdge::new(*c, *d, l, end);
             }
             if y == r {
-                right = edge_of(*b, *c);
+                right = ScanEdge::new(*b, *c, r, end);
             }
-            let stop = (if y < l { l } else { end }).min(if y < r { r } else { end });
+            let stop = left.end.min(right.end);
             while y < stop {
                 let cy = y as f64 + 0.5;
-                let x0 = edge_cut_inv(lo, hi, left.0[0], left.2, left.3, left.1 * (cy - left.0[1]));
-                let x1 = edge_cut_inv(lo, hi, right.0[0], right.2, right.3, right.1 * (cy - right.0[1]));
+                let x0 = left.cut(lo, hi, cy);
+                let x1 = right.cut(lo, hi, cy);
                 if x0 < x1 {
                     f(y as usize, x0 as usize, x1 as usize, 1);
                 }
@@ -699,76 +732,67 @@ impl Scan {
                 break;
             }
         }
-        if outline.len() == 4 && Self::quad(clip, p, outline, &mut f) {
-            return true;
-        }
-        // All vertices are inside SCAN_LIMIT, so even the rightmost
-        // clipped cut fits alongside its winding in one u32.
-        if clip[0] >= SCAN_LIMIT as usize {
+        // All vertices are inside SCAN_LIMIT. Clip before narrowing so
+        // even a larger viewport fits in signed 32-bit row and cut indices.
+        let clip = clip.map(|v| v.min(SCAN_LIMIT as usize) as i32);
+        let [lo, top, hi, bottom] = clip;
+        if lo >= hi || top >= bottom || (outline.len() == 4 && Self::quad(clip, p, outline, &mut f)) {
             return true;
         }
         self.edges.clear();
-        let (lo, hi) = (clip[0] as i64, clip[2] as i64);
-        let (top, bottom) = (clip[1] as i64, clip[3] as i64 - 1);
         for &[i, j] in outline {
             let (a, b) = (p[i as usize], p[j as usize]);
             if a[1] == b[1] {
                 continue;
             }
-            // A left edge runs up the screen.
-            let winding = if b[1] < a[1] { 1 } else { -1 };
             let (min_y, max_y) = if b[1] > a[1] { (a[1], b[1]) } else { (b[1], a[1]) };
             // Rows whose center is below the upper end and not below the lower one: a center
             // level with a corner belongs to what is above it (bottom edges are included).
-            let y0 = ((min_y - 0.5).floor() as i64 + 1).max(top);
-            let y1 = ((max_y - 0.5).floor() as i64).min(bottom);
-            if y0 > y1 {
-                continue;
+            let y0 = ((min_y - 0.5).floor() as i32 + 1).max(top);
+            let y1 = ((max_y - 0.5).floor() as i32 + 1).min(bottom);
+            if y0 < y1 {
+                self.edges.push(ScanEdge::new(a, b, y0, y1));
             }
-            // As `Setup::new`: from the lexicographically smaller end.
-            let (base, other) = if (b[0], b[1]) < (a[0], a[1]) { (b, a) } else { (a, b) };
-            let dy = other[1] - base[1];
-            self.edges.push((y0, y1, base, other[0] - base[0], dy, 1.0 / dy.abs(), winding));
         }
-        self.edges.sort_unstable_by_key(|e| e.0);
+        self.edges.sort_unstable_by_key(|e| e.first);
         // In the sorted buffer, edges before first have expired and those
         // from next onwards have yet to start. Group all active edges in between.
         let (mut first, mut next) = (0, 0);
-        let Some(mut y) = self.edges.first().map(|e| e.0) else { return true };
+        let Some(mut y) = self.edges.first().map(|e| e.first) else { return true };
         loop {
-            let mut end = i64::MAX;
+            let mut end = i32::MAX;
             let previous_active = first..next;
             for i in previous_active {
-                if self.edges[i].1 < y {
+                if self.edges[i].end <= y {
                     self.edges.swap(first, i);
                     first += 1;
                 } else {
-                    end = end.min(self.edges[i].1 + 1);
+                    end = end.min(self.edges[i].end);
                 }
             }
             if first == next {
                 let Some(edge) = self.edges.get(next) else { return true };
-                y = edge.0;
+                y = edge.first;
             }
-            while next < self.edges.len() && self.edges[next].0 <= y {
-                end = end.min(self.edges[next].1 + 1);
+            while next < self.edges.len() && self.edges[next].first <= y {
+                end = end.min(self.edges[next].end);
                 next += 1;
             }
             // The set stays fixed until an edge starts or ends. Its cuts
             // can still change order on every row.
             if let Some(edge) = self.edges.get(next) {
-                end = end.min(edge.0);
+                end = end.min(edge.first);
             }
             let active = &self.edges[first..next];
             // A pair of opposite edges bounds at most one run, even if they cross.
             if let [a, b] = active
-                && a.6 != b.6
+                && a.left() != b.left()
             {
-                let (left, right) = if a.6 > 0 { (a, b) } else { (b, a) };
+                let (left, right) = if a.left() { (a, b) } else { (b, a) };
                 while y < end {
                     let cy = y as f64 + 0.5;
-                    let x0 = edge_cut_inv(lo, hi, left.2[0], left.4, left.5, left.3 * (cy - left.2[1]));
-                    let x1 = edge_cut_inv(lo, hi, right.2[0], right.4, right.5, right.3 * (cy - right.2[1]));
+                    let x0 = left.cut(lo, hi, cy);
+                    let x1 = right.cut(lo, hi, cy);
                     if x0 < x1 {
                         f(y as usize, x0 as usize, x1 as usize, 1);
                     }
@@ -776,27 +800,41 @@ impl Scan {
                 }
                 continue;
             }
+            // Vertical edges keep the same cuts until the active set changes.
+            // A hole opening or closing starts a new band and forces a fresh sort.
+            let first_row = y;
+            let fixed = end - y > 1 && active.iter().all(|e| e.dx == 0.0);
             while y < end {
-                let cy = y as f64 + 0.5;
-                self.cuts.clear();
-                self.cuts.extend(active.iter().map(|&(_, _, a, dx, dy, inv_dy, winding)| {
-                    let x = edge_cut_inv(lo, hi, a[0], dy, inv_dy, dx * (cy - a[1]));
-                    (x as u32) << 1 | u32::from(winding > 0)
-                }));
-                self.cuts.sort_unstable();
+                if y == first_row || !fixed {
+                    let cy = y as f64 + 0.5;
+                    self.cuts.clear();
+                    self.cuts.extend(active.iter().map(|e| (e.cut(lo, hi, cy) as u32) << 1 | u32::from(e.left())));
+                    self.cuts.sort_unstable();
+                }
                 // Inside while more left edges than right ones lie to the left. Cuts that rounding
                 // put in the wrong order leave a negative count, which covers nothing, as the
                 // empty run of the triangle between them.
                 let (mut inside, mut previous) = (0, lo as usize);
                 // All triangles were oriented alike before cancelling shared edges.
                 // The positive winding is the number of draws for a translucent fill.
-                for cuts in self.cuts.chunk_by(|a, b| a >> 1 == b >> 1) {
+                let mut cuts = self.cuts.as_slice();
+                while let Some((&cut, rest)) = cuts.split_first() {
+                    let x = cut >> 1;
+                    let winding = |c: u32| if c & 1 == 0 { -1 } else { 1 };
+                    let mut w = winding(cut);
+                    cuts = rest;
                     // Coincident opposite edges do not interrupt the run.
-                    let w: i32 = cuts.iter().map(|c| if c & 1 == 0 { -1 } else { 1 }).sum();
+                    while let Some((&next, rest)) = cuts.split_first() {
+                        if next >> 1 != x {
+                            break;
+                        }
+                        w += winding(next);
+                        cuts = rest;
+                    }
                     if w == 0 {
                         continue;
                     }
-                    let x = (cuts[0] >> 1) as usize;
+                    let x = x as usize;
                     if inside > 0 && x > previous {
                         f(y as usize, previous, x, inside as usize);
                     }
@@ -1243,6 +1281,65 @@ fn banded_runs_match_general_runs_on_triangles_and_quads() {
             setup.runs_banded(|y, x0, x1| b.push((y, x0, x1)));
             assert_eq!(a, b, "quad {p:?}");
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scan_vertical_bands_refresh_cuts_when_edges_change() {
+    // One of two overlapping rectangles moves at row three. The active
+    // edge count stays at four but both its cuts and the overlap change.
+    let mut points = Vec::new();
+    let mut edges = Vec::new();
+    for (l, t, r, b) in [(2., 0., 7., 6.), (0., 0., 5., 3.), (6., 3., 9., 6.)] {
+        let i = points.len() as u32;
+        points.extend([[l, t], [r, t], [r, b], [l, b]]);
+        edges.extend([[i, i + 1], [i + 1, i + 2], [i + 2, i + 3], [i + 3, i]]);
+    }
+    let mut pixels = [[0; 9]; 6];
+    assert!(Scan::default().runs([1, 0, 8, 6], &points, &edges, |y, l, r, n| pixels[y][l..r].fill(n)));
+    assert_eq!(pixels[..3], [[0, 1, 2, 2, 2, 1, 1, 0, 0]; 3]);
+    assert_eq!(pixels[3..], [[0, 0, 1, 1, 1, 1, 2, 1, 0]; 3]);
+}
+
+#[cfg(test)]
+#[test]
+fn scan_edge_cuts_match_triangle_edges_in_both_directions() {
+    let limit = SCAN_LIMIT as usize;
+    for (a, b) in [
+        ([-3.5, 0.5], [11.5, 15.5]),
+        ([11.5, 0.5], [-3.5, 15.5]),
+        ([3.5, -1.0], [3.5, 16.0]),
+        ([0.5, 0.5], [13.5, 0.5_f64.next_up()]),
+        ([-SCAN_LIMIT + 1.0, -1.0], [SCAN_LIMIT - 1.0, 17.0]),
+    ] {
+        for (a, b) in [(a, b), (b, a)] {
+            let edge = ScanEdge::new(a, b, 0, 16);
+            for (lo, hi) in [(0, 16), (3, 10), (0, limit)] {
+                for y in 0..16 {
+                    let cut = edge.cut(lo as i32, hi as i32, y as f64 + 0.5);
+                    assert_eq!((cut as usize, edge.left()), edge_split(&edge_of(a, b), y, lo, hi));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scan_clips_large_viewports_before_narrowing_indices() {
+    let limit = SCAN_LIMIT as usize;
+    let l = SCAN_LIMIT - 3.5;
+    let r = SCAN_LIMIT - 0.25;
+    let points = [[l, l], [r, l], [r, r], [l, r]];
+    let mut edges = [[0, 1], [1, 2], [2, 3], [3, 0]];
+    for _ in 0..2 {
+        let mut runs = Vec::new();
+        let clip = [limit - 2, 0, usize::MAX, usize::MAX];
+        assert!(Scan::default().runs(clip, &points, &edges, |y, x0, x1, n| runs.push((y, x0, x1, n))));
+        assert_eq!(runs, (limit - 3..limit).map(|y| (y, limit - 2, limit, 1)).collect::<Vec<_>>());
+        // Exercise the general sweep as well as the ordered quad.
+        edges.swap(1, 2);
     }
 }
 
