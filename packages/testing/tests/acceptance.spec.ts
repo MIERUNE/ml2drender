@@ -63,6 +63,31 @@ const pictures: Record<string, () => void> = {
     window.map.addSource('icon', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
     window.map.addLayer({ id: 'icon', type: 'symbol', source: 'icon', layout: { 'icon-image': 'square', 'icon-allow-overlap': true } });
   },
+  'updateImage on sprite': () => {
+    const park = new Uint8Array(17 * 17 * 4);
+    for (let i = 0; i < park.length; i += 4) park.set([220, 60, 120, 255], i);
+    window.map.updateImage('park-11', { width: 17, height: 17, data: park });
+    const star = new Uint8Array(21 * 21 * 4);
+    for (let i = 0; i < star.length; i += 4) star.set([0, 200, 120, 255], i);
+    window.map.updateImage('star-15', { width: 21, height: 21, data: star });
+    window.map.addSource('sprite-pin', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
+    window.map.addLayer({ id: 'sprite-pin', type: 'symbol', source: 'sprite-pin', layout: { 'icon-image': 'star-15', 'icon-size': 2, 'icon-allow-overlap': true } });
+    window.map.triggerRepaint();
+  },
+  'removeImage on sprite': () => {
+    window.map.removeImage('wave');
+    window.map.removeImage('star-15');
+    window.map.addSource('sprite-pin', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
+    window.map.addLayer({ id: 'sprite-pin', type: 'symbol', source: 'sprite-pin', layout: { 'icon-image': 'star-15', 'icon-size': 2, 'icon-allow-overlap': true } });
+  },
+  'replace sprite image': () => {
+    window.map.removeImage('star-15');
+    const data = new Uint8Array(36 * 36 * 4);
+    for (let i = 0; i < data.length; i += 4) data.set([40, 120, 255, 255], i);
+    window.map.addImage('star-15', { width: 36, height: 36, data });
+    window.map.addSource('sprite-pin', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
+    window.map.addLayer({ id: 'sprite-pin', type: 'symbol', source: 'sprite-pin', layout: { 'icon-image': 'star-15', 'icon-allow-overlap': true } });
+  },
   'setGlyphs': () => { window.map.setGlyphs(`${location.origin}/font2/{fontstack}/{range}.pbf`); },
   'setFeatureState': () => {
     window.map.addSource('state', { type: 'geojson', data: { type: 'Feature', id: 1, properties: {}, geometry: { type: 'Point', coordinates: window.center } } });

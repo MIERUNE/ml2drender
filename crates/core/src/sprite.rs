@@ -175,6 +175,9 @@ pub struct Sprites {
     // A response can arrive while another view owns the camera. There
     // are only two URL variants, regardless of the exact pixel ratio.
     other: Option<Box<SheetSet>>,
+    // Names removed at runtime (including sprite sheet entries), suppressed across densities and
+    // late sheet arrivals until re-added or the style's sprites change.
+    removed: HashSet<String>,
     // After trim, the last sheet can be discarded until a draw needs it.
     idle: Cell<bool>,
     /// Sheets shared with other renderers.
@@ -251,13 +254,19 @@ pub struct SpriteSpec {
 
 impl Sprites {
     pub fn new(specs: &[SpriteSpec], pixel_ratio: f64) -> Sprites {
-        Self { current: SheetSet::new(specs, pixel_ratio), other: None, idle: Cell::new(false), cache: None }
+        Self {
+            current: SheetSet::new(specs, pixel_ratio),
+            other: None,
+            removed: HashSet::default(),
+            idle: Cell::new(false),
+            cache: None,
+        }
     }
 
     /// Take sheets from `cache` and add those decoded here.
     pub fn set_cache(&mut self, cache: Option<SpriteCache>) {
         self.cache = cache;
-        self.current.take_shared(self.cache.as_ref());
+        self.current.take_shared(self.cache.as_ref(), &self.removed);
     }
 
     pub fn cache(&self) -> Option<SpriteCache> {
@@ -271,10 +280,11 @@ impl Sprites {
             self.current.sources = SheetSet::new(specs, pixel_ratio).sources;
             self.current.images.retain(|_, image| image.runtime);
             self.current.shadowed.clear();
-            self.current.take_shared(self.cache.as_ref());
+            self.current.take_shared(self.cache.as_ref(), &self.removed);
             return;
         }
         let cache = self.cache.as_ref();
+        let removed = &self.removed;
         let other = self.other.get_or_insert_with(|| {
             let mut set = SheetSet::new(specs, pixel_ratio);
             for (name, image) in self.current.images.iter() {
@@ -282,13 +292,16 @@ impl Sprites {
                     set.images.insert(name.clone(), Rc::clone(image));
                 }
             }
-            set.take_shared(cache);
+            set.take_shared(cache, removed);
             Box::new(set)
         });
         std::mem::swap(&mut self.current, other);
     }
 
     fn set_runtime(&mut self, name: &str, image: Option<Rc<StyleImage>>) {
+        if image.is_some() {
+            self.removed.remove(name);
+        }
         for set in std::iter::once(&mut self.current).chain(self.other.as_deref_mut()) {
             if let Some(image) = &image {
                 if let Some(sheet) = set.images.get(name).filter(|im| !im.runtime) {
@@ -300,6 +313,19 @@ impl Sprites {
             } else if set.images.get(name).is_some_and(|im| im.runtime) {
                 set.images.remove(name);
             }
+        }
+    }
+
+    fn has_image(&self, name: &str) -> bool {
+        self.current.images.contains_key(name)
+            || self.other.as_ref().is_some_and(|other| other.images.contains_key(name))
+    }
+
+    fn remove_any(&mut self, name: &str) {
+        self.removed.insert(name.into());
+        for set in std::iter::once(&mut self.current).chain(self.other.as_deref_mut()) {
+            set.shadowed.remove(name);
+            set.images.remove(name);
         }
     }
 
@@ -333,9 +359,9 @@ impl Sprites {
     /// Return whether the current view acquired any new images.
     pub fn provide(&mut self, url: &str, bytes: Option<&[u8]>) -> bool {
         let count = self.current.images.len();
-        self.current.provide(url, bytes, self.cache.as_ref());
+        self.current.provide(url, bytes, self.cache.as_ref(), &self.removed);
         if let Some(other) = &mut self.other {
-            other.provide(url, bytes, self.cache.as_ref());
+            other.provide(url, bytes, self.cache.as_ref(), &self.removed);
         }
         self.current.images.len() != count
     }
@@ -376,7 +402,7 @@ impl SheetSet {
     }
 
     /// Use the shared sheets for sources that have not finished loading.
-    fn take_shared(&mut self, cache: Option<&SpriteCache>) {
+    fn take_shared(&mut self, cache: Option<&SpriteCache>, removed: &HashSet<String>) {
         let Some(cache) = cache else { return };
         for i in 0..self.sources.len() {
             let s = &mut self.sources[i];
@@ -385,15 +411,15 @@ impl SheetSet {
             }
             if let Some(sheet) = cache.get(&s.json_url, &s.png_url) {
                 (s.json, s.png) = (Some(None), Some(None));
-                self.install(i, &sheet);
+                self.install(i, &sheet, removed);
             }
         }
     }
 
-    fn provide(&mut self, url: &str, bytes: Option<&[u8]>, cache: Option<&SpriteCache>) {
+    fn provide(&mut self, url: &str, bytes: Option<&[u8]>, cache: Option<&SpriteCache>, removed: &HashSet<String>) {
         // Another renderer may have finished the same sheet while this one waited.
         if self.sources.iter().any(|s| s.json_url == url || s.png_url == url) {
-            self.take_shared(cache);
+            self.take_shared(cache, removed);
         }
         let mut changed = false;
         for s in &mut self.sources {
@@ -421,15 +447,18 @@ impl SheetSet {
             if let Some(cache) = cache {
                 cache.insert(&s.json_url, &s.png_url, &sheet);
             }
-            self.install(i, &sheet);
+            self.install(i, &sheet, removed);
         }
     }
 
     /// Register the images of a source's sheet.
-    fn install(&mut self, source: usize, sheet: &Sheet) {
+    fn install(&mut self, source: usize, sheet: &Sheet, removed: &HashSet<String>) {
         let id = &self.sources[source].id;
         for (name, image) in &sheet.images {
             let key = if id == "default" { name.clone() } else { format!("{id}:{name}") };
+            if removed.contains(&key) {
+                continue;
+            }
             match self.images.get(&key) {
                 None => self.images.insert(key, Rc::clone(image)),
                 Some(old) if old.runtime && !self.shadowed.contains_key(&key) => {
@@ -446,6 +475,30 @@ fn parse_pixel_ratio(options: &J) -> Option<f64> {
         None => Some(1.0),
         Some(v) => v.as_f64().filter(|&n| n.is_finite() && n > 0.0),
     }
+}
+
+fn parse_image_options(options_json: &str) -> Result<(J, f64), crate::Error> {
+    let options: J = serde_json::from_str(options_json).map_err(|e| crate::Error::Style(e.to_string()))?;
+    if !options.is_object() {
+        return Err(crate::Error::Style("expected a JSON object of image options".into()));
+    }
+    let pixel_ratio = parse_pixel_ratio(&options)
+        .ok_or_else(|| crate::Error::Style("expected an image name and a positive pixel ratio".into()))?;
+    Ok((options, pixel_ratio))
+}
+
+fn build_image_rgba(
+    name: &str,
+    rgba: &[u8],
+    [w, h]: [usize; 2],
+    pixel_ratio: f64,
+    options: &J,
+) -> Result<Rc<StyleImage>, crate::Error> {
+    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
+        return Err(crate::Error::Style(format!("image {name:?} does not have {w} x {h} RGBA pixels")));
+    }
+    let image = Rc::new(Image { w, h, data: rgba.to_vec() });
+    Ok(StyleImage::new(image, [0, 0], [w, h], pixel_ratio, options, true))
 }
 
 /// The images that the index `json` places inside `sheet`.
@@ -487,21 +540,31 @@ impl crate::Renderer {
         &mut self,
         name: &str,
         rgba: &[u8],
-        [w, h]: [usize; 2],
+        size: [usize; 2],
         options_json: &str,
     ) -> Result<(), crate::Error> {
-        let options: J = serde_json::from_str(options_json).map_err(|e| crate::Error::Style(e.to_string()))?;
-        if !options.is_object() {
-            return Err(crate::Error::Style("expected a JSON object of image options".into()));
-        }
-        let pixel_ratio = parse_pixel_ratio(&options)
-            .ok_or_else(|| crate::Error::Style("expected an image name and a positive pixel ratio".into()))?;
+        let (options, pixel_ratio) = parse_image_options(options_json)?;
         self.check_new_image(name, pixel_ratio)?;
-        if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
-            return Err(crate::Error::Style(format!("image {name:?} does not have {w} x {h} RGBA pixels")));
+        let image = build_image_rgba(name, rgba, size, pixel_ratio, &options)?;
+        self.insert_image(name, image);
+        Ok(())
+    }
+
+    /// Register or replace an image (including one from a sprite sheet) from straight-alpha RGBA
+    /// pixels and the JSON options of a sprite index entry.
+    pub fn set_image_rgba(
+        &mut self,
+        name: &str,
+        rgba: &[u8],
+        size: [usize; 2],
+        options_json: &str,
+    ) -> Result<(), crate::Error> {
+        let (options, pixel_ratio) = parse_image_options(options_json)?;
+        if name.is_empty() {
+            return Err(crate::Error::Style("expected an image name and a positive pixel ratio".into()));
         }
-        let image = Rc::new(Image { w, h, data: rgba.to_vec() });
-        self.insert_image(name, StyleImage::new(image, [0, 0], [w, h], pixel_ratio, &options, true));
+        let image = build_image_rgba(name, rgba, size, pixel_ratio, &options)?;
+        self.insert_image(name, image);
         Ok(())
     }
 
@@ -509,9 +572,7 @@ impl crate::Renderer {
         if name.is_empty() || !pixel_ratio.is_finite() || pixel_ratio <= 0.0 {
             return Err(crate::Error::Style("expected an image name and a positive pixel ratio".into()));
         }
-        if self.sprites.current.images.contains_key(name)
-            || self.sprites.other.as_ref().is_some_and(|other| other.images.contains_key(name))
-        {
+        if self.sprites.has_image(name) {
             return Err(crate::Error::Style(format!("image {name:?} already exists")));
         }
         Ok(())
@@ -523,7 +584,7 @@ impl crate::Renderer {
         self.images_changed();
     }
 
-    /// Remove an image previously registered with [\`Self::add_image\`].
+    /// Remove an image previously registered with [`Self::add_image`].
     /// Images loaded from a sprite sheet belong to the style.
     pub fn remove_image(&mut self, name: &str) -> Result<(), crate::Error> {
         if !self.sprites.current.images.get(name).is_some_and(|im| im.runtime) {
@@ -532,6 +593,23 @@ impl crate::Renderer {
         self.settle_hits();
         self.sprites.set_runtime(name, None);
         self.images_changed();
+        Ok(())
+    }
+
+    /// Remove an image by `name`, whether added at runtime or loaded from a sprite sheet.
+    /// Sprite sheet entries with the same name stay hidden across density changes and late sheet
+    /// arrivals until re-added or the style's sprite sources change.
+    pub fn delete_image(&mut self, name: &str) -> Result<(), crate::Error> {
+        if name.is_empty() {
+            return Err(crate::Error::Style("expected a non-empty image name".into()));
+        }
+        if self.sprites.has_image(name) {
+            self.settle_hits();
+            self.sprites.remove_any(name);
+            self.images_changed();
+        } else {
+            self.sprites.remove_any(name);
+        }
         Ok(())
     }
 
@@ -974,5 +1052,62 @@ mod tests {
             assert_eq!(img.icon().is_opaque(), expected_icon.is_opaque());
             assert_eq!(img.pattern().is_opaque(), expected_pattern.is_opaque());
         }
+    }
+
+    #[test]
+    fn sprite_image_mutations_replace_and_hide_across_densities() {
+        use crate::{Renderer, View, encode_png};
+        let style = |url: &str| {
+            format!(
+                r#"{{"version":8,"sprite":"{url}","sources":{{}},"layers":[{{"id":"bg","type":"background","paint":{{"background-pattern":"p"}}}}]}}"#
+            )
+        };
+        let mut view = View::tile(0, 0, 0, 16);
+        let mut r = Renderer::new(&style("/s"), view).unwrap();
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let sheet = br#"{"p":{"x":0,"y":0,"width":4,"height":4}}"#;
+
+        // Removing a sprite image before its sheet arrives hides it once the sheet loads.
+        r.delete_image("p").unwrap();
+        r.provide("/s.json", Some(sheet));
+        r.provide("/s.png", Some(&encode_png(&red.repeat(16), 4, 4).unwrap()));
+        assert!(!r.sprites.images().contains_key("p"));
+        let empty = r.render().unwrap();
+
+        // Re-adding via set_image_rgba clears the tombstone and draws the new pixels.
+        r.set_image_rgba("p", &green.repeat(16), [4, 4], r#"{"pixelRatio":1,"sdf":true}"#).unwrap();
+        assert!(r.sprites.images()["p"].sdf);
+        assert_eq!(r.sprites.images()["p"].pixel_ratio, 1.0);
+        assert_eq!(&r.render().unwrap()[..4], &green);
+
+        // Updating in place with set_image_rgba replaces the image without removing first.
+        r.set_image_rgba("p", &blue.repeat(16), [4, 4], r#"{"pixelRatio":2}"#).unwrap();
+        assert_eq!(r.sprites.images()["p"].pixel_ratio, 2.0);
+        view.pixel_ratio = 2.;
+        r.set_view(view);
+        r.provide("/s@2x.json", Some(sheet));
+        r.provide("/s@2x.png", Some(&encode_png(&red.repeat(16), 4, 4).unwrap()));
+        assert_eq!(&r.render().unwrap()[..4], &blue);
+
+        // Deleting after a replacement removes the image completely rather than restoring the sheet.
+        r.delete_image("p").unwrap();
+        assert!(!r.sprites.images().contains_key("p"));
+        view.pixel_ratio = 1.;
+        r.set_view(view);
+        assert_eq!(r.render().unwrap(), empty);
+
+        // Switching back to 2x keeps the sprite image hidden.
+        view.pixel_ratio = 2.;
+        r.set_view(view);
+        assert!(!r.sprites.images().contains_key("p"));
+
+        // Changing the style's sprite clears removal tombstones so the new sprite loads normally.
+        r.set_style(&style("/s2")).unwrap();
+        r.provide("/s2@2x.json", Some(sheet));
+        r.provide("/s2@2x.png", Some(&encode_png(&red.repeat(16), 4, 4).unwrap()));
+        assert!(r.sprites.images().contains_key("p"));
+        assert_eq!(&r.render().unwrap()[..4], &red);
     }
 }

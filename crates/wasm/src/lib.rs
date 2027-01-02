@@ -1231,6 +1231,33 @@ pub extern "C" fn renderer_add_image(
     )
 }
 
+/// Registers or replaces `width` x `height` straight-alpha RGBA pixels as an image (including a
+/// sprite image), with the JSON options of a sprite index entry (see `Renderer::set_image_rgba`).
+/// Returns 1, or 0 with an error message in the output buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_set_image(
+    r: u32,
+    name_ptr: *const u8,
+    name_len: usize,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+    width: u32,
+    height: u32,
+    options_ptr: *const u8,
+    options_len: usize,
+) -> u32 {
+    with_inputs(
+        [(name_ptr, name_len), (options_ptr, options_len), (rgba_ptr, rgba_len)],
+        |[name_bytes, options_bytes, rgba_bytes]| {
+            with_renderer(r, |renderer| {
+                let name = String::from_utf8_lossy(name_bytes);
+                let options = String::from_utf8_lossy(options_bytes);
+                checked(renderer.set_image_rgba(&name, rgba_bytes, [width as usize, height as usize], &options))
+            })
+        },
+    )
+}
+
 /// Removes an image registered with `renderer_add_image`. Returns 1, or 0 with an error message in the
 /// output buffer.
 #[unsafe(no_mangle)]
@@ -1239,6 +1266,18 @@ pub extern "C" fn renderer_remove_image(r: u32, ptr: *const u8, len: usize) -> u
         with_renderer(r, |renderer| {
             let name = String::from_utf8_lossy(input);
             checked(renderer.remove_image(&name))
+        })
+    })
+}
+
+/// Removes an image by name, whether added at runtime or loaded from a sprite sheet (see
+/// `Renderer::delete_image`). Returns 1, or 0 with an error message in the output buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_delete_image(r: u32, ptr: *const u8, len: usize) -> u32 {
+    with_inputs([(ptr, len)], |[input]| {
+        with_renderer(r, |renderer| {
+            let name = String::from_utf8_lossy(input);
+            checked(renderer.delete_image(&name))
         })
     })
 }

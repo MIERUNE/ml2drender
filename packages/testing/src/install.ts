@@ -42,7 +42,8 @@ interface Internals {
 }
 type RequestParameters = { url: string } & Pick<RequestInit, 'method' | 'headers' | 'body' | 'credentials' | 'cache'>;
 interface GLImage {
-  data: { width: number; height: number; data: Uint8Array };
+  data: { width: number; height: number; data: Uint8Array } | null;
+  spriteData?: unknown;
   pixelRatio: number;
   sdf: boolean;
   stretchX?: [number, number][];
@@ -76,7 +77,9 @@ interface Wasm {
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;
   renderer_add_image(handle: number, ...args: number[]): number;
+  renderer_set_image?(handle: number, ...args: number[]): number;
   renderer_remove_image(handle: number, ptr: number, len: number): number;
+  renderer_delete_image?(handle: number, ptr: number, len: number): number;
   renderer_needs(handle: number): number;
   renderer_provide(handle: number, url: number, urlLen: number, data: number, dataLen: number, found: number): void;
   renderer_render(handle: number, oldest: number): number;
@@ -269,6 +272,8 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   const refreshes = new Map<string, number>();
   /** Images that came with the style's sprite. */
   const spriteImages = new Set<string>();
+  /** Sprite images already hidden in the renderer after `removeImage`. */
+  const deletedSprites = new Set<string>();
   const reported = new Set<string>();
   /** Features the app has given a state. GL JS merges the changes. */
   const stateful = new Map<string, FeatureIdentifier>();
@@ -365,34 +370,72 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
       if (sprite !== sent.sprite) {
         // The renderer drops every image with the old sprite.
         sentImages.clear();
+        sentVersions.clear();
         spriteImages.clear();
+        deletedSprites.clear();
       }
       Object.assign(sent, { style: styleText, sprite, globalState: '', featureStates: '' });
       changed = true;
     }
 
     const { imageManager } = map.style;
+    const spriteImageIds = (imageManager as unknown as { _spriteImagesIds?: Record<string, string[]> })._spriteImagesIds;
+    for (const ids of Object.values(spriteImageIds ?? {})) {
+      for (const id of ids) spriteImages.add(id);
+    }
+    for (const [id, image] of Object.entries(imageManager.images)) {
+      if ('spriteData' in image) spriteImages.add(id);
+    }
+
     // An image from a sprite has the key `spriteData`, also after GL JS has unpacked it. GL JS has
     // called `render` of the images that tiles use by now (`painter.render`, `keepPreparing`).
-    const images = new Map(Object.entries(imageManager.images).filter(([, image]) => !('spriteData' in image)));
+    // Send runtime images and sprite images modified by `updateImage` (which bumps `version` and unpacks `data`).
+    const canMutateSprites = !!(w.renderer_set_image && w.renderer_delete_image);
+    const overrides = new Map<string, GLImage>();
+    for (const [id, image] of Object.entries(imageManager.images)) {
+      if (image.data && (!('spriteData' in image) || image.version)) overrides.set(id, image);
+    }
     for (const [id, image] of sentImages) {
-      if (images.get(id) === image && sentVersions.get(id) === image.version) continue;
-      withText(w, id, (ptr, len) => check(w, w.renderer_remove_image(handle, ptr, len)));
+      if (overrides.get(id) === image && sentVersions.get(id) === (image.version ?? 0)) continue;
+      if (overrides.has(id) && canMutateSprites) continue;
+      if (id in imageManager.images) {
+        withText(w, id, (ptr, len) => check(w, w.renderer_remove_image(handle, ptr, len)));
+      } else if (canMutateSprites) {
+        withText(w, id, (ptr, len) => check(w, w.renderer_delete_image!(handle, ptr, len)));
+        if (spriteImages.has(id)) deletedSprites.add(id);
+      } else {
+        withText(w, id, (ptr, len) => check(w, w.renderer_remove_image(handle, ptr, len)));
+      }
       sentImages.delete(id);
+      sentVersions.delete(id);
       changed = true;
     }
-    for (const [id, image] of images) {
-      if (sentImages.has(id)) continue;
-      if (spriteImages.has(id)) {
-        failUnsupported(`The replaced sprite image '${id}'`);
+    for (const [id, image] of overrides) {
+      const version = image.version ?? 0;
+      if (sentImages.get(id) === image && sentVersions.get(id) === version) continue;
+      if (!canMutateSprites && spriteImages.has(id)) {
+        failUnsupported('spriteData' in image ? `The sprite image '${id}' after updateImage` : `The replaced sprite image '${id}'`);
         continue;
       }
-      const { data, version = 0, pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight } = image;
+      const { data, pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight } = image;
+      if (!data) continue;
       const options = { pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight };
+      const put = w.renderer_set_image ?? w.renderer_add_image;
       withText(w, id, (n, nl) => withBytes(w, data.data, (d, dl) => withText(w, JSON.stringify(options), (o, ol) =>
-        check(w, w.renderer_add_image(handle, n, nl, d, dl, data.width, data.height, o, ol)))));
+        check(w, put(handle, n, nl, d, dl, data.width, data.height, o, ol)))));
       sentImages.set(id, image);
       sentVersions.set(id, version);
+      deletedSprites.delete(id);
+      changed = true;
+    }
+    for (const id of spriteImages) {
+      if (id in imageManager.images || deletedSprites.has(id)) continue;
+      if (!canMutateSprites) {
+        failUnsupported(`The removed sprite image '${id}'`);
+        continue;
+      }
+      withText(w, id, (ptr, len) => check(w, w.renderer_delete_image!(handle, ptr, len)));
+      deletedSprites.add(id);
       changed = true;
     }
 
@@ -532,9 +575,6 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     if (synchronize(w, style, view, pitch) || context.globalCompositeOperation !== PAINTED) pending = true;
     const ready = loaded.call(map);
     if (ready) {
-      const { images } = map.style.imageManager;
-      for (const [id, image] of Object.entries(images)) if ('spriteData' in image) spriteImages.add(id);
-      for (const id of spriteImages) if (!images[id]) failUnsupported(`The removed sprite image '${id}'`);
       // Texts that GL JS has drawn as one shape, such as Devanagari and Thai syllables.
       const combined = Object.values(map.style.glyphManager.entries)
         .flatMap(({ glyphs }) => cachedGlyphs(glyphs).map(([text]) => text).filter((text) => [...text].length > 1));
@@ -660,7 +700,6 @@ function unsupported(map: GLMap & Internals, style: StyleSpecification): string[
   }
   for (const [id, image] of Object.entries(map.style.imageManager.images)) {
     if (image.isWebGLImage) found.push(`The WebGL image '${id}'`);
-    else if ('spriteData' in image && image.version) found.push(`The sprite image '${id}' after updateImage`);
   }
   return found;
 }
