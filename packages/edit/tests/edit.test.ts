@@ -13,7 +13,12 @@ import {
 import {
   ChunkedSpatialIndex,
   computeDragGuides,
+  computeDrawGuides,
   constrainOrthogonal,
+  GeometryDrawController,
+  insertVertexOnEdge,
+  removeVertex,
+  renderDrawGuidesToCanvas2d,
   renderGuidesToCanvas2d,
   resolveSnap,
   VertexDragController,
@@ -244,5 +249,172 @@ describe('resolveSnap and VertexDragController', () => {
     assert.deepEqual(index.nearestVertices(noCrsFrame, pt, { radiusPx: 10 }), []);
     assert.deepEqual(index.nearestEdges(noCrsFrame, pt, { radiusPx: 10 }), []);
     assert.equal(resolveSnap(index, noCrsFrame, pt), null);
+  });
+});
+
+describe('insertVertexOnEdge and removeVertex', () => {
+  it('splits a shared boundary edge across adjacent parcels at exact midpoint and preserves untouched bits', async () => {
+    const northShared: CrsPoint = [-5980.0, -34990.0];
+    const southShared: CrsPoint = [-5980.0, -35010.0];
+    const features: EditableFeature[] = [
+      {
+        id: 'parcel-101',
+        closed: true,
+        // Shared edge is vertex 1 -> 2 (north -> south)
+        coords: [[-6005.125, -34990.375], northShared, southShared, [-6005.3125, -35010.625]],
+      },
+      {
+        id: 'parcel-102',
+        closed: true,
+        // Shared edge is vertex 3 -> 0 (south -> north, reversed orientation)
+        coords: [northShared, [-5955.875, -34990.1875], [-5955.625, -35010.4375], southShared],
+      },
+    ];
+    const index = new ChunkedSpatialIndex(features, { cellSize: 25 });
+
+    await withPresented([-5980, -35000], 12.0, 22, 1.25, async presented => {
+      const midExpected: CrsPoint = [-5980.0, -35000.0];
+      const midPx = presented.crsToScreen(midExpected)!;
+      const inserted = insertVertexOnEdge(index, presented, [midPx[0] + 1, midPx[1] - 1], {
+        baseRevision: 5,
+        edgeRadiusPx: 10,
+        midpointRadiusPx: 8,
+      });
+      assert.equal(inserted.status, 'ok');
+      if (inserted.status !== 'ok') throw new Error('unreachable');
+      assert.equal(inserted.snappedMidpoint, true);
+      assert.ok(Object.is(inserted.insertedXy[0], midExpected[0]) && Object.is(inserted.insertedXy[1], midExpected[1]));
+      assert.equal(inserted.commit.baseRevision, 5);
+      assert.equal(inserted.commit.updates.length, 2, 'Both parcels sharing the reversed edge must be split together');
+
+      const p101 = inserted.commit.updates.find(u => u.featureId === 'parcel-101')!;
+      const p102 = inserted.commit.updates.find(u => u.featureId === 'parcel-102')!;
+      assert.equal(p101.coords.length, 5);
+      assert.equal(p102.coords.length, 5);
+      assert.deepEqual(p101.coords[2], midExpected);
+      assert.deepEqual(p102.coords[4], midExpected);
+      // Untouched corners remain bit-identical.
+      assert.ok(Object.is(p101.coords[0][0], -6005.125) && Object.is(p101.coords[0][1], -34990.375));
+      assert.ok(Object.is(p102.coords[1][0], -5955.875) && Object.is(p102.coords[1][1], -34990.1875));
+
+      // Apply updates to index, then remove the newly inserted shared vertex in one atomic step.
+      for (const u of inserted.commit.updates) {
+        index.upsertFeature({ id: u.featureId, closed: true, coords: u.coords });
+      }
+      const removed = removeVertex(index, presented, midPx, { baseRevision: 6 });
+      assert.equal(removed.status, 'ok');
+      if (removed.status !== 'ok') throw new Error('unreachable');
+      assert.equal(removed.commit.updates.length, 2);
+      assert.deepEqual(removed.commit.updates.find(u => u.featureId === 'parcel-101')!.coords, features[0].coords);
+      assert.deepEqual(removed.commit.updates.find(u => u.featureId === 'parcel-102')!.coords, features[1].coords);
+    });
+  });
+
+  it('atomically rejects vertex removal if any sharing feature would fall below minimum vertices', async () => {
+    const shared: CrsPoint = [-5980.0, -34990.0];
+    const index = new ChunkedSpatialIndex([
+      {
+        id: 'quad',
+        closed: true,
+        coords: [[-6005, -34990], shared, [-5980, -35010], [-6005, -35010]],
+      },
+      {
+        id: 'triangle',
+        closed: true,
+        coords: [shared, [-5960, -34990], [-5970, -35010]],
+      },
+    ]);
+
+    await withPresented([-5980, -34995], 12.0, 0, 1, async presented => {
+      const sharedPx = presented.crsToScreen(shared)!;
+      const res = removeVertex(index, presented, sharedPx, { baseRevision: 1 });
+      assert.deepEqual(res, { status: 'rejected', reason: 'min-vertices', featureId: 'triangle' });
+    });
+  });
+});
+
+describe('GeometryDrawController and draw guides', () => {
+  it('draws a polygon with snapping, orthogonal lock, mid-draw pan, backspace undo, start-vertex closing, and canvas guides', async () => {
+    const existingCorner: CrsPoint = [-5980.0, -34990.0];
+    const index = new ChunkedSpatialIndex([
+      {
+        id: 'parcel-101',
+        closed: true,
+        coords: [[-6005, -34990], existingCorner, [-5980, -35010], [-6005, -35010]],
+      },
+    ]);
+    const draw = new GeometryDrawController(index);
+
+    await withPresented([-5980, -34992], 12.0, 10, 1.25, async (presented, panTo) => {
+      draw.begin('polygon');
+
+      // 1. First vertex snaps cleanly to existingCorner.
+      const cornerPx = presented.crsToScreen(existingCorner)!;
+      const r1 = draw.addPoint(presented, [cornerPx[0] + 2, cornerPx[1] - 1]);
+      assert.equal(r1.status, 'continued');
+      assert.ok(Object.is(r1.state.vertices[0][0], existingCorner[0]) && Object.is(r1.state.vertices[0][1], existingCorner[1]));
+
+      // 2. Second vertex uses orthogonal lock (eastward from existingCorner, no snap near pointer).
+      const eastFree = presented.crsToScreen([-5962, -34988.5])!;
+      const r2 = draw.addPoint(presented, eastFree, {
+        vertexRadiusPx: 0,
+        edgeRadiusPx: 0,
+        orthogonal: true,
+      });
+      assert.equal(r2.status, 'continued');
+      assert.ok(Object.is(r2.state.vertices[1][1], existingCorner[1]), 'Orthogonal lock must keep northing equal to anchor');
+
+      // 3. Place an unintended vertex, then undo it with Backspace.
+      draw.addPoint(presented, presented.crsToScreen([-5960, -34975])!, { vertexRadiusPx: 0, edgeRadiusPx: 0 });
+      assert.equal(draw.active?.vertices.length, 3);
+      draw.undoLastVertex();
+      assert.equal(draw.active?.vertices.length, 2);
+
+      // 4. Pan mid-draw, place 3rd vertex, and verify preview guides stay aligned with the panned frame.
+      const panned = await panTo([-5970, -34985], 10);
+      const thirdCrs: CrsPoint = [-5965, -34978];
+      const r3 = draw.addPoint(panned, panned.crsToScreen(thirdCrs)!, { vertexRadiusPx: 0, edgeRadiusPx: 0 });
+      assert.equal(r3.status, 'continued');
+      assert.equal(r3.state.vertices.length, 3);
+
+      // Hover near starting vertex on the panned frame -> closingStart activates.
+      const startOnPanned = panned.crsToScreen(existingCorner)!;
+      const hoverState = draw.pointerMove(panned, [startOnPanned[0] - 2, startOnPanned[1] + 2]);
+      assert.equal(hoverState.closingStart, true);
+
+      const guides = computeDrawGuides(panned, hoverState);
+      assert.equal(guides.vertices.length, 3);
+      assert.equal(guides.placedSegments.length, 2);
+      assert.equal(guides.previewSegments.length, 1);
+      assert.ok(guides.snapPoint && Math.hypot(guides.snapPoint[0] - startOnPanned[0], guides.snapPoint[1] - startOnPanned[1]) < 1e-9);
+
+      let strokes = 0, fills = 0;
+      const mockCtx: Canvas2dLike = {
+        save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {}, arc() {}, setLineDash() {},
+        stroke() { strokes++; },
+        fill() { fills++; },
+        strokeStyle: '', fillStyle: '', lineWidth: 1,
+      };
+      renderDrawGuidesToCanvas2d(mockCtx, guides);
+      assert.equal(fills, 3, 'one fill per placed vertex');
+      assert.equal(strokes, 6, 'placed + preview + 3 vertex borders + snap ring');
+
+      // 5. Clicking start vertex closes and finishes the polygon with exact starting coordinates.
+      const closed = draw.addPoint(panned, [startOnPanned[0] - 2, startOnPanned[1] + 2]);
+      assert.equal(closed.status, 'finished');
+      if (closed.status !== 'finished') throw new Error('unreachable');
+      assert.equal(closed.geometry.closed, true);
+      assert.equal(closed.geometry.coords.length, 3);
+      assert.ok(Object.is(closed.geometry.coords[0][0], existingCorner[0]));
+      assert.equal(draw.active, undefined);
+
+      // 6. Polyline finishes cleanly at 2 vertices.
+      draw.begin('polyline');
+      draw.addPoint(panned, panned.crsToScreen([-5975, -34980])!, { vertexRadiusPx: 0, edgeRadiusPx: 0 });
+      assert.equal(draw.finish(), undefined, '1 vertex is not enough for a polyline');
+      draw.addPoint(panned, panned.crsToScreen([-5968, -34980])!, { vertexRadiusPx: 0, edgeRadiusPx: 0 });
+      const line = draw.finish();
+      assert.ok(line && line.closed === false && line.coords.length === 2);
+    });
   });
 });

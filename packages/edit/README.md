@@ -10,6 +10,8 @@ Projected-CRS interactive editing helpers built strictly on the public `@ml2d/re
 - `ChunkedSpatialIndex`: 32-edge contiguous chunk spatial index (`Float64Array` bboxes + hash grid with long-segment overflow + incremental O(chunk) vertex updates) for fast vertex/edge candidate search and shared-corner lookup on both dense single features (e.g. 50,000-vertex coastlines) and large parcel collections.
 - `resolveSnap`: configurable editor snapping rules (vertex priority, edge projection, midpoint snap, optional orthogonal constraint) preserving bit-exact target coordinates.
 - `VertexDragController`: single-drag / single-undo-step state machine supporting shared-vertex drags, panning mid-drag, cancellation, and atomic commit payloads (`{ baseRevision, moves }`).
+- `insertVertexOnEdge` & `removeVertex`: topology-aware vertex insertion (splitting shared edges across adjacent features) and removal with atomic minimum-vertex guards.
+- `GeometryDrawController`, `computeDrawGuides` & `renderDrawGuidesToCanvas2d`: polyline and polygon drawing tool with snapping, orthogonal constraints, start-vertex closing, backspace undo, and presented-frame-aligned preview guides.
 - `computeDragGuides` & `renderGuidesToCanvas2d`: transient handle, rubber-band, and snap-ring geometry computed directly from the presented frame's `crsToScreen` so overlays stay aligned during pans without waiting for a map redraw.
 
 ## Test

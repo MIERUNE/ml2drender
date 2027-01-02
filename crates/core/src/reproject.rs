@@ -431,6 +431,15 @@ impl Warp {
         self.proj.globe_shows(tile, [right, left, bottom, top])
     }
 
+    /// The inverse of a globe's projection, if the globe has no relief.
+    pub(crate) fn globe_inverse(&self) -> Option<crate::projection::GlobeInverse> {
+        #[cfg(feature = "gpu-prototype")]
+        if self.relief.is_some() {
+            return None;
+        }
+        self.proj.globe_inverse()
+    }
+
     /// `planetScaleAtLatitude(center.lat)` for a globe warp, or `1.0` otherwise.
     pub fn planet_scale(&self) -> f64 {
         self.planet_scale

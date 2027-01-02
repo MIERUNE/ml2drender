@@ -14,6 +14,27 @@ export {
   type Canvas2dLike,
   type GuideRenderOptions,
 } from './guides.ts';
+export {
+  insertVertexOnEdge,
+  removeVertex,
+  type FeatureGeometryUpdate,
+  type InsertVertexOptions,
+  type InsertVertexResult,
+  type RemoveVertexOptions,
+  type RemoveVertexResult,
+  type TopologyEditCommit,
+} from './topology.ts';
+export {
+  computeDrawGuides,
+  GeometryDrawController,
+  renderDrawGuidesToCanvas2d,
+  type ActiveDrawState,
+  type AddPointResult,
+  type DrawGuides,
+  type DrawMode,
+  type DrawnGeometry,
+  type DrawPointerOptions,
+} from './draw.ts';
 export type {
   ActiveVertexDrag,
   CandidateQueryOptions,
