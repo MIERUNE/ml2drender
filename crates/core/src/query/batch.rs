@@ -1,14 +1,16 @@
 //! Hits of features that were drawn without tiles, tested against their original coordinates.
 use super::{Bounds, D, Geometry, LayerInfo, Point, QueryHit};
 use crate::{
-    Error, expression as ex,
-    gpu::batch::{Grid, Parts, Placement, Row, Rows, place_in_chunk},
+    Error,
+    batch::{Grid, Parts, Placement, Row, Rows, place_in_chunk},
+    expression as ex,
     mvt::{FeatureId, GeomType},
 };
 use std::sync::Arc;
 
 /// How far lines reach from their center in device pixels.
 #[derive(Clone)]
+#[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 pub(crate) enum Reach {
     Same(f32),
     /// By slot of the chunk, and at least the largest one.
@@ -64,14 +66,14 @@ impl BatchHits {
         for i in 0..count {
             let slot = near.as_ref().map_or(count - 1 - i, |near| near[i] as usize);
             let row = &**self.rows.get(slot);
-            let b = row.bounds;
+            let b = row.bounds();
             if b[0] > east || b[2] < west || b[1] > north || b[3] < south || !*self.shown.get(slot) {
                 continue;
             }
             if !self.touches(row, slot, bounds) {
                 continue;
             }
-            let feature = &row.feature.feature;
+            let feature = &row.feature().feature;
             if let Some(filter) = filter {
                 let ctx = ex::EvalContext::at_zoom(self.zoom.floor()).with_feature(feature);
                 if !filter.evaluate(&ctx).is_truthy() {
@@ -86,15 +88,14 @@ impl BatchHits {
                 occurrence: (0, 0, 0, 0, slot),
                 source_layer: None,
                 geometry: Some(geometry(row)),
-                id: row.feature.id.as_ref().map(|id: &FeatureId| id.to_value().to_json()),
+                id: row.feature().id.as_ref().map(|id: &FeatureId| id.to_value().to_json()),
             })?;
         }
         Ok(())
     }
 
     fn touches(&self, row: &Row, slot: usize, bounds: Bounds) -> bool {
-        let [x, y] = self.place.origin;
-        let screen = |p: &Point| self.place.place([p[0] - x, y - p[1]]);
+        let screen = |p: &Point| self.place.place_crs(*p);
         match &self.reach {
             Some(reach) => {
                 let (chunk, slot) = place_in_chunk(slot);
@@ -103,7 +104,7 @@ impl BatchHits {
                     Reach::Each { of, .. } => of[slot],
                 };
                 reach > 0.
-                    && row.paths.iter().any(|path| {
+                    && row.paths().any(|path| {
                         let points: Vec<_> = path.iter().map(screen).collect();
                         points.windows(2).any(|s| crate::render::line::intersects(s[0], s[1], reach.into(), bounds))
                     })
@@ -121,11 +122,11 @@ impl BatchHits {
 }
 
 fn geometry(row: &Row) -> Geometry {
-    let all = || row.paths.clone();
-    match (row.feature.ty, row.multi) {
+    let all = || row.paths_slice().to_vec();
+    match (row.geom_type(), row.is_multi()) {
         (GeomType::Polygon, false) => Geometry::Polygon(all()),
         (GeomType::Polygon, true) => Geometry::MultiPolygon(row.areas().map(<[_]>::to_vec).collect()),
-        (_, false) => Geometry::LineString(row.paths[0].clone()),
+        (_, false) => Geometry::LineString(row.paths_slice()[0].clone()),
         (_, true) => Geometry::MultiLineString(all()),
     }
 }

@@ -350,12 +350,12 @@ impl Shapes for BatchFill<'_> {
     }
 
     fn mesh_size(&self) -> [usize; 2] {
-        let points = self.0.rows().flat_map(|row| &row.paths).map(Vec::len).sum();
+        let points = self.0.rows().map(crate::batch::Row::point_count).sum();
         [points, points * 3]
     }
 
     fn feature(&self, slot: usize) -> &BucketFeature {
-        &self.0.row(slot).feature
+        self.0.row(slot).feature()
     }
 
     fn log(&self) -> &ChangeLog<usize> {
@@ -403,7 +403,7 @@ pub(crate) fn prepare_batch<'h>(
     layer: &Layer,
     ctx: &Ctx,
     mesh: &BatchMesh,
-    place: (&crate::gpu::batch::Placement, [usize; 4]),
+    place: (&crate::gpu::batch::GpuPlacement, [usize; 4]),
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
 ) -> Result<Vec<TileShapes>, Error> {

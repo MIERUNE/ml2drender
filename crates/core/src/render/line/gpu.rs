@@ -208,12 +208,12 @@ impl Shapes for BatchLine<'_> {
     }
 
     fn mesh_size(&self) -> [usize; 2] {
-        let points: usize = self.chunk.rows().flat_map(|row| &row.paths).map(Vec::len).sum();
+        let points: usize = self.chunk.rows().map(crate::batch::Row::point_count).sum();
         [points * 4, points * 12]
     }
 
     fn feature(&self, slot: usize) -> &BucketFeature {
-        &self.chunk.row(slot).feature
+        self.chunk.row(slot).feature()
     }
 
     fn log(&self) -> &ChangeLog<usize> {
@@ -223,15 +223,15 @@ impl Shapes for BatchLine<'_> {
     fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, (builder, points): &mut (Builder, Vec<P>)) {
         assert!((slot as u32) < ROUND, "too many lines in a batch");
         let Some(row) = self.chunk.build(slot) else { return };
-        let own = self.joints.is_none().then(|| Joints::new(self.layer, self.ctx, Some(&row.feature), &self.tile));
+        let own = self.joints.is_none().then(|| Joints::new(self.layer, self.ctx, Some(row.feature()), &self.tile));
         let joints = own.as_ref().or(self.joints).expect("shared or its own");
         *builder = Builder::default();
-        for path in &row.paths {
+        for path in row.paths() {
             // Normals do not depend on where the vertices count from. So much overscaling leaves out the
             // vertices that keep patterns straight at sharp corners, whose distance is in tile units.
             points.clear();
             points.extend(path.iter().map(|p| [p[0], -p[1]]));
-            joints.add_line(builder, points, row.feature.ty == GeomType::Polygon, f64::INFINITY);
+            joints.add_line(builder, points, row.geom_type() == GeomType::Polygon, f64::INFINITY);
         }
         let line = builder.as_slice();
         mesh.vertices.extend(line.vertices.iter().flat_map(|v| {
@@ -247,7 +247,7 @@ pub(crate) fn prepare_batch<'h>(
     layer: &Layer,
     ctx: &Ctx,
     mesh: &BatchMesh,
-    place: (&crate::gpu::batch::Placement, [usize; 4]),
+    place: (&crate::gpu::batch::GpuPlacement, [usize; 4]),
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
 ) -> Result<(Vec<TileShapes>, bool), Error> {

@@ -11,6 +11,7 @@ use expression::style::LayerType;
 pub use expression::style::{Diagnostic, LayerEdit, Layout, Paint, PropertyName};
 /// MapLibre style expressions, compilation and evaluation.
 pub use ml2drender_style as expression;
+pub(crate) mod batch;
 #[cfg(test)]
 mod cache_profile;
 #[cfg(test)]
@@ -621,6 +622,7 @@ pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
     defer_hits: bool,
+    batch_state: batch::BatchState,
     #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
     /// How far the camera tilts, in degrees.
@@ -845,6 +847,7 @@ impl Renderer {
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
+            batch_state: Default::default(),
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
             pitch: 0.,
@@ -951,8 +954,7 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_state.retain_sources(|id| retained_sources.contains(id));
-        #[cfg(feature = "gpu-prototype")]
-        self.retain_gpu_batches(|id| retained_sources.contains(id));
+        self.retain_batches(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
                 Some(src) => {

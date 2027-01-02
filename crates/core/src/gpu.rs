@@ -147,7 +147,7 @@ pub(crate) struct Meshes {
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
     /// Features that are drawn without tiles.
-    batches: batch::Batches,
+    pub(crate) batches: batch::Batches,
     sheet: Sheet,
     /// The executor's name of the sheet, and the words that its quads and texels have room for.
     sheet_room: Option<(u32, [usize; 2])>,
@@ -1282,11 +1282,11 @@ impl Renderer {
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
                     }
-                    LayerInput::Features { name, .. } if meshes.batches.has(name) => {
+                    LayerInput::Features { src, .. } if let Some(batch) = src.batch() => {
                         let held = |chunk| meshes.live.get(&(layer.index, chunk)).map(|(_, held)| held);
                         let (view, query) = (self.projection.active(), index.is_some());
                         let (shapes, hits) =
-                            meshes.batches.prepare(name, layer, &ctx, view, clip, &shared, held, query)?;
+                            meshes.batches.prepare(batch, layer, &ctx, view, clip, &shared, held, query)?;
                         if let (Some(index), Some(hits)) = (&mut index, hits) {
                             index.batch_layer(layer, clip, hits);
                         }

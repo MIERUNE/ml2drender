@@ -15,6 +15,7 @@ pub(crate) struct Revision {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 pub(crate) enum Changes<T> {
     Unchanged,
     /// For a bucket, positions in `FillBucket::groups`. The other features kept their geometry and
@@ -55,10 +56,12 @@ impl<T: Clone + Ord> ChangeLog<T> {
         }
     }
 
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn now(&self) -> Revision {
         self.now
     }
 
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn since(&self, seen: Revision) -> Changes<T> {
         if seen.generation != self.now.generation || seen.revision < self.forgotten {
             return Changes::Rebuilt;

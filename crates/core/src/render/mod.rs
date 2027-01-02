@@ -3,7 +3,6 @@
 pub(crate) mod atmosphere;
 pub(crate) mod background;
 mod bucket;
-#[cfg(feature = "gpu-prototype")]
 pub(crate) mod changes;
 pub(crate) mod circle;
 mod coordinates;

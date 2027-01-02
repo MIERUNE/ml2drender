@@ -453,6 +453,8 @@ pub(crate) enum SourceStorage {
         /// in-place tile patching without adding any memory to static or cold renders).
         geojson_tile_rows: std::cell::RefCell<HashMap<TileId, Vec<(u8, usize)>>>,
     },
+    /// Untiled features in a projected CRS, owned by this source independently of any backend.
+    Batch(Box<crate::batch::Batch>),
     Raster {
         tiled: TileCache,
     },
@@ -463,6 +465,16 @@ pub(crate) enum SourceStorage {
         dem_tiles: std::cell::RefCell<HashMap<(TileId, i32), (DemTileKey, Rc<render::dem::DemTile>)>>,
     },
     None,
+}
+
+impl SourceStorage {
+    pub(crate) fn empty_geojson() -> Self {
+        Self::GeoJson {
+            last_used: Default::default(),
+            vector: VectorCache::default(),
+            geojson_tile_rows: Default::default(),
+        }
+    }
 }
 
 pub(crate) struct Source {
@@ -517,11 +529,7 @@ impl Source {
                 all_layers: false,
                 requirements: def.requirements,
             },
-            SourceKind::GeoJson => SourceStorage::GeoJson {
-                last_used: Default::default(),
-                vector: VectorCache::default(),
-                geojson_tile_rows: Default::default(),
-            },
+            SourceKind::GeoJson => SourceStorage::empty_geojson(),
             SourceKind::Raster => SourceStorage::Raster { tiled: TileCache::default() },
             SourceKind::RasterDem => SourceStorage::RasterDem {
                 tiled: TileCache::default(),
@@ -543,12 +551,28 @@ impl Source {
     }
 
     #[inline]
+    pub(crate) fn batch(&self) -> Option<&crate::batch::Batch> {
+        match &self.storage {
+            SourceStorage::Batch(batch) => Some(batch),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn batch_mut(&mut self) -> Option<&mut crate::batch::Batch> {
+        match &mut self.storage {
+            SourceStorage::Batch(batch) => Some(batch),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub(crate) fn tiled(&self) -> Option<&TileCache> {
         match &self.storage {
             SourceStorage::Vector { tiled, .. }
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
-            SourceStorage::GeoJson { .. } | SourceStorage::None => None,
+            SourceStorage::GeoJson { .. } | SourceStorage::Batch(_) | SourceStorage::None => None,
         }
     }
 
@@ -558,7 +582,7 @@ impl Source {
             SourceStorage::Vector { tiled, .. }
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
-            SourceStorage::GeoJson { .. } | SourceStorage::None => None,
+            SourceStorage::GeoJson { .. } | SourceStorage::Batch(_) | SourceStorage::None => None,
         }
     }
 
@@ -584,7 +608,10 @@ impl Source {
     pub(crate) fn vector_cache(&self) -> Option<&VectorCache> {
         match &self.storage {
             SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
-            SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
+            SourceStorage::Batch(_)
+            | SourceStorage::Raster { .. }
+            | SourceStorage::RasterDem { .. }
+            | SourceStorage::None => None,
         }
     }
 
@@ -592,7 +619,10 @@ impl Source {
     pub(crate) fn vector_cache_mut(&mut self) -> Option<&mut VectorCache> {
         match &mut self.storage {
             SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
-            SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
+            SourceStorage::Batch(_)
+            | SourceStorage::Raster { .. }
+            | SourceStorage::RasterDem { .. }
+            | SourceStorage::None => None,
         }
     }
 
@@ -661,7 +691,7 @@ impl Source {
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(&tiled.last_used),
             SourceStorage::GeoJson { last_used, .. } => Some(last_used),
-            SourceStorage::None => None,
+            SourceStorage::Batch(_) | SourceStorage::None => None,
         }
     }
 
@@ -682,7 +712,8 @@ impl Source {
     /// Look up or slice a canonical GeoJSON tile, updating its row ordinal cache in lockstep.
     pub(crate) fn cached_geojson_layers(&self, index: &geojson::GeoJsonIndex, canonical: TileId) -> VectorLayers {
         let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &self.storage else {
-            unreachable!("GeoJson data requires GeoJson source storage");
+            static EMPTY: std::sync::OnceLock<Arc<mvt::CachedLayers>> = std::sync::OnceLock::new();
+            return VectorLayers::Ready(Arc::clone(EMPTY.get_or_init(Default::default)));
         };
         vector
             .vector_layers
@@ -834,7 +865,13 @@ impl Source {
                 let data = Data::Image { url: old_url, coordinates: *coordinates, texture: Some(tex) };
                 Self { data, stale: old.stale, ..Self::from_compiled(def) }
             }
-            _ => Self::from_compiled(def),
+            _ => {
+                let mut next = Self::from_compiled(def);
+                if matches!(old.storage, SourceStorage::Batch(_)) && next.kind == SourceKind::GeoJson {
+                    next.storage = old.storage;
+                }
+                next
+            }
         }
     }
 
@@ -873,7 +910,7 @@ impl Source {
                 tiled.clear();
                 dem_tiles.get_mut().clear();
             }
-            SourceStorage::None => {}
+            SourceStorage::Batch(_) | SourceStorage::None => {}
         }
     }
 
@@ -889,7 +926,7 @@ impl Source {
                 geojson_tile_rows.get_mut().clear();
             }
             SourceStorage::RasterDem { dem_tiles, .. } => dem_tiles.get_mut().clear(),
-            SourceStorage::Raster { .. } | SourceStorage::None => {}
+            SourceStorage::Batch(_) | SourceStorage::Raster { .. } | SourceStorage::None => {}
         }
     }
 
@@ -929,7 +966,7 @@ impl Source {
                 // A refreshed or newly provided DEM tile can supply the 2px border of any neighbor.
                 dem_tiles.get_mut().clear();
             }
-            SourceStorage::Raster { .. } | SourceStorage::None => {}
+            SourceStorage::Batch(_) | SourceStorage::Raster { .. } | SourceStorage::None => {}
         }
     }
 
@@ -1004,7 +1041,7 @@ impl Source {
                 tiled.clear();
                 dem_tiles.get_mut().clear();
             }
-            SourceStorage::None => {}
+            SourceStorage::Batch(_) | SourceStorage::None => {}
         }
     }
 
@@ -1070,7 +1107,7 @@ impl Source {
                     });
                 }
             }
-            SourceStorage::None => {}
+            SourceStorage::Batch(_) | SourceStorage::None => {}
         }
     }
 }
@@ -1184,7 +1221,7 @@ impl Source {
                 let slopes: usize = dem_tiles.borrow().values().map(|(_, dt)| dt.bytes()).sum();
                 tiles + slopes
             }
-            SourceStorage::None => 0,
+            SourceStorage::Batch(_) | SourceStorage::None => 0,
         }
     }
 
@@ -1217,7 +1254,7 @@ impl Source {
                     }
                 }
             }
-            SourceStorage::None => {}
+            SourceStorage::Batch(_) | SourceStorage::None => {}
         }
     }
 

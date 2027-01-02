@@ -262,8 +262,7 @@ fn random_edits(seed: u64) {
                         let at = random.below(batch.len());
                         let id = batch[at]["id"].as_u64().unwrap() as usize;
                         batch[at] = feature(id, place, &mut random);
-                        r.edit_gpu_batch("batch", r.gpu.batches.revision("batch"), &json!([batch[at]]), &json!([]))
-                            .unwrap();
+                        r.edit_gpu_batch("batch", r.batch_revision("batch"), &json!([batch[at]]), &json!([])).unwrap();
                     }
                     3 | 4 => {
                         // Sometimes more than there is room for, or far away.
@@ -272,14 +271,14 @@ fn random_edits(seed: u64) {
                         let new: Vec<_> =
                             (next..next + n).map(|id| feature(id, [place[0] + away, place[1]], &mut random)).collect();
                         next += n;
-                        r.edit_gpu_batch("batch", r.gpu.batches.revision("batch"), &json!(new), &json!([])).unwrap();
+                        r.edit_gpu_batch("batch", r.batch_revision("batch"), &json!(new), &json!([])).unwrap();
                         batch.extend(new);
                     }
                     5 if !batch.is_empty() => {
                         let old = batch.remove(random.below(batch.len()));
                         r.edit_gpu_batch(
                             "batch",
-                            r.gpu.batches.revision("batch"),
+                            r.batch_revision("batch"),
                             &json!([]),
                             &json!([old["id"], "unknown"]),
                         )
@@ -371,7 +370,7 @@ fn an_edit_sends_its_feature_only() {
             _ => J::Null,
         };
         let (new, old) = if moved.is_null() { (json!([]), json!([300])) } else { (json!([moved]), json!([])) };
-        r.edit_gpu_batch("batch", r.gpu.batches.revision("batch"), &new, &old).unwrap();
+        r.edit_gpu_batch("batch", r.batch_revision("batch"), &new, &old).unwrap();
         gpu.apply(&r.gpu_frame().unwrap());
         assert_eq!(r.gpu.batches.built() - before, 3, "once for each layer");
         assert_eq!(gpu.header["creates"], json!([]));
@@ -431,14 +430,14 @@ fn features_far_apart_stay_in_place() {
 #[test]
 fn many_edits_send_their_chunks_only() {
     let mut random = Random(11);
-    let n = 64 * crate::gpu::batch::CHUNK;
+    let n = 64 * crate::batch::CHUNK;
     let batch = features(n, &mut random);
     let mut gpu = Gpu::default();
     let mut r = start(&batch, &alone(), &camera(CENTER, 1., 0.));
     gpu.apply(&r.gpu_frame().unwrap());
     let whole = gpu.written;
     // All features of four chunks get more corners than they have room for.
-    let chunk = crate::gpu::batch::CHUNK;
+    let chunk = crate::batch::CHUNK;
     let moved: Vec<J> = (4 * chunk..8 * chunk)
         .map(|id| {
             let ring: Vec<_> = (0..=40).map(|i| f64::from(i % 40) / 40. * std::f64::consts::TAU).collect();
@@ -447,7 +446,7 @@ fn many_edits_send_their_chunks_only() {
         })
         .collect();
     let built = r.gpu.batches.built();
-    r.edit_gpu_batch("batch", r.gpu.batches.revision("batch"), &json!(moved), &json!([])).unwrap();
+    r.edit_gpu_batch("batch", r.batch_revision("batch"), &json!(moved), &json!([])).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(gpu.written < whole / 2, "{} of {whole}", gpu.written);
     assert!(r.gpu.batches.built() - built <= 3 * 2 * 4 * chunk);
@@ -456,12 +455,12 @@ fn many_edits_send_their_chunks_only() {
     assert_same(&gpu, &mut r, &mut start(&all, &alone(), &camera(CENTER, 1., 0.)));
     // New features only send the last chunk, and removing most of them packs the rest.
     let new: Vec<J> = (n..n + 100).map(|id| feature(id, CENTER, &mut random)).collect();
-    r.edit_gpu_batch("batch", r.gpu.batches.revision("batch"), &json!(new), &json!([])).unwrap();
+    r.edit_gpu_batch("batch", r.batch_revision("batch"), &json!(new), &json!([])).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert!(gpu.written < whole / 4, "{} of {whole}", gpu.written);
     all.extend(new);
     let gone: Vec<J> = all.drain(..n - 200).map(|f| f["id"].clone()).collect();
-    r.edit_gpu_batch("batch", r.gpu.batches.revision("batch"), &json!([]), &json!(gone)).unwrap();
+    r.edit_gpu_batch("batch", r.batch_revision("batch"), &json!([]), &json!(gone)).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
     assert_same(&gpu, &mut r, &mut start(&all, &alone(), &camera(CENTER, 1., 0.)));
 }
@@ -476,8 +475,8 @@ fn the_grid_finds_what_a_scan_finds() {
             [x, y, x + w, y + h]
         };
         let mut all: Vec<[f64; 4]> = (0..500).map(|_| some(1000.)).collect();
-        all[7] = crate::gpu::batch::NOWHERE;
-        let mut grid = crate::gpu::batch::Grid::new(all.iter().copied());
+        all[7] = crate::batch::NOWHERE;
+        let mut grid = crate::batch::Grid::new(all.iter().copied());
         for round in 0..200 {
             let slot = round * 7 % all.len();
             // Also beyond the grid.
@@ -512,6 +511,11 @@ fn other_views_and_paint_are_refused_by_name() {
     let mut gpu = Gpu::default();
     let mut r = start(&batch, &alone()[..1], &camera(CENTER, 1., 0.));
     assert!(reasons(&mut gpu, &mut r).is_empty());
+    // Whitespace and key-order differences in PROJJSON still match the batch CRS.
+    let reformatted_crs: J = serde_json::from_str(&crs()).unwrap();
+    let pretty_crs = serde_json::to_string_pretty(&reformatted_crs).unwrap();
+    r.set_projected_view(&ProjectedView { projjson: pretty_crs, ..camera(CENTER, 1., 0.) }).unwrap();
+    assert!(reasons(&mut gpu, &mut r).is_empty());
     let other =
         ProjectedView { projjson: test_crs::geographic(), bbox: [139., 35., 140., 36.], ..camera(CENTER, 1., 0.) };
     r.set_projected_view(&other).unwrap();
@@ -526,7 +530,7 @@ fn retiring_a_source_invalidates_its_batch_and_revision() {
     let rows = features(3, &mut Random(99));
     let view = camera(CENTER, 1., 0.);
     let mut r = start(&rows, &[], &view);
-    let base = r.gpu.batches.revision("batch");
+    let base = r.batch_revision("batch");
     let empty = json!({"type":"geojson","data":{"type":"FeatureCollection","features":[]}});
     let patch = json!({"baseRevision":0,"revision":1,"edits":[
         {"type":"remove-source","id":"batch"},
@@ -546,7 +550,7 @@ fn snapshot_parts_are_atomic_and_never_mix_sources() {
     let rows = features(90, &mut random);
     let view = camera(CENTER, 1., 37.);
     let mut r = start(&rows[..2], &alone(), &view);
-    let base = r.gpu.batches.revision("batch");
+    let base = r.batch_revision("batch");
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
     let part = |value: J| serde_json::to_vec(&value).unwrap();
@@ -568,7 +572,7 @@ fn snapshot_parts_are_atomic_and_never_mix_sources() {
     r.gpu_batch_json(&first).unwrap();
     r.gpu_batch_json(&first).unwrap();
     assert!(r.gpu_batch_json(&end).is_err());
-    assert_eq!(r.gpu.batches.revision("batch"), base);
+    assert_eq!(r.batch_revision("batch"), base);
     r.gpu_batch_json(&begin).unwrap();
     r.gpu_batch_json(&first).unwrap();
     gpu.apply(&r.gpu_frame().unwrap());
@@ -596,7 +600,7 @@ fn streamed_snapshots_and_patches_match_native_rows() {
         serde_json::to_vec(&json!({"source":"batch","base":base,"upsert":rows,"remove":[200]})).unwrap();
     truncated.pop();
     assert!(renderer.gpu_batch_json(&truncated).is_err());
-    assert_eq!(renderer.gpu.batches.revision("batch"), base);
+    assert_eq!(renderer.batch_revision("batch"), base);
     rows[5] = feature(5, CENTER, &mut random);
     rows.remove(6);
     let patch = json!({"upsert":[rows[5]], "remove":[6], "base":base, "source":"batch"});
@@ -611,7 +615,7 @@ fn edits_are_atomic_and_reject_stale_revisions_even_after_replacement() {
     let features = features(6, &mut random);
     let view = camera(CENTER, 1., 0.);
     let mut r = start(&features, &alone(), &view);
-    let base = r.gpu.batches.revision("batch");
+    let base = r.batch_revision("batch");
     let mut gpu = Gpu::default();
     gpu.apply(&r.gpu_frame().unwrap());
     let edit = |v: J| serde_json::to_vec(&v).unwrap();
@@ -631,7 +635,7 @@ fn edits_are_atomic_and_reject_stale_revisions_even_after_replacement() {
         json!({"source":"batch","upsert":[features[0]]}),
     ] {
         assert!(r.gpu_batch_json(&edit(invalid)).is_err());
-        assert_eq!(r.gpu.batches.revision("batch"), base);
+        assert_eq!(r.batch_revision("batch"), base);
     }
     gpu.apply(&r.gpu_frame().unwrap());
     assert_eq!(gpu.written, 0);

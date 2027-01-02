@@ -1224,7 +1224,7 @@ pub(crate) fn batch_shapes<'h, S: Shapes>(
     layer: &Layer,
     ctx: &Ctx,
     chunks: impl Iterator<Item = S>,
-    (place, clip): (&crate::gpu::batch::Placement, [usize; 4]),
+    (gpu_place, clip): (&crate::gpu::batch::GpuPlacement, [usize; 4]),
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
 ) -> Result<Vec<TileShapes>, Error> {
@@ -1234,7 +1234,7 @@ pub(crate) fn batch_shapes<'h, S: Shapes>(
     let mut painters = painters(layer, ctx, &envs, shared);
     let grid = Grid { cells: 1, ..Grid::default() };
     let mut scratch = S::Scratch::default();
-    let [sx, sy, x, y] = place.to_screen;
+    let [sx, sy, x, y] = gpu_place.place.to_screen;
     let prepare = |(i, shapes): (usize, S)| {
         let tile = crate::gpu::batch::chunk_tile(i);
         let known = Known::new(&shapes, held(tile).filter(|h| h.layout.editable()), grid, &painters);
@@ -1249,9 +1249,9 @@ pub(crate) fn batch_shapes<'h, S: Shapes>(
             tile,
             clip,
             owned: false,
-            turn: place.turn,
-            to_screen: [sx * place.unit, sy * place.unit, x, y],
-            anchor: Some(place.anchor),
+            turn: gpu_place.place.turn,
+            to_screen: [sx * gpu_place.unit, sy * gpu_place.unit, x, y],
+            anchor: Some(gpu_place.anchor),
             projected: false,
             revision: shapes.log().now(),
             geometry,

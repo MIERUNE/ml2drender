@@ -891,9 +891,8 @@ impl Renderer {
         retired: HashSet<&str>,
     ) {
         self.feature_state.remove_sources(retired.iter().copied());
-        #[cfg(feature = "gpu-prototype")]
         if !retired.is_empty() {
-            self.retain_gpu_batches(|id| !retired.contains(id));
+            self.retain_batches(|id| !retired.contains(id));
         }
         // The editor validated the final graph. Bind promoted IDs and decoder
         // inputs to the new generation, including layers added in this batch.

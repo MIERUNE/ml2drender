@@ -1,5 +1,4 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
-#[cfg(feature = "gpu-prototype")]
 pub(crate) mod batch;
 pub(crate) mod deferred;
 #[cfg(feature = "gpu-prototype")]
@@ -280,7 +279,6 @@ pub(crate) struct LayerIndex {
     #[cfg(feature = "gpu-prototype")]
     buildings: Vec<extrusion::Placement>,
     /// Of features without tiles, instead of records.
-    #[cfg(feature = "gpu-prototype")]
     batch: Option<batch::BatchHits>,
     records: Vec<Record>,
     shapes: Vec<Shape>,
@@ -319,7 +317,6 @@ impl LayerIndex {
             },
             #[cfg(feature = "gpu-prototype")]
             buildings: Vec::new(),
-            #[cfg(feature = "gpu-prototype")]
             batch: None,
             records: Vec::new(),
             shapes: Vec::new(),
@@ -338,8 +335,11 @@ impl LayerIndex {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
+        if self.batch.is_some() {
+            return false;
+        }
         #[cfg(feature = "gpu-prototype")]
-        if !self.buildings.is_empty() || self.batch.is_some() {
+        if !self.buildings.is_empty() {
             return false;
         }
         self.records.is_empty() && self.delta.as_ref().is_none_or(|d| d.base.records.is_empty())
@@ -445,7 +445,7 @@ impl FeatureIndex {
     }
 
     /// The hits of a layer whose features have no tiles.
-    #[cfg(feature = "gpu-prototype")]
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn batch_layer(&mut self, layer: &Layer, clip: [usize; 4], hits: batch::BatchHits) {
         self.begin_layer(layer, clip);
         self.active().batch = Some(hits);
@@ -647,7 +647,6 @@ impl FeatureIndex {
             } else {
                 bounds
             };
-            #[cfg(feature = "gpu-prototype")]
             if let Some(batch) = &layer.batch {
                 batch.query(&layer.info, bounds, filter.as_ref(), |hit| {
                     hits.serialize_element(hit).map_err(json_error)

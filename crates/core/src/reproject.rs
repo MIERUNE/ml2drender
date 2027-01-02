@@ -115,6 +115,8 @@ pub struct Warp {
     proj: Rc<Projection>,
     /// A hash of the CRS (its PROJJSON), for caches of what depends on the projection alone.
     pub crs_key: u64,
+    /// Lazily canonicalized PROJJSON for conservative batch CRS equality checks.
+    canonical_crs: std::cell::OnceCell<String>,
     bbox: [f64; 4],
     /// Precomputed `full_size / bbox_span` for division-free CRS → full-pixel mapping.
     crs_scale: [f64; 2],
@@ -772,8 +774,20 @@ impl Warp {
         if let Some(previous) = previous {
             warp.rows = Rc::clone(&previous.rows);
             warp.grids = Rc::clone(&previous.grids);
+            if let Some(crs) = previous.canonical_crs.get() {
+                let _ = warp.canonical_crs.set(crs.clone());
+            }
         }
         Ok((warp, camera))
+    }
+
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
+    pub(crate) fn canonical_crs(&self, projjson: &str) -> Result<&str, Error> {
+        if let Some(cached) = self.canonical_crs.get() {
+            return Ok(cached.as_str());
+        }
+        let canonical = crate::batch::canonical_projjson(projjson)?;
+        Ok(self.canonical_crs.get_or_init(|| canonical).as_str())
     }
 
     // Avoid retaining large, lazily populated edge and exact-pixel caches across requests.
@@ -921,6 +935,7 @@ impl Warp {
         Warp {
             proj,
             crs_key,
+            canonical_crs: Default::default(),
             bbox: b,
             crs_scale,
             crs_pixel,
@@ -974,6 +989,7 @@ impl Warp {
         Warp {
             proj: Rc::clone(&self.proj),
             crs_key: self.crs_key,
+            canonical_crs: self.canonical_crs.clone(),
             bbox: self.bbox,
             crs_scale: self.crs_scale,
             crs_pixel: self.crs_pixel,
@@ -1195,13 +1211,13 @@ impl Warp {
         self.crs_to_screen(self.world_to_crs(p))
     }
 
-    #[cfg(feature = "gpu-prototype")]
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn middle(&self) -> [f64; 2] {
         [f64::midpoint(self.bbox[0], self.bbox[2]), f64::midpoint(self.bbox[1], self.bbox[3])]
     }
 
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
-    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
+    #[cfg_attr(not(any(feature = "cpu-extrusion", feature = "gpu-prototype")), allow(dead_code))]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
