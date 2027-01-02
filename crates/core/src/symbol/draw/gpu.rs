@@ -412,7 +412,7 @@ pub(crate) fn gpu_labels(
                     }
                     let (sym, mut size) = item.symbol_and_size(bucket, is_text, t.zoom);
                     if !is_offset {
-                        size *= globe_size(ctx, bucket, sym, item, pitched);
+                        size *= globe_size(ctx, &res, bucket, sym, item, pitched);
                     }
                     let font_scale = symbol_font_scale(size, is_text) as f32;
                     let per_quad = matches!(item.positions, Positions::PerQuad(_));
@@ -463,7 +463,13 @@ pub(crate) fn gpu_labels(
                             let [x, y] = [0, 1].map(|k| ((at[k] - corner[k] / scale[k]) as f32).to_bits());
                             let long = if hidden && ground.is_none() && on_terrain.is_none() {
                                 let world = ctx.tile_to_world(&bucket.tile)(sym.anchor);
-                                ctx.scale_at(world).max(1e-6)
+                                let height_m = res.height_offset(bucket, sym.feature);
+                                let dr = if !bucket.screen_points && (height_m != 0.0 || res.height_anchor_absolute) {
+                                    t.world_to_screen_elevated(world, height_m, res.height_anchor_absolute).1
+                                } else {
+                                    ctx.scale_at(world)
+                                };
+                                dr.max(1e-6)
                             } else {
                                 1.
                             };

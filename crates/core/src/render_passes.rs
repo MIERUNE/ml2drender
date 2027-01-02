@@ -212,7 +212,7 @@ impl Renderer {
         let resolved = frame.get(self, name, src);
         let buckets = &placed.layers[group].1;
         index.begin_layer(layer, clip);
-        index.symbols(ctx, size, buckets, boxes, src.batch(), &|bi| {
+        index.symbols((layer, ctx), size, buckets, boxes, src.batch(), &|bi| {
             let (tile, layers, _) = resolved.layers.get(bi)?;
             debug_assert_eq!(*tile, buckets[bi].tile);
             self.source_layer(src, layer, layers.as_ref())

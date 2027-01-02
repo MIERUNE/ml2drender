@@ -389,12 +389,27 @@ pub struct SymbolFeature {
     icon_hash: u64,
     sort_key: f64,
     icon_image: Option<Rc<crate::sprite::StyleImage>>,
+    height_offset: f32,
     flags: u8,
 }
 
 impl SymbolFeature {
     pub(super) fn new(f: BucketFeature, text: Option<FeatureText>) -> Self {
-        Self { f, geometry: Vec::new(), text, icon_hash: 0, sort_key: 0.0, icon_image: None, flags: 0 }
+        Self {
+            f,
+            geometry: Vec::new(),
+            text,
+            icon_hash: 0,
+            sort_key: 0.0,
+            icon_image: None,
+            height_offset: 0.0,
+            flags: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_height_offset(&mut self, meters: f64) {
+        self.height_offset = if meters.is_finite() { meters as f32 } else { 0.0 };
     }
 
     #[inline]
@@ -487,10 +502,17 @@ pub struct BucketSymbol {
     text_hash: u64,
     icon_hash: u64,
     sort_key: f64,
+    /// Per-feature `symbol-height-offset` in meters (used when data-driven on point symbols).
+    height_offset: f32,
     flags: u8,
 }
 
 impl BucketSymbol {
+    #[inline]
+    pub fn height_offset(&self) -> f64 {
+        f64::from(self.height_offset)
+    }
+
     #[inline]
     pub fn text_hash(&self) -> Option<u64> {
         (self.flags & FLAG_TEXT_HASH != 0).then_some(self.text_hash)
@@ -554,7 +576,8 @@ impl BucketSymbol {
             }
             None => (BucketText(None), Box::default(), 0),
         };
-        Self { f: feature.f, text, text_colors, text_hash, icon_hash, sort_key, flags }
+        let height_offset = feature.height_offset;
+        Self { f: feature.f, text, text_colors, text_hash, icon_hash, sort_key, height_offset, flags }
     }
 }
 
@@ -637,9 +660,26 @@ pub struct Resolved {
     pub icon_pitch_alignment: &'static str,
     pub z_order: &'static str,
     pub sort_by_key: bool,
+    /// `symbol-height-anchor` is `"absolute"` (point placement only).
+    pub height_anchor_absolute: bool,
+    /// `Some(meters)` when `symbol-height-offset` is feature-constant (or 0.0 when unset);
+    /// `None` when data-driven (read per-feature from `BucketSymbol::height_offset`).
+    pub height_offset_const: Option<f64>,
 }
 
 impl Resolved {
+    /// Point symbol elevation offset in meters for feature `fi` of `bucket`.
+    #[inline]
+    pub(crate) fn height_offset(&self, bucket: &SymbolBucket, fi: usize) -> f64 {
+        if self.placement != "point" {
+            return 0.0;
+        }
+        match self.height_offset_const {
+            Some(v) => v,
+            None => bucket.features[fi].height_offset(),
+        }
+    }
+
     /// Placement and drawing use the current camera even when reusing a tile bucket.
     pub fn for_view(layer: &Layer, ctx: &Ctx, _tile: &RenderTile) -> Resolved {
         Self::at_zoom(layer, ctx, ctx.transform.zoom)
@@ -708,6 +748,16 @@ impl Resolved {
             _ => "",
         };
         let sort_by_key = z_order != "viewport-y" && !layer.layout(K::SymbolSortKey).is_constant();
+        let height_anchor_absolute = placement == "point" && eval(K::SymbolHeightAnchor).as_str() == Some("absolute");
+        let height_prop = layer.layout(K::SymbolHeightOffset);
+        let height_offset_const = if placement != "point" || !layer.layout_properties().is_set(K::SymbolHeightOffset) {
+            Some(0.0)
+        } else if height_prop.is_feature_constant() {
+            let v = num(&height_prop.evaluate(eval_ctx));
+            Some(if v.is_finite() { v } else { 0.0 })
+        } else {
+            None
+        };
         Resolved {
             placement,
             text_rotation_alignment,
@@ -716,6 +766,8 @@ impl Resolved {
             icon_pitch_alignment,
             z_order,
             sort_by_key,
+            height_anchor_absolute,
+            height_offset_const,
         }
     }
 

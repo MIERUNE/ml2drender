@@ -936,6 +936,7 @@ projection/globe/raster-warped
 projection/globe/sky
 projection/globe/sky-transition
 projection/globe/sky-vertical-perspective
+projection/globe/symbol-height-offset-behind-horizon
 projection/globe/terrain/circle-pitch-alignment/map-scale-map
 projection/globe/terrain/circle-pitch-alignment/map-scale-viewport
 projection/globe/terrain/circle-pitch-alignment/viewport-scale-map
@@ -1380,6 +1381,7 @@ symbol-geometry/multipoint
 symbol-geometry/multipolygon
 symbol-geometry/point
 symbol-geometry/polygon
+symbol-height-offset/collision-with-grounded-symbol
 symbol-placement/line
 symbol-placement/line-center
 symbol-placement/line-center-buffer

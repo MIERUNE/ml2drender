@@ -3,9 +3,7 @@
   "globe_layer_types": {
     "fill-extrusion": "CPU buildings on a globe"
   },
-  "layout_properties": {
-    "symbol-height-offset": "3D symbol altitude"
-  },
+  "layout_properties": {},
   "source_types": {
     "video": "only a static local VP8 keyframe is supported",
     "canvas": "canvas source (browser only)"

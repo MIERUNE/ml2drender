@@ -66,13 +66,17 @@ fn sort_by_key(hits: &mut [Hit<'_>]) {
 impl FeatureIndex {
     pub(crate) fn symbols<'a>(
         &mut self,
-        ctx: &Ctx,
+        (layer, ctx): (&crate::style::Layer, &Ctx),
         (width, height): (usize, usize),
         buckets: &[Rc<SymbolBucket>],
         boxes: &[QueryBoxes],
         batch: Option<&crate::batch::Batch>,
         source: &dyn Fn(usize) -> Option<&'a mvt::Layer>,
     ) {
+        #[cfg(not(feature = "gpu-prototype"))]
+        let _ = layer;
+        #[cfg(feature = "gpu-prototype")]
+        let resolved = buckets.first().map(|first| crate::symbol::layout::Resolved::for_view(layer, ctx, &first.tile));
         let [sx, sy] = screen_scale(ctx.transform, width, height);
         let x = |v: f64| width as f64 * 0.5 + v * sx;
         let y = |v: f64| height as f64 * 0.5 + v * sy;
@@ -107,8 +111,16 @@ impl FeatureIndex {
                         let world = ctx.tile_to_world(&bucket.tile)(bucket.instances[i].anchor);
                         // What lies on terrain is painted over by all buildings.
                         let lies = hit.lies && ctx.transform.warp().is_some_and(|warp| warp.relief().is_some());
-                        let scale = if lies { f64::INFINITY } else { ctx.scale_at(world) };
-                        (ctx.transform.world_to_screen(world), scale)
+                        let (height_m, absolute) = resolved.as_ref().map_or((0.0, false), |res| {
+                            (res.height_offset(bucket, bucket.instances[i].feature), res.height_anchor_absolute)
+                        });
+                        if !bucket.screen_points && (height_m != 0.0 || absolute) {
+                            let (screen, dr, ..) = ctx.transform.world_to_screen_elevated(world, height_m, absolute);
+                            (screen, if lies { f64::INFINITY } else { dr })
+                        } else {
+                            let scale = if lies { f64::INFINITY } else { ctx.scale_at(world) };
+                            (ctx.transform.world_to_screen(world), scale)
+                        }
                     } else {
                         ([0.; 2], 1.)
                     };

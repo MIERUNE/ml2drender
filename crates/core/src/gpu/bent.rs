@@ -440,7 +440,12 @@ impl Bent {
     }
 
     fn place(&self, m: [f64; 2]) -> Option<([f64; 2], f64)> {
-        let place = self.eye.project(self.eye.at(m, self.grid(m).sample(m)), self.lift());
+        self.place_at(m, 0., false)
+    }
+
+    fn place_at(&self, m: [f64; 2], height_m: f64, absolute: bool) -> Option<([f64; 2], f64)> {
+        let base = if absolute { 0. } else { self.grid(m).sample(m) };
+        let place = self.eye.project(self.eye.at(m, base + height_m), self.lift());
         (place.1 > self.eye.distance * 0.01).then_some(place)
     }
 
@@ -462,14 +467,27 @@ impl Bent {
 
     /// Whether the ground hides what stands at a point. Outside the view, nothing in front of the horizon is hidden.
     pub(super) fn hides(&self, m: [f64; 2]) -> bool {
+        self.hides_at(m, 0., false)
+    }
+
+    pub(super) fn project_elevated(&self, m: [f64; 2], height_m: f64, absolute: bool) -> ([f64; 2], f64, bool, f64) {
+        let Some((at, w)) = self.place_at(m, height_m, absolute) else {
+            return ([f64::NAN; 2], 0., true, self.correction(m));
+        };
+        let occluded = self.hides_at(m, height_m, absolute);
+        (at, self.eye.distance / w, occluded, self.correction(m))
+    }
+
+    fn hides_at(&self, m: [f64; 2], height_m: f64, absolute: bool) -> bool {
         // The other side of the world has another copy.
         if (m[0] - self.eye.center[0]).abs() > 0.5 {
             return true;
         }
-        let Some((_, w)) = self.place(m) else { return true };
+        let Some((_, w)) = self.place_at(m, height_m, absolute) else { return true };
         let eye = &self.eye;
         let up = RAISE * eye.ratio * w / eye.distance / eye.meter();
-        let from = eye.at(m, self.grid(m).sample(m) + up);
+        let base = if absolute { 0. } else { self.grid(m).sample(m) };
+        let from = eye.at(m, base + height_m + up);
         let (at, w) = eye.project(from, self.lift());
         if w <= eye.distance * 0.01 {
             return true;

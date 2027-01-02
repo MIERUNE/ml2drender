@@ -515,6 +515,19 @@ impl TileProjection {
         let persp_ratio = (0.5 + 0.5 * dist_ratio).clamp(0.0, 4.0);
         Some((dist_ratio, persp_ratio, occluded, corr))
     }
+
+    /// Tile units raised by `height_m` meters → `(grid_px, dist_ratio, persp_ratio, occluded, pitched_corr)`.
+    #[inline]
+    fn project_elevated(&self, p: P, height_m: f64, absolute: bool) -> (P, f64, f64, bool, f64) {
+        if self.screen_points {
+            return (p.map(|v| v + self.padding), 1.0, 1.0, false, 1.0);
+        }
+        let (s, dist_ratio, occluded, corr) =
+            self.transform.world_to_screen_elevated(self.world(p), height_m, absolute);
+        let persp_ratio = (0.5 + 0.5 * dist_ratio).clamp(0.0, 4.0);
+        let r = self.transform.pixel_ratio;
+        ([s[0] / r + self.padding, s[1] / r + self.padding], dist_ratio, persp_ratio, occluded, corr)
+    }
 }
 
 /// The axes of a box turned by an angle given by its sine and cosine.
@@ -1099,6 +1112,9 @@ struct Settings {
     /// `getAvoidEdges`: in a tile view, `symbol-placement: line` labels and `symbol-avoid-edges` stay inside the tile.
     avoid_edges: Option<[f64; 4]>,
     debug: bool,
+    height_anchor_absolute: bool,
+    height_offset_const: Option<f64>,
+    is_point: bool,
 }
 
 impl Settings {
@@ -1152,6 +1168,9 @@ impl Settings {
             ),
             avoid_edges: zs.avoid_edges.then(|| borders.expect("tiled placement borders")),
             debug: lb.debug,
+            height_anchor_absolute: res.height_anchor_absolute,
+            height_offset_const: res.height_offset_const,
+            is_point: res.placement == "point",
         }
     }
 }
@@ -1344,41 +1363,78 @@ impl<'a> BucketPlacer<'a> {
             }
         }
         r += shift;
-        let at =
-            |p: &BoxParams| self.proj.project([inst.anchor[0] + p.translation[0], inst.anchor[1] + p.translation[1]]);
+        let height_m = self.height_offset(inst.feature);
+        let elevated = height_m != 0.0 || self.settings.height_anchor_absolute;
+        let at = |p: &BoxParams| {
+            let a = [inst.anchor[0] + p.translation[0], inst.anchor[1] + p.translation[1]];
+            if elevated {
+                self.proj.project_elevated(a, height_m, self.settings.height_anchor_absolute).0
+            } else {
+                self.proj.project(a)
+            }
+        };
         let (t, i) = (at(&self.settings.text_params), at(&self.settings.icon_params));
         [t[0].min(i[0]) - r, t[1].min(i[1]) - r, t[0].max(i[0]) + r, t[1].max(i[1]) + r]
     }
 
+    #[inline]
+    fn height_offset(&self, feature: usize) -> f64 {
+        if !self.settings.is_point {
+            return 0.0;
+        }
+        match self.settings.height_offset_const {
+            Some(v) => v,
+            None => self.bucket.features[feature].height_offset(),
+        }
+    }
+
     /// `getProjectedCollisionBoundaries` at pitch 0 (with globe perspective & pitch-with-map).
     fn project_box(&self, inst: &SymbolInstance, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> [f64; 4] {
-        self.box_at(self.anchor(inst, b), b, p, shift).0
+        self.box_at(self.anchor(inst, b), self.height_offset(inst.feature), b, p, shift).0
     }
 
     /// Returns `(aabb, occluded, perspective_ratio)`.
     #[cfg(test)]
     fn project_box_with_status(&self, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool, f64) {
-        self.box_at(b.anchor_f64(), b, p, shift)
+        self.box_at(b.anchor_f64(), 0.0, b, p, shift)
     }
 
     fn anchor(&self, inst: &SymbolInstance, b: &CollisionBox) -> P {
         if self.bucket.screen_points { inst.anchor } else { b.anchor_f64() }
     }
 
-    fn box_at(&self, at: P, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool, f64) {
+    fn box_at(&self, at: P, height_m: f64, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool, f64) {
         let anchor = [at[0] + p.translation[0], at[1] + p.translation[1]];
+        let absolute = self.settings.height_anchor_absolute;
+        let elevated = height_m != 0.0 || absolute;
         let mut persp_ratio = 1.0;
-        if let Some((dist_ratio, ratio, occluded, pitched_corr)) = self.proj.globe_perspective(anchor) {
+        let pt = if elevated {
+            let (pt, dist_ratio, ratio, occluded, pitched_corr) =
+                self.proj.project_elevated(anchor, height_m, absolute);
             if occluded {
                 return ([f64::NAN; 4], true, ratio);
             }
-            if p.pitch_with_map {
-                let (aabb, visible) = self.project_pitched_box(b, p, shift, anchor, dist_ratio, pitched_corr);
+            if p.pitch_with_map && self.proj.transform.warp().is_some_and(|w| w.perspective_marks()) {
+                let (aabb, visible) =
+                    self.project_pitched_box(b, p, shift, anchor, height_m, absolute, dist_ratio, pitched_corr);
                 return (aabb, !visible, ratio);
             }
             persp_ratio = ratio;
-        }
-        let pt = self.proj.project(anchor);
+            pt
+        } else {
+            if let Some((dist_ratio, ratio, occluded, pitched_corr)) = self.proj.globe_perspective(anchor) {
+                if occluded {
+                    return ([f64::NAN; 4], true, ratio);
+                }
+                if p.pitch_with_map {
+                    let (aabb, visible) =
+                        self.project_pitched_box(b, p, shift, anchor, 0.0, false, dist_ratio, pitched_corr);
+                    return (aabb, !visible, ratio);
+                }
+                persp_ratio = ratio;
+            }
+            self.proj.project(anchor)
+        };
         let m = p.text_pixel_ratio * persp_ratio;
         if !p.rotate_with_map {
             let [sx, sy] = shift.map_or([0.0, 0.0], |s| [s[0] * m, s[1] * m]);
@@ -1391,7 +1447,11 @@ impl<'a> BucketPlacer<'a> {
             return (aabb, false, persp_ratio);
         }
         // `_projectCollisionBox` with the screen direction of the tile's x axis.
-        let east = self.proj.project([anchor[0] + 1.0, anchor[1]]);
+        let east = if elevated {
+            self.proj.project_elevated([anchor[0] + 1.0, anchor[1]], height_m, absolute).0
+        } else {
+            self.proj.project([anchor[0] + 1.0, anchor[1]])
+        };
         let axis = if self.bucket.screen_points {
             (-self.ctx.transform.heading_rad()).sin_cos()
         } else {
@@ -1401,12 +1461,15 @@ impl<'a> BucketPlacer<'a> {
     }
 
     /// A box that lies on the globe: its bounds on the screen, and whether any of it is visible.
+    #[expect(clippy::too_many_arguments)]
     fn project_pitched_box(
         &self,
         b: &CollisionBox,
         p: &BoxParams,
         shift: Option<P>,
         anchor: P,
+        height_m: f64,
+        absolute: bool,
         dist_ratio: f64,
         pitched_corr: f64,
     ) -> ([f64; 4], bool) {
@@ -1425,13 +1488,19 @@ impl<'a> BucketPlacer<'a> {
         let pure_globe = t.warp().filter(|w| w.globeness() == 1.);
         let inv_world = 1.0 / t.world_size;
         let inv_dpr = 1.0 / t.pixel_ratio;
+        let elevated = height_m != 0.0 || absolute;
         let mut any_visible = false;
         let points = box_outline(b, scale, anchor, axes, turn, shift).into_iter().filter_map(|p| {
             let w = self.proj.world(p);
             // GL JS tests visibility separately from the bounds of all eight points.
-            let (s, visible) = match pure_globe {
-                Some(warp) => warp.globe_pure_project_screen([w[0] * inv_world, w[1] * inv_world]),
-                None => (t.on_map(w)?, true),
+            let (s, visible) = if elevated {
+                let (s, _, occluded, _) = t.world_to_screen_elevated(w, height_m, absolute);
+                (s, !occluded)
+            } else {
+                match pure_globe {
+                    Some(warp) => warp.globe_pure_project_screen([w[0] * inv_world, w[1] * inv_world]),
+                    None => (t.on_map(w)?, true),
+                }
             };
             any_visible |= visible;
             Some(s.map(|v| v * inv_dpr + self.proj.padding)).filter(|s| s[0].is_finite() && s[1].is_finite())
@@ -1451,7 +1520,8 @@ impl<'a> BucketPlacer<'a> {
         shift: Option<P>,
     ) -> ([f64; 4], bool, bool) {
         const PERSPECTIVE_RATIO_CUTOFF: f64 = 0.6;
-        let (bx, occluded, persp_ratio) = self.box_at(self.anchor(inst, b), b, p, shift);
+        let (bx, occluded, persp_ratio) =
+            self.box_at(self.anchor(inst, b), self.height_offset(inst.feature), b, p, shift);
         #[cfg(feature = "label-reports")]
         {
             use super::trace::Reason;
@@ -1581,15 +1651,22 @@ impl<'a> BucketPlacer<'a> {
         }
         let bucket = self.bucket;
         let inst = &bucket.instances[i];
+        let height_m = self.height_offset(inst.feature);
+        let elevated = height_m != 0.0 || self.settings.height_anchor_absolute;
         let is_globe = self.ctx.transform.warp().is_some_and(|w| w.is_globe());
         // A world copy past a projection's antimeridian (also drawn on the map's other side).
-        if (!is_globe && !self.proj.in_domain(inst.anchor)) || self.skipped(i) {
+        // Elevated symbols may remain visible above the horizon even when their ground point is not.
+        if (!is_globe && !elevated && !self.proj.in_domain(inst.anchor)) || self.skipped(i) {
             return false;
         }
         if let Some(filter) = self.filter {
             let f = &bucket.features[inst.feature].f;
             let env = self.ctx.eval_environment(bucket.tile.overscaled_z as f64);
-            let env = if let Some((ratio, ..)) = self.proj.globe_perspective(inst.anchor) {
+            let env = if elevated {
+                let (_, ratio, ..) =
+                    self.proj.project_elevated(inst.anchor, height_m, self.settings.height_anchor_absolute);
+                env.with_distance_from_camera(ratio.recip())
+            } else if let Some((ratio, ..)) = self.proj.globe_perspective(inst.anchor) {
                 env.with_distance_from_camera(ratio.recip())
             } else {
                 let t = self.ctx.transform;

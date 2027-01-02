@@ -459,3 +459,234 @@ fn direct_text_field_get_matches_vm_evaluation_across_types_and_edits() {
         }
     }
 }
+
+#[test]
+fn symbol_height_offset_lifts_point_labels_and_queries_on_pitched_mercator() {
+    use serde_json::json;
+    let style = json!({
+        "version": 8,
+        "sprite": "/sheet",
+        "sources": {
+            "pts": {
+                "type": "geojson",
+                "data": {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {"type": "Feature", "id": 1, "properties": {"h": 0}, "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}},
+                        {"type": "Feature", "id": 2, "properties": {"h": 200}, "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}}
+                    ]
+                }
+            }
+        },
+        "layers": [{
+            "id": "lbl",
+            "type": "symbol",
+            "source": "pts",
+            "layout": {
+                "symbol-placement": "point",
+                "symbol-height-offset": ["get", "h"],
+                "icon-image": "bar",
+                "icon-allow-overlap": true,
+                "icon-ignore-placement": true
+            }
+        }]
+    })
+    .to_string();
+    let sheet_png = encode_png(&[255; 512], 16, 8).unwrap();
+    let provide_sheet = |r: &mut Renderer| {
+        let _ = r.needs();
+        r.provide("/sheet.json", Some(br#"{"bar":{"x":0,"y":0,"width":16,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&sheet_png));
+        assert!(r.needs().is_empty());
+    };
+    let view = View {
+        center: [0.0, 0.0],
+        zoom: 15.0,
+        bearing: 0.0,
+        width: 256,
+        height: 256,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let mut r = Renderer::new(&style, view).unwrap();
+    assert!(r.set_pitch(60.0));
+    r.enable_feature_queries();
+    provide_sheet(&mut r);
+    let img = r.render().unwrap();
+    let index = r.take_feature_index().unwrap();
+    let ids = |bbox: [f64; 4]| -> Vec<u64> {
+        let out: J = serde_json::from_str(&index.query_json(&json!({"bounds": bbox}).to_string()).unwrap()).unwrap();
+        out.as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|f| f["id"].as_u64().or_else(|| f["id"].as_f64().map(|v| v as u64)))
+            .collect()
+    };
+    // Ground feature (h = 0) stays at center (128, 128); 200 m feature lifts well above center (y < 90).
+    let hits_center = ids([128.0, 128.0, 128.0, 128.0]);
+    assert!(hits_center.contains(&1));
+    assert!(!hits_center.contains(&2));
+    let hits_upper = ids([120.0, 10.0, 136.0, 95.0]);
+    assert!(hits_upper.contains(&2));
+    // Confirm actual ink exists in the upper half above the grounded icon.
+    let pixels = img.as_slice();
+    let upper_ink = (10..95).flat_map(|y| (110..146).map(move |x| pixels[(y * 256 + x) * 4 + 3])).any(|a| a > 128);
+    assert!(upper_ink, "elevated symbol should draw in upper region");
+
+    // Editing symbol-height-offset to a constant 0 collapses both labels to the ground and matches a fresh renderer.
+    r.set_layout_property("lbl", "symbol-height-offset", json!(0)).unwrap();
+    let flat_edited = r.render().unwrap();
+    let mut fresh_style: J = serde_json::from_str(&style).unwrap();
+    fresh_style["layers"][0]["layout"]["symbol-height-offset"] = json!(0);
+    let mut fresh = Renderer::new(&fresh_style.to_string(), view).unwrap();
+    assert!(fresh.set_pitch(60.0));
+    provide_sheet(&mut fresh);
+    assert_eq!(flat_edited, fresh.render().unwrap());
+}
+
+#[test]
+fn symbol_height_offset_shows_high_satellite_and_hides_low_behind_globe_horizon() {
+    use serde_json::json;
+    let style = json!({
+        "version": 8,
+        "projection": {"type": "globe"},
+        "sprite": "/sheet",
+        "sources": {
+            "sat": {
+                "type": "geojson",
+                "maxzoom": 0,
+                "data": {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {"type": "Feature", "id": 1, "properties": {"h": 350000}, "geometry": {"type": "Point", "coordinates": [92.0, 15.0]}},
+                        {"type": "Feature", "id": 2, "properties": {"h": 50000}, "geometry": {"type": "Point", "coordinates": [92.0, -15.0]}}
+                    ]
+                }
+            }
+        },
+        "layers": [{
+            "id": "sat",
+            "type": "symbol",
+            "source": "sat",
+            "layout": {
+                "symbol-placement": "point",
+                "symbol-height-offset": ["get", "h"],
+                "symbol-height-anchor": "absolute",
+                "icon-image": "bar",
+                "icon-allow-overlap": true,
+                "icon-ignore-placement": true
+            }
+        }]
+    })
+    .to_string();
+    let view = View {
+        center: [0.0, 0.0],
+        zoom: 1.0,
+        bearing: 0.0,
+        width: 512,
+        height: 512,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let mut r = Renderer::new(&style, view).unwrap();
+    r.enable_feature_queries();
+    let _ = r.needs();
+    r.provide("/sheet.json", Some(br#"{"bar":{"x":0,"y":0,"width":16,"height":8,"pixelRatio":1}}"#));
+    r.provide("/sheet.png", Some(&encode_png(&[255; 512], 16, 8).unwrap()));
+    assert!(r.needs().is_empty());
+    let img = r.render().unwrap();
+    let index = r.take_feature_index().unwrap();
+    let out: J = serde_json::from_str(&index.query_json(r#"{"bounds":[0,0,512,512]}"#).unwrap()).unwrap();
+    let ids: Vec<u64> = out
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_u64().or_else(|| f["id"].as_f64().map(|v| v as u64)))
+        .collect();
+    assert!(ids.contains(&1), "350 km satellite must show");
+    assert!(!ids.contains(&2), "50 km satellite must be hidden");
+    assert!(img.as_chunks::<4>().0.iter().any(|p| p[3] > 150));
+}
+
+#[cfg(feature = "gpu-prototype")]
+#[test]
+fn symbol_height_anchor_ground_vs_absolute_on_terrain() {
+    use serde_json::json;
+    let make_style = |offset: f64, anchor: &str| {
+        json!({
+            "version": 8,
+            "sprite": "/sheet",
+            "sources": {
+                "pts": {
+                    "type": "geojson",
+                    "data": {
+                        "type": "FeatureCollection",
+                        "features": [
+                            {"type": "Feature", "id": 1, "properties": {}, "geometry": {"type": "Point", "coordinates": [0.0, 0.0]}}
+                        ]
+                    }
+                }
+            },
+            "layers": [{
+                "id": "lbl",
+                "type": "symbol",
+                "source": "pts",
+                "layout": {
+                    "symbol-placement": "point",
+                    "symbol-height-offset": offset,
+                    "symbol-height-anchor": anchor,
+                    "icon-image": "bar",
+                    "icon-allow-overlap": true,
+                    "icon-ignore-placement": true
+                }
+            }]
+        })
+        .to_string()
+    };
+    let red_icon: Vec<u8> = [255u8, 0, 0, 255].repeat(16 * 8);
+    let sheet_png = encode_png(&red_icon, 16, 8).unwrap();
+    let view = View {
+        center: [0.0, 0.0],
+        zoom: 15.0,
+        bearing: 0.0,
+        width: 256,
+        height: 256,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let run = |plateau: f32, offset: f64, anchor: &str| -> Option<f64> {
+        let mut r = Renderer::new(&make_style(offset, anchor), view).unwrap();
+        let samples = vec![plateau; 9];
+        r.set_terrain([-0.02, -0.02, 0.02, 0.02], [3, 3], samples).unwrap();
+        let _ = r.needs();
+        r.provide("/sheet.json", Some(br#"{"bar":{"x":0,"y":0,"width":16,"height":8,"pixelRatio":1}}"#));
+        r.provide("/sheet.png", Some(&sheet_png));
+        assert!(r.needs().is_empty());
+        let img = r.render_at_pitch(55.0).unwrap();
+        // Find average y of drawn red icon pixels.
+        let (mut sum_y, mut count) = (0.0, 0usize);
+        for y in 0..256 {
+            for x in 0..256 {
+                let off = (y * 256 + x) * 4;
+                if img[off] > 200 && img[off + 1] < 50 && img[off + 2] < 50 && img[off + 3] > 200 {
+                    sum_y += y as f64;
+                    count += 1;
+                }
+            }
+        }
+        (count > 0).then(|| sum_y / count as f64)
+    };
+    // Above a 100 m plateau with offset 200 m: ground (300 m) sits higher than absolute (200 m).
+    let y_ground = run(100.0, 200.0, "ground").expect("ground anchor must draw");
+    let y_absolute = run(100.0, 200.0, "absolute").expect("absolute anchor above plateau must draw");
+    assert!(
+        y_ground + 15.0 < y_absolute,
+        "ground anchor ({y_ground:.1}) must sit higher than absolute ({y_absolute:.1})"
+    );
+    // Under a 300 m plateau with offset 100 m: ground (400 m) draws while absolute (100 m) is occluded by terrain.
+    assert!(run(300.0, 100.0, "ground").is_some(), "ground anchor above 300 m plateau must draw");
+    assert!(run(300.0, 100.0, "absolute").is_none(), "absolute anchor below 300 m plateau must be occluded");
+}
