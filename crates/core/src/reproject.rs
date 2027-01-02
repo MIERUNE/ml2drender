@@ -1328,6 +1328,12 @@ impl Warp {
         (0..h).flat_map(move |y| self.world_row(y + o, o, o + w))
     }
 
+    /// Mercator coordinates (world = 1) for pixels `x0..x1` of output row `y`.
+    pub(crate) fn pixel_world_row(&self, y: usize, x0: usize, x1: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let o = self.offset;
+        self.world_row(y + o, x0 + o, x1 + o)
+    }
+
     // A cell can straddle the limb even if all four corners miss the disk.
     // Use full-frame coordinates, including for a cropped warp.
     #[inline]
