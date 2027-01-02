@@ -59,6 +59,7 @@ impl Renderer {
             return;
         }
         self.queries_enabled = true;
+        self.forget_draw_zooms();
         self.invalidate_frame();
         for src in self.sources.values_mut() {
             // Existing constant-paint fill and line buckets can lack individual feature IDs.

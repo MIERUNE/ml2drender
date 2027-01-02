@@ -7,9 +7,10 @@ use std::sync::Arc;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::LIVE_RENDERERS;
 use crate::expression::analysis::PropertyKeys;
+use crate::expression::style::LayerType;
 use crate::hash::HashMap;
-use crate::source::{Data, SourceKind, TileData, TileJson, stamp};
-use crate::tile::TileId;
+use crate::source::{Data, DrawZoom, Source, SourceKind, TileData, TileJson, stamp};
+use crate::tile::{RenderTile, TileId};
 use crate::{
     FrameNeeds, FrameTiles, GlyphCache, LocalGlyph, Partial, Renderer, Resource, SpriteCache, image, mvt, render,
     style, symbol, tile,
@@ -359,7 +360,9 @@ impl Renderer {
                     out.insert(url.clone());
                 }
                 Data::Tiled(tj) if !tj.tiles.is_empty() => {
-                    for t in self.resolve(src).1 {
+                    let missing = self.resolve(src).1;
+                    self.note_draw_zoom(src, &missing);
+                    for t in missing {
                         out.insert(self.request_tile(id, tj, t));
                     }
                 }
@@ -702,12 +705,127 @@ impl Renderer {
             self.invalidate_frame();
             self.glyphs.invalidate_plan();
         }
+        self.drop_undrawn(&arrived);
         if let Some(mut pan) = pan {
             if changed {
                 pan.pan_hits = None;
             }
             pan.arrived.extend(arrived);
             self.kept.keep_pan(pan);
+        }
+    }
+
+    /// Remember the zoom at which this draw needs the `missing` tiles of a source.
+    fn note_draw_zoom(&self, src: &Source, missing: &BTreeSet<TileId>) {
+        if self.keep_buckets || missing.is_empty() || src.kind != SourceKind::Vector {
+            return;
+        }
+        let Some(tiled) = src.tiled() else { return };
+        let mut only_zoom = tiled.only_zoom.borrow_mut();
+        for (t, zoom) in self.draw_zooms(src, missing.iter().copied()) {
+            let known = only_zoom.entry(t).or_insert(Some(zoom));
+            *known = known.filter(|z| *z == zoom);
+        }
+    }
+
+    /// The zooms at which the view draws each of some data tiles.
+    fn draw_zooms(&self, src: &Source, tiles: impl Iterator<Item = TileId>) -> Vec<(TileId, DrawZoom)> {
+        let (covering, view) = (self.covering(src), self.transform.zoom);
+        let uses = |t: TileId| {
+            let reads = move |rt: &&RenderTile| rt.canonical.z >= t.z && rt.canonical.parent_at(t.z) == t;
+            covering.iter().filter(reads).map(move |rt| (t, DrawZoom { view, overscaled: rt.overscaled_z }))
+        };
+        tiles.flat_map(uses).collect()
+    }
+
+    /// Of the tiles that just arrived, keep only the features that a visible layer draws, if the host draws a
+    /// tile once. Most features of an OpenMapTiles tile are POIs for closer zooms.
+    fn drop_undrawn(&mut self, arrived: &[(String, TileId)]) {
+        if self.keep_buckets || self.queries_enabled {
+            return;
+        }
+        for (id, t) in arrived {
+            let src = &self.sources[id.as_str()];
+            let zoom = src.tiled().and_then(|c| c.only_zoom.borrow().get(t).copied().flatten());
+            let Some(zoom) = zoom.filter(|_| !src.all_layers()) else { continue };
+            let Some(Some(TileData::Vector(data))) = src.tile(t) else { continue };
+            let tile = RenderTile { overscaled_z: zoom.overscaled, wrap: 0, canonical: *t };
+            let (ctx, view) = (self.ctx(), self.eval_context(zoom.view));
+            let visible: Vec<_> = (self.style.layers.iter())
+                .filter(|l| l.source() == Some(id) && crate::layer_traits::traits(l.layer_type()).drawn)
+                .filter(|l| !l.is_hidden(&view))
+                .collect();
+            let passing = |data: &mvt::Layer| {
+                let readers: Vec<_> =
+                    visible.iter().copied().filter(|l| l.source_layer() == Some(&data.name)).collect();
+                // Fills and lines leave out few features, not worth evaluating their filters twice.
+                let labels = |l: &&style::Layer| matches!(l.layer_type(), LayerType::Symbol | LayerType::Circle);
+                if !readers.iter().all(labels) {
+                    return None;
+                }
+                ctx.passing_features(&readers, zoom.view, &tile, data).filter(|p| p.contains(&false))
+            };
+            let passing: Vec<_> = data.iter().map(passing).collect();
+            let Some(tiled) = self.sources.get_mut(id.as_str()).and_then(Source::tiled_mut) else { continue };
+            // Nothing else holds a tile that just arrived.
+            let Some(Some(TileData::Vector(data))) = tiled.tiles.get_mut(t) else { continue };
+            let Some(data) = Arc::get_mut(data) else { continue };
+            if passing.iter().all(Option::is_none) {
+                // Complete for any other zoom as well.
+                tiled.only_zoom.get_mut().insert(*t, None);
+                continue;
+            }
+            for (layer, passing) in data.layers_mut().iter_mut().zip(passing) {
+                if let Some(passing) = passing {
+                    layer.retain(&passing);
+                }
+            }
+        }
+    }
+
+    /// After a change of the view: keep the tiles whole that it draws at another zoom than earlier draws.
+    pub(crate) fn recheck_draw_zooms(&mut self) {
+        let mut shared = Vec::new();
+        for (id, src) in &self.sources {
+            let Some(tiled) = src.tiled() else { continue };
+            let only_zoom = tiled.only_zoom.borrow();
+            if only_zoom.values().all(Option::is_none) {
+                continue;
+            }
+            let uses = self.draw_zooms(src, only_zoom.keys().copied());
+            let other = uses.into_iter().filter(|(t, zoom)| only_zoom[t].is_some_and(|z| z != *zoom));
+            shared.extend(other.map(|(t, _)| (id.clone(), t)));
+        }
+        self.keep_whole(shared);
+    }
+
+    /// Before a change of what the layers draw.
+    pub(crate) fn forget_draw_zooms(&mut self) {
+        let mut all = Vec::new();
+        for (id, src) in &self.sources {
+            let Some(tiled) = src.tiled() else { continue };
+            let only_zoom = tiled.only_zoom.borrow();
+            all.extend(only_zoom.iter().filter(|(_, zoom)| zoom.is_some()).map(|(t, _)| (id.clone(), *t)));
+        }
+        self.keep_whole(all);
+    }
+
+    /// Request these tiles again if they have arrived, and keep all their features from now on.
+    fn keep_whole(&mut self, tiles: Vec<(String, TileId)>) {
+        let mut changed = false;
+        for (id, t) in tiles {
+            let Some(src) = self.sources.get_mut(&id) else { continue };
+            let Some(tiled) = src.tiled_mut() else { continue };
+            tiled.only_zoom.get_mut().insert(t, None);
+            let arrived = [tiled.tiles.remove(&t), tiled.other_density.remove(&t)];
+            if arrived.iter().any(Option::is_some) {
+                src.invalidate_tile_derived(t);
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_frame();
+            self.glyphs.invalidate_plan();
         }
     }
 }

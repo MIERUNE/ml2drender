@@ -914,6 +914,7 @@ impl Renderer {
 
     /// Replace the style from a precompiled handle, reusing compatible cached resources.
     pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
+        self.forget_draw_zooms();
         self.settle_hits();
         let sprites_changed = self.style.sprites != compiled.style.sprites;
         let glyphs_changed = self.style.glyphs != compiled.style.glyphs;
@@ -1082,6 +1083,7 @@ impl Renderer {
         if valid && pitch != self.pitch {
             self.pitch = pitch;
             self.refresh_style_projection();
+            self.recheck_draw_zooms();
         }
         valid
     }
@@ -1093,6 +1095,7 @@ impl Renderer {
         if roll.is_finite() && roll != self.roll {
             self.roll = roll;
             self.refresh_style_projection();
+            self.recheck_draw_zooms();
         }
         roll.is_finite()
     }
@@ -1329,6 +1332,7 @@ impl Renderer {
         self.sync_pixel_ratio(view.pixel_ratio);
         self.clock += 1;
         self.apply_style_projection(view);
+        self.recheck_draw_zooms();
         if let Some(pan) = pan {
             self.restore_pan(pan, view);
         }
@@ -1430,6 +1434,7 @@ impl Renderer {
         #[cfg(feature = "gpu-prototype")]
         self.gpu.invalidate_extrusion_styles();
         self.global_state = state;
+        self.forget_draw_zooms();
         if update_projection {
             self.refresh_style_projection();
         }
@@ -1478,6 +1483,9 @@ impl Renderer {
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
+        if keep {
+            self.forget_draw_zooms();
+        }
         *self.last_placement.get_mut() = None;
         #[cfg(feature = "cpu-extrusion")]
         {
@@ -1546,6 +1554,7 @@ impl Renderer {
         if view.tiled != tiled {
             self.glyphs.invalidate_plan();
         }
+        self.recheck_draw_zooms();
         Ok(())
     }
 
