@@ -36,6 +36,10 @@ Checked at `6ccf335b8` in [`packages/testing/src/install.ts`](../../packages/tes
 3. **Eliminate duplicate fetches in `settled` mode.** Prototype a shared in-page response cache between GL JS and `ml2d-render` in `install.ts`, and add Playwright tests that count requests and use one-shot `page.route` handlers.
 4. **Publish readiness check.** Audit package exports (`@ml2d/testing`, `./playwright`, `./vitest`), TypeScript declarations, tarball install test (matching `packages/ml2drender/tests/installed.ts`), CSP/route-mock ergonomics, and GL JS compatibility error messages before removing `private: true`.
 
+## Alternative not taken
+
+A layer that reimplements the `maplibre-gl` API on `@ml2d/render`, swapped in through a module alias, would avoid GL JS internals and fetch each resource once. It is not planned for testing: the tests would then check the replacement's camera, events and feature queries, not those of the GL JS that the app ships. If a specific app needs such a layer as a fallback or a migration path, consider it in a separate issue, starting from the API that the app uses.
+
 ## Acceptance criteria
 
 - Pitched map tests (including `sky` / fog and pitched labels) pass in `packages/testing/tests/` within the existing SwiftShader comparison tolerances.
