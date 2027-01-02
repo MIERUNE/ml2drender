@@ -1,9 +1,19 @@
 // Page of measure-browser-map.mjs.
 import { createBrowserMap } from '../../../packages/ml2drender/src/browser-entry.ts';
-import { features, middle, MIDDLE, style as parcels, view } from '../src/scene.ts';
+import { features, middle, MIDDLE, type Parcel, style as parcels, view } from '../src/scene.ts';
 
 const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const at = (times: number[], q: number) => +times.sort((a, b) => a - b)[Math.min(times.length - 1, Math.floor(times.length * q))]!.toFixed(1);
+
+/** Parcels all over the world between 70 degrees south and north. */
+function cell(i: number, count: number, wide = 1): Parcel {
+  const columns = Math.ceil(Math.sqrt(count * 2.5)), rows = Math.ceil(count / columns);
+  const [w, h] = [360 / columns, 140 / rows];
+  const [x, y] = [(i % columns) * w - 180, Math.floor(i / columns) * h - 70];
+  return { type: 'Feature', id: 100 + i, properties: { key: 0 }, geometry: { type: 'Polygon',
+    coordinates: [[[x, y], [x + w * 0.8 * wide, y + h * 0.1], [x + w * 0.7, y + h * 0.8], [x, y + h * 0.6], [x, y]]] } };
+}
+const world = (count: number) => Array.from({ length: count }, (_, i) => cell(i, count));
 
 /** Open a map that fills the window, then pan, zoom or edit it once per presented frame. */
 async function measure(renderer: 'cpu' | 'webgpu', scene: string, count: number, repeats: number) {
@@ -11,16 +21,17 @@ async function measure(renderer: 'cpu' | 'webgpu', scene: string, count: number,
   const canvas = document.createElement('canvas');
   canvas.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh';
   document.body.append(canvas);
-  const all = features(count);
-  const index = all.findIndex(f => f.id === MIDDLE);
-  const fixture = parcels(all, false, 'both');
+  const globe = scene === 'globe', own = globe || scene === 'parcels';
+  const all = globe ? world(count) : features(count);
+  const index = globe ? all.length >> 1 : all.findIndex(f => f.id === MIDDLE);
+  const fixture = { ...parcels(all, false, 'both'), ...(globe && { projection: { type: 'globe' } }) };
   const edited = (x: number) => {
     const next = [...all];
-    next[index] = middle(x, 300);
+    next[index] = globe ? cell(index, count, x / 400) : middle(x, 300);
     return { ...fixture, sources: { parcels: { type: 'geojson', data: { type: 'FeatureCollection', features: next } } } } as never;
   };
-  const style = scene === 'parcels' ? fixture as never : await (await fetch(scene)).json();
-  const camera = scene === 'parcels' ? { center: view().center, zoom: 12 } : { center: [139.7595, 35.6828] as [number, number], zoom: 14 };
+  const style = own ? fixture as never : await (await fetch(scene)).json();
+  const camera = globe ? { center: [0, 0] as [number, number], zoom: 2.2 } : own ? { center: view().center, zoom: 12 } : { center: [139.7595, 35.6828] as [number, number], zoom: 14 };
   const errors: string[] = [];
   const started = performance.now();
   const map = createBrowserMap({ canvas, renderer, style, ...camera, immutable: true, queryable: true, onError: e => errors.push(String(e)) });
@@ -57,20 +68,20 @@ async function measure(renderer: 'cpu' | 'webgpu', scene: string, count: number,
     return { first, median: at(times, 0.5), p95: at(times, 0.95) };
   };
   const [lng, lat] = camera.center;
-  const panTo = (i: number) => map.update({ center: [lng + (i + 1) * 2e-5, lat] });
+  const panTo = (i: number) => map.update({ center: [lng + (i + 1) * (globe ? 0.05 : 2e-5), lat] });
   const pan = await run(panTo), panComplete = await run(panTo, true);
   const zoom = await run(i => map.update({ center: [lng, lat], zoom: camera.zoom + (i % 40 + 1) * 0.02 }));
   map.update({ zoom: camera.zoom });
   await wait(300);
   const editTo = (i: number) => map.update({ style: edited(300 + i % 50) });
-  const edit = scene === 'parcels' ? await run(editTo) : undefined;
-  const editComplete = scene === 'parcels' ? await run(editTo, true) : undefined;
+  const edit = own ? await run(editTo) : undefined;
+  const editComplete = own ? await run(editTo, true) : undefined;
   // One change for each display refresh, as during a drag.
   let frames = 0;
   const stop = presented.subscribe(() => { frames++; });
   const from = performance.now();
   for (let i = 0; performance.now() - from < 2000; i++) {
-    if (scene === 'parcels') editTo(i);
+    if (own) editTo(i);
     else panTo(i % 200);
     await new Promise(requestAnimationFrame);
   }

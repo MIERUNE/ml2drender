@@ -1,5 +1,5 @@
 /**
- * The ml2drender renderer as a native Node.js addon (Node-API), with the API of `@ml2drender/wasm`.
+ * The ml2drender renderer as a native Node.js addon (Node-API), with the API of `@ml2d/render`.
  *
  * A {@link MapRenderer} draws views of a style, fetching the resources they need (or loading them through
  * `loadResource`). The work (decoding, drawing, encoding) runs on libuv's thread pool, so the JavaScript thread
@@ -9,6 +9,7 @@
  * @module
  */
 import { createRequire } from 'node:module';
+import { Arrivals, glyphPattern, overlapsByDefault } from '../../ml2drender/src/arrivals.ts';
 import { RenderDownloads, type SharedDownload, waitFor } from '../../ml2drender/src/downloads.ts';
 import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
@@ -106,7 +107,7 @@ interface Binding extends CameraMath {
 }
 
 /** The npm package with the addon for this platform. */
-const target = `@ml2drender/node-${process.platform}-${process.arch}${process.platform === 'linux' ? '-gnu' : ''}`;
+const target = `@ml2d/render-node-${process.platform}-${process.arch}${process.platform === 'linux' ? '-gnu' : ''}`;
 
 function load(): Binding {
   const require = createRequire(import.meta.url);
@@ -119,7 +120,7 @@ function load(): Binding {
   try {
     return require(target);
   } catch (error) {
-    throw new Error(`@ml2drender/node: no prebuilt addon for this platform (${target}). Use the WebAssembly package @ml2drender/wasm instead.`, { cause: error });
+    throw new Error(`@ml2d/render-node: no prebuilt addon for this platform (${target}). Use the WebAssembly package @ml2d/render instead.`, { cause: error });
   }
 }
 
@@ -127,6 +128,8 @@ const binding = load();
 
 interface PendingFetch extends SharedDownload {
   maxTicket: number;
+  /** Draws that keep the response, as a later tile may need more letters of the same range. */
+  glyphWaiters?: Set<Arrivals>;
 }
 
 interface Core {
@@ -348,7 +351,7 @@ class NativeBackend implements Backend {
     native.setTicket(ticket);
   }
 
-  #fetch(core: Core, url: string, ticket: number, downloads?: RenderDownloads): Promise<void> {
+  #fetch(core: Core, url: string, ticket: number, downloads?: RenderDownloads, glyphs?: Arrivals): Promise<void> {
     throwIfAborted(downloads?.signal);
     let entry = core.pending.get(url);
     if (entry) {
@@ -360,10 +363,11 @@ class NativeBackend implements Backend {
         forget: () => core.pending.get(url) === created && core.pending.delete(url),
       };
       created.request = Promise.resolve()
-        .then(() => this.#loadResource(url, controller.signal))
+        .then(() => glyphs?.lookup(url) ?? this.#loadResource(url, controller.signal))
         .then(async (loaded) => {
           if (controller.signal.aborted || this.#disposed || core.inFlight === 0) return;
           const bytes = resourceBytes(loaded, url);
+          if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
           const failures = await this.#withNative(core, async () => {
             if (controller.signal.aborted || this.#disposed || core.inFlight === 0) return null;
             core.native.setTicket(created.maxTicket);
@@ -377,6 +381,7 @@ class NativeBackend implements Backend {
       core.pending.set(url, created);
       entry = created;
     }
+    if (glyphs) (entry.glyphWaiters ??= new Set()).add(glyphs);
     return waitFor(entry, downloads);
   }
 
@@ -408,6 +413,8 @@ class NativeBackend implements Backend {
       }
     };
     let downloads: RenderDownloads | undefined;
+    const pattern = source === null && overlapsByDefault(view) ? glyphPattern(this.snapshot.glyphs) : undefined;
+    let arrivals: Arrivals | undefined;
     try {
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
@@ -433,8 +440,16 @@ class NativeBackend implements Backend {
           releaseHeld();
           continue;
         }
-        if (round >= 32) throw new Error('Resource requests did not settle');
         if (signal || step.urls.length > 1) downloads ??= new RenderDownloads(signal);
+        if (pattern && (arrivals || step.urls.length > 1)) {
+          // Resumes as soon as a source arrives, to request what it needs next. It limits the rounds itself.
+          arrivals ??= new Arrivals((this.#ttlMs === 0 ? 1 : 32) * 1024 * 1024);
+          const waiting = arrivals.wait(step.urls, pattern, (url, glyphs) => this.#fetch(core, url, ticket, downloads, glyphs));
+          releaseHeld();
+          await waiting;
+          continue;
+        }
+        if (round >= 32) throw new Error('Resource requests did not settle');
         const fetching = step.urls.map(url => this.#fetch(core, url, ticket, downloads));
         releaseHeld();
         await Promise.all(fetching);
@@ -444,6 +459,7 @@ class NativeBackend implements Backend {
       throw error;
     } finally {
       releaseHeld();
+      arrivals?.close();
       downloads?.close();
       core.tickets.delete(ticket);
       // Another render may be using the addon now, so the next one to draw passes it on.

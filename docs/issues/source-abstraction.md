@@ -127,6 +127,17 @@ Open questions for wider use follow.
 4. Measure a drag in a browser from input to presentation. The results so far cover only the preparation of a frame.
 5. Draw points, then labels, whose layout and placement depend most on tiles.
 
+### What a raster window needs
+
+A [CPU prototype](../measurements/raster-windows.md) drew windows of a raster straight into a projected view whose CRS they share. They matched the same raster in one piece. An `image` source cannot stand in for them over wide areas, since it knows only four corners in longitude and latitude. Inside a raster 40 km wide that leaves it up to 45 m off by calculation. The contract for a window follows from the results.
+
+- **Bounds in the CRS of the output.** The renderer then needs no projection per pixel.
+- **The same number for a shared border.** Derive both sides from one grid origin and index. Each pixel then belongs to exactly one window, also when the layer is translucent.
+- **Padding from the neighbors, stated separately from the bounds.** One texel is enough up to 1:1. A view that shrinks the window by up to half needs two, and by up to a quarter needs four. A host that picks the nearest overview of a GeoTIFF rarely needs more than two.
+- **Transparent texels for missing data.** Filtering then leaves no dark edge.
+
+Before proposing an API, draw windows on WebGPU and in tilted views, pass elevation through the same contract, and mix overview levels while a view loads.
+
 Columnar input and drawing between MVT layers in a full style remain to be tested. Compare the GeoJSON path separately with its own tiled reference.
 
 Then feed the same ordered batch to Wasm and to a native host. Try contiguous coordinates with offsets for parts and features, stable IDs, and attribute columns that distinguish missing values from nulls. Validate lengths and offsets once per batch. Compare an edit of one feature, keyed by ID and base revision, with replacing the whole batch. A patch against the wrong revision should trigger resynchronization. Connections, byte ranges, cancellation and scheduling stay in the host.

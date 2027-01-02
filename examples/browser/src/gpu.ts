@@ -1,6 +1,6 @@
 // Loaded only by a worker drawing a WebGPU pane. Keep the prototype Wasm
 // and the executor together so the private frame format always matches.
-import type { Crs, View } from '@ml2drender/wasm';
+import type { Crs, View } from '@ml2d/render';
 import type { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 import { Executor } from '../../../packages/ml2drender/src/webgpu/executor.ts';
 import url from '../../webgpu-prototype/public/ml2drender_wasm.wasm?url';

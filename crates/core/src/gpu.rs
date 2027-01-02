@@ -146,8 +146,8 @@ pub(crate) struct Meshes {
     sent_grid: [Option<Arc<camera::HeightField>>; 2],
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
-    /// Features that are drawn without tiles.
-    batches: batch::Batches,
+    /// Cached meshes of layers drawn without tiles.
+    batches: batch::BatchMeshes,
     sheet: Sheet,
     /// The executor's name of the sheet, and the words that its quads and texels have room for.
     sheet_room: Option<(u32, [usize; 2])>,
@@ -832,6 +832,7 @@ impl Renderer {
     // The ordinary CPU renderer tilts buildings in Mercator only. Height-mode
     // lines need the mesh pass even when there is no elevation grid.
     fn needs_software_surface(&self, project_buildings: bool) -> bool {
+        let project_buildings = project_buildings || !cfg!(feature = "cpu-extrusion");
         let eval = self.eval_context(self.transform.zoom);
         self.style.layers.iter().any(|layer| {
             ((project_buildings && *layer.layer_type() == LayerType::FillExtrusion)
@@ -1281,11 +1282,11 @@ impl Renderer {
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
                     }
-                    LayerInput::Features { name, .. } if meshes.batches.has(name) => {
+                    LayerInput::Batch(batch) => {
                         let held = |chunk| meshes.live.get(&(layer.index, chunk)).map(|(_, held)| held);
-                        let (view, query) = (self.projection.active(), index.is_some());
+                        let (view, query) = (&self.projection, index.is_some());
                         let (shapes, hits) =
-                            meshes.batches.prepare(name, layer, &ctx, view, clip, &shared, held, query)?;
+                            meshes.batches.prepare(batch, layer, &ctx, view, clip, &shared, held, query)?;
                         if let (Some(index), Some(hits)) = (&mut index, hits) {
                             index.batch_layer(layer, clip, hits);
                         }
@@ -1381,10 +1382,10 @@ impl Renderer {
                                         index.as_deref_mut(),
                                     )
                                 })?;
-                            for render::TileMesh { tile, tilt, mesh: scene, patches, pattern } in scenes {
+                            for render::TileMesh { tile, tilt, pixels, mesh: scene, patches, pattern } in scenes {
                                 let [faces, mask, patch] = patches;
                                 if !scene.rows.is_empty() {
-                                    let view = (!camera.screen_space()).then_some(tilt);
+                                    let view = (!pixels).then_some(tilt);
                                     let rows = scene.patterns.clone();
                                     let pattern = pattern.map(|view| Patterned { rows, patch, view }.into());
                                     let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces, pattern);
@@ -1402,7 +1403,7 @@ impl Renderer {
                                     );
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
-                                if !camera.screen_space() {
+                                if !pixels {
                                     extrusions.insert((layer.index, tile), scene);
                                 }
                             }
@@ -2009,6 +2010,9 @@ impl Renderer {
                     }
                     if let Some(view) = view {
                         draw["rotation"] = json!(view.rotation);
+                        if let Some(bend) = view.bend {
+                            draw["bend"] = json!(bend.as_flattened());
+                        }
                         if let Some(Ground { contacts, ao: [ao, radius], .. }) = ground {
                             // Lengths on the ground in units of the tile.
                             draw["contacts"] = json!(contacts);

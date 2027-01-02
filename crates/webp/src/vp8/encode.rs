@@ -1,7 +1,7 @@
 //! One intra frame with 16x16 luma prediction, 8x8 chroma and Y2 DC coding.
 use super::{
     Block, Context, Levels, Plane, color,
-    entropy::{Counts, TokenWriter, Writer, probability},
+    entropy::{Counts, Partition, TokenWriter, Writer, probability},
     inverse, planes,
     predict::Border,
     quantizer, transpose4x4,
@@ -23,7 +23,7 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     let (cols, rows) = (w.div_ceil(16), h.div_ceil(16));
     let mut frame = planes(cols, rows).ok_or(Error::TooLarge)?;
     color::yuv(pixels, w, h, &mut frame, 0);
-    let mut coding = Coding::new(cols, rows, quality)?;
+    let mut coding = Coding::new(cols, rows, quality, false)?;
     coding.quantize(&mut frame, rows, 0)?;
     drop(frame);
     let (control, residual) = coding.finish()?;
@@ -48,7 +48,7 @@ struct Coding {
 }
 
 impl Coding {
-    fn new(cols: usize, rows: usize, quality: u8) -> Result<Self, Error> {
+    fn new(cols: usize, rows: usize, quality: u8, pack: bool) -> Result<Self, Error> {
         let index = quantizer_index(quality);
         let q = quantizer(index as i32, [0; 5]).map(|pair| pair.map(|step| Divisor::new(step, BIAS)));
         Ok(Self {
@@ -56,7 +56,7 @@ impl Coding {
             q,
             counts: Counts::new(),
             modes: reserved(cols * rows).ok_or(Error::TooLarge)?,
-            store: Store::default(),
+            store: Store { pack, ..Store::default() },
             above: filled(cols, Context::default()).ok_or(Error::TooLarge)?,
             coded: 0,
         })
@@ -86,7 +86,7 @@ impl Coding {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    fn finish(&mut self) -> Result<(Partition, Partition), Error> {
         let mut header = Writer::new();
         header.number(4, 0)?; // YUV, clamp hint, no segmentation, normal filter
         header.number(6, self.index / 5)?;
@@ -99,7 +99,7 @@ impl Coding {
         header.number(8, unskipped.into())?;
 
         let mut tokens = TokenWriter { out: Writer::new(), probs };
-        let mut reader = self.store.cursor();
+        let mut reader = std::mem::take(&mut self.store).cursor()?;
         self.above.fill(Context::default());
         for row in self.modes.chunks_exact(self.above.len()) {
             let mut left = Context::default();
@@ -766,8 +766,15 @@ impl Macroblock {
 // nonzero one, in fixed chunks so that growing never copies what is already there.
 #[derive(Default)]
 struct Store {
-    chunks: Vec<Vec<i16>>,
-    len: usize, // used in the last chunk
+    chunks: Vec<Chunk>,
+    active: Vec<i16>,
+    len: usize,
+    pack: bool,
+}
+
+enum Chunk {
+    Raw(Vec<i16>),
+    Packed(PackedLevels),
 }
 
 const CHUNK: usize = 1 << 15;
@@ -811,12 +818,14 @@ impl Store {
         top: &mut Context,
         left: &mut Context,
     ) -> Result<(), Error> {
-        if self.chunks.is_empty() || CHUNK - self.len < MAX_MACROBLOCK {
-            self.chunks.try_reserve(1).map_err(|_| Error::TooLarge)?;
-            self.chunks.push(filled(CHUNK, 0).ok_or(Error::TooLarge)?);
+        if CHUNK - self.len < MAX_MACROBLOCK {
+            self.save_chunk(self.pack)?;
             self.len = 0;
         }
-        let chunk = self.chunks.last_mut().unwrap();
+        if self.active.is_empty() {
+            self.active = filled(CHUNK, 0).ok_or(Error::TooLarge)?;
+        }
+        let chunk = &mut self.active;
         let mut len = self.len;
         for (i, block) in levels.iter().enumerate() {
             let (plane, base, n, j) = match i {
@@ -851,27 +860,178 @@ impl Store {
         Ok(())
     }
 
-    fn cursor(&self) -> StoreCursor<'_> {
-        StoreCursor { chunks: &self.chunks, chunk: 0, at: 0 }
+    // Only row input pays for packing. Reuse the working buffer whenever
+    // a completed chunk can be stored more cheaply in packed form.
+    fn save_chunk(&mut self, pack: bool) -> Result<(), Error> {
+        self.chunks.try_reserve(1).map_err(|_| Error::TooLarge)?;
+        let chunk = if pack && let Some(levels) = pack_levels(&self.active)? {
+            Chunk::Packed(levels)
+        } else {
+            Chunk::Raw(std::mem::take(&mut self.active))
+        };
+        self.chunks.push(chunk);
+        Ok(())
+    }
+
+    fn cursor(mut self) -> Result<StoreCursor, Error> {
+        // The final chunk is about to be consumed. Leave it unpacked.
+        if !self.active.is_empty() {
+            self.save_chunk(false)?;
+        }
+        Ok(StoreCursor {
+            chunked: self.pack && self.chunks.len() > 1,
+            chunks: self.chunks.into_iter(),
+            data: Vec::new(),
+            at: CHUNK,
+        })
     }
 }
 
-struct StoreCursor<'a> {
-    chunks: &'a [Vec<i16>],
-    chunk: usize,
+// Five bits cover -13..=18, including every block length (0..=16).
+// Rare outliers are restored by index after unpacking the regular stream.
+const LEVEL_BIAS: i16 = 13;
+const PACKED_WORDS: usize = CHUNK / 16 * 5;
+const _: () = assert!(CHUNK.is_multiple_of(128) && CHUNK <= 1 << 16);
+
+struct PackedLevels {
+    words: Vec<u16>,
+    wide: bool,
+}
+
+// One bit per value. Each of eight masks covers every eighth value in
+// a group of 128. A complete pass replaces every bit of the old masks.
+fn mark_outliers(chunk: &[i16], masks: &mut [u16], bias: i16, max: u16) {
+    for (group, masks) in chunk.as_chunks::<128>().0.iter().zip(masks.as_chunks_mut::<8>().0) {
+        for v in group.as_chunks::<8>().0.iter().rev() {
+            for i in 0..8 {
+                masks[i] = (masks[i] << 1) | u16::from(v[i].wrapping_add(bias) as u16 > max);
+            }
+        }
+    }
+}
+
+fn pack_levels(chunk: &[i16]) -> Result<Option<PackedLevels>, Error> {
+    let mut masks = [0u16; CHUNK / 16];
+    mark_outliers(chunk, &mut masks, LEVEL_BIAS, 31);
+    let large = masks.iter().map(|b| b.count_ones() as usize).sum::<usize>();
+    let mut size = PACKED_WORDS + 2 * large;
+    let mut wide = false;
+    // Each correction costs two words. Only check signed bytes when
+    // enough corrections could be avoided to pay for the extra bits.
+    if size > CHUNK / 2 {
+        let outside = chunk.iter().filter(|&&v| !(-128..=127).contains(&v)).count();
+        let byte_size = CHUNK / 2 + 2 * outside;
+        if byte_size < size {
+            size = byte_size;
+            wide = true;
+        }
+    }
+    if size >= CHUNK {
+        return Ok(None);
+    }
+
+    let mut out = reserved(size).ok_or(Error::TooLarge)?;
+    if wide {
+        mark_outliers(chunk, &mut masks, 128, 255);
+        out.resize(CHUNK / 2, 0);
+        for (src, dst) in chunk.as_chunks::<16>().0.iter().zip(out.as_chunks_mut::<8>().0) {
+            for i in 0..8 {
+                dst[i] = (src[i] as u16 & 255) | ((src[i + 8] as u16) << 8);
+            }
+        }
+    } else {
+        out.resize(PACKED_WORDS, 0);
+        pack_small(chunk, &mut out);
+    }
+    for (i, mut bits) in masks.iter().copied().enumerate() {
+        while bits != 0 {
+            let at = (i / 8) * 128 + i % 8 + 8 * bits.trailing_zeros() as usize;
+            out.extend_from_slice(&[at as u16, chunk[at] as u16]);
+            bits &= bits - 1;
+        }
+    }
+    debug_assert_eq!(out.len(), size);
+    Ok(Some(PackedLevels { words: out, wide }))
+}
+
+fn unpack_levels(packed: &PackedLevels, dst: &mut [i16]) {
+    let words = &packed.words;
+    let extra = if packed.wide {
+        let (wide, extra) = words.split_at(CHUNK / 2);
+        for (src, dst) in wide.as_chunks::<8>().0.iter().zip(dst.as_chunks_mut::<16>().0) {
+            for i in 0..8 {
+                dst[i] = src[i] as i8 as i16;
+                dst[i + 8] = (src[i] as i16) >> 8;
+            }
+        }
+        extra
+    } else {
+        let (small, extra) = words.split_at(PACKED_WORDS);
+        unpack_small(small, dst);
+        extra
+    };
+    for &[index, value] in extra.as_chunks::<2>().0 {
+        dst[index as usize] = value as i16;
+    }
+}
+
+// Each lane holds 16 values in five words. The low 15 bits of each
+// word store three values. The five top bits together store the last.
+// Work on eight independent lanes at a time for SIMD.
+fn pack_small(chunk: &[i16], words: &mut [u16]) {
+    for (src, dst) in chunk.as_chunks::<128>().0.iter().zip(words.as_chunks_mut::<40>().0) {
+        for lane in 0..8 {
+            let code = |i: usize| src[8 * i + lane].wrapping_add(LEVEL_BIAS) as u16 & 31;
+            for j in 0..5 {
+                dst[8 * j + lane] =
+                    code(3 * j) | (code(3 * j + 1) << 5) | (code(3 * j + 2) << 10) | ((code(15) >> j) << 15);
+            }
+        }
+    }
+}
+
+fn unpack_small(words: &[u16], dst: &mut [i16]) {
+    for (src, dst) in words.as_chunks::<40>().0.iter().zip(dst.as_chunks_mut::<128>().0) {
+        for lane in 0..8 {
+            let mut last = 0;
+            for j in 0..5 {
+                let word = src[8 * j + lane];
+                let at = 24 * j + lane;
+                dst[at] = (word & 31) as i16 - LEVEL_BIAS;
+                dst[at + 8] = ((word >> 5) & 31) as i16 - LEVEL_BIAS;
+                dst[at + 16] = ((word >> 10) & 31) as i16 - LEVEL_BIAS;
+                last |= (word >> 15) << j;
+            }
+            dst[120 + lane] = last as i16 - LEVEL_BIAS;
+        }
+    }
+}
+
+struct StoreCursor {
+    chunked: bool,
+    chunks: std::vec::IntoIter<Chunk>,
+    data: Vec<i16>,
     at: usize,
 }
 
-impl StoreCursor<'_> {
+impl StoreCursor {
     fn write_mb(&mut self, tokens: &mut TokenWriter, top: &mut Context, left: &mut Context) -> Result<(), Error> {
         if CHUNK - self.at < MAX_MACROBLOCK {
-            self.chunk += 1;
+            match self.chunks.next().unwrap() {
+                Chunk::Raw(values) => self.data = values,
+                Chunk::Packed(levels) => {
+                    if self.data.is_empty() {
+                        self.data = filled(CHUNK, 0).ok_or(Error::TooLarge)?;
+                    }
+                    unpack_levels(&levels, &mut self.data);
+                }
+            }
             self.at = 0;
         }
         // Worst-case 25 blocks * 268 bytes < 7200 bytes.
-        tokens.out.reserve(25 * 288)?;
+        tokens.out.reserve(25 * 288, self.chunked)?;
         let mut state = tokens.state();
-        let data = &self.chunks[self.chunk];
+        let data = &self.data;
         for i in 0..25 {
             let (plane, base, n, j) = match i {
                 0 => (1, 0, 1, 0),
@@ -935,8 +1095,8 @@ fn container(
     alpha: Option<impl ExactSizeIterator<Item = u8> + Clone>,
     width: u32,
     height: u32,
-    control: &[u8],
-    residual: &[u8],
+    control: &Partition,
+    residual: &Partition,
 ) -> Result<Vec<u8>, Error> {
     let len = (width * height) as usize;
     let compressed = alpha.as_ref().filter(|_| len >= 32).and_then(|a| compress_alpha(a.clone(), width, height));
@@ -974,12 +1134,65 @@ fn container(
     out.extend_from_slice(&[0x9d, 1, 0x2a]);
     out.extend_from_slice(&(width as u16).to_le_bytes());
     out.extend_from_slice(&(height as u16).to_le_bytes());
-    out.extend_from_slice(control);
-    out.extend_from_slice(residual);
+    control.append_to(&mut out);
+    residual.append_to(&mut out);
     if !payload.is_multiple_of(2) {
         out.push(0);
     }
     let riff = (out.len() - 8) as u32;
     out[4..8].copy_from_slice(&riff.to_le_bytes());
     Ok(out)
+}
+
+#[test]
+fn packed_levels_preserve_every_value() {
+    let mut decoded = vec![0; CHUNK];
+    let mut values: Vec<_> = (0..CHUNK).map(|i| ((i * 13 + i / 128) % 32) as i16 - LEVEL_BIAS).collect();
+    let packed = pack_levels(&values).unwrap().unwrap();
+    assert_eq!(packed.words.len(), PACKED_WORDS);
+    unpack_levels(&packed, &mut decoded);
+    assert_eq!(values, decoded);
+
+    // Exercise every possible i16 and every position of a correction.
+    for lane in 0..4 {
+        for offset in (0..=u16::MAX as usize).step_by(CHUNK / 4) {
+            for (i, group) in values.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *group = [-13, 0, 16, 18];
+                group[lane] = (i + offset) as i16;
+            }
+            let packed = pack_levels(&values).unwrap().unwrap();
+            unpack_levels(&packed, &mut decoded);
+            assert_eq!(values, decoded);
+        }
+    }
+    // Signed bytes save two words per avoided correction. At a tie,
+    // keep five bits. A value outside both ranges still needs a correction.
+    values.fill(0);
+    values[0] = i16::MIN;
+    let limit = (CHUNK / 2 - PACKED_WORDS) / 2;
+    values[1..=limit].fill(-128);
+    let packed = pack_levels(&values).unwrap().unwrap();
+    assert!(!packed.wide);
+    unpack_levels(&packed, &mut decoded);
+    assert_eq!(values, decoded);
+    values[CHUNK - 1] = 127;
+    let packed = pack_levels(&values).unwrap().unwrap();
+    assert!(packed.wide);
+    assert_eq!(packed.words.len(), CHUNK / 2 + 2);
+    unpack_levels(&packed, &mut decoded);
+    assert_eq!(values, decoded);
+
+    // Preserve raw storage once packing stops saving space.
+    values.fill(0);
+    let cutoff = (CHUNK - PACKED_WORDS) / 2;
+    values[..cutoff - 1].fill(i16::MIN);
+    let packed = pack_levels(&values).unwrap().unwrap();
+    assert_eq!(packed.words.len(), CHUNK - 2);
+    unpack_levels(&packed, &mut decoded);
+    assert_eq!(values, decoded);
+    values[cutoff - 1] = i16::MAX;
+    assert!(pack_levels(&values).unwrap().is_none());
+    values.fill(127);
+    values[..CHUNK / 4].fill(128);
+    assert!(pack_levels(&values).unwrap().is_none());
 }

@@ -1,4 +1,4 @@
-import { fitMercatorBounds, type Tile, type View } from '@ml2drender/wasm';
+import { fitMercatorBounds, type Tile, type View } from '@ml2d/render';
 
 export class HttpError extends Error {
   status: number;

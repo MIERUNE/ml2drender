@@ -1,6 +1,6 @@
 //! Compare updating one moving point with rebuilding the same one-source style.
-//! cargo run --locked --release -p ml2drender --example geojson_updates
-use ml2drender::{CompiledStyle, Renderer, View};
+//! cargo run --locked --release -p ml2d-render --example geojson_updates
+use ml2d_render::{CompiledStyle, Renderer, View};
 use serde_json::{Value, json};
 use std::time::Instant;
 

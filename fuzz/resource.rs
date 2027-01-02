@@ -2,7 +2,7 @@
 //! Feeds arbitrary bytes to every resource decoder and draws the result.
 //! The first byte selects the resource. The rest is its content.
 
-use ml2drender::{Renderer, View};
+use ml2d_render::{Renderer, View};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
@@ -67,7 +67,7 @@ static CASES: LazyLock<Vec<Case>> = LazyLock::new(|| {
     ]
 });
 
-static PNG: LazyLock<Vec<u8>> = LazyLock::new(|| ml2drender::encode_png(&[200; 8 * 8 * 4], 8, 8).unwrap());
+static PNG: LazyLock<Vec<u8>> = LazyLock::new(|| ml2d_render::encode_png(&[200; 8 * 8 * 4], 8, 8).unwrap());
 
 fn reply(url: &str) -> Option<&'static [u8]> {
     match url {

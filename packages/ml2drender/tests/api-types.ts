@@ -1,12 +1,16 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  attachMapCanvas, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
+  createCache, createMapSession, createMercatorMotion, createOverlayCollector,
   FeatureSet, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type ClusterFeature, type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult,
+  type ClusterFeature, type DisplaySession, type FeatureQueryResult,
   type FeatureState, type InitOptions, type MapImage, type OverlayCollector, type OverlayRegistration,
-  type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View, type WorkerMapSession,
+  type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View,
 } from '../src/index';
-import wasm from '@ml2drender/wasm/renderer.wasm';
+import {
+  attachMapCanvas, createCanvasPresenter,
+  type CanvasPresenter, type MapCanvasController, type WorkerMapSession,
+} from '../src/browser-entry';
+import wasm from '@ml2d/render/renderer.wasm';
 
 async function display(session: DisplaySession = createMapSession({ wasm, memoryLimit: 96 << 20 })) {
   const frame = await session.render();

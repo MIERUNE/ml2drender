@@ -350,6 +350,7 @@ fn sync_affected_layers(
         }
         if edited {
             let promote_id = layer.promote_id.take();
+            let text_field_get = layer.text_field_get.take();
             let filter_batch = if paint_only {
                 layer.filter_batch.take()
             } else {
@@ -362,6 +363,7 @@ fn sync_affected_layers(
             *layer = style::Layer::prepare(layer.index, spec.clone(), filter_batch, &style.source_filters);
             layer.filter_id = filter_id;
             layer.promote_id = promote_id;
+            layer.text_field_get = text_field_get;
             #[cfg(feature = "gpu-prototype")]
             {
                 layer.gpu_plans = plans;
@@ -547,6 +549,7 @@ impl Renderer {
         if edits.is_empty() {
             return self.style.editor.as_ref().map(|_| ()).ok_or_else(not_editable);
         }
+        self.forget_draw_zooms();
         self.settle_hits();
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Arc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
@@ -610,6 +613,24 @@ impl Renderer {
             &mut self.bucket_inputs,
             &mut scratch,
         );
+        for edit in edits {
+            match edit {
+                LayerEdit::Layout { id, property: "text-field", value } => {
+                    if let Some(layer) = style.layers.iter_mut().find(|l| l.id() == *id) {
+                        layer.text_field_get = style::extract_direct_text_field_get(value);
+                    }
+                }
+                LayerEdit::AddLayer { layer: json, .. } => {
+                    if let Some(id) = json.get("id").and_then(J::as_str)
+                        && let Some(layer) = style.layers.iter_mut().find(|l| l.id() == id)
+                    {
+                        layer.text_field_get =
+                            json.pointer("/layout/text-field").and_then(style::extract_direct_text_field_get);
+                    }
+                }
+                _ => {}
+            }
+        }
         record_paint_transitions(style, &changes, transitions, &mut self.paint_transitions);
         let reset_symbols = invalidate_edited_sources(
             style,
@@ -892,7 +913,7 @@ impl Renderer {
         self.feature_state.remove_sources(retired.iter().copied());
         #[cfg(feature = "gpu-prototype")]
         if !retired.is_empty() {
-            self.retain_gpu_batches(|id| !retired.contains(id));
+            self.retain_batch_resources(|id| !retired.contains(id));
         }
         // The editor validated the final graph. Bind promoted IDs and decoder
         // inputs to the new generation, including layers added in this batch.

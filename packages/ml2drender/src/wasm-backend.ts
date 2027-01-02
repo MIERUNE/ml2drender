@@ -5,7 +5,7 @@ import {
   type StyleSnapshot, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { projectedCamera } from './camera.ts';
-import { Arrivals, glyphPattern } from './arrivals.ts';
+import { Arrivals, glyphPattern, overlapsByDefault } from './arrivals.ts';
 import { RenderDownloads } from './downloads.ts';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import { clearUpdate, getUpdateToken, patchPixelBuffer, readUpdate, recordUpdate } from './frame-update.ts';
@@ -45,7 +45,8 @@ export interface BackendSettings {
   instance: Promise<WasmExports>;
   loadResource: NonNullable<InitOptions['loadResource']>;
   loadGlyphs?: GlyphLoader;
-  overlapGlyphs: boolean;
+  /** Unset: see `overlapsByDefault`. */
+  overlapGlyphs: boolean | undefined;
   ideographs?: { font: IdeographFont; glyphs: Ideographs };
   glJsBreaks: boolean;
   hostImages?: HostImages;
@@ -582,7 +583,7 @@ export class WasmBackend implements Backend {
         core.backgroundErrors.clear();
         throw error;
       }
-      const overlap = !notify && !source.length && this.settings.overlapGlyphs && (this.settings.loadGlyphs || this.glyphPattern);
+      const overlap = !notify && !source.length && (this.settings.overlapGlyphs ?? overlapsByDefault(view)) && (this.settings.loadGlyphs || this.glyphPattern);
       if ('projjson' in view && core.active > 1 && !core.sharingViews && w.renderer_reuse_projected_views) {
         w.renderer_reuse_projected_views(core.handle, 1);
         core.sharingViews = true;

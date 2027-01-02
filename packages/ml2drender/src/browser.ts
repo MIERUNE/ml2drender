@@ -10,8 +10,8 @@ import type { DisplayFrame, MapFrame, RenderHints } from './session.ts';
 export type MapCanvasProjection = 'mercator' | GlobeProjection;
 
 /**
- * Minimal session contract required by {@link attachMapCanvas}, satisfied by {@link MapSession},
- * {@link DisplaySession}, and {@link WorkerMapSession}.
+ * Minimal session contract required by {@link attachMapCanvas}, satisfied by {@link index.MapSession | MapSession},
+ * {@link index.DisplaySession | DisplaySession}, and {@link WorkerMapSession}.
  */
 export interface MapCanvasSession {
   readonly presented: { getSnapshot(): { readonly view: Required<Omit<ReadonlyView, 'pitch'>> } | undefined };
@@ -22,7 +22,7 @@ export interface MapCanvasSession {
 }
 
 /**
- * Frame presenter for {@link attachMapCanvas} and {@link DisplaySession.presentFrame}.
+ * Frame presenter for {@link attachMapCanvas} and {@link index.DisplaySession.presentFrame | DisplaySession.presentFrame}.
  * Separates optional asynchronous preparation from the synchronous commit callback.
  * @experimental
  */
@@ -43,7 +43,7 @@ export interface DisplayPresenter {
   dispose(): void;
 }
 
-/** Dedicated 2D canvas presenter for {@link MapSession.present} and {@link attachMapCanvas}. */
+/** Dedicated 2D canvas presenter for {@link index.MapSession.present | MapSession.present} and {@link attachMapCanvas}. */
 export interface CanvasPresenter extends DisplayPresenter {
   /** Upload RGBA pixels, patching only dirty rectangles on a stationary canvas when available. */
   draw(image: RenderedImage): void;
@@ -134,7 +134,7 @@ export interface MapCanvasController<P extends DisplayPresenter = CanvasPresente
   dispose(): void;
 }
 
-/** Create a 2D canvas presenter suitable for {@link MapSession.present} and {@link attachMapCanvas}. */
+/** Create a 2D canvas presenter suitable for {@link index.MapSession.present | MapSession.present} and {@link attachMapCanvas}. */
 export function createCanvasPresenter(canvas: HTMLCanvasElement): CanvasPresenter {
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Could not acquire 2D canvas rendering context');
@@ -302,7 +302,7 @@ const MIN_MOTION_RATIO = 1.25;
 const MOTION_PAUSE = 150;
 
 /**
- * Connect a {@link MapCanvasSession} ({@link MapSession}, {@link DisplaySession}, or
+ * Connect a {@link MapCanvasSession} ({@link index.MapSession | MapSession}, {@link index.DisplaySession | DisplaySession}, or
  * {@link WorkerMapSession}) to a browser `<canvas>` with framework-neutral draw scheduling,
  * frame presentation (defaulting to dirty-rect 2D canvas upload, or a custom {@link DisplayPresenter}),
  * `ResizeObserver` viewport tracking, and optional controlled navigation

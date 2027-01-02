@@ -1,10 +1,10 @@
 {
-  "name": "@ml2drender/wasm",
+  "name": "@ml2d/render",
   "version": "1.1.1",
   "description": "MapLibre style 2D renderer in pure Rust / WebAssembly, no GPU required",
   "license": "BSD-3-Clause",
-  "repository": { "type": "git", "url": "git+https://github.com/Kanahiro/ml2drender.git", "directory": "packages/ml2drender" },
-  "homepage": "https://kanahiro.github.io/ml2drender/",
+  "repository": { "type": "git", "url": "git+https://github.com/MIERUNE/ml2drender.git", "directory": "packages/ml2drender" },
+  "homepage": "https://github.com/MIERUNE/ml2drender#readme",
   "type": "module",
   "engines": { "node": "^22.23.4 || ^24.22.1 || >=26.12.1" },
   "exports": {
@@ -37,7 +37,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node scripts/worker-url.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node tests/load-wasm.ts && node tests/wasm-memory.ts && node tests/picture-memory.ts && node tests/single-flight.ts && node tests/shared-instance.ts && node tests/crash-recovery.ts && node tests/warm-up.ts && node tests/shared-cache.ts && node tests/load-glyphs.ts && node tests/ideographs.ts && node tests/words.ts && node tests/arrivals.ts && node tests/projected-view.ts && node tests/source-filters.ts && node tests/unsupported-layers.ts && node tests/collector.ts && node tests/browser.ts && node tests/picking.ts && node tests/browser-map.ts && node tests/globe-camera.ts && node tests/ergonomics.ts && node tests/large-resource.ts && node tests/host-images.ts && node tests/reuse-pixel-buffer.ts && node tests/pixel-pan.ts && node tests/worker-session.ts && node tests/source-transfer.ts && node --test tests/feature-set.test.mjs && node tests/screen-camera.ts",
+    "test": "node tests/load-wasm.ts && node tests/wasm-memory.ts && node tests/picture-memory.ts && node tests/single-flight.ts && node tests/shared-instance.ts && node tests/crash-recovery.ts && node tests/warm-up.ts && node tests/shared-cache.ts && node tests/load-glyphs.ts && node tests/ideographs.ts && node tests/words.ts && node tests/arrivals.ts && node tests/waterfall.ts && node tests/projected-view.ts && node tests/source-filters.ts && node tests/unsupported-layers.ts && node tests/collector.ts && node tests/browser.ts && node tests/picking.ts && node tests/browser-map.ts && node tests/globe-camera.ts && node tests/ergonomics.ts && node tests/large-resource.ts && node tests/host-images.ts && node tests/reuse-pixel-buffer.ts && node tests/pixel-pan.ts && node tests/worker-session.ts && node tests/source-transfer.ts && node --test tests/feature-set.test.mjs && node tests/screen-camera.ts",
     "docs": "typedoc"
   },
   "dependencies": {

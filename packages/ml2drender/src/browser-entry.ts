@@ -13,6 +13,20 @@ import { attachMapPicking, type MapPickingOptions, type MapPointerEvent } from '
 import type { MapSession, MapSnapshot, SubmitOutcome } from './session.ts';
 import { createWorkerSession, type WorkerMapSession } from './worker-session.ts';
 
+export {
+  attachMapCanvas, createCanvasPresenter,
+  type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection, type MapCanvasSession,
+  type CanvasPresenter, type DisplayPresenter, type ViewportSize,
+} from './browser.ts';
+export {
+  attachMapPicking, type MapPickingFrame, type MapPickingOptions, type MapPickingSession, type MapPointerEvent,
+} from './picking.ts';
+export {
+  createWorkerSession, serveWorkerSession,
+  type WorkerEndpoint, type WorkerMapSession, type WorkerPresentedMap, type WorkerPresentedMapStore,
+  type WorkerServerContext, type WorkerServerOptions, type WorkerSessionFactory, type WorkerSessionOptions,
+} from './worker-session.ts';
+
 /** What the map shows: a snapshot whose view leaves the size to the canvas. */
 export type BrowserMapState = Omit<MapSnapshot, 'view'> & Pick<View, 'center' | 'zoom' | 'bearing'>;
 
@@ -211,11 +225,11 @@ export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer' | 'm
    * `'main'` draws on the calling thread, such as where workers are not allowed. Never chosen automatically. */
   execution?: 'worker' | 'main';
   /**
-   * What draws the map. `'cpu'` (default) gives the same picture everywhere. `'webgpu'` draws flat maps with the
-   * GPU and downloads a larger Wasm module. Where it cannot, such as in a browser without WebGPU, after the device
-   * is lost, or for a globe, a style with terrain or an unsupported layer, the CPU draws the frame. Read `renderer`
+   * What draws the map. `'cpu'` (default) gives the same picture everywhere. `'webgpu'` draws flat maps
+   * and globes with the GPU and downloads a larger Wasm module. Where it cannot, such as in a browser without WebGPU,
+   * after the device is lost, or for a style with terrain or an unsupported layer, the CPU draws the frame. Read `renderer`
    * and `fallback` of the presented map to see which one did and why. With `'webgpu'`, `wasm` must be the module
-   * `@ml2drender/wasm/webgpu.wasm`. Buildings (`fill-extrusion`) show only with that module.
+   * `@ml2d/render/webgpu.wasm`. Buildings (`fill-extrusion`) show only with that module.
    * @experimental
    */
   renderer?: 'cpu' | 'webgpu';

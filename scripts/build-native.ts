@@ -11,11 +11,11 @@ const triple = { x64: 'x86_64', arm64: 'aarch64' }[process.arch as string] + '-u
 execFileSync(
     'cargo',
     glibc
-        ? ['zigbuild', '-p', 'ml2drender-napi', '--profile', 'native', '--target', `${triple}.${glibc}`]
-        : ['build', '-p', 'ml2drender-napi', '--profile', 'native'],
+        ? ['zigbuild', '-p', 'ml2d-napi', '--profile', 'native', '--target', `${triple}.${glibc}`]
+        : ['build', '-p', 'ml2d-napi', '--profile', 'native'],
     { stdio: 'inherit' },
 );
-const lib = { darwin: 'libml2drender_napi.dylib', win32: 'ml2drender_napi.dll' }[process.platform as string] ?? 'libml2drender_napi.so';
+const lib = { darwin: 'libml2d_napi.dylib', win32: 'ml2d_napi.dll' }[process.platform as string] ?? 'libml2d_napi.so';
 const dir = 'packages/ml2drender-node/native';
 mkdirSync(dir, { recursive: true });
 const out = `${dir}/ml2drender.${process.platform}-${process.arch}.node`;

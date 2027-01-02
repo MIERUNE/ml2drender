@@ -505,3 +505,27 @@ fn camera_round_trip_matches_fresh_renders() {
     style["projection"] = json!({"type":"globe"});
     check("Globe", &style.to_string(), &move_camera);
 }
+
+/// Each copy of the world needs its own mesh in perspective, so the order of the copies must not matter.
+#[test]
+fn a_tilted_map_fills_a_shape_in_the_second_copy_of_the_world() {
+    let line = serde_json::json!([[-130.91291062362274, -62.51527903508152], [0., 0.], [-132.2788369773651, 0.]]);
+    let style = serde_json::json!({
+        "version": 8, "sources": {"s": {"type": "geojson", "data": {"type": "LineString", "coordinates": line}}},
+        "layers": [{"id": "f", "type": "fill", "source": "s", "paint": {"fill-color": "#f0a", "fill-antialias": false}}]
+    });
+    let view = View {
+        center: [-158.0765977466316, 0.],
+        zoom: 0.,
+        bearing: 129.20963916643507,
+        width: 60,
+        height: 60,
+        tiled: false,
+        ..View::tile(0, 0, 0, 60)
+    };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    assert!(r.set_pitch(45.));
+    let pixels = r.render().unwrap();
+    let filled = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
+    assert!(filled > 250, "{filled}");
+}

@@ -181,6 +181,8 @@ pub struct Warp {
     caps: [bool; 2],
     /// `Limb::new`, computed once and shared across `without_margin`.
     limb: Rc<std::cell::OnceCell<Option<Limb>>>,
+    /// `Warp::disk_rows`, computed once and shared across `without_margin`.
+    disk_rows: Rc<std::cell::OnceCell<Option<Vec<DiskRow>>>>,
     /// The pixels of tiles in the picture of the ground of a globe, which stays while the camera does.
     #[cfg(feature = "gpu-prototype")]
     pub(crate) owned: Rc<std::cell::RefCell<Vec<OwnedPixels>>>,
@@ -194,6 +196,13 @@ pub struct Warp {
     /// The height of the view in output pixels, if this shows more than the view.
     #[cfg(feature = "gpu-prototype")]
     view_height: Option<f64>,
+}
+
+/// The pixels of a row that may show a tilted globe, and those in between that certainly do.
+#[derive(Debug)]
+struct DiskRow {
+    outer: std::ops::Range<u32>,
+    inner: std::ops::Range<u32>,
 }
 
 /// How far past Mercator's edge (world = 1) a polar cap reaches: within millimeters of the pole.
@@ -420,6 +429,15 @@ impl Warp {
         };
         let ([right, left], [bottom, top]) = (axis(0, w), axis(1, h));
         self.proj.globe_shows(tile, [right, left, bottom, top])
+    }
+
+    /// The inverse of a globe's projection, if the globe has no relief.
+    pub(crate) fn globe_inverse(&self) -> Option<crate::projection::GlobeInverse> {
+        #[cfg(feature = "gpu-prototype")]
+        if self.relief.is_some() {
+            return None;
+        }
+        self.proj.globe_inverse()
     }
 
     /// `planetScaleAtLatitude(center.lat)` for a globe warp, or `1.0` otherwise.
@@ -943,6 +961,7 @@ impl Warp {
             flat: None,
             north_pole: None,
             limb: Default::default(),
+            disk_rows: Default::default(),
             #[cfg(feature = "gpu-prototype")]
             owned: Default::default(),
             coverage: Default::default(),
@@ -987,6 +1006,7 @@ impl Warp {
             grids: Rc::clone(&self.grids),
             inner: Default::default(),
             limb: Rc::clone(&self.limb),
+            disk_rows: Rc::clone(&self.disk_rows),
             #[cfg(feature = "gpu-prototype")]
             owned: Default::default(),
             coverage: Rc::clone(&self.coverage),
@@ -1190,7 +1210,6 @@ impl Warp {
     }
 
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
-    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
@@ -1282,9 +1301,14 @@ impl Warp {
         }
     }
 
+    /// Whether this is a flat Mercator map under a tilted camera.
+    pub(crate) fn is_tilted_plane(&self) -> bool {
+        self.globe && self.globeness == 0.
+    }
+
     /// The world copy of a tile that is on the map, whatever `tile.wrap` is. A tilted flat map has them all.
     pub(crate) fn tile_wrap(&self, tile: &crate::tile::RenderTile) -> f64 {
-        if self.globe && self.globeness == 0. {
+        if self.is_tilted_plane() {
             return tile.wrap.into();
         }
         let n = (1u64 << tile.canonical.z) as f64;
@@ -1328,12 +1352,23 @@ impl Warp {
         (0..h).flat_map(move |y| self.world_row(y + o, o, o + w))
     }
 
+    /// Mercator coordinates (world = 1) for pixels `x0..x1` of output row `y`.
+    pub(crate) fn pixel_world_row(&self, y: usize, x0: usize, x1: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
+        let o = self.offset;
+        self.world_row(y + o, x0 + o, x1 + o)
+    }
+
     // A cell can straddle the limb even if all four corners miss the disk.
     // Use full-frame coordinates, including for a cropped warp.
     #[inline]
     fn cell_touches_globe(&self, i: usize, j: usize) -> bool {
         if !self.globe {
             return false;
+        }
+        if let Some(rows) = self.disk_rows() {
+            let [left, top] = [i, j].map(|cell| cell * GRID);
+            let rows = rows.iter().skip(top).take(GRID);
+            return rows.map(|r| &r.outer).any(|r| (r.start as usize) < left + GRID && left < r.end as usize);
         }
         let r = self.proj.globe_disk_radius_px() * self.pixel_ratio + 1.0;
         let distance = |cell: usize, size: usize| {
@@ -1343,6 +1378,42 @@ impl Warp {
         let dx = distance(i, self.full_size[0]);
         let dy = distance(j, self.full_size[1]);
         dx * dx + dy * dy <= r * r
+    }
+
+    /// What each row of the full output shows of the globe below a tilted camera, or `None` for other views.
+    fn disk_rows(&self) -> Option<&[DiskRow]> {
+        let rows = self.disk_rows.get_or_init(|| {
+            let [w, h] = self.full_size;
+            let width = w as f64;
+            let span = |y: f64| {
+                let [from, to] = [0.0, width].map(|x| self.pixel_crs(x, y));
+                let span = self.proj.tilted_globe_span(from, [to[0] - from[0], to[1] - from[1]])?;
+                Some(span.start * width..span.end * width)
+            };
+            // Leave a pixel for rounding on every side: also take the rows above and below into account.
+            let spans: Option<Vec<_>> = (-1..=h as i64).map(|y| span(y as f64 + 0.5)).collect();
+            let pixels = |start: f64, end: f64| {
+                let [start, end] = [start, end].map(|x| x.clamp(0.0, width) as u32);
+                start..end.max(start)
+            };
+            let spans = spans?;
+            let rows = spans.array_windows::<3>().map(|near| {
+                let shown = near.iter().filter(|r| r.start < r.end);
+                let low = shown.clone().map(|r| r.start).fold(f64::INFINITY, f64::min);
+                let high = shown.clone().map(|r| r.end).fold(f64::NEG_INFINITY, f64::max);
+                let outer = if low < high { pixels((low - 1.5).floor(), (high + 1.5).ceil()) } else { 0..0 };
+                let inner = if shown.count() == near.len() {
+                    let low = near.iter().map(|r| r.start).fold(f64::NEG_INFINITY, f64::max);
+                    let high = near.iter().map(|r| r.end).fold(f64::INFINITY, f64::min);
+                    pixels((low + 1.5).ceil(), (high - 1.5).floor())
+                } else {
+                    0..0
+                };
+                DiskRow { outer, inner }
+            });
+            Some(rows.collect())
+        });
+        rows.as_deref()
     }
 
     /// Emit owned runs `(y, x0, x1, owner)` in increasing x order within each row.
@@ -1589,19 +1660,25 @@ impl Warp {
             let guard = 1.;
             let inner = if radius.is_finite() { (inside.min(radius * self.pixel_ratio) - guard).max(0.) } else { 0. };
             let outer = radius * sx.max(sy) + guard;
+            let tilted = self.disk_rows();
             let mut runs = Vec::with_capacity(h);
             for y in 0..h {
-                let dy = (y + o) as f64 + 0.5 - fh / 2.;
-                if dy.abs() >= outer {
-                    continue;
-                }
-                let span = |r: f64| {
-                    let dx = (r * r - dy * dy).max(0.).sqrt();
-                    let cx = fw / 2. - o as f64;
-                    (((cx - dx).ceil() as usize).min(w), ((cx + dx).floor() as usize).min(w))
+                let ((left, right), (l, r)) = if let Some(rows) = tilted {
+                    let inside = |x: u32| (x as usize).saturating_sub(o).min(w);
+                    let DiskRow { outer, inner } = &rows[y + o];
+                    ((inside(outer.start), inside(outer.end)), (inside(inner.start), inside(inner.end)))
+                } else {
+                    let dy = (y + o) as f64 + 0.5 - fh / 2.;
+                    if dy.abs() >= outer {
+                        continue;
+                    }
+                    let span = |r: f64| {
+                        let dx = (r * r - dy * dy).max(0.).sqrt();
+                        let cx = fw / 2. - o as f64;
+                        (((cx - dx).ceil() as usize).min(w), ((cx + dx).floor() as usize).min(w))
+                    };
+                    (span(outer), span(inner))
                 };
-                let (left, right) = span(outer);
-                let (l, r) = span(inner);
                 let edge = |a: usize, b: usize, runs: &mut Vec<std::ops::Range<usize>>| {
                     if a >= b {
                         return;
@@ -2512,6 +2589,61 @@ mod tests {
                 assert!(expected == actual, "latitude {latitude}, zoom {zoom}, DPR {ratio}, size {:?}", warp.size);
             }
             assert!(std::ptr::eq(small.globe_coverage(), full.without_margin().globe_coverage()));
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(crate::proptests::cases(192))]
+
+        /// Skipping what is outside the disk of a tilted globe, and not asking for what is inside, finds the same
+        /// pixels as the inverse projection of each.
+        #[test]
+        fn tilted_globes_cover_the_pixels_with_a_position(
+            center in [-200f64..200., -85f64..85.],
+            zoom in proptest::prop_oneof![-1f64..4., 4f64..11.],
+            size in [1u32..220, 1u32..220],
+            (pitch, roll, bearing) in (0.1f64..84.9, angle(), angle()),
+            pixel_ratio in proptest::prop_oneof![proptest::prelude::Just(1.), 0.6f64..2.5],
+            margin in proptest::prop_oneof![proptest::prelude::Just(0), 1u32..40],
+        ) {
+            let [width, height] = size;
+            let view = View { center, zoom, bearing, width, height, pixel_ratio, margin, tiled: false };
+            let (full, _) = Warp::new_rolled_globe(&view, 1., pitch, roll, [0.; 4]);
+            proptest::prop_assert!(full.disk_rows().is_some());
+            for warp in [&full, &full.without_margin()] {
+                let ([w, h], o) = (warp.size, warp.offset);
+                let centers = (0..h).flat_map(|y| (0..w).map(move |x| [x, y].map(|v| (v + o) as f64 + 0.5)));
+                let exact: Vec<_> = centers.map(|[x, y]| warp.merc(x, y)[0].is_finite()).collect();
+                let mut covered = vec![false; w * h];
+                for run in warp.globe_coverage() {
+                    covered[run.clone()].fill(true);
+                }
+                proptest::prop_assert!(covered == exact);
+                if !full.is_empty() {
+                    let found: Vec<_> = warp.pixel_world().map(|p| p[0].is_finite()).collect();
+                    proptest::prop_assert!(found == exact);
+                }
+                proptest::prop_assert!(!warp.all_valid || exact.iter().all(|e| *e));
+            }
+        }
+    }
+
+    fn angle() -> impl proptest::strategy::Strategy<Value = f64> {
+        use proptest::prelude::*;
+        prop_oneof![1 => Just(0.), 1 => Just(90.), 1 => Just(-90.), 1 => Just(180.), 4 => -180f64..180.]
+    }
+
+    #[test]
+    fn tilted_disk_rows_leave_few_pixels_to_check() {
+        let view = View { zoom: 1., width: 512, height: 512, tiled: false, ..View::tile(0, 0, 0, 512) };
+        for (pitch, roll) in [(20., 0.), (60., 30.), (80., 90.)] {
+            let (warp, _) = Warp::new_rolled_globe(&view, 1., pitch, roll, [0.; 4]);
+            let rows = warp.disk_rows().unwrap();
+            let count = |r: &std::ops::Range<u32>| r.len();
+            let [outer, inner] =
+                [rows.iter().map(|r| count(&r.outer)).sum::<usize>(), rows.iter().map(|r| count(&r.inner)).sum()];
+            assert!(inner > 1000 && outer < 512 * 512, "{pitch} {roll}: {inner} {outer}");
+            assert!(outer - inner < 12 * 512, "{pitch} {roll}: {inner} {outer}");
         }
     }
 

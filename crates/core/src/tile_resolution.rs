@@ -195,6 +195,10 @@ impl Renderer {
 
     /// Ideal tiles of a tiled source for the current view (MapLibre `coveringTiles`).
     pub(crate) fn covering(&self, src: &Source) -> Vec<RenderTile> {
+        #[cfg(feature = "gpu-prototype")]
+        if src.batch().is_some() {
+            return Vec::new();
+        }
         #[cfg(feature = "render-tests")]
         if let Some(tiles) = &src.paused_cover {
             return tiles.clone();

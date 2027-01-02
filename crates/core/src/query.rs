@@ -9,7 +9,7 @@ pub(crate) use extrusion::BuildingTile;
 mod fill;
 mod line;
 mod source;
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod surface;
 mod symbol;
 mod tile;
@@ -59,6 +59,7 @@ impl Renderer {
             return;
         }
         self.queries_enabled = true;
+        self.forget_draw_zooms();
         self.invalidate_frame();
         for src in self.sources.values_mut() {
             // Existing constant-paint fill and line buckets can lack individual feature IDs.
@@ -280,12 +281,12 @@ pub(crate) struct LayerIndex {
     buildings: Vec<extrusion::Placement>,
     /// Of features without tiles, instead of records.
     #[cfg(feature = "gpu-prototype")]
-    batch: Option<batch::BatchHits>,
+    batch: Option<crate::batch::BatchHits>,
     records: Vec<Record>,
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
     line_points: Vec<Point>,
-    plane: Option<line::Plane>,
+    ground: Option<line::Ground>,
     /// It faces the camera, unlike what is on the picture of the ground.
     #[cfg(feature = "gpu-prototype")]
     upright: bool,
@@ -305,7 +306,7 @@ impl LayerIndex {
             info: LayerInfo {
                 id: layer.id().to_owned(),
                 kind: match layer.layer_type() {
-                    #[cfg(feature = "cpu-extrusion")]
+                    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
                     crate::LayerType::FillExtrusion => "fill-extrusion",
                     crate::LayerType::Fill => "fill",
                     crate::LayerType::Line => "line",
@@ -324,7 +325,7 @@ impl LayerIndex {
             shapes: Vec::new(),
             edges: Vec::new(),
             line_points: Vec::new(),
-            plane: None,
+            ground: None,
             #[cfg(feature = "gpu-prototype")]
             upright: false,
             #[cfg(feature = "gpu-prototype")]
@@ -445,7 +446,7 @@ impl FeatureIndex {
 
     /// The hits of a layer whose features have no tiles.
     #[cfg(feature = "gpu-prototype")]
-    pub(crate) fn batch_layer(&mut self, layer: &Layer, clip: [usize; 4], hits: batch::BatchHits) {
+    pub(crate) fn batch_layer(&mut self, layer: &Layer, clip: [usize; 4], hits: crate::batch::BatchHits) {
         self.begin_layer(layer, clip);
         self.active().batch = Some(hits);
         self.finish();

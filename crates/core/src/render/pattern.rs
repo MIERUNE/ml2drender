@@ -714,6 +714,13 @@ pub(super) fn globe_background(
     use crate::projection::PatternVertex as Vertex;
     let size = display_size(img);
     let sampler = FillSampler::new(img, opacity);
+    #[cfg(simd)]
+    let simd = SimdFillSampler::new(&sampler);
+    #[cfg(simd)]
+    let inv_size = {
+        use super::v128::*;
+        [f32x4_splat(hoist(1.0 / size[0])), f32x4_splat(hoist(1.0 / size[1]))]
+    };
     let n = grid.cells();
     let mut upper = Vec::with_capacity(n + 1);
     let mut lower = Vec::with_capacity(n + 1);
@@ -757,7 +764,23 @@ pub(super) fn globe_background(
                 let pos = [v[0] / v[2] / size[0], v[1] / v[2] / size[1]];
                 Some(sampler.shade(pos))
             };
-            raster::triangle(target, None, p, v, &mut shade);
+            cfg_select! {
+                simd => {
+                    use super::v128::*;
+                    let mut shade4 = |v: &[v128; 3], k: &super::x4::K| {
+                        let inv_w = f32x4_div(k.one, v[2]);
+                        let pos = [
+                            f32x4_mul(f32x4_mul(v[0], inv_w), inv_size[0]),
+                            f32x4_mul(f32x4_mul(v[1], inv_w), inv_size[1]),
+                        ];
+                        simd.shade4(&pos, k)
+                    };
+                    super::x4::triangle(target, None, p, v, &mut shade, &mut shade4);
+                }
+                _ => {
+                    raster::triangle(target, None, p, v, &mut shade);
+                }
+            }
         }
     };
     for j in 1..=n {

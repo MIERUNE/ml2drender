@@ -90,19 +90,70 @@ mod wide {
     }
 
     #[inline]
+    fn exp_neg(x: v128) -> v128 {
+        // Cody-Waite range reduction for x <= 0: x = k * ln(2) + r, |r| <= ln(2)/2.
+        const INV_LN2: f32 = std::f32::consts::LOG2_E;
+        const LN2_HI: f32 = 0.693_145_75;
+        const LN2_LO: f32 = 1.428_606_8e-6;
+        let underflow = f32x4_lt(x, f32x4_splat(-87.));
+        let xc = f32x4_pmax(x, f32x4_splat(-87.));
+        let kf = f32x4_floor(f32x4_add(f32x4_mul(xc, f32x4_splat(INV_LN2)), f32x4_splat(0.5)));
+        let r = f32x4_sub(f32x4_sub(xc, f32x4_mul(kf, f32x4_splat(LN2_HI))), f32x4_mul(kf, f32x4_splat(LN2_LO)));
+        // Degree-6 Taylor polynomial: |err| < 2e-8 on |r| <= 0.35.
+        let p = f32x4_add(f32x4_mul(f32x4_splat(1. / 720.), r), f32x4_splat(1. / 120.));
+        let p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1. / 24.));
+        let p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1. / 6.));
+        let p = f32x4_add(f32x4_mul(p, r), f32x4_splat(0.5));
+        let p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.));
+        let p = f32x4_add(f32x4_mul(p, r), f32x4_splat(1.));
+        let ki = i32x4_trunc_sat_f32x4(kf);
+        let pow2k = u32x4_shl(i32x4_add(ki, i32x4_splat(127)), 23);
+        v128_bitselect(f32x4_splat(0.), f32x4_mul(p, pow2k), underflow)
+    }
+
+    #[inline]
+    fn cdf(x: v128) -> v128 {
+        let ax = f32x4_abs(x);
+        let one = f32x4_splat(1.);
+        let t = f32x4_div(one, f32x4_add(one, f32x4_mul(f32x4_splat(0.2316419), ax)));
+        let p = f32x4_sub(f32x4_mul(f32x4_splat(1.3302745), t), f32x4_splat(1.821256));
+        let p = f32x4_add(f32x4_mul(p, t), f32x4_splat(1.7814779));
+        let p = f32x4_sub(f32x4_mul(p, t), f32x4_splat(0.35656378));
+        let p = f32x4_mul(f32x4_add(f32x4_mul(p, t), f32x4_splat(0.31938154)), t);
+        let e = exp_neg(f32x4_mul(f32x4_mul(f32x4_splat(-0.5), ax), ax));
+        let tail = f32x4_mul(f32x4_mul(f32x4_splat(super::super::GAUSS_COEF), e), p);
+        v128_bitselect(tail, f32x4_sub(one, tail), f32x4_lt(x, f32x4_splat(0.)))
+    }
+
+    #[inline]
+    fn integral(x: v128, half: f32) -> v128 {
+        let ax = f32x4_abs(x);
+        let inside = f32x4_lt(ax, f32x4_splat(half - 5.));
+        if u32x4_all_true(inside) {
+            return f32x4_splat(1.);
+        }
+        let hv = f32x4_splat(half);
+        let neg_hv = f32x4_splat(-half);
+        let diff = f32x4_pmax(f32x4_sub(cdf(f32x4_sub(hv, ax)), cdf(f32x4_sub(neg_hv, ax))), f32x4_splat(0.));
+        v128_bitselect(f32x4_splat(1.), diff, inside)
+    }
+
+    #[inline]
     pub(super) fn line(dst: &mut [f32; 4], k: &super::Kernel, dx: [f32; 4], dy: f32, a: f32) {
         let (c, s) = (f32x4_splat(k.axis[0]), f32x4_splat(k.axis[1]));
         let (x, y, sigma) = (vector(dx), f32x4_splat(dy), f32x4_splat(k.sigma));
         let along = f32x4_div(f32x4_add(f32x4_mul(x, c), f32x4_mul(y, s)), sigma);
         let across = f32x4_div(f32x4_sub(f32x4_mul(y, c), f32x4_mul(x, s)), sigma);
-        let integral = if u32x4_all_true(f32x4_lt(f32x4_abs(along), f32x4_splat(a - 5.))) {
-            f32x4_splat(1.)
-        } else {
-            vector(lanes(along).map(|x| super::integral(x, a)))
-        };
+        let integ = integral(along, a);
         let exponent = f32x4_mul(f32x4_mul(f32x4_splat(-0.5), across), across);
-        let row = vector(lanes(exponent).map(f32::exp));
-        add(dst, f32x4_mul(f32x4_mul(f32x4_splat(k.weight), integral), row));
+        let row = exp_neg(exponent);
+        add(dst, f32x4_mul(f32x4_mul(f32x4_splat(k.weight), integ), row));
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_kernels(xs: [f32; 4], half: f32) -> ([f32; 4], [f32; 4]) {
+        let v = vector(xs);
+        (lanes(exp_neg(f32x4_mul(f32x4_mul(f32x4_splat(-0.5), v), v))), lanes(integral(v, half)))
     }
 }
 
@@ -207,7 +258,7 @@ fn paths(ctx: &Ctx, tf: &TileFeatures, index: usize, area: bool) -> Vec<Vec<Poin
         let tile = EXTENT * (1u64 << z) as f64;
         let split = if warp.is_globe() {
             let granularity = if area { Granularity::Fill } else { Granularity::Line };
-            Split::Grid { cell: granularity.cell(z) / tile, unit: 1. / tile }
+            Split::Grid { cell: ctx.globe_cell(granularity, z) / tile, unit: 1. / tile }
         } else {
             Split::Even(PROJECTED_SEGMENT / tile)
         };
@@ -525,6 +576,35 @@ mod tests {
             let draws = header["draws"].as_array().unwrap();
             assert_eq!(draws.iter().any(|d| d["kind"] == "kernel"), mode == "point");
             assert_eq!(draws.last().unwrap()["spans"], spans);
+        }
+    }
+
+    #[cfg(simd)]
+    #[test]
+    fn wide_line_exp_and_integral_match_scalar() {
+        for half in [0.25f32, 1.5, 4.0, 12.0] {
+            for xs in [[-15.0, -3.2, -0.7, 0.0], [0.1, 1.3, 4.8, 13.5], [half - 5.1, half - 4.9, half, half + 2.5]] {
+                let (exp4, int4) = super::wide::test_kernels(xs, half);
+                for i in 0..4 {
+                    let expected_exp = (-0.5 * xs[i] * xs[i]).exp();
+                    let expected_int = super::integral(xs[i], half);
+                    assert!(
+                        (exp4[i] - expected_exp).abs() <= 1e-6,
+                        "exp mismatch at x={}: {} vs {}",
+                        xs[i],
+                        exp4[i],
+                        expected_exp
+                    );
+                    assert!(
+                        (int4[i] - expected_int).abs() <= 1e-6,
+                        "integral mismatch at x={}, half={}: {} vs {}",
+                        xs[i],
+                        half,
+                        int4[i],
+                        expected_int
+                    );
+                }
+            }
         }
     }
 }

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { createMapSession as createWasm, createWorkerSession, FeatureSet, isIndexedCollection, serveWorkerSession } from '../src/index.ts';
+import { createMapSession as createWasm, FeatureSet, isIndexedCollection } from '../src/index.ts';
+import { createWorkerSession, serveWorkerSession } from '../src/browser-entry.ts';
 import { createMapSession as createNative, FeatureSet as NativeFeatureSet } from '../../ml2drender-node/src/index.ts';
 import { serializeStylePatch, StyleSnapshot } from '../src/api.ts';
 

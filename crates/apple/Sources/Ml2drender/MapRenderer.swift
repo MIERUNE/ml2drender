@@ -1,5 +1,5 @@
 // MapLibre style 2D renderer with asynchronous resource fetching. The API is that of the JavaScript packages
-// (`@ml2drender/wasm`, `@ml2drender/node`) and the Python package, with Swift names; this file is a port of their
+// (`@ml2d/render`, `@ml2d/render-node`) and the Python package, with Swift names; this file is a port of their
 // `api.ts`.
 
 import Foundation

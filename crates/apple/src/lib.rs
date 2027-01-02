@@ -8,7 +8,7 @@
 //! `ml2d_last_error` returns. Panics are caught and reported as errors (an app must not abort on
 //! one bad tile); a renderer that reported one may be inconsistent and should be freed.
 
-use ml2drender::{Projection, Renderer, View, reproject::ProjectedView, reproject::TileMatrixSet};
+use ml2d_render::{Projection, Renderer, View, reproject::ProjectedView, reproject::TileMatrixSet};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -34,7 +34,7 @@ fn set_error(message: String) {
 }
 
 /// Runs `f`, turning a panic into an error.
-fn guard<T>(f: impl FnOnce() -> Result<T, ml2drender::Error>) -> Result<T, String> {
+fn guard<T>(f: impl FnOnce() -> Result<T, ml2d_render::Error>) -> Result<T, String> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(result) => result.map_err(|e| e.to_string()),
         Err(panic) => {
@@ -44,7 +44,7 @@ fn guard<T>(f: impl FnOnce() -> Result<T, ml2drender::Error>) -> Result<T, Strin
     }
 }
 
-fn bytes_result(f: impl FnOnce() -> Result<Vec<u8>, ml2drender::Error>) -> Ml2dBytes {
+fn bytes_result(f: impl FnOnce() -> Result<Vec<u8>, ml2d_render::Error>) -> Ml2dBytes {
     match guard(f) {
         Ok(bytes) => {
             let len = bytes.len();
@@ -57,7 +57,7 @@ fn bytes_result(f: impl FnOnce() -> Result<Vec<u8>, ml2drender::Error>) -> Ml2dB
     }
 }
 
-fn bool_result(f: impl FnOnce() -> Result<(), ml2drender::Error>) -> bool {
+fn bool_result(f: impl FnOnce() -> Result<(), ml2d_render::Error>) -> bool {
     guard(f).map_err(set_error).is_ok()
 }
 
@@ -92,7 +92,7 @@ pub extern "C" fn ml2d_epsg(code: u32) -> Ml2dBytes {
     bytes_result(|| {
         ml2d_epsg::epsg(code)
             .map(String::into_bytes)
-            .ok_or_else(|| ml2drender::Error::Unsupported(format!("EPSG:{code} is not in the offline catalog")))
+            .ok_or_else(|| ml2d_render::Error::Unsupported(format!("EPSG:{code} is not in the offline catalog")))
     })
 }
 
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_pitch(r: *mut Renderer, pitch: f64) -
     unsafe { &mut *r }.set_pitch(pitch)
 }
 
-/// A Web Mercator camera (`ml2drender::View`), keeping the resources the renderer has; `tiled`
+/// A Web Mercator camera (`ml2d_render::View`), keeping the resources the renderer has; `tiled`
 /// for a tile of the grid.
 ///
 /// # Safety
@@ -164,7 +164,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_view(
 }
 
 /// A box of the CRS `projjson` (PROJJSON text) turned around its center by `bearing`
-/// (`ml2drender::reproject::ProjectedView`). Returns false on error.
+/// (`ml2d_render::reproject::ProjectedView`). Returns false on error.
 ///
 /// # Safety
 /// `r` must be a live renderer; `projjson`/`projjson_len` must describe readable memory.
@@ -218,7 +218,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_keep_buckets(r: *mut Renderer, keep: 
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_renderer_set_gl_js_line_breaks(r: *mut Renderer, enabled: bool) {
-    let mode = if enabled { ml2drender::LineBreaking::GlJs } else { ml2drender::LineBreaking::Unicode };
+    let mode = if enabled { ml2d_render::LineBreaking::GlJs } else { ml2d_render::LineBreaking::Unicode };
     unsafe { &mut *r }.set_line_breaking(mode);
 }
 
@@ -333,18 +333,18 @@ pub struct Ml2dCamera {
     height: u32,
 }
 
-fn camera(v: ml2drender::MercatorCamera) -> Ml2dCamera {
+fn camera(v: ml2d_render::MercatorCamera) -> Ml2dCamera {
     Ml2dCamera { lng: v.lng, y: v.y, zoom: v.zoom, width: v.width, height: v.height }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ml2d_tile_camera(z: u32, x: u32, y: u32, size: u32) -> Ml2dCamera {
-    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera).unwrap_or_default()
+    ml2d_render::MercatorCamera::checked_tile(z, x, y, size).map(camera).unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ml2d_fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> Ml2dCamera {
-    ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera).unwrap_or_default()
+    ml2d_render::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera).unwrap_or_default()
 }
 
 /// # Safety
@@ -431,7 +431,7 @@ pub unsafe extern "C" fn ml2d_unproject(projjson: *const u8, len: usize, x: f64,
     })
 }
 
-fn convert(def: Cow<'_, str>, f: impl FnOnce(&Projection) -> [f64; 2]) -> Result<[f64; 2], ml2drender::Error> {
+fn convert(def: Cow<'_, str>, f: impl FnOnce(&Projection) -> [f64; 2]) -> Result<[f64; 2], ml2d_render::Error> {
     LAST_PROJECTION.with_borrow_mut(|last| {
         if last.as_ref().is_none_or(|(key, _)| key != def.as_ref()) {
             let projection = Projection::parse(&def)?;
@@ -469,7 +469,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_state(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_encode_png(rgba: *const u8, len: usize, width: u32, height: u32) -> Ml2dBytes {
     let rgba = unsafe { bytes(rgba, len) };
-    bytes_result(|| ml2drender::encode_png(rgba, width, height))
+    bytes_result(|| ml2d_render::encode_png(rgba, width, height))
 }
 
 /// Lossless WebP of RGBA8 pixels.
@@ -479,7 +479,7 @@ pub unsafe extern "C" fn ml2d_encode_png(rgba: *const u8, len: usize, width: u32
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_encode_webp(rgba: *const u8, len: usize, width: u32, height: u32) -> Ml2dBytes {
     let rgba = unsafe { bytes(rgba, len) };
-    bytes_result(|| ml2drender::encode_webp(rgba, width, height))
+    bytes_result(|| ml2d_render::encode_webp(rgba, width, height))
 }
 
 /// Lossy WebP of RGBA8 pixels at `quality` (0–100), preserving alpha.
@@ -495,7 +495,7 @@ pub unsafe extern "C" fn ml2d_encode_webp_lossy(
     quality: u8,
 ) -> Ml2dBytes {
     let rgba = unsafe { bytes(rgba, len) };
-    bytes_result(|| ml2drender::encode_webp_lossy(rgba, width, height, quality))
+    bytes_result(|| ml2d_render::encode_webp_lossy(rgba, width, height, quality))
 }
 
 /// JPEG of RGBA8 pixels at `quality` (1–100), flattened over black.
@@ -511,7 +511,7 @@ pub unsafe extern "C" fn ml2d_encode_jpeg(
     quality: u8,
 ) -> Ml2dBytes {
     let rgba = unsafe { bytes(rgba, len) };
-    bytes_result(|| ml2drender::encode_jpeg(rgba, width, height, quality))
+    bytes_result(|| ml2d_render::encode_jpeg(rgba, width, height, quality))
 }
 
 #[cfg(test)]

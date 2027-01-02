@@ -82,7 +82,7 @@ class RenderPool:
 
     def __init__(
         self,
-        style: str,
+        style: str | _native.CompiledStyle,
         load: Loader | None,
         ttl: float,
         tiles: TileRetention,
@@ -90,7 +90,7 @@ class RenderPool:
         on_resource_error: OnResourceError | None,
         gl_js_line_breaks: bool,
     ) -> None:
-        self._style_json = style
+        self._style = style
         self._load = load
         self._ttl = ttl
         self._tiles = tiles
@@ -145,7 +145,7 @@ class RenderPool:
     ) -> list[str] | tuple[bytes, list[tuple[str, str]]]:
         """One exclusive core operation from restoring the view through needs or the final draw."""
         if slot.native is None:
-            slot.native = _native.Renderer(self._style_json)
+            slot.native = _native.Renderer(self._style)
             if self._ttl == 0 or self._tiles != "lru":
                 slot.native.set_keep_buckets(False)
             if self._gl_js_line_breaks:

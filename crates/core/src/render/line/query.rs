@@ -18,7 +18,7 @@ impl LineBucket {
     ) {
         index.begin_tile(tf.mask);
         let transform = ctx.transform;
-        index.line_plane(transform.warp().and_then(|warp| warp.plane()));
+        index.line_ground(transform.warp(), transform.world_size * transform.pixel_ratio, transform.pixel_ratio);
         let mut paths = CapturePaths::new(ctx, &tf.tile, tr);
         let transitioning = ctx.has_paint_transition(layer.index);
         let const_dim = |key| {
@@ -75,9 +75,15 @@ pub(in crate::render) fn query(
         if tile_clip[0] >= tile_clip[2] || tile_clip[1] >= tile_clip[3] {
             continue;
         }
-        let Some(bucket) = LineLookup::new(layer, ctx, tf).and_then(|lookup| lookup.bucket(|| true)) else {
-            continue;
+        // Edits drop the lines that are bent for a camera. Those of a few features need not bring back the others.
+        let some = subset.filter(|_| cached_lines(layer, ctx, tf).is_none());
+        let bucket = match some {
+            Some(subset) => {
+                Some(Rc::new(LineBucket::of(ctx.subset_selection(layer, tf, subset), layer, ctx, tf, true)))
+            }
+            None => LineLookup::new(layer, ctx, tf).and_then(|lookup| lookup.bucket(|| true)),
         };
+        let Some(bucket) = bucket else { continue };
         let tr = ctx.translate(layer, "line", &tf.tile);
         bucket.capture(index, layer, ctx, tf, tr, shared_dims, subset);
     }

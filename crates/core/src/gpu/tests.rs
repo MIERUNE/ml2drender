@@ -4099,6 +4099,61 @@ fn an_edit_on_a_globe_with_terrain_has_the_hits_of_a_new_map() {
 }
 
 #[test]
+fn an_edit_on_a_globe_bends_only_what_changed_for_its_hits() {
+    let view = View { center: [10., 20.], zoom: 2., width: 512, height: 512, tiled: false, ..view() };
+    // Enough in each tile for it to be patched.
+    let cell = |i: usize| [(i % 100) as f64 * 3.6 - 180., (i / 100) as f64 * 3.5 - 70.];
+    let square = |i: usize, dx: f64, kind: usize| {
+        let mut f = regular(i, [cell(i)[0] + 1.8 + dx, cell(i)[1] + 1.7], 1.6, 4);
+        f["properties"] = json!({"kind":kind});
+        f
+    };
+    let new = |features: &[J]| {
+        let shown = json!(["!=", ["get", "kind"], 9]);
+        let mut style: J = serde_json::from_str(&document(
+            features,
+            &[
+                json!({"id":"land","type":"fill","source":"s","filter":shown,"paint":{"fill-color":"red"}}),
+                json!({"id":"edges","type":"line","source":"s","paint":{"line-width":["+",2,["get","kind"]]}}),
+            ],
+        ))
+        .unwrap();
+        style["projection"] = json!({"type":"globe"});
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        r.enable_feature_queries();
+        r
+    };
+    let mut features: Vec<J> = (0..4000).map(|i| square(i, 0., i % 3)).collect();
+    let mut r = new(&features);
+    r.gpu_frame().unwrap();
+    r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,512,512]}"#).unwrap();
+    let mut points = 0;
+    // One in view that moves, hides and comes back, and one that is behind the globe.
+    for (i, dx, kind) in [(2553, 3., 1), (2553, 3., 9), (2553, -2., 2), (2451, 2., 0), (2599, 1., 1)] {
+        features[i] = square(i, dx, kind);
+        r.update_geojson("s", &[features[i].clone()], &[]).unwrap();
+        crate::cache_profile::WORK.take();
+        r.gpu_frame().unwrap();
+        let index = r.take_feature_index().unwrap();
+        let work = crate::cache_profile::WORK.take();
+        assert_eq!(work.builds, 0, "the other features of the tile stay as they are");
+        points += work.projected_points;
+        let mut fresh = new(&features);
+        fresh.gpu_frame().unwrap();
+        let expected = fresh.take_feature_index().unwrap();
+        let mut found = 0;
+        for at in (0..32 * 32).map(|i| [i % 32, i / 32].map(|v| v * 16 + 5)) {
+            let query = json!({"bounds":[at[0], at[1], at[0], at[1]]}).to_string();
+            let hits = expected.query_json(&query).unwrap();
+            assert_eq!(index.query_json(&query).unwrap(), hits, "{i} {dx} {kind} {at:?}");
+            found += usize::from(hits != "[]");
+        }
+        assert!(found > 300, "{found}");
+    }
+    assert!(points < 20_000, "{points} points were projected");
+}
+
+#[test]
 fn software_perspective_shares_mesh_hits_and_restores_flat_frames() {
     let layer = json!({"id":"tower","source":"s","type":"fill-extrusion",
         "paint":{"fill-extrusion-color":"red","fill-extrusion-height":3000}});
@@ -4228,7 +4283,11 @@ fn software_globe_buildings_follow_zoom_and_visibility() {
             r.set_view(View { width: 256, height: 256, zoom, bearing: 31., ..view() });
             let visible = !hidden && zoom >= min;
             let label = (projection, min, hidden, zoom);
-            assert_eq!(r.set_gpu_pitch(45.), !visible || (projection == "globe" && zoom >= 12.), "{label:?}");
+            assert_eq!(
+                r.set_gpu_pitch(45.),
+                !visible || (cfg!(feature = "cpu-extrusion") && projection == "globe" && zoom >= 12.),
+                "{label:?}"
+            );
             let pixels = r.render_at_pitch(45.).unwrap();
             let center = (128 * 256 + 128) * 4;
             let pixel = &pixels[center..center + 4];
@@ -4292,7 +4351,7 @@ fn software_projected_buildings_use_the_output_extent() {
     crs.bearing = 19.;
     r.set_projected_view(&crs).unwrap();
     r.enable_feature_queries();
-    assert!(r.set_gpu_pitch(0.));
+    assert_eq!(r.set_gpu_pitch(0.), cfg!(feature = "cpu-extrusion"));
     assert!(!r.set_gpu_pitch(40.));
     for terrain in [false, true] {
         if terrain {
@@ -4327,9 +4386,11 @@ fn software_perspective_uses_shared_patterned_buildings_and_restores_pitch() {
     assert_ne!(hits, "[]");
     assert_eq!(r.screen_camera().unwrap().pitch, 20.);
     assert!(r.render().unwrap() == original);
-    assert!(r.set_pitch(55.));
-    assert!(r.render().unwrap() == pixels);
-    assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), hits);
+    if cfg!(feature = "cpu-extrusion") {
+        assert!(r.set_pitch(55.));
+        assert!(r.render().unwrap() == pixels);
+        assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), hits);
+    }
     // Prepare the same tile cover that render_at_pitch will draw.
     r.set_pitch(0.);
     r.prepare_perspective_at_pitch(55.).unwrap();
@@ -4638,9 +4699,12 @@ fn projected_style_dem_and_buildings_follow_the_output_camera() {
         assert_eq!(gpu.header["projectedDrape"], true);
         let draws = gpu.header["draws"].as_array().unwrap();
         for kind in ["terrain", "extrusion", "line", "fill"] {
-            assert!(draws.iter().any(|d| d["kind"] == kind && d["rotation"].is_null()), "{kind}");
+            // Only an untilted view leaves buildings in units of their tile, with a place of their own.
+            let held = kind == "extrusion" && pitch == 0.;
+            let placed = |d: &J| d["rotation"].is_null() != held && d["bend"].is_null() != held;
+            assert!(draws.iter().any(|d| d["kind"] == kind && placed(d)), "{kind}");
         }
-        assert!(r.gpu.extrusions.is_empty());
+        assert_eq!(r.gpu.extrusions.is_empty(), pitch != 0.);
         let idx = r.take_feature_index().unwrap();
         let hits = idx.query_json(r#"{"bounds":[128,128,128,128]}"#).unwrap();
         assert_ne!(hits, "[]");

@@ -39,7 +39,7 @@ pub(crate) mod pattern;
 mod point_bucket;
 pub mod raster;
 pub mod raster_layer;
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod roof;
 mod rounded;
 #[cfg(simd)]
@@ -79,6 +79,7 @@ pub(crate) use patch::Edits;
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
+use tile_warp::GlobeTile;
 pub(crate) use tile_warp::TileScreenQuad;
 pub use tile_warp::{BENT_MIN, RotationGrid};
 use tile_warp::{TileClipInv, TileSmooth, bent, bounds_overlap, outside_clip, outside_clip_padded};
@@ -247,6 +248,7 @@ pub struct Ctx<'a> {
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// `tile_cubic` of each tile (it does not depend on the overscaled zoom).
     cubics: RefCell<HashMap<crate::tile::TileId, Option<Rc<Cubic>>>>,
+    globe_tiles: RefCell<HashMap<RenderTile, Option<GlobeTile>>>,
     /// Partial Mercator meshes reused by the opaque and outline passes of one frame.
     clipped_fills: RefCell<fill::ClippedFills>,
     /// Inputs required by all layers sharing each layout group's buckets.
@@ -299,6 +301,7 @@ impl<'a> Ctx<'a> {
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
             cubics: RefCell::default(),
+            globe_tiles: RefCell::default(),
             clipped_fills: RefCell::default(),
             bucket_inputs: None,
             queryable: false,
@@ -555,6 +558,50 @@ impl<'a> Ctx<'a> {
         Some(std::cell::Ref::map(self.filter_matches.borrow(), |cache| cache[&key].features_for(batch)))
     }
 
+    /// Which features of a tile pass the filter of one of `layers`, all visible at `zoom`. `None` for all.
+    pub(crate) fn passing_features(
+        &self,
+        layers: &[&Layer],
+        zoom: f64,
+        tile: &RenderTile,
+        data: &mvt::Layer,
+    ) -> Option<Vec<bool>> {
+        if layers.iter().any(|l| l.filter().is_none() || l.placement_filter().is_some()) {
+            return None;
+        }
+        let mut passing = vec![false; data.features.len()];
+        // Filter groups skip the layers hidden at the zoom of the environment.
+        let env = self.eval_environment(zoom).with_filter_zoom(tile.overscaled_z as f64);
+        let mut groups = HashMap::default();
+        for layer in layers {
+            let Some(batch) = &layer.filter_batch else {
+                let filter = layer.filter()?;
+                // A filter on its own reads the zoom of the tile from the context.
+                let env = self.eval_environment(tile.overscaled_z as f64);
+                let scale = EXTENT / data.extent as f64;
+                for (index, (f, passes)) in data.features.iter().zip(&mut passing).enumerate() {
+                    if *passes {
+                        continue;
+                    }
+                    let mut feature = ex::Feature::new(f.properties.clone());
+                    feature.id = f.id.as_ref().map(mvt::FeatureId::to_value);
+                    feature.geometry_type = Some(geometry_type(f.ty));
+                    let input = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: Self::canonical(tile) };
+                    let row = ex::spatial::SpatialRow::new(index, &input);
+                    *passes = filter.evaluate_spatial(&env.context().with_feature(&feature), &row).is_truthy();
+                }
+                continue;
+            };
+            let matches = groups
+                .entry(layer.filter_id)
+                .or_insert_with(|| batch.evaluate_many(&env, &data.features, |f| (&f.properties, geometry_type(f.ty))));
+            for &index in matches.features_for(batch) {
+                passing[index] = true;
+            }
+        }
+        Some(passing)
+    }
+
     /// Filter at the tile's zoom and sort by `sort_key_prop` if set.
     /// Each bucket reads the selected geometry in the form it needs.
     pub fn bucket_features(&self, layer: &Layer, tf: &TileFeatures, sort_key_prop: Option<&str>) -> Vec<BucketFeature> {
@@ -806,7 +853,7 @@ fn ramp_texel(c: &crate::expression::color::Color) -> [u8; 4] {
 }
 
 /// Straight RGB for light and extrusion colors, whose alpha is ignored.
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
     v.as_color()?;
     let [r, g, b, a] = color(v, 1.);

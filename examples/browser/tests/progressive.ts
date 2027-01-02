@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { MapRenderer, type StyleSpecification } from '@ml2drender/wasm';
+import { MapRenderer, type StyleSpecification } from '@ml2d/render';
 import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../../../packages/ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));

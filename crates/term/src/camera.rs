@@ -1,6 +1,6 @@
 //! Terminal viewport geometry and camera math (pan, zoom, bearing, cursor anchoring).
 
-use ml2drender::{ScreenCamera, ScreenProjection, View};
+use ml2d_render::{ScreenCamera, ScreenProjection, View};
 use std::f64::consts::PI;
 
 const MIN_ZOOM: f64 = 0.0;
@@ -34,7 +34,7 @@ impl Viewport {
         (w, h)
     }
 
-    /// Build a `ml2drender::View` for the current pane size and camera state.
+    /// Build a `ml2d_render::View` for the current pane size and camera state.
     pub fn view(&self, center: [f64; 2], zoom: f64, bearing: f64) -> View {
         let (width, height) = self.render_size();
         View { center, zoom, bearing, width, height, pixel_ratio: 1.0, margin: 0, tiled: false }
@@ -256,7 +256,7 @@ fn normalize_bearing(deg: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ml2drender::Renderer;
+    use ml2d_render::Renderer;
 
     fn screen_cam(cam: &Camera, vp: &Viewport) -> ScreenCamera {
         let r = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, cam.view(vp)).unwrap();

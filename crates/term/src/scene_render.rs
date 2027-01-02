@@ -1,11 +1,11 @@
-//! Direct vector + readable terminal label rendering from `ml2drender::Scene`.
+//! Direct vector + readable terminal label rendering from `ml2d_render::Scene`.
 //!
 //! Renders fills into cell background colors (and sub-cell Braille edges), streets/rivers/circles
 //! directly onto the 2×4 Braille dot grid in style draw order, and places readable Unicode/CJK/emoji
 //! labels as whole terminal cells with display-width measurement and collision detection.
 
 use super::braille::{ASCII_RAMP, BRAILLE_BIT, Cell, CellGrid, RenderMode, dist2, luma};
-use ml2drender::{Scene, SceneItem};
+use ml2d_render::{Scene, SceneItem};
 
 /// A single displayable grapheme cluster and its terminal cell width (`1` or `2`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1106,7 +1106,7 @@ fn draw_dot_segment(
 mod tests {
     use super::*;
     use crate::braille::write_diff;
-    use ml2drender::{Renderer, View};
+    use ml2d_render::{Renderer, View};
 
     #[test]
     fn measures_ascii_cjk_emoji_and_zwj_widths() {

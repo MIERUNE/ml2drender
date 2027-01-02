@@ -1,0 +1,41 @@
+{
+  "name": "@ml2d/edit",
+  "version": "1.1.1",
+  "private": true,
+  "description": "Projected-CRS editing helpers (vertex/edge snapping, shared-vertex drag, transient guides) built on @ml2d/render public APIs",
+  "license": "BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MIERUNE/ml2drender.git",
+    "directory": "packages/edit"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/edit.test.ts"
+  },
+  "peerDependencies": {
+    "@ml2d/render": "workspace:^"
+  },
+  "devDependencies": {
+    "@ml2d/render": "workspace:*",
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3"
+  }
+}

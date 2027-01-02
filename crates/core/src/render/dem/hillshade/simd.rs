@@ -13,8 +13,9 @@ fn f(x: f32) -> v128 {
 struct PowParams {
     l: L4,
     base: f32,
-    base_max: f32,
-    max: f32,
+    ln_base: Option<v128>,
+    base_max: v128,
+    max: v128,
 }
 
 impl PowParams {
@@ -22,15 +23,36 @@ impl PowParams {
     #[inline(never)]
     fn sin_cos(&self, len2: v128, q: v128, one: v128) -> (v128, v128) {
         let slope = self.l.atan(f32x4_mul(q, f32x4_sqrt(len2)));
-        let s = [
-            f32x4_extract_lane::<0>(slope),
-            f32x4_extract_lane::<1>(slope),
-            f32x4_extract_lane::<2>(slope),
-            f32x4_extract_lane::<3>(slope),
-        ]
-        .map(|s| self.base.powf(s));
-        let p = f32x4(s[0], s[1], s[2], s[3]);
-        let scaled = f32x4_mul(f32x4_div(f32x4_sub(p, one), f32x4_splat(self.base_max)), f32x4_splat(self.max));
+        let p = if let Some(ln_base) = self.ln_base {
+            // `slope` is in `[0, pi/2]` and `base > 0`, so `x = slope * ln(base)` is bounded
+            // well inside the f32 normal range. Cody-Waite reduction + degree-6 polynomial
+            // gives < 0.5 ULP error without dropping to scalar `powf`.
+            let x = f32x4_mul(slope, ln_base);
+            let kf = f32x4_floor(f32x4_add(f32x4_mul(x, f32x4_splat(std::f32::consts::LOG2_E)), f32x4_splat(0.5)));
+            let r = f32x4_sub(
+                f32x4_sub(x, f32x4_mul(kf, f32x4_splat(0.693_145_75))),
+                f32x4_mul(kf, f32x4_splat(1.428_606_8e-6)),
+            );
+            let poly = f32x4_add(f32x4_mul(f32x4_splat(1. / 720.), r), f32x4_splat(1. / 120.));
+            let poly = f32x4_add(f32x4_mul(poly, r), f32x4_splat(1. / 24.));
+            let poly = f32x4_add(f32x4_mul(poly, r), f32x4_splat(1. / 6.));
+            let poly = f32x4_add(f32x4_mul(poly, r), f32x4_splat(0.5));
+            let poly = f32x4_add(f32x4_mul(poly, r), one);
+            let poly = f32x4_add(f32x4_mul(poly, r), one);
+            let ki = i32x4_trunc_sat_f32x4(kf);
+            let pow2k = u32x4_shl(i32x4_add(ki, i32x4_splat(127)), 23);
+            f32x4_mul(poly, pow2k)
+        } else {
+            let s = [
+                f32x4_extract_lane::<0>(slope),
+                f32x4_extract_lane::<1>(slope),
+                f32x4_extract_lane::<2>(slope),
+                f32x4_extract_lane::<3>(slope),
+            ]
+            .map(|s| self.base.powf(s));
+            f32x4(s[0], s[1], s[2], s[3])
+        };
+        let scaled = f32x4_mul(f32x4_div(f32x4_sub(p, one), self.base_max), self.max);
         self.l.sin_cos(scaled)
     }
 }
@@ -176,8 +198,15 @@ impl Standard {
             ]
             .map(f),
             k: f((intensity * 2.0).clamp(0.0, 1.0)),
-            pow: (p.method == 0 && intensity != 0.5)
-                .then(|| Box::new(PowParams { l: L4::new(), base: p.base, base_max: p.base_max, max })),
+            pow: (p.method == 0 && intensity != 0.5).then(|| {
+                Box::new(PowParams {
+                    l: L4::new(),
+                    base: p.base,
+                    ln_base: (p.base > 0.0 && p.base.is_finite()).then(|| f(p.base.ln())),
+                    base_max: f(p.base_max),
+                    max: f(max),
+                })
+            }),
             grayscale,
             default_gray,
             accent: p.accent.map(f),

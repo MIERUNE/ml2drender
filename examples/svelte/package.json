@@ -8,8 +8,8 @@
     "typecheck": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings"
   },
   "dependencies": {
-    "@ml2drender/svelte": "workspace:*",
-    "@ml2drender/wasm": "workspace:*",
+    "@ml2d/svelte": "workspace:*",
+    "@ml2d/render": "workspace:*",
     "svelte": "5.63.0"
   },
   "devDependencies": {

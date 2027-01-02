@@ -2,7 +2,7 @@
 use crate::projection::Tilt;
 use crate::{
     Error,
-    render::EXTENT,
+    render::{EXTENT, TileScreenQuad},
     tile::{RenderTile, Transform, mercator_x, mercator_y},
 };
 
@@ -471,7 +471,8 @@ impl<'a> Camera<'a> {
         Self { far, ..self }
     }
 
-    /// Only Mercator viewports can apply a single affine tile transform on the GPU.
+    /// Only Mercator viewports can apply a single affine tile transform on the GPU. In a projected CRS, a tile can
+    /// still have its own: see `TileMesh::pixels`.
     pub(crate) fn screen_space(&self) -> bool {
         self.tiled || self.t.is_projected()
     }
@@ -484,7 +485,7 @@ impl<'a> Camera<'a> {
 
     /// World CSS pixels and absolute meters -> eye x, y and forward distance,
     /// all in device pixels. Leave perspective division until after clipping.
-    fn eye(&self, [x, y, h]: Point) -> Option<Point> {
+    pub(super) fn eye(&self, [x, y, h]: Point) -> Option<Point> {
         let [u, v, z] = if let Some(warp) = self.t.warp().filter(|_| !self.tiled) {
             if self.scale == 0. {
                 return None;
@@ -645,7 +646,13 @@ impl<'a> Camera<'a> {
             scale: self.scale as f32,
             meter: self.scale / unit,
             drape: self.drape(),
+            bend: None,
         }
+    }
+
+    /// The same for a tile of a projected CRS whose place in pixels is a polynomial.
+    pub(crate) fn bent(&self, tile: &RenderTile, quad: &TileScreenQuad) -> TileCamera {
+        TileCamera { bend: Some(quad.terms(self.middle)), ..self.tilt(tile, [0.; 2]) }
     }
 
     /// Output pixels per meter in the middle of the view.
@@ -1015,16 +1022,31 @@ pub(crate) struct TileCamera {
     /// Units of the tile per meter.
     pub(super) meter: f64,
     drape: Drape,
+    /// Instead of `rotation` in a projected CRS: `TileScreenQuad::terms` from the middle of the screen.
+    pub(super) bend: Option<[[f64; 2]; 6]>,
 }
 
 impl TileCamera {
-    fn transform(&self, [x, y, z]: Point) -> Point {
-        let [c, s, dx, dy] = self.rotation;
+    pub(super) fn transform(&self, [x, y, z]: Point) -> Point {
         let z = f64::from((z as f32 - self.focus) * self.scale);
         let [sin, cos, focal, _] = self.drape.parameters;
-        let v = x * s + y * c + dy;
+        // The same as `surfacePosition` in terrain-shaders.ts.
+        let [u, v] = if let Some([c0, cu, cv, cuu, cvv, cuv]) = self.bend {
+            let [a, b] = [x, y].map(|v| v / (EXTENT * 0.5) - 1.);
+            [0, 1].map(|i| c0[i] + a * (cu[i] + a * cuu[i] + b * cuv[i]) + b * (cv[i] + b * cvv[i]))
+        } else {
+            let [c, s, dx, dy] = self.rotation;
+            [x * c - y * s + dx, x * s + y * c + dy]
+        };
         let [down, w] = Tilt { sin, cos }.turn(v, z, focal);
-        [x * c - y * s + dx, down, w]
+        [u, down, w]
+    }
+
+    /// How far a box can reach beyond its corners, as its sides bend, in pixels of the ground.
+    fn bulge(&self, [lo, hi]: [[f32; 3]; 2]) -> f64 {
+        let Some([.., cuu, cvv, _]) = self.bend else { return 0. };
+        let [a, b] = [0, 1].map(|i| f64::from(hi[i] - lo[i]) / EXTENT);
+        a * a * cuu[0].hypot(cuu[1]) + b * b * cvv[0].hypot(cvv[1])
     }
 
     // With positive w, the extrema of the projected box are at its corners.
@@ -1034,7 +1056,7 @@ impl TileCamera {
         let [sin, _, focal, near] = self.drape.parameters;
         // Looking straight down with north up, x and y each increase along
         // their own axis. Only the two endpoint elevations change the scale.
-        if sin == 0. && self.rotation[1] == 0. && self.rotation[0] > 0. {
+        if sin == 0. && self.bend.is_none() && self.rotation[1] == 0. && self.rotation[0] > 0. {
             let [x0, y0, far] = self.transform(lo.map(f64::from));
             let [x1, y1, close] = self.transform(hi.map(f64::from));
             if close <= near {
@@ -1055,6 +1077,7 @@ impl TileCamera {
     fn corner_bounds(&self, [lo, hi]: [[f32; 3]; 2]) -> [f64; 4] {
         let [cx, cy] = self.center;
         let [_, _, focal, near] = self.drape.parameters;
+        let bulge = self.bulge([lo, hi]);
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for x in [lo[0], hi[0]] {
             for y in [lo[1], hi[1]] {
@@ -1065,10 +1088,11 @@ impl TileCamera {
                     }
                     let x = cx + u * (focal / w);
                     let y = cy + v * (focal / w);
-                    bounds[0] = bounds[0].min(x);
-                    bounds[1] = bounds[1].min(y);
-                    bounds[2] = bounds[2].max(x);
-                    bounds[3] = bounds[3].max(y);
+                    let bulge = bulge * (focal / w);
+                    bounds[0] = bounds[0].min(x - bulge);
+                    bounds[1] = bounds[1].min(y - bulge);
+                    bounds[2] = bounds[2].max(x + bulge);
+                    bounds[3] = bounds[3].max(y + bulge);
                 }
             }
         }

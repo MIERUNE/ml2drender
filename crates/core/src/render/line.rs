@@ -399,7 +399,16 @@ impl LineBucket {
     }
 
     fn new(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, prefer_raw: bool) -> Self {
-        let selection = ctx.geometry_selection(layer, tf, "line-sort-key");
+        Self::of(ctx.geometry_selection(layer, tf, "line-sort-key"), layer, ctx, tf, prefer_raw)
+    }
+
+    fn of(
+        selection: super::bucket::GeometrySelection,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        prefer_raw: bool,
+    ) -> Self {
         if selection.len() == 0 {
             return Self::empty(&tf.tile);
         }

@@ -37,6 +37,8 @@ mod frame_cache;
 mod layer_draw;
 mod layer_traits;
 use layer_draw::LayerPass;
+#[cfg(feature = "gpu-prototype")]
+mod batch;
 pub(crate) mod geojson;
 #[cfg(feature = "gpu-prototype")]
 mod gpu;
@@ -301,6 +303,8 @@ struct ProjectionTransition {
 /// retention) and optional sibling camera cache (for interleaved projected renders).
 #[derive(Default)]
 struct ProjectionState {
+    #[cfg(feature = "gpu-prototype")]
+    batch_crs: std::cell::OnceCell<Option<String>>,
     active: Option<ActiveProjection>,
     /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
     /// another. Only those and the current one keep their geometry on the tiles.
@@ -370,6 +374,16 @@ impl ProjectionState {
             Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
             _ => None,
         };
+        #[cfg(feature = "gpu-prototype")]
+        if self.batch_crs.get().is_some()
+            && !matches!(
+                (&self.active, &next),
+                (Some(ActiveProjection::Projected(a, _)), Some(ActiveProjection::Projected(b, _)))
+                    if a.projjson == b.projjson
+            )
+        {
+            self.batch_crs.take();
+        }
         let previous = std::mem::replace(&mut self.active, next);
         let mut drop_globe = None;
         // A globe CRS includes the camera center and radius. During fractional
@@ -623,6 +637,8 @@ pub struct Renderer {
     defer_hits: bool,
     #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
+    #[cfg(feature = "gpu-prototype")]
+    batch_state: batch::BatchState,
     /// How far the camera tilts, in degrees.
     pitch: f64,
     /// How far the screen turns after the camera is tilted, in degrees.
@@ -847,6 +863,8 @@ impl Renderer {
             feature_index: None,
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
+            #[cfg(feature = "gpu-prototype")]
+            batch_state: Default::default(),
             pitch: 0.,
             roll: 0.,
             #[cfg(feature = "gpu-prototype")]
@@ -914,6 +932,7 @@ impl Renderer {
 
     /// Replace the style from a precompiled handle, reusing compatible cached resources.
     pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
+        self.forget_draw_zooms();
         self.settle_hits();
         let sprites_changed = self.style.sprites != compiled.style.sprites;
         let glyphs_changed = self.style.glyphs != compiled.style.glyphs;
@@ -951,7 +970,7 @@ impl Renderer {
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_state.retain_sources(|id| retained_sources.contains(id));
         #[cfg(feature = "gpu-prototype")]
-        self.retain_gpu_batches(|id| retained_sources.contains(id));
+        self.retain_batch_resources(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
                 Some(src) => {
@@ -1082,6 +1101,7 @@ impl Renderer {
         if valid && pitch != self.pitch {
             self.pitch = pitch;
             self.refresh_style_projection();
+            self.recheck_draw_zooms();
         }
         valid
     }
@@ -1093,6 +1113,7 @@ impl Renderer {
         if roll.is_finite() && roll != self.roll {
             self.roll = roll;
             self.refresh_style_projection();
+            self.recheck_draw_zooms();
         }
         roll.is_finite()
     }
@@ -1329,6 +1350,7 @@ impl Renderer {
         self.sync_pixel_ratio(view.pixel_ratio);
         self.clock += 1;
         self.apply_style_projection(view);
+        self.recheck_draw_zooms();
         if let Some(pan) = pan {
             self.restore_pan(pan, view);
         }
@@ -1430,6 +1452,7 @@ impl Renderer {
         #[cfg(feature = "gpu-prototype")]
         self.gpu.invalidate_extrusion_styles();
         self.global_state = state;
+        self.forget_draw_zooms();
         if update_projection {
             self.refresh_style_projection();
         }
@@ -1478,6 +1501,9 @@ impl Renderer {
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
+        if keep {
+            self.forget_draw_zooms();
+        }
         *self.last_placement.get_mut() = None;
         #[cfg(feature = "cpu-extrusion")]
         {
@@ -1546,6 +1572,7 @@ impl Renderer {
         if view.tiled != tiled {
             self.glyphs.invalidate_plan();
         }
+        self.recheck_draw_zooms();
         Ok(())
     }
 
@@ -2352,6 +2379,9 @@ impl Renderer {
             FramePlan::Repaint(rf) => {
                 #[cfg(test)]
                 self.probe.path.set(frame_bench::FramePath::Repaint);
+                if let Some((fades, time)) = animation {
+                    fades.reuse_settled_placement(time, self.transform.zoom);
+                }
                 return Some(self.render_dirty_regions(rf, &visible, raster_animation, index));
             }
             FramePlan::Draw { start, keep_frame, seed_pan } => (start, keep_frame, seed_pan),

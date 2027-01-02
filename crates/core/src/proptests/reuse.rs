@@ -459,3 +459,30 @@ fn random_sequences_reach_every_kind_of_reuse() {
     eprintln!("{reuse:?}");
     assert!(repaints > 0 && pans > 0 && pan_backgrounds > 0 && resumed_drags > 0 && fade_backgrounds > 0, "{reuse:?}");
 }
+
+#[test]
+fn returning_to_a_zoom_during_a_label_fade_matches_a_full_draw() {
+    let scene = Scene {
+        layers: [false, false, false, false, false, false, false, true],
+        symbols_below: false,
+        transition: 0,
+        symbol_fade: 300.,
+        queries: false,
+        pixel_ratio: 2.,
+        cold: false,
+        edits: true,
+        center: [-4.2, 0.],
+    };
+    let steps = [
+        (vec![], 0., false),
+        (vec![Op::Marker(0., 0.)], 0., false),
+        (vec![Op::Zoom(-0.5)], 0., false),
+        (vec![], 400., false),
+        (vec![Op::Zoom(-0.5)], 0., false),
+        (vec![], 0., false),
+        (vec![Op::Zoom(1.)], 0., false),
+    ];
+    let mut reuse = Reuse::default();
+    run(&scene, &steps, &mut reuse).unwrap();
+    assert!(reuse.repaints > 0);
+}

@@ -2,7 +2,8 @@
 // Run: node tests/picking.ts
 import assert from 'node:assert/strict';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { attachMapPicking, type MapPickingOptions, type MapPointerEvent, type RenderedFeature } from '../src/index.ts';
+import type { RenderedFeature } from '../src/index.ts';
+import { attachMapPicking, type MapPickingOptions, type MapPointerEvent } from '../src/browser-entry.ts';
 
 const feature = (key: string): RenderedFeature => ({ key, layer: { id: key, type: 'circle' }, source: 's', properties: {} });
 

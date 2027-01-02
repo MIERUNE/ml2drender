@@ -1,5 +1,5 @@
 //! Native and wasm32 replay of a synthetic camera trace. No cache instrumentation.
-use ml2drender::{Renderer, View};
+use ml2d_render::{Renderer, View};
 #[path = "support/camera.rs"]
 mod camera;
 

@@ -4,7 +4,8 @@
 // Run: FUZZ_SEED=1 FUZZ_STEPS=400 node tests/source-transfer.ts
 // Message timing also shapes a run, so the same seed can take a different path.
 import assert from 'node:assert/strict';
-import { createWorkerSession, FeatureSet, serveWorkerSession, type MapSession } from '../src/index.ts';
+import { FeatureSet, type MapSession } from '../src/index.ts';
+import { createWorkerSession, serveWorkerSession } from '../src/browser-entry.ts';
 
 type Json = any;
 const firstSeed = Number(process.env.FUZZ_SEED ?? 1);
