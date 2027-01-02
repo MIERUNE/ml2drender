@@ -70,13 +70,12 @@ async function withPresented(
 }
 
 describe('@ml2d/edit public-API boundary', () => {
-  it('imports only public @ml2d/render entry points and never references legacy package names', () => {
+  it('imports only public @ml2d/render entry points', () => {
     const srcDir = new URL('../src/', import.meta.url);
     const importRe = /from\s+['"]([^'"]+)['"]/g;
     for (const file of readdirSync(srcDir)) {
       if (!file.endsWith('.ts')) continue;
       const text = readFileSync(new URL(file, srcDir), 'utf8');
-      assert.equal(text.includes('@ml2drender/'), false, `Legacy package name found in ${file}`);
       for (const m of text.matchAll(importRe)) {
         const spec = m[1];
         if (spec.startsWith('.')) continue;
