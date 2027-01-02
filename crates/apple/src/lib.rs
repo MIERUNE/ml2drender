@@ -8,7 +8,7 @@
 //! `ml2d_last_error` returns. Panics are caught and reported as errors (an app must not abort on
 //! one bad tile); a renderer that reported one may be inconsistent and should be freed.
 
-use ml2d_render::{Projection, Renderer, View, reproject::ProjectedView, reproject::TileMatrixSet};
+use ml2d_render::{IsolatedRenderer, Projection, View, reproject::ProjectedView, reproject::TileMatrixSet};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -114,9 +114,9 @@ pub extern "C" fn ml2d_epsg_codes() -> Ml2dEpsgCodes {
 /// # Safety
 /// `style`/`len` must describe readable memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_new(style: *const u8, len: usize) -> *mut Renderer {
+pub unsafe extern "C" fn ml2d_renderer_new(style: *const u8, len: usize) -> *mut IsolatedRenderer {
     let style = unsafe { text(style, len) };
-    match guard(|| Renderer::new_fixed(&style, View::tile(0, 0, 0, 256))) {
+    match guard(|| IsolatedRenderer::new_fixed(&style)) {
         Ok(r) => Box::into_raw(Box::new(r)),
         Err(e) => {
             set_error(e);
@@ -128,7 +128,7 @@ pub unsafe extern "C" fn ml2d_renderer_new(style: *const u8, len: usize) -> *mut
 /// # Safety
 /// `r` must be a live renderer; it is invalid afterwards.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_free(r: *mut Renderer) {
+pub unsafe extern "C" fn ml2d_renderer_free(r: *mut IsolatedRenderer) {
     drop(unsafe { Box::from_raw(r) });
 }
 
@@ -137,7 +137,7 @@ pub unsafe extern "C" fn ml2d_renderer_free(r: *mut Renderer) {
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_set_pitch(r: *mut Renderer, pitch: f64) -> bool {
+pub unsafe extern "C" fn ml2d_renderer_set_pitch(r: *mut IsolatedRenderer, pitch: f64) -> bool {
     unsafe { &mut *r }.set_pitch(pitch)
 }
 
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_pitch(r: *mut Renderer, pitch: f64) -
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_renderer_set_view(
-    r: *mut Renderer,
+    r: *mut IsolatedRenderer,
     lng: f64,
     lat: f64,
     zoom: f64,
@@ -170,7 +170,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_view(
 /// `r` must be a live renderer; `projjson`/`projjson_len` must describe readable memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_renderer_set_projected_view(
-    r: *mut Renderer,
+    r: *mut IsolatedRenderer,
     projjson: *const u8,
     projjson_len: usize,
     min_x: f64,
@@ -197,7 +197,11 @@ pub unsafe extern "C" fn ml2d_renderer_set_projected_view(
 /// # Safety
 /// `r` must be a live renderer; `source`/`len` must describe readable memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_set_export_source(r: *mut Renderer, source: *const u8, len: usize) -> bool {
+pub unsafe extern "C" fn ml2d_renderer_set_export_source(
+    r: *mut IsolatedRenderer,
+    source: *const u8,
+    len: usize,
+) -> bool {
     let source = unsafe { text(source, len) };
     let r = unsafe { &mut *r };
     bool_result(|| r.set_export_source(Some(&*source).filter(|s| !s.is_empty())))
@@ -208,7 +212,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_export_source(r: *mut Renderer, sourc
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_set_keep_buckets(r: *mut Renderer, keep: bool) {
+pub unsafe extern "C" fn ml2d_renderer_set_keep_buckets(r: *mut IsolatedRenderer, keep: bool) {
     unsafe { &mut *r }.set_keep_buckets(keep);
 }
 
@@ -217,7 +221,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_keep_buckets(r: *mut Renderer, keep: 
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_set_gl_js_line_breaks(r: *mut Renderer, enabled: bool) {
+pub unsafe extern "C" fn ml2d_renderer_set_gl_js_line_breaks(r: *mut IsolatedRenderer, enabled: bool) {
     let mode = if enabled { ml2d_render::LineBreaking::GlJs } else { ml2d_render::LineBreaking::Unicode };
     unsafe { &mut *r }.set_line_breaking(mode);
 }
@@ -227,7 +231,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_gl_js_line_breaks(r: *mut Renderer, e
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_trim_tiles(r: *mut Renderer, keep_parent: bool) {
+pub unsafe extern "C" fn ml2d_renderer_trim_tiles(r: *mut IsolatedRenderer, keep_parent: bool) {
     unsafe { &mut *r }.trim_tiles(keep_parent);
 }
 
@@ -237,7 +241,7 @@ pub unsafe extern "C" fn ml2d_renderer_trim_tiles(r: *mut Renderer, keep_parent:
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut Renderer, ticket: u64) {
+pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut IsolatedRenderer, ticket: u64) {
     unsafe { &mut *r }.set_ticket(ticket);
 }
 
@@ -246,7 +250,7 @@ pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut Renderer, ticket: u64)
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_end_ticket(r: *mut Renderer, ticket: u64) {
+pub unsafe extern "C" fn ml2d_renderer_end_ticket(r: *mut IsolatedRenderer, ticket: u64) {
     unsafe { &mut *r }.end_ticket(ticket);
 }
 
@@ -255,7 +259,7 @@ pub unsafe extern "C" fn ml2d_renderer_end_ticket(r: *mut Renderer, ticket: u64)
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_attributions(r: *const Renderer) -> Ml2dBytes {
+pub unsafe extern "C" fn ml2d_renderer_attributions(r: *const IsolatedRenderer) -> Ml2dBytes {
     bytes_result(|| Ok(unsafe { &*r }.attributions_json().into_bytes()))
 }
 
@@ -264,8 +268,8 @@ pub unsafe extern "C" fn ml2d_renderer_attributions(r: *const Renderer) -> Ml2dB
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_needs(r: *mut Renderer) -> Ml2dBytes {
-    let r = unsafe { &*r };
+pub unsafe extern "C" fn ml2d_renderer_needs(r: *mut IsolatedRenderer) -> Ml2dBytes {
+    let r = unsafe { &mut *r };
     bytes_result(|| Ok(r.needs().iter().map(|n| n.url.as_str()).collect::<Vec<_>>().join("\n").into_bytes()))
 }
 
@@ -275,7 +279,7 @@ pub unsafe extern "C" fn ml2d_renderer_needs(r: *mut Renderer) -> Ml2dBytes {
 /// `r` must be a live renderer; pointers must describe readable memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_renderer_provide(
-    r: *mut Renderer,
+    r: *mut IsolatedRenderer,
     url: *const u8,
     url_len: usize,
     data: *const u8,
@@ -295,7 +299,7 @@ pub unsafe extern "C" fn ml2d_renderer_provide(
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_take_failures(r: *mut Renderer) -> Ml2dBytes {
+pub unsafe extern "C" fn ml2d_renderer_take_failures(r: *mut IsolatedRenderer) -> Ml2dBytes {
     let r = unsafe { &mut *r };
     bytes_result(|| Ok(r.take_failures_json().unwrap_or_default().into_bytes()))
 }
@@ -306,7 +310,7 @@ pub unsafe extern "C" fn ml2d_renderer_take_failures(r: *mut Renderer) -> Ml2dBy
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_render(r: *mut Renderer, oldest: u64) -> Ml2dBytes {
+pub unsafe extern "C" fn ml2d_renderer_render(r: *mut IsolatedRenderer, oldest: u64) -> Ml2dBytes {
     let r = unsafe { &mut *r };
     bytes_result(|| r.render_retaining(oldest))
 }
@@ -317,7 +321,7 @@ pub unsafe extern "C" fn ml2d_renderer_render(r: *mut Renderer, oldest: u64) -> 
 /// # Safety
 /// `r` must be a live renderer.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ml2d_renderer_export_tile(r: *mut Renderer, oldest: u64) -> Ml2dBytes {
+pub unsafe extern "C" fn ml2d_renderer_export_tile(r: *mut IsolatedRenderer, oldest: u64) -> Ml2dBytes {
     let r = unsafe { &mut *r };
     bytes_result(|| r.export_tile(oldest))
 }
@@ -447,7 +451,7 @@ fn convert(def: Cow<'_, str>, f: impl FnOnce(&Projection) -> [f64; 2]) -> Result
 /// `r` must be exclusively borrowed for this call. Both inputs must be readable for their lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_renderer_set_state(
-    r: *mut Renderer,
+    r: *mut IsolatedRenderer,
     global: *const u8,
     global_len: usize,
     features: *const u8,
@@ -517,6 +521,35 @@ pub unsafe extern "C" fn ml2d_encode_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_renderer_round_trips_through_c_abi() {
+        fn assert_send<T: Send>() {}
+        assert_send::<IsolatedRenderer>();
+
+        let style = br##"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#102030"}}]}"##;
+        let r = unsafe { ml2d_renderer_new(style.as_ptr(), style.len()) };
+        assert!(!r.is_null());
+
+        unsafe { ml2d_renderer_set_view(r, 0.0, 0.0, 0.0, 0.0, 4, 4, 1.0, 0, false) };
+        let needs = unsafe { ml2d_renderer_needs(r) };
+        assert_eq!(needs.len, 0);
+        unsafe { ml2d_bytes_free(needs) };
+
+        let attrs = unsafe { ml2d_renderer_attributions(r) };
+        assert_eq!(unsafe { bytes(attrs.ptr, attrs.len) }, b"[]");
+        unsafe { ml2d_bytes_free(attrs) };
+
+        let rgba = unsafe { ml2d_renderer_render(r, 0) };
+        assert!(!rgba.ptr.is_null());
+        let px = unsafe { bytes(rgba.ptr, rgba.len) };
+        assert_eq!(px.len(), 4 * 4 * 4);
+        assert_eq!(&px[..4], &[0x10, 0x20, 0x30, 0xff]);
+        unsafe {
+            ml2d_bytes_free(rgba);
+            ml2d_renderer_free(r);
+        }
+    }
 
     #[test]
     fn cached_tile_matrix_and_projection_switch_and_reject_invalid_inputs() {
