@@ -293,9 +293,10 @@ await update({ style, view, globalState: { selectedId } });
   `generateId`, IDs follow the order of the features, so a selection can move to another feature.
 - A session keeps sprites and glyphs for as long as their URL stays the same. To change them, publish them under
   a new URL and submit a style that names it. Expired tiles, images, TileJSON and GeoJSON are refreshed in place.
-- The base style must be valid. A submission with an unknown property, a value out of range, a missing source
-  or malformed inline GeoJSON is `rejected`, whatever the session showed before. `MapRenderer` skips such
-  declarations instead.
+- The base style must be valid. A submission with an unknown property, a value out of range, a missing source,
+  an unknown source type or malformed inline GeoJSON is `rejected`, whatever the session showed before.
+  Unknown fields are allowed at the root of the style and in vector, raster and raster-dem sources, but not in
+  `transition` or in GeoJSON, image and video sources. `MapRenderer` skips such declarations instead.
 - Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
 - The session batches layer edits, reordering and source additions or removals. Submit dependent layers and their sources together. Supported sources include vector, raster, raster-dem, image and GeoJSON. Changes to existing source options and structural changes involving legacy `ref` layers can require the full document. An update during an outstanding draw may start a new renderer so the old download cannot block publication.
 - Keep submitting complete inline GeoJSON `FeatureCollection` objects. For sparse changes the session sends only removed IDs and changed or appended features. Give each feature a unique string or safe integer `id`, or use a string `promoteId` property. Numeric `7` and string `"7"` identify the same row. Keep surviving features in order and append new ones at the end. The session replaces the source data for ambiguous IDs, reordering, middle insertions, dense changes, filtering, clustering or generated IDs. Snapshot comparison still scans the array. A new renderer replays the latest complete data.
