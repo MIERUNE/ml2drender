@@ -469,6 +469,8 @@ pub(super) struct StripPainter<'a, W> {
     globe: Option<&'a Warp>,
     /// The tile x inside the world, for tiles cut at the antimeridian.
     world_x: Option<[f32; 2]>,
+    /// Whether to measure also what the camera does not show.
+    pub(super) whole: bool,
 }
 
 impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
@@ -490,6 +492,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             gradient,
             globe: warp.filter(|w| w.is_globe()),
             world_x: warp.and_then(|w| w.world_range(&tf.tile)).map(|r| r.map(|x| x as f32)),
+            whole: false,
         }
     }
 
@@ -560,7 +563,8 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         }
         // In Mercator the extruded, translated vertices bound the whole strip.
         // Keep the existing smooth-tile restriction for projected views.
-        if (!ctx.transform.is_projected() || all_near)
+        if !self.whole
+            && (!ctx.transform.is_projected() || all_near)
             && outside_clip_padded(&scratch.screen, self.tile.clip, 1.0 + stroke.blur as f32 as f64)
         {
             return None;
@@ -647,6 +651,42 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             if broken || outside || !t.iter().all(|&i| scratch.screen[i].iter().all(|v| v.is_finite())) {
                 tri.fill(base);
             }
+        }
+        Some(())
+    }
+
+    /// What the distances of `measure` depend on, apart from the line and the scale of the camera. `None` if the
+    /// feature does not show.
+    #[cfg(feature = "gpu-prototype")]
+    pub(super) fn measures(&self, f: &BucketFeature, dash: Option<&Dash>) -> Option<[f32; 2]> {
+        let paint = self.style.paint(Some(f), &self.tile.tf.tile)?;
+        let texture = self.texture(f, paint.width, dash)?;
+        let stroke = Stroke::new(paint.stroke(), self.style.dpr);
+        (stroke.fits_f32() && paint.width > 0.).then_some([texture.scale_x as f32, stroke.offset as f32])
+    }
+
+    /// Write how many repeats each vertex is along the line, for a shader that applies the width and the projection.
+    #[cfg(feature = "gpu-prototype")]
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn measure(
+        &self,
+        scratch: &mut VertexScratch,
+        f: &BucketFeature,
+        dash: Option<&Dash>,
+        b: LineSlice<'_>,
+        rotations: &mut impl FnMut() -> std::rc::Rc<RotationGrid>,
+        vertices: &mut [u32],
+        stride: usize,
+    ) -> Option<()> {
+        let paint = self.style.paint(Some(f), &self.tile.tf.tile)?;
+        let texture = self.texture(f, paint.width, dash)?;
+        let stroke = Stroke::new(paint.stroke(), self.style.dpr);
+        let (along, shift) =
+            self.prepare(scratch, &stroke, b, Some((rotations, None::<std::iter::Empty<P>>)), &texture)?;
+        for (i, row) in vertices.chunks_exact_mut(stride).enumerate() {
+            let x = if along { scratch.along[scratch.point_of[i] as usize] } else { 0. };
+            row[3] = ((x - if shift { scratch.dash_shift[i] } else { 0. }) as f32).to_bits();
+            row[4] = 0;
         }
         Some(())
     }

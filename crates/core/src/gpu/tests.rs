@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod batches;
 mod outlines;
+mod projected;
 
 #[test]
 fn surface_uploads_batch_sparse_words_and_dense_runs() {

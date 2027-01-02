@@ -109,6 +109,10 @@ impl FillBucket {
 }
 
 impl Shapes for FillBucket {
+    fn bends(layer: &Layer) -> bool {
+        !layer.paint_properties().is_set(ex::style::Paint::FillPattern)
+    }
+
     const KIND: &'static str = "fill";
     /// The position, and the slot with a flag.
     const STRIDE: usize = 3;
@@ -296,8 +300,17 @@ impl Shapes for FillBucket {
                 mesh.vertices.extend(ring.iter().enumerate().flat_map(|(i, p)| vertex(*p, i + 1 < len)));
                 start += len;
             }
+            // Points that only the triangles of a projected output use.
+            mesh.vertices.extend(points[start..].iter().flat_map(|p| vertex(*p, false)));
+            // Rings that are smooth in the CRS are triangulated there, like on the CPU.
+            let crs: Vec<_> = if polygon.rings && polygon.triangles.get().is_none() {
+                self.polygon_crs(polygon, points.len()).collect()
+            } else {
+                Vec::new()
+            };
+            let around = if crs.is_empty() { points } else { &crs };
             let mut storage = self.triangles.borrow_mut();
-            let triangles = polygon.ensure_triangles(points, rings, &mut storage, earcut, holes, scratch);
+            let triangles = polygon.ensure_triangles(around, rings, &mut storage, earcut, holes, scratch);
             mesh.indices.extend(triangles.iter().map(|&i| base + i));
             base += points.len() as u32;
             // An open ring, like that of a line, gets its last edge apart from its points.
@@ -449,11 +462,33 @@ pub(crate) fn prepare<'a>(
         Some(fill_bucket_for_tile(layer, ctx, tf, lp.rounding)).filter(|bucket| !bucket.groups.is_empty())
     })?;
     for shapes in &mut shapes {
+        shapes.outline = outline;
+        shapes.repeat = lp.has_pattern.then(|| {
+            let pattern = pattern::TilePattern::new(ctx, &shapes.tile);
+            Repeat::Fill { offset: pattern.corner(), along: pattern.tile_ratio, outlined: lp.has_outline_color }
+        });
         if let Some(idx) = &mut index {
             // Hit-test the clipped output triangles, including holes and the projection rim.
             let tf = tiles.iter().find(|tf| tf.tile == shapes.tile).unwrap();
             let bucket = fill_bucket_for_tile(layer, ctx, tf, lp.rounding);
             idx.begin_tile(tf.mask);
+            if !shapes.projected {
+                let bend = ctx.bend(&tf.tile, false).expect("the same as in the shapes");
+                let (mut mesh, mut shaper) = (Mesh::default(), Shaper::default());
+                for slot in 0..bucket.slots() {
+                    mesh.vertices.clear();
+                    mesh.indices.clear();
+                    bucket.add(slot, 0, &mut mesh, &mut shaper);
+                    for tri in mesh.indices.as_chunks::<3>().0 {
+                        idx.fill_triangle(tri.map(|v| {
+                            let at = v as usize * shapes.stride;
+                            bend.eval([0, 1].map(|i| f32::from_bits(mesh.vertices[at + i]) as f64))
+                        }));
+                    }
+                    idx.finish_feature(tf, bucket.feature(slot));
+                }
+                continue;
+            }
             let super::super::gpu::Geometry::All(mesh, _, _) = &shapes.geometry else { unreachable!() };
             let mut previous = None;
             for tri in mesh.indices.as_chunks::<3>().0 {
@@ -472,11 +507,6 @@ pub(crate) fn prepare<'a>(
                 idx.finish_feature(tf, bucket.feature(slot));
             }
         }
-        shapes.outline = outline;
-        shapes.repeat = lp.has_pattern.then(|| {
-            let pattern = pattern::TilePattern::new(ctx, &shapes.tile);
-            Repeat::Fill { offset: pattern.corner(), along: pattern.tile_ratio, outlined: lp.has_outline_color }
-        });
     }
     Ok(shapes)
 }

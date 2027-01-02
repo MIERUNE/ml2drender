@@ -48,6 +48,16 @@ fn globePoint(q: vec2f) -> vec3f {
   let c = g[4].z / (1 + grow);
   return vec3f(2 * s * cos(a) * c, 2 * h * sqrt(1 + h * h) * c * g[4].z, -g[4].z * grow / (1 + grow) - 2 * s * s * c);
 }
+/** TileScreenQuad in crates/core/src/render/tile_warp.rs: a projected tile. It turns what is drawn beside its points. */
+fn bend(p: vec2f, shift: vec2f) -> vec4f {
+  let g = view.globe;
+  let q = (p - g[3].x) / g[3].y;
+  let at = g[0].xy + q.x * (g[0].zw + q.x * g[1].zw + q.y * g[2].zw) + q.y * (g[1].xy + q.y * g[2].xy);
+  let x = g[0].zw + 2 * q.x * g[1].zw + q.y * g[2].zw;
+  let y = g[1].xy + 2 * q.y * g[2].xy + q.x * g[2].zw;
+  let t = normalize(vec2f(x.x + y.y, x.y - y.x));
+  return vec4f(place(at) + vec2f(shift.x * t.x - shift.y * t.y, shift.x * t.y + shift.y * t.x) * view.pixel, 0, 1);
+}
 /**
  * Where a point of the tile is after a move by 'shift' CSS pixels. On a globe, z is negative behind the horizon,
  * so that the near plane clips it.
@@ -55,6 +65,7 @@ fn globePoint(q: vec2f) -> vec3f {
 fn moved(p: vec2f, shift: vec2f) -> vec4f {
   let g = view.globe;
   if (g[6].w == 0) { return vec4f(place(p) + turned(shift) * view.pixel, 0, 1); }
+  if (g[6].w == 3) { return bend(p, shift); }
   // Nothing of a tile that is the whole world shows outside.
   if (g[6].w == 2 && (p.x < 0 || p.x > 8192)) { return vec4f(0, 0, -1e6, 1); }
   // Nor does what is beyond the end of the flat map. A cell on both sides of it ends there.
