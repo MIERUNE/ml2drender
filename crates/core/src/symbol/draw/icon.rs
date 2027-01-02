@@ -466,7 +466,7 @@ mod tests {
                 t.cull = cull;
                 t.layer = 2;
                 if cull {
-                    t.occ = vec![0; 24 * 24];
+                    t.occ = vec![0; 24 * 24].into();
                     for y in 0..24 {
                         for x in 0..24 {
                             if (x + y) % 3 == 0 {

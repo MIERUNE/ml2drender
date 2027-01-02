@@ -74,6 +74,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_attributions?(handle: number): number | void;
   renderer_take_failures?(handle: number): number;
   renderer_render?(handle: number, oldest: number): number;
+  renderer_render_still?(handle: number, oldest: number, quality: number): number;
   renderer_set_export_source?(handle: number, ptr: number, len: number): number;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;

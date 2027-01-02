@@ -241,7 +241,7 @@ fn translucent_scan_matches_overlapping_triangles_with_mask_and_depth() {
         let mut actual = raster::Target::cleared(8, 4, [27, 18, 9, 124]);
         for t in [&mut expected, &mut actual] {
             t.cull = true;
-            t.occ = vec![0; 32];
+            t.occ = vec![0; 32].into();
             t.occ[4] = 1;
         }
         for t in indices.as_chunks::<3>().0 {

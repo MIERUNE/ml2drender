@@ -26,6 +26,11 @@ fn parcel(dx: f64) -> J {
     json!({"type":"Feature","id":"parcel","properties":{"color":"#ff0000","width":4},
         "geometry":{"type":"Polygon","coordinates":[ring(0.04),ring(0.01)]}})
 }
+fn parcel_named(id: &str, dx: f64) -> J {
+    let mut parcel = parcel(dx);
+    parcel["id"] = json!(id);
+    parcel
+}
 fn layers() -> J {
     json!([{"id":"land","source":"s","type":"fill","paint":{"fill-color":["get","color"]}},
         {"id":"edge","source":"s","type":"line","paint":{"line-color":"blue","line-width":["get","width"]}}])
@@ -78,6 +83,28 @@ fn projected_parcel_stays_in_place_at_print_density() {
 }
 
 #[test]
+fn bands_of_rows_show_the_same_batch() {
+    for (bearing, opacity) in [(0., 1.), (32., 1.), (32., 0.5)] {
+        let v = view(2., bearing);
+        let mut layers = layers();
+        layers[0]["paint"]["fill-opacity"] = json!(opacity);
+        layers[1]["paint"]["line-layer-opacity"] = json!(opacity);
+        let mut r = start(&v, layers);
+        r.set_batch("s", &v.projjson, &json!([parcel(0.), parcel_named("other", 0.02)])).unwrap();
+        let whole = r.render().unwrap();
+        for rows in [1, 7, 100] {
+            let mut bands = Vec::new();
+            let drawn = r.render_bands(0, rows, &mut |px| {
+                bands.extend_from_slice(px.as_flattened());
+                true
+            });
+            assert!(drawn.unwrap());
+            assert!(bands == whole, "{bearing} {opacity} {rows}");
+        }
+    }
+}
+
+#[test]
 fn cpu_batch_replacement_and_detach_invalidate_retained_pixels() {
     let v = view(1., 32.);
     let mut r = start(&v, layers());
@@ -110,6 +137,7 @@ fn cpu_batches_reject_unsupported_layers_and_views() {
         let mut r = start(&v, json!([layer]));
         r.set_batch("s", &v.projjson, &json!([parcel(0.)])).unwrap();
         assert!(matches!(r.render(), Err(Error::Unsupported(_))));
+        assert!(matches!(r.render_bands(0, 9, &mut |_| true), Err(Error::Unsupported(_))));
     }
     let mut r = start(&v, layers());
     r.set_batch("s", &v.projjson, &json!([parcel(0.)])).unwrap();

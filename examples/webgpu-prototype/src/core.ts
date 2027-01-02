@@ -1,5 +1,5 @@
 import { parseParts, type Header, type Payload } from '../../../packages/ml2drender/src/webgpu/frame.ts';
-import { brokenInstances, createWasmMemory, gpuFrameOutput, type MemoryExports, wasmLimit, withBytes, withOutput, withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
+import { brokenInstances, createWasmMemory, piecesOutput, type MemoryExports, wasmLimit, withBytes, withOutput, withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
 import { markWordStarts } from '../../../packages/ml2drender/src/words.ts';
 
 interface Exports extends MemoryExports {
@@ -249,7 +249,7 @@ export class Core {
       : this.#w.renderer_gpu_frame_pitched(this.#handle, this.#pitch);
   }
   gpuFrame(): Frame {
-    return this.#frame(this.#drawGpu(), gpuFrameOutput);
+    return this.#frame(this.#drawGpu(), piecesOutput);
   }
   /** Upload synchronously. The callback must not retain a payload view or re-enter Wasm. */
   uploadGpuFrame(upload: (header: Header, payload: Payload) => void) {
@@ -263,7 +263,7 @@ export class Core {
   }
   /** Like `gpuFrame`, with fades and paint transitions at a time in milliseconds. It shows what is there while resources are missing. */
   gpuFrameAt(now: number, symbolFade = 300): Frame {
-    return this.#frame(this.#w.renderer_gpu_frame_ms(this.#handle, this.#pitch, 0, now, symbolFade), gpuFrameOutput);
+    return this.#frame(this.#w.renderer_gpu_frame_ms(this.#handle, this.#pitch, 0, now, symbolFade), piecesOutput);
   }
   /** Software perspective including elevation. Restore the GPU cover after a Mercator draw. */
   renderPerspective(now = NaN, symbolFade = 300, lighting = 0): Frame {

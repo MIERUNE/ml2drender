@@ -22,7 +22,7 @@ import {
   screenCamera, styles, takeFeatureIndex, wasmCoordinates, type ViewArgs, viewArgs, type WasmExports,
 } from './wasm-bridge.ts';
 import {
-  brokenInstances, check, encoder, gpuFrameOutput, markTrap, numericOutput, outputText, withBytes, withOutput, withText,
+  brokenInstances, check, encoder, piecesOutput, markTrap, numericOutput, outputText, withBytes, withOutput, withText,
 } from './wasm-memory.ts';
 import { type Core, type GlyphRequests, released, type Requests, WasmResourceLoader } from './wasm-resources.ts';
 
@@ -40,9 +40,17 @@ function encodePixels(w: WasmExports, ptr: number, len: number, width: number, h
   return w.encode_jpeg(ptr, len, width, height, format.jpeg);
 }
 
-/** Returns the status of a draw, or `painted` / `needsCpu` if its picture is not in the output. */
-type Finish = (handle: number, oldest: number, core: object) => number | typeof painted | typeof needsCpu;
+/** The quality of formats that can be written while the map is drawn. PNG has none, which the core takes as above 100. */
+function stillQuality(format: ImageFormat): number | undefined {
+  if (format === 'png') return 101;
+  return typeof format === 'object' && 'webp' in format ? format.webp : undefined;
+}
+
+/** Returns the status of a draw, `encoded` if the output is a file, or `painted` / `needsCpu` if its picture is not in
+ * the output. */
+type Finish = (handle: number, oldest: number, core: object) => number | typeof painted | typeof encoded | typeof needsCpu;
 const painted = Symbol('painted');
+const encoded = Symbol('encoded');
 const needsCpu = Symbol('needs CPU');
 
 /** What a backend is created with. None of it changes afterwards. */
@@ -195,7 +203,7 @@ export class WasmBackend implements Backend {
       loading => { this.isLoading = loading; },
       (handle, oldest) => {
         const ok = draw(handle, 0, oldest, performance.now(), this.settings.fadeDuration);
-        if (ok) bytes = gpuFrameOutput(this.wasm);
+        if (ok) bytes = piecesOutput(this.wasm);
         return ok;
       });
     return { bytes, loading: this.isLoading };
@@ -251,7 +259,7 @@ export class WasmBackend implements Backend {
           const { width, height } = pixelSize(view);
           const picture = gpu.paint(core, width, height, () => this.wasm.renderer_gpu_reset!(handle), () => {
             check(this.wasm, this.wasm.renderer_gpu_frame_ms!(handle, 0, oldest, nowMs ?? performance.now(), fadeDuration));
-            return gpuFrameOutput(this.wasm);
+            return piecesOutput(this.wasm);
           });
           if ('bitmap' in picture) {
             ({ bitmap, pending: fading } = picture);
@@ -266,6 +274,11 @@ export class WasmBackend implements Backend {
           return needsCpu;
         }
         if (view.tiled || (!onInvalidate && !fadeDuration && nowMs === undefined)) {
+          const quality = format && stillQuality(format);
+          if (quality !== undefined && this.wasm.renderer_render_still) {
+            const status = this.wasm.renderer_render_still(handle, oldest, quality);
+            return status === 1 ? encoded : status;
+          }
           result = this.wasm.renderer_render(handle, oldest);
         } else if (frame?.interrupt && onInvalidate && this.wasm.renderInterruptible) {
           result = this.wasm.renderInterruptible(frame.interrupt, handle, oldest, nowMs ?? performance.now(), fadeDuration);
@@ -787,6 +800,7 @@ export class WasmBackend implements Backend {
       core.previousOutput = undefined;
       const status = finish(core.handle, oldest, core);
       if (status === needsCpu) return new Uint8Array();
+      if (status === encoded) return piecesOutput(w);
       check(w, status);
       if (notify) {
         this.resources.markDrawn(core, ticket, this.isLoading);

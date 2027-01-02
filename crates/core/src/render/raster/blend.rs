@@ -279,7 +279,8 @@ fn set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
 impl Target {
     /// An empty target of the same size and clip, for a layer composited as a whole.
     pub fn offscreen(&self) -> Target {
-        Target { clip: self.clip, ..Target::new(self.w, self.h) }
+        let px = vec![[0; 4]; self.px.data.len()];
+        Target { clip: self.clip, ..Target::band(self.w, self.h, self.px.base / self.w.max(1), px) }
     }
 
     /// Runs `draw` here, or offscreen if the result needs blending. `draw` returns whether it
@@ -311,9 +312,9 @@ impl Target {
                 simd => {
                     let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
                     if full {
-                        let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
+                        let occ = self.cull.then_some((self.occ.data.as_slice(), self.layer));
                         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                            crate::render::simd::composite_normal(simd, &mut self.px, &layer.px, occ, opacity));
+                            crate::render::simd::composite_normal(simd, &mut self.px.data, &layer.px.data, occ, opacity));
                     } else {
                         let w = self.w;
                         let cull = self.cull;
@@ -352,9 +353,9 @@ impl Target {
         ) {
             let full = x0 == 0 && y0 == 0 && x1 == self.w && y1 == self.h;
             if full {
-                let occ = self.cull.then_some((self.occ.as_slice(), self.layer));
+                let occ = self.cull.then_some((self.occ.data.as_slice(), self.layer));
                 fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-                    crate::render::simd::composite_blend(simd, &mut self.px, &layer.px, occ, opacity, mode));
+                    crate::render::simd::composite_blend(simd, &mut self.px.data, &layer.px.data, occ, opacity, mode));
             } else {
                 let w = self.w;
                 let cull = self.cull;
