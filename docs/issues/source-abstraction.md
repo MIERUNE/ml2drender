@@ -121,7 +121,7 @@ The [second prototype](../measurements/untiled-batches.md#replay-the-projected-b
 
 ### CPU drawing from the same rows
 
-The Rust renderer and standard Wasm accept projected batches of solid fills and lines. On Wasm and Node, `MapSession.submit` and projected `MapRenderer` draws accept the same `projectedBatches` declaration. The [parcel example](../../examples/parcels) uses it for parcel rings and keeps labels and handles in geographic point sources. The CPU subtracts the view center in double precision and draws directly in the output target, interleaved with tiled layers. Both backends keep the rows shown by each frame for picking when requested. The first query builds the grid. An edit invalidates the CPU frame, so a sparse change can still cost a full redraw.
+The Rust renderer and standard Wasm accept projected batches of solid fills and lines. On Wasm and Node, `MapSession.submit` and projected `MapRenderer` draws accept the same `projectedBatches` declaration. The [parcel example](../../examples/parcels) uses it for parcel rings and keeps labels and handles in geographic point sources. The CPU subtracts the view center in double precision and draws directly in the output target, interleaved with tiled layers. Both backends keep the rows shown by each frame for picking when requested. The first query builds the grid. An edit of a few vertices reaches the worker and the renderer as those vertices. It still invalidates the CPU frame, so a sparse change can cost a full redraw.
 
 The batch and projected view must have the same PROJJSON definition after parsing and sorting object keys. A host that needs another CRS must choose an explicit conversion. See [the replay and limits](../measurements/untiled-batches.md#cpu-replay).
 

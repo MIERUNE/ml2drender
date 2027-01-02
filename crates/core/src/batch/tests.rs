@@ -181,3 +181,116 @@ fn moving_a_shared_vertex_and_undo_match_fresh_parcels() {
         assert_eq!(hits(&old, 72)[0]["id"], 2.);
     }
 }
+
+#[test]
+fn moved_vertices_equal_replaced_features() {
+    // Any address of any kind of geometry, in one revision with other edits. Both the picture and the hits.
+    let view = view(1., 20.);
+    let mut random = 7u64;
+    let mut below = |n: usize| {
+        random = random.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (random >> 33) as usize % n
+    };
+    let at = |dx: f64, dy: f64| json!([X + dx * 0.01, Y + dy * 0.01]);
+    let ring = |x: f64, y: f64, r: f64| {
+        json!([at(x - r, y - r), at(x + r, y - r), at(x + r, y + r), at(x - r, y + r), at(x - r, y - r)])
+    };
+    let line = |y: f64| json!([at(-5., y), at(0., y + 1.), at(5., y)]);
+    let geometries = [
+        json!({"type":"Polygon","coordinates":[ring(-3., -3., 2.), ring(-3., -3., 1.)]}),
+        json!({"type":"MultiPolygon","coordinates":[[ring(3., 3., 2.), ring(3., 3., 1.)], [ring(3., -3., 2.)]]}),
+        json!({"type":"LineString","coordinates":line(0.)}),
+        json!({"type":"MultiLineString","coordinates":[line(4.), line(-4.)]}),
+    ];
+    let mut data: Vec<J> = geometries
+        .iter()
+        .enumerate()
+        .map(|(id, g)| json!({"type":"Feature","id":id,"properties":{"color":"#ff0000","width":2},"geometry":g}))
+        .collect();
+    let mut r = start(&view, layers());
+    r.enable_feature_queries();
+    let mut rev = r.set_batch("s", &view.projjson, &json!(data)).unwrap();
+    r.render().unwrap();
+    for step in 0..40 {
+        let before = r.take_feature_index().unwrap();
+        let shown = hits(&before, 64);
+        let mut moves = Vec::new();
+        for _ in 0..=below(3) {
+            let id = below(4);
+            let g = &mut data[id]["geometry"];
+            let ring = id < 2;
+            let paths: Vec<&mut J> = match g["type"].as_str().unwrap() {
+                "LineString" => vec![&mut g["coordinates"]],
+                "MultiPolygon" => g["coordinates"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .flat_map(|p| p.as_array_mut().unwrap())
+                    .collect(),
+                _ => g["coordinates"].as_array_mut().unwrap().iter_mut().collect(),
+            };
+            let path = below(paths.len());
+            let line = paths.into_iter().nth(path).unwrap().as_array_mut().unwrap();
+            let last = line.len() - 1;
+            let vertex = below(line.len() - usize::from(ring));
+            let to = at(below(1200) as f64 / 100. - 6., below(1200) as f64 / 100. - 6.);
+            line[vertex] = to.clone();
+            if ring && vertex == 0 {
+                line[last] = to.clone();
+            }
+            moves.push(json!([id.to_string(), path, vertex, to[0], to[1]]));
+        }
+        let extra = json!({"type":"Feature","id":"extra","properties":{"color":"#00ff00","width":1},
+            "geometry":{"type":"LineString","coordinates":[at(-6., step as f64 / 10.), at(6., 0.)]}});
+        let edit = json!({"source":"s","base":rev,"move":moves,"upsert":[extra]});
+        rev = r.apply_batch_json(edit.to_string().as_bytes()).unwrap();
+        let all: Vec<&J> = data.iter().chain([&extra]).collect();
+        let mut fresh = start(&view, layers());
+        fresh.enable_feature_queries();
+        fresh.set_batch("s", &view.projjson, &json!(all)).unwrap();
+        assert!(r.render().unwrap() == fresh.render().unwrap(), "step {step}");
+        assert_eq!(hits(&before, 64), shown, "a displayed frame keeps its features");
+        let (index, expected) = (r.take_feature_index().unwrap(), fresh.take_feature_index().unwrap());
+        for x in [20, 40, 64, 90, 110] {
+            assert_eq!(hits(&index, x), hits(&expected, x), "step {step} at {x}");
+        }
+        r.render().unwrap();
+    }
+}
+
+#[test]
+fn invalid_vertex_moves_change_nothing() {
+    let view = view(1., 0.);
+    let mut r = start(&view, layers());
+    let rev = r.set_batch("s", &view.projjson, &json!([parcel(0.)])).unwrap();
+    let image = r.render().unwrap();
+    let good = ("parcel", 0, 1, [X, Y]);
+    for bad in [
+        ("other", 0, 0, [X, Y]),
+        ("parcel", 2, 0, [X, Y]),
+        // The closing position.
+        ("parcel", 0, 4, [X, Y]),
+        ("parcel", 0, usize::MAX, [X, Y]),
+        ("parcel", 1, 0, [f64::NAN, Y]),
+        ("parcel", 1, 0, [X, f64::INFINITY]),
+    ] {
+        assert!(r.move_batch_vertices("s", rev, [good, bad]).is_err(), "{bad:?}");
+    }
+    assert!(r.move_batch_vertices("s", rev + 1, [good]).is_err());
+    assert!(r.move_batch_vertices("t", rev, [good]).is_err());
+    for edit in [
+        json!({"source":"s","base":rev,"move":[["parcel",0,1,X,Y]],"remove":["parcel"]}),
+        json!({"source":"s","base":rev,"move":[["parcel",0,1,X,Y]],"upsert":[parcel(0.)]}),
+        json!({"source":"s","base":rev,"move":null,"upsert":[parcel(0.01)]}),
+        json!({"source":"s","base":rev,"move":[["parcel",0,-1,X,Y]]}),
+        json!({"source":"s","base":rev,"move":[["parcel",0,1,X,null]]}),
+        json!({"source":"s","crs":view.projjson,"features":[],"move":[]}),
+        json!({"source":"s","part":"abort","move":[]}),
+    ] {
+        assert!(r.apply_batch_json(edit.to_string().as_bytes()).is_err(), "{edit}");
+    }
+    assert_eq!(r.batch_revision("s"), rev);
+    assert!(r.render().unwrap() == image);
+    let next = r.move_batch_vertices("s", rev, [good]).unwrap();
+    assert!(next > rev && r.render().unwrap() != image);
+}

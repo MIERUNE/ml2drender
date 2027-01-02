@@ -19,6 +19,7 @@ use update::feature_id;
 pub(crate) use grid::Grid;
 pub(crate) type P = [f64; 2];
 
+#[derive(Clone)]
 pub(crate) struct Row {
     feature: BucketFeature,
     /// Lines, or the rings of polygons, in the CRS.
@@ -34,6 +35,10 @@ pub(crate) const NOWHERE: [f64; 4] = [f64::INFINITY, f64::INFINITY, f64::NEG_INF
 
 pub(crate) fn union(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+fn bounds(paths: &[Vec<P>]) -> [f64; 4] {
+    paths.iter().flatten().fold(NOWHERE, |b, p| union(b, [p[0], p[1], p[0], p[1]]))
 }
 
 impl Row {
@@ -134,7 +139,7 @@ impl Row {
         feature.id = id.as_ref().map(FeatureId::to_value);
         feature.geometry_type =
             Some(if ty == GeomType::Polygon { ex::GeometryType::Polygon } else { ex::GeometryType::LineString });
-        let bounds = paths.iter().flatten().fold(NOWHERE, |b, p| union(b, [p[0], p[1], p[0], p[1]]));
+        let bounds = bounds(&paths);
         let feature = BucketFeature { spatial: None, feature, id, ty, sort_key: 0., index: 0 };
         Ok(Self { feature, paths, polygons, multi: kind.starts_with("Multi"), bounds })
     }
@@ -258,6 +263,37 @@ impl Batch {
         {
             self.logs.resize_with(self.rows.len().div_ceil(CHUNK), ChangeLog::default);
         }
+    }
+
+    /// New rows for the features whose vertices move. The rows of the batch stay as they are, so an
+    /// error changes nothing and a displayed frame keeps its features.
+    fn moved<'a>(
+        &self,
+        moves: impl IntoIterator<Item = (&'a str, usize, usize, P)>,
+    ) -> Result<impl Iterator<Item = Arc<Row>>, Error> {
+        let mut rows = HashMap::<usize, Row>::default();
+        for (id, path, vertex, to) in moves {
+            let unknown = || Error::Style(format!("unknown vertex {path}/{vertex} of untiled feature {id}"));
+            if !to.iter().all(|v| v.is_finite()) {
+                return Err(Error::Style("untiled features: a position is not finite".into()));
+            }
+            let &slot = self.slots.get(id).ok_or_else(unknown)?;
+            let row = rows.entry(slot).or_insert_with(|| Row::clone(self.rows.get(slot)));
+            let ring = row.feature.ty == GeomType::Polygon;
+            let line = row.paths.get_mut(path).ok_or_else(unknown)?;
+            let last = line.len() - 1;
+            if vertex >= line.len() - usize::from(ring) {
+                return Err(unknown());
+            }
+            line[vertex] = to;
+            if ring && vertex == 0 {
+                line[last] = to;
+            }
+        }
+        Ok(rows.into_values().map(|mut row| {
+            row.bounds = bounds(&row.paths);
+            Arc::new(row)
+        }))
     }
 
     fn set(&mut self, slot: usize, row: Arc<Row>) {

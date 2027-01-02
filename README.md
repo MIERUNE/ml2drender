@@ -413,7 +413,10 @@ const paper = await renderer.projected(crs).renderView(
 
 The renderer subtracts a local origin in double precision before drawing. A plain
 FeatureCollection also works. Use `FeatureSet.update` for sparse edits and submit
-the new `data` or an earlier value for undo. `submitView` keeps the batch. Omitting it
+the new `data` or an earlier value for undo. If an edit only moves vertices of a feature,
+the session sends those vertices to the worker and the renderer instead of the feature.
+Copy just the arrays that change, which keeps the update itself short for long features.
+`submitView` keeps the batch. Omitting it
 from a full submission or the next independent render restores the source's style data.
 The WebGPU and CPU paths use the same coordinates, including on CPU fallback.
 

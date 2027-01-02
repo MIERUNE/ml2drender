@@ -1052,7 +1052,8 @@ fn gpu_frame(result: Result<ml2d_render::GpuFrame, ml2d_render::Error>) -> u32 {
 }
 
 /// Features without tiles from JSON. A snapshot `{source, crs, features}` returns
-/// a revision. Pass it as `base` in the next edit `{source, base, upsert, remove}`.
+/// a revision. Pass it as `base` in the next edit `{source, base, upsert, move, remove}`.
+/// `move` lists vertices as `[id, path, vertex, x, y]` (see `Renderer::move_batch_vertices`).
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
     with_inputs([(ptr, len)], |[json]| {

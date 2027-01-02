@@ -3,6 +3,7 @@ import test from 'node:test';
 import { FeatureSet, isIndexedCollection } from '../src/index.ts';
 import { diffFeatures, receiveFeatures, transferFeatures } from '../src/feature-set.ts';
 import { attachSources, detachSources, encodeSources } from '../src/source-transfer.ts';
+import { moveVertices, vertexMoves } from '../src/vertex-moves.ts';
 import { capture, indexedCollections, stringifyCapturedStyle } from '../src/snapshot.ts';
 
 function receive(next, previous, receiver) {
@@ -491,4 +492,100 @@ test('projected sources keep revisioned edits across worker transfer, pans and u
   assert.deepEqual(draw(initial), first);
   syncBatches(core, undefined, json => commands.push(JSON.parse(json)));
   assert.deepEqual(commands.at(-1), { source: 'land', part: 'detach' });
+});
+
+const square = (x, y, r = 1) => [[x - r, y - r], [x + r, y - r], [x + r, y + r], [x - r, y + r], [x - r, y - r]];
+const shapes = [
+  { type: 'LineString', coordinates: [[0, 0], [1, 1], [2, 0], [3, 1]] },
+  { type: 'MultiLineString', coordinates: [[[0, 0], [1, 1]], [[2, 2], [3, 3], [4, 4]]] },
+  { type: 'Polygon', coordinates: [square(0, 0, 3), square(0, 0)] },
+  { type: 'MultiPolygon', coordinates: [[square(0, 0, 3), square(0, 0)], [square(9, 9)]] },
+];
+const shape = (id, geometry) => ({ type: 'Feature', id, properties: { name: 'a' }, geometry });
+const ringsOf = ({ type, coordinates: c }) => type === 'LineString' ? [c] : type === 'MultiPolygon' ? c.flat() : c;
+
+test('moved vertices reach the worker and the renderer without the rest of the feature', async () => {
+  const { syncBatches } = await import('../src/projected-batches.ts');
+  for (const geometry of shapes) {
+    const closed = geometry.type.endsWith('Polygon');
+    ringsOf(geometry).forEach((ring, path) => {
+      for (let vertex = 0; vertex < ring.length - closed; ++vertex) {
+        const first = FeatureSet.from([shape(6, shapes[0]), shape('a', geometry), shape(8, shapes[2])]);
+        const edited = structuredClone(geometry);
+        const target = ringsOf(edited)[path];
+        target[vertex] = [0.1 + 0.2, -7, 5];
+        if (closed && vertex === 0) target[target.length - 1] = [0.1 + 0.2, -7, 5];
+        const next = first.update(shape('a', edited));
+        const receiver = receive(first);
+        const wire = structuredClone(transferFeatures(next, first));
+        assert.deepEqual(wire.edits, [{ at: 0, moves: [[1, [[path, vertex, [0.1 + 0.2, -7, 5]]]]] }]);
+        const received = indexedCollections.get(receiveFeatures(wire, receiver));
+        assert.deepEqual(list(received), list(next));
+        assert.deepEqual(list(receiver), list(first));
+        const [, moved] = [...received.features()];
+        assert.ok(Object.isFrozen(moved) && Object.isFrozen(ringsOf(moved.geometry)[path][vertex]));
+        const commands = [];
+        const core = {};
+        const draw = set => {
+          syncBatches(core, { s: { projjson: {}, data: set.data } }, json => commands.push(JSON.parse(json)));
+          return commands.at(-1);
+        };
+        draw(receiver);
+        const base = commands.length;
+        assert.deepEqual(draw(received), { source: 's', upsert: [], remove: [], base, move: [['a', path, vertex, 0.1 + 0.2, -7]] });
+        const [x, y] = ringsOf(geometry)[path][vertex];
+        assert.deepEqual(draw(receiver).move, [['a', path, vertex, x, y]]);
+      }
+    });
+  }
+});
+
+test('other edits send the whole feature', () => {
+  const [line, , polygon] = shapes;
+  const row = shape(1, polygon);
+  const coordinates = edit => { const c = structuredClone(polygon.coordinates); edit(c); return shape(1, { type: 'Polygon', coordinates: c }); };
+  assert.deepEqual(vertexMoves(row, structuredClone(row)), []);
+  for (const next of [
+    { ...row, properties: { name: 'b' } },
+    { ...row, properties: {} },
+    { ...row, bbox: [0, 0, 1, 1] },
+    shape(1, { ...polygon, bbox: [0, 0, 1, 1] }),
+    shape(1, { type: 'MultiLineString', coordinates: polygon.coordinates }),
+    shape(1, null),
+    coordinates(c => c.pop()),
+    coordinates(c => c[0].splice(1, 1)),
+    // Left open at either end.
+    coordinates(c => { c[0][0] = [5, 5]; }),
+    coordinates(c => { c[0][4] = [5, 5]; }),
+    // Most of the vertices.
+    shape(1, { type: 'Polygon', coordinates: [square(1, 0, 3), square(1, 0)] }),
+  ]) assert.equal(vertexMoves(row, next), undefined, JSON.stringify(next));
+  assert.equal(vertexMoves(point(1), point(1, 2)), undefined);
+  assert.equal(vertexMoves(shape(1, null), shape(1, line)), undefined);
+});
+
+test('random vertex moves rebuild the edited feature and share what stays', () => {
+  let state = 5;
+  const below = n => (state = Math.imul(state, 1103515245) + 12345 >>> 0, (state >>> 8) % n);
+  let found = 0;
+  for (let i = 0; i < 2000; ++i) {
+    const before = FeatureSet.from([shape(1, shapes[below(4)])]).get(1);
+    const geometry = structuredClone(before.geometry);
+    const rings = ringsOf(geometry), closed = geometry.type.endsWith('Polygon');
+    for (let n = below(4); n--;) {
+      const ring = rings[below(rings.length)];
+      const at = below(ring.length - closed);
+      ring[at] = [below(5), below(5)];
+      if (closed && at === 0) ring[ring.length - 1] = ring[0].slice();
+    }
+    const after = { ...plain(before), geometry };
+    const moves = vertexMoves(before, after);
+    if (!moves) continue;
+    found += moves.length > 0;
+    const rebuilt = moveVertices(before, structuredClone(moves));
+    assert.deepEqual(plain(rebuilt), plain(after));
+    const paths = new Set(moves.map(m => m[0]));
+    ringsOf(before.geometry).forEach((ring, j) => assert.equal(ringsOf(rebuilt.geometry)[j] === ring, !paths.has(j)));
+  }
+  assert.ok(found > 800, `${found}`);
 });

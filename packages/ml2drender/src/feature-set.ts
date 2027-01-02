@@ -1,6 +1,7 @@
 import { diffRows, joinRows, type Rows } from './row-runs.ts';
 import { capture, indexedCollections, sameValue } from './snapshot.ts';
 import type { StyleSpecification } from './api.ts';
+import { moveVertices, vertexMoves, type VertexMove } from './vertex-moves.ts';
 
 type Id = number | string;
 type Source = Extract<StyleSpecification['sources'][string], { type: 'geojson' }>;
@@ -10,7 +11,8 @@ type IndexedFeature = Input & { id: Id };
 type FeatureSetPatch = { kind: 'patch'; upsert: IndexedFeature[]; remove: string[] };
 type Change = FeatureSetPatch | { kind: 'replace' };
 type Chunk = { key: symbol; rows: IndexedFeature[]; json?: string };
-type ChunkEdit = { at: number; rows: Rows<IndexedFeature> };
+// Rows whose vertices moved keep their positions in the block.
+type ChunkEdit = { at: number } & ({ rows: Rows<IndexedFeature>; moves?: undefined } | { rows?: undefined; moves: [row: number, moves: VertexMove[]][] });
 export type FeatureTransfer =
   | { kind: 'replace'; chunks: string[]; size: number }
   | { kind: 'patch'; edits: ChunkEdit[]; layout?: number[]; size: number };
@@ -113,8 +115,21 @@ function reserve(counter: Lineage, id: Id) {
   else counter.next = id + 1;
 }
 
+function diffChunk(previous: IndexedFeature[], next: IndexedFeature[]): Pick<ChunkEdit, 'rows' | 'moves'> {
+  const moves: [number, VertexMove[]][] = [];
+  let only = previous.length === next.length;
+  for (let i = 0; only && i < next.length; ++i) {
+    if (next[i] === previous[i]) continue;
+    const moved = vertexMoves(previous[i], next[i]);
+    if (moved) moves.push([i, moved]);
+    else only = false;
+  }
+  return only ? { moves } : { rows: diffRows(previous, next) };
+}
+
 // Keep the wire format and renderer edits out of the public class.
-export let diffFeatures: (next: FeatureSet, before: FeatureSet) => Change;
+/** Also collects the earlier version of each replaced feature in `previous`. */
+export let diffFeatures: (next: FeatureSet, before: FeatureSet, previous?: Map<IndexedFeature, IndexedFeature>) => Change;
 type BatchSink = (batches: Iterable<unknown[]>) => void;
 export let transferFeatures: (next: FeatureSet, before?: FeatureSet, send?: BatchSink) => FeatureTransfer;
 export let receiveFeatures: (wire: FeatureTransfer, before?: FeatureSet) => Collection;
@@ -128,7 +143,7 @@ export let receivedJson: (set: FeatureSet) => string | undefined;
  */
 export class FeatureSet {
   static {
-    diffFeatures = (next, before) => next.#diff(before);
+    diffFeatures = (next, before, previous) => next.#diff(before, previous);
     transferFeatures = (next, before, send) => next.#transfer(before, send);
     receiveFeatures = FeatureSet.#receive;
     receivedJson = set => set.#receivedJson();
@@ -370,9 +385,9 @@ export class FeatureSet {
     for (let i = 0; i < this.#chunks.length; ++i) {
       const old = before.#chunks[layout?.[i] ?? i];
       const chunk = this.#chunks[i];
-      if (old !== chunk) edits.push({ at: i, rows: diffRows(old?.rows ?? [], chunk.rows) });
+      if (old !== chunk) edits.push({ at: i, ...diffChunk(old?.rows ?? [], chunk.rows) } as ChunkEdit);
     }
-    if (send && edits.reduce((sum, e) => sum + e.rows.added.length, 0) >= 16384) {
+    if (send && edits.reduce((sum, e) => sum + (e.rows?.added ?? e.moves!).length, 0) >= 16384) {
       send((function* () {
         for (let i = 0; i < edits.length; i += 4) yield edits.slice(i, i + 4);
       })());
@@ -391,9 +406,18 @@ export class FeatureSet {
       if (wire.edits.length === 0 && !wire.layout) return before.data;
       chunks = wire.layout ? wire.layout.map(i => before.#chunks[i]) : before.#chunks.slice();
       if (!wire.layout) positions = before.#positions;
-      for (const { at, rows } of wire.edits) {
+      for (const { at, rows, moves } of wire.edits) {
         const old = chunks[at];
-        const next = joinRows(old?.rows ?? [], rows);
+        let next: IndexedFeature[];
+        if (rows) next = joinRows(old?.rows ?? [], rows);
+        else {
+          next = old.rows.slice();
+          for (const [row, moved] of moves) {
+            // Rows from a packed block are not frozen yet.
+            freeze(next[row]);
+            next[row] = moveVertices(next[row], moved);
+          }
+        }
         freeze(next);
         chunks[at] = { key: old?.key ?? Symbol(), rows: next };
       }
@@ -402,7 +426,7 @@ export class FeatureSet {
   }
 
   // Compare two values directly. No log to drain or parent to retain.
-  #diff(before: FeatureSet): Change {
+  #diff(before: FeatureSet, previous?: Map<IndexedFeature, IndexedFeature>): Change {
     const upsert: IndexedFeature[] = [];
     const remove: string[] = [];
     if (this === before) return { kind: 'patch', upsert, remove };
@@ -444,7 +468,10 @@ export class FeatureSet {
           if (prior.pos <= last) return { kind: 'replace' };
           last = prior.pos;
           old.delete(id);
-          if (!sameValue(row, prior.row)) upsert.push(row);
+          if (!sameValue(row, prior.row)) {
+            upsert.push(row);
+            previous?.set(row, prior.row);
+          }
         }
         if (upsert.length > limit) return { kind: 'replace' };
       }
