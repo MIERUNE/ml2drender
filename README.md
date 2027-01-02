@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> The Rust CPU renderer can tilt Mercator and globe views from 0 to 85 degrees. Call `Renderer::set_pitch` before `needs` so the renderer requests the visible tiles. `Renderer::set_roll` also turns the screen after the tilt. Standard builds skip `fill-extrusion`. Enable the experimental Cargo feature `cpu-extrusion` for buildings in Mercator views and orthographic roofs on tiles. With this feature enabled, point queries pick the nearest building surface and box queries return intersecting features. On the CPU, `fill-extrusion-pattern` repeats a sprite across roofs and wraps it around walls. A missing sprite hides the building. Each building can set its own `fill-extrusion-opacity`. At zero opacity it leaves no shadow or query hit. CPU globes skip this layer. The experimental [software perspective pass](docs/issues/software-perspective.md) supports Mercator terrain and elevated lines. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> The Rust CPU renderer can tilt Mercator and globe views from 0 to 85 degrees. Call `Renderer::set_pitch` before `needs` so the renderer requests the visible tiles. `Renderer::set_roll` also turns the screen after the tilt. Where the horizon is in view, `sky` paints the sky above it and the fog over distant ground. Standard builds skip `fill-extrusion`. Enable the experimental Cargo feature `cpu-extrusion` for buildings in Mercator views and orthographic roofs on tiles. With this feature enabled, point queries pick the nearest building surface and box queries return intersecting features. On the CPU, `fill-extrusion-pattern` repeats a sprite across roofs and wraps it around walls. A missing sprite hides the building. Each building can set its own `fill-extrusion-opacity`. At zero opacity it leaves no shadow or query hit. CPU globes skip this layer. The experimental [software perspective pass](docs/issues/software-perspective.md) supports Mercator terrain and elevated lines. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -305,7 +305,7 @@ await update({ style, view, globalState: { selectedId } });
 - Changed paint follows the style's `transition` settings, including changes from `globalState` and those
   submitted with other style changes. A layer whose ID, type or source changes starts with its new paint,
   as does an update that starts a new renderer.
-  The globe's `atmosphere-blend` (0.8 if `sky` omits it) and the light position transition the same way.
+  The properties of `sky` (`atmosphere-blend` is 0.8 if `sky` omits it) and the light position transition the same way.
   Feature state applies at once, as in MapLibre GL JS.
 - `symbolFadeDuration` (Wasm only, default `0`) fades labels and icons between views, in milliseconds. It requires
   a positive cache TTL. The first view is settled. Render again while `frame.needsRedraw` is true.

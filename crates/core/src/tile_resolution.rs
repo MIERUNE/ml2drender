@@ -180,6 +180,9 @@ impl<'a> FrameTiles<'a> {
     }
 }
 
+/// The angle from the middle of a view to its top: 1 up, 3 away.
+const HALF_FOV: f64 = 0.3217505543966422;
+
 impl Renderer {
     pub(crate) fn viewport_box(t: &Transform, z: i32) -> [f64; 4] {
         // The view of one tile is computed from the longitude and latitude of its center, and its
@@ -217,6 +220,9 @@ impl Renderer {
             }
             _ => self.transform.covering_zoom(tile_size, raster),
         };
+        let standing = cfg!(feature = "cpu-extrusion") && self.has_buildings(src);
+        let ground = self.tilted_ground(standing);
+        let steep = ground.as_ref().filter(|_| self.sees_far());
         if z < minzoom as i32 {
             return vec![];
         }
@@ -234,13 +240,17 @@ impl Renderer {
         } else {
             maxzoom
         };
+        let by_distance =
+            steep.and_then(|corners| self.tiles_by_distance(corners, raster, tile_size, [minzoom, maxzoom]));
         // A raster tile is drawn with its own texture (clamped at its edges) on the pixels whose center
         // its quad covers, moved by the rasters' pixel alignment (`aligned_offset`). The margin is
         // cropped, so a raster needs only the tiles under the centers of the pixels inside it. Not
         // DEMs: they read their neighbors' edges.
         let t = &self.transform;
         let margin = (self.view.margin as f64 * t.pixel_ratio).round();
-        let mut tiles = if src.kind == SourceKind::Raster && !self.projection.is_active() && margin > 0.0 {
+        let mut tiles = if by_distance.is_some() {
+            Vec::new()
+        } else if src.kind == SourceKind::Raster && !self.projection.is_active() && margin > 0.0 {
             // Within a millionth of a pixel of the centers, in case one is on a tile's edge.
             let e = margin + 0.5 - 1e-6;
             // The target's size (`render`), whole pixels.
@@ -252,12 +262,7 @@ impl Renderer {
         } else {
             t.covering_tiles_of(cover_z, Self::viewport_box(t, cover_z), [0.0; 2])
         };
-        let standing = cfg!(feature = "cpu-extrusion") && self.has_buildings(src);
-        let mut by_distance = None;
-        if let Some(corners) = self.tilted_ground(standing) {
-            if !raster {
-                by_distance = self.tiles_by_distance(&corners, tile_size, [minzoom, maxzoom]);
-            }
+        if let Some(corners) = ground.filter(|_| by_distance.is_none()) {
             if standing {
                 let on_screen = corners.iter().map(|&p| t.world_to_screen(p));
                 let b = on_screen.fold(Self::viewport_box(t, cover_z), |b, [x, y]| {
@@ -402,7 +407,9 @@ impl Renderer {
         };
         let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| [x * w / 2., y * h / 2.]);
         // With a roll, a wide view can reach past the end of the map.
-        let shown = crate::projection::below_horizon(corners, [sin, cos], steepness);
+        let altitude = crate::projection::altitude(cos, 1.5 * h, t.world_size, center[1] / t.world_size);
+        let end = crate::projection::map_end([sin, cos], altitude);
+        let shown = crate::projection::below_horizon(corners, end, steepness);
         let shown: Vec<_> = shown.into_iter().map(corner).collect();
         if standing {
             return Some(crate::projection::with_foot(&shown, place([0., 1.5 * h * sin])));
@@ -410,30 +417,34 @@ impl Renderer {
         Some(shown)
     }
 
-    /// The tiles of a vector source for a camera that tilts so far that the horizon is near or in view: fewer in the
-    /// distance. `None` for less steep cameras, which use one zoom. `corners` are those of `tilted_ground`.
+    /// Whether the camera tilts so far that the horizon is near or in view, as in GL JS (`allowVariableZoom`).
+    fn sees_far(&self) -> bool {
+        let Some((view, _)) = self.tilted_view() else { return false };
+        let (roll_sin, roll_cos) = self.transform.roll_deg.to_radians().sin_cos();
+        let upright =
+            HALF_FOV.to_degrees() * (roll_cos.abs() + roll_sin.abs() * f64::from(view.width) / f64::from(view.height));
+        self.pitch > (78.5 - upright).clamp(0., 60.)
+    }
+
+    /// The tiles of a source for a camera that sees far (`sees_far`): fewer in the distance. Other cameras use one zoom
+    /// for vector tiles. `corners` are those of `tilted_ground`.
     ///
-    /// The zoom that a distance calls for and the pitch to start from are those of GL JS (`coveringTiles`). GL JS uses
-    /// that zoom for all tiles at once, which takes detail from the middle of the view as soon as it tilts past that
-    /// pitch. Here only what goes beyond `TOLERANCE` counts, as in mln-rs, so that the middle keeps its zoom.
+    /// For vector tiles, the zoom that a distance calls for and the cameras that need it are those of GL JS
+    /// (`coveringTiles`). GL JS uses that zoom for all tiles at once, which takes detail from the middle of the view as
+    /// soon as it tilts past that pitch. Here only what goes beyond `TOLERANCE` counts, as in mln-rs, so that the middle
+    /// keeps its zoom. Images and elevations follow `zoom_in_the_distance` at any tilt.
     fn tiles_by_distance(
         &self,
         corners: &[[f64; 2]],
+        raster: bool,
         tile_size: f64,
         [minzoom, maxzoom]: [u8; 2],
     ) -> Option<Vec<RenderTile>> {
         /// A little over the difference between the middle and the top of a view at 60 degrees.
         const TOLERANCE: f64 = 2.5;
-        // The camera sees this angle from the middle to the top of the view: 1 up, 3 away.
-        let half_fov = (1f64 / 3.).atan();
         let (view, center) = self.tilted_view()?;
         let t = &self.transform;
-        let [w, h] = [view.width, view.height].map(f64::from);
-        let (roll_sin, roll_cos) = t.roll_deg.to_radians().sin_cos();
-        let upright = half_fov.to_degrees() * (roll_cos.abs() + roll_sin.abs() * w / h);
-        if self.pitch <= (78.5 - upright).clamp(0., 60.) {
-            return None;
-        }
+        let h = f64::from(view.height);
         let (sin, cos) = self.pitch.to_radians().sin_cos();
         let (distance, height) = (1.5 * h, 1.5 * h * cos);
         // The world turned so that the camera looks up along y, to find the place below it.
@@ -445,7 +456,7 @@ impl Renderer {
             let to_tile = (away(x, foot[0]).powi(2) + away(y, foot[1]).powi(2) + height * height).sqrt();
             // `createCalculateTileZoomFunction` with its defaults, where the number of tiles does not matter.
             const LESS_PER_ANGLE: f64 = 0.99965 / 2.;
-            let off = (distance / to_tile).log2() + LESS_PER_ANGLE * (height / to_tile).log2() - half_fov.cos().log2();
+            let off = (distance / to_tile).log2() + LESS_PER_ANGLE * (height / to_tile).log2() - HALF_FOV.cos().log2();
             let zoom = middle + (off.abs() - TOLERANCE).max(0.).copysign(off);
             zoom.floor().clamp(0., tile::MAX_TILE_ZOOM as f64) as u8
         };
@@ -460,7 +471,11 @@ impl Renderer {
             if !shows(corner, side) {
                 continue;
             }
-            let zoom = zoom_at(corner, side);
+            let zoom = if raster {
+                self.zoom_in_the_distance(id, wrap, tile_size).unwrap_or(0.).clamp(0., tile::MAX_TILE_ZOOM as f64) as u8
+            } else {
+                zoom_at(corner, side)
+            };
             if id.z >= zoom.clamp(minzoom, maxzoom) {
                 let overscaled_z = if id.z == maxzoom { zoom.max(id.z) } else { id.z };
                 found.push(RenderTile { overscaled_z, wrap, canonical: id });
@@ -478,6 +493,17 @@ impl Renderer {
         Some((self.transform.covering_zoom(tiles.tile_size, true) as u8).min(tiles.maxzoom))
     }
 
+    /// The zoom that a tile of an image or of elevations needs in a tilted view, at the corner closest to the camera.
+    fn zoom_in_the_distance(&self, id: TileId, wrap: i32, tile_size: f64) -> Option<f64> {
+        let (view, center) = self.tilted_view()?;
+        let nearest = self.transform.lowest(id, wrap, center);
+        let shrinks = self.pitch.to_radians().sin() / (1.5 * f64::from(view.height));
+        // How much farther than the center it is. What is closer keeps its zoom, and so does what is only a
+        // bit farther, so that the zoom does not change as soon as the view tilts.
+        let distance = ((1. - nearest * shrinks) / 1.05).max(1.);
+        Some((self.transform.zoom + (512. / tile_size).log2() - distance.log2()).round())
+    }
+
     /// Replace the tiles of images and elevations that a tilted camera shows smaller than those in the middle by
     /// their ancestors, as long as these are not wider on the screen than tiles without a tilt can be.
     fn coarser_in_the_distance(
@@ -486,17 +512,12 @@ impl Renderer {
         tile_size: f64,
         minzoom: u8,
     ) -> BTreeSet<RenderTile> {
-        let t = &self.transform;
-        let Some((view, center)) = self.tilted_view() else { return tiles };
-        let zoom = t.zoom + (512. / tile_size).log2();
-        let shrinks = self.pitch.to_radians().sin() / (1.5 * f64::from(view.height));
+        if self.tilted_view().is_none() {
+            return tiles;
+        }
         // An ancestor fits all of its descendants or none, so the results never overlap.
-        let fits = |tile: TileId, wrap: i32| {
-            let nearest = t.lowest(tile, wrap, center);
-            // How much farther than the center it is. What is closer keeps its zoom, and so does what is only a
-            // bit farther, so that the zoom does not change as soon as the view tilts.
-            let distance = ((1. - nearest * shrinks) / 1.05).max(1.);
-            (zoom - distance.log2()).round() <= f64::from(tile.z)
+        let fits = |id: TileId, wrap: i32| {
+            self.zoom_in_the_distance(id, wrap, tile_size).is_some_and(|zoom| zoom <= f64::from(id.z))
         };
         let coarser = |tile: RenderTile| {
             let levels = (minzoom..tile.canonical.z).map(|z| tile.canonical.parent_at(z));
@@ -792,7 +813,7 @@ mod tests {
 
         #[test]
         fn each_place_in_a_tilted_view_has_one_tile(
-            (lng, lat, zoom) in (-180f64..180., -60f64..60., 4f64..18.),
+            (lng, lat, zoom) in (-180f64..180., -60f64..60., 4f64..21.),
             (bearing, roll) in (-180f64..180., prop_oneof![Just(0.), -180f64..180.]),
             pitch in prop_oneof![1f64..60., 60f64..crate::MAX_PITCH, Just(crate::MAX_PITCH)],
             (width, height) in (64u32..500, 64u32..300),

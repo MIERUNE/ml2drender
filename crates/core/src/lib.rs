@@ -2261,6 +2261,9 @@ impl Renderer {
                 if apply_boundary_aa {
                     wp.apply_boundary_aa(o);
                 }
+                if let Some((sky, view)) = self.sky(t.zoom) {
+                    sky.draw(o, &view, wp);
+                }
                 self.draw_atmosphere(o, wp, t.zoom);
             }
             _ => render::heatmap::reapply(target, &full.heatmaps),
@@ -2482,6 +2485,22 @@ impl Renderer {
                 })
             });
         let mut boundary_aa_done = false;
+        // Kept pixels of the layers before `start` already have the fog.
+        let mut fog = draw_warp.and_then(|_| self.fog(&visible, t.zoom)).filter(|(before, ..)| *before > start);
+        let mut draw_fog = |i: usize,
+                            target: &mut render::raster::Target,
+                            out: &mut Option<render::raster::Target>,
+                            full: &mut layer_draw::FullDraw| {
+            if let Some((_, sky, view, opacity)) = fog.take_if(|(before, ..)| *before == i)
+                && let (Some(wp), Some(o)) = (draw_warp, out)
+            {
+                if full.warped_pending {
+                    wp.composite(target, t, o);
+                    full.warped_pending = false;
+                }
+                sky.draw_fog(o, &view, wp, opacity);
+            }
+        };
         // Only layers drawn in the opaque pass need distinct depths. A cleared
         // background, if present, is removed from this count at index zero.
         let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
@@ -2531,6 +2550,7 @@ impl Renderer {
                 wp.apply_boundary_aa(o);
                 boundary_aa_done = true;
             }
+            draw_fog(i, &mut target, &mut out, &mut full);
             if let Some(base) = &mut pan
                 && i == base.stop
                 && base.pixels.is_empty()
@@ -2609,6 +2629,7 @@ impl Renderer {
         }
         target.occ = Vec::new();
         target.cull = false;
+        draw_fog(self.style.layers.len(), &mut target, &mut out, &mut full);
         self.finish_frame_surfaces(
             &mut target,
             &mut out,

@@ -1147,12 +1147,6 @@ fn style_exclusion(ex: &Value, style: &Value, is_static: bool) -> Option<String>
     if globe && style["layers"].as_array().is_some_and(|l| l.iter().any(|l| l["type"] == "fill-extrusion")) {
         return Some("fill-extrusion on a globe (3D)".into());
     }
-    let atmosphere_only = style.get("sky").and_then(Value::as_object).is_some_and(|sky| {
-        sky.len() == 1
-            && sky.get("atmosphere-blend").is_some_and(|v| {
-                v.as_f64() == Some(0.0) || globe && (v.is_number() || v.is_array() || v.get("stops").is_some())
-            })
-    });
     let layers = style["layers"].as_array().into_iter().flatten();
     let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
     let checks = [
@@ -1164,7 +1158,6 @@ fn style_exclusion(ex: &Value, style: &Value, is_static: bool) -> Option<String>
             .as_object()?
             .keys()
             .filter(|k| match k.as_str() {
-                "sky" => !atmosphere_only,
                 "terrain" => !(is_static && flat::level_terrain(style)),
                 _ => true,
             })
@@ -1345,28 +1338,8 @@ mod tests {
     }
 
     #[test]
-    fn atmosphere_requires_a_globe_without_other_sky_effects() {
-        let rules = json!({"style_properties":{"sky":"sky","terrain":"terrain"}});
-        let sky = json!({"projection":{"type":"globe"},"sky":{"atmosphere-blend":0.5}});
-        assert_eq!(exclusion(&rules, &sky), None);
-        let mut tilted = sky.clone();
-        tilted["pitch"] = json!(60);
-        assert_eq!(exclusion(&rules, &tilted), None);
-        for change in [
-            json!({"pitch":86,"metadata":{"test":{"maxPitch":90}}}),
-            json!({"terrain":{"source":"dem"}}),
-            json!({"projection":{"type":"mercator"}}),
-            json!({"sky":{"atmosphere-blend":0.5,"fog-color":"red"}}),
-        ] {
-            let mut style = sky.clone();
-            style.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-            assert!(exclusion(&rules, &style).is_some());
-        }
-    }
-
-    #[test]
     fn static_zero_exaggeration_keeps_other_exclusions() {
-        let rules = json!({"style_properties":{"terrain":"terrain","sky":"sky"}});
+        let rules = json!({"style_properties":{"terrain":"terrain"}});
         let style = json!({
             "projection":{"type":"globe"}, "pitch":60,
             "terrain":{"source":"dem","exaggeration":0},
@@ -1380,7 +1353,6 @@ mod tests {
             json!({"terrain":{"source":"dem","exaggeration":["zoom"]}}),
             json!({"sources":{"dem":{"type":"raster"}}}),
             json!({"layers":[{"type":"fill-extrusion"}]}),
-            json!({"sky":{"fog-color":"red"}}),
             json!({"pitch":86,"metadata":{"test":{"maxPitch":90}}}),
         ] {
             let mut other = style.clone();

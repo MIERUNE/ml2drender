@@ -11,6 +11,15 @@
     "receding-edge-antialiasing": {"summary": "GL JS loses the antialiasing of edges that run away from the camera.", "links": []}
   },
   "overrides": {
+    "projection/globe/vertical-perspective-clipping-mask": {"max_hyab_rmse": 0.007809, "reason": "Colors of the sky near the horizon differ by a few levels."},
+    "projection/globe/vertical-perspective-overscaled": {"max_diff_pixels": 1, "max_hyab_rmse": 0.013377, "reason": "Colors of the sky near the horizon differ by a few levels."},
+    "sky/sky-horizon-blend/function": {"max_hyab_rmse": 0.006903, "reason": "Colors near the horizon differ by a few levels."},
+    "sky/sky-horizon-blend/default": {"max_hyab_rmse": 0.005293, "reason": "Colors near the horizon differ by a few levels."},
+    "sky/sky-color/global-state": {"max_hyab_rmse": 0.007553, "reason": "Colors near the horizon differ by a few levels."},
+    "sky/roll/roll10": {"max_diff_pixels": 26, "reason": "Pixels at the edge of the ground."},
+    "projection/globe/sky": {"max_diff_pixels": 38, "max_hyab_rmse": 0.009664, "reason": "Pixels at the edge of the ground."},
+    "projection/globe/fog": {"max_diff_pixels": 1, "reason": "Pixels at the edge of the ground."},
+    "projection/globe/atmosphere/pitched": {"max_diff_pixels": 4, "reason": "Pixels at the edge of the ground."},
     "line-overlap": {"max_diff_pixels": 1, "reason": "Antialiasing of a thin line near the far edge of a 2500 pixel wide view, where GL JS takes coarser tiles."},
     "debug/collision-horizon-cutoff": {"max_diff_pixels": 664, "max_hyab_rmse": 0.019185, "reason": "Corners and single lines of debug boxes are a pixel off. The labels match."},
     "projection/globe/terrain/circle-pitch-alignment/map-scale-map": {"max_diff_pixels": 2, "max_hyab_rmse": 0.004816},
@@ -371,23 +380,23 @@
     "text-variable-anchor/pitched-rotated-debug": {"max_diff_pixels": 25, "max_hyab_rmse": 0.0048, "reason": "Corners of debug boxes."}
   },
   "known_failures": {
+    "sky/roll/roll45-with-text": {
+      "max_diff_pixels": 422,
+      "max_hyab_rmse": 0.012426,
+      "kind": "ours",
+      "reason": "One debug box is a pixel off. The labels match."
+    },
+    "projection/globe/fog-high-altitude": {
+      "max_diff_pixels": 60,
+      "max_hyab_rmse": 0.008507,
+      "kind": "ours",
+      "reason": "Pixels at the edge of the globe. The fog matches."
+    },
     "raster-npot-mipmap/pitch-60": {
       "max_diff_pixels": 972,
       "max_hyab_rmse": 0.036961,
       "kind": "ours",
       "reason": "We take coarser tiles in the distance. All tiles of this test hold the same checkerboard, so those show larger squares instead of an even gray."
-    },
-    "projection/globe/vertical-perspective-overscaled": {
-      "max_diff_pixels": 20611,
-      "max_hyab_rmse": 0.301818,
-      "kind": "ours",
-      "reason": "The sky above the horizon is not drawn yet. The map below it matches."
-    },
-    "projection/globe/vertical-perspective-clipping-mask": {
-      "max_diff_pixels": 21119,
-      "max_hyab_rmse": 0.303166,
-      "kind": "ours",
-      "reason": "The sky above the horizon is not drawn yet. The map below it matches."
     },
     "fill-extrusion-rounded-corner-distance/houses": {
       "max_diff_pixels": 115,

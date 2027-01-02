@@ -16,7 +16,7 @@ ml2drender は、MapLibre Style に準拠した地図レンダラである。独
 - 投影: 描画は Web Mercator。カメラは center / zoom / bearing(2D 回転)と pitch(0〜85 度。60 度を超えると、ベクタのタイルも遠くほど粗いズームにする。画面の中央の細かさは保つ)・roll(Rust の `Renderer::set_pitch`・`set_roll` だけで、JS・Python・Swift の API にはまだない。タイルと投影ビューは傾けず回さない。WebGPU と terrain は 60 度を超える pitch と roll にまだ対応せず、エラーにする)。スタイルの `projection: { type: "globe" | "vertical-perspective" | 式 }` による globe / vertical-perspective 投影(`"globe"` は GL JS と同じく zoom 11–12 で Mercator へ遷移。`set_view` で自動的に有効になり、`set_projected_view` で上書きされる)。投影座標系への再投影(`set_projected_view`: PROJJSON + bbox + bearing(bbox の中心まわりの回転。出力画素と CRS 座標の対応を回すだけで、raster / DEM を描く Mercator のカメラにも同じ bearing を与える。パターンは CRS の格子に固定したまま地図と一緒に回る)。PROJ 文字列は受け付けない(CRS の表現は PROJJSON に一本化)。経緯度 / 横メルカトル(定義域は PROJ と同じ |η| ≤ 2.623 で、中央子午線から 90° 以内) / メルカトル・Pseudo Mercator / ランベルト正角円錐 / アルベルス正積円錐 / 正距円錐 / 極ステレオ / 斜軸ステレオ(sterea) / 斜軸メルカトル(Hotine A・B) / Krovak(北向き) / laea / 正距方位(aeqd、測地線は `geographiclib-rs`) / 正積円筒(cea) / 正距円筒(eqc) / カッシーニ(EPSG の級数。PROJ の厳密式と経度差の5乗でずれる) / 多円錐 / 正射 / Equal Earth / モルワイデ / ロビンソン(PROJ と同じ単精度の係数表) / サンソン(sinu) / Natural Earth / ヴィンケル第三 / エイトフ / ハンメル / エッケルト第4・第6 / 心射(gnom) / 垂直透視(nsper。球のみ) / ミラー / geos、EPSG の球面版は PROJ と同じく面積の等しい球(`+R_A`)、式は PROJ 9.8 と照合(`projection.rs` のテストの参照値)、楕円体・任意の長さ単位・本初子午線対応(経緯度 CRS はグリニッジ基準の度のみ)、BoundCRS / CompoundCRS は水平の CRS だけ読む、測地系変換なし、座標は常に東・北の順)は、ベクタ(fill / line / circle / heatmap / symbol / background)は頂点を投影して出力側に直接描く(タイル空間で線分・三角形を細分化し、線とリングは投影後の中点が弦から ¼ 画素(タイルのズームの CRS 単位/画素で測る。カメラに依らないのでバケットは CRS ごとに再利用)を超えてずれる区間をさらに二分、地図の縁(定義域外や対蹠点の特異点)にかかる塗りはタイル空間の三角形では縁に沿えないので、書き出しと同じく出力側でリングを縁に沿ってつなぎ直してから三角形分割する、線は縁を越える区間に二分探索で縁の点を足して縁まで描く、線幅などのピクセル長は投影の局所回転で画面空間に押し出し、タイルのクリップは出力画素ごとの Mercator 位置から決める、投影の反子午線をまたぐタイルは世界コピーで描き分ける。`*-pattern` は投影後の画面ピクセル上に、CRS 座標に固定した原点から整数ズームの Mercator と同じ縮尺(パターン 1px = 1 CSS px、タイルごとのズームに依らない)で一様に敷く。破線と line-pattern は線に沿った投影後の距離で敷き、位相はタイル境界との交点で揃えて交点間を整数周期に伸縮する(タイルごとに切られた線の始点から数えると境界で途切れるため))。raster / DEM だけ Mercator で描いた「絵」をメッシュで warp する。投影ビューのズーム(スタイル評価・ソースタイル選択)は CRS 単位/画素を EPSG:3857 の赤道と同じ式で読む(OGC スケール分母。位置で決めるとタイルごとにズームが変わり境界に継ぎ目が出る)。極付近などで raster / DEM の Mercator の絵が出力の16倍の面積を超えるときは、ズームではなく絵の解像度(pixel ratio)と raster / DEM のタイルのズームだけを下げる
 - レイヤ: background / fill / line / circle / raster / symbol / hillshade / color-relief / heatmap
 - sprite(fill-pattern, line-pattern, icon)、glyph(SDF PBF)
-- 地球儀の大気描画に使う `sky` と `light`。
+- `sky` と `light`: 地球儀の大気、傾けたり roll したりして地平線が見えるビューの空と霧(霧は 60 度を超える pitch で、地面のレイヤの上・ラベルや円の下)。WebGPU と terrain の経路は空と霧をまだ描かない(WebGPU は `skipped` に `sky` を挙げる)。
 - 独立した画像生成には `MapRenderer`、単一のビューを継続的に更新する対話地図には JS の `MapSession` を使う。スタイルの差分編集・置換とカメラ更新をサポートする([ADR 0004](docs/decisions/0004-reactivity.md))。
 
 標準ビルドに入れる機能は、3D かどうかではなく、Wasm のサイズと既存の 2D 描画への影響で決める。
@@ -24,7 +24,7 @@ ml2drender は、MapLibre Style に準拠した地図レンダラである。独
 - 1機能で gzip が 10% を超えて増えるか、合計が gzip 2.5 MB を超えるなら、Cargo の feature・別モジュール・プラグインへの分離を検討する(2027-01-01 の標準ビルドは gzip 1.88 MB)。
 - その機能を使わない地図の出力を変えず、遅くしない。既存スタイルの絵や描画時間が変わる機能(建物など)は、サイズが小さくてもその影響を測ってから標準にする。
 
-style-spec のレイヤとカメラの指定は、CPU でもすべて対象とする。まだ描けないもの(sky と fog、地球儀の建物、CPU の terrain など)は「未対応」であって「非対象」ではない。正しく描ける試作機能は、上の基準で測ったうえで積極的に標準ビルドへ入れる([ADR 0009](docs/decisions/0009-pitched-views.md))。
+style-spec のレイヤとカメラの指定は、CPU でもすべて対象とする。まだ描けないもの(地球儀の建物、CPU の terrain など)は「未対応」であって「非対象」ではない。正しく描ける試作機能は、上の基準で測ったうえで積極的に標準ビルドへ入れる([ADR 0009](docs/decisions/0009-pitched-views.md))。
 
 いま標準ビルドに入れていないもの: fill-extrusion(`cpu-extrusion`)、terrain、WebGPU(`gpu-prototype`)。
 

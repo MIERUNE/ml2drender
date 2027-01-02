@@ -26,6 +26,7 @@ fn style(projection: &str) -> Value {
         "version": 8,
         "projection": {"type": projection},
         "light": {"anchor": "viewport", "position": [1.15, 210, 45], "shadow-intensity": 0.9},
+        "sky": {"fog-ground-blend": 0.2},
         "sources": {
             "s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": [
                 square([-0.0004, 0.0004], 0.0002, "#f00", 0.),
@@ -139,6 +140,7 @@ fn the_screen_camera_finds_what_a_rolled_view_draws() {
             let mut style = style(projection);
             style["sources"]["l"]["data"] = json!({"type": "Point", "coordinates": at});
             style["layers"] = json!([{"id": "c", "type": "circle", "source": "l", "paint": {"circle-radius": 6}}]);
+            style.as_object_mut().unwrap().remove("sky");
             let mut r = Renderer::new(&style.to_string(), view(bearing)).unwrap();
             assert!(r.set_pitch(pitch) && r.set_roll(roll));
             assert!(r.needs().is_empty());
@@ -165,7 +167,9 @@ fn a_roll_that_shows_the_horizon_keeps_the_map_below_it() {
     // Turned on its side, the view is four times as far across as it is high.
     for roll in [90., -90., 60.] {
         let wide = View { width: 1024, height: 256, ..view(0.) };
-        let pixels = draw(&style("mercator"), wide, 60., roll);
+        let mut style = style("mercator");
+        style.as_object_mut().unwrap().remove("sky");
+        let pixels = draw(&style, wide, 60., roll);
         let at = |x: usize, y: usize| pixels[y * 1024 + x];
         assert_eq!(at(512, 128)[3], 255);
         // The feet of the camera are to the right with a positive roll.
@@ -218,6 +222,7 @@ fn a_roll_turns_the_air_around_a_globe() {
 fn shadows_end_with_the_map_below_the_horizon() {
     let wide = View { width: 1024, height: 256, ..view(0.) };
     let mut style = style("mercator");
+    style.as_object_mut().unwrap().remove("sky");
     style["sources"]["s"]["data"]["features"].as_array_mut().unwrap().push(square([0.002, 0.], 0.0003, "#00f", 60.));
     let pixels = draw(&style, wide, 60., 90.);
     let mut plain = style.clone();

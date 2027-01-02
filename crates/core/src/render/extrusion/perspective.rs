@@ -37,6 +37,8 @@ pub(super) struct Tilt {
     /// The distance from the center of the view.
     focal: f64,
     near: f64,
+    /// The steepness at the end of the map.
+    end: f64,
 }
 
 impl Tilt {
@@ -44,7 +46,15 @@ impl Tilt {
         let height = level.viewport_height_px();
         let center = level.pixel_size().map(|v| v as f64 * 0.5);
         let roll = roll_deg.to_radians().sin_cos().into();
-        Self { sin, cos, roll, center, focal: 1.5 * height, near: height / 50. }
+        let focal = 1.5 * height;
+        let altitude = crate::projection::altitude(
+            cos,
+            focal / level.pixel_ratio,
+            level.world_size,
+            level.center[1] / level.world_size,
+        );
+        let end = crate::projection::map_end([sin, cos], altitude);
+        Self { sin, cos, roll, center, focal, near: height / 50., end }
     }
 
     /// A position on the screen from its middle, to the right of the camera and towards its feet.
@@ -97,7 +107,7 @@ impl Tilt {
 
     /// Whether an output position is below the end of the map.
     pub(super) fn sees_ground(&self, p: Point) -> bool {
-        self.steepness(p) > crate::projection::map_end([self.sin, self.cos])
+        self.steepness(p) > self.end
     }
 
     /// Whether each row of the output shows a row of the ground.
@@ -108,7 +118,7 @@ impl Tilt {
     /// The ground below all that can show: what shows in the output and the way from there to the camera.
     pub(super) fn receivers(&self, [w, h]: [f64; 2]) -> Vec<Point> {
         let view = [[0., 0.], [w, 0.], [w, h], [0., h]];
-        let shown = crate::projection::below_horizon(view, [self.sin, self.cos], |p| self.steepness(p));
+        let shown = crate::projection::below_horizon(view, self.end, |p| self.steepness(p));
         let corners: Vec<_> = shown.into_iter().map(|p| self.ground(p).0).collect();
         crate::projection::with_foot(&corners, self.foot())
     }

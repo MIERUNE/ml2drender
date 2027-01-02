@@ -42,9 +42,9 @@ The render tests skip 287 cases for their pitch. At least 189 of these use flat 
 
 **Every standard layer on the CPU.** Since 2027-01-01, no layer or camera property of the style specification is out of scope for the CPU renderer. What is missing is work not done yet, not a boundary, and it is skipped or reported by name until then. Experiments that draw correctly join the standard build, within the [size rule](#alternatives-and-consequences) below.
 
-**What follows, one at a time.** After `roll` and angles up to 85 degrees: sky and fog, the render tests for buildings on a globe, and terrain on the CPU. Move `cpu-extrusion` into the standard build as a change of its own. B has earlier versions of several of these, and of `centerAltitude`.
+**What follows, one at a time.** After `roll`, angles up to 85 degrees, the sky and the fog: the render tests for buildings on a globe, and terrain on the CPU. Move `cpu-extrusion` into the standard build as a change of its own. B has earlier versions of several of these, and of `centerAltitude`.
 
-**The map ends below the horizon.** With a roll, a wide view can reach the horizon within 60 degrees. The map then ends where that of GL JS does, at 85% of the height of the horizon or 89.25 degrees from straight down, so that tiles and the picture of rasters stay bounded.
+**The map ends below the horizon.** With a roll, a wide view can reach the horizon within 60 degrees. The map then ends where that of GL JS does: at 85% of the height of the horizon or 89.25 degrees from straight down, and farther when the camera is less than 100 meters above the ground, so that tiles and the picture of rasters stay bounded.
 
 ### Terrain beyond the first version
 
@@ -75,6 +75,14 @@ All three rules pass the same number of render tests, except that one zoom fails
 A building can show while the ground that it stands on is below the view. GL JS assumes that features are at most 500 meters high. We load the tiles of sources with buildings up to the place below the camera, which needs no assumption. Buildings taller than the camera are still cut off there.
 
 GL JS accepts a pitch of up to 180 degrees. Beyond 85 degrees the camera looks along the ground or up, which needs a camera that is not defined by the place it looks at. This is left for later.
+
+## Sky and fog
+
+The sky is painted last, under what the map leaves empty, which gives the same colors as painting it first and costs nothing where the map is opaque. The fog is painted after the last layer that lies on the ground, as in GL JS, so that labels, circles and later buildings stay clear. Buildings of earlier layers hide the fog behind them. On a globe the sky follows the limb and fades out between 100 and 1,000 kilometers above the ground, where the atmosphere takes over.
+
+In OpenFreeMap Liberty at 1024 × 768 pixels, they add about 4 to 6 ms to frames of 66 to 221 ms on macOS arm64.
+
+WebGPU frames name `sky` in `skipped` when it would show. Views with terrain do not draw it yet.
 
 ## Order of work
 

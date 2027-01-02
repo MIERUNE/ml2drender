@@ -1188,6 +1188,12 @@ impl Renderer {
                 json!({"layer":"terrain","reason":"terrain on a globe seen from so far away or so close to a pole"}),
             );
         }
+        if let Some(warp) = self.active_warp()
+            && let Some((sky, view)) = self.sky(transform.zoom)
+            && sky.shows(warp.size, &view, warp)
+        {
+            skipped.push(json!({"layer":"sky","reason":"the sky above the horizon"}));
+        }
         // The layers that are drawn apart and then put on the others.
         let mut composites = HashMap::default();
         let shared = Shared::new(&self.feature_state.log, &mut meshes.sheet);
