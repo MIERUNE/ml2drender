@@ -353,12 +353,14 @@ pub(crate) struct Drape {
 
 impl Drape {
     /// For a picture of the flat map that is already tilted.
+    #[cfg(feature = "cpu")]
     pub(super) fn of_tilted(self, more: [f64; 4]) -> Self {
         Self { margin: [0.; 2], projected: true, more, ..self }
     }
 
     /// `map_point` for the pixels of a row, whose place is a quotient of two sums that are linear in the inverse of the
     /// distance.
+    #[cfg(feature = "cpu")]
     pub(super) fn row(self, center: [f64; 2], y: f64) -> super::software::Row {
         let [sin, cos, focal, _] = self.parameters;
         let v = (y - center[1]) / focal;
@@ -438,6 +440,7 @@ impl GroundChange<'_> {
 
 impl<'a> Camera<'a> {
     /// The distance of the near plane, in focal lengths.
+    #[cfg(any(feature = "cpu", test))]
     pub(super) const NEAR: f64 = 0.01;
 
     pub(super) fn new(t: &'a Transform, pitch: f64, grid: Option<&'a HeightField>, tiled: bool) -> Self {
@@ -1101,6 +1104,7 @@ impl TileCamera {
 
     /// Near-plane clipping keeps the barycentric coordinates of the original
     /// triangle so newly introduced vertices also interpolate their colors.
+    #[cfg(feature = "cpu")]
     pub(super) fn shaded(&self, points: [[f32; 3]; 3], mut emit: impl FnMut([f32; 3], [f64; 3])) {
         let camera = std::array::from_fn(|i| {
             let [x, y, w] = self.transform(points[i].map(f64::from));

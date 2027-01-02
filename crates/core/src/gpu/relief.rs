@@ -60,6 +60,7 @@ enum Visibility {
     Projected(Depth),
 }
 
+#[cfg(any(feature = "cpu", test))]
 pub(super) fn projected_depth_bytes(size: [usize; 2]) -> usize {
     let ([w, h], _) = Depth::layout(size);
     w * h * size_of::<f32>()
@@ -93,7 +94,19 @@ impl Depth {
             let points = tri.map(|[x, y, z, _]| {
                 [(f32::from_bits(x) as f64 / step) as f32, (f32::from_bits(y) as f64 / step) as f32, f32::from_bits(z)]
             });
-            super::software::rasterize(size, &mut pixels, points, |_, _, _| {});
+            crate::render::raster::for_each_pixel(
+                size[0],
+                size[1],
+                points.map(|[x, y, _]| [x as f64, y as f64]),
+                |x, y, b| {
+                    let i = y * size[0] + x;
+                    let z =
+                        (b[0] * points[0][2] as f64 + b[1] * points[1][2] as f64 + b[2] * points[2][2] as f64) as f32;
+                    if z < pixels[i] {
+                        pixels[i] = z;
+                    }
+                },
+            );
         };
         if let Some(rows) = rows {
             for &tri in rows.as_chunks::<3>().0 {

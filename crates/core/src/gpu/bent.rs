@@ -321,6 +321,7 @@ impl Bent {
         same && Arc::ptr_eq(&self.near, near) && self.eye == *eye
     }
 
+    #[cfg(feature = "cpu")]
     pub(super) fn has_pitched_picture(&self) -> bool {
         self.pitched_picture
     }
@@ -471,6 +472,7 @@ impl Bent {
     /// Stream clipped vertices to the software rasterizer. The source picture
     /// has the same pitch at sea level. Carry its homogeneous coordinates
     /// through clipping and perspective interpolation, including at transitions.
+    #[cfg(feature = "cpu")]
     pub(super) fn triangles(&self, mut emit: impl FnMut([f32; 3], [f64; 5])) {
         let eye = &self.eye;
         let [sin, cos] = eye.pitch;

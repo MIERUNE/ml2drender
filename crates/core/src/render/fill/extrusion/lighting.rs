@@ -37,6 +37,7 @@ impl ExtrusionLight {
     }
 
     /// Rotate the light into the local east, south and up frame, as in GLOBE_BUILDING.
+    #[cfg(feature = "cpu")]
     pub(crate) fn on_globe(&self, sun: Vertex, up: Vertex, globeness: f64) -> Vertex {
         let [x, y, z] = up;
         let length = x.hypot(z).max(1e-12);
@@ -46,10 +47,12 @@ impl ExtrusionLight {
         std::array::from_fn(|i| self.direction[i] + (local[i] - self.direction[i]) * globeness)
     }
 
+    #[cfg(feature = "cpu")]
     pub(crate) fn with_direction(self, direction: Vertex) -> Self {
         Self { direction, ..self }
     }
 
+    #[cfg(feature = "cpu")]
     pub(super) fn direction(&self) -> Vertex {
         self.direction
     }
@@ -75,6 +78,7 @@ impl ExtrusionLight {
     }
 
     /// What multiplies the image of a pattern, which takes the peak for a color of middle brightness.
+    #[cfg(feature = "cpu")]
     pub(crate) fn pattern(&self, normal: Vertex, ao: f64, gradient: f64) -> [f32; 3] {
         let ambient = 1. - self.intensity;
         let direct = ((0.5 + self.intensity).max(1.) - ambient) * (self.incidence(normal) * self.radius).min(1.) as f32;
