@@ -34,12 +34,14 @@ struct UpstreamBug {
     links: Vec<String>,
 }
 
-/// Why a known failure fails.
+/// Why a known failure fails. Only `Ours` and `Unexplained` are left to fix.
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "kebab-case")]
-enum Kind {
+pub enum Kind {
     /// Something we lack or get wrong.
     Ours,
+    /// We draw something else on purpose, although upstream is not wrong.
+    Intended,
     /// Upstream is wrong and we do not copy it. `upstream` names the bug.
     UpstreamBug,
     /// The image depends on the machine that drew it, or is out of date.
@@ -117,8 +119,8 @@ impl Policy {
     }
 
     #[cfg(feature = "gpu")]
-    pub fn is_known(&self, id: &str) -> bool {
-        self.known_failures.contains_key(id)
+    pub fn kind(&self, id: &str) -> Option<Kind> {
+        self.known_failures.get(id)?.kind
     }
 
     fn expected_ids(&self) -> impl Iterator<Item = &str> {
@@ -287,16 +289,7 @@ pub fn report(
         "\n### Render quality\n\n{strict} within defaults, {relaxed} within overrides, {known} known failures within baseline."
     ).unwrap();
     if known > 0 {
-        let count = |kind| kinds.get(&kind).copied().unwrap_or(0);
-        writeln!(
-            md,
-            "\nKnown failures by cause: {} ours, {} upstream bugs, {} reference images, {} unexplained.",
-            count(Kind::Ours),
-            count(Kind::UpstreamBug),
-            count(Kind::Reference),
-            count(Kind::Unexplained)
-        )
-        .unwrap();
+        writeln!(md, "\n{}", causes(&kinds)).unwrap();
     }
     if !failures.is_empty() {
         write!(md, "\n#### Regressions\n\n{failures}").unwrap();
@@ -305,6 +298,19 @@ pub fn report(
         write!(md, "\n#### Review exceptions\n\n{improved}").unwrap();
     }
     failures.is_empty()
+}
+
+/// How many failures are left to fix, and how many have another cause.
+pub fn causes(kinds: &BTreeMap<Kind, u32>) -> String {
+    let count = |kind| kinds.get(&kind).copied().unwrap_or(0);
+    let (ours, unexplained) = (count(Kind::Ours), count(Kind::Unexplained));
+    format!(
+        "Known failures left to fix: {} ({ours} ours, {unexplained} unexplained). Others: {} intended, {} upstream bugs, {} reference images.",
+        ours + unexplained,
+        count(Kind::Intended),
+        count(Kind::UpstreamBug),
+        count(Kind::Reference)
+    )
 }
 
 #[cfg(test)]
@@ -469,7 +475,10 @@ mod tests {
     #[test]
     fn known_failures_are_counted_by_cause() {
         let (_, md) = check_one("font", "fail", json!({"a":sample(1,0.)}));
-        assert!(md.contains("1 ours, 0 upstream bugs"), "{md}");
+        assert!(md.contains("left to fix: 1 (1 ours, 0 unexplained). Others: 0 intended"), "{md}");
+        let kinds = [(Kind::Ours, 2), (Kind::Unexplained, 1), (Kind::Intended, 4), (Kind::Reference, 5)];
+        let text = causes(&BTreeMap::from(kinds));
+        assert!(text.contains("left to fix: 3 ") && text.contains("4 intended, 0 upstream bugs, 5 ref"), "{text}");
     }
 
     #[test]

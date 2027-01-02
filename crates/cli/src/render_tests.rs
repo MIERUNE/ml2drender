@@ -485,7 +485,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
     if on_gpu {
         #[cfg(feature = "gpu")]
         {
-            invalid |= !gpu::report(|id| suite.policy.is_known(id), &results, filter, &mut md);
+            invalid |= !gpu::report(|id| suite.policy.kind(id), &results, filter, &mut md);
         }
     } else {
         invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);

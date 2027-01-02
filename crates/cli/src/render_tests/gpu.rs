@@ -2,6 +2,7 @@
 //! `ML2D_GPU=frames` writes the frame of each case instead of drawing it, and `ML2D_GPU=pixels`
 //! compares the pictures that the browser made of them, with the references and limits of the CPU.
 use super::flat;
+use crate::quality::Kind;
 use ml2d_render::Renderer;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -101,28 +102,38 @@ struct Known {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Group {
+    kind: Kind,
     reason: String,
     ids: Vec<String>,
 }
 
-/// Whether all failures are known, either here or on the CPU (`on_cpu`). The smaller limits of the CPU do not
+/// Whether all failures are known, either here or on the CPU (`on_cpu` tells why). The smaller limits of the CPU do not
 /// apply, as pixels depend on the GPU.
-pub(super) fn report(on_cpu: impl Fn(&str) -> bool, results: &[Value], filter: Option<&str>, md: &mut String) -> bool {
+pub(super) fn report(
+    on_cpu: impl Fn(&str) -> Option<Kind>,
+    results: &[Value],
+    filter: Option<&str>,
+    md: &mut String,
+) -> bool {
     let known: Known = serde_json::from_str(include_str!("../../tests/known-failures-webgpu.json")).unwrap();
     let mut listed = BTreeMap::new();
     for group in &known.known_failures {
         for id in &group.ids {
-            assert!(!on_cpu(id), "already in known-failures.json: {id}");
-            assert!(listed.insert(id.as_str(), group.reason.as_str()).is_none(), "listed twice: {id}");
+            assert!(on_cpu(id).is_none(), "already in known-failures.json: {id}");
+            assert!(listed.insert(id.as_str(), (group.kind, group.reason.as_str())).is_none(), "listed twice: {id}");
         }
     }
     let (mut ok, mut failures, mut improved) = (true, String::new(), String::new());
     let mut counts = BTreeMap::<&str, usize>::new();
+    let mut kinds = BTreeMap::<Kind, u32>::new();
     for row in results {
         let id = row["id"].as_str().unwrap();
-        let reason = listed.remove(id).or_else(|| on_cpu(id).then_some("The CPU fails too."));
+        let reason = listed.remove(id).or_else(|| on_cpu(id).map(|kind| (kind, "The CPU fails too.")));
         match (row["status"].as_str().unwrap(), reason) {
-            ("fail", Some(reason)) => *counts.entry(reason).or_default() += 1,
+            ("fail", Some((kind, reason))) => {
+                *counts.entry(reason).or_default() += 1;
+                *kinds.entry(kind).or_default() += 1;
+            }
             ("fail", None) => {
                 ok = false;
                 writeln!(failures, "- `{id}` {}", row["detail"]).unwrap();
@@ -137,7 +148,7 @@ pub(super) fn report(on_cpu: impl Fn(&str) -> bool, results: &[Value], filter: O
             writeln!(failures, "- `{id}` missing fixture").unwrap();
         }
     }
-    md.push_str("\n### Known failures on WebGPU\n\n");
+    write!(md, "\n### Known failures on WebGPU\n\n{}\n\n", crate::quality::causes(&kinds)).unwrap();
     for (reason, n) in counts {
         writeln!(md, "- {n}: {reason}").unwrap();
     }

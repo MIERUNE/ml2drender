@@ -32,7 +32,7 @@ cargo build --release -p ml2d-cli --features gpu
 node tests/render-tests.ts            # or a part of the test IDs as a filter
 ```
 
-The command line renderer applies the style and the operations of each test and writes its frame. Chrome draws the frames, and the command line renderer compares the pictures with the references and limits of `pnpm test:render`. The report is in `target/test-report/render-webgpu/`. `crates/cli/tests/known-failures-webgpu.json` lists the tests that fail only on WebGPU, with a reason. Other failures make the command fail. Results depend on the GPU, and the list is for Apple GPUs.
+The command line renderer applies the style and the operations of each test and writes its frame. Chrome draws the frames, and the command line renderer compares the pictures with the references and limits of `pnpm test:render`. The report is in `target/test-report/render-webgpu/`. `crates/cli/tests/known-failures-webgpu.json` lists the tests that fail only on WebGPU, with a reason and a [kind](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/render-quality.md). Other failures make the command fail. Results depend on the GPU, and the list is for Apple GPUs.
 
 ### Berlin building pan benchmark
 
