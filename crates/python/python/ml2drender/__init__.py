@@ -20,6 +20,7 @@ from ._workers import RenderPool as _RenderPool
 
 __all__ = [
     "Attribution",
+    "CompiledStyle",
     "Crs",
     "FeatureState",
     "ImageFormat",
@@ -467,6 +468,36 @@ def _camera_view(camera: tuple[float, float, float, int, int], pixel_ratio: floa
     return View((lng, lat), zoom, width, height, pixel_ratio=pixel_ratio, margin=margin)
 
 
+def _prepare_style_json(style: dict[str, Any], source_filters: Mapping[str, Any] | None) -> str:
+    if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
+        raise TypeError("style must be a dict with a layers list")
+    if source_filters is not None and not isinstance(source_filters, Mapping):
+        raise TypeError("source_filters must be a mapping of filters by source ID")
+    filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
+    return json.dumps(style | filters)
+
+
+class CompiledStyle:
+    """A MapLibre style parsed and compiled once for reuse across renderers and threads.
+
+    Pass a :class:`CompiledStyle` to :class:`MapRenderer` in place of a ``dict`` to skip recompiling the style
+    across renderers, workers, and cache expirations while keeping each renderer's decoded tiles, sprites, and
+    glyphs independent. Safe to share across threads and event loops.
+
+    Raises ``TypeError`` if ``style`` is not a JSON-serializable dict with a ``layers`` list or ``source_filters``
+    is not a mapping, and ``RuntimeError`` if the style or a source filter cannot be compiled.
+    """
+
+    def __init__(
+        self,
+        style: dict[str, Any],
+        *,
+        source_filters: Mapping[str, Any] | None = None,
+    ) -> None:
+        self._native = _native.CompiledStyle(_prepare_style_json(style, source_filters))
+        self._style = copy.deepcopy(style)  # Snapshot for ProjectedRenderer.to_style, without renderer options.
+
+
 class MapRenderer:
     """Render a MapLibre style (the style JSON as a dict) as static 2D RGBA images.
 
@@ -516,7 +547,7 @@ class MapRenderer:
 
     def __init__(
         self,
-        style: dict[str, Any],
+        style: dict[str, Any] | CompiledStyle,
         load_resource: Loader | None = None,
         cache_ttl: float = 300.0,
         *,
@@ -526,8 +557,6 @@ class MapRenderer:
         on_resource_error: OnResourceError | None = None,
         line_breaking: Literal["unicode", "gl-js"] = "unicode",
     ) -> None:
-        if not isinstance(style, dict) or not isinstance(style.get("layers"), list):
-            raise TypeError("style must be a dict with a layers list")
         if cache_ttl != math.inf:
             _nonnegative(cache_ttl, "cache_ttl")
         if cache_tiles not in ("lru", "parent", "none"):
@@ -536,11 +565,16 @@ class MapRenderer:
             raise TypeError("line_breaking must be 'unicode' or 'gl-js'")
         if not _int(max_workers) or max_workers < 0:
             raise ValueError("max_workers must be a non-negative integer")
-        if source_filters is not None and not isinstance(source_filters, Mapping):
-            raise TypeError("source_filters must be a mapping of filters by source ID")
-        filters = {"ml2drender:source-filters": dict(source_filters)} if source_filters else {}
+        if isinstance(style, CompiledStyle):
+            if source_filters is not None:
+                raise TypeError("pass source_filters to CompiledStyle instead of MapRenderer")
+            pool_style: str | _native.CompiledStyle = style._native
+            snapshot = style._style
+        else:
+            pool_style = _prepare_style_json(style, source_filters)
+            snapshot = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
         self._pool = _RenderPool(
-            json.dumps(style | filters),
+            pool_style,
             load_resource,
             cache_ttl,
             cache_tiles,
@@ -548,7 +582,7 @@ class MapRenderer:
             on_resource_error,
             line_breaking == "gl-js",
         )
-        self._style = copy.deepcopy(style)  # Snapshot for to_style, without renderer options.
+        self._style = snapshot
 
     def close(self) -> None:
         """Release cached cores and reject new draws. Pending draws may finish. Safe to repeat."""
