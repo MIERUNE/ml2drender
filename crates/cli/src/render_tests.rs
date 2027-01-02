@@ -596,7 +596,7 @@ fn write_report(out_dir: &Path, w: usize, h: usize, actual: &[u8], expected: &[u
 /// SipHash with fixed keys: stable across runs and builds of the same toolchain.
 fn hash_rgba(rgba: &[u8]) -> String {
     use std::hash::Hasher;
-    #[allow(deprecated)]
+    #[expect(deprecated)]
     let mut h = std::hash::SipHasher::new();
     // Match the slice length prefix of existing 64-bit reports on wasm32, too.
     h.write(&(rgba.len() as u64).to_le_bytes());
@@ -1323,7 +1323,7 @@ mod tests {
     fn rgba_hash_keeps_native_report_ids() {
         use std::hash::{Hash, Hasher};
         let pixels = [8_u8, 10, 25, 255];
-        #[allow(deprecated)]
+        #[expect(deprecated)]
         let mut old = std::hash::SipHasher::new();
         pixels.as_slice().hash(&mut old);
         assert_eq!(hash_rgba(&pixels), format!("{:016x}", old.finish()));

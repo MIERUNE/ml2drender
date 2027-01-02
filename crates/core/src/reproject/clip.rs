@@ -160,9 +160,9 @@ impl Warp {
             // points, holes and rings running back along it cancel out.
             let mut ends: Vec<f64> = rings
                 .iter()
-                .flat_map(|r| r.windows(2))
+                .flat_map(|r| r.array_windows::<2>())
                 .filter(|e| e.iter().all(|&p| top - past(p) < 1e-7))
-                .flat_map(|e| [e[0][0], e[1][0]])
+                .flat_map(|[a, b]| [a[0], b[0]])
                 .collect();
             crate::sort_cold_by(&mut ends, f64::total_cmp);
             let edge = if side == 0 { -top } else { 1.0 + top };
@@ -450,7 +450,7 @@ fn retraces_border(ring: &[[f64; 2]]) -> bool {
 /// the same box share edges along it, where a point can be in either.
 pub(super) fn mvt_order(rings: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
     type Ring = Vec<[f64; 2]>;
-    let area = |r: &[[f64; 2]]| r.windows(2).map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1]).sum::<f64>();
+    let area = |r: &[[f64; 2]]| r.array_windows().map(|[a, b]| a[0] * b[1] - b[0] * a[1]).sum::<f64>();
     let bounds = |r: &[[f64; 2]]| {
         r.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, p| {
             [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
@@ -512,9 +512,8 @@ fn interior_point(ring: &[[f64; 2]]) -> Option<[f64; 2]> {
 
 /// Winding number of a closed ring around `p`.
 fn winding(ring: &[[f64; 2]], p: [f64; 2]) -> i32 {
-    ring.windows(2)
-        .map(|w| {
-            let (a, b) = (w[0], w[1]);
+    ring.array_windows()
+        .map(|[a, b]| {
             let cross = (b[0] - a[0]) * (p[1] - a[1]) - (p[0] - a[0]) * (b[1] - a[1]);
             match (a[1] <= p[1], b[1] <= p[1]) {
                 (true, false) if cross > 0.0 => 1,

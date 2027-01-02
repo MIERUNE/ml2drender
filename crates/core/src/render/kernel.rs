@@ -105,7 +105,7 @@ pub(super) fn quad_line(
 
 type Plane = raster::RowPlane<2>;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn scalar_run(
     t: &mut Target,
     mask: Option<&Mask>,

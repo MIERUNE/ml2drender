@@ -17,7 +17,7 @@
 // is preserved.
 
 // musl's literals, kept as written there.
-#![allow(clippy::excessive_precision)]
+#![expect(clippy::excessive_precision)]
 
 use super::v128::*;
 

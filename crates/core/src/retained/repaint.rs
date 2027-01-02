@@ -7,7 +7,7 @@ use crate::{
 };
 
 impl Renderer {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn paint_regions<'a>(
         &'a self,
         target: &mut render::raster::Target,

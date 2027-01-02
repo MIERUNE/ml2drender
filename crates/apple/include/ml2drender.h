@@ -52,6 +52,9 @@ void ml2d_renderer_trim_tiles(Ml2dRenderer *r, bool keep_parent);
 // set it before each call of the render).
 void ml2d_renderer_set_ticket(Ml2dRenderer *r, uint64_t ticket);
 
+// The render of ticket is over: tiles only it needed may go.
+void ml2d_renderer_end_ticket(Ml2dRenderer *r, uint64_t ticket);
+
 // JSON array of source IDs and attribution HTML for the current view.
 Ml2dBytes ml2d_renderer_attributions(const Ml2dRenderer *r);
 // URLs still needed, newline-separated; empty when ready.

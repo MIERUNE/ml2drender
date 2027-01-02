@@ -161,7 +161,7 @@ impl<'a> FillSampler<'a> {
 
     /// Shade a scanline run `xs` on row `y` with an affine pattern coordinate plane
     /// `v(x, y) = row_v + gx * (x + 0.5 - p0x)`, repeating `count` times for overlapping polygons.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn draw_run(
         &self,
         target: &mut raster::Target,
@@ -514,7 +514,7 @@ impl<'a> SimdFillSampler<'a> {
     /// Shade one exact power-of-two period of a north-up scanline and stamp/blend it across all
     /// full 4px blocks in `x..simd_end`. Returns `None` if every pixel in the period is empty.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_periodic_run(
         &self,
         target: &mut raster::Target,

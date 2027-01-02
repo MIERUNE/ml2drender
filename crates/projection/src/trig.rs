@@ -6,7 +6,7 @@
 //! results are within about 1 ulp of libm's but not always identical.
 
 // fdlibm's literals, kept as written there.
-#![allow(clippy::excessive_precision)]
+#![expect(clippy::excessive_precision)]
 
 // Adapted from fdlibm's k_sin.c, k_cos.c and e_rem_pio2.c (as in musl).
 //

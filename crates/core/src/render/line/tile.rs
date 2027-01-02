@@ -297,7 +297,7 @@ impl<'a> LineTile<'a> {
 
     /// Draw source points from either a raw bucket or a strip tessellated by a peer layer.
     /// Check the entire feature before blending so a fallback never draws a path twice.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn draw_quad_paths(
         &self,
         painter: &PathPainter,
@@ -398,7 +398,7 @@ impl<'a> LineTile<'a> {
     }
 
     /// Draw a thin feature in flat Mercator from its tessellation.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn draw_thin_strip(
         &self,
         painter: &PathPainter,

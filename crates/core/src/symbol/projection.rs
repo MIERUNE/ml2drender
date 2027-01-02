@@ -132,7 +132,6 @@ impl<'a> LineProjector<'a> {
 
     /// Next vertex index in `[start, end)` moving in `direction` whose projected position differs from `from`,
     /// which is at `from_tile` in the tile.
-    #[allow(clippy::too_many_arguments)]
     fn next_distinct_vertex(
         &self,
         index: isize,
@@ -176,7 +175,7 @@ impl<'a> LineProjector<'a> {
         (length > 0.0 && length.is_finite()).then(|| [0, 1].map(|i| from[i] + back[i] / length * far))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn offset_intersection(
         &self,
         index: usize,
@@ -225,7 +224,7 @@ impl<'a> LineProjector<'a> {
     /// Whether the line turns straight back on itself at vertex `index`, walked in `direction`
     /// (tile coordinates are integers, so the test is exact). A line end or a zero-length segment
     /// is no turn.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn doubles_back(
         &self,
         index: usize,
@@ -249,7 +248,7 @@ impl<'a> LineProjector<'a> {
     }
 
     /// `placeGlyphAlongLine`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn place_glyph(
         &self,
         sym: &PlacedSymbol,
@@ -510,7 +509,7 @@ fn sym_anchor(sym: &PlacedSymbol) -> P {
 
 /// The path from the first glyph to the last for collision circles (screen CSS pixels) of `radius`
 /// (in the glyphs' units, 24 per em).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn label_path(
     ctx: &Ctx,
     bucket: &SymbolBucket,

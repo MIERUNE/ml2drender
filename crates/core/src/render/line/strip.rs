@@ -469,6 +469,8 @@ pub(super) struct StripPainter<'a, W> {
     globe: Option<&'a Warp>,
     /// The tile x inside the world, for tiles cut at the antimeridian.
     world_x: Option<[f32; 2]>,
+    /// Whether to measure also what the camera does not show.
+    pub(super) whole: bool,
 }
 
 impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
@@ -490,13 +492,14 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             gradient,
             globe: warp.filter(|w| w.is_globe()),
             world_x: warp.and_then(|w| w.world_range(&tf.tile)).map(|r| r.map(|x| x as f32)),
+            whole: false,
         }
     }
 
     /// Draw a feature. `warped` is set in projected views: a lazy getter for the tile's rotation
     /// grid (only built when a conformal affine cannot replace `line_rotations`), and the
     /// coordinates of the vertices if they are kept.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn draw(
         &self,
         target: &mut Target,
@@ -560,7 +563,8 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         }
         // In Mercator the extruded, translated vertices bound the whole strip.
         // Keep the existing smooth-tile restriction for projected views.
-        if (!ctx.transform.is_projected() || all_near)
+        if !self.whole
+            && (!ctx.transform.is_projected() || all_near)
             && outside_clip_padded(&scratch.screen, self.tile.clip, 1.0 + stroke.blur as f32 as f64)
         {
             return None;
@@ -590,13 +594,13 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         broken.clear();
         if projected && !all_near {
             let to_screen = |q| ctx.transform.world_to_screen((self.to_world)(q));
-            broken.extend(points.windows(2).map(|w| bent(to_screen, w[0].0, w[1].0, w[0].1, w[1].1, BENT_MIN)));
+            broken.extend(points.array_windows().map(|[a, b]| bent(to_screen, a.0, b.0, a.1, b.1, BENT_MIN)));
         }
         Some((has_along, has_dash_shift))
     }
 
     #[cfg(feature = "gpu-prototype")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn project_gpu(
         &self,
         scratch: &mut VertexScratch,
@@ -647,6 +651,42 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             if broken || outside || !t.iter().all(|&i| scratch.screen[i].iter().all(|v| v.is_finite())) {
                 tri.fill(base);
             }
+        }
+        Some(())
+    }
+
+    /// What the distances of `measure` depend on, apart from the line and the scale of the camera. `None` if the
+    /// feature does not show.
+    #[cfg(feature = "gpu-prototype")]
+    pub(super) fn measures(&self, f: &BucketFeature, dash: Option<&Dash>) -> Option<[f32; 2]> {
+        let paint = self.style.paint(Some(f), &self.tile.tf.tile)?;
+        let texture = self.texture(f, paint.width, dash)?;
+        let stroke = Stroke::new(paint.stroke(), self.style.dpr);
+        (stroke.fits_f32() && paint.width > 0.).then_some([texture.scale_x as f32, stroke.offset as f32])
+    }
+
+    /// Write how many repeats each vertex is along the line, for a shader that applies the width and the projection.
+    #[cfg(feature = "gpu-prototype")]
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn measure(
+        &self,
+        scratch: &mut VertexScratch,
+        f: &BucketFeature,
+        dash: Option<&Dash>,
+        b: LineSlice<'_>,
+        rotations: &mut impl FnMut() -> std::rc::Rc<RotationGrid>,
+        vertices: &mut [u32],
+        stride: usize,
+    ) -> Option<()> {
+        let paint = self.style.paint(Some(f), &self.tile.tf.tile)?;
+        let texture = self.texture(f, paint.width, dash)?;
+        let stroke = Stroke::new(paint.stroke(), self.style.dpr);
+        let (along, shift) =
+            self.prepare(scratch, &stroke, b, Some((rotations, None::<std::iter::Empty<P>>)), &texture)?;
+        for (i, row) in vertices.chunks_exact_mut(stride).enumerate() {
+            let x = if along { scratch.along[scratch.point_of[i] as usize] } else { 0. };
+            row[3] = ((x - if shift { scratch.dash_shift[i] } else { 0. }) as f32).to_bits();
+            row[4] = 0;
         }
         Some(())
     }
@@ -792,7 +832,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     }
 
     /// Other projections: project the centre line and extrude it on the screen.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn project_warped(
         &self,
         stroke: &Stroke,
@@ -907,7 +947,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
 
     /// `fill` for a tilted camera: what is behind it or past the horizon is cut off, and what varies along a
     /// triangle does so on the map, not on the screen.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn fill_tilted(
         &self,
         target: &mut Target,
@@ -963,7 +1003,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     }
 
     /// Fragment shader. `texture_x` is the texture coordinate of a vertex along the line.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn fill(
         &self,
         target: &mut Target,

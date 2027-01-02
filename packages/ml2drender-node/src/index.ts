@@ -72,6 +72,8 @@ interface NativeRenderer {
   syncImages(base: number, json: string, data: Uint8Array): number;
   applyLayerEdits(json: string): void;
   setTicket(ticket: number): void;
+  /** The render of `ticket` is over: tiles only it needed may go. */
+  endTicket(ticket: number): void;
   setKeepBuckets(keep: boolean): void;
   setGlJsLineBreaks(enabled: boolean): void;
   /** Drop tiles (all, or all but one overzoom vector parent per source) and layer buckets. */
@@ -135,6 +137,8 @@ interface Core {
   retired: boolean;
   lock: Promise<unknown>;
   readonly tickets: Set<number>;
+  /** Tickets of finished renders that `native` has not been told about. */
+  ended: number[];
   readonly pending: Map<string, PendingFetch>;
 }
 
@@ -326,7 +330,6 @@ class NativeBackend implements Backend {
     ticket: number,
   ): void {
     const { native } = core;
-    native.setTicket(ticket);
     if ('projjson' in view) native.setProjectedView(view);
     else native.setView(view);
     if (state !== undefined) {
@@ -341,6 +344,8 @@ class NativeBackend implements Backend {
       });
     }
     native.setExportSource(source);
+    // Last, as changing the view advances the core's ticket.
+    native.setTicket(ticket);
   }
 
   #fetch(core: Core, url: string, ticket: number, downloads?: RenderDownloads): Promise<void> {
@@ -415,6 +420,7 @@ class NativeBackend implements Backend {
           if (signal?.aborted || this.#disposed) return { kind: 'cancelled' as const };
           let oldest = ticket;
           for (const t of core.tickets) if (t < oldest) oldest = t;
+          for (const t of core.ended.splice(0)) core.native.endTicket(t);
           return { kind: 'done' as const, bytes: await finish(core.native, oldest) };
         });
         throwIfAborted(signal);
@@ -440,6 +446,8 @@ class NativeBackend implements Backend {
       releaseHeld();
       downloads?.close();
       core.tickets.delete(ticket);
+      // Another render may be using the addon now, so the next one to draw passes it on.
+      if (core.tickets.size > 0) core.ended.push(ticket);
       core.inFlight--;
       if (core.inFlight === 0) {
         const cleanup = core.lock.then(() => {
@@ -477,6 +485,7 @@ class NativeBackend implements Backend {
       retired: this.#ttlMs === 0,
       lock: Promise.resolve(),
       tickets: new Set(),
+      ended: [],
       pending: new Map(),
     };
   }

@@ -2242,9 +2242,9 @@ fn domes_are_cut_into_strips_within_each_face() {
             for &t in &cuts {
                 assert_ne!(at(t - 1e-7), at(t + 1e-7), "{shape:?}: no bend at {t} of wall {i}");
             }
-            for ends in [0.].into_iter().chain(cuts).chain([1.]).collect::<Vec<_>>().windows(2) {
-                if ends[1] - ends[0] > 1e-6 {
-                    assert_eq!(at(ends[0] + 3e-7), at(ends[1] - 3e-7), "{shape:?}: a missing bend of wall {i}");
+            for &[start, end] in [0.].into_iter().chain(cuts).chain([1.]).collect::<Vec<_>>().array_windows() {
+                if end - start > 1e-6 {
+                    assert_eq!(at(start + 3e-7), at(end - 3e-7), "{shape:?}: a missing bend of wall {i}");
                 }
             }
         }

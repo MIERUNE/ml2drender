@@ -5,7 +5,7 @@ use crate::query::{Bounds, Point};
 impl LineBucket {
     // Index each source path once before any thin-line drawing or fallback.
     // Tessellation can insert extra vertices at sharp corners and round joins.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn capture(
         &self,
         index: &mut crate::FeatureIndex,

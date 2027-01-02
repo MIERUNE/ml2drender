@@ -42,7 +42,7 @@ impl Renderer {
     }
 
     /// Point the renderer at a Web Mercator camera (`ml2drender::View`), keeping the resources it has.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn set_view(
         &mut self,
         lng: f64,
@@ -61,7 +61,7 @@ impl Renderer {
 
     /// Point the renderer at a box of the CRS `projjson` (PROJJSON text) turned around its center by
     /// `bearing` (`ml2drender::reproject::ProjectedView`), keeping the resources it has.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn set_projected_view(
         &mut self,
         projjson: String,
@@ -114,6 +114,11 @@ impl Renderer {
     /// from now on are kept for render `ticket`.
     fn set_ticket(&mut self, ticket: u64) {
         self.core().set_ticket(ticket);
+    }
+
+    /// The render of `ticket` is over (see `ml2drender::Renderer::end_ticket`).
+    fn end_ticket(&mut self, ticket: u64) {
+        self.core().end_ticket(ticket);
     }
 
     fn attributions(&mut self) -> Vec<(&str, &str)> {

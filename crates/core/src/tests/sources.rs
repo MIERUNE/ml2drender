@@ -649,6 +649,49 @@ fn overlapping_renders_keep_each_others_tiles() {
 }
 
 #[test]
+fn a_stalled_render_keeps_only_its_own_tiles() {
+    // Render 1 waits for one of its tiles while renders 2.. finish. Tile 3/0/0 is also in render 2's
+    // view, whose request delivers it.
+    let style = r#"{"version":8,"sources":{"v":{"type":"vector","tiles":["t/{z}/{x}/{y}"]}},"layers":[{"id":"f","type":"fill","source":"v","source-layer":"l"}]}"#;
+    let urls = |r: &Renderer| r.needs().into_iter().map(|n| n.url.to_string()).collect::<Vec<_>>();
+    let wide = View { width: 1024, ..View::tile(3, 0, 0, 512) };
+    let mut r = Renderer::new(style, wide).unwrap();
+    r.set_ticket(1);
+    let waiting = urls(&r);
+    assert!(waiting.len() > 1 && waiting.contains(&"t/3/0/0".to_string()), "{waiting:?}");
+    for ticket in 2..40 {
+        let i = ticket as u32 - 2;
+        r.set_view(View::tile(3, i % 8, i / 8, 512));
+        r.set_ticket(ticket);
+        for url in urls(&r) {
+            r.provide(&url, None);
+        }
+        r.render_retaining(1).unwrap();
+        r.end_ticket(ticket);
+        // A late delivery for a render that is over does not bring its protection back.
+        r.set_ticket(ticket);
+    }
+    let kept = r.sources["v"].tiles().unwrap();
+    assert!(kept.len() <= MAX_CACHED_TILES + waiting.len() + 1, "{}", kept.len());
+    r.set_view(wide);
+    r.set_ticket(1);
+    assert!(!urls(&r).contains(&"t/3/0/0".to_string()), "a tile of the stalled render was dropped");
+    for url in urls(&r) {
+        r.provide(&url, None);
+    }
+    r.render_retaining(1).unwrap();
+    r.end_ticket(1);
+    r.set_view(View::tile(3, 7, 7, 512));
+    r.set_ticket(40);
+    for url in urls(&r) {
+        r.provide(&url, None);
+    }
+    r.render_retaining(40).unwrap();
+    assert!(r.sources["v"].tiles().unwrap().len() <= MAX_CACHED_TILES);
+    assert!(r.ended_tickets.is_empty());
+}
+
+#[test]
 fn compiled_style_keeps_requests_and_export_selection_independent() {
     let json = r#"{"version":8,"sources":{"v":{"type":"vector","url":"/v"}},
             "layers":[{"id":"a","type":"line","source":"v","source-layer":"roads"}]}"#;

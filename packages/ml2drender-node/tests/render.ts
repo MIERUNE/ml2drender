@@ -317,6 +317,34 @@ try {
   Object.assign(addon.Renderer.prototype, { setView, setStyle, applyLayerEdits, dispose });
 }
 
+// A draw waiting for one tile keeps the tiles it has, including one shared with a draw that
+// finished since, but not those of every later draw.
+{
+  let resume!: (bytes: null) => void;
+  const stalled = new Promise<null>(resolve => { resume = resolve; });
+  const loads = new Map<string, number>();
+  const map = await MapRenderer.init({
+    version: 8, sources: { v: { type: 'vector', tiles: ['{z}/{x}/{y}'] } },
+    layers: [{ id: 'f', type: 'fill', source: 'v', 'source-layer': 'a' }],
+  }, {
+    cache: { ttlMs: Infinity },
+    loadResource: async url => {
+      loads.set(url, (loads.get(url) ?? 0) + 1);
+      return url === '3/1/3' ? stalled : null;
+    },
+  });
+  const tile = (x: number, y: number) => map.renderTile({ z: 3, x, y, tileSize: 512 });
+  const slow = map.renderView({ center: [-135, 21.9], zoom: 3, width: 500, height: 300 });
+  await tile(0, 3);
+  for (let i = 0; i < 24; i++) await tile(2 + i % 6, Math.floor(i / 6));
+  await tile(2, 0);
+  assert.equal(loads.get('3/2/0'), 2, 'the tiles of finished draws are evicted while one waits');
+  resume(null);
+  await slow;
+  assert.equal(loads.get('3/0/3'), 1, 'the waiting draw kept its own tile');
+  map.dispose();
+}
+
 // Overlapping renders on one renderer fetch concurrently, deduplicate shared URLs, isolate aborts,
 // and keep per-render state independent.
 {

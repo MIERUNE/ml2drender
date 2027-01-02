@@ -78,7 +78,7 @@ fn blend_nearest_pixel(dst: &mut [u8; 4], p: [u8; 4], full_opacity: bool, total_
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_nearest(
     target: &mut Target,
     level: &Level,
@@ -178,7 +178,7 @@ fn draw_nearest(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_linear(
     target: &mut Target,
     level: &Level,

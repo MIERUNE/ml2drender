@@ -347,6 +347,17 @@ pub(crate) trait Shapes {
             }
         }
     }
+    /// Whether the shader can put vertices in tile units where a projected camera has them.
+    fn bends(_layer: &Layer) -> bool {
+        false
+    }
+    /// Whether vertices for a projected camera come from `measured`.
+    const MEASURES: bool = false;
+    /// Vertices that depend on the scale of a projected camera, and a number that differs if they do. `known` is that
+    /// of the vertices that the consumer holds, which need not be made again.
+    fn measured(&self, _: &Layer, _: &Ctx, _: &TileFeatures, _known: Option<u64>) -> (u64, Option<Mesh>) {
+        unreachable!("only with MEASURES")
+    }
     fn slots(&self) -> usize;
     /// Estimated vertex and index counts before clipping or subdivision.
     fn mesh_size(&self) -> [usize; 2];
@@ -609,6 +620,8 @@ pub(crate) struct TileShapes {
     /// Tile units to output pixels: turn `p` by the angle with this cosine and sine, then `p * xy + zw`.
     pub(crate) turn: [f64; 2],
     pub(crate) to_screen: [f64; 4],
+    /// Whether the vertices are output pixels of a projected camera.
+    pub(crate) projected: bool,
     pub(crate) revision: Revision,
     pub(crate) geometry: Geometry,
     pub(crate) channels: Vec<(PaintInputs, Shades, bool)>,
@@ -1088,6 +1101,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         .collect();
     let mut scratch = S::Scratch::default();
     let mut out = Vec::new();
+    let bends = S::bends(layer) && ctx.transform.warp().is_some_and(|warp| warp.shows_plain_tiles());
     for tf in tiles {
         let grid = ctx.globe.map_or(Grid { cells: 1, ..Grid::default() }, |globe| globe.grid(&tf.tile));
         S::set_grid(&mut scratch, grid);
@@ -1105,8 +1119,11 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             (clip, ctx.globe.is_some())
         };
         let Some(shapes) = bucket(tf) else { continue };
-        let projected = ctx.transform.is_projected();
-        let editable = !projected && shared.editable.get();
+        let shift = ctx.translate(layer, S::LAYER, &tf.tile);
+        let bend = (bends && shift == [0.; 2]).then(|| ctx.bend(&tf.tile, S::LAYER == "line")).flatten();
+        let projected = ctx.transform.is_projected() && bend.is_none();
+        let measures = bend.is_some() && S::MEASURES;
+        let editable = !projected && !measures && shared.editable.get();
         let held = held(tf.tile).filter(|h| !projected && !h.projected && h.layout.editable() == editable);
         let source = shapes;
         let shapes = &*source;
@@ -1123,16 +1140,30 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
                 continue;
             }
             out.mesh.contiguous(shapes.slots(), stride)
+        } else if measures {
+            let same = known.held.filter(|_| known.changed.as_ref().is_some_and(Vec::is_empty));
+            let key = same.and_then(|held| held.hashes.first().copied());
+            let (key, mesh) = shapes.measured(layer, ctx, tf, key);
+            match (mesh, same) {
+                (Some(mesh), _) => match mesh.contiguous(shapes.slots(), stride) {
+                    Geometry::All(mesh, _, layout) => Geometry::All(mesh, vec![key], layout),
+                    slots => slots,
+                },
+                (None, held) => Geometry::Slots(Vec::new(), held.expect("the key of a held tile").layout.clone()),
+            }
         } else {
             known.geometry(shapes, &mut scratch, editable)
         };
         let (shades, hits) = known.paint(shapes, &mut painters, &tf.tile, env_of)?;
-        let shift = ctx.translate(layer, S::LAYER, &tf.tile);
-        let (turn, to_screen) = if projected { ([1., 0.], [1., 1., 0., 0.]) } else { placement(ctx, &tf.tile, shift) };
+        let (turn, to_screen) =
+            if projected || bend.is_some() { ([1., 0.], [1., 1., 0., 0.]) } else { placement(ctx, &tf.tile, shift) };
         out.push(TileShapes {
             kind: S::KIND,
             grid,
-            globe: ctx.globe.map(|globe| globe.numbers(&tf.tile, shift)),
+            globe: match &bend {
+                Some(bend) => Some(bend.numbers()),
+                None => ctx.globe.map(|globe| globe.numbers(&tf.tile, shift)),
+            },
             stride,
             indexed: S::INDEXED,
             tile: tf.tile,
@@ -1140,6 +1171,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             owned,
             turn,
             to_screen,
+            projected,
             revision: shapes.log().now(),
             geometry,
             channels: shades,

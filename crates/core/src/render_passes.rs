@@ -56,7 +56,7 @@ impl LastPlacement {
 impl Renderer {
     /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
     /// source is one of these, even if nothing was visible.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn draw_projected_raster(
         &self,
         target: &mut render::raster::Target,

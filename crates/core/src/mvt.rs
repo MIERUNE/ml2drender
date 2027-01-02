@@ -522,8 +522,8 @@ impl Geometry {
                         out.push(scratch.clone());
                     }
                 } else {
-                    for w in paths.offsets.windows(2) {
-                        out.push(scratch[w[0] as usize..w[1] as usize].to_vec());
+                    for &[start, end] in paths.offsets.array_windows() {
+                        out.push(scratch[start as usize..end as usize].to_vec());
                     }
                 }
                 Some(out)
@@ -554,8 +554,8 @@ impl Geometry {
                     return None;
                 }
                 let mut out = Vec::with_capacity(scratch_offsets.len().saturating_sub(1));
-                for w in scratch_offsets.windows(2) {
-                    out.push(scratch_pts[w[0] as usize..w[1] as usize].to_vec());
+                for &[start, end] in scratch_offsets.array_windows() {
+                    out.push(scratch_pts[start as usize..end as usize].to_vec());
                 }
                 Some(out)
             }
@@ -995,8 +995,7 @@ fn clip_path(
         let t = (v - p[axis]) / (q[axis] - p[axis]);
         if axis == 0 { [v, p[1] + (q[1] - p[1]) * t] } else { [p[0] + (q[0] - p[0]) * t, v] }
     };
-    for w in line.windows(2) {
-        let (p1, p2) = (w[0], w[1]);
+    for &[p1, p2] in line.array_windows() {
         let (a, b) = (p1[axis], p2[axis]);
         let mut exited = false;
         if a < start {
@@ -1216,7 +1215,7 @@ fn encode_geometry(out: &mut Vec<u8>, geom: &Geometry, ty: GeomType) {
     let polygon = ty == GeomType::Polygon;
     for ring in geom.iter() {
         let Some(&first) = ring.first() else { continue };
-        let mut steps = ring.windows(2).filter_map(|w| (w[0] != w[1]).then_some(w[1]));
+        let mut steps = ring.array_windows().filter_map(|&[a, b]| (a != b).then_some(b));
         // ClosePath supplies the final step even if the closing point was repeated.
         if polygon && ring.last() == Some(&first) {
             steps.next_back();
@@ -1517,9 +1516,9 @@ mod tests {
         let decoded = decode(&encode(std::slice::from_ref(&layer)), |_| true).unwrap();
         let output = &decoded[0].features;
         assert_eq!(output.len(), 3);
-        assert!(matches!(output[1].geometry, Geometry::Point([-65, 128])));
+        std::assert_matches!(output[1].geometry, Geometry::Point([-65, 128]));
         for i in [0, 2] {
-            assert!(matches!(&output[i].geometry, Geometry::Packed(packed) if packed.cached().is_none()));
+            std::assert_matches!(&output[i].geometry, Geometry::Packed(packed) if packed.cached().is_none());
         }
         let Geometry::Packed(first) = &output[0].geometry else { unreachable!() };
         let Geometry::Packed(last) = &output[2].geometry else { unreachable!() };
@@ -1532,7 +1531,7 @@ mod tests {
         let parent = crate::tile::TileId { z: 0, x: 0, y: 0 };
         let child = crate::tile::TileId { z: 1, x: 0, y: 0 };
         let sliced = slice_layer(&decoded[0], parent, child, Some(1.0));
-        assert!(matches!(sliced.features[1].geometry, Geometry::Point([-260, 512])));
+        std::assert_matches!(sliced.features[1].geometry, Geometry::Point([-260, 512]));
         for (expected, actual) in layer.features.iter().zip(output) {
             assert!(expected.geometry.iter().eq(actual.geometry.iter()));
         }
@@ -1558,11 +1557,11 @@ mod tests {
         for (f, expected) in decoded[0].features.iter().zip(ids) {
             let id = f.id.as_ref().unwrap();
             assert_eq!(id.wire_id(), Some(expected));
-            assert!(matches!(id.to_value(), Value::Number(n) if n == expected as f64));
+            std::assert_matches!(id.to_value(), Value::Number(n) if n == expected as f64);
         }
         assert_eq!(decoded[0].features.len(), ids.len());
         let text = FeatureId::from(Value::from("007"));
-        assert!(matches!(text.to_value(), Value::String(s) if &*s == "007"));
+        std::assert_matches!(text.to_value(), Value::String(s) if &*s == "007");
         assert_eq!(text.wire_id(), None);
         for x in [-1., 0.5, f64::NAN, f64::INFINITY, u64::MAX as f64] {
             assert_eq!(FeatureId::Number(x).wire_id(), None);
@@ -1645,11 +1644,11 @@ mod tests {
         assert_eq!(l.features[1].geometry.to_vec(), vec![vec![[0, 0], [10, 10]]]);
         assert_eq!(l.features[2].geometry.to_vec(), vec![vec![[0, 0], [10, 0], [10, 10], [0, 0]]]);
         let p = &l.features[2].properties;
-        assert!(matches!(p.get("name").map(|v| v.to_value()), Some(Value::String(s)) if &*s == "a"));
-        assert!(matches!(p.get("n").map(|v| v.to_value()), Some(Value::Number(-3.0))));
-        assert!(matches!(p.get("f").map(|v| v.to_value()), Some(Value::Number(1.5))));
+        std::assert_matches!(p.get("name").map(|v| v.to_value()), Some(Value::String(s)) if &*s == "a");
+        std::assert_matches!(p.get("n").map(|v| v.to_value()), Some(Value::Number(-3.0)));
+        std::assert_matches!(p.get("f").map(|v| v.to_value()), Some(Value::Number(1.5)));
         assert!(p.get("skip").is_none());
-        assert!(matches!(l.features[0].id, Some(FeatureId::Mvt(7))));
+        std::assert_matches!(l.features[0].id, Some(FeatureId::Mvt(7)));
     }
 
     #[test]
@@ -1689,12 +1688,12 @@ mod tests {
         assert!(line.any_point_in([100, 200, 900, 600]));
         assert!(!line.any_point_in([200, 300, 400, 500]));
         assert!(line.any_point_in([450, 550, 550, 650]));
-        assert!(matches!(line, Geometry::Packed(p) if p.cached().is_none() && p.cached_bounds().is_some()));
+        std::assert_matches!(line, Geometry::Packed(p) if p.cached().is_none() && p.cached_bounds().is_some());
 
         assert!(poly.any_point_in([0, 0, 50, 50]));
         assert!(!poly.any_point_in([15, 15, 35, 35]));
         assert_eq!(poly.bounds(), Some(([10, 10], [40, 40])));
-        assert!(matches!(poly, Geometry::Packed(p) if p.cached().is_none() && p.cached_bounds().is_some()));
+        std::assert_matches!(poly, Geometry::Packed(p) if p.cached().is_none() && p.cached_bounds().is_some());
 
         // `HostShape::store()` keeps `Point` and `Packed` without eager decoding.
         let canonical = crate::expression::CanonicalTileId { z: 1, x: 0, y: 0 };
@@ -1702,8 +1701,8 @@ mod tests {
             crate::render::HostShape { geometry: line, ty: GeomType::LineString, scale: 2.0, tile: canonical }.store();
         let stored_pt =
             crate::render::HostShape { geometry: pt, ty: GeomType::Point, scale: 2.0, tile: canonical }.store();
-        assert!(matches!(stored_line.geometry, Geometry::Packed(ref p) if p.cached().is_none()));
-        assert!(matches!(stored_pt.geometry, Geometry::Point([700, 800])));
+        std::assert_matches!(stored_line.geometry, Geometry::Packed(ref p) if p.cached().is_none());
+        std::assert_matches!(stored_pt.geometry, Geometry::Point([700, 800]));
     }
 
     #[test]
@@ -1772,7 +1771,7 @@ mod tests {
         };
         let decoded_pts = decode(&encode(&[pts_only]), |_| true).unwrap();
         assert_eq!(decoded_pts[0].features.len(), 2);
-        assert!(matches!(decoded_pts[0].features[0].geometry, Geometry::Point([12, 34])));
-        assert!(matches!(decoded_pts[0].features[1].geometry, Geometry::Point([56, 78])));
+        std::assert_matches!(decoded_pts[0].features[0].geometry, Geometry::Point([12, 34]));
+        std::assert_matches!(decoded_pts[0].features[1].geometry, Geometry::Point([56, 78]));
     }
 }

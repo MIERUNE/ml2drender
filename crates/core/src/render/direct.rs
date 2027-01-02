@@ -43,7 +43,7 @@ fn smaller(a: [f64; 2], b: [f64; 2]) -> [f64; 2] {
 }
 
 /// One-sided minimum-length finite differences `(dm/dx, dm/dy)` around `curr[col]`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn finite_diff_xy(
     row: usize,

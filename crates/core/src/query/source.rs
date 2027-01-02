@@ -134,20 +134,17 @@ fn parse_optional_usize(q: &J, field: &str, default: Option<usize>) -> Result<Op
     match q.get(field) {
         None => Ok(default),
         Some(J::Null) => Ok(None),
-        Some(v) => {
-            if let Some(n) = v.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                return Ok(Some(n));
-            }
+        Some(v) if let Some(n) = v.as_u64().and_then(|n| usize::try_from(n).ok()) => Ok(Some(n)),
+        Some(v)
             if let Some(f) = v.as_f64()
                 && f.is_finite()
                 && f >= 0.0
                 && f.fract() == 0.0
-                && f <= usize::MAX as f64
-            {
-                return Ok(Some(f as usize));
-            }
-            Err(Error::Style(format!("expected non-negative integer {field}")))
+                && f <= usize::MAX as f64 =>
+        {
+            Ok(Some(f as usize))
         }
+        Some(_) => Err(Error::Style(format!("expected non-negative integer {field}"))),
     }
 }
 

@@ -547,6 +547,7 @@ public actor MapRenderer {
         slot.tickets.append(ticket)
         defer {
             slot.tickets.removeAll { $0 == ticket }
+            slot.core.endTicket(ticket)
             release(slot)
         }
         let core = slot.core

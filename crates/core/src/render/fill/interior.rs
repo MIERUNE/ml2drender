@@ -123,7 +123,6 @@ impl FillPainter<'_, '_> {
 
     /// Fill a non-SDF pattern boundary row by row over the whole polygon using the tile's affine
     /// pattern plane, avoiding triangulation on convex polygons and using 4-wide SIMD on Wasm.
-    #[allow(clippy::too_many_arguments)]
     fn scan_pattern<F: Fn([f64; 2]) -> [f64; 2]>(
         &mut self,
         scan: &mut raster::Scan,
@@ -213,7 +212,7 @@ impl FillPainter<'_, '_> {
 /// Draw the interior of polygon `i`. `projected` collects the screen positions of the rings for the
 /// outline, which visits the same rings in fill order. Edge polygons are retriangulated on screen
 /// and cannot share those vertices.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
     painter: &mut FillPainter,
     ctx: &Ctx,
@@ -406,7 +405,7 @@ pub(super) fn draw_polygon<F: Fn([f64; 2]) -> [f64; 2]>(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn fill_opaque_run(
     target: &mut Target,
     covered: &mut raster::BitSet,
@@ -449,7 +448,7 @@ fn fill_opaque_run(
 }
 
 /// Draw an interior triangle by triangle.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn draw_triangles<F: Fn([f64; 2]) -> [f64; 2]>(
     is_projected: bool,
     patterned: bool,

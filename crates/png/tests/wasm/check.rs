@@ -8,8 +8,8 @@ pub extern "C" fn dimensions() {
     let mut bytes = png::encode_rgba8(&[0; 4], 1, 1).unwrap();
     bytes[16..24].copy_from_slice(&[0, 1, 0, 0, 0, 1, 0, 0]);
     bytes[29..33].copy_from_slice(&0x6c8430e3u32.to_be_bytes());
-    assert!(matches!(png::decode_rgba8(&bytes, usize::MAX), Err(png::Error::TooLarge)));
-    assert!(matches!(png::encode_rgba8(&[], 65536, 65536), Err(png::Error::Dimensions)));
+    std::assert_matches!(png::decode_rgba8(&bytes, usize::MAX), Err(png::Error::TooLarge));
+    std::assert_matches!(png::encode_rgba8(&[], 65536, 65536), Err(png::Error::Dimensions));
 }
 
 #[unsafe(no_mangle)]
@@ -20,7 +20,7 @@ pub extern "C" fn decode() {
     let png = png::encode_rgba8(&rgba[..4 << 20], 1024, 1024).unwrap();
     // Two 4 MiB pixel buffers plus the stack cannot fit. The same
     // image must decode successfully after releasing the original.
-    assert!(matches!(png::decode_rgba8(&png, 1 << 20), Err(png::Error::TooLarge)));
+    std::assert_matches!(png::decode_rgba8(&png, 1 << 20), Err(png::Error::TooLarge));
     drop(rgba);
     let image = png::decode_rgba8(&png, 1 << 20).unwrap();
     assert_eq!(image.rgba.len(), 4 << 20);
@@ -36,6 +36,6 @@ pub extern "C" fn encode() {
         x = x.wrapping_mul(1664525).wrapping_add(1013904223);
         *v = (x >> 24) as u8;
     }
-    assert!(matches!(png::encode_rgba8(&rgba, 1024, 1024), Err(png::Error::TooLarge)));
+    std::assert_matches!(png::encode_rgba8(&rgba, 1024, 1024), Err(png::Error::TooLarge));
     assert!(png::encode_rgba8(&rgba[..4], 1, 1).is_ok());
 }

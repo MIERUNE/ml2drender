@@ -596,6 +596,38 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(urls.count, Set(urls).count)
     }
 
+    func testStalledRenderKeepsOnlyItsOwnTiles() async throws {
+        // Including one shared with a render that finished since, but not those of every later render.
+        actor Loads {
+            var counts: [String: Int] = [:]
+            var stalled: CheckedContinuation<Void, Never>?
+            func arrive(_ url: String) async {
+                counts[url, default: 0] += 1
+                if url == "test://3/1/3" { await withCheckedContinuation { stalled = $0 } }
+            }
+            func open() { stalled?.resume() }
+        }
+        let loads = Loads()
+        var object = styleObject
+        object["sources"] = ["points": ["type": "vector", "tiles": ["test://{z}/{x}/{y}"]]]
+        var layer = pointsLayer
+        layer["source-layer"] = "points"
+        object["layers"] = [layer]
+        let renderer = try MapRenderer(style: json(object), loadResource: { await loads.arrive($0); return nil })
+        async let slow = renderer.renderView(
+            View(center: LngLat(-135, 21.9), zoom: 3, width: 500, height: 300))
+        while await loads.stalled == nil { try await Task.sleep(nanoseconds: 1_000_000) }
+        for (x, y) in [(0, 3)] + (0..<24).map({ (2 + $0 % 6, $0 / 6) }) + [(2, 0)] {
+            _ = try await renderer.renderTile(Tile(z: 3, x: x, y: y, tileSize: 512))
+        }
+        let evicted = await loads.counts["test://3/2/0"]
+        XCTAssertEqual(evicted, 2)
+        await loads.open()
+        _ = try await slow
+        let kept = await loads.counts["test://3/0/3"]
+        XCTAssertEqual(kept, 1)
+    }
+
     func testFailureCancelsOtherLoads() async throws {
         struct Offline: Error {}
         actor Flags {

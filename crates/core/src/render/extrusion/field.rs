@@ -225,7 +225,7 @@ fn rows(polygon: &[Point], left: f64, right: f64) -> Option<[f64; 2]> {
 }
 
 /// The field for the convex shape `area` in output pixels, which can depend on the greatest height, and the way to it. A `partial` frame keeps the strips beside it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn field(
     layer: &Layer,
     ctx: &Ctx,
@@ -510,7 +510,7 @@ impl Shapes {
 }
 
 /// The rows `y0..y1` of a strip under the shapes of `indices`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build(
     Shapes { shapes, faces, .. }: &Shapes,
     indices: &[usize],

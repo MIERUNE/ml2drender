@@ -5,7 +5,7 @@ use super::*;
 /// Sample tiled raster textures on a pure-globe view (`z < 3`) by projecting GL JS's 128-cell
 /// world mesh, rasterizing in 32-row horizontal bands with exact linear span clipping, and
 /// streaming directly to the mipmap sampler without allocating a full-screen coordinate table.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn draw_globe_mesh_tiled<'a>(
     dst: &mut Target,
     mesh: crate::reproject::GlobeScreenMesh,

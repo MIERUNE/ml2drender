@@ -670,7 +670,7 @@ fn is_ascii_ws(b: u8) -> bool {
     b == b' ' || (b'\t'..=b'\r').contains(&b)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn single_line_direct<'a>(
     raw: &str,
     glyphs: &'a Glyphs,
@@ -817,18 +817,18 @@ fn unspaced(c: char) -> bool {
 }
 
 fn has_unspaced_run(chars: &[char]) -> bool {
-    chars.windows(2).any(|w| unspaced(w[0]) && unspaced(w[1]))
+    chars.array_windows().any(|&[a, b]| unspaced(a) && unspaced(b))
 }
 
 /// Indices of `chars` where `breaker` starts a word of `text` inside a script without spaces.
 /// `offsets` are the places of `chars` in `text`.
 fn word_starts(breaker: WordBreaker, text: &str, chars: &[char], offsets: impl Iterator<Item = usize>) -> Vec<usize> {
     let starts = breaker(text);
-    let pairs = chars.windows(2).zip(offsets.skip(1)).enumerate();
+    let pairs = chars.array_windows().zip(offsets.skip(1)).enumerate();
     pairs
-        .filter(|(_, (w, offset))| {
-            unspaced(w[0])
-                && unspaced(w[1])
+        .filter(|(_, ([before, after], offset))| {
+            unspaced(*before)
+                && unspaced(*after)
                 && starts.binary_search(offset).is_ok()
                 && text.split_at_checked(*offset).is_some_and(|(a, b)| !unicode::splits_syllable(a, b))
         })
@@ -864,7 +864,7 @@ fn faces_for<'a>(
 }
 
 /// `shapeText`. `None` when nothing could be placed (no glyphs available).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn shape_text<'a>(
     text: impl Into<TextInput<'a>>,
     glyphs: &Glyphs,
@@ -1223,7 +1223,7 @@ pub fn shape_cells<'a>(
     Some((shaping, out))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn shape_lines(
     shaping: &mut Shaping,
     ctx: &mut Ctx,
