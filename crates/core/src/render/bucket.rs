@@ -41,6 +41,17 @@ impl Ctx<'_> {
         }
         GeometrySelection::Prepared { features: self.bucket_features(layer, tf, sort), per_feature }
     }
+
+    /// Only the features of `subset`, which is in the order of the source. Each keeps its own record.
+    pub(super) fn subset_selection(
+        &self,
+        layer: &Layer,
+        tf: &TileFeatures,
+        subset: &[(RenderTile, usize)],
+    ) -> GeometrySelection<'_> {
+        let features = subset.iter().filter_map(|&(_, i)| self.prepare_bucket_feature(layer, tf, i)).collect();
+        GeometrySelection::Prepared { features, per_feature: true }
+    }
 }
 
 impl GeometrySelection<'_> {
@@ -136,7 +147,7 @@ pub(super) struct TilePathLoader<P> {
     ortho: Option<OrthoChords>,
     /// The cells at which lines on a GPU's globe are cut.
     #[cfg(feature = "gpu-prototype")]
-    cell: Option<f64>,
+    grid: Option<super::globe::Grid>,
     /// The cells at which a CPU's globe cuts them.
     #[cfg(feature = "gpu-prototype")]
     piece: f64,
@@ -201,12 +212,11 @@ impl BucketPaths {
             flat_ok,
             ortho,
             #[cfg(feature = "gpu-prototype")]
-            cell: ctx
+            grid: ctx
                 .globe
                 .filter(|_| granularity == Granularity::Line)
                 .map(|globe| globe.grid(&tf.tile))
-                .filter(|grid| grid.cells > 1)
-                .map(|grid| grid.cell()),
+                .filter(|grid| grid.cells > 1),
             #[cfg(feature = "gpu-prototype")]
             piece: granularity.cell(tf.tile.canonical.z),
         }
@@ -238,7 +248,7 @@ impl BucketPaths {
                 && (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[1])
         };
         let cut = cfg_select! {
-            feature = "gpu-prototype" => loader.cell.is_some(),
+            feature = "gpu-prototype" => loader.grid.is_some(),
             _ => false,
         };
         if rounding.is_none()
@@ -277,7 +287,7 @@ impl BucketPaths {
         for line in geometry.iter() {
             let scaled = line.iter().map(|p| scale_point(p, scale));
             #[cfg(feature = "gpu-prototype")]
-            if let Some(cell) = loader.cell {
+            if let Some(grid) = loader.grid {
                 let mut last = None;
                 let mut lead = 0.;
                 for p in scaled {
@@ -285,7 +295,7 @@ impl BucketPaths {
                         let mut start = last;
                         super::densify::grid_crossings(last, p, loader.piece, 1., |q| start = q);
                         lead = (p[0] - start[0]).hypot(p[1] - start[1]);
-                        super::globe::cut_segment(last, p, cell, &mut self.points);
+                        super::globe::cut_line(last, p, grid, &mut self.points);
                     }
                     self.points.push(p);
                 }

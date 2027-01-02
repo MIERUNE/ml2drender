@@ -470,9 +470,7 @@ function softwareFrame(backend: ImageEncoder, input: CoreView, drawn: CoreView, 
 
 /** What WebGPU would draw differently from the CPU, or with other coordinates than `project`. */
 function cpuOnly(style: StyleSpecification): string | undefined {
-  const { projection, terrain } = style;
-  if (projection && projection.type !== 'mercator') return 'WebGPU draws flat maps only';
-  if (terrain) return 'WebGPU draws maps without terrain only';
+  if (style.terrain) return 'WebGPU draws maps without terrain only';
 }
 
 const cameras = new WeakMap<DisplayFrame, CameraState>();

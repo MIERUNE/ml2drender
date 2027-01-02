@@ -75,6 +75,25 @@ The other edits of 2,000 parcels took 0.8–2.4 ms in both versions. Differences
 
 Some frames still take longer. When 100 of 50,000 parcels moved, the 95th percentile fell from 47.4–48.2 to 19.5–23.9 ms, and for 1,000 from 72.6–81.8 to 31.7–32.4 ms. A parcel that enters a tile between others makes that tile again, because features are drawn in source order.
 
+## Globes
+
+Sessions drew globes on the CPU until the camera of the WebGPU frame, `project` and the hits agreed. They now use the GPU, also in the transition to a flat map. The scene has parcels with edges all over the world between 70 degrees south and north, at zoom 2.2, on the same canvas. Milliseconds from `map.update()` until the page has issued the drawing, as medians of 40 changes in two runs each. Other programs kept the machine busy, so compare the columns and not these numbers with the tables above.
+
+| Parcels | Change | CPU | WebGPU | CPU, complete | WebGPU, complete |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 50,000 | Pan | 335.6–335.9 | 7.5 | 337.0–339.3 | 13.6–17.1 |
+| | Zoom by 0.02 | 304.9–308.6 | 8.8–9.0 | | |
+| | Move a corner | 265.5–269.1 | 4.8–4.9 | 269.6–272.5 | 10.4–13.6 |
+| 2,000 | Pan | 55.8–57.5 | 7.4–7.5 | 59.8–62.2 | 12.9–13.0 |
+| | Zoom by 0.02 | 48.3–51.3 | 8.8–9.0 | | |
+| | Move a corner | 34.9–35.8 | 1.4 | 40.1–40.3 | 6.5 |
+
+With one edit for each display refresh, 50,000 parcels showed 60–61 frames per second instead of 4, and 2,000 parcels 61 instead of 28–29.
+
+- **Edits:** the first version took 35.6–35.8 ms for a corner of 50,000 parcels. The hits of a globe are bent for its camera, and an edit bent those of the whole tile again for the one feature it needed. [Only the changed features](../../crates/core/src/render/line/query.rs) are bent now, for the CPU as well. The tile needs more than 256 features, as [patches](fill-bucket-patches.md) do.
+- **The first edit:** it took 147–159 ms when it came 0.3 seconds after a zoom, because the worker was still building the hits of all 50,000 parcels. After a second it took 20–21 ms.
+- **Pans and zooms:** profiles show about 6 ms of each frame in `Warp::build`, whatever the number of parcels. It finds the place on the map of points all over the output, which the CPU needs to draw pixels and WebGPU only for the area and detail of the view. That is left as it is.
+
 ## Reading pictures back
 
 Up to `125439c0`, the worker read every WebGPU picture back from the GPU before sending it. It only needed to know whether the frame was still fading, but asked the `image` of the frame, which waits for the GPU and copies all pixels. The [full record of that version](https://github.com/MIERUNE/ml2drender/blob/125439c0/docs/measurements/browser-map-webgpu.md) has 10.9–11.7 ms for an edit of 2,000 parcels, slower than the CPU, and 13.9–14.0 ms for a pan of 50,000.
@@ -97,6 +116,10 @@ These are resident sizes of whole processes after the changes, including garbage
 
 [The test](../../examples/webgpu-prototype/tests/browser-map.test.ts) shows the same 512 × 512 map with both renderers through edits, pans, a zoom with a turn, feature states, a change to a plane rectangular CRS and back. Outside that CRS at most 12 pixels differed by more than 2 of 255. In it, 8,269 pixels along line edges did, of which 6 by more than 24. Feature queries at eight points agreed in every state.
 
+The test also compares globes, the transition to a flat map, both sides of the antimeridian, a pole and the atmosphere. Feature queries agreed in every view, and small dots on the map were within 0.15 pixels of where `project` puts them, or 0.7 where the horizon cuts a dot. Thin lines near the horizon differ in single pixels of their soft edges: up to 442 of 262,144 pixels had no similar color within a pixel. At the start of a transition the background of the CPU goes on beyond the edge of the map, which WebGPU does not repeat.
+
+The comparison found dark spots in translucent lines on globes with WebGPU. Lines are cut along a grid to follow the sphere, and a cut next to a corner left a piece shorter than the inside of the join, which was drawn twice. Lines now have no cut within an eighth of a cell, or 16 CSS pixels, of a corner. At zoom 10 and 11, pixels that differ by more than 24 went from 419 and 264 to 0 and 4.
+
 ## Not measured
 
 Phones, integrated GPUs on other systems, and browsers other than Chrome.
@@ -107,6 +130,7 @@ Phones, integrated GPUs on other systems, and browsers other than Chrome.
 pnpm build:wasm && pnpm --filter demo-webgpu-prototype build:wasm
 cd examples/webgpu-prototype
 node measure-browser-map.mjs
+node measure-browser-map.mjs globe
 node measure-edits.mjs
 node measure-browser-map.mjs https://tiles.openfreemap.org/styles/liberty
 node --test tests/browser-map.test.ts
