@@ -131,6 +131,40 @@ fn mixed_pages_share_rendering_picking_and_edits_with_json() {
 }
 
 #[test]
+fn edited_rows_detach_and_old_snapshots_keep_the_page_alive() {
+    use crate::batch::Geometry;
+    use crate::expression::Properties;
+    use std::sync::Arc;
+    let v = view(1., 0.);
+    let mut r = start(&v, json!([{"id":"road","source":"s","type":"line"}]));
+    let (bytes, mut rows) = roads();
+    begin(&mut r, &v);
+    r.append_batch_columns(&bytes).unwrap();
+    let base = commit(&mut r).unwrap();
+    let snapshot = r.sources["s"].batch().unwrap().rows.clone();
+    let page = |i| {
+        let row = snapshot.get(i);
+        let Geometry::Page { coords, .. } = &row.geometry else { panic!() };
+        let Properties::Tags(tags) = &row.feature().feature.properties else { panic!() };
+        (Arc::downgrade(coords), Arc::downgrade(tags.table()))
+    };
+    let (coords, table) = page(0);
+    assert!(coords.ptr_eq(&page(2).0));
+    assert!(table.ptr_eq(&page(2).1));
+    rows[0]["properties"]["flag"] = json!(false);
+    let next = r.edit_batch("s", base, &json!([rows[0]]), &json!([2])).unwrap();
+    let current = &r.sources["s"].batch().unwrap().rows;
+    assert!(matches!(current.get(0).geometry, Geometry::Owned { .. }));
+    assert!(Arc::ptr_eq(snapshot.get(2), current.get(2)));
+    r.edit_batch("s", next, &json!([]), &json!([3])).unwrap();
+    assert_eq!(snapshot.get(0).paths().len(), 2);
+    assert!(table.upgrade().is_some());
+    drop(snapshot);
+    assert!(coords.upgrade().is_none());
+    assert!(table.upgrade().is_none());
+}
+
+#[test]
 fn malformed_pages_abort_the_whole_import() {
     let v = view(1., 0.);
     let mut r = start(&v, layers());

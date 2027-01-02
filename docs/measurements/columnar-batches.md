@@ -5,10 +5,17 @@ The experiment measures the cost of importing an ordered snapshot. Enable
 keeps its existing exports. The format is private to this experiment.
 
 The host can pack columns without constructing GeoJSON objects. The renderer
-borrows the page while decoding it and copies into the existing projected
-rows. This still allocates paths and property maps. After commit, both inputs
-use the same store, style evaluation, CPU and GPU paths, and picking.
-A host can release each page as soon as the call returns.
+borrows the input only for the duration of the call. It decodes coordinates
+into one contiguous array of f64 pairs per page. Each row selects paths by
+offset. A shared style VM tag table stores names once, keeps numbers and
+strings in column order and reuses entries for null and both booleans.
+Rows refer to the values through contiguous ranges of key/value index pairs.
+This still copies text and coordinates and allocates a row per feature.
+
+JSON edits replace only the affected rows. CPU, GPU and picking use the
+same path accessors and style evaluator. One surviving row or displayed
+snapshot keeps its entire page alive. Page size therefore trades import
+overhead against how much storage sparse edits can pin.
 
 ## Replay
 
@@ -27,7 +34,44 @@ parcel, and checks both edited images against full replacements. Use
 of linear memory after redraw. It excludes JS heap, other requests and GPU
 memory and cannot establish a safe limit for a Workers isolate.
 
-## Results
+Add `--queries` to keep the first frame's index through the edit. The
+script times the initial lookup separately from the mean of 128 further
+queries, then checks that the same lookup still returns the original hits.
+Times include request encoding and copying the response out of Wasm.
+
+## Shared pages
+
+Compare the same column input before and after retaining pages. Both
+builds enabled `batch-columns`. Run the current script against each Wasm,
+alternating the order of the builds and which input runs first. Use
+`--queries --thread-cpu` for the timing rows below. The latter measures
+CPU time on Node's main thread. It avoids counting time waiting to be
+scheduled on a busy machine. These are medians of four fresh Node 26.13.0
+processes per build on macOS arm64, with 100,000 EPSG:6677 squares in a
+512 × 512 view. The memory row without queries is a separate four-run replay.
+
+| Measurement | Expanded rows | Shared pages |
+| --- | ---: | ---: |
+| Generate, encode, transfer and import | 77.9 ms | 47.5 ms |
+| Inside import calls | 60.2 ms | 29.8 ms |
+| First draw | 405.0 ms | 401.1 ms |
+| First query, including index construction | 16.8 ms | 7.1 ms |
+| Subsequent query | 14.8 µs | 10.5 µs |
+| Apply one 226-byte edit | 0.45 ms | 0.41 ms |
+| Redraw | 383.1 ms | 377.7 ms |
+| Linear memory after redraw, queries off | 60.44 MiB | 31.06 MiB |
+| Linear memory after redraw, old index retained across edit | 62.63 MiB | 33.31 MiB |
+
+JSON used 58.94 MiB without queries and 60.63 MiB with queries in both
+builds. All images matched the JSON and full replacement checks. The
+memory reduction here is for five-vertex rings and one boolean property.
+Wide string columns can cost more, and a sparse edit can retain a page
+until its last row goes away. The small differences in drawing CPU time
+do not establish a speedup. Wall-clock medians on this loaded host varied
+even in the JSON control. For example, with queries the column redraw
+took 1,313 vs 1,338 ms while the JSON redraw took 1,431 vs 1,261 ms.
+
+## Initial importer (expanded rows)
 
 On macOS arm64, six runs in fresh Node 26.13.0 processes alternated which input ran
 first. Both used the same Wasm with the feature enabled. These are medians
