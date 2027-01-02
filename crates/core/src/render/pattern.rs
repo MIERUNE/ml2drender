@@ -53,7 +53,6 @@ impl TilePattern {
     }
 
     /// The integer part of the position of the tile's corner, as the shader reads it.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn corner(&self) -> [f32; 4] {
         [self.pixel_upper[0], self.pixel_upper[1], self.pixel_lower[0], self.pixel_lower[1]]
     }

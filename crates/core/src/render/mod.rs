@@ -3,7 +3,6 @@
 pub(crate) mod atmosphere;
 pub(crate) mod background;
 mod bucket;
-#[cfg(feature = "gpu-prototype")]
 pub(crate) mod changes;
 pub(crate) mod circle;
 mod coordinates;
@@ -13,14 +12,11 @@ mod direct;
 pub(crate) mod sky;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use direct::gpu_samples;
-#[cfg(feature = "cpu-extrusion")]
 pub mod extrusion;
 pub(crate) mod fill;
+pub(crate) use fill::{ExtrusionLight, ExtrusionMesh, ImageList, TileMesh, globe_extrusions, gpu_extrusions};
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use fill::{
-    ExtrusionLight, ExtrusionMesh, GlobeBuildings, ImageList, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
-};
-#[cfg(feature = "gpu-prototype")]
+pub(crate) use fill::{GlobeBuildings, PatternView};
 pub(crate) mod globe;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
@@ -39,7 +35,6 @@ pub(crate) mod pattern;
 mod point_bucket;
 pub mod raster;
 pub mod raster_layer;
-#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod roof;
 mod rounded;
 #[cfg(simd)]
@@ -69,7 +64,6 @@ pub(crate) use densify::{BEND_PX, Cubic, EDGE_STEPS, SmoothGrids, densify_grid_b
 use densify::{CUBIC_HALF, CUBIC_PX, CheckedEdges, OrthoBend, OrthoChords, SMOOTH_GRID, densify_into, mid, subdivide};
 pub use densify::{Granularity, Split, densify};
 use densify::{PROJECTED_SEGMENT, UNPROJECTED};
-#[cfg(feature = "cpu-extrusion")]
 pub use extrusion::draw_fill_extrusion;
 pub(crate) use paint_extent::{
     LayerPaintSpec, PaintPadHint, constant_layer_paint_extent, feature_layer_paint_pad_px, layer_paint_translate,
@@ -222,9 +216,7 @@ pub struct Ctx<'a> {
     #[cfg(feature = "font-faces")]
     pub script_check: &'a (dyn Fn(&str) -> bool + Sync),
     pub images: &'a crate::sprite::ImageMap,
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) tiled: bool,
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) light: Option<&'a ex::style::RootProperties<ex::style::Light>>,
     pub(crate) global_state: Option<&'a ex::GlobalState>,
     pub(crate) source_state: Option<ex::GlobalState>,
@@ -254,19 +246,16 @@ pub struct Ctx<'a> {
     queryable: bool,
     pub(crate) keep_buckets: bool,
     /// Shadows of extrusions from earlier frames.
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) shadow_strips: Option<&'a RefCell<extrusion::Kept>>,
     /// Lay text out in the output's character cells instead of glyphs.
     #[cfg(feature = "scene-capture")]
     pub cells: Option<&'a crate::scene::TextCells>,
     /// Active paint transitions at the current animation timestamp, if any.
     paint_transitions: Option<&'a crate::transition::PaintTransitions>,
-    /// For a GPU: the sphere on which the shader puts the flat map of `transform`.
-    #[cfg(feature = "gpu-prototype")]
+    /// The sphere on which the shader or software perspective puts the flat map of `transform`.
     pub(crate) globe: Option<&'a globe::GlobeCamera>,
     /// While the CPU draws uneven ground: whether this is the camera for what stands on it, and not the one for the
     /// picture that is laid on it. Labels are drawn with one of them.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) stands: Option<bool>,
 }
 
@@ -282,9 +271,7 @@ impl<'a> Ctx<'a> {
             #[cfg(feature = "label-reports")]
             keep_label_text: false,
             images,
-            #[cfg(feature = "cpu-extrusion")]
             tiled: false,
-            #[cfg(feature = "cpu-extrusion")]
             light: None,
             #[cfg(feature = "font-faces")]
             script_check: &crate::symbol::is_supported_script,
@@ -303,20 +290,16 @@ impl<'a> Ctx<'a> {
             bucket_inputs: None,
             queryable: false,
             keep_buckets: true,
-            #[cfg(feature = "cpu-extrusion")]
             shadow_strips: None,
             #[cfg(feature = "scene-capture")]
             cells: None,
             paint_transitions: None,
-            #[cfg(feature = "gpu-prototype")]
             globe: None,
-            #[cfg(feature = "gpu-prototype")]
             stands: None,
         }
     }
 
     /// The same frame with another camera.
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn seen_by<'b>(&'b self, transform: &'b Transform) -> Ctx<'b> {
         Ctx {
             pitch: self.pitch,
@@ -850,7 +833,6 @@ fn ramp_texel(c: &crate::expression::color::Color) -> [u8; 4] {
 }
 
 /// Straight RGB for light and extrusion colors, whose alpha is ignored.
-#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
     v.as_color()?;
     let [r, g, b, a] = color(v, 1.);

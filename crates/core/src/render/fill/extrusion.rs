@@ -8,7 +8,9 @@ use crate::{Error, FeatureIndex, expression::style::Paint};
 use ex::{analysis::Dependencies, style::Layout};
 use lighting::Effects;
 pub(crate) use lighting::ExtrusionLight;
-pub(crate) use on_globe::{GlobeBuildings, globe_extrusions};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use on_globe::GlobeBuildings;
+pub(crate) use on_globe::globe_extrusions;
 
 use crate::gpu::{
     Surface, SurfacePatch, WALL_TAG,
@@ -24,7 +26,34 @@ type Vertex = [f64; 3];
 
 use super::building_paint::BuildingPaint;
 use super::buildings::{clip_roof, clip_wall, on_boundary};
+#[cfg(feature = "gpu-prototype")]
 use crate::render::gpu::Shared;
+
+#[cfg(not(feature = "gpu-prototype"))]
+pub(crate) struct Shared<'a>(std::marker::PhantomData<&'a ()>);
+
+#[cfg(not(feature = "gpu-prototype"))]
+impl PatternImages for Shared<'_> {
+    fn image(&self, _image: &Rc<StyleImage>) -> Image {
+        [0; 3]
+    }
+
+    fn places(&self, _ctx: &Ctx) -> [u64; 2] {
+        [0; 2]
+    }
+
+    fn is_full(&self) -> bool {
+        false
+    }
+}
+
+/// Buffers for polygon triangulation.
+#[derive(Default)]
+pub(super) struct Shaper {
+    pub(super) earcut: Option<earcut::Earcut<f64>>,
+    pub(super) holes: Vec<u32>,
+    pub(super) scratch: Vec<u32>,
+}
 
 fn roof_normal([a, b, c]: [Vertex; 3], meter: f64) -> Vertex {
     if a[2] == b[2] && a[2] == c[2] {
@@ -260,13 +289,14 @@ pub(crate) struct ExtrusionMesh {
     pub(crate) contacts: usize,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu-prototype"))]
 impl ExtrusionMesh {
     pub(crate) fn metadata_buffers(&self) -> [*const (); 2] {
         [self.picks.as_ptr().cast(), self.inputs.tile.styles.rows.as_ptr().cast()]
     }
 }
 
+#[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 pub(crate) struct TileMesh {
     pub(crate) tile: RenderTile,
     pub(crate) tilt: TileCamera,
@@ -299,6 +329,7 @@ pub(crate) trait PatternImages {
     fn is_full(&self) -> bool;
 }
 
+#[cfg(feature = "gpu-prototype")]
 impl PatternImages for Shared<'_> {
     fn image(&self, image: &Rc<StyleImage>) -> Image {
         let [at, size, ratio, _] = self.sprite(image, 1.);
@@ -432,7 +463,7 @@ pub(crate) fn gpu_extrusions(
             .values()
             .chain(layer.paint_properties().values())
             .any(|p| p.dependencies().intersects(untracked_by(p)));
-    let mut shaper = super::gpu::Shaper::default();
+    let mut shaper = Shaper::default();
     let mut scenes = Vec::with_capacity(tiles.len());
     if let Some(idx) = &mut index {
         idx.begin_layer(layer, bounds);
@@ -702,7 +733,7 @@ fn build_mesh(
     (bucket, rounded): (&Rc<FillBucket>, Option<&Rc<FillBucket>>),
     (camera, pixels): (&Camera, bool),
     to_world: impl Fn([f64; 2]) -> [f64; 2],
-    shaper: &mut super::gpu::Shaper,
+    shaper: &mut Shaper,
 ) -> ExtrusionMesh {
     let screen_vertex = |[x, y, z]: [f32; 3], rgb: [f32; 3], alpha: f32| {
         [x.to_bits(), y.to_bits(), z.to_bits(), pack_rgba(rgb.map(|v| v * alpha), alpha)]

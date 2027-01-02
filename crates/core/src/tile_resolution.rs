@@ -220,7 +220,7 @@ impl Renderer {
             }
             _ => self.transform.covering_zoom(tile_size, raster),
         };
-        let standing = cfg!(feature = "cpu-extrusion") && self.has_buildings(src);
+        let standing = self.has_buildings(src);
         let ground = self.tilted_ground(standing);
         let steep = ground.as_ref().filter(|_| self.sees_far());
         if z < minzoom as i32 {
@@ -293,10 +293,7 @@ impl Renderer {
         // The box above is that of the visible ground on the Mercator map. On a globe it also holds tiles
         // behind the horizon and beside the view, most of all around a pole.
         // The test is for level ground: hills show from beyond both.
-        let level = cfg_select! {
-            feature = "gpu-prototype" => self.gpu.globe_relief == [0.; 2],
-            _ => true,
-        };
+        let level = self.gpu.globe_relief == [0.; 2];
         if let Some(warp) = self.active_warp().filter(|w| level && w.is_globe()) {
             let n = (1u64 << cover_z) as f64;
             tiles.retain(|&(x, y, wrap)| {
@@ -361,8 +358,7 @@ impl Renderer {
                 let [lng, lat] = view.center;
                 (*view, [tile::mercator_x(lng), tile::mercator_y(lat)].map(|v| v * t.world_size))
             }
-            // On the GPU, what stands on terrain.
-            #[cfg(feature = "gpu-prototype")]
+            // On the perspective/terrain path, what stands on terrain.
             None if self.gpu_view => (self.view, t.center),
             _ => return None,
         };
@@ -384,7 +380,6 @@ impl Renderer {
         if let Some(reach) = &t.reach {
             return Some(reach.corners.iter().map(|&p| t.screen_to_world(p)).collect());
         }
-        #[cfg(feature = "gpu-prototype")]
         if let Some(draped) = &self.gpu.draped {
             return Some(draped.corners());
         }
@@ -870,7 +865,6 @@ mod tests {
         assert!(coarser);
     }
 
-    #[cfg(feature = "cpu-extrusion")]
     #[test]
     fn tilted_buildings_and_tile_selection_use_the_same_world() {
         let style = r#"{"version":8,"sources":{},"layers":[]}"#;

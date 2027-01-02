@@ -74,6 +74,7 @@ impl SurfaceRows {
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
 impl super::Writer {
     pub(super) fn update_surface(&mut self, id: u32, capacity: usize, old: &[Row], rows: &[Row], base: &Arc<Vec<Row>>) {
         let mut runs = super::changed_records(old, rows);
@@ -111,6 +112,7 @@ impl super::Writer {
 // Absolute word offsets are unique, so all stores can run independently.
 // Stay within WebGPU's default storage binding and workgroup limits. Stop
 // collecting if pairs would exceed the byte count of the original runs.
+#[cfg(feature = "gpu-prototype")]
 fn scatter(capacity: usize, old: &[Row], new: &[Row], runs: &[Range<usize>]) -> Option<Vec<u32>> {
     if capacity > (128 << 20) / size_of::<Row>() {
         return None;

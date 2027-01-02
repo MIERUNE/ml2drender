@@ -46,6 +46,7 @@ class _CoreView(NamedTuple):
     margin: int
     tiled: bool
     pitch: float
+    roll: float
 
 
 class _CoreBox(NamedTuple):

@@ -8,15 +8,12 @@ use super::{
 };
 
 mod build;
-#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod building_paint;
-#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod buildings;
 mod cap;
 mod cpu;
-#[cfg(all(test, any(feature = "cpu-extrusion", feature = "gpu-prototype")))]
+#[cfg(test)]
 pub(super) use buildings::ROOF_HEIGHTS;
-#[cfg(feature = "gpu-prototype")]
 mod extrusion;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
@@ -30,15 +27,12 @@ mod tests;
 mod tile;
 
 use crate::hash::HashMap;
-#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 pub(super) use buildings::RoofShape;
-#[cfg(feature = "cpu-extrusion")]
 pub(super) use buildings::{Building, Buildings, Footprint, clip_wall, on_boundary};
 pub(crate) use cpu::draw;
+pub(crate) use extrusion::{ExtrusionLight, ExtrusionMesh, ImageList, TileMesh, globe_extrusions, gpu_extrusions};
 #[cfg(feature = "gpu-prototype")]
-pub(crate) use extrusion::{
-    ExtrusionLight, ExtrusionMesh, GlobeBuildings, ImageList, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
-};
+pub(crate) use extrusion::{GlobeBuildings, PatternView};
 use interior::{BucketCaches, FillPainter, draw_polygon};
 use paint::{FillLayerPaint, FillPaint};
 pub(super) use paint::{PAD_PX, PAINT_SPEC};

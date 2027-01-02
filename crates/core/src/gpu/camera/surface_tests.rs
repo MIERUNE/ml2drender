@@ -26,11 +26,14 @@ fn both_backends_accept_projected_and_globe_grids() {
             r.set_projected_view(&geographic()).unwrap();
         }
         let level = r.render_at_pitch(30.).unwrap();
+        #[cfg(feature = "gpu-prototype")]
         r.gpu_frame_at_pitch(30.).unwrap();
         r.set_terrain([-20., -70., 20., 70.], [2, 2], vec![20.; 4]).unwrap();
         assert_eq!(r.render_at_pitch(30.).unwrap().len(), level.len());
+        #[cfg(feature = "gpu-prototype")]
         r.gpu_frame_at_pitch(30.).unwrap();
         r.set_terrain([0.; 4], [0, 0], vec![]).unwrap();
+        #[cfg(feature = "gpu-prototype")]
         r.gpu_frame().unwrap();
         r.render().unwrap();
     }

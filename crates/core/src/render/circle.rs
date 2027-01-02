@@ -35,7 +35,7 @@ struct OnGlobe<'a> {
 }
 
 /// The values of `circle-pitch-alignment` and `circle-pitch-scale` that follow the map.
-fn follows_map(layer: &Layer, ctx: &Ctx) -> [bool; 2] {
+pub(crate) fn follows_map(layer: &Layer, ctx: &Ctx) -> [bool; 2] {
     use ex::style::Paint;
     let is = |key, value| ctx.paint(layer, key, None, &dummy_tile()).as_str() == Some(value);
     [is(Paint::CirclePitchAlignment, "map"), !is(Paint::CirclePitchScale, "viewport")]

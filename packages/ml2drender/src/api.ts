@@ -15,6 +15,8 @@ export interface View {
   bearing?: number;
   /** MapRenderer camera tilt in degrees, 0 through 85. Defaults to 0. Projected views require 0. */
   pitch?: number;
+  /** Clockwise screen roll in degrees, applied after bearing and pitch. Defaults to 0. Projected views require 0. */
+  roll?: number;
   /** Positive integer CSS pixels. */
   width: number;
   /** Positive integer CSS pixels. */
@@ -404,6 +406,7 @@ export interface CoreView {
   zoom: number;
   bearing: number;
   pitch?: number;
+  roll?: number;
   width: number;
   height: number;
   pixelRatio: number;
@@ -658,14 +661,14 @@ export function prepareStyle(style: StyleSpecification, sourceFilters?: string, 
 
 export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
   const [lng, lat] = view.center;
-  const { pitch = 0 } = view;
+  const { pitch = 0, roll = 0 } = view;
   if (!Number.isFinite(pitch) || pitch < 0 || pitch > 85) throw new RangeError('pitch must be between 0 and 85');
   const bearing = view.bearing ?? 0;
-  for (const [name, value] of Object.entries({ lng, lat, zoom: view.zoom, bearing })) {
+  for (const [name, value] of Object.entries({ lng, lat, zoom: view.zoom, bearing, roll })) {
     if (!Number.isFinite(value)) throw new RangeError(`${name} must be finite`);
   }
   const [width, height, pixelRatio] = sizeArgs(view);
-  return { lng, lat, zoom: view.zoom, bearing, pitch, width, height, pixelRatio, margin: marginArg(view.margin), tiled };
+  return { lng, lat, zoom: view.zoom, bearing, pitch, roll, width, height, pixelRatio, margin: marginArg(view.margin), tiled };
 }
 
 /** A box turned around its center by `bearing` degrees (`renderView`), at `width` x `height` CSS pixels. */
@@ -699,8 +702,9 @@ export function projectedGrid(backend: CameraMath & ProjectionMath, crs: Crs) {
     if (![z, x, y].every(isUint32)) throw new RangeError('z, x and y must be non-negative integers');
     return backend.tileMatrix(projjson, grid, z, x, y);
   };
-  const cameraBox = ({ center: [lng, lat], zoom, bearing = 0, pitch = 0, width, height, pixelRatio, margin }: View): SizedBox => {
+  const cameraBox = ({ center: [lng, lat], zoom, bearing = 0, pitch = 0, roll = 0, width, height, pixelRatio, margin }: View): SizedBox => {
     if (pitch !== 0) throw new RangeError('projected views require pitch 0');
+    if (roll !== 0) throw new RangeError('projected views require roll 0');
     if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
     const [x, y] = backend.forward(projjson, lng, lat);
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');

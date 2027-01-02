@@ -183,7 +183,6 @@ impl Part {
 #[derive(Clone, Copy)]
 pub(super) enum Space {
     Screen,
-    #[cfg(any(feature = "gpu-prototype", test))]
     Tile,
 }
 
@@ -192,7 +191,6 @@ impl Space {
     fn beyond(self, distance: f64) -> bool {
         match self {
             Self::Screen => distance >= 1e-9,
-            #[cfg(any(feature = "gpu-prototype", test))]
             Self::Tile => distance > 1e-9,
         }
     }

@@ -49,7 +49,6 @@ struct Hit<'a> {
     rank: usize,
     shape: QueryBox,
     /// `LayerIndex::stands`.
-    #[cfg(feature = "gpu-prototype")]
     stands: ([f64; 2], f64),
 }
 
@@ -98,7 +97,6 @@ impl FeatureIndex {
                 if l < r && t < b && overlaps(hit.bounds, self.clip) {
                     let feature = &bucket.features[bucket.instances[i].feature];
                     by_key |= bucket.can_overlap && feature.sort_key().is_some();
-                    #[cfg(feature = "gpu-prototype")]
                     let stands = if self.hides_marks {
                         let world = ctx.tile_to_world(&bucket.tile)(bucket.instances[i].anchor);
                         // What lies on terrain is painted over by all buildings.
@@ -114,7 +112,6 @@ impl FeatureIndex {
                         feature,
                         rank: rank.get(i).copied().unwrap_or(i),
                         shape: hit,
-                        #[cfg(feature = "gpu-prototype")]
                         stands,
                     });
                 }
@@ -132,7 +129,6 @@ impl FeatureIndex {
             let tf = TileFeatures { tile, layer, mask: &mask, buckets: None };
             for hit in group {
                 self.active().shapes.push(Shape::Symbol(hit.shape));
-                #[cfg(feature = "gpu-prototype")]
                 {
                     self.scale_there = hit.stands.1;
                     self.stand(hit.stands.0);

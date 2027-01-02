@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> For still images, pass `pitch` (0–85 degrees, default 0) to `MapRenderer.renderView` in JavaScript, Node.js or Swift, or `render_view` in Python. Tiles stay level and projected views require zero pitch. The Rust CPU renderer can tilt Mercator and globe views from 0 to 85 degrees. Call `Renderer::set_pitch` before `needs` so the renderer requests the visible tiles. `Renderer::set_roll` also turns the screen after the tilt. Where the horizon is in view, `sky` paints the sky above it and the fog over distant ground. Standard builds skip `fill-extrusion`. Enable the experimental Cargo feature `cpu-extrusion` for buildings in Mercator views and orthographic roofs on tiles. With this feature enabled, point queries pick the nearest building surface and box queries return intersecting features. On the CPU, `fill-extrusion-pattern` repeats a sprite across roofs and wraps it around walls. A missing sprite hides the building. Each building can set its own `fill-extrusion-opacity`. At zero opacity it leaves no shadow or query hit. CPU globes skip this layer. The experimental [software perspective pass](docs/issues/software-perspective.md) supports Mercator terrain and elevated lines. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> The CPU renderer supports 0–85° camera `pitch`, `roll`, `sky` & `fog`, `fill-extrusion` buildings (including patterns, shadows, per-feature opacity, roof profiles, globe buildings and picking), `terrain` and elevated GeoJSON lines (`heightMode`) in the standard build. `View.pitch` and `View.roll` are exposed in JavaScript, Node.js, Python, Swift and Rust. Tiles stay level and projected views require zero pitch and roll. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) shares the same building meshes, terrain, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -480,7 +480,7 @@ map.session.presented.subscribe(frame => console.log(frame?.renderer, frame?.fal
 
 Edits, feature queries, `crs` and the other options work as on the CPU. The pictures agree except for small rounding differences at edges. Pans, zooms and edits of detailed maps on large screens [take less time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/browser-map-webgpu.md), while a map can use more memory and its first frame comes about 0.1 seconds later. The browser downloads a larger Wasm module (2.4 MB instead of 1.9 MB compressed) and no other module. Maps on the CPU do not load any of it.
 
-The CPU draws a frame that WebGPU cannot: in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, and for a style with `terrain`. `fallback` of the presented map then gives the reason. Buildings (`fill-extrusion`) appear with this module, although the standard one skips them.
+The CPU draws a frame that WebGPU cannot: in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, for a rolled view or pitch beyond 60°, and for a style with `terrain`. `fallback` of the presented map then gives the reason. Buildings (`fill-extrusion`) appear in the standard CPU build as well.
 
 A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draws it. Reading `image` or calling `readImage()` copies the picture back from the GPU, which is slow, and works until a newer frame is presented. To supply the module yourself, pass `@ml2d/render/webgpu.wasm` as `wasm`.
 
@@ -1245,7 +1245,7 @@ copy the input.
 
 ## Conformance
 
-The render-test CLI enables `cpu-extrusion` on native and Wasm targets so that the same building fixtures stay covered. Standard library and binding builds skip that layer.
+Standard library, Wasm and binding builds include `fill-extrusion`, `terrain`, `heightMode`, `pitch` and `roll` on the CPU, matching the render-test CLI.
 
 The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tree/main/test/integration/render) are run with GL JS's own comparison: pixelmatch, with each test's tolerances.
 
@@ -1338,8 +1338,8 @@ The default WASM benchmark includes the six GL JS real-world maps. Run just
 these cases with `pnpm bench base=../base head=. --filter real-world --paired --thread-cpu`.
 The default view benchmark retains styles, sprites and glyphs and reloads tiles.
 It uses the same glyph substitutions as the other street benchmarks.
-The default build draws no buildings, so their cases are skipped unless every
-variant also names a module built with `--features cpu-extrusion`:
+The standard Wasm build draws buildings directly; older checkouts that kept
+buildings behind `--features cpu-extrusion` can pass a second module as
 `<name>=<dir>:<wasm>:<extrusion wasm>` (an empty `<wasm>` means the default path).
 
 `node scripts/compare-wasm.ts before.wasm after.wasm` compares RGBA between

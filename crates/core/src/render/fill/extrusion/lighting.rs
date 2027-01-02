@@ -91,6 +91,7 @@ impl ExtrusionLight {
     }
 
     /// Direction scaled by radius, intensity, ambient irradiance and sun color.
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn uniforms(&self) -> ([f32; 4], [f32; 3], [f32; 3]) {
         let [x, y, z] = self.direction.map(|d| (d * self.radius) as f32);
         ([x, y, z, self.intensity], self.ambient.map(|v| v as f32), self.direct.map(|v| v as f32))

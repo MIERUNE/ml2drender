@@ -252,7 +252,6 @@ impl Transform {
     }
 
     /// Without the margin that extends the coverage.
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn viewport_height_px(&self) -> f64 {
         (self.viewport_size[1] * self.pixel_ratio).round()
     }
@@ -275,7 +274,6 @@ impl Transform {
     }
 
     /// Cover the ground that a tilted camera shows. The center stays in the middle.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn set_reach(&mut self, reach: Option<Reach>) {
         self.reach = reach;
         let [x, y] = self.ground_margin().map(|m| 2. * m / self.pixel_ratio);
@@ -331,7 +329,6 @@ impl Transform {
     }
 
     /// The view of a tilted flat map before it is tilted around its center, and the sine and cosine of the pitch.
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn before_tilt(&self) -> Option<(Transform, [f64; 2])> {
         let warp = self.warp.as_deref().filter(|w| w.globeness() == 0.)?;
         let ([lng, lat], (pitch, ..)) = (warp.globe_center()?, warp.tilt()?);

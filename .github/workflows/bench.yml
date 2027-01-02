@@ -53,14 +53,16 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo rustc --manifest-path crates/wasm/Cargo.toml --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base" -- -C link-arg=--compress-relocations
-      # The default build draws no buildings: their cases use a second module of each side.
+      # Older bases gated buildings behind cpu-extrusion; build that second module only where the feature exists.
       - name: Build both sides with buildings
         shell: bash
         run: |
           build() {
-            (cd "$1" && cargo rustc --manifest-path crates/wasm/Cargo.toml --features cpu-extrusion --target wasm32-unknown-unknown --profile wasm --target-dir "$2" -- -C link-arg=--compress-relocations)
+            if grep -q '^cpu-extrusion' "$1/crates/wasm/Cargo.toml"; then
+              (cd "$1" && cargo rustc --manifest-path crates/wasm/Cargo.toml --features cpu-extrusion --target wasm32-unknown-unknown --profile wasm --target-dir "$2" -- -C link-arg=--compress-relocations)
+            fi
           }
-          # Keep the default modules, which these builds would overwrite.
+          # Keep the default modules, which older cpu-extrusion builds would overwrite.
           for target in target target/base; do
             cp "$target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm" "$target/default.wasm"
           done

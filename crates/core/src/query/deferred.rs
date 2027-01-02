@@ -47,11 +47,9 @@ pub(crate) struct Inputs {
     /// Draw positions of the missing layers.
     layers: Vec<usize>,
     transform: Transform,
-    #[cfg(feature = "cpu-extrusion")]
     tiled: bool,
     size: (usize, usize),
     /// The layers that face the camera of a map with terrain, that camera and the size of its view.
-    #[cfg(feature = "gpu-prototype")]
     lifted: Option<(Vec<usize>, Transform, (usize, usize))>,
     tiles: Vec<(String, ResolvedTiles)>,
     /// Whether the retained frame lacks the same layers.
@@ -139,10 +137,8 @@ impl Renderer {
             hits,
             layers,
             transform: transform.clone(),
-            #[cfg(feature = "cpu-extrusion")]
             tiled: self.tiled(),
             size,
-            #[cfg(feature = "gpu-prototype")]
             lifted: None,
             tiles: frame.into_tiles(),
             scrolling,
@@ -220,34 +216,19 @@ impl Renderer {
         transform: &Transform,
         size: (usize, usize),
     ) -> Vec<(usize, Arc<LayerIndex>)> {
-        let ctx = self.ctx_for(transform);
-        #[cfg(feature = "cpu-extrusion")]
-        let ctx = {
-            let mut ctx = ctx;
-            ctx.tiled = inputs.tiled;
-            ctx
-        };
-        let mut index = FeatureIndex::default();
-        #[cfg(feature = "gpu-prototype")]
-        {
-            index.hides_marks = self.gpu.hides_marks;
-        }
+        let mut ctx = self.ctx_for(transform);
+        ctx.tiled = inputs.tiled;
+        let mut index = FeatureIndex { hides_marks: self.gpu.hides_marks, ..Default::default() };
         let mut built = Vec::new();
-        #[cfg(feature = "gpu-prototype")]
         let lifted = inputs.lifted.as_ref().map(|(layers, camera, size)| (layers, self.ctx_for(camera), *size));
         for &i in &inputs.layers {
             let layer = &self.style.layers[i];
-            #[cfg(feature = "gpu-prototype")]
             let lifted = lifted.as_ref().filter(|(layers, ..)| layers.contains(&i));
-            let (ctx, size) = cfg_select! {
-                feature = "gpu-prototype" => lifted.map_or((&ctx, size), |(_, ctx, size)| (ctx, *size)),
-                _ => (&ctx, size),
-            };
+            let (ctx, size) = lifted.map_or((&ctx, size), |(_, ctx, size)| (ctx, *size));
             if let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
                 && let Some((_, tiles)) = inputs.tiles.iter().find(|(n, _)| n == name)
             {
                 self.index_vector_layer(&mut index, layer, ctx, src, tiles, size);
-                #[cfg(feature = "gpu-prototype")]
                 if lifted.is_some() {
                     index.set_upright();
                 }

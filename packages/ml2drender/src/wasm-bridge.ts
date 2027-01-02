@@ -22,6 +22,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_new(stylePtr: number, styleLen: number, ...args: [...ViewArgs, fixed?: number]): number;
   renderer_new_checked?: WasmExports['renderer_new'];
   renderer_set_pitch?(handle: number, pitch: number): number;
+  renderer_set_roll?(handle: number, roll: number): number;
   renderer_set_view(handle: number, ...view: ViewArgs): number | void;
   renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
     pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): number | void;
@@ -104,7 +105,8 @@ export type PixelPan = { origin: View['center']; dx: number; dy: number };
 // Always measure from the gesture start. Dropped frames and fractional DPR must
 // not accumulate rounding errors. Rust validates the result against its camera.
 export function panView(view: CoreView, start: ReadonlyView): CoreView & { pan?: PixelPan } {
-  if (view.tiled || view.bearing || view.margin || start.bearing || start.margin
+  if (view.tiled || view.bearing || view.pitch || view.roll || view.margin
+      || start.bearing || start.pitch || start.roll || start.margin
       || start.zoom !== view.zoom || start.width !== view.width || start.height !== view.height
       || (start.pixelRatio ?? 1) !== view.pixelRatio) return view;
   const [lng, lat] = start.center;

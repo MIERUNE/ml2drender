@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 //! Uneven ground on a globe, or in its transition from or to a flat map.
 //!
 //! Its layers are painted on a globe that is seen from above and has no heights, the picture of the ground. The grids

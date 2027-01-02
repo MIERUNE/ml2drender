@@ -184,7 +184,17 @@ await assert.rejects(flaky.renderView(view), (error) => error === offline);
 offline = undefined;
 assert.deepEqual((await flaky.renderView(view)).data, rgba);
 
-// Both unsupported layers leave the white background intact.
+// Unknown layers leave the white background intact; fill-extrusion is rendered in standard builds.
+const unknownOnly: StyleSpecification = {
+  version: 8,
+  sources: {},
+  layers: [
+    { id: 'bg', type: 'background', paint: { 'background-color': '#ffffff' } },
+    { id: 'future', type: 'unknown' } as any,
+  ],
+};
+assert.deepEqual([...(await render(unknownOnly)).subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
+
 const extruded: StyleSpecification = {
   version: 8,
   sources: { box: { type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [[[130, 30], [150, 30], [150, 45], [130, 45], [130, 30]]] } } } },
@@ -194,7 +204,8 @@ const extruded: StyleSpecification = {
     { id: 'future', type: 'unknown' } as any,
   ],
 };
-assert.deepEqual([...(await render(extruded)).subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
+const [er, eg, eb, ea] = (await render(extruded)).subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4);
+assert.ok(er < 50 && eg < 50 && eb > 150 && ea === 255);
 
 // Exercise real HTTP without depending on a public service, including staged TileJSON → tile loads.
 const requests: string[] = [];

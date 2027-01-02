@@ -43,16 +43,19 @@ public struct View: Sendable, Hashable {
     public var bearing: Double
     /// Camera tilt from 0 through 85 degrees. Projected views require zero.
     public var pitch: Double
+    /// Clockwise screen roll in degrees, applied after bearing and pitch. Projected views require zero.
+    public var roll: Double
     public var pixelRatio: Double
     public var margin: Int
 
-    public init(center: LngLat, zoom: Double, width: Int, height: Int, bearing: Double = 0, pitch: Double = 0, pixelRatio: Double = 1, margin: Int = 0) {
+    public init(center: LngLat, zoom: Double, width: Int, height: Int, bearing: Double = 0, pitch: Double = 0, roll: Double = 0, pixelRatio: Double = 1, margin: Int = 0) {
         self.center = center
         self.zoom = zoom
         self.width = width
         self.height = height
         self.bearing = bearing
         self.pitch = pitch
+        self.roll = roll
         self.pixelRatio = pixelRatio
         self.margin = margin
     }
@@ -340,7 +343,7 @@ private func checkSize(_ width: Int, _ height: Int, _ pixelRatio: Double) throws
 }
 
 private func coreView(_ view: View, tiled: Bool) throws -> CoreView {
-    for (name, value) in [("lng", view.center.lng), ("lat", view.center.lat), ("zoom", view.zoom), ("bearing", view.bearing)]
+    for (name, value) in [("lng", view.center.lng), ("lat", view.center.lat), ("zoom", view.zoom), ("bearing", view.bearing), ("roll", view.roll)]
     where !value.isFinite {
         throw invalid("\(name) must be finite")
     }
@@ -348,7 +351,7 @@ private func coreView(_ view: View, tiled: Bool) throws -> CoreView {
     try checkSize(view.width, view.height, view.pixelRatio)
     try checkMargin(view.margin)
     return CoreView(
-        lng: view.center.lng, lat: view.center.lat, zoom: view.zoom, bearing: view.bearing, pitch: view.pitch, width: view.width,
+        lng: view.center.lng, lat: view.center.lat, zoom: view.zoom, bearing: view.bearing, pitch: view.pitch, roll: view.roll, width: view.width,
         height: view.height, pixelRatio: view.pixelRatio, margin: view.margin, tiled: tiled
     )
 }
@@ -847,6 +850,7 @@ public struct ProjectedRenderer: Sendable {
     /// center outside the CRS.
     public func renderView(_ view: View, globalState: Data? = nil, featureState: Data? = nil) async throws -> RenderedImage {
         guard view.pitch == 0 else { throw invalid("projected views require pitch 0") }
+        guard view.roll == 0 else { throw invalid("projected views require roll 0") }
         guard [view.center.lng, view.center.lat, view.zoom, view.bearing].allSatisfy(\.isFinite) else {
             throw invalid("center, zoom and bearing must be finite")
         }

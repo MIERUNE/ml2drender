@@ -66,8 +66,9 @@ impl Renderer {
             ));
         }
         let direct = !projected && !self.lifts_ground() && !self.needs_software_surface(false);
-        if !direct && self.turns_screen() {
-            return Err(Error::Unsupported("roll with terrain, elevated lines or the perspective of a globe".into()));
+        let globe_only_raised = self.active_warp().is_some_and(|w| w.globeness() > 0.) && !self.lifts_ground();
+        if !direct && !globe_only_raised && self.turns_screen() {
+            return Err(Error::Unsupported("roll with terrain or projected perspective".into()));
         }
         // Otherwise the flat map is drawn in perspective too, and laid on the ground or under what stands above it.
         self.gpu.drapes = !projected && !direct;
@@ -95,12 +96,13 @@ impl Renderer {
     }
 
     fn software_frame(&mut self, pitch: f64, clock: Option<(u64, f64, f64)>) -> Result<(Vec<u8>, bool), Error> {
-        let before = (self.pitch, self.gpu.drapes);
+        let before = (self.pitch, self.gpu.drapes, self.gpu_view);
         let result = self.software_camera_frame(pitch, clock);
-        if self.gpu.drapes && before != (pitch, true) {
+        if self.gpu.drapes && (before.0 != pitch || !before.1) {
             self.gpu.drapes = before.1;
             self.tilt(before.0);
         }
+        self.gpu_view = before.2;
         self.gpu.software_lift = None;
         self.gpu.placed.take();
         result
@@ -517,7 +519,7 @@ impl Renderer {
     pub(crate) fn stands_apart(&self, layer: &Layer) -> bool {
         self.gpu.software_lift.is_some()
             && *layer.layer_type() == LayerType::Circle
-            && !render::circle::gpu::on_ground(layer, &self.ctx_for(&self.transform))[0]
+            && !render::circle::follows_map(layer, &self.ctx_for(&self.transform))[0]
     }
 
     /// The layers that buildings and elevated lines cover, and those that cover them.

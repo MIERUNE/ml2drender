@@ -12,7 +12,6 @@ name = "ml2drender_wasm"
 crate-type = ["cdylib"]
 
 [features]
-cpu-extrusion = ["ml2d-render/cpu-extrusion"]
 gpu-prototype = ["ml2d-render/gpu-prototype"]
 interruptible = []
 font-faces = ["ml2d-render/font-faces"]

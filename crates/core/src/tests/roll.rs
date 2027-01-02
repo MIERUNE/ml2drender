@@ -217,7 +217,6 @@ fn a_roll_turns_the_air_around_a_globe() {
     }
 }
 
-#[cfg(feature = "cpu-extrusion")]
 #[test]
 fn shadows_end_with_the_map_below_the_horizon() {
     let wide = View { width: 1024, height: 256, ..view(0.) };
@@ -232,4 +231,68 @@ fn shadows_end_with_the_map_below_the_horizon() {
     assert!(changed > 1000, "{changed}");
     // The map leaves the same pixels empty, and nothing is darkened there.
     assert!(pixels.iter().zip(&plain).all(|(a, b)| (a[3] == 0) == (b[3] == 0)));
+}
+
+#[test]
+fn standard_render_draws_terrain_and_height_mode_lines() {
+    // 1. GeoJSON heightMode ("absolute" vs "ground") elevated line via standard Renderer::render().
+    let line_style = |mode: &str, height: f64| {
+        json!({
+            "version": 8,
+            "sources": {
+                "elev": {
+                    "type": "geojson",
+                    "heightMode": mode,
+                    "data": {
+                        "type": "Feature",
+                        "properties": {},
+                        "geometry": {
+                            "type": "LineString",
+                            "coordinates": [[-0.001, 0.0, height], [0.001, 0.0, height]]
+                        }
+                    }
+                }
+            },
+            "layers": [
+                {"id": "bg", "type": "background", "paint": {"background-color": "#ffffff"}},
+                {"id": "elev-line", "type": "line", "source": "elev", "paint": {"line-color": "#ff0000", "line-width": 6}}
+            ]
+        })
+    };
+    let flat = draw(&line_style("ground", 0.), view(0.), 50., 0.);
+    let lifted = draw(&line_style("absolute", 80.), view(0.), 50., 0.);
+    assert!(lifted.iter().any(|p| p[0] > 200 && p[1] < 50 && p[2] < 50), "elevated line should draw red pixels");
+    assert!(differing(&flat, &lifted) > 0.005, "heightMode=absolute should shift the line on pitched views");
+
+    // 2. Terrain style via standard Renderer::render() (using a synthetic terrarium DEM tile).
+    let dem_rgba = [128u8, 50, 0, 255].repeat(4 * 4);
+    let dem_png = crate::encode_png(&dem_rgba, 4, 4).unwrap();
+    let terrain_style = json!({
+        "version": 8,
+        "terrain": {"source": "dem", "exaggeration": 1.0},
+        "sources": {
+            "dem": {"type": "raster-dem", "tiles": ["local://dem/{z}/{x}/{y}.png"], "tileSize": 256, "encoding": "terrarium", "maxzoom": 14},
+            "box": {"type": "geojson", "data": square([0.0001, 0.00005], 0.0003, "#00f", 30.)}
+        },
+        "layers": [
+            {"id": "bg", "type": "background", "paint": {"background-color": "#eeeeee"}},
+            {"id": "bldg", "type": "fill-extrusion", "source": "box",
+                "paint": {"fill-extrusion-color": "#0000ff", "fill-extrusion-height": 30}}
+        ]
+    });
+    let mut r = Renderer::new(&terrain_style.to_string(), view(0.)).unwrap();
+    assert!(r.set_pitch(45.));
+    for _ in 0..8 {
+        let needs = r.needs();
+        if needs.is_empty() {
+            break;
+        }
+        for res in needs {
+            r.provide(&res.url, Some(&dem_png));
+        }
+    }
+    assert!(r.needs().is_empty());
+    let pixels = r.render().unwrap();
+    let blue = pixels.as_chunks::<4>().0.iter().filter(|p| p[2] > 150 && p[0] < 80).count();
+    assert!(blue > 500, "terrain + fill-extrusion should render via standard render(), got {blue} blue pixels");
 }

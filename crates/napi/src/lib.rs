@@ -19,6 +19,7 @@ pub struct View {
     pub zoom: f64,
     pub bearing: f64,
     pub pitch: Option<f64>,
+    pub roll: Option<f64>,
     pub width: u32,
     pub height: u32,
     pub pixel_ratio: f64,
@@ -309,6 +310,7 @@ impl Renderer {
     pub fn set_view(&self, view: View) -> Result<()> {
         with(self.shared()?, |r| {
             r.set_pitch(view.pitch.unwrap_or_default());
+            r.set_roll(view.roll.unwrap_or_default());
             r.set_view(view.into());
         })
     }

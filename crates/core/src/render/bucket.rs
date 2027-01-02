@@ -569,7 +569,7 @@ impl BucketKey {
 pub type TileBuckets = RefCell<HashMap<BucketKey, Rc<dyn std::any::Any>>>;
 
 /// A tile's features for one style layer, with its clip mask.
-#[cfg_attr(feature = "gpu-prototype", derive(Clone, Copy))]
+#[derive(Clone, Copy)]
 pub struct TileFeatures<'a> {
     pub tile: RenderTile,
     pub mask: &'a Mask,

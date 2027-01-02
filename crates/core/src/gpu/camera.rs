@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 //! Perspective in the rotated map plane shared by terrain, roofs, walls and their pick triangles.
 use crate::projection::Tilt;
 use crate::{

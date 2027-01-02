@@ -141,6 +141,15 @@ pub unsafe extern "C" fn ml2d_renderer_set_pitch(r: *mut Renderer, pitch: f64) -
     unsafe { &mut *r }.set_pitch(pitch)
 }
 
+/// Turn the screen clockwise in degrees before setting a view (`ml2d_render::Renderer::set_roll`).
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_roll(r: *mut Renderer, roll: f64) -> bool {
+    unsafe { &mut *r }.set_roll(roll)
+}
+
 /// A Web Mercator camera (`ml2d_render::View`), keeping the resources the renderer has; `tiled`
 /// for a tile of the grid.
 ///

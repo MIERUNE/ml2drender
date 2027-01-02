@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 //! What changed in a bucket, or in the feature states, since a consumer last read it.
 //!
 //! Asking changes nothing, so a consumer whose frame failed, or a second consumer, gets the same

@@ -34,7 +34,7 @@ function bgStyle(color: string): StyleSpecification {
   return { version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': color } }] };
 }
 
-/** Verify non-fatal diagnostics for unsupported 2D features across submission paths. */
+/** Verify non-fatal diagnostics for unsupported features across submission paths. */
 async function checkUnsupportedDiagnostics(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
   const polygon = {
     type: 'Feature' as const,
@@ -43,23 +43,20 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
   };
   const unsupportedBase = (bgColor: string, extra?: Partial<StyleSpecification>): StyleSpecification => ({
     version: 8,
-    terrain: { source: 'dem', exaggeration: 1.5 },
     sources: {
-      dem: { type: 'raster-dem', tiles: ['test://dem/{z}/{x}/{y}'] },
       box: { type: 'geojson', data: polygon },
       vid: { type: 'video', urls: ['test://movie.mp4'], coordinates: [[-10, 10], [10, 10], [10, -10], [-10, -10]] },
     },
     layers: [
       { id: 'bg', type: 'background', paint: { 'background-color': bgColor } },
-      // Keep the background visible for paint edits. Both the extrusion and its ref are unsupported.
-      { id: 'extrude', type: 'fill-extrusion', source: 'box', layout: { visibility: 'none' }, paint: { 'fill-extrusion-color': '#00ff00', 'fill-extrusion-height': 10 } },
-      { id: 'extrude-ref', ref: 'extrude', paint: { 'fill-extrusion-color': '#0000ff' } } as never,
+      // Keep the background visible for paint edits. Both the custom layer and its ref are unsupported.
+      { id: 'custom-layer', type: 'custom', layout: { visibility: 'none' } } as never,
+      { id: 'custom-ref', ref: 'custom-layer' } as never,
     ],
     ...extra,
   });
 
   const expectedStyleDiags = [
-    { path: 'style.terrain', code: 'unsupported' as SessionDiagnosticCode },
     { path: 'style.sources.vid.type', code: 'unsupported' as SessionDiagnosticCode },
     { path: 'style.layers[1].type', code: 'unsupported' as SessionDiagnosticCode },
     { path: 'style.layers[2].ref', code: 'unsupported' as SessionDiagnosticCode },
@@ -70,7 +67,7 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
       return { path, code };
     });
 
-  // 1. Fresh session: unsupported features warn without blocking 2D rendering.
+  // 1. Fresh session: unsupported features warn without blocking rendering.
   const fresh = create({ loadResource: async () => null });
   try {
     const initial = await fresh.submit({ view, style: unsupportedBase('#ff0000') });
@@ -100,45 +97,54 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
     assert.equal(clean.status, 'applied');
     assert.deepEqual(clean.diagnostics, []);
 
-    // 6. Adding an extrusion warns and leaves the 2D background intact.
-    const addedLayer: StyleSpecification = {
+    // 6. Adding fill-extrusion and terrain produces no unsupported diagnostics and renders the extrusion.
+    const supported3d: StyleSpecification = {
       version: 8,
-      sources: { box: { type: 'geojson', data: polygon } },
+      terrain: { source: 'dem', exaggeration: 1.5 },
+      sources: {
+        dem: { type: 'raster-dem', tiles: ['test://dem/{z}/{x}/{y}'] },
+        box: { type: 'geojson', data: polygon },
+      },
       layers: [
         { id: 'bg', type: 'background', paint: { 'background-color': '#ff0000' } },
         { id: 'extrude', type: 'fill-extrusion', source: 'box', paint: { 'fill-extrusion-color': '#00ff00', 'fill-extrusion-height': 10 } },
       ],
     };
-    const inc = await fresh.submit({ view, style: addedLayer });
+    const inc = await fresh.submit({ view, style: supported3d });
     assert.equal(inc.status, 'applied');
-    assert.deepEqual(stripMsg(inc.diagnostics), [{ path: 'style.layers[1].type', code: 'unsupported' }]);
-    assert.deepEqual(await centerPixel(fresh), red);
+    assert.deepEqual(inc.diagnostics, []);
+    assert.notDeepEqual(await centerPixel(fresh), red);
   } finally {
     fresh.dispose();
   }
 
-  // 7. view.pitch diagnostics: 0 is silent, non-zero warns and toggles cleanly, non-finite rejects.
+  // 7. view.pitch (0..=85) and view.roll (finite): supported without diagnostics; invalid values reject.
   const pitchSession = create();
   try {
-    const pitch0 = await pitchSession.submit({ view: { ...view, pitch: 0 } as View, style: bgStyle('#ff0000') });
+    const pitch0 = await pitchSession.submit({ view: { ...view, pitch: 0, roll: 0 }, style: bgStyle('#ff0000') });
     assert.equal(pitch0.status, 'applied');
     assert.deepEqual(pitch0.diagnostics, []);
 
-    const pitch45 = await pitchSession.submit({ view: { ...view, pitch: 45 } as View, style: bgStyle('#ff0000') });
+    const pitch45 = await pitchSession.submit({ view: { ...view, pitch: 45, roll: 15 }, style: bgStyle('#ff0000') });
     assert.equal(pitch45.status, 'applied');
-    assert.deepEqual(stripMsg(pitch45.diagnostics), [{ path: 'view.pitch', code: 'unsupported' }]);
+    assert.deepEqual(pitch45.diagnostics, []);
     assert.deepEqual(await centerPixel(pitchSession), red);
 
-    const pitch45Again = await pitchSession.submit({ view: { ...view, pitch: 45 } as View, style: bgStyle('#ff0000') });
+    const pitch45Again = await pitchSession.submit({ view: { ...view, pitch: 45, roll: 15 }, style: bgStyle('#ff0000') });
     assert.equal(pitch45Again.status, 'unchanged');
-    assert.deepEqual(pitch45Again.diagnostics, pitch45.diagnostics);
+    assert.deepEqual(pitch45Again.diagnostics, []);
 
-    const backTo0 = await pitchSession.submit({ view: { ...view, pitch: 0 } as View, style: bgStyle('#ff0000') });
+    const backTo0 = await pitchSession.submit({ view: { ...view, pitch: 0, roll: 0 }, style: bgStyle('#ff0000') });
     assert.equal(backTo0.status, 'applied');
     assert.deepEqual(backTo0.diagnostics, []);
 
-    for (const badPitch of [NaN, Infinity, '45', null]) {
+    for (const badPitch of [-1, 86, NaN, Infinity, '45', null]) {
       const bad = await pitchSession.submit({ view: { ...view, pitch: badPitch } as unknown as View, style: bgStyle('#ff0000') });
+      assert.equal(bad.status, 'rejected');
+      assert.deepEqual(stripMsg(bad.diagnostics), [{ path: 'view', code: 'invalid' }]);
+    }
+    for (const badRoll of [NaN, Infinity, -Infinity, '15', null]) {
+      const bad = await pitchSession.submit({ view: { ...view, roll: badRoll } as unknown as View, style: bgStyle('#ff0000') });
       assert.equal(bad.status, 'rejected');
       assert.deepEqual(stripMsg(bad.diagnostics), [{ path: 'view', code: 'invalid' }]);
     }
@@ -153,23 +159,21 @@ async function checkUnsupportedDiagnostics(create: (options?: InitOptions & Snap
       scope: '3d',
       style: {
         sources: {
-          box: { type: 'geojson', data: polygon },
           vid: { type: 'video', urls: ['test://ov.mp4'], coordinates: [[-1, 1], [1, 1], [1, -1], [-1, -1]] },
         },
         layers: [
-          { id: 'extrude', type: 'fill-extrusion', source: 'box', paint: { 'fill-extrusion-color': '#00ff00', 'fill-extrusion-height': 5 } },
+          { id: 'custom-ov', type: 'custom' } as never,
           { id: 'waiting', type: 'circle', source: 'absent', paint: { 'circle-color': '#0000ff' } },
         ],
       },
     };
     const combined = await overlaySession.submit({
-      view: { ...view, pitch: 30 } as View,
+      view: { ...view, pitch: 30 },
       style: unsupportedBase('#ff0000'),
       overlays: [overlay],
     });
     assert.equal(combined.status, 'applied');
     assert.deepEqual(stripMsg(combined.diagnostics), [
-      { path: 'view.pitch', code: 'unsupported' },
       ...expectedStyleDiags,
       { path: 'overlays[0].style.sources.vid.type', code: 'unsupported' },
       { path: 'overlays[0].style.layers[0].type', code: 'unsupported' },

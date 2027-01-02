@@ -15,7 +15,6 @@ pub(crate) struct Edits {
     /// Elements that nothing refers to any more.
     pub(crate) unused: usize,
     /// Positions in the drawing order of the bucket.
-    #[cfg(feature = "gpu-prototype")]
     pub(super) log: super::changes::ChangeLog<usize>,
 }
 

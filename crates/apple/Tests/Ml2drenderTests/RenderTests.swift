@@ -531,8 +531,9 @@ final class RenderTests: XCTestCase {
             ],
         ]))
         let image = try await renderer.renderView(View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32))
-        // Both unsupported layers leave the white background intact.
-        XCTAssertEqual(at(image, 32, 16), [255, 255, 255, 255])
+        // fill-extrusion renders in standard builds while unknown layer types are skipped.
+        let px = at(image, 32, 16)
+        XCTAssertTrue(px[0] < 50 && px[1] < 50 && px[2] > 150 && px[3] == 255, "\(px)")
     }
 
     func testCustomMissing() async throws {

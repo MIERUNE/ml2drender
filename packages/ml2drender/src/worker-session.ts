@@ -40,7 +40,7 @@ export interface WorkerPresentedMap extends CrsScreenTransform {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. */
-  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
+  readonly view: Required<ReadonlyView>;
   /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
   readonly attributions: readonly Attribution[];
   /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
@@ -163,7 +163,7 @@ interface WireUpdate {
 interface WireFrame {
   readonly revision: number;
   readonly sequence: number;
-  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
+  readonly view: Required<ReadonlyView>;
   readonly width: number;
   readonly height: number;
   /** The pixels, unless there is a `bitmap`. */
@@ -200,11 +200,11 @@ interface Submission {
   readonly detached?: readonly DetachedSource[];
 }
 
-// Only combine ordinary cameras. Let the session report malformed inputs and
-// pitch diagnostics in order, so a bad view can never replace a valid one.
+// Only combine ordinary cameras. Let the session report malformed inputs in
+// order, so a bad view can never replace a valid one.
 function ordinaryCamera(view: MapSnapshot['view']): boolean {
   try {
-    if (!Array.isArray(view.center) || view.center.length !== 2 || 'pitch' in view) return false;
+    if (!Array.isArray(view.center) || view.center.length !== 2) return false;
     coreView(view, false);
     return true;
   } catch {

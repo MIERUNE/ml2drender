@@ -177,7 +177,7 @@ export class WasmBackend implements Backend {
         if (gpu && !fallback) {
           const { width, height } = pixelSize(view);
           const picture = gpu.paint(core, width, height, () => this.wasm.renderer_gpu_reset!(handle), () => {
-            check(this.wasm, this.wasm.renderer_gpu_frame_ms!(handle, 0, oldest, nowMs ?? performance.now(), fadeDuration));
+            check(this.wasm, this.wasm.renderer_gpu_frame_ms!(handle, 'projjson' in view ? 0 : view.pitch ?? 0, oldest, nowMs ?? performance.now(), fadeDuration));
             return gpuFrameOutput(this.wasm);
           });
           if ('bitmap' in picture) {
@@ -500,8 +500,11 @@ export class WasmBackend implements Backend {
   private setView(handle: number, view: (CoreView & { pan?: PixelPan }) | CoreBox, projjsonBytes?: Uint8Array) {
     const w = this.wasm;
     const pitch = 'projjson' in view ? 0 : view.pitch ?? 0;
+    const roll = 'projjson' in view ? 0 : view.roll ?? 0;
     if (w.renderer_set_pitch) check(w, w.renderer_set_pitch(handle, pitch));
     else if (pitch) throw new Error('This Wasm module does not support pitch');
+    if (w.renderer_set_roll) check(w, w.renderer_set_roll(handle, roll));
+    else if (roll) throw new Error('This Wasm module does not support roll');
     if (!('projjson' in view)) {
       const ok = view.pan && w.renderer_set_pixel_pan
         ? w.renderer_set_pixel_pan(handle, view.lng, view.lat, view.zoom, view.width, view.height,

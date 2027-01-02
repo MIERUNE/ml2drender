@@ -327,9 +327,7 @@ impl CompiledSource {
             VmSource::GeoJson(mut src) => {
                 attribution = src.options.attribution.take().map(Arc::from);
                 let mut config = GeoJsonConfig::from_options(src.options, identity_proj);
-                if cfg!(feature = "gpu-prototype") {
-                    config.options.height_mode = mode;
-                }
+                config.options.height_mode = mode;
                 let data = match src.data {
                     J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
                     data => Data::GeoJson {

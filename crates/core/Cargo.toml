@@ -11,10 +11,8 @@ publish = false
 render-tests = []
 # Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
 scene-capture = []
-# WebGPU commands and software perspective. Add cpu-extrusion for ordinary CPU building draws.
+# WebGPU command stream and buffer caches.
 gpu-prototype = ["dep:serde"]
-# Experimental CPU building rendering. Standard 2D builds skip this layer.
-cpu-extrusion = []
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
 font-faces = [

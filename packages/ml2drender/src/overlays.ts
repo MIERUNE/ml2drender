@@ -120,7 +120,7 @@ function reuse<T>(next: Record<string, T>, old?: Record<string, T>) {
 }
 
 const SUPPORTED_LAYERS = new Set([
-  'background', 'fill', 'line', 'circle', 'symbol', 'raster', 'heatmap', 'hillshade', 'color-relief',
+  'background', 'fill', 'fill-extrusion', 'line', 'circle', 'symbol', 'raster', 'heatmap', 'hillshade', 'color-relief',
 ]);
 const SUPPORTED_SOURCES = new Set(['vector', 'raster', 'raster-dem', 'geojson', 'image']);
 
@@ -129,13 +129,6 @@ function unsupportedDiagnostics(
   prefix: string,
   diagnostics: SessionDiagnostic[],
 ): void {
-  if ('terrain' in style && style.terrain !== undefined && style.terrain !== null) {
-    diagnostics.push(Object.freeze({
-      path: `${prefix}.terrain`,
-      message: 'Terrain is not supported in 2D rendering',
-      code: 'unsupported' as const,
-    }));
-  }
   if (style.sources && typeof style.sources === 'object' && !Array.isArray(style.sources)) {
     for (const [id, source] of Object.entries(style.sources)) {
       if (source && typeof source === 'object' && typeof source.type === 'string' && !SUPPORTED_SOURCES.has(source.type)) {

@@ -38,7 +38,6 @@ mod layer_draw;
 mod layer_traits;
 use layer_draw::LayerPass;
 pub(crate) mod geojson;
-#[cfg(feature = "gpu-prototype")]
 mod gpu;
 #[cfg(feature = "gpu-prototype")]
 pub use gpu::{GpuFrame, GpuFramePart};
@@ -621,14 +620,12 @@ pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
     defer_hits: bool,
-    #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
     /// How far the camera tilts, in degrees.
     pitch: f64,
     /// How far the screen turns after the camera is tilted, in degrees.
     roll: f64,
-    /// Whether frames are for a GPU, which can show terrain.
-    #[cfg(feature = "gpu-prototype")]
+    /// Whether frames use the tilted / perspective camera (shared by CPU and WebGPU).
     gpu_view: bool,
     hit_inputs: Vec<query::deferred::Inputs>,
     /// Whether the camera changed since the last frame.
@@ -670,7 +667,6 @@ pub struct Renderer {
     /// The collision grid of the last placement, cleared and reused by the next.
     collision: std::cell::RefCell<Option<symbol::placement::CollisionIndex>>,
     last_placement: std::cell::RefCell<Option<render_passes::LastPlacement>>,
-    #[cfg(feature = "cpu-extrusion")]
     shadow_strips: std::cell::RefCell<render::extrusion::Kept>,
     /// Tile URLs returned by `needs()` and not yet provided, with their source, tile and density.
     /// `provide` matches against these, so a view change in between does not lose them.
@@ -845,11 +841,9 @@ impl Renderer {
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
-            #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
             pitch: 0.,
             roll: 0.,
-            #[cfg(feature = "gpu-prototype")]
             gpu_view: false,
             defer_hits: false,
             hit_inputs: Vec::new(),
@@ -872,7 +866,6 @@ impl Renderer {
             glyph_preview: false,
             collision: Default::default(),
             last_placement: Default::default(),
-            #[cfg(feature = "cpu-extrusion")]
             shadow_strips: Default::default(),
             #[cfg(test)]
             probe: Default::default(),
@@ -1018,7 +1011,6 @@ impl Renderer {
         self.fades = symbol_fades;
         self.paint_transitions = transitions;
         self.raster_fades = raster_fades;
-        #[cfg(feature = "cpu-extrusion")]
         self.shadow_strips.get_mut().retain_ids(|id| {
             compiled.style.layers.iter().any(|l| l.layer_type() == &LayerType::FillExtrusion && l.id() == id)
         });
@@ -1101,18 +1093,24 @@ impl Renderer {
     }
 
     /// Whether a roll applies to the view.
-    #[cfg(feature = "gpu-prototype")]
     fn turns_screen(&self) -> bool {
         self.roll != 0. && !self.tiled() && !matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
+    }
+
+    /// Whether standard CPU rendering should drape the flat ground picture (terrain or elevated lines on Mercator).
+    pub(crate) fn wants_software_drape(&self, view: &View) -> bool {
+        !self.gpu_view
+            && !view.tiled
+            && view.margin == 0
+            && self.roll == 0.
+            && (0.0..=60.).contains(&self.pitch)
+            && (self.lifts_ground() || self.style.layers.iter().any(|l| self.line_height(l).is_some()))
     }
 
     /// Whether the view is that of a tilted flat map without terrain. That is a globe before it bends.
     fn tilts_flat_map(&self, view: &View) -> bool {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
-        let level = cfg_select! {
-            feature = "gpu-prototype" => self.gpu.drapes || !self.lifts_ground(),
-            _ => true,
-        };
+        let level = self.gpu.drapes || !self.lifts_ground() || self.wants_software_drape(view);
         self.pitch != 0.
             && level
             && self.style.globeness_with_state(zoom, self.global_state.as_ref()) == 0.
@@ -1133,21 +1131,14 @@ impl Renderer {
                 }
             }
             let clamped = View { zoom, ..view };
-            let more = cfg_select! {
-                feature = "gpu-prototype" => self.drape_picture(&clamped, globeness),
-                _ => [0.; 4],
-            };
+            let more = self.drape_picture(&clamped, globeness);
             let [pitch, roll] = if view.tiled { [0.; 2] } else { [self.pitch, self.roll] };
             let (warp, mercator) = reproject::Warp::new_rolled_globe(&clamped, globeness, pitch, roll, more);
-            #[cfg(feature = "gpu-prototype")]
             let mercator = self.over_relief(&clamped, &warp, mercator);
             self.view = mercator.unwrap_or(clamped);
             self.replace_projection(Some(ActiveProjection::Globe { view, warp: Rc::new(warp) }));
         } else {
-            #[cfg(feature = "gpu-prototype")]
-            {
-                self.gpu.draped = None;
-            }
+            self.gpu.draped = None;
             self.view = view;
             self.replace_projection(None);
         }
@@ -1182,7 +1173,6 @@ impl Renderer {
             }
         };
         self.transform.set_margin(v.margin);
-        #[cfg(feature = "gpu-prototype")]
         if let Some(reach) = self.ground_reach() {
             self.transform.set_reach(Some(reach));
         }
@@ -1487,10 +1477,7 @@ impl Renderer {
             self.forget_draw_zooms();
         }
         *self.last_placement.get_mut() = None;
-        #[cfg(feature = "cpu-extrusion")]
-        {
-            *self.shadow_strips.get_mut() = Default::default();
-        }
+        *self.shadow_strips.get_mut() = Default::default();
         self.glyphs.store.set_keep_files(keep);
         if keep {
             self.output_space.disarm();
@@ -1571,10 +1558,7 @@ impl Renderer {
         self.invalidate_frame();
         self.output_space.reset(!self.keep_buckets);
         *self.last_placement.get_mut() = None;
-        #[cfg(feature = "cpu-extrusion")]
-        {
-            *self.shadow_strips.get_mut() = Default::default();
-        }
+        *self.shadow_strips.get_mut() = Default::default();
         self.raster_fades = None;
         self.requested.get_mut().clear();
         self.glyphs.clear_requests();
@@ -1748,7 +1732,7 @@ impl Renderer {
 
     /// Whether the source of a layer is needed. Perspective frames draw globe buildings separately from the base map.
     fn loads_layer(&self, layer: &style::Layer) -> bool {
-        self.draws_layer(layer) || (cfg!(feature = "gpu-prototype") && layer_traits::traits(layer.layer_type()).drawn)
+        self.draws_layer(layer) || layer_traits::traits(layer.layer_type()).drawn
     }
 
     /// Sources referenced by layers visible at the current zoom.
@@ -1763,7 +1747,6 @@ impl Renderer {
             .iter()
             .filter(|l| self.loads_layer(l) && !l.is_hidden(&eval_ctx))
             .filter_map(|l| l.source());
-        #[cfg(feature = "gpu-prototype")]
         let used = used.chain(self.terrain_source().map(|(id, _)| id));
         used.collect()
     }
@@ -1792,13 +1775,10 @@ impl Renderer {
         ctx
     }
 
-    // Only the experimental perspective API tilts explicit CRS viewports.
     fn projected_pitch(&self, view: &reproject::ProjectedView) -> f64 {
-        #[cfg(feature = "gpu-prototype")]
-        if self.gpu_view && !view.tiled && view.margin == 0 {
+        if !view.tiled && view.margin == 0 && (0.0..=60.).contains(&self.pitch) {
             return self.pitch;
         }
-        let _ = view;
         0.
     }
 
@@ -1811,7 +1791,6 @@ impl Renderer {
         if self.tiled() || self.transform.identity {
             return 0.;
         }
-        #[cfg(feature = "gpu-prototype")]
         if let Some(pitch) = self.gpu.ground_pitch {
             return pitch;
         }
@@ -1825,11 +1804,7 @@ impl Renderer {
     fn ctx_for<'a>(&'a self, transform: &'a Transform) -> render::Ctx<'a> {
         let mut ctx = render::Ctx::new(transform, self.sprites.images());
         ctx.pitch = self.style_pitch();
-        #[cfg(feature = "gpu-prototype")]
-        {
-            ctx.stands =
-                self.gpu.software_lift.as_ref().map(|_| transform.warp().is_some_and(|w| w.relief().is_some()));
-        }
+        ctx.stands = self.gpu.software_lift.as_ref().map(|_| transform.warp().is_some_and(|w| w.relief().is_some()));
         #[cfg(feature = "label-reports")]
         {
             ctx.keep_label_text = self.label_reports;
@@ -1837,12 +1812,9 @@ impl Renderer {
         ctx.text_quality = self.text_quality;
         ctx.line_breaking = self.line_breaking;
         ctx.keep_buckets = self.keep_buckets;
-        #[cfg(feature = "cpu-extrusion")]
-        {
-            ctx.shadow_strips = Some(&self.shadow_strips);
-            ctx.light = self.style.light.as_deref();
-            ctx.tiled = self.tiled();
-        }
+        ctx.shadow_strips = Some(&self.shadow_strips);
+        ctx.light = self.style.light.as_deref();
+        ctx.tiled = self.tiled();
         ctx.source_state = self.style.source_filters.state(self.global_state.as_ref());
         #[cfg(feature = "scene-capture")]
         {
@@ -1968,11 +1940,27 @@ impl Renderer {
         self.render_output(oldest).map(FrameOutput::into_bytes)
     }
 
+    fn needs_auto_perspective(&self) -> bool {
+        let margin = self.active_warp().map_or(self.view.margin != 0, |w| w.margin != 0);
+        if self.tiled() || self.transform.identity || margin || !(0.0..=60.).contains(&self.pitch) {
+            return false;
+        }
+        let projected = matches!(self.projection.active(), Some(ActiveProjection::Projected(..)));
+        let globe = self.active_warp().is_some_and(|w| w.globeness() > 0.);
+        if self.turns_screen() {
+            return globe && !self.lifts_ground() && self.needs_software_surface(true);
+        }
+        self.lifts_ground() || self.needs_software_surface(globe || (projected && self.pitch != 0.))
+    }
+
     /// Like [Self::render_retaining], with shareable output for bindings.
     #[doc(hidden)]
     pub fn render_output(&mut self, oldest: u64) -> Result<FrameOutput, Error> {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
+        }
+        if self.gpu.ground_pitch.is_none() && self.needs_auto_perspective() {
+            return self.render_at_pitch(self.pitch).map(FrameOutput::Owned);
         }
         self.change_pixels(Change::EndFade);
         self.fades = None;
@@ -2041,6 +2029,17 @@ impl Renderer {
         interrupt: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<(FrameOutput, bool)>, Error> {
         let now_ms = now_ms.filter(|t| t.is_finite());
+        if self.gpu.ground_pitch.is_none() && self.needs_auto_perspective() {
+            if interrupt.is_some_and(|stop| stop()) {
+                return Ok(None);
+            }
+            return match now_ms {
+                Some(now) => self
+                    .render_at_pitch_ms(self.pitch, oldest, now, symbol_fade_duration)
+                    .map(|(bytes, pending)| Some((FrameOutput::Owned(bytes), pending))),
+                None => self.render_at_pitch(self.pitch).map(|bytes| Some((FrameOutput::Owned(bytes), false))),
+            };
+        }
         let symbol_time = now_ms
             .filter(|_| symbol_fade_duration.is_finite() && symbol_fade_duration > 0.0)
             .map(|t| t / symbol_fade_duration)
@@ -2055,8 +2054,6 @@ impl Renderer {
         now_ms: Option<f64>,
         interrupt: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<(FrameOutput, bool)>, Error> {
-        // The CPU draws no terrain, and so no more than the view from above.
-        #[cfg(feature = "gpu-prototype")]
         self.forget_reach();
         if self.tiled() {
             return self.render_output(oldest).map(|rgba| Some((rgba, false)));
@@ -2340,7 +2337,6 @@ impl Renderer {
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> =
             self.style.layers.iter().map(|l| self.draws_layer(l) && !l.is_hidden(&visible_ctx)).collect();
-        #[cfg(feature = "gpu-prototype")]
         if self.gpu.ground_pitch.is_some() {
             for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
                 *show &= *layer.layer_type() != LayerType::FillExtrusion
@@ -2444,14 +2440,9 @@ impl Renderer {
         };
         let placement_margin = view.placement.as_deref().map_or(0.0, Transform::margin);
         // Labels are placed where they are on uneven ground, also those that are part of its picture.
-        #[cfg(feature = "gpu-prototype")]
         let lifted = self.gpu.lifted_camera(t);
-        #[cfg(feature = "gpu-prototype")]
         let lift_ctx = lifted.as_ref().map(|t| self.ctx_for(t));
-        let place_ctx = cfg_select! {
-            feature = "gpu-prototype" => lift_ctx.as_ref().unwrap_or(out_ctx),
-            _ => out_ctx,
-        };
+        let place_ctx = lift_ctx.as_ref().unwrap_or(out_ctx);
         let placed = self.prepare_frame_symbols(
             &view,
             place_ctx,
@@ -2460,7 +2451,6 @@ impl Renderer {
             animation.as_mut().map(|(f, t)| (&mut **f, *t)),
             &mut visible,
         );
-        #[cfg(feature = "gpu-prototype")]
         if lifted.is_some() {
             self.gpu.placed.replace(Some(placed.clone()));
         }

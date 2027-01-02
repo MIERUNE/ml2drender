@@ -2,6 +2,7 @@
 //!
 //! The geometry stays that of a flat map, cut along a grid of cells, and the shader puts each vertex on the
 //! sphere. A turn of the globe then sends no geometry, and an edited feature replaces only its own part.
+#![cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 use super::{EXTENT, HashMap, Layer};
 use crate::expression::style::LayerType;
 use crate::tile::{RenderTile, Transform, mercator_lat};
@@ -29,6 +30,8 @@ pub(crate) struct GlobeCamera {
     bearing: f64,
     /// The sine and the cosine of the pitch.
     pitch: [f64; 2],
+    /// The sine and the cosine of the clockwise screen roll, if non-zero.
+    roll: Option<[f64; 2]>,
     size: [f64; 2],
     /// The radius of the globe and the distance of the camera from the center of the view, in CSS pixels.
     radius: f64,
@@ -109,10 +112,15 @@ impl GlobeCamera {
     pub(crate) fn new(view: &crate::View, warp: &crate::reproject::Warp) -> Self {
         let (_, radius, distance, planet) = crate::reproject::Warp::globe_projection(view, warp.globeness(), 0.);
         let size = [view.width, view.height].map(f64::from);
+        let roll = (warp.roll % 360. != 0.).then(|| {
+            let (s, c) = (-warp.roll.to_radians()).sin_cos();
+            [s, c]
+        });
         Self {
             center: view.center,
             bearing: view.bearing,
             pitch: warp.tilt().map_or([0., 1.], |t| t.0),
+            roll,
             size,
             radius,
             distance,
@@ -126,7 +134,6 @@ impl GlobeCamera {
 
     /// The globe from above, as large as the picture of the ground. It has all that is seen from there, so nothing
     /// is beside it.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn from_above(view: &crate::View, warp: &crate::reproject::Warp, reach: &crate::tile::Reach) -> Self {
         let mut globe = Self::new(view, warp);
         globe.flat.set_reach(Some(reach.clone()));
@@ -137,7 +144,6 @@ impl GlobeCamera {
     }
 
     /// Let the camera aim at the ground above the center, in radii of the globe.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn aim(&mut self, focus: f64) {
         self.focus = focus;
     }
@@ -172,7 +178,20 @@ impl GlobeCamera {
 
     /// Raised geometry may appear at both ends of the flat map during a transition.
     pub(crate) fn places(&self, ctx: &super::Ctx, tile: &RenderTile, shift: [f64; 2]) -> (Place, Option<Place>) {
-        let (turn, to_screen) = super::gpu::placement(ctx, tile, shift);
+        let world = ctx.tile_to_world(tile);
+        let screen = |p: [f64; 2]| {
+            let w = world(p);
+            ctx.transform.world_to_screen([w[0] + shift[0], w[1] + shift[1]])
+        };
+        let (a, b, right) = (screen([0., 0.]), screen([EXTENT, EXTENT]), screen([EXTENT, 0.]));
+        let side = [right[0] - a[0], right[1] - a[1]];
+        let length = side[0].hypot(side[1]);
+        let (turn, scale) = if side[1] == 0. && side[0] > 0. {
+            ([1., 0.], [b[0] - a[0], b[1] - a[1]])
+        } else {
+            (side.map(|v| v / length), [length; 2])
+        };
+        let to_screen = [scale[0] / EXTENT, scale[1] / EXTENT, a[0], a[1]];
         let place = Place { numbers: self.numbers(tile, shift), turn, to_screen };
         let mut other = place;
         let second = self.other_side(&mut other.numbers, turn, &mut other.to_screen).then_some(other);
@@ -287,17 +306,12 @@ impl GlobeCamera {
         let [x, y, z] = [row(0), row(4), row(12)];
         let mix = |flat: f64, round: f64| flat + (round - flat) * g[19];
         let depth = mix(flat[2], z);
-        Some((
-            [
-                (mix(flat[0], x) + depth) * w / 2.,
-                (depth - mix(flat[1], y)) * h / 2.,
-                depth - NEAR,
-                depth,
-                -2. * row(8),
-                raised,
-            ],
-            v,
-        ))
+        let (dx, dy) = (mix(flat[0], x) * w / 2., -mix(flat[1], y) * h / 2.);
+        let (dx, dy) = match self.roll {
+            Some([s, c]) => (dx * c - dy * s, dx * s + dy * c),
+            None => (dx, dy),
+        };
+        Some(([dx + depth * w / 2., dy + depth * h / 2., depth - NEAR, depth, -2. * row(8), raised], v))
     }
 
     fn numbers_at(&self, tile: &RenderTile, lng: f64, shift: [f64; 2]) -> [f32; NUMBERS] {

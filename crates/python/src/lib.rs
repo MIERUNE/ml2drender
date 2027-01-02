@@ -74,9 +74,11 @@ impl Renderer {
         margin: u32,
         tiled: bool,
         pitch: f64,
+        roll: f64,
     ) {
         let center = [lng, lat];
         self.core().set_pitch(pitch);
+        self.core().set_roll(roll);
         self.core().set_view(ml2d_render::View { center, zoom, bearing, width, height, pixel_ratio, margin, tiled });
     }
 

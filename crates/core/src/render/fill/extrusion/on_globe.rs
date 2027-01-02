@@ -6,6 +6,7 @@ use crate::render::globe::{self, Grid, Place};
 /// The buildings of a tile on a globe. Each vertex has its place in tile units, its height in meters, its color
 /// without light, its normal as [east, south, up], the vertical gradient, the occlusion, and how far around the
 /// footprint it is if it is on a wall with a pattern (`Reach::at`). None of that depends on the camera or the light.
+#[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 pub(crate) struct GlobeBuildings {
     pub(crate) tile: RenderTile,
     pub(crate) place: Place,
@@ -61,7 +62,7 @@ pub(crate) fn globe_extrusions(
         .layout_properties()
         .is_set(Layout::FillExtrusionRoundedCornerDistance)
         .then(|| layer.layout(Layout::FillExtrusionRoundedCornerDistance));
-    let mut shaper = super::super::gpu::Shaper::default();
+    let mut shaper = super::Shaper::default();
     let mut buffers = Default::default();
     let mut found = Vec::new();
     let buildings = BuildingPaint::new(layer, ctx);

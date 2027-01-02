@@ -773,8 +773,9 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         }
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)
         rgba = await render(style, view)
-        # Both unsupported layers leave the white background intact.
-        self.assertEqual(tuple(rgba[(16 * 64 + 32) * 4 :][:4]), (255, 255, 255, 255))
+        # fill-extrusion renders in standard builds while unknown layer types are skipped.
+        r, g, b, a = rgba[(16 * 64 + 32) * 4 :][:4]
+        self.assertTrue(r < 50 and g < 50 and b > 150 and a == 255, (r, g, b, a))
 
     async def test_custom_missing(self):
         view = ml2drender.View((140.0, 37.0), 4.0, 64, 32)

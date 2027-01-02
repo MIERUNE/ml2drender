@@ -85,7 +85,7 @@ export interface DisplayFrame {
   /** Draw order within the session, including previews of the same revision. */
   readonly sequence: number;
   /** Requested camera with defaults filled in. Dimensions here are in CSS pixels. */
-  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
+  readonly view: Required<ReadonlyView>;
   /** Physical width in pixels. */
   readonly width: number;
   /** Physical height in pixels. */
@@ -117,7 +117,7 @@ export interface PresentedMap extends CrsScreenTransform {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. Queries include the renderer's camera constraints. */
-  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
+  readonly view: Required<ReadonlyView>;
   /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
   readonly attributions: readonly Attribution[];
   /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
@@ -237,14 +237,15 @@ export function notifyAll<T extends unknown[]>(subscriptions: Set<(...args: T) =
 
 // A gesture can start from presented.view, which has explicit defaults.
 // Normalize before comparing both pending and applied snapshots.
-function readView(next: View): { view: View; pitchUnsupported: boolean } {
-  const rawPitch = (next as { pitch?: unknown }).pitch;
-  if (rawPitch !== undefined && !Number.isFinite(rawPitch)) throw new RangeError('pitch must be finite');
-  const { center, zoom, width, height, bearing = 0, pixelRatio = 1, margin = 0 } = next;
-  return {
-    view: { center, zoom, width, height, bearing, pixelRatio, margin },
-    pitchUnsupported: rawPitch !== undefined && rawPitch !== 0,
-  };
+function readView(next: View): View {
+  const { center, zoom, width, height, bearing = 0, pitch = 0, roll = 0, pixelRatio = 1, margin = 0 } = next;
+  if (!Number.isFinite(pitch) || pitch < 0 || pitch > 85) {
+    throw new RangeError('pitch must be between 0 and 85');
+  }
+  if (!Number.isFinite(roll)) {
+    throw new RangeError('roll must be finite');
+  }
+  return { center, zoom, width, height, bearing, pitch, roll, pixelRatio, margin };
 }
 
 /** Build a snapshot from captured parts, or return `base` if every part is the same. */
@@ -272,19 +273,11 @@ interface SourceVersions {
   overlays?: ReadonlyMap<string, SourceVersionMap>;
 }
 
-const PITCH_DIAGNOSTIC: SessionDiagnostic = Object.freeze({
-  path: 'view.pitch',
-  message: 'Non-zero view.pitch is not supported; rendering with pitch 0',
-  code: 'unsupported' as const,
-});
-
 interface Composition {
   input: MapSnapshot;
   style: StyleSpecification;
   state: CoreState;
-  styleDiagnostics: readonly SessionDiagnostic[];
   diagnostics: readonly SessionDiagnostic[];
-  pitchUnsupported: boolean;
 }
 
 // Adding the first scope or removing the last one changes the encoding
@@ -310,7 +303,7 @@ function changesDownloads(before: StyleSpecification, after: StyleSpecification)
     .some(id => a[id] !== b[id] && (loads(a[id]) || loads(b[id])));
 }
 
-function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Composition): Composition {
+function compose(input: MapSnapshot, previous?: Composition): Composition {
   if (input.overlays !== undefined && !Array.isArray(input.overlays)) {
     throw new OverlayError('overlays', 'Expected an array of overlays');
   }
@@ -327,12 +320,9 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
     && sameScopes && overlays.every((o, i) => o.globalState === old[i].globalState);
   const sameFeatureState = !!before && before.featureState === input.featureState
     && sameScopes && overlays.every((o, i) => o.featureState === old[i].featureState);
-  const { style, diagnostics: styleDiagnostics } = previous && sameStyle
-    ? { style: previous.style, diagnostics: previous.styleDiagnostics }
+  const { style, diagnostics } = previous && sameStyle
+    ? { style: previous.style, diagnostics: previous.diagnostics }
     : composeStyle(input, previous?.style);
-  const diagnostics = previous && sameStyle && previous.pitchUnsupported === pitchUnsupported
-    ? previous.diagnostics
-    : pitchUnsupported ? Object.freeze([PITCH_DIAGNOSTIC, ...styleDiagnostics]) : styleDiagnostics;
   let state: CoreState;
   if (previous && sameGlobalState && sameFeatureState) {
     state = previous.state;
@@ -350,12 +340,11 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
   } else {
     state = coreState(composeState(input), 'captured');
   }
-  return { input, style, state, styleDiagnostics, diagnostics, pitchUnsupported };
+  return { input, style, state, diagnostics };
 }
 
 interface Pending {
   input: MapSnapshot;
-  pitchUnsupported: boolean;
   composed?: Composition;
   images?: ImageSet;
   versions: SourceVersions;
@@ -368,10 +357,10 @@ interface Pending {
 }
 
 function prepare(request: Pending, backend: Backend, previous?: Applied) {
-  const { versions, pitchUnsupported } = request;
+  const { versions } = request;
   if (request.composed) return { composed: request.composed, versions, outcome: request.composed.diagnostics };
   const { input, failures, diagnostics, indices } = recoverOverlays(backend, request.input, previous?.input, previous?.failed);
-  const composed = compose(input, pitchUnsupported, previous);
+  const composed = compose(input, previous);
   if (!failures.size) return { composed, versions, outcome: composed.diagnostics };
 
   // An invalid overlay's tokens describe its own sources, never the retained ones. `submit` reads
@@ -453,9 +442,9 @@ function sourceReuser(
 }
 
 function softwareFrame(backend: ImageEncoder, input: CoreView, drawn: CoreView, result: RenderResult, revision: number, sequence: number): MapFrame {
-  const { lng, lat, width, height, zoom, bearing, pixelRatio, margin } = input;
+  const { lng, lat, width, height, zoom, bearing, pitch = 0, roll = 0, pixelRatio, margin } = input;
   const center = Object.freeze([lng, lat] as const);
-  const view = Object.freeze({ center, width, height, zoom, bearing, pixelRatio, margin });
+  const view = Object.freeze({ center, width, height, zoom, bearing, pitch, roll, pixelRatio, margin });
   let image: RenderedImage | undefined;
   const { bitmap, fallback } = result;
   const pixels = () => image ??= renderedImage(backend, drawn, bitmap ? { ...result, bytes: new Uint8Array(readBitmap(bitmap).buffer) } : result);
@@ -469,8 +458,10 @@ function softwareFrame(backend: ImageEncoder, input: CoreView, drawn: CoreView, 
 }
 
 /** What WebGPU would draw differently from the CPU, or with other coordinates than `project`. */
-function cpuOnly(style: StyleSpecification): string | undefined {
+function cpuOnly(style: StyleSpecification, view: CoreView): string | undefined {
   if (style.terrain) return 'WebGPU draws maps without terrain only';
+  if (view.roll) return 'WebGPU draws maps without roll only';
+  if ((view.pitch ?? 0) > 60) return 'WebGPU draws maps with pitch up to 60 degrees only';
 }
 
 const cameras = new WeakMap<DisplayFrame, CameraState>();
@@ -551,7 +542,7 @@ export function createSession(
     try {
       const { style, globalState, featureState } = next;
       path = 'view';
-      const { view, pitchUnsupported } = readView(next.view);
+      const view = readView(next.view);
       path = 'snapshot';
       const rawOverlays = Array.isArray(next.overlays) && !next.overlays.length ? undefined : next.overlays;
       const rawSlots = next.slots && typeof next.slots === 'object' && !Array.isArray(next.slots)
@@ -653,7 +644,7 @@ export function createSession(
       const versions: SourceVersions = { base: baseVersions, overlays: overlayVersions };
       path = 'images';
       const images = captureImages(next.images, base?.images, immutable);
-      return accept(input, images, versions, pitchUnsupported);
+      return accept(input, images, versions);
     } catch (error) {
       return Promise.resolve(rejected(path, error));
     }
@@ -664,11 +655,11 @@ export function createSession(
     const latest = pending ?? current;
     if (!latest) return Promise.resolve(rejected('snapshot', new Error('Submit a style before moving the view')));
     try {
-      const { view, pitchUnsupported } = readView(next);
+      const view = readView(next);
       const declared = 'declared' in latest ? latest.declared : latest.input;
       const owned = capture(view, (current ?? latest).input.view, immutable) as View;
       const input = ownSnapshot(current?.input, { ...declared, view: owned });
-      return accept(input, latest.images, latest.versions, pitchUnsupported);
+      return accept(input, latest.images, latest.versions);
     } catch (error) {
       return Promise.resolve(rejected('view', error));
     }
@@ -676,7 +667,7 @@ export function createSession(
 
   /** Queue a captured submission, or settle it now if nothing would change. */
   function accept(
-    input: MapSnapshot, images: ImageSet | undefined, versions: SourceVersions, pitchUnsupported: boolean,
+    input: MapSnapshot, images: ImageSet | undefined, versions: SourceVersions,
   ): Promise<SubmitOutcome> {
     let path = 'snapshot';
     try {
@@ -684,14 +675,14 @@ export function createSession(
       const sameStyle = !!queued && sameValue(input.style, queued.style)
         && sameValue(input.slots, queued.slots) && sameValue(input.overlays, queued.overlays);
       const sameImages = equalImages(images, pending?.images);
-      if (pending && sameImages && sameStyle && pending.pitchUnsupported === pitchUnsupported
+      if (pending && sameImages && sameStyle
         && sameValue(input.view, queued.view) && sameValue(input.crs, queued.crs)
         && sameValue(input.globalState, queued.globalState)
         && sameValue(input.featureState, queued.featureState)) {
         pending.versions = versions;
         return pending.promise;
       }
-      if (current && input === current.input && images === current.images && pitchUnsupported === current.pitchUnsupported) {
+      if (current && input === current.input && images === current.images) {
         // Returning to A while B is pending must also cancel B.
         cancel('superseded');
         current.declared = input;
@@ -710,7 +701,7 @@ export function createSession(
         && (input.overlays !== current?.input.overlays
           || (input.style.sources !== current?.input.style.sources && input.overlays.some(o => o.baseSources?.length)));
       if (defer) validateState(input);
-      const composed = defer ? undefined : compose(input, pitchUnsupported, current);
+      const composed = defer ? undefined : compose(input, current);
       let resolve!: Pending['resolve'];
       const promise = new Promise<SubmitOutcome>(settle => { resolve = settle; });
       // Validate a pan on the current grid now, so a burst only holds one valid
@@ -723,7 +714,7 @@ export function createSession(
         fallback.resolve({ status: 'superseded' });
         fallback = fallback.fallback;
       }
-      pending = { input, pitchUnsupported, composed, images, versions, view: camera, box, promise, resolve, fallback };
+      pending = { input, composed, images, versions, view: camera, box, promise, resolve, fallback };
       schedule();
       return promise;
     } catch (error) {
@@ -816,13 +807,12 @@ export function createSession(
       }
       const { view, images } = request;
       const { composed, outcome, versions, failed } = ready;
-      const { input, style: next, state, styleDiagnostics, diagnostics, pitchUnsupported } = composed;
+      const { input, style: next, state, diagnostics } = composed;
       if (!request.composed && previous && input.overlays === previous.input.overlays && input.style === previous.input.style
         && input.slots === previous.input.slots
         && input.view === previous.input.view && input.crs === previous.input.crs
         && input.globalState === previous.input.globalState
-        && input.featureState === previous.input.featureState && images === previous.images
-        && pitchUnsupported === previous.pitchUnsupported) {
+        && input.featureState === previous.input.featureState && images === previous.images) {
         staged?.dispose();
         previous.declared = request.input;
         previous.versions = versions;
@@ -885,7 +875,7 @@ export function createSession(
       backend.pauseDiscovery?.();
       retireBefore(Infinity);
       current = {
-        declared: request.input, input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
+        declared: request.input, input, style: next, view, state, images, versions, failed, diagnostics,
         backend, revision, grid, box,
         // A new backend is already the one further attempt at a declaration that may crash again.
         restart: crashed ? Promise.resolve() : undefined,
@@ -962,7 +952,7 @@ export function createSession(
       // Let the new draw join downloads before cancelling older draws.
       const target = active.box ? { ...active.box, pixelRatio: view.pixelRatio } : view;
       const drawing = backend.render(target, active.state, controller.signal, {
-        nowMs, panOrigin, interrupt: hints?.[interruptFlag], software: cpuOnly(active.style),
+        nowMs, panOrigin, interrupt: hints?.[interruptFlag], software: cpuOnly(active.style, view),
       });
       if (active === current) abortSuperseded();
       const result = await drawing;

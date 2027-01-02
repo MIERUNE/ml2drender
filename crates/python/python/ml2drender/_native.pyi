@@ -32,6 +32,7 @@ class Renderer:
         margin: int,
         tiled: bool,
         pitch: float,
+        roll: float,
     ) -> None:
         """Point the renderer at a Web Mercator camera, keeping the resources and tiles it has. ``tiled`` places
         labels so that tiles of the grid join."""

@@ -253,6 +253,7 @@ fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 
 /// The flat map from above, with all that a tilted camera shows of it. Its size comes in steps, so that it does not
 /// change with every pitch.
+#[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 pub(crate) fn from_above(flat: &Transform, pitch: f64) -> Transform {
     const STEP: f64 = 64.;
     let camera = Camera::new(flat, pitch, None, false);
@@ -290,7 +291,8 @@ impl Draped {
 impl Renderer {
     /// Note the picture that the CPU lays on the ground for a view, and return its `more`.
     pub(crate) fn drape_picture(&mut self, view: &View, globeness: f64) -> [f64; 4] {
-        self.gpu.draped = (self.gpu.drapes && globeness == 0.).then(|| self.picture_of(view));
+        let drapes = self.gpu.drapes || self.wants_software_drape(view);
+        self.gpu.draped = (drapes && globeness == 0.).then(|| self.picture_of(view));
         self.gpu.draped.as_ref().map_or([0.; 4], |draped| draped.more)
     }
 
@@ -386,13 +388,18 @@ impl Renderer {
         }
     }
 
-    /// The source of the style's `terrain`, if the view of a GPU can show it.
+    /// The source of the style's `terrain`, if this view can show it.
     pub(crate) fn terrain_source(&self) -> Option<(&str, &Source)> {
+        let margin = self.active_warp().map_or(self.view.margin != 0, |w| w.margin != 0);
         let flat = !matches!(self.projection.active(), Some(ActiveProjection::Globe { .. }))
             && !self.tiled()
             && !self.transform.identity;
         self.elevations().filter(|_| {
-            self.gpu_view
+            !margin
+                && !self.tiled()
+                && !self.transform.identity
+                && !self.turns_screen()
+                && (0.0..=60.).contains(&self.pitch)
                 && self.gpu.host_grid.is_none()
                 && (flat || self.gpu.draped.is_some() || self.globe().is_some())
         })

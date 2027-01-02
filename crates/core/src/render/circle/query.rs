@@ -37,7 +37,6 @@ pub(in crate::render) fn query(
                 if !c[0].is_finite() || globe.as_ref().is_some_and(|globe| globe.hides(shifted)) {
                     continue;
                 }
-                #[cfg(feature = "gpu-prototype")]
                 if index.hides_marks {
                     index.scale_there = ctx.scale_at(shifted);
                 }
@@ -82,7 +81,6 @@ impl Hit {
         Self { center, radius, grid: Some(Box::new(grid)) }
     }
 
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn center(&self) -> [f64; 2] {
         self.center
     }

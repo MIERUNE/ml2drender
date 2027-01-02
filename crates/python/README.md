@@ -125,7 +125,7 @@ Read `.pixels` on a `View`, `Tile`, `LngLatBox` or `ProjectedBox` to get the out
 
 Tiles (`render_tile`) get their labels placed so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Render tiles with no `margin`: each then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it. Other views place labels for the image alone, as MapLibre GL JS does.
 
-The standard build skips `fill-extrusion` layers. Unknown layer types are skipped.
+The standard build supports `fill-extrusion`, `terrain`, `heightMode`, `pitch` (0–85°) and `roll` on the CPU. Unknown layer types are skipped.
 
 A `style` that is not a JSON-serializable `dict` with a `layers` list raises `TypeError`; out-of-range arguments raise `ValueError` (the JavaScript packages' `RangeError`); rendering errors raise `RuntimeError`. Type hints and docstrings ship with the package (inline Python annotations, `_native.pyi` and `py.typed`). The sans-IO steps (`needs` / `provide` / `render`) stay in `ml2drender._native.Renderer`, which is not a public API.
 

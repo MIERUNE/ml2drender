@@ -5,13 +5,16 @@
 //! The executor must apply every frame's creates, writes and drops in order, even if it never
 //! presents that frame: later frames contain only what changed since.
 use crate::{
-    ActiveProjection, Error, FeatureIndex, HashMap, Renderer, View,
-    expression::style::LayerType,
+    ActiveProjection, Error, FeatureIndex, Renderer, expression::style::LayerType, render, reproject::Warp,
+    style::Layer, tile::Transform,
+};
+#[cfg(feature = "gpu-prototype")]
+use crate::{
+    HashMap, View,
     gpu::relief::Relief,
     layer_draw::LayerInput,
     query::{LayerIndex, deferred},
     render::{
-        self,
         circle::gpu::CircleRow,
         gpu::picture::{Picture, Pixels, Upload},
         gpu::{
@@ -21,30 +24,35 @@ use crate::{
         heatmap::gpu::{Heat, SpanCache, gpu_heatmap},
         raster::LayerBlend,
     },
-    reproject::Warp,
     retained::MAX_QUERY_DELTA,
     source::Data,
-    style::Layer,
     symbol::draw::gpu::{Ground as LabelGround, HeldLabels, Sheet, TileLabels, gpu_labels, has_symbol_pass},
-    tile::{RenderTile, Transform},
+    tile::RenderTile,
     tile_resolution::FrameTiles,
 };
+#[cfg(feature = "gpu-prototype")]
 use serde_json::{Value as J, json};
+#[cfg(feature = "gpu-prototype")]
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+#[cfg(feature = "gpu-prototype")]
 pub(crate) mod batch;
 pub(crate) mod bent;
 pub(crate) mod camera;
+#[cfg(feature = "gpu-prototype")]
 mod header;
+#[cfg(feature = "gpu-prototype")]
 use header::{Cover, Create, Draw, Numbers, Resize};
 pub(crate) mod relief;
 pub(crate) mod terrain;
 
+#[cfg(feature = "gpu-prototype")]
 type Key = (usize, RenderTile);
 
 /// What changes with time alone, and the time.
+#[cfg(feature = "gpu-prototype")]
 struct Clocks<'a> {
     /// In durations of a fade.
     labels: Option<(&'a mut crate::symbol::fade::Fades, f64)>,
@@ -52,10 +60,13 @@ struct Clocks<'a> {
     rasters: Option<(&'a mut crate::raster_fades::RasterFades, f64)>,
 }
 
+#[cfg(feature = "gpu-prototype")]
 const TERRAIN: usize = usize::MAX;
+#[cfg(feature = "gpu-prototype")]
 const GROUND_EFFECTS: usize = usize::MAX - 1;
 
 // Each building layer can also have a separate ground-mask draw.
+#[cfg(feature = "gpu-prototype")]
 struct Ground {
     layer: usize,
     contacts: usize,
@@ -64,6 +75,7 @@ struct Ground {
 
 // The same vertices back both the GPU upload and a frame's surface hits.
 mod elevated;
+#[cfg(feature = "gpu-prototype")]
 mod output;
 mod software;
 pub(crate) use software::GlobeRaster;
@@ -71,12 +83,14 @@ mod surface;
 pub(crate) use surface::{Surface, SurfaceRows};
 
 /// Ranges are valid only against the exact surface used to prepare the patch.
+#[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 pub(crate) struct SurfacePatch {
     base: Weak<SurfaceRows>,
     pub(crate) ranges: Vec<std::ops::Range<usize>>,
 }
 
 impl SurfacePatch {
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn new(base: &Surface) -> Self {
         Self { base: Arc::downgrade(base), ranges: Vec::new() }
     }
@@ -101,6 +115,7 @@ pub(crate) fn extrusion_triangles(rows: &[[u32; 4]]) -> impl Iterator<Item = [[u
 
 // Shared by all retained building tiles. Style edits and global state changes
 // invalidate this separately, including edits without a session revision.
+#[cfg(feature = "gpu-prototype")]
 #[derive(PartialEq)]
 struct ExtrusionFrame {
     zoom: u64,
@@ -108,23 +123,28 @@ struct ExtrusionFrame {
     states: render::changes::Revision,
 }
 
-/// What the executor holds, so that a frame can send the difference.
+/// Shared perspective/terrain state, plus WebGPU upload caches when `gpu-prototype` is enabled.
 #[derive(Default)]
 pub(crate) struct Meshes {
     pub(crate) ground_pitch: Option<f64>,
     ground_lighting: f64,
     /// The ground of the last frame.
+    #[cfg(feature = "gpu-prototype")]
     grid: Option<Arc<camera::HeightField>>,
     // The ground behind the last frame and its building foundations. Several
     // set_gpu_terrain calls can precede the next successful frame.
+    #[cfg(feature = "gpu-prototype")]
     scene_ground: (Option<Arc<camera::HeightField>>, Option<FarGrid>),
+    #[cfg(feature = "gpu-prototype")]
     far: Option<FarGrid>,
     /// A ground that the host has set, which comes before that of the style.
     host_grid: Option<Arc<camera::HeightField>>,
     surface: Option<terrain::Surface>,
     /// The ground of a globe.
+    #[cfg(feature = "gpu-prototype")]
     bent: Option<Arc<bent::Bent>>,
     /// And its picture.
+    #[cfg(feature = "gpu-prototype")]
     picture: Option<(Arc<bent::Bent>, Rc<Warp>)>,
     /// Whether the CPU drapes a picture of the flat map that is already tilted.
     pub(crate) drapes: bool,
@@ -141,37 +161,56 @@ pub(crate) struct Meshes {
     /// The camera of what stands on the ground. The labels of the last frame can only be used again with the same one.
     lifted: Option<Rc<Warp>>,
     /// Of the near ground and of the far one.
+    #[cfg(feature = "gpu-prototype")]
     grid_mesh: [Option<(u32, GridShape)>; 2],
     /// Those whose vertices the executor has.
+    #[cfg(feature = "gpu-prototype")]
     sent_grid: [Option<Arc<camera::HeightField>>; 2],
+    #[cfg(feature = "gpu-prototype")]
     next: u32,
+    #[cfg(feature = "gpu-prototype")]
     live: HashMap<Key, (u32, HeldTile)>,
     /// Features that are drawn without tiles.
+    #[cfg(feature = "gpu-prototype")]
     batches: batch::Batches,
+    #[cfg(feature = "gpu-prototype")]
     sheet: Sheet,
     /// The executor's name of the sheet, and the words that its quads and texels have room for.
+    #[cfg(feature = "gpu-prototype")]
     sheet_room: Option<(u32, [usize; 2])>,
     /// By layer and tile, and whether they are text.
     /// Those of a tile that fade out are apart from the others, so a key also counts.
+    #[cfg(feature = "gpu-prototype")]
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
     /// By layer, circles sorted across tiles: `(mesh_id, capacity_rows, rows)`.
+    #[cfg(feature = "gpu-prototype")]
     circles: HashMap<usize, (u32, usize, Vec<CircleRow>)>,
     /// The faces, the shadows and contacts on the ground, and the patterns of each tile.
+    #[cfg(feature = "gpu-prototype")]
     buildings: HashMap<(Key, Rows), HeldRows>,
     /// Those on a globe.
+    #[cfg(feature = "gpu-prototype")]
     globe_buildings: HashMap<Key, (u32, usize, Vec<[u32; 6]>)>,
+    #[cfg(feature = "gpu-prototype")]
     extrusions: HashMap<Key, Rc<render::ExtrusionMesh>>,
+    #[cfg(feature = "gpu-prototype")]
     extrusion_frame: Option<ExtrusionFrame>,
     /// By layer, the triangles of rasters, and the numbers of their paint.
+    #[cfg(feature = "gpu-prototype")]
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
+    #[cfg(feature = "gpu-prototype")]
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
+    #[cfg(feature = "gpu-prototype")]
     heatmaps: HashMap<usize, SpanCache>,
+    #[cfg(feature = "gpu-prototype")]
     images: Vec<Image>,
     /// The hits of the last frame, by `Layer::index`.
+    #[cfg(feature = "gpu-prototype")]
     hits: HashMap<usize, LayerHits>,
 }
 
 /// What the rows of a tile of buildings are for.
+#[cfg(feature = "gpu-prototype")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Rows {
     Faces,
@@ -180,9 +219,11 @@ enum Rows {
 }
 
 /// The executor's name for them, its room, and the rows.
+#[cfg(feature = "gpu-prototype")]
 type HeldRows = (u32, usize, Surface);
 
 /// The pattern of a tile of buildings.
+#[cfg(feature = "gpu-prototype")]
 struct Patterned {
     rows: Surface,
     patch: Option<SurfacePatch>,
@@ -192,9 +233,11 @@ struct Patterned {
 /// The ground of the distance, and the cells that it leaves to the near one.
 type FarGrid = (Arc<camera::HeightField>, [usize; 4]);
 /// `HeightField::shape`.
+#[cfg(feature = "gpu-prototype")]
 type GridShape = ([usize; 2], [bool; 2]);
 
 /// What the host has set, without anything that the executor holds.
+#[cfg(feature = "gpu-prototype")]
 fn gpu_settings(old: Meshes) -> Meshes {
     let Meshes { ground_pitch, ground_lighting, host_grid, globe_relief, hides_marks, batches, .. } = old;
     Meshes { ground_pitch, ground_lighting, host_grid, globe_relief, hides_marks, batches, ..Default::default() }
@@ -219,6 +262,7 @@ impl Meshes {
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
 enum Part {
     /// Zero for the near ground, or one. That of a globe has no such view.
     Grid(usize, Option<camera::GridView>),
@@ -251,6 +295,7 @@ enum Part {
 }
 
 /// A texture that the executor holds.
+#[cfg(feature = "gpu-prototype")]
 struct Image {
     id: u32,
     pixels: Pixels,
@@ -258,9 +303,11 @@ struct Image {
 }
 
 /// Where the shapes of a tile are, and on a globe also how circles lie there.
+#[cfg(feature = "gpu-prototype")]
 type HitPlace = (RenderTile, [usize; 4], [f64; 4], [f64; 2], Option<[f32; render::globe::NUMBERS]>, Option<[bool; 2]>);
 
 /// A layer's hits in output pixels, and where they are valid.
+#[cfg(feature = "gpu-prototype")]
 struct LayerHits {
     layer: String,
     tiles: Vec<HitPlace>,
@@ -271,12 +318,14 @@ struct LayerHits {
     index: Indexed,
 }
 
+#[cfg(feature = "gpu-prototype")]
 enum Indexed {
     Now(Arc<LayerIndex>),
     /// Left out until someone asks. If the index of that frame is freed first, never built.
     Later(Weak<deferred::Deferred>),
 }
 
+#[cfg(feature = "gpu-prototype")]
 impl Meshes {
     pub(crate) fn invalidate_extrusion_styles(&mut self) {
         self.extrusion_frame = None;
@@ -296,12 +345,14 @@ impl Meshes {
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
 enum Run {
     Surface(Arc<Vec<[u32; 4]>>, Range<usize>),
     Words(Vec<u32>),
     Pixels(Upload),
 }
 
+#[cfg(feature = "gpu-prototype")]
 impl Run {
     fn part(&self) -> GpuFramePart<'_> {
         match self {
@@ -314,6 +365,7 @@ impl Run {
 
 /// A frame for the executor: the length of the header, the header, and its payload. The payload stays in
 /// the vectors that it was made in, as a second copy could take as much memory as all tiles.
+#[cfg(feature = "gpu-prototype")]
 pub struct GpuFrame {
     head: Vec<u8>,
     payload_len: usize,
@@ -323,11 +375,13 @@ pub struct GpuFrame {
 }
 
 /// A piece of a [`GpuFrame`]. Words are little-endian in the frame.
+#[cfg(feature = "gpu-prototype")]
 pub enum GpuFramePart<'a> {
     Bytes(&'a [u8]),
     Words(&'a [u32]),
 }
 
+#[cfg(feature = "gpu-prototype")]
 impl GpuFrame {
     /// The pieces that make up the frame, one after the other.
     pub fn parts(&self) -> impl Iterator<Item = GpuFramePart<'_>> {
@@ -354,6 +408,7 @@ impl GpuFrame {
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
 #[derive(Default)]
 struct Writer {
     // Only copy small writes. Meshes, surfaces and images stay in their original allocations.
@@ -363,6 +418,7 @@ struct Writer {
     writes: Vec<header::Write>,
 }
 
+#[cfg(feature = "gpu-prototype")]
 impl Writer {
     fn len(&self) -> usize {
         self.payload.len() + self.run_bytes
@@ -436,20 +492,26 @@ impl Writer {
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
 #[inline]
 fn pack_rgba8(c: Shade) -> [u8; 4] {
     c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
 }
 
+#[cfg(feature = "gpu-prototype")]
 #[inline]
 fn shade_eq(a: Shade, b: Shade, packed: bool) -> bool {
     if packed { pack_rgba8(a) == pack_rgba8(b) } else { a == b }
 }
 
+#[cfg(feature = "gpu-prototype")]
 const CLASS_INDEXED: u32 = 0;
+#[cfg(feature = "gpu-prototype")]
 const CLASS_SHARED: u32 = 1;
+#[cfg(feature = "gpu-prototype")]
 const CLASS_DIRECT: u32 = 2;
 
+#[cfg(feature = "gpu-prototype")]
 fn class_mode(classes: &Option<(Rule, Vec<u32>)>) -> u32 {
     match classes {
         None => CLASS_DIRECT,
@@ -458,25 +520,32 @@ fn class_mode(classes: &Option<(Rule, Vec<u32>)>) -> u32 {
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
 fn unsupported<T>(what: &str) -> Result<T, Error> {
     Err(Error::Unsupported(format!("GPU prototype: {what}")))
 }
 
 /// The buffers of each channel.
+#[cfg(feature = "gpu-prototype")]
 const CLASS: [&str; 3] = ["class0", "class1", "class2"];
+#[cfg(feature = "gpu-prototype")]
 const SHADE: [&str; 3] = ["shade0", "shade1", "shade2"];
 
 /// Runs of fewer equal values than this are sent again, as a write has a cost of its own.
+#[cfg(feature = "gpu-prototype")]
 const GAP: usize = 4;
 
 /// A stencil value that no interior leaves.
+#[cfg(feature = "gpu-prototype")]
 const NO_MARK: u32 = 255;
 
+#[cfg(feature = "gpu-prototype")]
 fn translucent(shade: &Shade) -> bool {
     shade[3] > 0. && shade[3] < 1.
 }
 
 /// Write how a channel changed.
+#[cfg(feature = "gpu-prototype")]
 fn update(
     out: &mut Writer,
     resizes: &mut Vec<Resize>,
@@ -594,6 +663,7 @@ fn update(
 
 /// Screen-space primitives share a single non-indexed vertex buffer per layer.
 /// Reuses existing capacity across small count fluctuations to avoid buffer churn.
+#[cfg(feature = "gpu-prototype")]
 fn vertex_buffer<const N: usize>(
     out: &mut Writer,
     next: &mut u32,
@@ -609,6 +679,7 @@ fn vertex_buffer<const N: usize>(
     })
 }
 
+#[cfg(feature = "gpu-prototype")]
 fn write_vertices<const N: usize>(
     next: &mut u32,
     creates: &mut Vec<Create>,
@@ -635,6 +706,7 @@ fn write_vertices<const N: usize>(
 }
 
 /// Write what differs in the rows of a tile of buildings, and only look at the ranges of a patch if there is one.
+#[cfg(feature = "gpu-prototype")]
 fn write_rows(
     out: &mut Writer,
     next: &mut u32,
@@ -666,12 +738,14 @@ fn write_rows(
 }
 
 /// Write the records of a buffer that differ. Those beyond the end of `old` are new.
+#[cfg(feature = "gpu-prototype")]
 fn update_records<const N: usize>(out: &mut Writer, id: u32, buffer: &'static str, old: &[[u32; N]], new: &[[u32; N]]) {
     for run in changed_records(old, new) {
         out.words(id, buffer, run.start * N, new[run].as_flattened());
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
 fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Range<usize>> {
     if old.is_empty() {
         return (!new.is_empty()).then_some(0..new.len()).into_iter().collect();
@@ -688,6 +762,7 @@ fn changed_records<const N: usize>(old: &[[u32; N]], new: &[[u32; N]]) -> Vec<Ra
 }
 
 /// All values of a channel, those that did not change from `held`.
+#[cfg(feature = "gpu-prototype")]
 fn complete(inputs: PaintInputs, new: Shades, color: bool, held: Option<&HeldShades>) -> HeldShades {
     let (shades, classes) = match new {
         Shades::All(shades) => (shades, None),
@@ -708,6 +783,7 @@ fn complete(inputs: PaintInputs, new: Shades, color: bool, held: Option<&HeldSha
 }
 
 /// Set the value of a slot, which can be one that was added.
+#[cfg(feature = "gpu-prototype")]
 fn set<T: Copy + Default>(all: &mut Vec<T>, slot: usize, value: T) {
     if slot >= all.len() {
         all.resize(slot + 1, T::default());
@@ -716,6 +792,7 @@ fn set<T: Copy + Default>(all: &mut Vec<T>, slot: usize, value: T) {
 }
 
 /// Which value each slot has: that of its class, or its own.
+#[cfg(feature = "gpu-prototype")]
 fn class_of(classes: &Option<(Rule, Vec<u32>)>, slot: usize) -> u32 {
     match classes {
         None => slot as u32,
@@ -725,6 +802,7 @@ fn class_of(classes: &Option<(Rule, Vec<u32>)>, slot: usize) -> u32 {
 }
 
 /// Runs of slots for which `changed` holds.
+#[cfg(feature = "gpu-prototype")]
 fn runs(n: usize, changed: impl Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     for i in (0..n).filter(|&i| changed(i)) {
@@ -742,21 +820,14 @@ impl Renderer {
         self.style.layers.iter().any(|layer| {
             !layer.is_hidden(&eval)
                 && match layer.layer_type() {
-                    LayerType::Circle => !render::circle::gpu::on_ground(layer, ctx)[0],
-                    LayerType::Symbol => has_symbol_pass(layer, ctx, false),
+                    LayerType::Circle => !render::circle::follows_map(layer, ctx)[0],
+                    LayerType::Symbol => crate::symbol::draw::has_symbol_pass(layer, ctx, false),
                     _ => false,
                 }
         })
     }
 
-    /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
-    /// render. A layer that it cannot draw is left out of both, and listed with the reason in the
-    /// header's `skipped`.
-    pub fn gpu_frame(&mut self) -> Result<GpuFrame, Error> {
-        self.gpu_frame_at_pitch(0.)
-    }
-
-    /// Install a regular Mercator grid of elevations in meters for WebGPU.
+    /// Install a regular Mercator grid of elevations in meters for WebGPU and software perspective.
     /// Bounds are [west,south,east,north] in degrees at the outer sample centers.
     /// Rows run from north to south. Pass [0,0] and no samples to remove it.
     pub fn set_gpu_terrain(&mut self, bounds: [f64; 4], size: [usize; 2], samples: Vec<f32>) -> Result<(), Error> {
@@ -771,19 +842,13 @@ impl Renderer {
         Ok(())
     }
 
-    /// Forget what the executor holds, so that the next frame is complete. Call it when the device is lost, when a
-    /// frame could not be uploaded, or before another executor takes over. Tiles, labels and fades stay.
-    pub fn reset_gpu(&mut self) {
-        self.settle_hits();
-        self.gpu = gpu_settings(std::mem::take(&mut self.gpu));
-    }
-
     /// Whether buildings hide the circles and labels that stand behind them in layers above. In GL JS, and by default,
     /// they do not. One that stands in a building is only hidden by others.
     pub fn hide_marks_behind_buildings(&mut self, hide: bool) {
         if hide != self.gpu.hides_marks {
             // The hits of frames in use, and those to come, have different numbers.
             self.settle_hits();
+            #[cfg(feature = "gpu-prototype")]
             self.gpu.hits.clear();
             self.gpu.hides_marks = hide;
         }
@@ -813,12 +878,13 @@ impl Renderer {
                 && (!supported || !self.needs_software_surface(pitch != 0.));
         }
         if pitch == previous {
-            // An edit can also add terrain to a tilted map or remove it.
+            // An edit can also add terrain to a tilted map or remove it, or switch draping on/off.
             let (view, tilted) = match self.projection.active() {
                 Some(ActiveProjection::Globe { view, warp }) => (*view, warp.globeness() == 0.),
                 _ => (self.view, false),
             };
-            if self.tilts_flat_map(&view) != tilted {
+            let draped_mismatch = self.gpu.drapes != self.gpu.draped.is_some();
+            if self.tilts_flat_map(&view) != tilted || (tilted && draped_mismatch) {
                 self.refresh_style_projection();
             }
         }
@@ -831,14 +897,30 @@ impl Renderer {
 
     // The ordinary CPU renderer tilts buildings in Mercator only. Height-mode
     // lines need the mesh pass even when there is no elevation grid.
-    fn needs_software_surface(&self, project_buildings: bool) -> bool {
-        let project_buildings = project_buildings || !cfg!(feature = "cpu-extrusion");
+    pub(crate) fn needs_software_surface(&self, project_buildings: bool) -> bool {
         let eval = self.eval_context(self.transform.zoom);
         self.style.layers.iter().any(|layer| {
             ((project_buildings && *layer.layer_type() == LayerType::FillExtrusion)
                 || self.line_height(layer).is_some())
                 && !layer.is_hidden(&eval)
         })
+    }
+}
+
+#[cfg(feature = "gpu-prototype")]
+impl Renderer {
+    /// Prepare the current view for a GPU without painting pixels, and publish its hits like a
+    /// render. A layer that it cannot draw is left out of both, and listed with the reason in the
+    /// header's `skipped`.
+    pub fn gpu_frame(&mut self) -> Result<GpuFrame, Error> {
+        self.gpu_frame_at_pitch(0.)
+    }
+
+    /// Forget what the executor holds, so that the next frame is complete. Call it when the device is lost, when a
+    /// frame could not be uploaded, or before another executor takes over. Tiles, labels and fades stay.
+    pub fn reset_gpu(&mut self) {
+        self.settle_hits();
+        self.gpu = gpu_settings(std::mem::take(&mut self.gpu));
     }
 
     /// Tilt the view by 0 to 60 degrees towards what is at its top.
@@ -2363,6 +2445,7 @@ impl Renderer {
 
 /// Let a draw cover the globe and nothing beside it. A tilted flat map has as many worlds side by side as `tiles`, the
 /// view whose tiles it shows.
+#[cfg(feature = "gpu-prototype")]
 fn on_whole_globe(draw: &mut J, globe: &render::globe::GlobeCamera, tiles: &Transform) {
     let (numbers, turn, mut to_screen) = globe.world();
     // The outline of a whole globe is that of a sphere, whatever the cells are.
@@ -2386,6 +2469,7 @@ fn on_whole_globe(draw: &mut J, globe: &render::globe::GlobeCamera, tiles: &Tran
 
 /// Index the hits of a layer, or leave them for later if all are needed. The changes that updated its
 /// triangles also say which hits to replace.
+#[cfg(feature = "gpu-prototype")]
 fn layer_hits(
     index: &mut FeatureIndex,
     (position, layer): (usize, &Layer),
@@ -2461,5 +2545,5 @@ fn layer_hits(
     finish(Indexed::Now(index.finish_layer().expect("a layer was begun")))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpu-prototype"))]
 mod tests;

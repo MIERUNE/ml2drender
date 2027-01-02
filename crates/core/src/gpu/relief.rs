@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 //! Where a camera puts what stands on uneven ground, such as labels and circles that face it.
 use super::{
     bent::Bent,

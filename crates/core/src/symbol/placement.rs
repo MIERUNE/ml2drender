@@ -645,7 +645,6 @@ pub struct QueryBox {
     pub bounds: [f64; 4],
     pub circle: bool,
     /// `text-pitch-alignment` or `icon-pitch-alignment` is `map`.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) lies: bool,
 }
 
@@ -1714,15 +1713,7 @@ impl<'a> BucketPlacer<'a> {
                 let y = padding + t.height * 0.5;
                 let [l, top, r, bottom] = bounds;
                 let bounds = [l - x, top - y, r - x, bottom - y];
-                boxes.push((
-                    i,
-                    QueryBox {
-                        bounds,
-                        circle,
-                        #[cfg(feature = "gpu-prototype")]
-                        lies: _params.pitch_with_map,
-                    },
-                ));
+                boxes.push((i, QueryBox { bounds, circle, lies: _params.pitch_with_map }));
             }
         };
         if place_text && let Some((b, true, _)) = placed_text {

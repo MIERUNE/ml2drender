@@ -139,9 +139,7 @@ pub struct Style {
     /// Compiled root `projection` section, if declared in the style.
     pub projection: Option<Arc<ex::style::RootProperties<ex::style::Projection>>>,
     /// Compiled root `light` section, if declared in the style.
-    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
     pub(crate) light: Option<Arc<ex::style::RootProperties<ex::style::Light>>>,
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) terrain: Option<Arc<ex::style::RootProperties<ex::style::Terrain>>>,
     pub(crate) atmosphere: Option<Arc<crate::render::atmosphere::Atmosphere>>,
     /// Global state keys read by `projection.type`.
@@ -204,7 +202,6 @@ impl Style {
         };
         let parts = parsed.into_parts();
         let source_filters = SourceFilters::compile(filters, parts.global_state)?;
-        #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
         let light = parts.light.clone().map(Arc::new);
         let atmosphere = parts
             .sky
@@ -239,10 +236,8 @@ impl Style {
             state_readers,
             symbols,
             projection,
-            #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
             light,
             projection_state_keys,
-            #[cfg(feature = "gpu-prototype")]
             terrain: parts.terrain.map(Arc::new),
             atmosphere,
             editor,

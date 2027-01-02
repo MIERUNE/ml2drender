@@ -14,7 +14,6 @@ impl BuildingColor for [u8; 3] {
     }
 }
 
-#[cfg(feature = "gpu-prototype")]
 impl BuildingColor for [f32; 3] {
     fn rgb(value: &Value) -> Option<Self> {
         opaque_rgb(value)
@@ -111,10 +110,7 @@ mod tests {
         panic!("unexpected per-feature evaluation of {key:?}")
     }
 
-    #[cfg(feature = "gpu-prototype")]
     type Color = [f32; 3];
-    #[cfg(not(feature = "gpu-prototype"))]
-    type Color = [u8; 3];
 
     #[test]
     fn transparent_layer_skips_feature_evaluation() {
@@ -136,7 +132,6 @@ mod tests {
             assert_eq!(b.surfaces(h, unexpected), (25., wall, roof));
         }
         check(&r, [255u8, 128, 0], [0, 0, 255]);
-        #[cfg(feature = "gpu-prototype")]
         check(&r, [1f32, 128. / 255., 0.], [0., 0., 1.]);
     }
 

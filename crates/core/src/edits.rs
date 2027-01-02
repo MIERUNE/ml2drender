@@ -151,7 +151,7 @@ fn apply_order_changes(
     bucket_inputs: &mut HashMap<usize, BucketInputs>,
     paint_transitions: &mut PaintTransitions,
     raster_fades: &mut Option<Box<RasterFades>>,
-    #[cfg(feature = "cpu-extrusion")] shadow_strips: &mut crate::render::extrusion::Kept,
+    shadow_strips: &mut crate::render::extrusion::Kept,
     scratch: &mut DeclarationScratch,
 ) {
     let mut retired = HashSet::default();
@@ -159,7 +159,6 @@ fn apply_order_changes(
     for &i in changes.removed() {
         let layer = &style.layers[i];
         retired.insert(layer.index);
-        #[cfg(feature = "cpu-extrusion")]
         if layer.layer_type() == &LayerType::FillExtrusion {
             shadow_strips.remove(layer.id());
         }
@@ -575,7 +574,6 @@ impl Renderer {
                 &mut self.bucket_inputs,
                 &mut self.paint_transitions,
                 &mut self.raster_fades,
-                #[cfg(feature = "cpu-extrusion")]
                 self.shadow_strips.get_mut(),
                 &mut scratch,
             );

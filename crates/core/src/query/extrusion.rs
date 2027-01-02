@@ -137,6 +137,7 @@ pub(super) enum Terrain {
 }
 
 impl FeatureIndex {
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn terrain(&mut self, words: &[[u32; 4]], drape: Option<Drape>) {
         let triangles =
             words.as_chunks::<3>().0.iter().map(|tri| tri.map(|v| [v[0], v[1], v[2]].map(f32::from_bits))).collect();
@@ -322,12 +323,12 @@ impl Placement {
 }
 
 impl LayerIndex {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gpu-prototype"))]
     pub(crate) fn building_base(&self) -> *const () {
         Arc::as_ptr(&self.buildings[0].tile.base).cast()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "gpu-prototype"))]
     pub(crate) fn has_building_changes(&self) -> bool {
         self.buildings.iter().any(|p| !p.tile.changes.is_empty())
     }

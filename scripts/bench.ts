@@ -8,8 +8,8 @@
 // Usage: pnpm bench <name>=<checkout>[:<wasm>[:<extrusion wasm>]] ... [--samples 15] [--threshold 0.1] [--png <dir>]
 //   TypeScript checkouts need `pnpm install`. For WASM checkouts, <wasm> (relative to the current directory)
 //   defaults to <checkout>/target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm (`pnpm build:wasm` there).
-//   That build draws no buildings. Their cases need a second module of every variant, built with
-//   `--features cpu-extrusion`, and are skipped without it: base=../base::base-extrusion.wasm head=.::head-extrusion.wasm
+//   The standard Wasm build draws buildings directly. Older checkouts that gated buildings behind
+//   `--features cpu-extrusion` can pass a second module as `<extrusion wasm>`: base=../base::base-extrusion.wasm head=.
 // Example, working tree vs main: git worktree add ../main main && (cd ../main && pnpm install) && pnpm bench main=../main head=.
 // Fresh resources per draw and a warm shared instance: --zero-ttl
 // Long runs, including initialization once per series: pnpm bench main=../main head=. --tiles 1024 --samples 3
@@ -577,13 +577,8 @@ for (const c of selected) {
     rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (projected views unavailable)${' |'.repeat(against.length + 2)}`);
     continue;
   }
-  // A default build skips buildings without an error, which would time an empty map.
   const extrusion = c.style.startsWith('buildings');
-  if (extrusion && loaded.some((v) => v.module && !v.extrusionModule)) {
-    rows.push(`| ${c.name} | ${loaded.map(() => '-').join(' | ')} | Skipped (needs modules with cpu-extrusion)${' |'.repeat(against.length + 2)}`);
-    continue;
-  }
-  const runs = loaded.map((v) => ({v, module: extrusion ? v.extrusionModule : v.module, renderer: undefined as Renderer | undefined, times: [] as number[], elapsed: 0, first: [] as number[], peak: 0, peakTile: '-', hash: '',
+  const runs = loaded.map((v) => ({v, module: extrusion ? (v.extrusionModule ?? v.module) : v.module, renderer: undefined as Renderer | undefined, times: [] as number[], elapsed: 0, first: [] as number[], peak: 0, peakTile: '-', hash: '',
     changed: 0, maxRgba: 0, maxPremul: 0}));
   // Series in the default run take longer per sample: fewer samples and one warmup.
   const caseSamples = c.series && !seriesOnly ? Math.min(samples, 9) : samples;

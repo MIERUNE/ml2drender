@@ -191,10 +191,8 @@ pub struct Warp {
     /// Boundary pixels (`0 < cov < 1`) along non-globe projection domain edges for subpixel AA.
     boundary_aa: Rc<[std::cell::OnceCell<Vec<BoundaryPixel>>; 2]>,
     /// The heights of a flat map, for what stands on it.
-    #[cfg(feature = "gpu-prototype")]
     relief: Option<Rc<crate::gpu::relief::Relief>>,
     /// The height of the view in output pixels, if this shows more than the view.
-    #[cfg(feature = "gpu-prototype")]
     view_height: Option<f64>,
 }
 
@@ -264,7 +262,6 @@ impl Warp {
     pub(crate) fn plane(&self) -> Option<crate::query::Plane> {
         let ([sin, cos], ..) = self.proj.tilt().filter(|_| self.globe && self.globeness == 0.)?;
         let plane = crate::query::Plane::new(self.size, [sin, cos], self.roll);
-        #[cfg(feature = "gpu-prototype")]
         if let Some(height) = self.view_height {
             return Some(crate::query::Plane { center: self.crs_to_screen([0.; 2]), focal: 1.5 * height, ..plane });
         }
@@ -280,7 +277,6 @@ impl Warp {
     }
 
     /// Whether every pixel of the output is in the tile that its place on a level, untilted map has.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn shows_plain_tiles(&self) -> bool {
         // A place past the latitudes of Mercator has exactly the last one here.
         let inside = |p: &[f64; 2]| 0. < p[1] && p[1] < 1.;
@@ -298,14 +294,12 @@ impl Warp {
 
     /// The shared surface camera applies pitch after adding elevation.
     /// Its input and local height scale must both be measured before tilt.
-    #[cfg(feature = "gpu-prototype")]
     fn surface_xy(&self, p: [f64; 2]) -> [f64; 2] {
         self.crs_to_plane_pixel(self.world_to_crs(p)).map(|x| x - self.offset as f64)
     }
 
     /// The output center can differ from the center of the Mercator source cover.
     /// Return its normalized Mercator position and the local device pixels per meter.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn surface_focus(&self, circumference: f64) -> Option<([f64; 2], f64)> {
         let [x, y] = self.half_size;
         let p = self.merc(x, y);
@@ -335,7 +329,6 @@ impl Warp {
 
     /// Device coordinates before pitch and perspective. Elevation is relative to
     /// sea level. The caller subtracts the target's elevation along its own vertical.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn surface_point(&self, p: [f64; 2], elevation: f64) -> Option<[f64; 3]> {
         let (xy, z) = if self.globe {
             let [x, y, z] =
@@ -438,13 +431,11 @@ impl Warp {
 
     /// The camera of a map whose ground has heights. It has places, sizes and what is hidden, which is all that
     /// labels and circles that face the camera need.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn lifted(view: &View, pitch: f64, relief: crate::gpu::relief::Relief) -> Self {
         Self { relief: Some(Rc::new(relief)), ..Self::new_tilted_globe(view, 0., pitch).0 }
     }
 
     /// Share the CRS, domain and inverse grid of the ground.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn with_relief(&self, relief: crate::gpu::relief::Relief) -> Self {
         debug_assert_eq!(self.margin, 0);
         Self { relief: Some(Rc::new(relief)), ..self.without_margin() }
@@ -452,30 +443,23 @@ impl Warp {
 
     /// Markers that need perspective scaling and a visibility test at their anchor.
     pub(crate) fn perspective_marks(&self) -> bool {
-        #[cfg(feature = "gpu-prototype")]
-        if self.relief.is_some() {
-            return true;
-        }
-        self.is_globe()
+        self.relief.is_some() || self.is_globe()
     }
 
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn relief(&self) -> Option<&crate::gpu::relief::Relief> {
         self.relief.as_deref()
     }
 
     /// Whether the ground hides what stands at `p`. Not for a globe, whose hidden points have no place.
-    pub(crate) fn hides(&self, _p: [f64; 2]) -> bool {
-        #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn hides(&self, p: [f64; 2]) -> bool {
         if let Some(relief) = &self.relief {
-            return relief.hides(_p);
+            return relief.hides(p);
         }
         false
     }
 
     /// Perspective scale factor `camera_to_center / clip_w` at Mercator world point `p` (world = 1).
     pub fn globe_perspective_scale(&self, p: [f64; 2]) -> f64 {
-        #[cfg(feature = "gpu-prototype")]
         if let Some(relief) = &self.relief {
             return relief.size(p);
         }
@@ -484,7 +468,6 @@ impl Warp {
 
     /// `getPitchedTextCorrection` (`planetScaleAtLatitude(center.lat) / cos(lat)` blended by `globeness`).
     pub fn globe_pitched_correction(&self, p: [f64; 2]) -> f64 {
-        #[cfg(feature = "gpu-prototype")]
         if let Some(relief) = &self.relief {
             return relief.correction(p);
         }
@@ -494,7 +477,6 @@ impl Warp {
 
     /// `(dist_ratio, occluded, pitched_correction)` at Mercator world point `p` (world = 1) in one pass.
     pub fn globe_perspective_info(&self, p: [f64; 2]) -> (f64, bool, f64) {
-        #[cfg(feature = "gpu-prototype")]
         if let Some(relief) = &self.relief {
             return (relief.size(p), relief.hides(p), relief.correction(p));
         }
@@ -674,7 +656,6 @@ impl Warp {
             0.,
             roll,
         );
-        #[cfg(feature = "gpu-prototype")]
         if more != [0.; 4] {
             warp.view_height = Some((view.height as f64 * view.pixel_ratio).round());
         }
@@ -695,7 +676,7 @@ impl Warp {
 
     /// The picture of the ground of a globe, which is seen from above and has a size in output pixels. It has places,
     /// but `with_pixels` adds what the pixels of each tile are found with.
-    #[cfg(feature = "gpu-prototype")]
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn from_above(view: &View, globeness: f64, size: [usize; 2]) -> Self {
         let css = size.map(|n| n as f64 / view.pixel_ratio);
         let (_, radius, _, planet_scale) = Self::globe_projection(view, globeness, 0.);
@@ -959,9 +940,7 @@ impl Warp {
             boundary_aa: Default::default(),
             south_pole: None,
             caps: [false; 2],
-            #[cfg(feature = "gpu-prototype")]
             relief: None,
-            #[cfg(feature = "gpu-prototype")]
             view_height: None,
         }
     }
@@ -1012,9 +991,7 @@ impl Warp {
             north_pole: self.north_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
             south_pole: self.south_pole.map(|[x, y]| [x - m as f64, y - m as f64]),
             caps: self.caps,
-            #[cfg(feature = "gpu-prototype")]
             relief: self.relief.clone(),
-            #[cfg(feature = "gpu-prototype")]
             view_height: self.view_height,
         }
     }
@@ -1188,7 +1165,6 @@ impl Warp {
     /// Mercator (world = 1) → output device pixel. Longitudes are not folded: past the
     /// antimeridian, points land beyond the edge of the map.
     pub fn world_to_screen(&self, p: [f64; 2]) -> [f64; 2] {
-        #[cfg(feature = "gpu-prototype")]
         if let Some(relief) = &self.relief {
             return relief.screen(p);
         }
@@ -1201,7 +1177,6 @@ impl Warp {
     }
 
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
-    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
@@ -1217,7 +1192,6 @@ impl Warp {
     }
 
     /// Metres of an output pixel at the center of the view, on the sphere of Web Mercator. `None` off the map.
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn meters_per_pixel(&self) -> Option<f64> {
         const STEP: f64 = 1e-6;
         let b = self.bbox;
@@ -1252,7 +1226,6 @@ impl Warp {
         if points.is_empty() {
             return;
         }
-        #[cfg(feature = "gpu-prototype")]
         if let Some(relief) = &self.relief {
             points.iter_mut().for_each(|p| *p = relief.screen(p.map(|v| v / world_size)));
             return;
@@ -1621,7 +1594,6 @@ impl Warp {
     }
 
     /// The requested center, even when the tile cover is centered in another world.
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn globe_center(&self) -> Option<[f64; 2]> {
         self.is_globe().then(|| self.proj.center())
     }

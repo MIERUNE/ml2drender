@@ -203,12 +203,9 @@ mod tests {
             let tilted = camera.project([150., 45.]).unwrap();
             assert!((tilted[1] - flat[1]).abs() > 5., "{tilted:?} vs {flat:?}");
             close(camera.unproject(tilted).unwrap(), [150., 45.]);
-            #[cfg(feature = "gpu-prototype")]
-            {
-                assert!(r.set_gpu_pitch(30.));
-                assert!(r.set_gpu_pitch(50.));
-                close(r.screen_camera().unwrap().project([150., 45.]).unwrap(), tilted);
-            }
+            assert!(r.set_gpu_pitch(30.));
+            assert!(r.set_gpu_pitch(50.));
+            close(r.screen_camera().unwrap().project([150., 45.]).unwrap(), tilted);
             r.set_view(View { tiled: true, ..view });
             let tile = r.screen_camera().unwrap();
             assert_eq!(tile.pitch, 0.);

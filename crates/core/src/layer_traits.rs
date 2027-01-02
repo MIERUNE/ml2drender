@@ -36,7 +36,6 @@ const MARKER: LayerTraits = LayerTraits { queryable: true, hit_properties: true,
 const MESH: LayerTraits =
     LayerTraits { queryable: true, hit_properties: true, clipped_to_tiles: true, keeps_mesh: true, ..PICTURE };
 /// Its shadows leave the tile, so it is not clipped to tiles.
-#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 const EXTRUSION: LayerTraits = LayerTraits { queryable: true, hit_properties: true, keeps_mesh: true, ..PICTURE };
 
 pub(crate) const fn traits(ty: &LayerType) -> LayerTraits {
@@ -48,7 +47,6 @@ pub(crate) const fn traits(ty: &LayerType) -> LayerTraits {
         | LayerType::Heatmap => PICTURE,
         LayerType::Circle | LayerType::Symbol => MARKER,
         LayerType::Fill | LayerType::Line => MESH,
-        #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
         LayerType::FillExtrusion => EXTRUSION,
         _ => SKIPPED,
     }

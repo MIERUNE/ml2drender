@@ -297,7 +297,6 @@ impl Projection {
 
     /// Tangent-plane coordinates in CSS pixels for a camera that still has to
     /// apply its own pitch. A tilted globe has already applied that rotation.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn globe_surface(&self, lng: f64, lat: f64, elevation: f64) -> Option<[f64; 3]> {
         let Method::Globe(g) = &self.0 else { return None };
         if g.tilt.is_some() {
@@ -849,7 +848,6 @@ pub(crate) struct Tilt {
 
 impl Tilt {
     /// Screen-down displacement and distance before perspective division.
-    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
     pub(crate) fn turn(self, down: f64, height: f64, focal: f64) -> [f64; 2] {
         [down * self.cos - height * self.sin, focal - down * self.sin - height * self.cos]
     }

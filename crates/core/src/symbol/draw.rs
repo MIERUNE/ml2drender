@@ -10,6 +10,18 @@ mod sdf;
 pub use debug::draw_collision_debug;
 use sdf::{SdfParams, affine_glyph_quad, draw_sdf_glyph_direct, draw_textured_quad};
 
+/// Whether the layer has a visible text or icon pass with the requested alignment.
+pub(crate) fn has_symbol_pass(layer: &Layer, ctx: &Ctx, on_ground: bool) -> bool {
+    use crate::expression::style::Layout;
+    let res = Resolved::for_view(layer, ctx, &crate::render::dummy_tile());
+    let shows = |is_text: bool, pitch: &str| {
+        (pitch == "map") == on_ground
+            && layer.layout_properties().is_set(if is_text { Layout::TextField } else { Layout::IconImage })
+            && pass_shows(layer, ctx, &crate::render::dummy_tile(), is_text)
+    };
+    shows(true, res.text_pitch_alignment) || shows(false, res.icon_pitch_alignment)
+}
+
 use super::crossfade::SymbolFades;
 use super::layout::{IconPatch, PlacedSymbol, Quad, Resolved, SymbolBucket, int16};
 use super::placement::InstancePlacement;

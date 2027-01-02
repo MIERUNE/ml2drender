@@ -2,14 +2,11 @@
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod batch;
 pub(crate) mod deferred;
-#[cfg(feature = "gpu-prototype")]
 mod extrusion;
-#[cfg(feature = "gpu-prototype")]
 pub(crate) use extrusion::BuildingTile;
 mod fill;
 mod line;
 mod source;
-#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod surface;
 mod symbol;
 mod tile;
@@ -235,7 +232,6 @@ enum Shape {
     Fill(fill::Polygon),
     Line(line::Line),
     Symbol(QueryBox),
-    #[cfg(feature = "cpu-extrusion")]
     Surface(surface::Triangle, Option<Arc<crate::render::extrusion::TileRoof>>),
 }
 
@@ -246,7 +242,6 @@ impl Shape {
             Self::Fill(polygon) => polygon.bounds,
             Self::Line(line) => line.bounds,
             Self::Symbol(hit) => hit.bounds,
-            #[cfg(feature = "cpu-extrusion")]
             Self::Surface(tri, _) => surface::bounds(*tri),
         }
     }
@@ -257,7 +252,6 @@ impl Shape {
             Self::Fill(polygon) => polygon.intersects(layer, clip, bounds),
             Self::Line(line) => line.intersects(layer, clip, bounds),
             Self::Symbol(hit) => hit.intersects(bounds),
-            #[cfg(feature = "cpu-extrusion")]
             Self::Surface(tri, _) => surface::intersects(*tri, bounds),
         }
     }
@@ -277,7 +271,6 @@ struct DeltaBase {
 pub(crate) struct LayerIndex {
     pub(crate) style_layer: usize,
     info: LayerInfo,
-    #[cfg(feature = "gpu-prototype")]
     buildings: Vec<extrusion::Placement>,
     /// Of features without tiles, instead of records.
     #[cfg(feature = "gpu-prototype")]
@@ -288,10 +281,8 @@ pub(crate) struct LayerIndex {
     line_points: Vec<Point>,
     plane: Option<line::Plane>,
     /// It faces the camera, unlike what is on the picture of the ground.
-    #[cfg(feature = "gpu-prototype")]
     upright: bool,
     /// Where each circle or label stands, if a building may hide it: the output pixel, and how large things look there.
-    #[cfg(feature = "gpu-prototype")]
     stands: Vec<[f32; 3]>,
     masks: Vec<crate::render::raster::Mask>,
     cells: HashMap<(u32, u32), Vec<usize>>,
@@ -306,7 +297,6 @@ impl LayerIndex {
             info: LayerInfo {
                 id: layer.id().to_owned(),
                 kind: match layer.layer_type() {
-                    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
                     crate::LayerType::FillExtrusion => "fill-extrusion",
                     crate::LayerType::Fill => "fill",
                     crate::LayerType::Line => "line",
@@ -317,7 +307,6 @@ impl LayerIndex {
                 source: layer.source().unwrap_or_default().to_owned(),
                 source_layer: layer.source_layer().map(String::from),
             },
-            #[cfg(feature = "gpu-prototype")]
             buildings: Vec::new(),
             #[cfg(feature = "gpu-prototype")]
             batch: None,
@@ -326,9 +315,7 @@ impl LayerIndex {
             edges: Vec::new(),
             line_points: Vec::new(),
             plane: None,
-            #[cfg(feature = "gpu-prototype")]
             upright: false,
-            #[cfg(feature = "gpu-prototype")]
             stands: Vec::new(),
             masks: Vec::new(),
             cells: HashMap::default(),
@@ -338,8 +325,11 @@ impl LayerIndex {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
+        if !self.buildings.is_empty() {
+            return false;
+        }
         #[cfg(feature = "gpu-prototype")]
-        if !self.buildings.is_empty() || self.batch.is_some() {
+        if self.batch.is_some() {
             return false;
         }
         self.records.is_empty() && self.delta.as_ref().is_none_or(|d| d.base.records.is_empty())
@@ -390,18 +380,13 @@ impl LayerIndex {
 /// Only matching attributes cross the host boundary.
 #[derive(Default)]
 pub struct FeatureIndex {
-    #[cfg(feature = "gpu-prototype")]
     terrain: Option<extrusion::Terrain>,
-    #[cfg(feature = "gpu-prototype")]
     drape: Option<crate::gpu::camera::Drape>,
     /// What the picture of the ground, in which the flat layers are, has more than the view on each side.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) ground_margin: [f64; 2],
     /// Whether buildings hide the circles and labels behind them, as never on the CPU, and how large things look where
     /// the next one stands.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) hides_marks: bool,
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) scale_there: f64,
     css: [f64; 2],
     identity: bool,
@@ -453,7 +438,6 @@ impl FeatureIndex {
     }
 
     /// The layer that was begun last is in pixels of the view and not in those of the picture of the ground.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn set_upright(&mut self) {
         if let Some(layer) = &mut self.building {
             layer.upright = true;
@@ -461,7 +445,6 @@ impl FeatureIndex {
     }
 
     /// By the position of each layer in the style.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn sort_layers(&mut self, order: &HashMap<&str, usize>) {
         self.layers.sort_by_key(|layer| order.get(layer.info.id.as_str()));
     }
@@ -528,10 +511,8 @@ impl FeatureIndex {
 
     pub(crate) fn circle(&mut self, circle: circle::Hit) {
         if circle.visible(self.clip) {
-            #[cfg(feature = "gpu-prototype")]
             let center = circle.center();
             self.active().shapes.push(Shape::Circle(circle));
-            #[cfg(feature = "gpu-prototype")]
             self.stand(center);
         }
     }
@@ -604,7 +585,6 @@ impl FeatureIndex {
         {
             return Ok("[]".into());
         }
-        #[cfg(feature = "gpu-prototype")]
         let [r, b] = [r - 2. * self.ground_margin[0], b - 2. * self.ground_margin[1]];
         let x = |p: f64| l + p.clamp(0., w) * (r - l) / w;
         let y = |p: f64| t + p.clamp(0., h) * (b - t) / h;
@@ -613,7 +593,6 @@ impl FeatureIndex {
         let mut output = Vec::new();
         let mut serializer = serde_json::Serializer::new(&mut output);
         let mut hits = serializer.serialize_seq(None).map_err(json_error)?;
-        #[cfg(feature = "gpu-prototype")]
         let (nearest, ground_point) = if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
             let (ground, map) = self.ground_at(bounds, [r * 0.5, b * 0.5]);
             (self.visible_building(bounds, ground), map)
@@ -622,25 +601,21 @@ impl FeatureIndex {
         } else {
             (None, None)
         };
-        #[cfg(feature = "cpu-extrusion")]
         let cpu_hit = self.cpu_building(bounds);
         let order = self.layers.iter().enumerate().rev();
         // What stands on the terrain shows above all that is in the picture of the ground.
-        #[cfg(feature = "gpu-prototype")]
         let on_ground = |layer: &LayerIndex| {
             self.drape.is_some()
                 && layer.buildings.is_empty()
                 && !layer.upright
                 && matches!(layer.info.kind, "fill" | "line" | "circle" | "symbol")
         };
-        #[cfg(feature = "gpu-prototype")]
         let order = order.clone().filter(|(_, l)| !on_ground(l)).chain(order.filter(|(_, l)| on_ground(l)));
-        for (_i, layer) in order {
+        for (i, layer) in order {
             if layer.is_empty() || layers.as_ref().is_some_and(|ids| !ids.contains(&layer.info.id.as_str())) {
                 continue;
             }
             // Reuse the flat vector index only at the nearest visible surface.
-            #[cfg(feature = "gpu-prototype")]
             let bounds = if on_ground(layer) {
                 let Some([u, v]) = ground_point.filter(|_| nearest.is_none()) else { continue };
                 [u, v, u, v]
@@ -691,21 +666,19 @@ impl FeatureIndex {
                 })
                 .map_err(json_error)
             };
-            #[cfg(feature = "cpu-extrusion")]
             if layer.info.kind == "fill-extrusion"
                 && !layer.records.is_empty()
                 && bounds[0] == bounds[2]
                 && bounds[1] == bounds[3]
             {
-                if let Some((_, record)) = cpu_hit.filter(|&(i, _)| i == _i) {
+                if let Some((_, record)) = cpu_hit.filter(|&(idx, _)| idx == i) {
                     emit_record(&layer.info, record)?;
                 }
                 continue;
             }
-            #[cfg(feature = "gpu-prototype")]
             if !layer.buildings.is_empty() {
                 if bounds[0] == bounds[2] && bounds[1] == bounds[3] {
-                    if let Some((_, record)) = nearest.filter(|&(i, _)| i == _i) {
+                    if let Some((_, record)) = nearest.filter(|&(idx, _)| idx == i) {
                         emit_record(&layer.info, record)?;
                     }
                 } else {
@@ -717,13 +690,10 @@ impl FeatureIndex {
             }
             let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
                 let record = &src.records[id];
-                let shows = cfg_select! {
-                    feature = "gpu-prototype" => |i: usize| {
-                        !self.hides_marks
-                            || on_ground(layer)
-                            || !src.stands.get(i).is_some_and(|&at| self.is_behind_building(at))
-                    },
-                    _ => |_: usize| true,
+                let shows = |i: usize| {
+                    !self.hides_marks
+                        || on_ground(layer)
+                        || !src.stands.get(i).is_some_and(|&at| self.is_behind_building(at))
                 };
                 if record.shapes.clone().any(|i| src.shapes[i].intersects(src, clip, bounds) && shows(i)) {
                     emit_record(&src.info, record)?;

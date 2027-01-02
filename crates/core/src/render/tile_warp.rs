@@ -330,9 +330,9 @@ pub(super) fn bent(
     16.0 * (d[0] * d[0] + d[1] * d[1]) > len2
 }
 
-#[cfg(feature = "gpu-prototype")]
 impl TileScreenQuad {
     /// What the shader needs to do the same as `eval`.
+    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn numbers(&self) -> [f32; super::globe::NUMBERS] {
         let mut out = [0.; super::globe::NUMBERS];
         let terms = [self.c0, self.cu, self.cv, self.cuu, self.cvv, self.cuv];
@@ -378,7 +378,6 @@ impl<'a> Ctx<'a> {
     }
 
     /// The projection of a tile if the shader can do it. Its vertices then stay as they are while the camera moves.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn bend(&self, tile: &RenderTile, lines: bool) -> Option<TileScreenQuad> {
         if self.transform.warp()?.world_range(tile).is_some() {
             return None;
@@ -683,7 +682,6 @@ impl<'a> Ctx<'a> {
     }
 
     /// How large things look at a point of the world, compared with the middle of the view.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn scale_at(&self, world: [f64; 2]) -> f64 {
         let t = self.transform;
         t.warp()
@@ -716,7 +714,6 @@ impl<'a> Ctx<'a> {
         let masks = Rc::new(match warp {
             // Upright markers are owned by their anchors. They never read tile
             // masks, and computing those would build another inverse pixel grid.
-            #[cfg(feature = "gpu-prototype")]
             Some(world) if world.relief().is_some() => tiles.iter().map(|_| Mask::empty()).collect(),
             Some(world) => projected_masks(tiles, w, h, world, self.transform.central_x()),
             None => self.quad_masks(tiles, w, h),

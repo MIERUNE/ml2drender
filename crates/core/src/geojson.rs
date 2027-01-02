@@ -376,7 +376,6 @@ impl GeoJsonIndex {
         }
     }
 
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn height_mode(&self) -> HeightMode {
         self.options.height_mode
     }
@@ -706,7 +705,6 @@ impl TileClip {
                     if g.is_empty() {
                         continue;
                     }
-                    #[cfg(feature = "gpu-prototype")]
                     if l.elevated {
                         g.z = l.points.iter().map(|p| p[2] as f32).collect();
                     }
@@ -731,7 +729,6 @@ impl TileClip {
                     add_line(&mut g, scratch, l, false, false);
                 }
                 let g = g.finish();
-                #[cfg(feature = "gpu-prototype")]
                 let g = if lines.first().is_some_and(|l| l.elevated) {
                     let mut g = g;
                     g.z = lines.iter().flat_map(|l| l.points.iter().map(|p| p[2] as f32)).collect();
@@ -749,7 +746,6 @@ impl TileClip {
                     }
                 }
                 let g = g.finish();
-                #[cfg(feature = "gpu-prototype")]
                 let g = if polys.iter().flatten().next().is_some_and(|r| r.elevated) {
                     let mut g = g;
                     let mut heights = Vec::new();

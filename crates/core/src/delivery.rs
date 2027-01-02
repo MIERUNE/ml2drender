@@ -704,6 +704,9 @@ impl Renderer {
         if changed {
             self.invalidate_frame();
             self.glyphs.invalidate_plan();
+            if self.lifts_ground() && !self.gpu_view {
+                self.settle_gpu_ground();
+            }
         }
         self.drop_undrawn(&arrived);
         if let Some(mut pan) = pan {
@@ -826,6 +829,9 @@ impl Renderer {
         if changed {
             self.invalidate_frame();
             self.glyphs.invalidate_plan();
+            if self.lifts_ground() && !self.gpu_view {
+                self.settle_gpu_ground();
+            }
         }
     }
 }

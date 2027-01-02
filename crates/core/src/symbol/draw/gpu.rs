@@ -253,17 +253,7 @@ pub(crate) enum Ground<'a> {
     Picture(&'a Ctx<'a>, (usize, usize)),
 }
 
-/// Whether the layer has a visible text or icon pass with the requested alignment.
-pub(crate) fn has_symbol_pass(layer: &Layer, ctx: &Ctx, on_ground: bool) -> bool {
-    use crate::expression::style::Layout;
-    let res = Resolved::for_view(layer, ctx, &dummy_tile());
-    let shows = |is_text: bool, pitch: &str| {
-        (pitch == "map") == on_ground
-            && layer.layout_properties().is_set(if is_text { Layout::TextField } else { Layout::IconImage })
-            && pass_shows(layer, ctx, &dummy_tile(), is_text)
-    };
-    shows(true, res.text_pitch_alignment) || shows(false, res.icon_pitch_alignment)
-}
+pub(crate) use super::has_symbol_pass;
 
 /// List what [`draw_symbol_layer`] draws. Where an old label fades below a new one, both only get their opacity, so
 /// slightly more of what is below shows than on the CPU.

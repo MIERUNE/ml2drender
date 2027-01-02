@@ -32,6 +32,7 @@ struct CoreView {
     var lng = 0.0, lat = 0.0, zoom = 0.0
     var bearing: Double
     var pitch = 0.0
+    var roll = 0.0
     var width: Int
     var height: Int
     var pixelRatio: Double
@@ -54,6 +55,9 @@ final class Core {
         let (w, h, m) = (UInt32(v.width), UInt32(v.height), UInt32(v.margin))
         guard ml2d_renderer_set_pitch(handle, v.pitch) else {
             throw Ml2drenderError.invalidArgument("pitch must be between 0 and 85")
+        }
+        guard ml2d_renderer_set_roll(handle, v.roll) else {
+            throw Ml2drenderError.invalidArgument("roll must be finite")
         }
         guard let projected = v.projected else {
             return ml2d_renderer_set_view(handle, v.lng, v.lat, v.zoom, v.bearing, w, h, v.pixelRatio, m, v.tiled)
