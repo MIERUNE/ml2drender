@@ -784,6 +784,29 @@ pub(crate) fn below_horizon(
     shown
 }
 
+/// Extend a convex shape, whose corners go around it clockwise with y down, to the place below the camera. What stands
+/// in between can show above the ground in view.
+pub(crate) fn with_foot(corners: &[[f64; 2]], foot: [f64; 2]) -> Vec<[f64; 2]> {
+    let n = corners.len();
+    // The foot goes between the ends of the edges that it is beyond, in place of the corner between two.
+    let edge = |i: usize| {
+        let (a, b) = (corners[i], corners[(i + 1) % n]);
+        (b[0] - a[0]) * (foot[1] - a[1]) - (b[1] - a[1]) * (foot[0] - a[0]) < 0.
+    };
+    let beyond: Vec<bool> = (0..n).map(edge).collect();
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let before = beyond[(i + n - 1) % n];
+        if !(before && beyond[i]) {
+            out.push(corners[i]);
+        }
+        if beyond[i] && !before {
+            out.push(foot);
+        }
+    }
+    out
+}
+
 /// The camera turned around the center of the view, away from straight down.
 #[derive(Clone, Copy, Debug)]
 struct Tilt {
@@ -831,11 +854,10 @@ impl Globe {
         self
     }
 
-    /// How far a point must be in front of the camera. Nothing closer shows: for a pitch of up to 60 degrees, the ground
-    /// in view is at least 0.6 times as far away as the center, or with a roll still farther than this unless the view
-    /// is 15 times as wide as it is high.
+    /// How far a point must be in front of the camera. No ground in view is closer, whatever the pitch and the roll,
+    /// unless the view is 14 times as wide as it is high.
     fn least_w(&self) -> f64 {
-        if self.tilt.is_some() { 0.1 * self.dist } else { 1e-12 }
+        self.tilt.map_or(1e-12, |tilt| (0.2 * tilt.cos).min(0.1) * self.dist)
     }
 
     /// `(xy, w, z)` in front of the division by w, from a point relative to the center of the view.

@@ -110,25 +110,7 @@ impl Tilt {
         let view = [[0., 0.], [w, 0.], [w, h], [0., h]];
         let shown = crate::projection::below_horizon(view, [self.sin, self.cos], |p| self.steepness(p));
         let corners: Vec<_> = shown.into_iter().map(|p| self.ground(p).0).collect();
-        let n = corners.len();
-        let foot = self.foot();
-        // The foot goes between the ends of the edges that it is beyond, in place of the corner between two.
-        let edge = |i: usize| {
-            let (a, b) = (corners[i], corners[(i + 1) % n]);
-            (b[0] - a[0]) * (foot[1] - a[1]) - (b[1] - a[1]) * (foot[0] - a[0]) < 0.
-        };
-        let beyond: Vec<bool> = (0..n).map(edge).collect();
-        let mut out = Vec::with_capacity(n + 1);
-        for i in 0..n {
-            let before = beyond[(i + n - 1) % n];
-            if !(before && beyond[i]) {
-                out.push(corners[i]);
-            }
-            if beyond[i] && !before {
-                out.push(foot);
-            }
-        }
-        out
+        crate::projection::with_foot(&corners, self.foot())
     }
 
     /// Whether a part of the output can show what stands from `low` to `high` on a footprint.

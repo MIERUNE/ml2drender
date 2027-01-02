@@ -226,6 +226,7 @@ combinations/symbol-translucent--symbol-translucent
 custom-layer-js/depth
 custom-layer-js/null-island
 debug/collision
+debug/collision-horizon-cutoff
 debug/collision-icon-text-line-translate
 debug/collision-icon-text-point-translate
 debug/collision-lines
@@ -300,6 +301,7 @@ fill-extrusion-height/default
 fill-extrusion-height/function
 fill-extrusion-height/negative
 fill-extrusion-height/property-function
+fill-extrusion-height/steep-pitch-near-horizon
 fill-extrusion-height/zoom-and-property-function
 fill-extrusion-multiple/interleaved-layers
 fill-extrusion-multiple/multiple
@@ -320,6 +322,7 @@ fill-extrusion-pattern/opacity
 fill-extrusion-rounded-corner-distance/clamped
 fill-extrusion-rounded-corner-distance/grid-snapping
 fill-extrusion-rounded-corner-distance/hole
+fill-extrusion-rounded-corner-distance/houses
 fill-extrusion-rounded-corner-distance/meter-scale
 fill-extrusion-rounded-corner-distance/smooth-shading
 fill-extrusion-rounded-corner-distance/spikes
@@ -944,6 +947,8 @@ projection/globe/text-variable-anchor/pitched
 projection/globe/text-variable-anchor/pitched-and-rotated
 projection/globe/text-variable-anchor/rotated
 projection/globe/vertical-perspective-circle-translate/around-the-world
+projection/globe/vertical-perspective-clipping-mask
+projection/globe/vertical-perspective-overscaled
 projection/globe/vertical-perspective-zoom-20
 projection/globe/zoom-transition
 projection/identity/bounds
@@ -983,6 +988,7 @@ raster-layer-blend/under-opaque-fill-antialiased
 raster-loading/missing
 raster-masking/overlapping
 raster-masking/overlapping-vector
+raster-npot-mipmap/pitch-60
 raster-opacity/default
 raster-opacity/function
 raster-opacity/literal

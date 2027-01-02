@@ -82,7 +82,7 @@ fn turned(level: &[[u8; 4]], roll: f64) -> Vec<[u8; 4]> {
 fn a_roll_turns_the_finished_picture() {
     for projection in ["mercator", "vertical-perspective"] {
         let style = style(projection);
-        for (bearing, pitch) in [(0., 0.), (35., 0.), (0., 50.), (-120., 60.)] {
+        for (bearing, pitch) in [(0., 0.), (35., 0.), (0., 50.), (-120., 60.), (50., 80.)] {
             let level = draw(&style, view(bearing), pitch, 0.);
             for roll in [90., 180., -90.] {
                 let rolled = draw(&style, view(bearing), pitch, roll);
@@ -134,7 +134,7 @@ fn map_tiles_do_not_roll() {
 #[test]
 fn the_screen_camera_finds_what_a_rolled_view_draws() {
     for projection in ["mercator", "vertical-perspective"] {
-        for (bearing, pitch, roll) in [(0., 0., 40.), (30., 50., 75.), (-100., 60., -160.)] {
+        for (bearing, pitch, roll) in [(0., 0., 40.), (30., 50., 75.), (-100., 60., -160.), (10., 85., 20.)] {
             let at = [0.0004, -0.0001];
             let mut style = style(projection);
             style["sources"]["l"]["data"] = json!({"type": "Point", "coordinates": at});
@@ -182,11 +182,11 @@ fn a_roll_that_shows_the_horizon_asks_for_few_tiles() {
         "sources": {"v": {"type": "vector", "tiles": ["https://t.example/{z}/{x}/{y}"], "maxzoom": 17}},
         "layers": [{"id": "f", "type": "fill", "source": "v", "source-layer": "a"}]});
     for (width, height) in [(1024, 256), (2048, 256), (1024, 1024)] {
-        for roll in [0., 45., 90.] {
+        for (pitch, roll) in [(60., 0.), (60., 45.), (60., 90.), (85., 0.), (85., 45.), (85., 90.)] {
             let mut r = Renderer::new(&style.to_string(), View { width, height, ..view(0.) }).unwrap();
-            assert!(r.set_pitch(60.) && r.set_roll(roll));
+            assert!(r.set_pitch(pitch) && r.set_roll(roll));
             let count = r.needs().len();
-            assert!((1..200).contains(&count), "{width}x{height} {roll}: {count}");
+            assert!((1..100).contains(&count), "{width}x{height} {pitch} {roll}: {count}");
         }
     }
 }

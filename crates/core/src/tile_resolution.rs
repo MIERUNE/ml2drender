@@ -249,7 +249,19 @@ impl Renderer {
         } else {
             t.covering_tiles_of(cover_z, Self::viewport_box(t, cover_z), [0.0; 2])
         };
-        if let Some(corners) = self.tilted_ground() {
+        let standing = cfg!(feature = "cpu-extrusion") && self.has_buildings(src);
+        let mut by_distance = None;
+        if let Some(corners) = self.tilted_ground(standing) {
+            if !raster {
+                by_distance = self.tiles_by_distance(&corners, tile_size, [minzoom, maxzoom]);
+            }
+            if standing {
+                let on_screen = corners.iter().map(|&p| t.world_to_screen(p));
+                let b = on_screen.fold(Self::viewport_box(t, cover_z), |b, [x, y]| {
+                    [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+                });
+                tiles = t.covering_tiles_of(cover_z, b, [0.0; 2]);
+            }
             t.retain_shown(cover_z, &corners, &mut tiles);
         }
         // A projected view's rasters are drawn in the Mercator picture, and `composite` reads it within
@@ -284,10 +296,14 @@ impl Renderer {
                 warp.globe_shows([x / n, y / n, (x + 1.0) / n, (y + 1.0) / n], 2.0 * t.pixel_ratio)
             });
         }
-        let mut out = BTreeSet::new();
-        for (x, y, wrap) in tiles {
+        let level = |(x, y, wrap)| {
             let id = TileId { z: cover_z as u8, x: x as u32, y: y as u32 };
             let canonical = if cover_z > maxzoom as i32 { id.parent_at(maxzoom) } else { id };
+            RenderTile { overscaled_z: z as u8, wrap, canonical }
+        };
+        let mut out = BTreeSet::new();
+        for tile in by_distance.unwrap_or_else(|| tiles.into_iter().map(level).collect()) {
+            let RenderTile { canonical, wrap, .. } = tile;
             if let Some(b) = bounds {
                 let n = (1u64 << canonical.z) as f64;
                 let (x0, x1) = (canonical.x as f64 / n, (canonical.x + 1) as f64 / n);
@@ -306,7 +322,6 @@ impl Renderer {
                     continue;
                 }
             }
-            let tile = RenderTile { overscaled_z: z as u8, wrap, canonical };
             // In a projected view, also the world copies that land on the map across the
             // projection's antimeridian (drawn geometry is unwrapped around its central meridian).
             // Not for rasters and DEMs, drawn in the Mercator picture.
@@ -346,9 +361,17 @@ impl Renderer {
         (self.pitch != 0. && !view.tiled && !t.identity).then_some((view, center))
     }
 
+    fn has_buildings(&self, src: &Source) -> bool {
+        self.style.layers.iter().any(|layer| {
+            *layer.layer_type() == crate::LayerType::FillExtrusion
+                && layer.source().and_then(|name| self.sources.get(name)).is_some_and(|s| std::ptr::eq(s, src))
+        })
+    }
+
     /// The corners in the world of the ground that a tilted camera shows. `None` if the tiles need not be fewer than
-    /// those around it.
-    fn tilted_ground(&self) -> Option<Vec<[f64; 2]>> {
+    /// those around it. `standing` adds the ground up to the place below the camera, from where buildings can reach into
+    /// the view.
+    fn tilted_ground(&self, standing: bool) -> Option<Vec<[f64; 2]>> {
         let t = &self.transform;
         if let Some(reach) = &t.reach {
             return Some(reach.corners.iter().map(|&p| t.screen_to_world(p)).collect());
@@ -364,17 +387,85 @@ impl Renderer {
         let (roll_sin, roll_cos) = t.roll_deg.to_radians().sin_cos();
         // The camera is one and a half heights away.
         let steepness = |[x, y]: [f64; 2]| cos + (x * roll_sin + y * roll_cos) * sin / (1.5 * h);
-        let corner = |[x, y]: [f64; 2]| {
-            let near = steepness([x, y]);
-            let (x, y) = (x * roll_cos - y * roll_sin, x * roll_sin + y * roll_cos);
-            let (x, y) = (x * cos / near, y / near);
+        let place = |[x, y]: [f64; 2]| {
             let (x, y) = (x * roll_cos + y * roll_sin, y * roll_cos - x * roll_sin);
             let turned = t.screen_to_world([x * t.pixel_ratio, y * t.pixel_ratio]);
             [0, 1].map(|i| turned[i] - origin[i] + center[i])
         };
+        let corner = |[x, y]: [f64; 2]| {
+            let near = steepness([x, y]);
+            let (x, y) = (x * roll_cos - y * roll_sin, x * roll_sin + y * roll_cos);
+            place([x * cos / near, y / near])
+        };
         let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].map(|[x, y]| [x * w / 2., y * h / 2.]);
         // With a roll, a wide view can reach past the end of the map.
-        Some(crate::projection::below_horizon(corners, [sin, cos], steepness).into_iter().map(corner).collect())
+        let shown = crate::projection::below_horizon(corners, [sin, cos], steepness);
+        let shown: Vec<_> = shown.into_iter().map(corner).collect();
+        if standing {
+            return Some(crate::projection::with_foot(&shown, place([0., 1.5 * h * sin])));
+        }
+        Some(shown)
+    }
+
+    /// The tiles of a vector source for a camera that tilts so far that the horizon is near or in view: fewer in the
+    /// distance. `None` for less steep cameras, which use one zoom. `corners` are those of `tilted_ground`.
+    ///
+    /// The zoom that a distance calls for and the pitch to start from are those of GL JS (`coveringTiles`). GL JS uses
+    /// that zoom for all tiles at once, which takes detail from the middle of the view as soon as it tilts past that
+    /// pitch. Here only what goes beyond `TOLERANCE` counts, as in mln-rs, so that the middle keeps its zoom.
+    fn tiles_by_distance(
+        &self,
+        corners: &[[f64; 2]],
+        tile_size: f64,
+        [minzoom, maxzoom]: [u8; 2],
+    ) -> Option<Vec<RenderTile>> {
+        /// A little over the difference between the middle and the top of a view at 60 degrees.
+        const TOLERANCE: f64 = 2.5;
+        // The camera sees this angle from the middle to the top of the view: 1 up, 3 away.
+        let half_fov = (1f64 / 3.).atan();
+        let (view, center) = self.tilted_view()?;
+        let t = &self.transform;
+        let [w, h] = [view.width, view.height].map(f64::from);
+        let (roll_sin, roll_cos) = t.roll_deg.to_radians().sin_cos();
+        let upright = half_fov.to_degrees() * (roll_cos.abs() + roll_sin.abs() * w / h);
+        if self.pitch <= (78.5 - upright).clamp(0., 60.) {
+            return None;
+        }
+        let (sin, cos) = self.pitch.to_radians().sin_cos();
+        let (distance, height) = (1.5 * h, 1.5 * h * cos);
+        // The world turned so that the camera looks up along y, to find the place below it.
+        let (heading_sin, heading_cos) = t.heading_rad().sin_cos();
+        let foot = [center[0] + heading_sin * distance * sin, center[1] + heading_cos * distance * sin];
+        let middle = t.zoom + (512. / tile_size).log2();
+        let zoom_at = |[x, y]: [f64; 2], side: f64| {
+            let away = |from: f64, at: f64| (from - at).max(at - from - side).max(0.);
+            let to_tile = (away(x, foot[0]).powi(2) + away(y, foot[1]).powi(2) + height * height).sqrt();
+            // `createCalculateTileZoomFunction` with its defaults, where the number of tiles does not matter.
+            const LESS_PER_ANGLE: f64 = 0.99965 / 2.;
+            let off = (distance / to_tile).log2() + LESS_PER_ANGLE * (height / to_tile).log2() - half_fov.cos().log2();
+            let zoom = middle + (off.abs() - TOLERANCE).max(0.).copysign(off);
+            zoom.floor().clamp(0., tile::MAX_TILE_ZOOM as f64) as u8
+        };
+        let shows = Transform::shows_tiles(corners);
+        let mut found = Vec::new();
+        // GL JS draws up to three copies of the world on each side.
+        let mut stack: Vec<_> = (-3..=3).map(|wrap| (TileId { z: 0, x: 0, y: 0 }, wrap)).collect();
+        while let Some((id, wrap)) = stack.pop() {
+            let count = 2f64.powi(id.z.into());
+            let side = t.world_size / count;
+            let corner = [(f64::from(wrap) * count + f64::from(id.x)) * side, f64::from(id.y) * side];
+            if !shows(corner, side) {
+                continue;
+            }
+            let zoom = zoom_at(corner, side);
+            if id.z >= zoom.clamp(minzoom, maxzoom) {
+                let overscaled_z = if id.z == maxzoom { zoom.max(id.z) } else { id.z };
+                found.push(RenderTile { overscaled_z, wrap, canonical: id });
+                continue;
+            }
+            stack.extend((0..4).map(|i| (TileId { z: id.z + 1, x: id.x * 2 + i % 2, y: id.y * 2 + i / 2 }, wrap)));
+        }
+        Some(found)
     }
 
     /// The zoom of the tiles in the middle of a tilted view of images or elevations. Those farther away can be coarser.
@@ -690,7 +781,65 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::PointBuffer;
-    use crate::View;
+    use crate::{View, tile::RenderTile};
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(crate::proptests::cases(96))]
+
+        #[test]
+        fn each_place_in_a_tilted_view_has_one_tile(
+            (lng, lat, zoom) in (-180f64..180., -60f64..60., 4f64..18.),
+            (bearing, roll) in (-180f64..180., prop_oneof![Just(0.), -180f64..180.]),
+            pitch in prop_oneof![1f64..60., 60f64..crate::MAX_PITCH, Just(crate::MAX_PITCH)],
+            (width, height) in (64u32..500, 64u32..300),
+            (minzoom, maxzoom, buildings) in (0u8..4, 4u8..17, any::<bool>()),
+        ) {
+            let kind = if buildings { "fill-extrusion" } else { "fill" };
+            let style = serde_json::json!({"version": 8, "sources": {"s": {"type": "vector",
+                "tiles": ["{z}/{x}/{y}"], "minzoom": minzoom, "maxzoom": maxzoom}},
+                "layers": [{"id": "l", "type": kind, "source": "s", "source-layer": "l"}]});
+            let view = View { center: [lng, lat], zoom, bearing, width, height, pixel_ratio: 1., margin: 0, tiled: false };
+            let mut r = crate::Renderer::new(&style.to_string(), view).unwrap();
+            prop_assert!(r.set_pitch(pitch) && r.set_roll(roll));
+            let tiles = r.covering(&r.sources["s"]);
+            prop_assert!(tiles.len() < 150, "{}", tiles.len());
+            for p in r.active_warp().unwrap().pixel_world().step_by(53).filter(|p| p[0].is_finite()) {
+                // The places within a millionth of a tile of an edge are on either side.
+                let inside = |tile: &RenderTile, margin: f64| {
+                    let n = 2f64.powi(tile.canonical.z.into());
+                    let x = (p[0] - f64::from(tile.wrap)) * n - f64::from(tile.canonical.x);
+                    let y = p[1] * n - f64::from(tile.canonical.y);
+                    [x, y].into_iter().all(|v| (-margin..=1. + margin).contains(&v))
+                };
+                let [within, near] = [-1e-6, 1e-6].map(|m| tiles.iter().filter(|t| inside(t, m)).count());
+                prop_assert!(within <= 1 && near >= 1, "{p:?}: {within} {near}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_steeper_view_keeps_the_detail_in_the_middle() {
+        let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["{z}/{x}/{y}"]}},
+            "layers":[{"id":"l","type":"fill","source":"s","source-layer":"l"}]}"#;
+        let center = [139.767, 35.681];
+        let view = View { center, zoom: 15.2, width: 1024, height: 768, tiled: false, ..View::tile(0, 0, 0, 512) };
+        let mut r = crate::Renderer::new(style, view).unwrap();
+        let [x, y] = [crate::tile::mercator_x(center[0]), crate::tile::mercator_y(center[1])];
+        let mut coarser = false;
+        for pitch in [0., 60., 60.5, 70., 80., 85.] {
+            assert!(r.set_pitch(pitch));
+            let tiles = r.covering(&r.sources["s"]);
+            let middle = tiles.iter().find(|t| {
+                let n = 2f64.powi(t.canonical.z.into());
+                ((x * n) as u32, (y * n) as u32, 0) == (t.canonical.x, t.canonical.y, t.wrap)
+            });
+            assert_eq!(middle.unwrap().overscaled_z, 15, "{pitch}");
+            assert!(tiles.iter().all(|t| t.overscaled_z <= 15), "{pitch}");
+            coarser |= tiles.iter().any(|t| t.overscaled_z < 15);
+        }
+        assert!(coarser);
+    }
 
     #[cfg(feature = "cpu-extrusion")]
     #[test]

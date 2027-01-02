@@ -11,6 +11,8 @@
     "receding-edge-antialiasing": {"summary": "GL JS loses the antialiasing of edges that run away from the camera.", "links": []}
   },
   "overrides": {
+    "line-overlap": {"max_diff_pixels": 1, "reason": "Antialiasing of a thin line near the far edge of a 2500 pixel wide view, where GL JS takes coarser tiles."},
+    "debug/collision-horizon-cutoff": {"max_diff_pixels": 664, "max_hyab_rmse": 0.019185, "reason": "Corners and single lines of debug boxes are a pixel off. The labels match."},
     "projection/globe/terrain/circle-pitch-alignment/map-scale-map": {"max_diff_pixels": 2, "max_hyab_rmse": 0.004816},
     "projection/globe/terrain/circle-pitch-alignment/map-scale-viewport": {"max_diff_pixels": 2, "max_hyab_rmse": 0.005862},
     "projection/globe/terrain/circle-pitch-alignment/viewport-scale-map": {"max_diff_pixels": 2, "max_hyab_rmse": 0.002428},
@@ -349,7 +351,6 @@
     "line-pitch/pitch15": {"max_diff_pixels": 1},
     "line-pitch/pitch30": {"max_diff_pixels": 1},
     "projection/globe/circle-pitch-alignment/map-scale-map": {"max_diff_pixels": 2},
-    "line-overlap": {"max_diff_pixels": 1, "reason": "Antialiasing of a thin line near the far edge of a 2500 pixel wide view."},
     "projection/globe/circle-pitch-alignment/map-scale-viewport": {"max_diff_pixels": 2, "max_hyab_rmse": 0.005862},
     "projection/globe/circle-pitch-alignment/viewport-scale-map": {"max_diff_pixels": 2},
     "projection/globe/circle-pitch-alignment/viewport-scale-viewport": {"max_diff_pixels": 2},
@@ -370,6 +371,36 @@
     "text-variable-anchor/pitched-rotated-debug": {"max_diff_pixels": 25, "max_hyab_rmse": 0.0048, "reason": "Corners of debug boxes."}
   },
   "known_failures": {
+    "raster-npot-mipmap/pitch-60": {
+      "max_diff_pixels": 972,
+      "max_hyab_rmse": 0.036961,
+      "kind": "ours",
+      "reason": "We take coarser tiles in the distance. All tiles of this test hold the same checkerboard, so those show larger squares instead of an even gray."
+    },
+    "projection/globe/vertical-perspective-overscaled": {
+      "max_diff_pixels": 20611,
+      "max_hyab_rmse": 0.301818,
+      "kind": "ours",
+      "reason": "The sky above the horizon is not drawn yet. The map below it matches."
+    },
+    "projection/globe/vertical-perspective-clipping-mask": {
+      "max_diff_pixels": 21119,
+      "max_hyab_rmse": 0.303166,
+      "kind": "ours",
+      "reason": "The sky above the horizon is not drawn yet. The map below it matches."
+    },
+    "fill-extrusion-rounded-corner-distance/houses": {
+      "max_diff_pixels": 115,
+      "max_hyab_rmse": 0.020738,
+      "kind": "ours",
+      "reason": "One building crosses the edge of a tile. GL JS also draws the copy that the next tile cuts off, whose corner is less round. We draw only the part inside each tile."
+    },
+    "fill-extrusion-height/steep-pitch-near-horizon": {
+      "max_diff_pixels": 7808,
+      "max_hyab_rmse": 0.046444,
+      "kind": "ours",
+      "reason": "All tiles of this test hold the same buildings, which reach over their edges. GL JS draws those of both tiles there. We draw each only inside its own tile, which shows the same on a map whose tiles agree. We also keep more detail in the distance (ADR 0009)."
+    },
     "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {
       "max_diff_pixels": 627,
       "max_hyab_rmse": 0.027372,

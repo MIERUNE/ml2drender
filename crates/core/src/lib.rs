@@ -594,6 +594,9 @@ impl FrameOutput {
     }
 }
 
+/// How far the camera of the CPU renderer tilts, in degrees. Closer to 90 the ground is too thin to show a map.
+pub const MAX_PITCH: f64 = 85.;
+
 pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
@@ -1047,10 +1050,10 @@ impl Renderer {
         }
     }
 
-    /// Tilt the camera by 0 to 60 degrees towards what is at the top of the view. Call this before `needs`, since a
+    /// Tilt the camera by 0 to 85 degrees towards what is at the top of the view. Call this before `needs`, since a
     /// tilted view shows more. Map tiles and projected views do not tilt. Return whether `pitch` is in that range.
     pub fn set_pitch(&mut self, pitch: f64) -> bool {
-        let valid = (0.0..=60.).contains(&pitch);
+        let valid = (0.0..=MAX_PITCH).contains(&pitch);
         if valid && pitch != self.pitch {
             self.pitch = pitch;
             self.refresh_style_projection();

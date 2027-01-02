@@ -2025,7 +2025,7 @@ fn map_tiles_do_not_tilt() {
     let view = View { tiled: true, ..camera_view([0., 0.], 0.) };
     assert!(tilted(&style, view, 50.) == render_geojson(style.clone(), view));
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
-    assert!(!r.set_pitch(61.) && !r.set_pitch(-1.) && !r.set_pitch(f64::NAN));
+    assert!(!r.set_pitch(crate::MAX_PITCH + 1.) && !r.set_pitch(-1.) && !r.set_pitch(f64::NAN));
 }
 
 #[test]
@@ -2619,4 +2619,18 @@ fn ao_emitter_and_ray_bounds_do_not_overflow_on_huge_coordinates() {
     // Near-zero slope must not overflow 32-bit isize bounds.
     assert_eq!(super::shadow::ray_step_bounds(0, 1e-8, 256, 1000), (0, 256));
     assert_eq!(super::shadow::ray_step_bounds(0, -1e-8, 256, 1000), (0, 256));
+}
+
+#[test]
+fn a_tall_building_shows_from_a_tile_whose_ground_does_not() {
+    // At zoom 17 a tile is 512 pixels wide. Its edge is 200 pixels below the center, beyond the ground in view.
+    let lat = |px: f64| crate::tile::mercator_lat(0.5 + px / (512. * 2f64.powi(17)));
+    let view = View { zoom: 17., ..camera_view([0.0005, lat(-200.)], 0.) };
+    let building = |h: f64| rect_feature(0.0003, lat(60.), 0.0007, lat(30.), json!({"h": h, "c": "#f00"}));
+    let red = |h: f64| {
+        let pixels = tilted(&blocks(vec![building(h)], json!({})), view, 60.);
+        pixels.as_chunks::<4>().0.iter().filter(|p| p[0] > 100 && p[1] < 50).count()
+    };
+    assert_eq!(red(10.), 0);
+    assert!(red(80.) > 300, "{}", red(80.));
 }

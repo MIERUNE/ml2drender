@@ -762,7 +762,7 @@ impl Renderer {
     }
 
     /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more.
-    /// False means the CPU needs the separate software perspective pass.
+    /// False means the CPU needs the separate software perspective pass, or that the pitch is out of range.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
         self.gpu.drapes = false;
         self.tilt(pitch)
@@ -771,7 +771,8 @@ impl Renderer {
     fn tilt(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
         let previous = self.pitch;
-        if !self.set_pitch(pitch) {
+        // The CPU can tilt further.
+        if pitch > 60. || !self.set_pitch(pitch) {
             return false;
         }
         if let Some(ActiveProjection::Projected(view, warp)) = self.projection.active() {
