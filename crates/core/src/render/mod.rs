@@ -16,9 +16,11 @@ pub(crate) use direct::gpu_samples;
 #[cfg(feature = "cpu-extrusion")]
 pub mod extrusion;
 pub(crate) mod fill;
+#[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
+pub(crate) use fill::ImageList;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use fill::{
-    ExtrusionLight, ExtrusionMesh, GlobeBuildings, ImageList, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
+    ExtrusionLight, ExtrusionMesh, GlobeBuildings, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
 };
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod globe;

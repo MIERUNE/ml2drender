@@ -316,8 +316,10 @@ impl PatternImages for Shared<'_> {
 
 /// The software renderer reads the images themselves. The place of one is its position here.
 #[derive(Default)]
+#[cfg(feature = "cpu")]
 pub(crate) struct ImageList(pub(crate) std::cell::RefCell<Vec<Rc<StyleImage>>>);
 
+#[cfg(feature = "cpu")]
 impl PatternImages for ImageList {
     fn image(&self, image: &Rc<StyleImage>) -> Image {
         let mut list = self.0.borrow_mut();

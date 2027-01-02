@@ -21,6 +21,7 @@ pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
 pub(crate) use mask::Owners;
 pub use mask::{BitSet, Mask};
 #[cfg(any(test, feature = "gpu-prototype"))]
+#[cfg(any(feature = "cpu", test))]
 pub use scan::for_each_run;
 pub(super) use scan::{QuadSetup, RowPlane, Setup, solid_ring, triangle_setup};
 pub use scan::{Scan, convex_quad, for_each_pixel, line, smoothstep, triangle, varying_gradients};

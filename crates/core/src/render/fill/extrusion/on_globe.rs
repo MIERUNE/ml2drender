@@ -48,7 +48,7 @@ pub(crate) fn globe_extrusions(
     camera: &Camera,
     shared: Option<&Shared>,
     mut index: Option<&mut FeatureIndex>,
-    mut raster: Option<&mut GlobeRaster>,
+    #[cfg_attr(not(feature = "cpu"), allow(unused_mut))] mut raster: Option<&mut GlobeRaster>,
 ) -> Result<Vec<GlobeBuildings>, Error> {
     let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
     // The software renderer reads the images themselves instead of a sheet.
@@ -83,15 +83,21 @@ pub(crate) fn globe_extrusions(
         let grid = globe.grid(&tf.tile);
         let meter = tile_meter(&tf.tile);
         let mut rows = Vec::new();
+        #[cfg(feature = "cpu")]
         let (view, repeats) = (PatternView::new(ctx, &tf.tile), pattern::TilePattern::new(ctx, &tf.tile));
+        #[cfg(not(feature = "cpu"))]
+        let view = PatternView::new(ctx, &tf.tile);
         let mut patterns = sheet.map(|_| view.records().to_vec());
         let mut picks = Vec::new();
+        #[cfg_attr(not(feature = "cpu"), allow(unused_mut))]
         let mut overflow = false;
+        #[cfg(feature = "cpu")]
         let sun = raster.as_ref().map(|r| globe.in_tile(&tf.tile, r.light.direction()));
         let mut records = index.is_some().then(Vec::new);
         for Style { group, height, base, opacity, wall, roof, shape, direction, rise, image } in
             styles.rows.iter().copied()
         {
+            #[cfg(feature = "cpu")]
             let skin = if patterned && raster.is_some() {
                 // Like on a flat map, a building without its image is not there.
                 let Some(image) = image_of(layer, ctx, tf, &flat.features[flat.groups[group].0]) else {
@@ -151,6 +157,7 @@ pub(crate) fn globe_extrusions(
                                     u32::from_le_bytes([byte(grad), byte(ao), near, far]),
                                 ]
                             });
+                            #[cfg(feature = "cpu")]
                             let skin = skin.map(|image| {
                                 let size = pattern::display_size(image);
                                 let places = tri.map(|[x, y, h]| {
@@ -167,6 +174,9 @@ pub(crate) fn globe_extrusions(
                                     let corners = tri.map(|[x, y, h]| globe.raise(place, [x, y], anchor + h));
                                     let [Some(a), Some(b), Some(c)] = corners else { continue };
                                     visible(place, [a.0, b.0, c.0], |points, weights| {
+                                        #[cfg(not(feature = "cpu"))]
+                                        let _ = weights;
+                                        #[cfg(feature = "cpu")]
                                         if let (Some(r), Some(sun)) = (raster.as_deref_mut(), sun) {
                                             let light =
                                                 [a.1, b.1, c.1].map(|up| r.light.on_globe(sun, up, globe.globeness));

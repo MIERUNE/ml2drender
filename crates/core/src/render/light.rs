@@ -126,6 +126,7 @@ impl SceneLight {
     }
 
     /// Light azimuth in screen space (radians clockwise from top of viewport).
+    #[cfg(feature = "cpu-extrusion")]
     #[inline]
     #[cfg(feature = "cpu-extrusion")]
     pub(super) fn screen_azimuth_rad(&self, ctx: &Ctx) -> f64 {

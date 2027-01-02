@@ -216,6 +216,25 @@ test('the CPU draws frames that WebGPU cannot, and only those', async t => {
   await page.close();
 });
 
+test('a WebGPU map does not fetch renderer.wasm until a CPU fallback is needed', async () => {
+  const fetched: string[] = [];
+  const { page, errors, run } = await open(async page => {
+    page.on('request', req => {
+      if (req.url().endsWith('.wasm')) fetched.push(new URL(req.url()).pathname.split('/').pop()!);
+    });
+  });
+  const first = await run('openWebGpuOnly', 'main');
+  assert.equal(first.renderer, 'webgpu', first.fallback);
+  assert.deepEqual(fetched, ['ml2drender_webgpu.wasm']);
+
+  const terrain = await run('switchToTerrain');
+  assert.equal(terrain.renderer, 'cpu');
+  assert.match(terrain.fallback!, /terrain/);
+  assert.ok(fetched.includes('ml2drender_wasm.wasm'), `expected lazy CPU wasm fetch, saw ${fetched}`);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
 test('time from an edit to the next frame', async t => {
   const { page, run } = await open();
   await run('open', 'worker');

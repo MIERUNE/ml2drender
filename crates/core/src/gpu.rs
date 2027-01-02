@@ -65,8 +65,12 @@ struct Ground {
 // The same vertices back both the GPU upload and a frame's surface hits.
 mod elevated;
 mod output;
+#[cfg(feature = "cpu")]
 mod software;
+#[cfg(feature = "cpu")]
 pub(crate) use software::GlobeRaster;
+#[cfg(not(feature = "cpu"))]
+pub(crate) enum GlobeRaster {}
 mod surface;
 pub(crate) use surface::{Surface, SurfaceRows};
 
@@ -829,8 +833,8 @@ impl Renderer {
             && (self.tiled() || self.transform.identity || !self.needs_software_surface(globe))
     }
 
-    // The ordinary CPU renderer tilts buildings in Mercator only. Height-mode
-    // lines need the mesh pass even when there is no elevation grid.
+    // The ordinary CPU renderer tilts buildings in Mercator only when `cpu-extrusion` is enabled.
+    // Height-mode lines need the mesh pass even when there is no elevation grid.
     fn needs_software_surface(&self, project_buildings: bool) -> bool {
         let project_buildings = project_buildings || !cfg!(feature = "cpu-extrusion");
         let eval = self.eval_context(self.transform.zoom);

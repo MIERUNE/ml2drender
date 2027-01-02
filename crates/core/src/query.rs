@@ -462,6 +462,7 @@ impl FeatureIndex {
 
     /// By the position of each layer in the style.
     #[cfg(feature = "gpu-prototype")]
+    #[cfg(feature = "cpu")]
     pub(crate) fn sort_layers(&mut self, order: &HashMap<&str, usize>) {
         self.layers.sort_by_key(|layer| order.get(layer.info.id.as_str()));
     }
