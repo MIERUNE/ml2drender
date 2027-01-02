@@ -87,11 +87,24 @@ fn random_changes(seed: u64, conformal: bool) {
     let crs = crs(conformal);
     let mut random = Random(seed * 7919);
     let (mut features, mut layers, mut states) = (parcels(), styles(), json!([]));
+    // What the camera does not leave on the GPU, and a layer without tiles of its own shape.
+    layers.extend([
+        json!({"id":"moved","type":"fill","source":"s","filter":["==", ["get", "kind"], 1],
+            "paint":{"fill-color":"rgba(0,0,255,0.3)","fill-translate":[9, 4]}}),
+        json!({"id":"dots","type":"circle","source":"s","paint":{"circle-radius":["+", 3, ["get", "kind"]]}}),
+    ]);
     let mut at = camera(&crs, [0., 0.], 20., 0.);
     let mut r = renderer(&features, &layers, view());
     r.enable_feature_queries();
+    // Every other seed asks for the hits of a frame only after the next change.
+    let later = seed.is_multiple_of(2);
+    if later {
+        r.defer_feature_hits();
+    }
+    let mut asked: Option<(Box<FeatureIndex>, Vec<String>)> = None;
     r.set_projected_view(&at).unwrap();
     let mut gpu = Gpu::default();
+    let mut awaited = 0;
     for step in 0..40 {
         let what = random.below(7);
         match what {
@@ -135,13 +148,27 @@ fn random_changes(seed: u64, conformal: bool) {
         let mut expected = Gpu::default();
         expected.apply(&fresh.gpu_frame().unwrap());
         assert_same(&gpu, &expected, &format!("seed {seed}, step {step}, change {what}"));
-        let [index, wanted] = [&mut r, &mut fresh].map(|r| {
-            let index = r.take_feature_index().unwrap();
-            hits(r, index)
-        });
-        assert!(index == wanted, "hits after step {step} of seed {seed}");
+        let index = fresh.take_feature_index().unwrap();
+        let wanted = hits(&mut fresh, index);
         assert!(wanted.iter().any(|hit| hit.len() > 2), "something to hit");
+        let index = r.take_feature_index().unwrap();
+        // A frame without a change for the hits keeps those that it has.
+        assert!(!index.awaits_hits() || later);
+        awaited += usize::from(index.awaits_hits());
+        let (index, wanted) = match asked.take() {
+            Some(before) => {
+                asked = Some((index, wanted));
+                before
+            }
+            None if later => {
+                asked = Some((index, wanted));
+                continue;
+            }
+            None => (index, wanted),
+        };
+        assert!(hits(&mut r, index) == wanted, "hits of step {step} of seed {seed}");
     }
+    assert!(!later || awaited > 20, "{awaited}");
 }
 
 #[test]
@@ -271,4 +298,42 @@ fn the_shader_places_some_tiles_of_every_projection() {
     let count = |unit: f64| (0..5).filter(|&which| found(which, unit)).count();
     assert_eq!(count(1.), 5);
     assert_eq!(count(1e4), 0);
+}
+
+#[test]
+fn hits_asked_later_equal_those_of_the_frame_in_every_projected_view() {
+    let layers = [
+        json!({"id":"areas","type":"fill","source":"s","paint":{"fill-color":"#f00"}}),
+        json!({"id":"moved","type":"fill","source":"s","filter":["==", ["get", "kind"], 1],
+            "paint":{"fill-color":"#00f","fill-translate":[9, 4]}}),
+        json!({"id":"edges","type":"line","source":"s","paint":{"line-width":3}}),
+        json!({"id":"dots","type":"circle","source":"s","paint":{"circle-radius":4}}),
+    ];
+    let mut found = [0; 4];
+    for (conformal, unit, pitch) in [(true, 20., 0.), (true, 20., 40.), (false, 20., 40.), (true, 400., 0.)] {
+        let crs = crs(conformal);
+        let [mut eager, mut later] = [(); 2].map(|()| {
+            let mut r = renderer(&parcels(), &layers, view());
+            r.enable_feature_queries();
+            r
+        });
+        later.defer_feature_hits();
+        let mut held = Vec::new();
+        for d in [0., 300., 600.] {
+            let [wanted, index] = [&mut eager, &mut later].map(|r| {
+                r.set_projected_view(&camera(&crs, [d, -d], unit, 15.)).unwrap();
+                r.gpu_frame_at_pitch(pitch).unwrap();
+                r.take_feature_index().unwrap()
+            });
+            assert!(index.awaits_hits() && !wanted.awaits_hits());
+            held.push((index, hits(&mut eager, wanted)));
+        }
+        for (index, wanted) in held {
+            for (found, layer) in found.iter_mut().zip(&layers) {
+                *found += wanted.iter().filter(|h| h.contains(layer["id"].as_str().unwrap())).count();
+            }
+            assert!(hits(&mut later, index) == wanted, "{conformal} {unit} {pitch}");
+        }
+    }
+    assert!(found.iter().all(|n| *n > 0), "{found:?}");
 }
