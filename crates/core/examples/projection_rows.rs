@@ -1,5 +1,5 @@
 //! Compare batched and individual projections, then time the public batch path.
-use ml2drender::reproject::{ProjectedView, Warp};
+use ml2d_render::reproject::{ProjectedView, Warp};
 use serde_json::json;
 use std::{hint::black_box, time::Instant};
 

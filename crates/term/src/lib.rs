@@ -1,4 +1,4 @@
-//! Interactive terminal map prototype (RGBA -> Braille / ASCII) over `ml2drender::Renderer`.
+//! Interactive terminal map prototype (RGBA -> Braille / ASCII) over `ml2d_render::Renderer`.
 //!
 //! Host owns terminal I/O, input coalescing, resource loading, and progressive redraws via
 //! `Renderer::render_frame_ms`. Vector paths and labels come from scene capture.
@@ -18,7 +18,7 @@ use braille::{CellGrid, RenderMode, render_rgba_into_grid, write_diff_with_scrat
 use camera::{Camera, Viewport};
 use color::Palette;
 use input::{InputEvent, Key, MouseButton, MouseKind};
-use ml2drender::{FeatureIndex, Renderer, ScreenCamera, ScreenProjection};
+use ml2d_render::{FeatureIndex, Renderer, ScreenCamera, ScreenProjection};
 use scene_render::{SceneScratch, overlay_scene_labels_with_scratch, render_scene_vectors_with_scratch};
 use serde_json::Value;
 use std::io::{self, Write};
@@ -37,10 +37,10 @@ enum TermBackend {
 }
 
 impl TermBackend {
-    fn for_frame(self, scene: Option<&ml2drender::Scene>) -> Self {
+    fn for_frame(self, scene: Option<&ml2d_render::Scene>) -> Self {
         if self == Self::Vector
             && scene.is_some_and(|s| {
-                s.items.iter().any(|item| matches!(item, ml2drender::SceneItem::RequiresRaster { .. }))
+                s.items.iter().any(|item| matches!(item, ml2d_render::SceneItem::RequiresRaster { .. }))
             })
         {
             Self::Hybrid
@@ -494,7 +494,7 @@ fn run_once(
 #[allow(clippy::too_many_arguments)]
 fn render_to_grid(
     rgba: &[u8],
-    scene: Option<&ml2drender::Scene>,
+    scene: Option<&ml2d_render::Scene>,
     globe: bool,
     img_w: usize,
     img_h: usize,
@@ -968,9 +968,9 @@ fn make_viewport(cols: u16, rows: u16, cell_aspect: f64) -> Viewport {
     Viewport::new(0, 0, cols, pane_rows, cell_aspect)
 }
 
-fn text_cells(vp: &Viewport) -> ml2drender::TextCells {
+fn text_cells(vp: &Viewport) -> ml2d_render::TextCells {
     let (w, h) = vp.render_size();
-    ml2drender::TextCells {
+    ml2d_render::TextCells {
         size: [f64::from(w) / f64::from(vp.cols), f64::from(h) / f64::from(vp.rows)],
         measure: Box::new(scene_render::measure_text),
     }
@@ -1199,7 +1199,7 @@ fn vector_fallback_tracks_visible_layers() {
 fn vector_fallback_requires_drawn_pixels() {
     use serde_json::json;
     let view = Camera::new([0., 0.], 1., 0.).view(&Viewport::new(0, 0, 60, 20, 0.5));
-    let png = ml2drender::encode_png(&[128, 200, 0, 255].repeat(256 * 256), 256, 256).unwrap();
+    let png = ml2d_render::encode_png(&[128, 200, 0, 255].repeat(256 * 256), 256, 256).unwrap();
     let tiled = |ty: &str| json!({"type":ty,"tileSize":256,"tiles":["https://example.org/{z}/{x}/{y}.png"]});
     let polygon = json!({"type":"geojson","data":{"type":"Polygon","coordinates":[[[-8,-5],[8,-5],[8,5],[-8,-5]]]}});
     let point = json!({"type":"geojson","data":{"type":"Point","coordinates":[0,0]}});
@@ -1315,7 +1315,7 @@ fn captured_text_stays_out_of_the_frame() {
     assert_ne!(with_text, blank);
     let (captured, scene) = render(true, &[true]);
     assert_eq!(captured, blank);
-    let labels = scene.unwrap().items.iter().filter(|i| matches!(i, ml2drender::SceneItem::Label { .. })).count();
+    let labels = scene.unwrap().items.iter().filter(|i| matches!(i, ml2d_render::SceneItem::Label { .. })).count();
     assert_eq!(labels, 1);
     // Switching to the RGBA backend restores the glyphs, and switching back removes them.
     assert_eq!(render(true, &[true, false]).0, with_text);
@@ -1335,7 +1335,7 @@ fn mapterhorn_shades_the_base_before_vector_strokes() {
     let view = Camera::new([138.727, 35.36], 9., 0.).view(&vp);
     // A ridge encoded as Terrarium RGB, with a peak every 32 pixels.
     let data: Vec<_> = (0..512 * 512).flat_map(|i: usize| [128, (i % 32).abs_diff(16) as u8 * 12, 0, 255]).collect();
-    let webp = ml2drender::encode_webp(&data, 512, 512).unwrap();
+    let webp = ml2d_render::encode_webp(&data, 512, 512).unwrap();
     for globe in [false, true] {
         let mut renderer = Renderer::new(&projected_style(&style, globe).unwrap(), view).unwrap();
         renderer.enable_scene_capture();
@@ -1373,7 +1373,7 @@ fn style_hillshade_takes_precedence_over_mapterhorn() {
     let mut style = json.to_owned();
     assert!(!add_hillshade(&mut style).unwrap());
     assert_eq!(style, json);
-    let renderer = Renderer::new(&style, ml2drender::View::tile(0, 0, 0, 512)).unwrap();
+    let renderer = Renderer::new(&style, ml2d_render::View::tile(0, 0, 0, 512)).unwrap();
     let needs = renderer.needs();
     assert!(!needs.is_empty());
     assert!(needs.iter().all(|r| r.url.starts_with("https://example.org/")));
@@ -1383,12 +1383,12 @@ fn style_hillshade_takes_precedence_over_mapterhorn() {
 fn high_zoom_globe_can_switch_to_mercator_before_zooming_out() {
     let base = r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"}]}"#;
     let json = projected_style(base, true).unwrap();
-    let mut renderer = Renderer::new(&json, ml2drender::View::tile(14, 0, 0, 128)).unwrap();
+    let mut renderer = Renderer::new(&json, ml2d_render::View::tile(14, 0, 0, 128)).unwrap();
     assert!(!is_globe(renderer.screen_camera()));
     let requested = globe_requested(&json);
     assert!(requested);
     renderer.set_style(&projected_style(&json, !requested).unwrap()).unwrap();
-    renderer.set_view(ml2drender::View::tile(0, 0, 0, 128));
+    renderer.set_view(ml2d_render::View::tile(0, 0, 0, 128));
     assert!(!is_globe(renderer.screen_camera()));
 }
 
@@ -1406,7 +1406,7 @@ fn terrain_snapshot_excludes_later_opaque_fills() {
             {"id":"above","type":"fill","source":"area","paint":{"fill-color":"#ff0000"}}
         ]
     });
-    let mut renderer = Renderer::new(&style.to_string(), ml2drender::View::tile(0, 0, 0, 128)).unwrap();
+    let mut renderer = Renderer::new(&style.to_string(), ml2d_render::View::tile(0, 0, 0, 128)).unwrap();
     renderer.enable_scene_capture();
     for r in renderer.needs() {
         renderer.provide(&r.url, None);
@@ -1418,7 +1418,7 @@ fn terrain_snapshot_excludes_later_opaque_fills() {
         .items
         .iter()
         .find_map(|item| match item {
-            ml2drender::SceneItem::Terrain { pixels } => Some(pixels[mid]),
+            ml2d_render::SceneItem::Terrain { pixels } => Some(pixels[mid]),
             _ => None,
         })
         .unwrap();
@@ -1625,7 +1625,7 @@ fn term_frame_bench() {
 #[cfg(test)]
 mod cell_tests {
     use super::*;
-    use ml2drender::{CellText, SceneItem};
+    use ml2d_render::{CellText, SceneItem};
     use serde_json::json;
 
     struct Shown {

@@ -1,5 +1,5 @@
 [package]
-name = "ml2drender"
+name = "ml2d-render"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true

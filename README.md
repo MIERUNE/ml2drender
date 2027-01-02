@@ -1111,7 +1111,7 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 - **Node.js (Node-API):** [`@ml2d/render-node`](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
-- **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
+- **Rust:** the `ml2d-render` crate in [`crates/core`](https://github.com/MIERUNE/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
 ### Editing layers in Rust
 
@@ -1120,7 +1120,7 @@ renderer, even when other renderers share the same `CompiledStyle`. The renderer
 camera, feature state and unrelated buckets.
 
 ```rust
-use ml2drender::LayerEdit;
+use ml2d_render::LayerEdit;
 use serde_json::json;
 
 renderer.apply_layer_edits([
@@ -1223,8 +1223,8 @@ if a file fails or lacks a character, then the style's `glyphs` PBF endpoint if 
 The default build uses PBF glyphs only. To opt in, build from source.
 
 ```sh
-cargo build --release --locked -p ml2drender-cli --features font-faces
-cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
+cargo build --release --locked -p ml2d-cli --features font-faces
+cargo build --locked -p ml2d-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
 ```
 
 The `word-breaks` feature adds a dictionary that wraps long labels in Thai, Lao, Khmer and Burmese between words. The
@@ -1281,7 +1281,7 @@ the pinned fonts once after fetching fixtures. The download uses `curl` and `ar`
 
 ```sh
 uv run scripts/prepare-ideograph-fonts.py --download
-ML2D_IDEOGRAPHS=1 ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
+ML2D_IDEOGRAPHS=1 ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2d-cli --features font-faces -- render-tests
 ```
 
 Known gaps include the following.
@@ -1371,7 +1371,7 @@ microseconds spent inside `render()`, excluding fixture loading and image
 comparison. Use these single samples to find expensive cases and confirm
 performance changes with repeated benchmarks.
 
-The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, [`ml2d-png`](crates/png/README.md) and [`ml2d-webp`](crates/webp/README.md), use `ml2d-*`.
+All crates are named `ml2d-*`. The renderer is `ml2d-render`, in `crates/core`, and its Rust path is `ml2d_render`. The product keeps the name ml2drender, as do the CLI binary, the Python and Swift packages and the Wasm file `ml2drender_wasm.wasm`.
 
 All npm packages use the `@ml2d` scope. The two renderer packages keep the directories `packages/ml2drender` and `packages/ml2drender-node`, because benchmarks compare checkouts by these paths and the upstream repository shares them.
 
@@ -1408,11 +1408,11 @@ ml2drender was written largely with AI coding agents, using the MapLibre GL JS i
 Use a release build. The first command isolates tile lookups. The next three run the same test executable against an offline snapshot in the format used by `scripts/bench.ts --omt`. Set `ML2D_OMT` to the directory containing `styles/americana.json` and `cache/`. The final command compares two WASM builds and needs the full snapshot, including the Liberty, Bright and Positron styles and the Tokyo and Berlin resources.
 
 ```sh
-cargo test --release -p ml2drender frame_tile_lookup_cost -- --ignored --nocapture
+cargo test --release -p ml2d-render frame_tile_lookup_cost -- --ignored --nocapture
 export ML2D_OMT=/path/to/snapshot
-ML2D_AA=1 cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
-cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
-ML2D_LABELS=1 cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
+ML2D_AA=1 cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
+cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
+ML2D_LABELS=1 cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
 pnpm bench base=../base head=. --omt "$ML2D_OMT" --tiles 1 --filter americana --paired --thread-cpu --pixels
 ```
 

@@ -420,14 +420,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ml2d-webp"
-version = "0.0.0"
-dependencies = [
- "fearless_simd",
-]
-
-[[package]]
-name = "ml2drender"
+name = "ml2d-render"
 version = "0.0.0"
 dependencies = [
  "earcut",
@@ -449,6 +442,13 @@ dependencies = [
  "unicode-linebreak",
  "unicode-normalization",
  "zune-jpeg",
+]
+
+[[package]]
+name = "ml2d-webp"
+version = "0.0.0"
+dependencies = [
+ "fearless_simd",
 ]
 
 [[package]]
@@ -1093,7 +1093,7 @@ dependencies = [
 name = "wgpu-replay"
 version = "0.0.0"
 dependencies = [
- "ml2drender",
+ "ml2d-render",
  "pollster",
  "serde_json",
  "wgpu",

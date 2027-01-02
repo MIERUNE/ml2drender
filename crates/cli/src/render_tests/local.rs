@@ -1,7 +1,7 @@
 //! Host glyphs. By default they are drawn from the fixture fonts in Rust.
 //! The same font stack table is used for the entire suite.
 //! No fixture IDs, placement data or reference images are passed to the renderer.
-use ml2drender::{CompiledStyle, LocalFont, LocalGlyphMetrics, LocalGlyphs};
+use ml2d_render::{CompiledStyle, LocalFont, LocalGlyphMetrics, LocalGlyphs};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 

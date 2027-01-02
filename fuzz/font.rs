@@ -1,6 +1,6 @@
 #![no_main]
 //! Parse font faces and exercise the same glyph extraction used by the host.
-use ml2drender::{LocalFont, LocalGlyphs};
+use ml2d_render::{LocalFont, LocalGlyphs};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn LLVMFuzzerTestOneInput(data: *const u8, size: usize) -> i32 {

@@ -13,7 +13,7 @@ const { pkg, externs, overflow, source } = target === 'projection'
   ? { pkg: 'ml2d-projection', externs: ['ml2d_projection'], overflow: 'on', source: 'fuzz/projection.rs' }
   : target === 'webp'
   ? { pkg: 'ml2d-webp', externs: ['ml2d_webp'], overflow: 'on', source: 'crates/webp/tests/fuzz/webp.rs' }
-  : { pkg: 'ml2drender', externs: ['ml2drender', 'serde_json'], overflow: 'off', source: `fuzz/${target}.rs` };
+  : { pkg: 'ml2d-render', externs: ['ml2d_render', 'serde_json'], overflow: 'off', source: `fuzz/${target}.rs` };
 const runtime = process.env.LIBFUZZER;
 if (!runtime) throw new Error('Set LIBFUZZER to the LLVM libclang_rt.fuzzer archive.');
 const root = join(process.env.CARGO_TARGET_DIR ?? 'target', 'fuzz');

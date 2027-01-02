@@ -1,7 +1,7 @@
 //! JS snapshots a font table before style compilation. The table is a
 //! sequence of length-prefixed records, not part of the style JSON.
 use super::{with_inputs, with_renderer};
-use ml2drender::{CompiledStyle, LocalGlyphMetrics, LocalGlyphs};
+use ml2d_render::{CompiledStyle, LocalGlyphMetrics, LocalGlyphs};
 
 fn decode(mut data: &[u8]) -> Option<LocalGlyphs> {
     fn word(input: &mut &[u8]) -> Option<usize> {
