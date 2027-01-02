@@ -26,6 +26,19 @@ Change from `overlapGlyphs: false` to `true`. Each range covers glyph range URLs
 
 All pictures were identical. Among single draws, the largest savings came with zero TTL (21 to 33% for tiles), where each draw also loads the TileJSON and the sprite. With glyph ranges and zero TTL, single views made 20% more requests, tiles with a margin 21% and projected tiles 17%. Tiles without a margin made no more when drawn singly. With eight in progress, the median draw of a tile was sometimes slower (230 to 271 ms in the worst case) while the 95th percentile fell by 2 to 16%. Without latency, single draws differed by at most 4% in total time.
 
+## Node package
+
+The Node package applies the same rule to its tiles. It has no option to change it. The same 43 tiles with glyph range URLs, before and after:
+
+| Cache | In progress | Median latency | Median draw, ms | All draws, ms | CPU time, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Zero TTL | 1 | 50 ms | 446 → 369 | 19,058 → 15,656 | 1,389 → 1,407 |
+| Zero TTL | 8 | 50 ms | 443 → 368 | 2,628 → 2,142 | 1,179 → 1,140 |
+| Kept | 1 | 50 ms | 236 → 238 | 10,746 → 10,642 | 791 → 815 |
+| Kept | 8 | 50 ms | 260 → 254 | 1,619 → 1,510 | 733 → 734 |
+
+With zero TTL, draws took 18% less time, as a tile no longer waits for the sprite. A kept renderer already has the sprite and the TileJSON, so single draws gained nothing. Pictures were identical and the number of requests stayed within 0.4%. Node draws on a thread pool, which the virtual clock does not cover. These are real times on a busy machine, as medians of three pairs alternating in one process.
+
 ## Conditions and limits
 
 - OpenFreeMap Liberty in central Tokyo at z14: 43 tiles of 512 CSS pixels at 2×, or 24 views at 1×. The elevation scene adds a hillshade of a synthetic tile. Each run draws in a new process.
@@ -39,4 +52,5 @@ Run `pnpm build:wasm`, then the command below. The first run downloads the data 
 
 ```sh
 node docs/measurements/overlap-default.ts target/overlap-default 2
+node docs/measurements/overlap-default-node.ts target/overlap-default /path/to/before . 3
 ```

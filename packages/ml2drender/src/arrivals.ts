@@ -1,3 +1,9 @@
+import type { CoreBox, CoreView } from './api.ts';
+
+/** A Mercator tile without a margin needs one tile of each vector source. Other pictures need several, and every
+ * arrival scans the labels again: 40% more CPU time in views (docs/measurements/overlap-default.md). */
+export const overlapsByDefault = (view: CoreView | CoreBox) => view.tiled && !view.margin && !('projjson' in view);
+
 // The core expands the style template verbatim. Only recognize unambiguous PBF
 // templates, even when the host uses a custom scheme or no file extension.
 export function glyphPattern(template: string | undefined): RegExp | undefined {

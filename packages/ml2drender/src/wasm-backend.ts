@@ -5,7 +5,7 @@ import {
   type StyleSnapshot, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { projectedCamera } from './camera.ts';
-import { Arrivals, glyphPattern } from './arrivals.ts';
+import { Arrivals, glyphPattern, overlapsByDefault } from './arrivals.ts';
 import { RenderDownloads } from './downloads.ts';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import { clearUpdate, getUpdateToken, patchPixelBuffer, readUpdate, recordUpdate } from './frame-update.ts';
@@ -70,10 +70,6 @@ export interface BackendSettings {
   /** Independent images never edit layers. Their styles skip what only edits need. */
   fixed: boolean;
 }
-
-/** A Mercator tile without a margin needs one tile of each vector source. Other pictures need several, and every
- * arrival scans the labels again: 40% more CPU time in views (docs/measurements/overlap-default.md). */
-const overlapsByDefault = (view: CoreView | CoreBox) => view.tiled && !view.margin && !('projjson' in view);
 
 /** The core in WASM, with resources fetched once for overlapping renders. */
 export class WasmBackend implements Backend {

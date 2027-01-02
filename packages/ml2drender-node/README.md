@@ -38,6 +38,8 @@ For a static file, `await renderer.renderEncoded({ z: 5, x: 28, y: 12 }, 'png')`
 
 Everything else (`render`, `projected(crs)` with `render` / `renderTile` / `renderView` / `getTile` / `toStyle`, the options and the types) is the [JavaScript API](https://github.com/Kanahiro/ml2drender#javascript-api) of `@ml2d/render`.
 
+A Web Mercator tile without `margin` requests its tiles and glyphs as soon as it knows their URLs, even while a slower resource such as a sprite or elevation tile is loading. Other draws wait for each stage to finish. [The measurements](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/overlap-default.md) explain why.
+
 ## Migrating from 0.7
 
 0.8 replaced this package's own API with that of `@ml2d/render`:
