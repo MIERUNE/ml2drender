@@ -1,5 +1,5 @@
 //! Render-only times for zero-pitch globe views. No external resources.
-use ml2drender::{Renderer, View};
+use ml2d_render::{Renderer, View};
 use serde_json::json;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

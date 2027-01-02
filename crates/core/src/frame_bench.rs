@@ -1,7 +1,7 @@
 //! Same-binary control for per-frame tile resolution. Run with an offline
 //! OpenFreeMap snapshot (the layout used by scripts/bench.ts).
 //!
-//! ML2D_OMT=/path/to/snapshot cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
+//! ML2D_OMT=/path/to/snapshot cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
 //! Set ML2D_AA=1 for two shared arms. Use ML2D_STYLE to change the style.
 //! Set ML2D_LABELS=1 to isolate glyph discovery with frame reuse enabled in both arms.
 //! Time needs() and render() separately, excluding set_view, reads and provide.

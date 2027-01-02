@@ -14,7 +14,7 @@
 //! cross-core cache-line bouncing), followed by a dedicated memory pass that records peak pool heap
 //! delta and retained heap at a worker barrier before caches are dropped.
 
-use ml2drender::{CompiledStyle, IsolatedRenderer, View};
+use ml2d_render::{CompiledStyle, IsolatedRenderer, View};
 use serde_json::Value as J;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{HashMap, VecDeque};

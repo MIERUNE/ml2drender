@@ -8,7 +8,7 @@
 #[cfg(feature = "font-faces")]
 mod local;
 
-use ml2drender::{
+use ml2d_render::{
     CompiledStyle, FrameOutput, GlyphCache, Projection, Renderer, ScreenCamera, ScreenProjection, SpriteCache, View,
     reproject::{ProjectedView, TileMatrixSet},
 };
@@ -29,11 +29,11 @@ thread_local! {
     static STYLES: RefCell<Handles<CompiledStyle>> = const { RefCell::new(Handles::new()) };
     static GLYPHS: RefCell<Handles<GlyphCache>> = const { RefCell::new(Handles::new()) };
     static SPRITES: RefCell<Handles<SpriteCache>> = const { RefCell::new(Handles::new()) };
-    static INDEXES: RefCell<Handles<(u32, Box<ml2drender::FeatureIndex>)>> = const { RefCell::new(Handles::new()) };
+    static INDEXES: RefCell<Handles<(u32, Box<ml2d_render::FeatureIndex>)>> = const { RefCell::new(Handles::new()) };
     static OUT: RefCell<FrameOutput> = const { RefCell::new(FrameOutput::Owned(Vec::new())) };
     /// The frame whose pieces OUT lists.
     #[cfg(feature = "gpu-prototype")]
-    static GPU_FRAME: RefCell<Option<ml2drender::GpuFrame>> = const { RefCell::new(None) };
+    static GPU_FRAME: RefCell<Option<ml2d_render::GpuFrame>> = const { RefCell::new(None) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
     static LAST_TILE_MATRIX: RefCell<Option<(String, String, TileMatrixSet)>> = const { RefCell::new(None) };
@@ -225,7 +225,7 @@ pub extern "C" fn feature_index_query(handle: u32, ptr: *const u8, len: usize) -
                 .entries
                 .iter_mut()
                 .find(|(id, _)| *id == handle)
-                .ok_or_else(|| ml2drender::Error::Unsupported("feature index expired".into()))?;
+                .ok_or_else(|| ml2d_render::Error::Unsupported("feature index expired".into()))?;
             if index.awaits_hits() {
                 // `renderer_free` settles them, so the renderer is still alive.
                 with_renderer(*renderer, |r| r.settle_hits());
@@ -293,7 +293,7 @@ pub extern "C" fn validate_style(ptr: *const u8, len: usize) -> u32 {
     with_inputs([(ptr, len)], |[input]| checked(CompiledStyle::validate(&String::from_utf8_lossy(input))))
 }
 
-fn checked(result: Result<(), ml2drender::Error>) -> u32 {
+fn checked(result: Result<(), ml2d_render::Error>) -> u32 {
     match result {
         Ok(()) => 1,
         Err(e) => {
@@ -421,7 +421,7 @@ pub extern "C" fn renderer_new_checked(
     })
 }
 
-fn renderer_result(result: Result<Renderer, ml2drender::Error>) -> u32 {
+fn renderer_result(result: Result<Renderer, ml2d_render::Error>) -> u32 {
     match result {
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
         Ok(mut r) => RENDERERS.with(|cell| {
@@ -594,7 +594,7 @@ pub extern "C" fn renderer_set_external_glyphs(r: u32, enabled: u32) {
     })
 }
 
-fn write_urls(needs: &[ml2drender::Resource], previews: &[String]) -> usize {
+fn write_urls(needs: &[ml2d_render::Resource], previews: &[String]) -> usize {
     let urls = needs.iter().map(|n| n.url.as_str()).chain(previews.iter().map(String::as_str));
     set_out(urls.collect::<Vec<_>>().join("\n").into_bytes());
     needs.len()
@@ -700,7 +700,7 @@ pub extern "C" fn renderer_provide_glyphs(
 /// Break labels into lines like GL JS (1) or by UAX #14 (0, the default).
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_set_gl_js_line_breaks(r: u32, enabled: u32) {
-    let mode = if enabled != 0 { ml2drender::LineBreaking::GlJs } else { ml2drender::LineBreaking::Unicode };
+    let mode = if enabled != 0 { ml2d_render::LineBreaking::GlJs } else { ml2d_render::LineBreaking::Unicode };
     with_renderer(r, |renderer| renderer.set_line_breaking(mode))
 }
 
@@ -742,7 +742,7 @@ pub extern "C" fn renderer_provide_local_glyphs(
     })
 }
 
-fn local_glyphs(mut data: &[u8]) -> Option<Vec<ml2drender::LocalGlyph<'_>>> {
+fn local_glyphs(mut data: &[u8]) -> Option<Vec<ml2d_render::LocalGlyph<'_>>> {
     let mut out = Vec::new();
     while !data.is_empty() {
         let mut word = || Some(u32::from_le_bytes(data.split_off(..4)?.try_into().ok()?));
@@ -750,7 +750,7 @@ fn local_glyphs(mut data: &[u8]) -> Option<Vec<ml2drender::LocalGlyph<'_>>> {
         let mut metric = || Some(f64::from_le_bytes(data.split_off(..8)?.try_into().ok()?));
         let (width, height, left, top, advance) = (metric()?, metric()?, metric()?, metric()?, metric()?);
         let sdf = data.split_off(..len)?;
-        out.push(ml2drender::LocalGlyph { codepoint, width, height, left, top, advance, sdf });
+        out.push(ml2d_render::LocalGlyph { codepoint, width, height, left, top, advance, sdf });
     }
     Some(out)
 }
@@ -904,7 +904,7 @@ pub extern "C" fn renderer_render_interruptible(r: u32, oldest: f64, now_ms: f64
     })
 }
 
-fn frame_output(result: Result<(FrameOutput, bool), ml2drender::Error>) -> u32 {
+fn frame_output(result: Result<(FrameOutput, bool), ml2d_render::Error>) -> u32 {
     match result {
         Ok((rgba, pending)) => {
             OUT.with(|o| *o.borrow_mut() = rgba);
@@ -1024,7 +1024,7 @@ pub extern "C" fn renderer_apply_layer_edits(r: u32, ptr: *const u8, len: usize)
 /// Return a frame without another copy of it: the output lists the address and length of each piece as
 /// little-endian u32 pairs. They stay valid as long as the output.
 #[cfg(feature = "gpu-prototype")]
-fn gpu_frame(result: Result<ml2drender::GpuFrame, ml2drender::Error>) -> u32 {
+fn gpu_frame(result: Result<ml2d_render::GpuFrame, ml2d_render::Error>) -> u32 {
     let frame = match result {
         Ok(frame) => frame,
         Err(error) => return encoded(Err(error)),
@@ -1032,8 +1032,8 @@ fn gpu_frame(result: Result<ml2drender::GpuFrame, ml2drender::Error>) -> u32 {
     let list = frame
         .parts()
         .map(|part| match part {
-            ml2drender::GpuFramePart::Bytes(bytes) => (bytes.as_ptr() as usize, bytes.len()),
-            ml2drender::GpuFramePart::Words(words) => (words.as_ptr() as usize, size_of_val(words)),
+            ml2d_render::GpuFramePart::Bytes(bytes) => (bytes.as_ptr() as usize, bytes.len()),
+            ml2d_render::GpuFramePart::Words(words) => (words.as_ptr() as usize, size_of_val(words)),
         })
         .filter(|&(_, len)| len > 0)
         .flat_map(|(at, len)| [at as u32, len as u32])
@@ -1201,10 +1201,10 @@ pub extern "C" fn renderer_export_tile(r: u32, oldest: f64) -> u32 {
 /// Encodes RGBA8 pixels; returns 1 with PNG in the output buffer, or 0 with an error message.
 #[unsafe(no_mangle)]
 pub extern "C" fn encode_png(ptr: *const u8, len: usize, width: u32, height: u32) -> u32 {
-    encode_input(ptr, len, |data| ml2drender::encode_png(data, width, height))
+    encode_input(ptr, len, |data| ml2d_render::encode_png(data, width, height))
 }
 
-fn encoded(result: Result<Vec<u8>, ml2drender::Error>) -> u32 {
+fn encoded(result: Result<Vec<u8>, ml2d_render::Error>) -> u32 {
     match result {
         Ok(data) => {
             set_out(data);
@@ -1221,21 +1221,21 @@ fn encoded(result: Result<Vec<u8>, ml2drender::Error>) -> u32 {
 #[cfg(feature = "extra-encoders")]
 #[unsafe(no_mangle)]
 pub extern "C" fn encode_webp(ptr: *const u8, len: usize, width: u32, height: u32) -> u32 {
-    encode_input(ptr, len, |data| ml2drender::encode_webp(data, width, height))
+    encode_input(ptr, len, |data| ml2d_render::encode_webp(data, width, height))
 }
 
 /// Encode a VP8 still with lossless alpha at quality 0–100.
 #[cfg(feature = "extra-encoders")]
 #[unsafe(no_mangle)]
 pub extern "C" fn encode_webp_lossy(ptr: *const u8, len: usize, width: u32, height: u32, quality: u32) -> u32 {
-    encode_input(ptr, len, |data| ml2drender::encode_webp_lossy(data, width, height, quality.min(100) as u8))
+    encode_input(ptr, len, |data| ml2d_render::encode_webp_lossy(data, width, height, quality.min(100) as u8))
 }
 
 /// Encodes RGBA8 pixels; returns 1 with a JPEG (flattened over black) in the output buffer, or 0 with an error message.
 #[cfg(feature = "extra-encoders")]
 #[unsafe(no_mangle)]
 pub extern "C" fn encode_jpeg(ptr: *const u8, len: usize, width: u32, height: u32, quality: u32) -> u32 {
-    encode_input(ptr, len, |data| ml2drender::encode_jpeg(data, width, height, quality.min(100) as u8))
+    encode_input(ptr, len, |data| ml2d_render::encode_jpeg(data, width, height, quality.min(100) as u8))
 }
 
 /// Pointer to `r`'s settled straight-RGBA pixels when clean and matching `width`×`height`,
@@ -1267,7 +1267,7 @@ pub extern "C" fn xy_ptr() -> *const f64 {
 }
 
 // Copy out the camera immediately on the host, before the next use of xy_ptr.
-fn set_camera(view: Option<ml2drender::MercatorCamera>) -> u32 {
+fn set_camera(view: Option<ml2d_render::MercatorCamera>) -> u32 {
     let Some(v) = view else { return 0 };
     XY.with_borrow_mut(|xy| {
         *xy = [v.lng, v.y, v.zoom, v.width.into(), v.height.into(), 0.0];
@@ -1277,12 +1277,12 @@ fn set_camera(view: Option<ml2drender::MercatorCamera>) -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> u32 {
-    set_camera(ml2drender::MercatorCamera::checked_tile(z, x, y, size))
+    set_camera(ml2d_render::MercatorCamera::checked_tile(z, x, y, size))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> u32 {
-    set_camera(ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size))
+    set_camera(ml2d_render::MercatorCamera::fit_lng_lat([west, south, east, north], size))
 }
 
 #[unsafe(no_mangle)]
@@ -1418,7 +1418,7 @@ pub extern "C" fn tile_matrix(
                 *last = Some((projjson.into_owned(), grid.into_owned(), parsed));
             }
             let g = &last.as_ref().unwrap().2;
-            Ok::<_, ml2drender::Error>((g.tile(z, x, y)?, g.unit_at_zoom0()))
+            Ok::<_, ml2d_render::Error>((g.tile(z, x, y)?, g.unit_at_zoom0()))
         });
         match tile {
             Ok(((b, aspect), unit)) => {
@@ -1596,7 +1596,7 @@ mod tests {
         assert_eq!(out_ptr(), ptr);
         assert_eq!(output(), before);
         assert_eq!(encode_png(ptr, out_len(), 64, 64), 1);
-        assert_eq!(output(), ml2drender::encode_png(&before, 64, 64).unwrap());
+        assert_eq!(output(), ml2d_render::encode_png(&before, 64, 64).unwrap());
 
         assert_eq!(renderer_render_frame(handle, 0.0, f64::NAN), 1);
         let moved = output();
@@ -1611,12 +1611,12 @@ mod tests {
         assert!(!retained.is_null());
         clear_out();
         assert_eq!(encode_png(retained, moved.len(), 64, 64), 1);
-        assert_eq!(output(), ml2drender::encode_png(&moved, 64, 64).unwrap());
+        assert_eq!(output(), ml2d_render::encode_png(&moved, 64, 64).unwrap());
         assert_eq!(renderer_render(handle, 0.0), 1);
         let ptr = out_ptr();
         renderer_free_keep_output(handle);
         assert_eq!(encode_png(ptr, out_len(), 64, 64), 1);
-        assert_eq!(output(), ml2drender::encode_png(&moved, 64, 64).unwrap());
+        assert_eq!(output(), ml2d_render::encode_png(&moved, 64, 64).unwrap());
         assert_eq!(encode_png(retained, moved.len(), 64, 64), 0);
     }
 }

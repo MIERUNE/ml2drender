@@ -4,7 +4,7 @@ mod pixelmatch;
 mod quality;
 mod render_tests;
 #[cfg(not(target_os = "wasi"))]
-use ml2drender_term as term;
+use ml2d_term as term;
 
 use std::path::{Path, PathBuf};
 
