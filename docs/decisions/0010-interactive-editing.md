@@ -41,12 +41,13 @@ Keep the original coordinates of vertices the user did not touch. Converting the
 
 ### The editing library lives in this repository
 
-Start with an application under `examples/`. Move what proves reusable into a private package such as `packages/ml2drender-edit`, and consider publishing it once its API settles. Developing it here lets one change cover both sides of the boundary.
+Keep the editing operations in the private, Sans-IO Rust crate [ml2d-edit](../../crates/edit/src/lib.rs). The host supplies pointer input, chooses the linked vertices and snap target, and owns history. Both a native host and an editing build of Wasm can link the editor and renderer together. In a Worker, keep them in the same instance so a drag can send one position per preview. The standard renderer has no dependency on the editor.
 
-- The editing package depends on the renderer. The renderer does not know about the editing package.
-- It imports only public entry points. A missing function is a gap in the public API, to be fixed there. Check this in CI.
-- Its code stays out of the renderer's Wasm module and JavaScript bundle.
-- It gets no special access. Another editor can be built on the same API.
+The [shared corner test](../../crates/edit/tests/parcels.rs) exercises the first Rust adapter, behind `gpu-prototype`. The renderer already has the projected rows, feature IDs and spatial index. The editor reads the selected originals through public methods and keeps only their addresses, positions and source revision. Each preview replaces positions in one transaction. The renderer stages one row per changed feature, maintains ring closure and updates the same index and change logs used by feature patches. A presented frame retains its old rows until it retires.
+
+- Keep the cost of an ordinary drag proportional to the features touched. Avoid a second index, a scan of the full snapshot and a GeoJSON round trip.
+- Test the integration through public entry points in CI. A missing operation belongs in the public API.
+- The direct adapter currently requires projected batches. CPU tile fallback and the JavaScript session do not yet use this Rust edit path.
 
 Consider a separate repository when release schedules or maintainers diverge, or when the library supports another renderer.
 

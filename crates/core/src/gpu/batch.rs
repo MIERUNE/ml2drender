@@ -34,6 +34,7 @@ use std::{cell::Cell, ops::Range, sync::Arc};
 
 pub(crate) type P = [f64; 2];
 
+#[derive(Clone)]
 pub(crate) struct Row {
     pub(crate) feature: BucketFeature,
     /// Lines, or the rings of polygons, in the CRS.
@@ -49,6 +50,10 @@ pub(super) const NOWHERE: [f64; 4] = [f64::INFINITY, f64::INFINITY, f64::NEG_INF
 
 fn union(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+fn path_bounds(paths: &[Vec<P>]) -> [f64; 4] {
+    paths.iter().flatten().fold(NOWHERE, |b, p| union(b, [p[0], p[1], p[0], p[1]]))
 }
 
 impl Row {
@@ -128,7 +133,7 @@ impl Row {
         feature.id = id.as_ref().map(FeatureId::to_value);
         feature.geometry_type =
             Some(if ty == GeomType::Polygon { ex::GeometryType::Polygon } else { ex::GeometryType::LineString });
-        let bounds = paths.iter().flatten().fold(NOWHERE, |b, p| union(b, [p[0], p[1], p[0], p[1]]));
+        let bounds = path_bounds(&paths);
         let feature = BucketFeature { spatial: None, feature, id, ty, sort_key: 0., index: 0 };
         Ok(Self { feature, paths, polygons, multi: kind.starts_with("Multi"), bounds })
     }
@@ -215,6 +220,18 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    fn vertex(&self, (id, path, vertex): (&str, usize, usize)) -> Result<(usize, P), Error> {
+        let invalid = || Error::Style(format!("unknown batch vertex {id}/{path}/{vertex}"));
+        let &slot = self.slots.get(id).ok_or_else(invalid)?;
+        let row = self.rows.get(slot);
+        let line = row.paths.get(path).ok_or_else(invalid)?;
+        // A polygon's repeated endpoint is addressed by its first vertex only.
+        if vertex >= line.len() - usize::from(row.feature.ty == GeomType::Polygon) {
+            return Err(invalid());
+        }
+        Ok((slot, line[vertex]))
+    }
+
     fn new(projjson: &str, rows: Vec<Arc<Row>>) -> Self {
         let mut batch = Self {
             projjson: projjson.to_owned(),
@@ -686,12 +703,57 @@ impl Renderer {
         self.patch_batch(source, base, parse(upsert)?, remove)
     }
 
+    /// Read one original position in the projected CRS. Addresses are the source's
+    /// feature state key, flattened path number and vertex number, all before tiling.
+    pub fn gpu_batch_vertex(&self, source: &str, base: u32, address: (&str, usize, usize)) -> Result<[f64; 2], Error> {
+        Ok(self.gpu.batches.checked(source, base)?.vertex(address)?.1)
+    }
+
+    /// Replace several positions with one CRS coordinate in a single revision.
+    /// The caller explicitly selects the vertices. A ring's closing copy follows
+    /// vertex zero. No feature JSON, property updates or full batch scan.
+    pub fn set_gpu_batch_vertices<'a>(
+        &mut self,
+        source: &str,
+        base: u32,
+        vertices: impl IntoIterator<Item = (&'a str, usize, usize)>,
+        xy: [f64; 2],
+    ) -> Result<u32, Error> {
+        let batch = self.gpu.batches.checked(source, base)?;
+        if !xy.into_iter().all(f64::is_finite) {
+            return Err(Error::Style("non-finite batch coordinate".into()));
+        }
+        // Stage at most one row per affected feature. Failure leaves the live
+        // batch intact and any hit index still on screen keeps its original rows.
+        let mut changed = HashMap::<usize, Row>::default();
+        for (id, path, vertex) in vertices {
+            let (slot, old) = batch.vertex((id, path, vertex))?;
+            if old == xy {
+                continue;
+            }
+            let row = changed.entry(slot).or_insert_with(|| (**batch.rows.get(slot)).clone());
+            let line = &mut row.paths[path];
+            line[vertex] = xy;
+            if vertex == 0 && row.feature.ty == GeomType::Polygon {
+                *line.last_mut().unwrap() = xy;
+            }
+        }
+        if changed.is_empty() {
+            return Ok(base);
+        }
+        let rows = changed
+            .into_values()
+            .map(|mut row| {
+                row.bounds = path_bounds(&row.paths);
+                Arc::new(row)
+            })
+            .collect();
+        self.apply_batch_patch(source, rows, &[])
+    }
+
     fn patch_batch(&mut self, source: &str, base: u32, rows: Vec<Arc<Row>>, remove: &J) -> Result<u32, Error> {
         let batches = &mut self.gpu.batches;
-        let batch = batches.data.get(source).ok_or_else(|| Error::Style(format!("no untiled features in {source}")))?;
-        if batch.revision != base {
-            return Err(Error::Style(format!("stale batch revision for {source}")));
-        }
+        batches.checked(source, base)?;
         let mut ids: crate::hash::HashSet<_> = rows.iter().filter_map(|r| key(r)).collect();
         if ids.len() != rows.len() {
             return Err(Error::Style("duplicate batch feature ID".into()));
@@ -704,10 +766,15 @@ impl Renderer {
             }
             removed.push(id);
         }
+        self.apply_batch_patch(source, rows, &removed)
+    }
+
+    fn apply_batch_patch(&mut self, source: &str, rows: Vec<Arc<Row>>, removed: &[String]) -> Result<u32, Error> {
+        let batches = &mut self.gpu.batches;
         let revision = batches.advance()?;
         batches.importing = None;
         let batch = batches.data.get_mut(source).unwrap();
-        batch.edit(rows, &removed);
+        batch.edit(rows, removed);
         batch.revision = revision;
         Ok(revision)
     }
@@ -772,6 +839,14 @@ impl Renderer {
 }
 
 impl Batches {
+    fn checked(&self, source: &str, base: u32) -> Result<&Batch, Error> {
+        let batch = self.data.get(source).ok_or_else(|| Error::Style(format!("no untiled features in {source}")))?;
+        if batch.revision != base {
+            return Err(Error::Style(format!("stale batch revision for {source}")));
+        }
+        Ok(batch)
+    }
+
     fn advance(&mut self) -> Result<u32, Error> {
         self.serial = self.serial.checked_add(1).ok_or_else(|| Error::Style("batch revision exhausted".into()))?;
         Ok(self.serial)

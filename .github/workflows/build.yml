@@ -73,6 +73,8 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts --filter ml2drender-workspace
       - run: node scripts/prepare-mlt.mjs
       - run: cargo test --release --locked ${{ matrix.args }}
+      - if: matrix.name == 'gpu-prototype'
+        run: cargo test --release --locked -p ml2d-edit --features gpu-prototype
       - if: matrix.name == 'font-faces'
         run: python3 scripts/test_hyab.py
       - name: Restore exact PR base distances

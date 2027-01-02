@@ -625,6 +625,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml2d-edit"
+version = "0.0.0"
+dependencies = [
+ "ml2drender",
+ "serde_json",
+]
+
+[[package]]
 name = "ml2d-epsg"
 version = "0.0.0"
 dependencies = [

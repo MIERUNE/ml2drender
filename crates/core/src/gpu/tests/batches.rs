@@ -356,6 +356,36 @@ fn only_what_vertices_depend_on_rebuilds_them() {
 }
 
 #[test]
+fn moving_a_shared_vertex_rebuilds_only_its_two_features() {
+    let mut batch = features(1000, &mut Random(6));
+    let [x, y] = CENTER;
+    // Separate chunks. One of the addresses is repeated by the caller.
+    for (id, dx) in [(5, -12.), (903, 12.)] {
+        batch[id] = json!({"type":"Feature","id":id,"properties":{"kind":1},
+            "geometry":{"type":"Polygon","coordinates":[[CENTER,[x+dx,y],[x+dx,y+12.],[x,y+12.],CENTER]]}});
+    }
+    let view = camera(CENTER, 1., 17.);
+    let mut gpu = Gpu::default();
+    let mut r = start(&batch, &alone(), &view);
+    gpu.apply(&r.gpu_frame().unwrap());
+    let whole = gpu.written;
+    let built = r.gpu.batches.built();
+    let base = r.gpu.batches.revision("batch");
+    let to = [x + 0.125, y - 0.75];
+    r.set_gpu_batch_vertices("batch", base, [("5", 0, 0), ("903", 0, 0), ("5", 0, 0)], to).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(r.gpu.batches.built() - built, 2 * 3, "two features per layer");
+    assert_eq!(gpu.header["creates"], json!([]));
+    assert!(gpu.written < whole / 100, "{} of {whole}", gpu.written);
+    for id in [5, 903] {
+        let ring = &mut batch[id]["geometry"]["coordinates"][0];
+        ring[0] = json!(to);
+        ring[4] = json!(to);
+    }
+    assert_same(&gpu, &mut r, &mut start(&batch, &alone(), &view));
+}
+
+#[test]
 fn an_edit_sends_its_feature_only() {
     let mut random = Random(6);
     let batch = features(1000, &mut random);

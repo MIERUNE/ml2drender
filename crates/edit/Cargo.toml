@@ -1,0 +1,19 @@
+[package]
+name = "ml2d-edit"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+gpu-prototype = ["dep:ml2drender", "ml2drender/gpu-prototype"]
+
+[dependencies]
+ml2drender = { path = "../core", optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
