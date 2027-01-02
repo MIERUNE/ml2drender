@@ -188,7 +188,11 @@ pub(crate) fn draw(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) ->
             }
             for (i, m) in world.pixel_world_rows(target.clip[1]..target.clip[3]) {
                 if m[0].is_finite() && target.visible(i) {
-                    let v = [(m[0] * world_px) as f32 / size[0], (m[1] * world_px) as f32 / size[1]];
+                    // Within one repeat before `f32`, which holds a place in the world to 2 pixels at zoom 16.
+                    let v = [0, 1].map(|k| {
+                        let v = m[k] * world_px / size[k] as f64;
+                        (v - v.floor()) as f32
+                    });
                     target.blend(i, sampler.shade(v));
                 }
             }
