@@ -131,7 +131,23 @@ cargo test --release --locked -p ml2drender cached_tiles_reserve_one_output_acro
 ## Next priorities
 
 1. **Wave 26 — measure WebGPU under phone input.** Replay the worker's network delays and camera changes with the missing glyph range supplied in both builds. Track input p95, positions, frame construction, queue completion and payload separately. Compare pixels and ordered hits against a fresh render at each checkpoint. Focus on Tokyo zoom-out first.
-2. **Wave 27 — isolate slower CPU cases.** Separate first-frame work from redraws for translucent globe fills. Compare repeated and unique labels on the same geometry. Check hillshade against a scalar reference before changing SIMD rounding. The current pixel comparisons measure revision drift and do not establish GL JS render-test conformance.
+2. **Wave 27 — isolate slower CPU cases.** Done. See [the causes below](#wave-27-causes-of-the-slower-cpu-cases).
+
+## Wave 27 causes of the slower CPU cases
+
+Measured on 2027-01-02 at `bc3e5670`. The three cases are still slower than at `8cb7d698`. Two runs of 15 pairs gave +11% and +15% for globe translucent fills, +4% and +7% for unique labels, and +6% in the quieter run for hillshade and color relief. Other builds ran on the machine, so the table counts retired instructions instead. Each value is the difference between a long and a short series of first draws on one renderer, which cancels start-up and compilation.
+
+| Case | `8cb7d698` | `bc3e5670` | `bc3e5670` with LLVM's default inline limit |
+| --- | ---: | ---: | ---: |
+| Globe translucent fills | 57.1 M | 61.4 M (+7.5%) | 58.1 M (+1.7%) |
+| Hillshade and color relief | 167.1 M | 185.4 M (+10.9%) | 188.1 M (+12.6%) |
+| GeoJSON 10k unique labels | 119.7 M | 125.5 M (+4.8%) | 124.7 M (+4.2%) |
+
+- **Globe translucent fills:** mostly the [inline limit](../integration/renderer-wasm-size.md#inlining-limit) of 100. The default limit makes the whole module 13% larger (5.14 to 5.81 MB) and removes 3.3 M of the 4.3 M added instructions.
+- **Hillshade and color relief:** most likely the color ramp. In a CPU profile its rows went from 3.5 to 4.7 ms per draw, and those of the hillshade got no slower. [#802](https://github.com/MIERUNE/ml2drender/pull/802) made four pixels at a time give the same rounding as one pixel at a time, with another order of operations. No build without that change was measured.
+- **Unique labels:** no single change. The count rose in small steps over the changes in between: 122.0 M at `05de1ce7`, 123.6 M at `17cae3e7`. Labels with repeated names became 3–8% faster over the same interval.
+
+All three stay as they are. They add 0.2–0.5 ms to cases made to stress one layer.
 
 ## Wave 24 reproduction
 
