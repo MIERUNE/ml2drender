@@ -1064,6 +1064,9 @@ export function createWorkerSession(
   };
 }
 
+/** A frame that stays for so long gets its hits before anyone asks. Otherwise the first edit or query waits for them. */
+const REST_MS = 200;
+
 /**
  * Bind a worker-side {@link MapSession} (or factory) to `endpoint` so a host
  * {@link createWorkerSession} can drive it over `postMessage`.
@@ -1085,6 +1088,15 @@ export function serveWorkerSession(
   let lastAccepted: MapSnapshot | undefined;
   const receivedSources: KnownSources = new Map();
   const batches = new Map<number, unknown[]>();
+  let rest: ReturnType<typeof setTimeout> | undefined;
+
+  /** A query builds the hits that drawing left out. */
+  function prepareHits() {
+    const shown = session?.presented.getSnapshot();
+    if (!shown || shown.isLoading) return;
+    // Sessions without `queryable` throw. Other errors come again with the query or draw that needs the hits.
+    try { shown.queryRenderedFeatures([0, 0], { layers: [] }); } catch { /* see above */ }
+  }
 
   function send(payload: WorkerMessage, transfers?: Transferable[]) {
     if (disposed) return;
@@ -1126,6 +1138,7 @@ export function serveWorkerSession(
   function dispose() {
     if (disposed) return;
     disposed = true;
+    clearTimeout(rest);
     endpoint.removeEventListener('message', onMessage);
     unsubscribe?.();
     unsubscribe = undefined;
@@ -1173,6 +1186,8 @@ export function serveWorkerSession(
           if (seq <= msg.sequence) pendingFrames.delete(seq);
         }
         if (frame) s.presentFrame(frame, () => {});
+        clearTimeout(rest);
+        rest = setTimeout(prepareHits, REST_MS);
         return;
       }
       case 'submit': {
