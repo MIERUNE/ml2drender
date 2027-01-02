@@ -14,13 +14,14 @@ cargo clippy --all-targets --locked --workspace
 cargo clippy --all-targets --locked -p ml2drender -p ml2drender-cli --features font-faces
 cargo clippy --locked -p ml2drender --features word-breaks
 cargo clippy --locked -p ml2drender --lib --tests --features gpu-prototype
-cargo clippy --locked -p ml2drender --lib --tests --features cpu-extrusion
+cargo clippy --locked -p ml2drender --lib --tests --no-default-features
 
-# The Wasm module and each of its features. pages.yml deploys the one without default features.
+# The Wasm module and each of its features. pages.yml deploys the one with buildings but without the extra encoders.
 wasm="cargo clippy --target wasm32-unknown-unknown -p ml2drender-wasm --locked"
 $wasm
 $wasm --no-default-features
-for feature in font-faces gpu-prototype cpu-extrusion interruptible; do
+$wasm --no-default-features --features cpu-extrusion
+for feature in font-faces gpu-prototype interruptible; do
   $wasm --features "$feature"
 done
 # The scalar paths. An empty RUSTFLAGS overrides .cargo/config.toml, which turns on simd128.

@@ -184,7 +184,7 @@ await assert.rejects(flaky.renderView(view), (error) => error === offline);
 offline = undefined;
 assert.deepEqual((await flaky.renderView(view)).data, rgba);
 
-// Both unsupported layers leave the white background intact.
+// An unsupported layer is left out, and the building below it still shows.
 const extruded: StyleSpecification = {
   version: 8,
   sources: { box: { type: 'geojson', data: { type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [[[130, 30], [150, 30], [150, 45], [130, 45], [130, 30]]] } } } },
@@ -194,7 +194,7 @@ const extruded: StyleSpecification = {
     { id: 'future', type: 'unknown' } as any,
   ],
 };
-assert.deepEqual([...(await render(extruded)).subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
+assert.deepEqual([...(await render(extruded)).subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [11, 11, 255, 255]);
 
 // Exercise real HTTP without depending on a public service, including staged TileJSON → tile loads.
 const requests: string[] = [];

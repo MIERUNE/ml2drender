@@ -43,6 +43,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Unchanged feature state](feature-state-resend.md)
 - [Browser maps on CPU and WebGPU](browser-map-webgpu.md)
 - [Building style evaluation on WebGPU pans](building-styles.md)
+- [Buildings in the standard build](standard-buildings.md)
 - [Querying a displayed frame](feature-queries.md)
 - [Layer edit render coverage](layer-edits.md)
 - [Live layer, source and image render tests](live-layer-edits.md)

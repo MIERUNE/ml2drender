@@ -14,11 +14,11 @@ cpu-extrusion = ["ml2drender/cpu-extrusion"]
 gpu-prototype = ["ml2drender/gpu-prototype"]
 interruptible = []
 font-faces = ["ml2drender/font-faces"]
-default = ["extra-encoders"]
+default = ["cpu-extrusion", "extra-encoders"]
 extra-encoders = []
 
 [dependencies]
-ml2drender = { path = "../core" }
+ml2drender = { path = "../core", default-features = false }
 
 [lints]
 workspace = true

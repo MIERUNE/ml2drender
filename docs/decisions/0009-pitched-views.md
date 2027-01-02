@@ -42,7 +42,7 @@ The render tests skip 287 cases for their pitch. At least 189 of these use flat 
 
 **Every standard layer on the CPU.** Since 2027-01-01, no layer or camera property of the style specification is out of scope for the CPU renderer. What is missing is work not done yet, not a boundary, and it is skipped or reported by name until then. Experiments that draw correctly join the standard build, within the [size rule](#alternatives-and-consequences) below.
 
-**What follows, one at a time.** After `roll`: angles above 60 degrees, sky and fog, the render tests for buildings on a globe, and terrain on the CPU. Move `cpu-extrusion` into the standard build as a change of its own. B has earlier versions of several of these, and of `centerAltitude`.
+**What follows, one at a time.** After `roll`: angles above 60 degrees, sky and fog, the render tests for buildings on a globe, and terrain on the CPU. B has earlier versions of several of these, and of `centerAltitude`.
 
 **The map ends below the horizon.** With a roll, a wide view can reach the horizon within 60 degrees. The map then ends where that of GL JS does, at 85% of the height of the horizon or 89.25 degrees from straight down, so that tiles and the picture of rasters stay bounded. Angles above 60 degrees need the same limit.
 
@@ -87,7 +87,7 @@ At `4ddb5c60`, built with the options of `pnpm build:wasm` and compressed with `
 | With `cpu-extrusion` | 5,282,079 | 2,008,333 | +7.1% |
 | With `gpu-prototype`, which includes `cpu-extrusion` | 6,180,172 | 2,362,102 | +25.9% |
 
-Buildings fit the size limit. They stay behind `cpu-extrusion` for now because they would change the picture and the drawing time of existing styles with a building layer. Measure that before moving them.
+Buildings fit the size limit. They first stayed behind `cpu-extrusion` because they change the picture and the drawing time of existing styles with a building layer. After [measuring both](../measurements/standard-buildings.md), they are part of the standard build since 2027-01-02. `cpu-extrusion` remains as a default feature, so a build can still leave them out.
 
 ## Before adoption
 

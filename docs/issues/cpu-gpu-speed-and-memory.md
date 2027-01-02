@@ -32,7 +32,7 @@ For example, processing building shadows and ambient occlusion in strips reduces
 - **Projected lines on WebGPU.** The [session suite](../../packages/ml2drender/tests/projected-session.ts) checks picking beside an offset line and a layer at its `minzoom` on Wasm, Node and the worker proxy. Repeat both on WebGPU. The road in the [projected layer test](../../examples/webgpu-prototype/tests/harness.ts) has width but no offset. Require the expected hit and miss on the WebGPU frame and visible pixels on both sides of the tile boundary. Run again after switching back from an explicit CRS.
 - **Terrain and roofs.** Check occlusion and hit order across a hill and a roof, including a camera change back to a flat view.
 - **Heatmap reuse.** The `heatCache` test calls `present()`. Cover the `change()` path as well, with pixels, upload bytes and density passes after skipped frames and failed uploads.
-- **Default build.** Keep the 2D core covered without `cpu-extrusion`, separately from the shared roof and lighting code.
+- **Build without buildings.** Keep the 2D core covered with `--no-default-features`, separately from the shared roof and lighting code.
 - **Conformance figures.** Refresh the headline, table, build labels and skip counts in the [README](../../README.md#conformance) together from one revision.
 
 The [`webgpu` job](../../.github/workflows/build.yml) runs the browser suite on a Mac for pull requests and on main since [#859](https://github.com/MIERUNE/ml2drender/pull/859).

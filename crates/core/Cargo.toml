@@ -7,13 +7,14 @@ license.workspace = true
 publish = false
 
 [features]
+default = ["cpu-extrusion"]
 # Test harness access to a fixed GeoJSON tile cover.
 render-tests = []
 # Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
 scene-capture = []
 # Private experiment: fills as buffers and draws for a WebGPU executor.
 gpu-prototype = ["cpu-extrusion", "dep:serde"]
-# Experimental CPU building rendering. Standard 2D builds skip this layer.
+# Buildings (`fill-extrusion`) on the CPU. Turn off the default features for a smaller build that skips them.
 cpu-extrusion = []
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
