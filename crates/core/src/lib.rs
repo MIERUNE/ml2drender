@@ -715,7 +715,8 @@ pub struct Renderer {
     text_quality: render::TextQuality,
     line_breaking: render::LineBreaking,
     /// Match MapLibre GL JS more closely where ml2d-render intentionally departs from it (see `set_gl_js_compat`).
-    gl_js_compat: bool,
+    /// Stores the prior `(line_breaking, text_quality)` while enabled so disabling restores both.
+    gl_js_compat: Option<(render::LineBreaking, render::TextQuality)>,
     /// Active non-Mercator projection, recent CRS history, and optional suspended sibling views.
     projection: ProjectionState,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
@@ -912,7 +913,7 @@ impl Renderer {
             collision_debug: false,
             text_quality: render::TextQuality::GlJs,
             line_breaking: render::LineBreaking::default(),
-            gl_js_compat: false,
+            gl_js_compat: None,
             projection: ProjectionState::default(),
             keep_buckets: true,
             output_space: OutputSpace::default(),
@@ -1709,18 +1710,22 @@ impl Renderer {
 
     /// Match MapLibre GL JS rendering more closely where ml2d-render intentionally departs from it
     /// (GL JS line breaking and GL JS variable tile zooms past 60 degrees pitch). Turning it on
-    /// also sets `LineBreaking::GlJs` and `TextQuality::GlJs`; turning it off restores
-    /// `LineBreaking::Unicode`.
+    /// also sets `LineBreaking::GlJs` and `TextQuality::GlJs`; turning it off restores the previous
+    /// line-breaking and text-quality settings.
     pub fn set_gl_js_compat(&mut self, enabled: bool) {
-        if self.gl_js_compat != enabled {
-            self.invalidate_frame();
-            self.gl_js_compat = enabled;
-            self.recheck_draw_zooms();
+        if self.gl_js_compat.is_some() == enabled {
+            return;
         }
-        self.set_line_breaking(if enabled { LineBreaking::GlJs } else { LineBreaking::Unicode });
-        if enabled {
-            self.set_text_quality(TextQuality::GlJs);
-        }
+        self.invalidate_frame();
+        let (line_breaking, text_quality) = if enabled {
+            self.gl_js_compat = Some((self.line_breaking, self.text_quality));
+            (LineBreaking::GlJs, TextQuality::GlJs)
+        } else {
+            self.gl_js_compat.take().unwrap()
+        };
+        self.recheck_draw_zooms();
+        self.set_line_breaking(line_breaking);
+        self.set_text_quality(text_quality);
     }
 
     /// Find the words of scripts without spaces, so that their labels can wrap. `None` (default) uses

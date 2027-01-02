@@ -446,7 +446,7 @@ impl Renderer {
     ) -> Option<Vec<RenderTile>> {
         /// A little over the difference between the middle and the top of a view at 60 degrees.
         const TOLERANCE: f64 = 2.5;
-        let tolerance = if self.gl_js_compat { 0. } else { TOLERANCE };
+        let tolerance = if self.gl_js_compat.is_some() { 0. } else { TOLERANCE };
         let (view, center) = self.tilted_view()?;
         let t = &self.transform;
         let h = f64::from(view.height);
@@ -874,11 +874,22 @@ mod tests {
         }
         assert!(coarser);
         // GL JS compatibility mode removes the tolerance so foreground tiles overscale like GL JS coveringTiles.
+        r.set_text_quality(crate::TextQuality::Sharp);
+        r.set_gl_js_compat(false);
+        assert_eq!(r.line_breaking, crate::LineBreaking::Unicode);
+        assert_eq!(r.text_quality, crate::TextQuality::Sharp);
         r.set_gl_js_compat(true);
+        assert_eq!(r.line_breaking, crate::LineBreaking::GlJs);
+        assert_eq!(r.text_quality, crate::TextQuality::GlJs);
         assert!(r.set_pitch(75.));
         let compat_tiles = r.covering(&r.sources["s"]);
         assert!(compat_tiles.iter().any(|t| t.overscaled_z > 15));
         assert!(compat_tiles.iter().any(|t| t.overscaled_z < 15));
+        // Turning compatibility off restores the prior settings and tile zoom tolerance.
+        r.set_gl_js_compat(false);
+        assert_eq!(r.line_breaking, crate::LineBreaking::Unicode);
+        assert_eq!(r.text_quality, crate::TextQuality::Sharp);
+        assert!(r.covering(&r.sources["s"]).iter().all(|t| t.overscaled_z <= 15));
     }
 
     #[cfg(feature = "cpu-extrusion")]
