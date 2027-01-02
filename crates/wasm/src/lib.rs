@@ -706,6 +706,13 @@ pub extern "C" fn renderer_set_gl_js_line_breaks(r: u32, enabled: u32) {
     with_renderer(r, |renderer| renderer.set_line_breaking(mode))
 }
 
+/// Match GL JS rendering more closely (1) — including GL JS line breaking and variable tile zooms
+/// past 60 degrees pitch — or use ml2d-render's defaults (0).
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_set_gl_js_compat(r: u32, enabled: u32) {
+    with_renderer(r, |renderer| renderer.set_gl_js_compat(enabled != 0))
+}
+
 /// Let the host draw ideographs (`renderer_local_glyph_needs` / `renderer_provide_local_glyphs`).
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_set_local_ideographs(r: u32, enabled: u32) {
