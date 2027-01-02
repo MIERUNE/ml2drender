@@ -21,6 +21,7 @@ pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
 pub(crate) use mask::Owners;
 pub use mask::{BitSet, Mask};
 #[cfg(any(test, feature = "gpu-prototype"))]
+#[cfg(any(feature = "cpu", test))]
 pub use scan::for_each_run;
 pub(super) use scan::{QuadSetup, RowPlane, Setup, solid_ring, triangle_setup};
 pub use scan::{Scan, convex_quad, for_each_pixel, line, smoothstep, triangle, varying_gradients};
@@ -60,7 +61,7 @@ pub type Rgba = [f32; 4];
 /// two fixed-size stores from the ends. Only a replacement can safely write
 /// overlapping pixels twice. Leave long spans to the regular fill loop.
 #[inline]
-fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+pub(in crate::render) fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
     #[inline]
     fn ends<const N: usize>(pixels: &mut [[u8; 4]], px: [u8; 4]) {
         let last = pixels.len() - N;

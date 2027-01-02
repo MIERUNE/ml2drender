@@ -49,6 +49,21 @@ Sharing reduces the bytes to almost nothing but not the number of waits: a draw 
 
 Without shared sprites each draw loads an index and an image. A host that keeps their bytes avoids the request but not the decoding.
 
+### Without a service that cuts out characters
+
+The shared variants above use `loadGlyphs`, which needs such a service. A shared cache also saves most of the traffic with the usual range files. These are 43 neighbouring tiles of Liberty in central Tokyo at z14, 512 CSS pixels at 2×, drawn one after another from recorded OpenFreeMap responses. Sizes are not compressed.
+
+| Glyphs from | Kept between draws | Requests | Glyphs, MB | Everything, MB |
+| --- | --- | ---: | ---: | ---: |
+| Ranges | Style only | 4,198 | 786.9 | 814.0 |
+| | Shared cache, 8 MiB of glyphs | 838 | 147.0 | 167.9 |
+| | Everything, one renderer | 783 | 145.9 | 166.1 |
+| `loadGlyphs` | Style only | 215 | 10.2 | 37.3 |
+| | Shared cache, 8 MiB of glyphs | 130 | 1.0 | 22.0 |
+| | Everything, one renderer | 88 | 1.0 | 21.2 |
+
+The first tile downloaded 24 MB of ranges in every case. With the shared cache the last ten together needed 7.7 MB. Scattered tiles gain less, as the table above shows for waits. All images were identical.
+
 ## Memory with overlapping draws
 
 Wasm linear memory in MiB after 200 draws, as the mean and maximum of the four sequences. It never shrinks, so this is the peak. Overlapping runs add 1 to 10 ms of delay to every request.
@@ -98,6 +113,8 @@ Decoding took about 3 ms in total. The first draw did not benefit, and the time 
 This is one machine (macOS arm64, Node 26.13.0) and one family of styles with a common sprite. Styles with separate sprites need a larger `spriteBytes`: the 8 MiB default holds one pair of these sheets. CPU time and isolate lifetime on a deployed service still have to be measured there. Fetching glyphs earlier, in parallel with other work, is a separate problem that no cache of this kind solves.
 
 ## Reproduction
+
+For the 43 tiles in Tokyo, fill a directory with [overlap-default.ts](overlap-default.md#reproduce) and run `node docs/measurements/tile-glyph-traffic.ts <directory>`.
 
 [The replay](short-lived-caches/replay.ts) reads `data/{streets,gray,dark}.json` from a snapshot directory. `--fetch` fills its `cache/` from the URLs in the styles. The snapshot is not included. [The samples](short-lived-caches/results.jsonl) have one line per run.
 

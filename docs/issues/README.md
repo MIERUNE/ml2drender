@@ -5,8 +5,21 @@ title: Open design issues
 
 # Open design issues
 
+## Priority tracks
+
+These tracks directly extend what sets ml2drender apart: a pure-Rust Sans-IO core, GPU-free rendering, a small serverless Wasm binary, direct rendering in projected CRSs, and shared truth across interactive editing, testing, and print output.
+
+1. **Projected-CRS direct inputs and editing.** Remove the CRS → GeoJSON round-trip and Mercator tile resampling for business GIS workflows: [Source abstraction](source-abstraction.md), [Editing candidates](editing-candidates.md), and [Parcel editing API gaps](parcel-editing-api-gaps.md).
+2. **Resolution-independent vector output.** Emit editable SVG maps from the same style, projection, and label placement used for CPU raster output: [SVG export](svg-export.md).
+3. **GPU-free browser testing.** Close the remaining gaps in `@ml2d/testing` (pitched views, runtime image sync, single-fetch bridging) ahead of publication: [Browser testing without WebGL](testing-package.md).
+4. **Small serverless Wasm and multi-host efficiency.** Keep the standard Wasm binary within budget while loading optional capabilities on demand and sharing compiled styles across native workers: [Optional Wasm modules](wasm-modules.md), [Shared compiled styles](shared-compiled-styles.md), and [Tile cache budget](tile-cache-budget.md).
+
+## All open issues
+
 | Topic | Open question | Next check |
 | --- | --- | --- |
+| [Resolution-independent SVG export](svg-export.md) | How can `MapRenderer` emit editable SVG maps with seamless tile joins and matching label placement without growing standard Wasm? | Prototype flat `background` / `fill` / `line` / `circle` SVG output in the CLI and compare rasterized output on `examples/parcels` (`EPSG:6677`). |
+| [Browser testing without WebGL](testing-package.md) | What remains before `@ml2d/testing` can cover pitched maps, runtime image updates, and single-fetch mocks and leave `private: true`? | Forward `pitch` (0–85°) in `install.ts` and add SwiftShader comparison tests. |
 | [Rendering backends](rendering-backends.md) | Which drawing operations can the CPU, terminal and WebGPU renderers share? | Run the [WebGPU prototype](../../examples/webgpu-prototype/README.md)'s commands in a native host before opening the interface. |
 | [Software perspective](software-perspective.md) | Which CPU views need the terrain and elevated-line meshes? | Compare distant coverage and picking with the shared camera. |
 | [Interactive map roadmap](interactive-map-roadmap.md) | Which workflows can each binding support today? | Check implementation limits and evidence for the target workflow. |

@@ -11,10 +11,7 @@ use crate::{
     ActiveProjection, Error, FeatureIndex, LayerType, Renderer, View,
     layer_draw::{FullDraw, LayerPass},
     query::Plane,
-    render::{
-        self,
-        raster::{for_each_pixel, for_each_run},
-    },
+    render::{self, raster::for_each_run},
     reproject::Warp,
     sprite::StyleImage,
     style::Layer,
@@ -981,12 +978,8 @@ fn shade(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], p: [Point; 
     });
 }
 
-pub(super) fn rasterize(
-    size: [usize; 2],
-    depth: &mut [f32],
-    p: [Point; 3],
-    mut paint: impl FnMut(usize, f64, [f64; 3]),
-) {
+#[cfg(test)]
+fn rasterize(size: [usize; 2], depth: &mut [f32], p: [Point; 3], mut paint: impl FnMut(usize, f64, [f64; 3])) {
     rasterize_with_discard(size, depth, p, |i, z, b| {
         paint(i, z, b);
         true
@@ -994,13 +987,14 @@ pub(super) fn rasterize(
 }
 
 // A discarded sample must leave both the color and the previous depth intact.
+#[cfg(test)]
 fn rasterize_with_discard(
     [w, h]: [usize; 2],
     depth: &mut [f32],
     p: [Point; 3],
     mut paint: impl FnMut(usize, f64, [f64; 3]) -> bool,
 ) {
-    for_each_pixel(w, h, p.map(|[x, y, _]| [x as f64, y as f64]), |x, y, b| {
+    crate::render::raster::for_each_pixel(w, h, p.map(|[x, y, _]| [x as f64, y as f64]), |x, y, b| {
         let i = y * w + x;
         let z = dot(b, p.map(|v| v[2] as f64));
         if (z as f32) < depth[i] && paint(i, z, b) {

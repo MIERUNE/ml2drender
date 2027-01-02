@@ -192,13 +192,36 @@ impl FillPainter<'_, '_> {
     /// Fill a boundary row by row over the whole polygon instead of triangle by triangle. Returns
     /// whether it could.
     fn scan(&mut self, scan: &mut raster::Scan, screen: &[[f64; 2]], boundary: &[[u32; 2]], c: Rgba) -> bool {
-        let scanned = scan.runs(self.clip, screen, boundary, |y, x0, x1, count| {
-            if let Some(px) = self.opaque {
-                fill_opaque_run(self.target, self.covered, self.rect, self.mask, self.constant_opaque, px, y, x0, x1);
-            } else {
-                self.target.blend_run(self.rect.is_none().then_some(self.mask), y, x0..x1, c, count);
-            }
-        });
+        let scanned = if let Some(px) = self.opaque
+            && self.rect.is_some()
+            && !self.target.cull
+            && self.covered.is_empty()
+            && (!self.constant_opaque || (self.target.occ.is_empty() && self.target.opaque.is_empty()))
+        {
+            let w = self.target.w;
+            let dst = &mut self.target.px;
+            scan.runs(self.clip, screen, boundary, |y, x0, x1, _| {
+                raster::fill_solid(&mut dst[y * w + x0..y * w + x1], px);
+            })
+        } else {
+            scan.runs(self.clip, screen, boundary, |y, x0, x1, count| {
+                if let Some(px) = self.opaque {
+                    fill_opaque_run(
+                        self.target,
+                        self.covered,
+                        self.rect,
+                        self.mask,
+                        self.constant_opaque,
+                        px,
+                        y,
+                        x0,
+                        x1,
+                    );
+                } else {
+                    self.target.blend_run(self.rect.is_none().then_some(self.mask), y, x0..x1, c, count);
+                }
+            })
+        };
         if let Some(index) = self.index.as_deref_mut()
             && scanned
             && self.is_projected

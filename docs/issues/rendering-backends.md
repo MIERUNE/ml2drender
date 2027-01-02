@@ -123,7 +123,7 @@ Test a polygon with a hole across four tiles, a dashed line across several edges
 
 ## Candidate: SVG export
 
-SVG output is a still image of one view, for printing, editing and embedding. It belongs with `MapRenderer`. Animation is out of scope: draw transitions and fades in their settled state, and use the raster renderer for moving maps and video frames.
+SVG output is a still image of one view, for printing, editing and embedding. It belongs with `MapRenderer`. Animation is out of scope: draw transitions and fades in their settled state, and use the raster renderer for moving maps and video frames. See [Resolution-independent SVG export](svg-export.md) for the detailed design, text-mode trade-offs, binary-size constraints, and verification plan.
 
 ## Candidate: glTF export
 
