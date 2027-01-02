@@ -18,6 +18,7 @@ use crate::expression::{
 use crate::feature_state::FeatureStateKey;
 use crate::sprite::StyleImage;
 use crate::symbol::draw::gpu::Sheet;
+use std::sync::{Arc, OnceLock};
 
 /// What a shader reads for each slot or class from one channel.
 pub(crate) type Shade = [f32; 4];
@@ -104,7 +105,7 @@ pub(crate) const GRADIENT_PLAN: usize = 3;
 pub(crate) fn unedited_plans<'a>(
     layer: &mut Layer,
     changed: impl Iterator<Item = &'a str>,
-) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 4] {
+) -> [OnceLock<Arc<PropertyPlan>>; 4] {
     let mut plans = std::mem::take(&mut layer.gpu_plans);
     // An unused channel would not notice the edits that concern it.
     let channels = channels(layer, None);
@@ -127,7 +128,7 @@ pub(crate) fn unedited_plans<'a>(
 pub(crate) enum PaintInputs {
     /// A paint edit replaces the plan. The rest is `None` where the plan does not read it.
     Plan {
-        plan: Rc<PropertyPlan>,
+        plan: Arc<PropertyPlan>,
         zoom: Option<u64>,
         feature_state: Option<Revision>,
         global_state: Option<Option<GlobalState>>,
@@ -141,7 +142,7 @@ pub(crate) enum PaintInputs {
 }
 
 impl PaintInputs {
-    fn new(plan: &Rc<PropertyPlan>, ctx: &Ctx, channel: Channel, shared: &Shared) -> Self {
+    fn new(plan: &Arc<PropertyPlan>, ctx: &Ctx, channel: Channel, shared: &Shared) -> Self {
         type D = Dependencies;
         let reads = plan.dependencies();
         let host = D::PITCH | D::BEARING | D::DISTANCE_FROM_CAMERA | D::SUPPORTED_SCRIPT;
@@ -168,7 +169,7 @@ impl PaintInputs {
                 Self::Plan { plan: p, zoom: z, global_state: g, pixel_ratio: r, images: i, .. },
                 Self::Plan { plan, zoom, global_state, pixel_ratio, images, .. },
             ) => {
-                Rc::ptr_eq(p, plan)
+                Arc::ptr_eq(p, plan)
                     && z == zoom
                     && r == pixel_ratio
                     && i == images
@@ -185,7 +186,7 @@ impl PaintInputs {
 /// What the rows of a gradient are made from. The plan is replaced when the gradient is edited.
 #[derive(Clone)]
 pub(crate) struct RampKey {
-    pub(crate) plan: Rc<PropertyPlan>,
+    pub(crate) plan: Arc<PropertyPlan>,
     pub(crate) state: Option<GlobalState>,
     pub(crate) width: usize,
     pub(crate) clips: Vec<(f64, f64)>,
@@ -193,7 +194,7 @@ pub(crate) struct RampKey {
 
 impl RampKey {
     pub(crate) fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.plan, &other.plan)
+        Arc::ptr_eq(&self.plan, &other.plan)
             && self.width == other.width
             && self.clips == other.clips
             && GlobalState::changed_keys(self.state.as_ref(), other.state.as_ref()).next().is_none()
@@ -710,7 +711,7 @@ struct Painter<'a, 's> {
     /// Whether a value is on its way to another, which every frame evaluates again.
     moving: bool,
     /// `None` if all features share the values.
-    plan: Option<&'a Rc<PropertyPlan>>,
+    plan: Option<&'a Arc<PropertyPlan>>,
     palette: Option<(Rule, Vec<Shade>)>,
     /// For single features.
     scan: Option<PaintScan<'a>>,
@@ -727,7 +728,7 @@ impl<'a, 's> Painter<'a, 's> {
         layer: &'a Layer,
         ctx: &'a Ctx<'a>,
         env: &Environment<'a>,
-        slot: &'a std::cell::OnceCell<Rc<PropertyPlan>>,
+        slot: &'a OnceLock<Arc<PropertyPlan>>,
         shared: &'a Shared<'s>,
         (channel, keys): Keys,
     ) -> Self {
@@ -743,7 +744,7 @@ impl<'a, 's> Painter<'a, 's> {
         let same = keys.iter().all(|&key| {
             layer.paint(key).is_feature_constant() && !(moving && ctx.transitions_from_features(layer.index, key))
         });
-        let plan = (!same && !moving).then(|| slot.get_or_init(|| Rc::new(layer.property_plan(keys.iter().copied()))));
+        let plan = (!same && !moving).then(|| slot.get_or_init(|| Arc::new(layer.property_plan(keys.iter().copied()))));
         let constant = |key| {
             if moving {
                 return ctx.paint(layer, key, None, &dummy_tile());

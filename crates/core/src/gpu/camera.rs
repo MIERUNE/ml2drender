@@ -1030,7 +1030,7 @@ impl Tilt {
     pub(super) fn transform(&self, [x, y, z]: Point) -> Point {
         let z = f64::from((z as f32 - self.focus) * self.scale);
         let [sin, cos, focal, _] = self.drape.parameters;
-        // The same as `surfacePosition` in executor.ts.
+        // The same as `surfacePosition` in terrain-shaders.ts.
         let [u, v] = if let Some([c0, cu, cv, cuu, cvv, cuv]) = self.bend {
             let [a, b] = [x, y].map(|v| v / (EXTENT * 0.5) - 1.);
             [0, 1].map(|i| c0[i] + a * (cu[i] + a * cuu[i] + b * cuv[i]) + b * (cv[i] + b * cvv[i]))
