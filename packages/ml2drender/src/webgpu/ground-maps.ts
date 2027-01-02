@@ -1,3 +1,4 @@
+import type { Mips } from './mips.ts';
 /** The picture of the ground that a tilted camera shows, if it is larger than the view: its size, what it has more on
  * each side, and the part that shows, in device pixels. */
 export interface GroundMap { size: [number, number]; margin: [number, number]; shown: [number, number, number, number] }
@@ -28,7 +29,7 @@ export function regions(map: GroundMap | null, width: number, height: number): R
 /** Textures of the ground, with smaller copies for ground that is seen at a low angle. */
 export class GroundMaps {
   readonly #device: GPUDevice;
-  readonly #pipeline: GPURenderPipeline;
+  readonly #mips: Mips;
   readonly #sampler: GPUSampler;
   readonly textures: GPUTexture[];
   readonly views: GPUTextureView[];
@@ -41,7 +42,7 @@ export class GroundMaps {
   draws?: readonly unknown[];
   meshes = new Set<number>();
 
-  constructor(device: GPUDevice, layout: GPUBindGroupLayout, count: number, width: number, height: number) {
+  constructor(device: GPUDevice, mips: Mips, layout: GPUBindGroupLayout, count: number, width: number, height: number) {
     this.width = width;
     this.height = height;
     this.#device = device;
@@ -51,16 +52,7 @@ export class GroundMaps {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC }));
     this.views = this.textures.map(texture => texture.createView({ mipLevelCount: 1 }));
     this.#sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 8 });
-    const module = device.createShaderModule({ code: `
-      @group(0) @binding(0) var larger: texture_2d<f32>;
-      @group(0) @binding(1) var smooth_: sampler;
-      struct Out { @builtin(position) position: vec4f, @location(0) uv: vec2f }
-      @vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
-        let p = vec2f(vec2u(i & 1u, i >> 1u)) * 2.0;
-        return Out(vec4f(p.x * 2 - 1, 1 - p.y * 2, 0, 1), p);
-      }
-      @fragment fn fragment(in: Out) -> @location(0) vec4f { return textureSampleLevel(larger, smooth_, in.uv, 0.0); }` });
-    this.#pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module }, fragment: { module, targets: [{ format: 'rgba8unorm' }] } });
+    this.#mips = mips;
   }
 
   /** Use these masks of the shadows, one for each picture. They change without repainting the pictures. */
@@ -75,17 +67,7 @@ export class GroundMaps {
   }
 
   /** Draw the smaller copies after a change. */
-  shrink(encoder: GPUCommandEncoder) {
-    for (const texture of this.textures) for (let level = 1; level < texture.mipLevelCount; level++) {
-      const view = (baseMipLevel: number) => texture.createView({ baseMipLevel, mipLevelCount: 1 });
-      const pass = encoder.beginRenderPass({ colorAttachments: [{ view: view(level), loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store' }] });
-      pass.setPipeline(this.#pipeline);
-      pass.setBindGroup(0, this.#device.createBindGroup({ layout: this.#pipeline.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: view(level - 1) }, { binding: 1, resource: this.#sampler }] }));
-      pass.draw(3);
-      pass.end();
-    }
-  }
+  shrink(encoder: GPUCommandEncoder) { for (const texture of this.textures) this.#mips.fill(encoder, texture); }
 
   destroy() { for (const texture of this.textures) texture.destroy(); }
 }

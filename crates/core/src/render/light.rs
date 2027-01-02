@@ -38,6 +38,13 @@ impl SunDirection {
     }
 }
 
+/// The light of a wall with `fill-extrusion-vertical-gradient`, at `t` of its way from the base (0) to the top (1)
+/// of a building. Heights are in meters. As in GL JS, tall buildings are dark only near the ground.
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
+pub(crate) fn wall_gradient(t: f32, base: f32, height: f32, intensity: f32) -> f32 {
+    ((t + base.max(0.)) * (height.max(0.) / 150.).sqrt()).clamp(0.98 - 0.28 * intensity, 1.)
+}
+
 /// Layer-wide occlusion settings. Keep the radius in metres until projection.
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 pub(super) struct Occlusion {

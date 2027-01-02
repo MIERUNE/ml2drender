@@ -1,6 +1,6 @@
 //! Scene light and a ground-space mesh for cast shadows and contact darkening.
 use super::{Ctx, Vertex, ex};
-use crate::render::light::{SceneLight, SunDirection};
+use crate::render::light::{SceneLight, SunDirection, wall_gradient};
 use ex::style::{Light, RootProperties};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -66,6 +66,12 @@ impl ExtrusionLight {
 
     pub(crate) fn surface(&self, rgb: [f32; 3], normal: Vertex, ao: f64, gradient: f64) -> [f32; 3] {
         self.shade(rgb, self.incidence(normal), ao as f32, gradient as f32)
+    }
+
+    /// What the vertical gradient leaves of the light of a wall, `above` its foot.
+    pub(crate) fn gradient(&self, above: f64, foot: f64, height: f64) -> f64 {
+        let t = (above / (height - foot).max(1e-9)).clamp(0., 1.);
+        f64::from(wall_gradient(t as f32, foot as f32, height as f32, self.intensity))
     }
 
     /// What multiplies the image of a pattern, which takes the peak for a color of middle brightness.

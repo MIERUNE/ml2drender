@@ -2841,7 +2841,7 @@ const tests = {
     paint['line-width'] = 5;
     fails(() => core.edit([{ type: 'paint', id: 'missing', property: 'line-width', value: 1 }]));
     await check('rejected late');
-    const invalidPitch = fails(() => core.setView({ ...view(), pitch: 61 }));
+    const invalidPitch = fails(() => core.setView({ ...view(), pitch: 86 }));
     let asked = '';
     try { executor.hits(330, 300); } catch (error) { asked = String(error); }
     camera = view(37);

@@ -46,6 +46,7 @@ pub(crate) fn globe_extrusions(
     tiles: &[TileFeatures],
     bounds: [usize; 4],
     camera: &Camera,
+    light: &ExtrusionLight,
     shared: Option<&Shared>,
     mut index: Option<&mut FeatureIndex>,
     mut raster: Option<&mut GlobeRaster>,
@@ -121,7 +122,7 @@ pub(crate) fn globe_extrusions(
                     let shade = |height_there: f64| {
                         let above = (height_there - foot).max(0.);
                         let grad = if wall_side && gradient && height > foot {
-                            0.72 + 0.28 * above / (height - foot)
+                            light.gradient(above, foot, height)
                         } else {
                             1.
                         };

@@ -142,7 +142,7 @@ fn globe_transition_splits_marks_without_changing_the_original_placement() {
         upright: true,
         globe: Some(Numbers::boxed(numbers)),
         turn: Some(turn),
-        label: header::Label { sheet: None, gamma: 1., linear: true, halo: false, fill: true },
+        label: header::Label { sheet: None, gamma: 1., linear: true, halo: false, fill: true, axes: None },
     };
     let other = draw.other_side(&camera).unwrap();
     GlobeCamera::is_mark(&mut numbers);
@@ -919,7 +919,7 @@ fn a_failed_frame_loses_no_change() {
     let mut scene = Scene::new(json!({}));
     scene.edit(regular(210, place(210), 0.004, 4));
     scene.r.set_view(View { bearing: 30., ..view() });
-    assert!(matches!(scene.r.gpu_frame_at_pitch(61.), Err(Error::Unsupported(_))));
+    assert!(matches!(scene.r.gpu_frame_at_pitch(86.), Err(Error::Unsupported(_))));
     scene.r.render().unwrap();
     scene.edit(regular(100, place(100), 0.004, 4));
     scene.r.set_view(view());

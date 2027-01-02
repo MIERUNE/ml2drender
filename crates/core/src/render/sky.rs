@@ -137,10 +137,49 @@ impl Sky {
         shows.then_some(at)
     }
 
-    /// Whether the sky shows in an output of this size.
+    /// What the shader of the sky reads (`Sky` in map-shaders.ts), or `None` if it does not show.
     #[cfg(feature = "gpu-prototype")]
-    pub(crate) fn shows(&self, size: [usize; 2], view: &View, warp: &Warp) -> bool {
-        self.above(&Camera::new(view, warp, size), size).is_some()
+    pub(crate) fn gpu_sky(&self, size: [usize; 2], view: &View, warp: &Warp) -> Option<Vec<f64>> {
+        let camera = Camera::new(view, warp, size);
+        let _ = self.above(&camera, size)?;
+        let center = camera.globe().map(|v| v / camera.radius);
+        let to_center = center[1].hypot(center[2]);
+        let altitude = above_air(to_center - 1.);
+        let mut numbers = size.map(|n| n as f64).to_vec();
+        numbers.extend(camera.roll);
+        numbers.extend(self.sky.iter().chain(&self.horizon).map(|&v| f64::from(v)));
+        numbers.extend([center[1], center[2], (1. / to_center).min(1.).asin(), camera.globeness]);
+        let blend = self.sky_horizon_blend * camera.size[1] / 2. * camera.ratio;
+        numbers.extend([camera.horizon(), camera.distance, camera.ratio, blend]);
+        numbers.extend([(1. - altitude) * (1. - self.atmosphere_blend * altitude), AIR]);
+        Some(numbers)
+    }
+
+    /// What the shader of the fog reads (`fog` in pictures.ts).
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn gpu_fog(&self, size: [usize; 2], view: &View, warp: &Warp, opacity: f64) -> Vec<f32> {
+        let camera = Camera::new(view, warp, size);
+        let far = camera.far();
+        let away = camera.distance / camera.radius;
+        let limb = (away * (away + 2. * camera.pitch[1])).max(0.).sqrt();
+        let (near, end) = if away < limb { (away, limb) } else { (limb, 2. * limb) };
+        let blend = self.sky_horizon_blend * camera.size[1] / 2. * camera.ratio;
+        let linear = |c: Rgba| c.map(|v| v.powf(2.2));
+        let mut numbers = [linear(self.fog), linear(self.horizon), self.sky].concat();
+        numbers.extend(
+            [
+                self.fog_ground_blend,
+                self.horizon_fog_blend,
+                opacity,
+                far / (far - camera.distance),
+                near,
+                1. - near / end,
+                blend,
+                camera.horizon() * camera.ratio,
+            ]
+            .map(|v| v as f32),
+        );
+        numbers
     }
 
     /// Paint the sky under what is there.
