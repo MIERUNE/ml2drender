@@ -105,10 +105,11 @@ export interface Header {
 }
 /** On a globe, the numbers, `turn` and `toScreen` of a draw instead of corners. */
 export type Cover = [number, [number, number][], number[]?, [number, number]?, [number, number, number, number]?];
-/** The kind `circle` is for circles in pixels, which sort across tiles or are rotated, and `point` for those of one tile. */
-export type Kind = 'background' | 'globe' | 'air' | 'sky' | 'world' | 'sheets' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'label' | Textured | 'kernel' | Repeated;
+/** The kind `circle` is for circles in pixels, which sort across tiles or are rotated, and `point` for those of one tile.
+ * `quad` is for the shapes of layers that the host supplies. */
+export type Kind = 'background' | 'globe' | 'air' | 'sky' | 'world' | 'sheets' | 'circle' | 'quad' | 'point' | 'fill' | 'outline' | 'line' | 'label' | Textured | 'kernel' | Repeated;
 /** Kinds without paint that slots choose. */
-export type Flat = 'background' | 'globe' | 'air' | 'sky' | 'world' | 'sheets' | 'circle';
+export type Flat = 'background' | 'globe' | 'air' | 'sky' | 'world' | 'sheets' | 'circle' | 'quad';
 /** Shapes that read the sheet. */
 type Repeated = 'projectedFillPattern' | 'projectedOutlinePattern' | 'fillPattern' | 'outlinePattern' | 'dash' | 'linePattern' | 'gradient';
 /** Layers with a texture. That of a heatmap is the sum of its kernels. */

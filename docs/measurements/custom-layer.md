@@ -32,6 +32,10 @@ Milliseconds to draw lights of radius 20 px in a 1024 × 1024 view from a kept r
 
 The plain painter visits every pixel for every light. The falloff of the lights differs from that of a blurred circle, so the comparison shows the order of the cost rather than equal work. Measured on 2027-01-03.
 
+## WebGPU
+
+Chrome drew 169 wind barbs, built in TypeScript, with WebGPU on macOS arm64. The CPU drew the same views: a pan, a turn, a zoom, a pixel ratio of 2 and a pitch of 50 degrees. In Web Mercator no channel of any pixel differed by more than 2 of 255. On a globe the same holds except for one or two pixels in three of the six views, most of them background on the edge of the globe. Repeat with `pnpm --filter demo-webgpu-prototype build:wasm` and `node --test examples/webgpu-prototype/tests/custom-layer.test.ts`.
+
 ## Size
 
 | Module | Raw | `gzip -9` |

@@ -87,6 +87,20 @@ fn lights_add_up_over_the_ground_and_stay_below_the_roof() {
     }
 }
 
+#[cfg(feature = "gpu-prototype")]
+#[test]
+fn the_gpu_reports_a_layer_that_only_draws_on_the_cpu() {
+    let style = style(&[([0., 0.], 20., [100, 0, 0])], "#000", None, None);
+    let mut r = renderer(&style, view([0., 0.], 4.), glow::TUNED);
+    let frame = r.gpu_frame().unwrap().to_bytes();
+    let length = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+    let header: J = serde_json::from_slice(&frame[4..4 + length]).unwrap();
+    assert_eq!(
+        header["skipped"],
+        json!([{"layer":"glow","reason":"GPU prototype: a custom layer that only draws on the CPU"}])
+    );
+}
+
 /// Stripes that follow the map: every pixel is a function of its own place.
 struct Stripes;
 

@@ -115,11 +115,11 @@ The `custom-layers` Cargo feature, which no published build enables, draws [wind
 
 - **Extending the style.** A host declares a namespaced type such as `com.example:wind-barbs` with typed paint properties in the style's root. Layers of that type take `source`, `filter`, zoom range and visibility like any layer. Core evaluates the properties, so the code of a layer receives plain numbers and colors and never an expression.
 - **No callback while drawing.** Geometry is one more resource. `needs()` returns a URL with a digest of the input, the host builds the shapes and hands them to `provide()`. This suits asynchronous code, Node worker threads and Python, and keeps the core Sans-IO. An edit changes the digest, so old geometry cannot be reused.
-- **One shape.** A convex polygon of up to four corners, given as offsets in CSS pixels from a point in tile units. It covers strokes, triangles and boxes. Its offsets can turn with the local north of a rotated or projected map. Edge softness comes from four distances that are linear on the screen, which a fragment shader can interpolate as varyings.
+- **One shape.** A convex polygon of up to four corners, given as offsets in CSS pixels from a point in tile units. It covers strokes, triangles and boxes. Its offsets can turn with the local north of a rotated or projected map. Edge softness comes from four distances that are linear on the screen. The CPU computes them per pixel and WebGPU interpolates them, with [the same picture](../measurements/custom-layer.md#webgpu) on flat, rotated and tilted maps and on a globe.
 
 The trial leaves these open:
 
-- The CPU draws the layer. WebGPU lists it as skipped. Draw the same shapes there and compare the pictures.
+- On terrain, WebGPU lists the layer as skipped. It also sends the corners of every shape again when the camera moves. Sending them once per tile, as circles do, would make pans free.
 - Input is limited to points. Hatching, the likely second use, needs polygons and shapes whose corners each have a place on the map.
 - Hits, layer edits and layer opacity do not know custom layers yet. An edit to one, or a pan that shows one, redraws the whole picture, because nothing is known about how far a layer paints.
 - Built geometry is kept until the renderer goes. It needs the limits that tiles have.

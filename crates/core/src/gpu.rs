@@ -4,6 +4,8 @@
 //! length of a JSON header (padded to four bytes), the header, and the bytes its writes refer to.
 //! The executor must apply every frame's creates, writes and drops in order, even if it never
 //! presents that frame: later frames contain only what changed since.
+#[cfg(feature = "custom-layers")]
+use crate::custom_layer::QuadRow;
 use crate::{
     ActiveProjection, Error, FeatureIndex, HashMap, Renderer, View,
     expression::style::LayerType,
@@ -175,6 +177,9 @@ pub(crate) struct Meshes {
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
     /// By layer, circles sorted across tiles: `(mesh_id, capacity_rows, rows)`.
     circles: HashMap<usize, (u32, usize, Vec<CircleRow>)>,
+    /// The same for the shapes of custom layers.
+    #[cfg(feature = "custom-layers")]
+    quads: HashMap<usize, (u32, usize, Vec<QuadRow>)>,
     /// The faces, the shadows and contacts on the ground, and the patterns of each tile.
     buildings: HashMap<(Key, Rows), HeldRows>,
     /// Those on a globe.
@@ -243,6 +248,8 @@ enum Part {
     Grid(usize, Option<camera::GridView>),
     /// Whether they face the camera of a map with terrain.
     Circles(Vec<CircleRow>, bool),
+    #[cfg(feature = "custom-layers")]
+    Quads(Vec<QuadRow>),
     Buildings(Buildings),
     GlobeBuildings(Box<render::GlobeBuildings>),
     Background([f32; 4]),
@@ -1747,7 +1754,22 @@ impl Renderer {
                         tiles.push(((layer.index, render::dummy_tile()), Part::Pictures(kind, pictures, numbers)));
                     }
                     #[cfg(feature = "custom-layers")]
-                    LayerInput::Custom(..) => return unsupported("custom layers"),
+                    LayerInput::Custom(custom, name, src) => {
+                        if self.has_painter(custom) {
+                            return unsupported("a custom layer that only draws on the CPU");
+                        }
+                        if lift_ctx.is_some() || bent.is_some() {
+                            return unsupported("custom layers on terrain");
+                        }
+                        let ctx = hit_ctx.as_ref().unwrap_or(&ctx);
+                        let resolved = frame.get(self, name, src);
+                        let rows = self.with_tiles(resolved, ctx, src, layer, (w, h, clip), |tiles| {
+                            self.custom_layer_quads(custom, layer, ctx, tiles, clip)
+                        });
+                        if !rows.is_empty() {
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Quads(rows)));
+                        }
+                    }
                     LayerInput::Unsupported => return unsupported("this layer type"),
                 }
                 Ok(())

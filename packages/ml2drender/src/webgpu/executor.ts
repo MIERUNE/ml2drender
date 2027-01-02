@@ -23,7 +23,7 @@ import {
   GLOBE_TERRAIN,
 } from './terrain-shaders.ts';
 import {
-  circle, CIRCLE, point, POINT, label, LABEL,
+  circle, CIRCLE, SHAPE, point, POINT, label, LABEL,
 } from './symbol-shaders.ts';
 
 /** The color of a ground that the host has set. */
@@ -211,7 +211,7 @@ export class Executor {
           module, entryPoint: separateDepth ? depthOnly ? 'depthVs' : 'vs' : entryPoint,
           buffers: formats.length ? [{
             arrayStride: formats[0]![0] === 'uint32x2' ? 8 : formats.at(-1)![1] + (textured ? 12 : formats.at(-1)![0] === 'float32x2' ? 8 : 4),
-            stepMode: formats[0]![0] === 'uint32x2' || code === CIRCLE || code === POINT || distances || hides ? 'instance' : 'vertex',
+            stepMode: formats[0]![0] === 'uint32x2' || code === CIRCLE || code === SHAPE || code === POINT || distances || hides ? 'instance' : 'vertex',
             attributes: formats.map(([format, offset], shaderLocation) => ({ shaderLocation, offset, format })),
           }] : [],
         },
@@ -341,6 +341,7 @@ export class Executor {
         { shaderLocation: 0, offset: 0, format: 'float32x2' }, { shaderLocation: 1, offset: 8, format: 'uint32' }]),
       background: pipeline(BACKGROUND, 0, [], {}),
       circle: pipeline(CIRCLE, 0, circles, {}),
+      quad: pipeline(SHAPE, 0, [['float32x4', 0], ['float32x4', 16], ['unorm8x4', 32]], {}),
       point: pipeline(POINT, 6, points, {}),
       fill: pipeline(FILL, 2, [['float32x2', 0], ['uint32', 8]], { passOp: 'replace' }),
       outline: pipeline(OUTLINE, 3, [], { compare: 'not-equal' }),
@@ -998,7 +999,7 @@ export class Executor {
       }
       const mesh = this.#meshes.get(id)!;
       const { vertex, index } = mesh.buffers;
-      if (kind === 'circle') {
+      if (kind === 'circle' || kind === 'quad') {
         state.vertex(vertex!);
         pass.draw(6, pieces[0]![1]);
         return;

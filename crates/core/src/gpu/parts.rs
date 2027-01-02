@@ -44,6 +44,8 @@ struct Old {
     buildings: HashMap<(Key, Rows), HeldRows>,
     globe_buildings: HashMap<Key, (u32, usize, Vec<[u32; 6]>)>,
     circles: HashMap<usize, (u32, usize, Vec<CircleRow>)>,
+    #[cfg(feature = "custom-layers")]
+    quads: HashMap<usize, (u32, usize, Vec<QuadRow>)>,
     pictures: HashMap<usize, (u32, usize, Vec<[u32; 5]>)>,
     numbers: HashMap<usize, (u32, usize, Vec<[u32; 1]>)>,
     labels: HashMap<(Key, bool, usize), (u32, HeldLabels)>,
@@ -77,6 +79,8 @@ impl<'a> Changes<'a> {
             buildings: std::mem::take(&mut meshes.buildings),
             globe_buildings: std::mem::take(&mut meshes.globe_buildings),
             circles: std::mem::take(&mut meshes.circles),
+            #[cfg(feature = "custom-layers")]
+            quads: std::mem::take(&mut meshes.quads),
             pictures: std::mem::take(&mut meshes.pictures),
             numbers: std::mem::take(&mut meshes.numbers),
             labels: std::mem::take(&mut meshes.labels),
@@ -163,6 +167,8 @@ impl<'a> Changes<'a> {
             Part::Heatmap(heat) => self.heatmap(scene, layer, heat),
             Part::Pictures(kind, pictures, numbers) => self.pictures(scene, layer, kind, pictures, numbers),
             Part::Circles(rows, upright) => self.circles(scene, layer, rows, upright),
+            #[cfg(feature = "custom-layers")]
+            Part::Quads(rows) => self.quads(scene, layer, rows),
             Part::Grid(level, view) => self.grid(scene, level, view),
             Part::Buildings(buildings) => self.buildings(scene, key, buildings),
             Part::GlobeBuildings(buildings) => self.globe_buildings(scene, key, *buildings),
@@ -203,14 +209,26 @@ impl<'a> Changes<'a> {
 
     /// Drop what no part has taken over. Returns the images that none of them shows.
     pub fn drop_unused(&mut self) -> Vec<u32> {
-        let Old { live, grids, buildings, globe_buildings, circles, pictures, numbers, labels } =
-            std::mem::take(&mut self.old);
+        let Old {
+            live,
+            grids,
+            buildings,
+            globe_buildings,
+            circles,
+            #[cfg(feature = "custom-layers")]
+            quads,
+            pictures,
+            numbers,
+            labels,
+        } = std::mem::take(&mut self.old);
         let drops = &mut self.drops;
         drops.extend(live.into_values().map(|(id, _)| id));
         drops.extend(grids.into_iter().flatten().map(|(id, _)| id));
         drops.extend(buildings.into_values().map(|(id, _, _)| id));
         drops.extend(globe_buildings.into_values().map(|(id, _, _)| id));
         drops.extend(circles.into_values().map(|(id, _, _)| id));
+        #[cfg(feature = "custom-layers")]
+        drops.extend(quads.into_values().map(|(id, _, _)| id));
         drops.extend(pictures.into_values().map(|(id, _, _)| id));
         drops.extend(numbers.into_values().map(|(id, _, _)| id));
         drops.extend(labels.into_values().map(|(id, _)| id));
@@ -386,6 +404,16 @@ impl<'a> Changes<'a> {
         let clip = if upright { scene.view_clip } else { scene.clip };
         self.draws.push(Draw::Other(json!({"kind":"circle","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]],"upright":upright})));
         self.meshes.circles.insert(layer, (id, cap, rows));
+    }
+
+    #[cfg(feature = "custom-layers")]
+    fn quads(&mut self, scene: &Scene, layer: usize, rows: Vec<QuadRow>) {
+        let old = self.old.quads.remove(&layer);
+        let (id, cap) = self.vertices(old, &rows);
+        self.draws.push(Draw::Other(
+            json!({"kind":"quad","mesh":id,"clip":scene.clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]]}),
+        ));
+        self.meshes.quads.insert(layer, (id, cap, rows));
     }
 
     fn grid(&mut self, scene: &Scene, level: usize, view: Option<camera::GridView>) {

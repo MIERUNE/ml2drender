@@ -131,6 +131,10 @@ pub(crate) struct CustomGeometry {
     pub(super) painters: HashMap<String, Arc<dyn CustomPainter>>,
 }
 
+/// Four corners in output pixels and a premultiplied RGBA8 color.
+#[cfg(feature = "gpu-prototype")]
+pub(crate) type QuadRow = [u32; 9];
+
 struct Shape {
     anchor: [f64; 2],
     corners: [[f64; 2]; 4],
@@ -260,7 +264,7 @@ impl Renderer {
             let Some(custom) = self.style.custom_layers.get(layer.id()).filter(|_| !layer.is_hidden(&eval)) else {
                 continue;
             };
-            if self.custom_geometry.painters.contains_key(&custom.ty) {
+            if self.has_painter(custom) {
                 continue;
             }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
@@ -278,6 +282,10 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    pub(crate) fn has_painter(&self, custom: &CustomLayer) -> bool {
+        self.custom_geometry.painters.contains_key(&custom.ty)
     }
 
     /// The input of a custom layer that the last `needs()` asked for by `url`.
@@ -314,6 +322,43 @@ impl Renderer {
         if let Some(painter) = self.custom_geometry.painters.get(&custom.ty) {
             return painter::draw(&**painter, target, custom, layer, ctx, tiles);
         }
+        self.place_shapes(custom, layer, ctx, tiles, |corners, color| draw_convex(target, corners, color));
+    }
+
+    /// The shapes that can show in `clip`, for the GPU.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn custom_layer_quads(
+        &self,
+        custom: &CustomLayer,
+        layer: &style::Layer,
+        ctx: &Ctx,
+        tiles: &[TileFeatures],
+        clip: [usize; 4],
+    ) -> Vec<QuadRow> {
+        let mut rows = Vec::new();
+        self.place_shapes(custom, layer, ctx, tiles, |q, color| {
+            let shows = (0..2).all(|k| {
+                // One pixel more, for the soft edge.
+                q.iter().any(|p| p[k] > clip[k] as f64 - 1.) && q.iter().any(|p| p[k] < clip[k + 2] as f64 + 1.)
+            });
+            if shows && color[3] > 0. {
+                let [a, b, c, d] = q.map(|p| p.map(|v| (v as f32).to_bits()));
+                let color = u32::from_le_bytes(color.map(|v| (v * 255. + 0.5) as u8));
+                rows.push([a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1], color]);
+            }
+        });
+        rows
+    }
+
+    /// Calls `draw` with the corners in output pixels and the premultiplied color of each shape.
+    fn place_shapes(
+        &self,
+        custom: &CustomLayer,
+        layer: &style::Layer,
+        ctx: &Ctx,
+        tiles: &[TileFeatures],
+        mut draw: impl FnMut([[f64; 2]; 4], Rgba),
+    ) {
         let t = ctx.transform;
         for tf in tiles {
             let Some(input) = input(custom, layer, ctx, tf) else { continue };
@@ -336,7 +381,7 @@ impl Renderer {
                     let [x, y] = [x * t.pixel_ratio, y * t.pixel_ratio];
                     [at[0] + x * cos - y * sin, at[1] + x * sin + y * cos]
                 });
-                draw_convex(target, corners, shape.color);
+                draw(corners, shape.color);
             }
         }
     }

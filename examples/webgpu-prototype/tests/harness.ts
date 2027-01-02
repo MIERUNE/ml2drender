@@ -4,6 +4,7 @@ import { features as parcels, middle as polygon, open, replace, style, toLngLat,
 
 import { label, labelStyle, points } from '../src/labels.ts';
 import { answer, hillAt } from './tiles.ts';
+import { build as windBarbs } from '../../custom-layer/wind-barbs.ts';
 
 const wasm = await loadCore('/ml2drender_wasm.wasm');
 const gpu = async () => Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement);
@@ -725,6 +726,52 @@ const tests = {
       bare.hits.free();
       fresh.free();
       without.free();
+    }
+    core.free();
+    executor.destroy();
+    return out;
+  },
+
+  /** Shapes that the host builds, compared with the CPU. */
+  async customLayer(projection: 'mercator' | 'globe', show = false) {
+    const type = 'com.example:wind-barbs';
+    const globe = projection === 'globe';
+    let camera: View = { ...view(), center: [10, 20], zoom: globe ? 2 : 5 };
+    const step = globe ? 9 : 1.1;
+    const features = Array.from({ length: 169 }, (_, i) => ({ type: 'Feature', id: i, properties: { from: i * 37 % 360, knots: i * 5 % 130 },
+      geometry: { type: 'Point', coordinates: [10 + (i % 13 - 6) * step, 20 + (Math.floor(i / 13) - 6) * step] } }));
+    const doc = { version: 8, projection: { type: projection }, sources: { wind: { type: 'geojson', data: { type: 'FeatureCollection', features } } },
+      'ml2drender:custom-layers': { [type]: { paint: [
+        { name: 'com.example:from', type: 'number', default: 0 }, { name: 'com.example:knots', type: 'number', default: 0 },
+        { name: 'com.example:width', type: 'number', default: 1.5 }, { name: 'com.example:color', type: 'color', default: 'rgba(20,40,160,0.8)' }] } },
+      layers: [{ id: 'background', type: 'background', paint: { 'background-color': '#f8f4f0' } },
+        { id: 'barbs', type, source: 'wind', paint: { 'com.example:from': ['get', 'from'], 'com.example:knots': ['get', 'knots'] } }] };
+    const supply = (core: Core) => core.provide(url => ({ bytes: windBarbs(core.layerInput(url)) }));
+    const core = supply(new Core(wasm, doc, camera));
+    const executor = await gpu();
+    const out = [];
+    for (const change of [{}, { center: [11, 20.5] }, { bearing: 40 }, { zoom: camera.zoom + 0.4 }, { pixelRatio: 2 }, { pitch: 50 }] as Partial<View>[]) {
+      executor.change(core, () => {
+        core.setView(camera = { ...camera, ...change });
+        supply(core);
+      });
+      const skipped = executor.skipped.map(({ layer, reason }) => `${layer}: ${reason}`);
+      executor.redraw();
+      const actual = await executor.pixels();
+      const fresh = supply(new Core(wasm, doc, camera));
+      const frame = fresh.render();
+      const cpu = premultiplied(frame.bytes);
+      let shown = 0, differ = 0, max = 0;
+      for (let i = 0; i < cpu.length; i += 4) {
+        const d = Math.max(...[0, 1, 2, 3].map(k => Math.abs(actual[i + k]! - cpu[i + k]!)));
+        if (d > 2) differ++;
+        max = Math.max(max, d);
+        if (cpu[i]! < 200 && cpu[i + 3] === 255) shown++;
+      }
+      frame.hits.free();
+      fresh.free();
+      const width = camera.width * (camera.pixelRatio ?? 1);
+      out.push({ name: JSON.stringify(change), shown, differ, max, skipped, images: show ? [url(actual, width), url(cpu, width)] : [] });
     }
     core.free();
     executor.destroy();

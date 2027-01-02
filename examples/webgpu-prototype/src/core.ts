@@ -31,6 +31,7 @@ interface Exports extends MemoryExports {
   renderer_gpu_terrain(handle: number, west: number, south: number, east: number, north: number,
     columns: number, rows: number, ptr: number, len: number): number;
   renderer_needs(handle: number): number;
+  renderer_custom_layer_input(handle: number, url: number, urlLength: number): number;
   renderer_provide(handle: number, url: number, urlLength: number, data: number, length: number, found: number): void;
   encode_png(ptr: number, len: number, width: number, height: number): number;
   renderer_gpu_frame(handle: number): number;
@@ -157,6 +158,12 @@ export class Core {
     // A URL-backed GeoJSON source now has its height mode available.
     if (received) this.#same = !!w.renderer_gpu_pitch(handle, this.#pitch);
     return this;
+  }
+  /** What the geometry that `url` asks for depends on. */
+  layerInput(url: string) {
+    const [ok, out] = call(this.#w, url, (p, n) => this.#w.renderer_custom_layer_input(this.#handle, p, n));
+    if (!ok) throw new Error(`${url} is not a custom layer`);
+    return out;
   }
   setView(view: View) {
     this.#w.renderer_set_view(this.#handle, ...args(view));
