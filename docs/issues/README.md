@@ -26,7 +26,7 @@ title: Open design issues
 | [CPU and GPU speed and memory](cpu-gpu-speed-and-memory.md) | Which optimization should come next? | Separate bucket construction from [drawing during zoom](../measurements/zoom-response.md#where-zoom-out-spent-time). |
 | [Tile cache budget](tile-cache-budget.md) | How much memory do the draws in progress protect? | [Measure them](tile-cache-budget.md#next-checks), snapshot lifetime and refetch costs before changing the 48 MiB budget. |
 | [Layer grouping](layer-grouping.md) | Can adjacent layers share one opacity and keep correct overlap, picking and editing? | Fade a road casing and its inner stroke together with full redraws, and compare with an independent reference image. |
-| [Shared compiled styles](shared-compiled-styles.md) | Should native hosts share one compiled style across worker threads? | Assert that `CompiledStyle` is `Send + Sync` on a branch and list what the compiler rejects. |
+| [Shared compiled styles](shared-compiled-styles.md) | Should native hosts share one compiled style across worker threads? | Expose shared `CompiledStyle` handles in the Node, Python and Swift bindings (core `Send + Sync` and [native pool benchmark](../measurements/shared-compiled-styles.md) complete). |
 
 ## Closed
 
