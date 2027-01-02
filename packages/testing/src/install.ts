@@ -70,6 +70,7 @@ interface Wasm {
   renderer_free(handle: number): void;
   renderer_set_style(handle: number, ptr: number, len: number): number;
   renderer_set_view(handle: number, ...view: number[]): number | void;
+  renderer_set_pitch?(handle: number, pitch: number): number;
   renderer_set_max_zoom(handle: number, maxZoom: number): void;
   renderer_set_global_state(handle: number, ptr: number, len: number): number;
   renderer_set_feature_states(handle: number, ptr: number, len: number): number;
@@ -257,7 +258,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   let pending = true;
   let removed = false;
   /** What the renderer has been given. */
-  const sent = { style: '', sprite: '', globalState: '', featureStates: '', view: '', maxZoom: NaN };
+  const sent = { style: '', sprite: '', globalState: '', featureStates: '', view: '', pitch: NaN, maxZoom: NaN };
   const sentImages = new Map<string, GLImage>();
   const sentVersions = new Map<string, number>();
   /** Requests on their way, and those among them that the current view waits for. */
@@ -347,7 +348,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   };
 
   /** Bring the renderer up to date with the map. Returns whether anything changed. */
-  const synchronize = (w: Wasm, style: StyleSpecification, view: number[]): boolean => {
+  const synchronize = (w: Wasm, style: StyleSpecification, view: number[], pitch: number): boolean => {
     let changed = false;
     const styleText = rendererStyle(style);
     if (styleText !== sent.style) {
@@ -420,6 +421,13 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     if (viewText !== sent.view) {
       if (w.renderer_set_view(handle, ...view) === 0) check(w, 0);
       sent.view = viewText;
+      changed = true;
+    }
+
+    if (pitch !== sent.pitch) {
+      if (pitch > 0 && !w.renderer_set_pitch) throw new Error('This renderer.wasm build does not support pitched views');
+      if (w.renderer_set_pitch && !w.renderer_set_pitch(handle, pitch)) throw new Error(`Unsupported pitch ${pitch}`);
+      sent.pitch = pitch;
       changed = true;
     }
     return changed;
@@ -505,6 +513,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
       problems.forEach(failUnsupported);
       context.clearRect(0, 0, canvas.width, canvas.height);
       sent.view = '';
+      sent.pitch = NaN;
       pending = false;
       return;
     }
@@ -513,10 +522,11 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     // and rounds the canvas down in each direction. Cover it in both: `putImageData` crops the rest.
     const ratio = Math.max(canvas.width / parseFloat(canvas.style.width), canvas.height / parseFloat(canvas.style.height));
     const [width, height] = map._containerDimensions();
-    // The middle of the picture. Padding moves the map's center away from it.
-    const { lng, lat } = map.unproject([width / 2, height / 2]);
+    const pitch = map.getPitch();
+    // The middle of the picture. Padding moves the map's center away from it at pitch 0.
+    const { lng, lat } = pitch > 0 ? map.getCenter() : map.unproject([width / 2, height / 2]);
     const view = [lng, lat, map.getZoom(), map.getBearing(), width, height, ratio, 0, 0];
-    if (synchronize(w, style, view) || context.globalCompositeOperation !== PAINTED) pending = true;
+    if (synchronize(w, style, view, pitch) || context.globalCompositeOperation !== PAINTED) pending = true;
     const ready = loaded.call(map);
     if (ready) {
       const { images } = map.style.imageManager;
@@ -604,7 +614,14 @@ const DEFAULT_FOV = 36.86989764584402;
 /** What the map shows that ml2drender does not draw. */
 function unsupported(map: GLMap & Internals, style: StyleSpecification): string[] {
   const found: string[] = [];
-  if (map.getPitch()) found.push('A pitched map');
+  const pitch = map.getPitch();
+  // Past 60 degrees ml2d-render intentionally keeps center tile zoom instead of GL JS's variable zoom,
+  // which shifts foreground labels relative to WebGL.
+  if (pitch > 60) found.push('A map pitched past 60 degrees');
+  if (pitch > 0) {
+    const padding = map.getPadding();
+    if (padding.left !== padding.right || padding.top !== padding.bottom) found.push('A pitched map with asymmetric padding');
+  }
   if (map.getRoll?.()) found.push('A rolled map');
   if (map.getTerrain()) found.push('Terrain');
   if (style['font-faces' as keyof StyleSpecification]) found.push("The style's font-faces");
@@ -614,8 +631,12 @@ function unsupported(map: GLMap & Internals, style: StyleSpecification): string[
   const projection = style.projection?.type;
   if (typeof projection === 'string' && !['mercator', 'globe', 'vertical-perspective'].includes(projection)) found.push(`The projection '${projection}'`);
 
-  // The field of view changes the size of a globe, but not of a flat map that is not pitched.
-  if (projection !== undefined && projection !== 'mercator' && Math.abs(map.getVerticalFieldOfView() - DEFAULT_FOV) > 1e-3) found.push('A globe with setVerticalFieldOfView');
+  // The field of view changes the size of a globe and of a pitched map, but not of a flat level map.
+  if ((pitch > 0 || (projection !== undefined && projection !== 'mercator')) && Math.abs(map.getVerticalFieldOfView() - DEFAULT_FOV) > 1e-3) {
+    found.push(pitch > 0 && (projection === undefined || projection === 'mercator')
+      ? 'A pitched map with setVerticalFieldOfView'
+      : 'A globe with setVerticalFieldOfView');
+  }
 
   const sources = new Set<string>();
   const visible = new Set<string>();

@@ -21,8 +21,10 @@ pub use compiled_style::CompiledStyle;
 mod delivery;
 #[cfg(test)]
 use delivery::is_simple_lossless_webp;
+#[cfg(feature = "cpu")]
 mod bands;
 #[doc(hidden)]
+#[cfg(feature = "cpu")]
 pub use bands::{RowFormat, Still};
 mod draw_view;
 mod edits;
@@ -2357,7 +2359,7 @@ impl Renderer {
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> =
             self.style.layers.iter().map(|l| self.draws_layer(l) && !l.is_hidden(&visible_ctx)).collect();
-        #[cfg(feature = "gpu-prototype")]
+        #[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
         if self.gpu.ground_pitch.is_some() {
             for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
                 *show &= *layer.layer_type() != LayerType::FillExtrusion

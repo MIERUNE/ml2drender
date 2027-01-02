@@ -1225,7 +1225,7 @@ fn ngon_feature(cx: f64, cy: f64, r: f64, sides: usize, props: serde_json::Value
     })
 }
 
-fn town(taller: f64) -> serde_json::Value {
+pub(super) fn town(taller: f64) -> serde_json::Value {
     let shapes = ["flat", "gabled", "hipped", "dome", "skillion", "round", "saltbox", "pyramidal"];
     let colors = ["#d8cfc4", "#c86d51", "#6c7f91"];
     let mut features = Vec::new();

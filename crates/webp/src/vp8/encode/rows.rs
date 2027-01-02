@@ -112,7 +112,7 @@ impl LossyRowEncoder {
         drop(self.pending);
         let (control, residual) = self.coding.finish()?;
         drop(self.coding);
-        let alpha = self.alpha.as_ref().map(|values| values.iter().copied());
+        let alpha = self.alpha.as_ref().map(|values| move |i: usize| values[i]);
         container(alpha, self.width, self.height, &control, &residual)
     }
 }

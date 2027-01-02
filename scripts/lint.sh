@@ -22,10 +22,13 @@ cargo clippy --locked -p ml2d-render --features word-breaks
 cargo clippy --locked -p ml2d-render --lib --tests --features gpu-prototype
 cargo clippy --locked -p ml2d-render --lib --tests --features cpu-extrusion
 
-# The Wasm module and each of its features. pages.yml deploys the one without default features.
+# The Wasm module and each of its features. pages.yml deploys the CPU-only build without extra encoders,
+# and @ml2d/render/webgpu.wasm omits the CPU rasterizer.
 wasm="cargo clippy --target wasm32-unknown-unknown -p ml2d-wasm --locked"
 $wasm
-$wasm --no-default-features
+$wasm --no-default-features --features cpu
+$wasm --no-default-features --features gpu-prototype
+cargo clippy --target wasm32-unknown-unknown -p ml2d-render --no-default-features --features gpu-prototype --locked
 for feature in font-faces gpu-prototype cpu-extrusion interruptible; do
   $wasm --features "$feature"
 done
