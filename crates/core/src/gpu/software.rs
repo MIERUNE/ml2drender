@@ -695,27 +695,83 @@ impl GlobeRaster<'_> {
         sun: [[f64; 3]; 3],
         skin: Option<(&StyleImage, [[f64; 2]; 3])>,
     ) {
+        let pv = points.map(|p| p.map(f64::from));
+        let [ax, ay] = [pv[1][0] - pv[0][0], pv[1][1] - pv[0][1]];
+        let [bx, by] = [pv[2][0] - pv[0][0], pv[2][1] - pv[0][1]];
+        let area = ax * by - ay * bx;
+        if area == 0. || !area.is_finite() {
+            return;
+        }
+        let along = |values: [f64; 3]| {
+            let (a, b) = (values[1] - values[0], values[2] - values[0]);
+            [values[0], (a * by - b * ay) / area, (b * ax - a * bx) / area]
+        };
+        let [z0, zx, zy] = along(pv.map(|p| p[2]));
+        let w_planes: [[f64; 3]; 3] = std::array::from_fn(|k| along(weights.map(|v| v[k])));
         let [r, g, b, a] = vertices[0][3].to_le_bytes();
         let rgb = [r, g, b].map(|v| f32::from(v) / f32::from(a.max(1)));
         let normals = vertices.map(|v| v[4].to_le_bytes().map(|n| f64::from(n as i8) / 127.));
         let shade = vertices.map(|v| v[5].to_le_bytes().map(|s| f64::from(s) / 255.));
-        rasterize(self.size, self.depth, points, |i, _, b| {
-            let w: [f64; 3] = std::array::from_fn(|k| dot(b, weights.map(|v| v[k])));
-            let sum = w.iter().sum::<f64>();
-            let w = w.map(|v| v / sum);
-            // Normalize after interpolation, especially on curved roofs.
-            let n = std::array::from_fn(|k| dot(w, normals.map(|v| v[k])));
-            let length = dot(n, n).sqrt().max(1e-12);
-            let light = self.light.with_direction(std::array::from_fn(|k| dot(w, sun.map(|v| v[k]))));
-            let [grad, ao] = [0, 1].map(|k| dot(w, shade.map(|v| v[k])));
-            let n = n.map(|v| v / length);
-            if let Some((image, places)) = skin {
-                let at = [0, 1].map(|k| dot(w, places.map(|v| v[k])) as f32);
-                self.surface[i] = textured(image, at, light.pattern(n, ao, grad), a);
-                return;
+        let flat_normal = normals[0] == normals[1] && normals[0] == normals[2];
+        let fixed_normal = flat_normal.then(|| {
+            let n = [normals[0][0], normals[0][1], normals[0][2]];
+            let len = dot(n, n).sqrt().max(1e-12);
+            n.map(|v| v / len)
+        });
+        let flat_sun = sun[0] == sun[1] && sun[0] == sun[2];
+        let fixed_light = flat_sun.then(|| self.light.with_direction(sun[0]));
+        let flat_shade = shade[0][0] == shade[1][0]
+            && shade[0][0] == shade[2][0]
+            && shade[0][1] == shade[1][1]
+            && shade[0][1] == shade[2][1];
+        if skin.is_none()
+            && let (Some(n), Some(light)) = (fixed_normal, fixed_light.as_ref())
+            && flat_shade
+        {
+            let [r, g, b] = light.surface(rgb, n, shade[0][1], shade[0][0]).map(|v| (v * f32::from(a)).round() as u8);
+            let color = [r, g, b, a].map(f64::from);
+            self::shade(self.size, self.depth, self.surface, points, [color; 3]);
+            return;
+        }
+        let [w_size, h_size] = self.size;
+        for_each_run(w_size, h_size, pv.map(|[x, y, _]| [x, y]), |y, x0, x1| {
+            let (dx, dy) = (x0 as f64 + 0.5 - pv[0][0], y as f64 + 0.5 - pv[0][1]);
+            let mut z = z0 + zx * dx + zy * dy;
+            let mut cur_w: [f64; 3] =
+                std::array::from_fn(|k| w_planes[k][0] + w_planes[k][1] * dx + w_planes[k][2] * dy);
+            let row = y * w_size + x0..y * w_size + x1;
+            for (d, px) in self.depth[row.clone()].iter_mut().zip(&mut self.surface[row]) {
+                let zf = z as f32;
+                if zf < *d {
+                    *d = zf;
+                    let inv_sum = 1. / (cur_w[0] + cur_w[1] + cur_w[2]);
+                    let w = cur_w.map(|v| v * inv_sum);
+                    let n = fixed_normal.unwrap_or_else(|| {
+                        let n = std::array::from_fn(|k| dot(w, normals.map(|v| v[k])));
+                        let length = dot(n, n).sqrt().max(1e-12);
+                        n.map(|v| v / length)
+                    });
+                    let light = fixed_light.unwrap_or_else(|| {
+                        self.light.with_direction(std::array::from_fn(|k| dot(w, sun.map(|v| v[k]))))
+                    });
+                    let [grad, ao] = if flat_shade {
+                        [shade[0][0], shade[0][1]]
+                    } else {
+                        [0, 1].map(|k| dot(w, shade.map(|v| v[k])))
+                    };
+                    if let Some((image, places)) = skin {
+                        let at = [0, 1].map(|k| dot(w, places.map(|v| v[k])) as f32);
+                        *px = textured(image, at, light.pattern(n, ao, grad), a);
+                    } else {
+                        let [r, g, b] = light.surface(rgb, n, ao, grad).map(|v| (v * f32::from(a)).round() as u8);
+                        *px = [r, g, b, a];
+                    }
+                }
+                z += zx;
+                for k in 0..3 {
+                    cur_w[k] += w_planes[k][1];
+                }
             }
-            let [r, g, b] = light.surface(rgb, n, ao, grad).map(|v| (v * f32::from(a)).round() as u8);
-            self.surface[i] = [r, g, b, a];
         });
     }
 }
