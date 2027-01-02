@@ -873,12 +873,16 @@ pub extern "C" fn renderer_render(r: u32, oldest: f64) -> u32 {
 pub extern "C" fn renderer_render_still(r: u32, oldest: f64, quality: u32) -> u32 {
     with_renderer(r, |renderer| {
         clear_out();
-        let format = match u8::try_from(quality) {
-            #[cfg(feature = "extra-encoders")]
-            Ok(quality @ ..=100) => RowFormat::Webp(quality),
-            _ => RowFormat::Png,
+        let lossy = u8::try_from(quality).ok().filter(|&quality| quality <= 100);
+        let still = match lossy {
+            // The encoder of this build refuses the pixels like those of a small picture.
+            Some(_) if cfg!(not(feature = "extra-encoders")) => {
+                renderer.render_output(oldest as u64).map(Still::Pixels)
+            }
+            Some(quality) => renderer.render_still(oldest as u64, RowFormat::Webp(quality)),
+            None => renderer.render_still(oldest as u64, RowFormat::Png),
         };
-        match renderer.render_still(oldest as u64, format) {
+        match still {
             Ok(Still::Encoded(file)) => {
                 set_out(
                     file.iter().flat_map(|p| [p.as_ptr() as u32, p.len() as u32]).flat_map(u32::to_le_bytes).collect(),
