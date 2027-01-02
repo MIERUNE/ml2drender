@@ -3,6 +3,7 @@ import {
   BaseMapRenderer, cacheTiles, cacheTtl, type InitOptions as CommonInitOptions, warnFailure,
 } from './api.ts';
 import { createBackend } from './create-backend.ts';
+import { CompiledStyle, type CompileStyleOptions } from './compiled-style.ts';
 import { createSession, type MapSession, type SnapshotOptions } from './session.ts';
 import { type CacheOptions, type SharedCache, WasmCache } from './shared-cache.ts';
 import { type GpuPainter, openPainter, type PainterOption } from './gpu-painter.ts';
@@ -10,6 +11,7 @@ import type { WasmBackend } from './wasm-backend.ts';
 import { packCodepoints, sharedWasm } from './wasm-bridge.ts';
 import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
 
+export { CompiledStyle, type CompileStyleOptions };
 export type { ProjectedBatch, ProjectedBatches } from './projected-batches.ts';
 export { FeatureSet } from './feature-set.ts';
 export { isIndexedCollection } from './snapshot.ts';
@@ -175,8 +177,8 @@ export class MapRenderer extends BaseMapRenderer {
     this.backend = backend;
   }
 
-  /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
-  static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
+  /** Snapshot a style object (or reuse a {@link CompiledStyle}) and load the renderer. Resource URLs are passed to `loadResource` as written. */
+  static async init(style: StyleSpecification | CompiledStyle, options: InitOptions = {}): Promise<MapRenderer> {
     return new MapRenderer(await createBackend(style, options));
   }
 }

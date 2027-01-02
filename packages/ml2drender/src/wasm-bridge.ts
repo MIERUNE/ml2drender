@@ -220,8 +220,22 @@ export const WOFF2_SIGNATURE = 0x774f4632; // wOF2
 // is-supported-script or a label bucket between two different font tables.
 export interface LocalStyle { json: string; glyphs: Uint8Array; key: symbol }
 
-export function isLocalStyle(style: string | Uint8Array | LocalStyle): style is LocalStyle {
+/** A caller-owned compiled style handle living in `wasm`, with prepared input for dedicated instances. */
+export interface CompiledStyleRef {
+  readonly wasm: WasmExports;
+  readonly handle: number;
+  readonly input: Uint8Array | LocalStyle;
+  readonly disposed: boolean;
+}
+
+export type StyleInput = string | Uint8Array | LocalStyle | CompiledStyleRef;
+
+export function isLocalStyle(style: StyleInput): style is LocalStyle {
   return typeof style !== 'string' && 'glyphs' in style;
+}
+
+export function isCompiledStyleRef(style: StyleInput): style is CompiledStyleRef {
+  return typeof style !== 'string' && 'handle' in style;
 }
 
 export function packGlyphs(glyphs: readonly LocalGlyph[]): Uint8Array {
