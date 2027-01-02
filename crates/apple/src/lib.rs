@@ -8,7 +8,9 @@
 //! `ml2d_last_error` returns. Panics are caught and reported as errors (an app must not abort on
 //! one bad tile); a renderer that reported one may be inconsistent and should be freed.
 
-use ml2d_render::{IsolatedRenderer, Projection, View, reproject::ProjectedView, reproject::TileMatrixSet};
+use ml2d_render::{
+    CompiledStyle, IsolatedRenderer, Projection, View, reproject::ProjectedView, reproject::TileMatrixSet,
+};
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -109,6 +111,31 @@ pub extern "C" fn ml2d_epsg_codes() -> Ml2dEpsgCodes {
     Ml2dEpsgCodes { ptr: codes.as_ptr(), len: codes.len() }
 }
 
+/// A parsed and compiled style (JSON text), immutable and safe to share across threads, or null on error.
+///
+/// # Safety
+/// `style`/`len` must describe readable memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_style_compile(style: *const u8, len: usize) -> *mut CompiledStyle {
+    let style = unsafe { text(style, len) };
+    match guard(|| CompiledStyle::compile_fixed(&style)) {
+        Ok(compiled) => Box::into_raw(Box::new(compiled)),
+        Err(e) => {
+            set_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `s` must be a live compiled style (or null); it is invalid afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_style_free(s: *mut CompiledStyle) {
+    if !s.is_null() {
+        drop(unsafe { Box::from_raw(s) });
+    }
+}
+
 /// A renderer of the style (JSON text), or null on error. Set a view before `needs`.
 ///
 /// # Safety
@@ -117,6 +144,21 @@ pub extern "C" fn ml2d_epsg_codes() -> Ml2dEpsgCodes {
 pub unsafe extern "C" fn ml2d_renderer_new(style: *const u8, len: usize) -> *mut IsolatedRenderer {
     let style = unsafe { text(style, len) };
     match guard(|| IsolatedRenderer::new_fixed(&style)) {
+        Ok(r) => Box::into_raw(Box::new(r)),
+        Err(e) => {
+            set_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// A renderer initialized from a shared compiled style, or null on error. The renderer may outlive `s`.
+///
+/// # Safety
+/// `s` must be a live compiled style; concurrent shared reads are safe.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_from_style(s: *const CompiledStyle) -> *mut IsolatedRenderer {
+    match guard(|| Ok(IsolatedRenderer::from_style(unsafe { &*s }))) {
         Ok(r) => Box::into_raw(Box::new(r)),
         Err(e) => {
             set_error(e);
@@ -545,6 +587,49 @@ mod tests {
         let px = unsafe { bytes(rgba.ptr, rgba.len) };
         assert_eq!(px.len(), 4 * 4 * 4);
         assert_eq!(&px[..4], &[0x10, 0x20, 0x30, 0xff]);
+        unsafe {
+            ml2d_bytes_free(rgba);
+            ml2d_renderer_free(r);
+        }
+    }
+
+    #[test]
+    fn compiled_style_c_abi_shares_across_threads_and_outlives_handle() {
+        let style = br##"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background","paint":{"background-color":"#224466"}}]}"##;
+        let compiled = unsafe { ml2d_style_compile(style.as_ptr(), style.len()) };
+        assert!(!compiled.is_null());
+
+        let addr = compiled as usize;
+        let expected: Vec<u8> = [0x22u8, 0x44, 0x66, 0xff].repeat(16);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let expected = &expected;
+                s.spawn(move || {
+                    let r = unsafe { ml2d_renderer_from_style(addr as *const CompiledStyle) };
+                    assert!(!r.is_null());
+                    unsafe { ml2d_renderer_set_view(r, 0.0, 0.0, 0.0, 0.0, 4, 4, 1.0, 0, false) };
+                    let needs = unsafe { ml2d_renderer_needs(r) };
+                    assert_eq!(needs.len, 0);
+                    unsafe { ml2d_bytes_free(needs) };
+                    let rgba = unsafe { ml2d_renderer_render(r, 0) };
+                    assert_eq!(unsafe { bytes(rgba.ptr, rgba.len) }, expected.as_slice());
+                    unsafe {
+                        ml2d_bytes_free(rgba);
+                        ml2d_renderer_free(r);
+                    }
+                });
+            }
+        });
+
+        // A renderer created from the compiled style remains valid after the style handle is freed.
+        let r = unsafe { ml2d_renderer_from_style(compiled) };
+        unsafe { ml2d_style_free(compiled) };
+        unsafe { ml2d_renderer_set_view(r, 0.0, 0.0, 0.0, 0.0, 4, 4, 1.0, 0, false) };
+        let needs = unsafe { ml2d_renderer_needs(r) };
+        assert_eq!(needs.len, 0);
+        unsafe { ml2d_bytes_free(needs) };
+        let rgba = unsafe { ml2d_renderer_render(r, 0) };
+        assert_eq!(unsafe { bytes(rgba.ptr, rgba.len) }, expected.as_slice());
         unsafe {
             ml2d_bytes_free(rgba);
             ml2d_renderer_free(r);

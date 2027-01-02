@@ -403,6 +403,41 @@ private func fitLngLat(_ box: LngLatBox) throws -> View {
     return cameraView(camera, box.pixelRatio, box.margin)
 }
 
+private func prepareCoreStyle(style: Data, sourceFilters: Data?) throws -> Data {
+    let json = try? JSONSerialization.jsonObject(with: style)
+    guard let object = json as? [String: Any], object["layers"] is [Any] else {
+        throw invalid("style must be a JSON object with a layers array")
+    }
+    if let sourceFilters {
+        guard (try? JSONSerialization.jsonObject(with: sourceFilters)) is [String: Any] else {
+            throw invalid("sourceFilters must be a JSON object")
+        }
+        // A member of the style that the core reads them from. The style has at least `layers`.
+        let end = style.lastIndex(of: UInt8(ascii: "}"))!
+        return style[..<end] + Data(#","ml2drender:source-filters":"#.utf8) + sourceFilters + Data("}".utf8)
+    }
+    return style
+}
+
+/// A MapLibre style parsed and compiled once for reuse across renderers and tasks.
+///
+/// Pass a ``CompiledStyle`` to ``MapRenderer/init(style:loadResource:cacheTTL:cacheTiles:onResourceError:lineBreaking:)``
+/// to skip recompiling the style across renderers and cache expirations while keeping each renderer's decoded tiles,
+/// sprites, and glyphs independent. Safe to share across tasks and threads.
+public final class CompiledStyle: Sendable {
+    /// The original style JSON given at compilation time, for ``ProjectedRenderer/toStyle(tiles:)``.
+    public let style: Data
+    let handle: StyleHandle
+
+    /// Throws ``Ml2drenderError/invalidArgument(_:)`` if `style` is not a JSON object with a `layers` array (or
+    /// `sourceFilters` is not a JSON object), and ``Ml2drenderError/renderFailed(_:)`` if compilation fails.
+    public init(style: Data, sourceFilters: Data? = nil) throws {
+        let prepared = try prepareCoreStyle(style: style, sourceFilters: sourceFilters)
+        self.handle = try StyleHandle(style: String(decoding: prepared, as: UTF8.self))
+        self.style = style
+    }
+}
+
 /// Render a MapLibre style (style JSON) as static 2D RGBA images.
 ///
 /// `loadResource(url)` returns the bytes of a resource, or nil for a missing one (HTTP 404); its errors propagate out
@@ -426,9 +461,14 @@ public actor MapRenderer {
     /// Receives a resource that could not be read. An error it throws fails the renders that wait for the resource.
     public typealias ResourceErrorHandler = @Sendable (ResourceFailure) throws -> Void
 
+    private enum StyleSource: Sendable {
+        case json(Data)
+        case compiled(StyleHandle)
+    }
+
     /// The style given to the renderer, for ``ProjectedRenderer/toStyle(tiles:)``.
     public nonisolated let style: Data
-    private let coreStyle: Data
+    private let styleSource: StyleSource
     private let load: Loader
     private let onResourceError: ResourceErrorHandler?
     private let ttl: TimeInterval
@@ -457,24 +497,31 @@ public actor MapRenderer {
         style: Data, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru,
         sourceFilters: Data? = nil, onResourceError: ResourceErrorHandler? = nil, lineBreaking: LineBreaking = .unicode
     ) throws {
-        let json = try? JSONSerialization.jsonObject(with: style)
-        guard let object = json as? [String: Any], object["layers"] is [Any] else {
-            throw invalid("style must be a JSON object with a layers array")
-        }
         guard cacheTTL == .infinity || (cacheTTL.isFinite && cacheTTL >= 0) else {
             throw invalid("cacheTTL must be a finite, non-negative number")
         }
-        if let sourceFilters {
-            guard (try? JSONSerialization.jsonObject(with: sourceFilters)) is [String: Any] else {
-                throw invalid("sourceFilters must be a JSON object")
-            }
-            // A member of the style that the core reads them from. The style has at least `layers`.
-            let end = style.lastIndex(of: UInt8(ascii: "}"))!
-            coreStyle = style[..<end] + Data(#","ml2drender:source-filters":"#.utf8) + sourceFilters + Data("}".utf8)
-        } else {
-            coreStyle = style
-        }
+        let prepared = try prepareCoreStyle(style: style, sourceFilters: sourceFilters)
         self.style = style
+        self.styleSource = .json(prepared)
+        self.load = loadResource ?? defaultLoad
+        self.onResourceError = onResourceError
+        self.ttl = cacheTTL
+        self.tiles = cacheTiles
+        self.lineBreaking = lineBreaking
+    }
+
+    /// Create a renderer sharing a precompiled ``CompiledStyle`` without recompiling it.
+    ///
+    /// Pass `sourceFilters` to ``CompiledStyle/init(style:sourceFilters:)`` when compiling the style.
+    public init(
+        style: CompiledStyle, loadResource: Loader? = nil, cacheTTL: TimeInterval = 300, cacheTiles: TileRetention = .lru,
+        onResourceError: ResourceErrorHandler? = nil, lineBreaking: LineBreaking = .unicode
+    ) throws {
+        guard cacheTTL == .infinity || (cacheTTL.isFinite && cacheTTL >= 0) else {
+            throw invalid("cacheTTL must be a finite, non-negative number")
+        }
+        self.style = style.style
+        self.styleSource = .compiled(style.handle)
         self.load = loadResource ?? defaultLoad
         self.onResourceError = onResourceError
         self.ttl = cacheTTL
@@ -654,7 +701,13 @@ public actor MapRenderer {
         if let current {
             slot = current
         } else {
-            let core = try Core(style: String(decoding: coreStyle, as: UTF8.self))
+            let core: Core
+            switch styleSource {
+            case .json(let data):
+                core = try Core(style: String(decoding: data, as: UTF8.self))
+            case .compiled(let handle):
+                core = try Core(compiled: handle)
+            }
             // A core that discards buckets after each render drops them as soon as they are drawn.
             if ttl == 0 || tiles != .lru { core.setKeepBuckets(false) }
             if lineBreaking == .glJs { core.setGlJsLineBreaks(true) }

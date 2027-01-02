@@ -799,6 +799,66 @@ final class RenderTests: XCTestCase {
         XCTAssertNil(layers[2]["ref"])
         XCTAssertEqual((layers[2]["paint"] as? [String: String])?["circle-color"], "#00f")
     }
+
+    func testCompiledStyleSharedAcrossRenderers() async throws {
+        var filtered = styleObject
+        filtered["sources"] = [
+            "points": [
+                "type": "geojson",
+                "data": [
+                    "type": "Feature",
+                    "properties": ["start": 1900],
+                    "geometry": ["type": "Point", "coordinates": [140.0, 37.0]],
+                ] as [String: Any],
+            ] as [String: Any]
+        ]
+        let styleData = json(filtered)
+        let sourceFilters = Data(#"{"points":["<=",["get","start"],["global-state","year"]]}"#.utf8)
+        let view = View(center: LngLat(140, 37), zoom: 3, width: 32, height: 32)
+        let year1900 = Data(#"{"year":1900}"#.utf8)
+        let year1899 = Data(#"{"year":1899}"#.utf8)
+
+        let baseline = try MapRenderer(style: styleData, sourceFilters: sourceFilters)
+        let expected1900 = try await baseline.renderView(view, globalState: year1900).data
+        let expected1899 = try await baseline.renderView(view, globalState: year1899).data
+        XCTAssertNotEqual(expected1900, expected1899)
+
+        XCTAssertThrowsError(try CompiledStyle(style: json(["version": 8]))) { XCTAssert(invalidArgument($0)) }
+        XCTAssertThrowsError(try CompiledStyle(style: styleData, sourceFilters: json([]))) { XCTAssert(invalidArgument($0)) }
+        XCTAssertThrowsError(try CompiledStyle(style: styleData, sourceFilters: json(["points": ["unknown"]]))) {
+            XCTAssert(renderFailed($0))
+        }
+
+        let compiled = try CompiledStyle(style: styleData, sourceFilters: sourceFilters)
+        let results = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            let states = [year1900, year1899, year1900, year1899]
+            for (index, state) in states.enumerated() {
+                group.addTask {
+                    let renderer = try MapRenderer(style: compiled, cacheTTL: 0)
+                    let img = try await renderer.renderView(view, globalState: state)
+                    return (index, img.data)
+                }
+            }
+            var out = Array(repeating: Data(), count: states.count)
+            for try await (index, data) in group { out[index] = data }
+            return out
+        }
+        XCTAssertEqual(results[0], expected1900)
+        XCTAssertEqual(results[1], expected1899)
+        XCTAssertEqual(results[2], expected1900)
+        XCTAssertEqual(results[3], expected1899)
+
+        let datum: [String: Any] = [
+            "type": "GeodeticReferenceFrame", "name": "WGS 84",
+            "ellipsoid": ["name": "WGS 84", "semi_major_axis": 6_378_137, "inverse_flattening": 298.257223563],
+        ]
+        let longlat = json(["type": "GeographicCRS", "name": "WGS 84", "datum": datum])
+        let outData = try MapRenderer(style: compiled).projected(Crs(projjson: longlat, name: "longlat")).toStyle {
+            "https://example.com/\($0)/{z}/{x}/{y}.pbf"
+        }
+        let out = try JSONSerialization.jsonObject(with: outData) as! [String: Any]
+        XCTAssertNil(out["ml2drender:source-filters"])
+    }
 }
 
 struct Rejected: Error { let kind: ResourceFailure.Kind }
