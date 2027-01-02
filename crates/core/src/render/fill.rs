@@ -8,13 +8,13 @@ use super::{
 };
 
 mod build;
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod building_paint;
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod buildings;
 mod cap;
 mod cpu;
-#[cfg(all(test, feature = "cpu-extrusion"))]
+#[cfg(all(test, any(feature = "cpu-extrusion", feature = "gpu-prototype")))]
 pub(super) use buildings::ROOF_HEIGHTS;
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
@@ -30,8 +30,10 @@ mod tests;
 mod tile;
 
 use crate::hash::HashMap;
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
+pub(super) use buildings::RoofShape;
 #[cfg(feature = "cpu-extrusion")]
-pub(super) use buildings::{Building, Buildings, Footprint, RoofShape, clip_wall, on_boundary};
+pub(super) use buildings::{Building, Buildings, Footprint, clip_wall, on_boundary};
 pub(crate) use cpu::draw;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use extrusion::{

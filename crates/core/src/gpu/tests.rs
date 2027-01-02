@@ -4173,7 +4173,11 @@ fn software_globe_buildings_follow_zoom_and_visibility() {
             r.set_view(View { width: 256, height: 256, zoom, bearing: 31., ..view() });
             let visible = !hidden && zoom >= min;
             let label = (projection, min, hidden, zoom);
-            assert_eq!(r.set_gpu_pitch(45.), !visible || (projection == "globe" && zoom >= 12.), "{label:?}");
+            assert_eq!(
+                r.set_gpu_pitch(45.),
+                !visible || (cfg!(feature = "cpu-extrusion") && projection == "globe" && zoom >= 12.),
+                "{label:?}"
+            );
             let pixels = r.render_at_pitch(45.).unwrap();
             let center = (128 * 256 + 128) * 4;
             let pixel = &pixels[center..center + 4];
@@ -4237,7 +4241,7 @@ fn software_projected_buildings_use_the_output_extent() {
     crs.bearing = 19.;
     r.set_projected_view(&crs).unwrap();
     r.enable_feature_queries();
-    assert!(r.set_gpu_pitch(0.));
+    assert_eq!(r.set_gpu_pitch(0.), cfg!(feature = "cpu-extrusion"));
     assert!(!r.set_gpu_pitch(40.));
     for terrain in [false, true] {
         if terrain {
@@ -4272,9 +4276,11 @@ fn software_perspective_uses_shared_patterned_buildings_and_restores_pitch() {
     assert_ne!(hits, "[]");
     assert_eq!(r.screen_camera().unwrap().pitch, 20.);
     assert!(r.render().unwrap() == original);
-    assert!(r.set_pitch(55.));
-    assert!(r.render().unwrap() == pixels);
-    assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), hits);
+    if cfg!(feature = "cpu-extrusion") {
+        assert!(r.set_pitch(55.));
+        assert!(r.render().unwrap() == pixels);
+        assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), hits);
+    }
     // Prepare the same tile cover that render_at_pitch will draw.
     r.set_pitch(0.);
     r.prepare_perspective_at_pitch(55.).unwrap();

@@ -36,8 +36,8 @@ use pattern::Pattern;
 use shadow::{Casters, Column, ShadowColumns, ShadowSweep, smooth_shadows_depth_aware};
 use shape::{Raised, RoofFace, RoofFrame, Slopes, append_faces, eval_pitched_roof};
 
+use super::roof::RadialFootprint;
 pub(crate) use field::Kept;
-pub(super) use shape::RadialFootprint;
 
 const EARTH_CIRCUMFERENCE_M: f64 = 40_075_016.685_578_49;
 const MAX_PAD_PX: usize = 256;
