@@ -113,7 +113,7 @@ Each candidate should fail in a way that tells us something.
 
 One batch of fills and lines drew on the WebGPU path in a projected CRS, with edits and picking. The [results](../measurements/untiled-batches.md) answer some of the questions above.
 
-- **A batch needs no tile.** The frame format and the executor did not change. Connecting WebGPU to `MapSession` does not have to wait, as long as the tile key stays out of the public API.
+- **A batch needs no tile.** The frame format and the executor did not change. Connecting WebGPU to `MapSession` does not have to wait, as long as the tile key stays out of the public API. No public type of a session exposes one. The `key` of a queried feature is built from its tile, so it is documented as opaque.
 - **Keep data, mesh and placement apart.** A camera move then changes only the placement, and a pan uploads no vertices.
 - **Edits are cheap, and already were in Web Mercator.** Moving one of 100,000 polygons sent 740 bytes against 680 through tiles. In a projected view the tiled path sent 88 MB.
 

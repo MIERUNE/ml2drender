@@ -35,7 +35,9 @@ export interface SourceQueryOptions {
 }
 
 export interface RenderedFeature {
-  /** Occurrence in a source tile and style layer. Never use this as a feature-state ID. */
+  /** Opaque string, unique within one result. One feature can appear once per style layer and piece.
+   * Use it only to tell the features of one result apart. Its contents are private, and it can change with the view
+   * or the data. Never use it as a feature-state ID. */
   key: string;
   /** Omitted for the base style. Layer and source IDs are local to this scope. */
   scope?: string;
@@ -57,7 +59,9 @@ export interface FeatureQueryResult {
 }
 
 export interface SourceFeature {
-  /** Occurrence in a loaded source tile. Never use this as a feature-state ID. */
+  /** Opaque string, unique within one result. One feature can appear once per piece.
+   * Use it only to tell the features of one result apart. Its contents are private, and it can change with the view
+   * or the data. Never use it as a feature-state ID. */
   key: string;
   /** Omitted for the base style. Source ID is local to this scope. */
   scope?: string;

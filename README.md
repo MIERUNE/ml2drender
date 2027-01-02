@@ -914,8 +914,9 @@ const result = session.presented.getSnapshot()?.queryRenderedFeatures([[10, 20],
 ```
 
 Results contain `revision`, `sequence` and `features` in topmost-first order. Each hit
-has a `key` for its occurrence in the result. Repeated world copies collapse, while
-different layers and tile fragments remain distinct. For selection use the optional
+has an opaque `key` that is unique within the result. Do not parse or store it, since it can
+change with the view or the data. Repeated world copies collapse, while different layers and
+tile fragments remain distinct. For selection use the optional
 `scope`, local `source`, optional `sourceLayer` and `id` together. Anonymous hits have
 no `id`. Query filters can use properties, IDs, geometry and tile zoom. MVT filters
 use the wire ID and the result uses the promoted ID when configured.
