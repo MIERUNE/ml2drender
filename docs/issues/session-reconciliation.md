@@ -1,10 +1,12 @@
 ---
 type: Issue
 title: Session reconciliation and source identity
-status: draft
+status: deprecated
 ---
 
 # Session reconciliation and source identity
+
+This issue is closed. Its incremental reconciliation design, source identity rules and sparse GeoJSON patch behavior were adopted in [ADR 0004](../decisions/0004-reactivity.md) and are documented in [What a map session guarantees](../map-sessions.md) and the [interactive map roadmap](interactive-map-roadmap.md). Unsupported edits fall back to complete replacement.
 
 How can a session apply an edited declaration without a full replacement, and still match one? The December 2026 prototype below retains feature state by feature ID when the source options are unchanged. [ADR 0004](../decisions/0004-reactivity.md) adopted this and leaves stable IDs to the application.
 

@@ -1067,3 +1067,112 @@ fn packed_path_restores_nonzero_feature_ranges() {
         }
     }
 }
+
+#[test]
+fn edited_raw_lines_match_fresh_render_in_plain_and_packed_forms() {
+    use crate::projection::test_crs::{WGS84, projected};
+    use crate::reproject::ProjectedView;
+    use crate::{Renderer, View};
+
+    let laea = projected(
+        "Lambert Azimuthal Equal Area",
+        WGS84,
+        &[("Latitude of natural origin", 52.), ("Longitude of natural origin", 10.)],
+    );
+    let projected_view = ProjectedView::fit(&laea, [-10_000., -10_000., 10_000., 10_000.], 128, 1., 0);
+    let mercator_view = View {
+        center: [10., 52.],
+        zoom: 9.,
+        bearing: 0.,
+        width: 128,
+        height: 128,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+
+    // Build a line with `n` vertices spanning the viewport; `n >= 40` exercises packed `RawLines`
+    // in projected views (with a few out-of-tile vertices to exercise exceptional coordinates),
+    // while `n == 3` stays plain.
+    let make_line = |id: u64, lat: f64, n: usize, extra_outside: bool| {
+        let mut coords: Vec<[f64; 2]> = (0..n)
+            .map(|i| {
+                let t = i as f64 / (n - 1) as f64;
+                let lng = 9.85 + 0.3 * t;
+                let wobble = if i % 2 == 0 { 0.001 } else { -0.001 };
+                [lng, lat + wobble]
+            })
+            .collect();
+        if extra_outside {
+            coords.push([12.5, lat]);
+        }
+        serde_json::json!({
+            "type": "Feature",
+            "id": id,
+            "properties": { "name": format!("road-{id}") },
+            "geometry": { "type": "LineString", "coordinates": coords }
+        })
+    };
+
+    let make_style = |features: &[serde_json::Value]| {
+        serde_json::json!({
+            "version": 8,
+            "sources": {
+                "s": {
+                    "type": "geojson",
+                    "tolerance": 0,
+                    "data": { "type": "FeatureCollection", "features": features }
+                }
+            },
+            "layers": [{
+                "id": "roads",
+                "type": "line",
+                "source": "s",
+                "paint": { "line-color": "#d33", "line-width": 2.0 }
+            }]
+        })
+        .to_string()
+    };
+
+    for (label, use_projected, n_vertices, extra_outside) in [
+        ("mercator-plain", false, 3, false),
+        ("mercator-dense", false, 48, true),
+        ("projected-plain", true, 3, false),
+        ("projected-packed", true, 48, true),
+    ] {
+        let initial = vec![make_line(1, 52.02, n_vertices, extra_outside), make_line(2, 51.98, n_vertices, false)];
+        let edited_feature = make_line(1, 52.0, n_vertices, extra_outside);
+        let final_features = vec![edited_feature.clone(), initial[1].clone()];
+
+        let mut edited = Renderer::new(&make_style(&initial), mercator_view).unwrap();
+        let mut fresh = Renderer::new(&make_style(&final_features), mercator_view).unwrap();
+        if use_projected {
+            edited.set_projected_view(&projected_view).unwrap();
+            fresh.set_projected_view(&projected_view).unwrap();
+        }
+        edited.enable_feature_queries();
+        fresh.enable_feature_queries();
+
+        // Warm the tile and line bucket cache before editing.
+        let before = edited.render().unwrap();
+        assert!(before.iter().any(|&v| v != 0), "{label}: initial draw was empty");
+        let _ = edited.take_feature_index();
+
+        edited.update_geojson("s", &[edited_feature], &[]).unwrap();
+        let actual_rgba = edited.render().unwrap();
+        let expected_rgba = fresh.render().unwrap();
+        assert_eq!(actual_rgba, expected_rgba, "{label}: edited pixels differ from fresh render");
+        assert_ne!(actual_rgba, before, "{label}: edit did not change pixels");
+
+        let actual_index = edited.take_feature_index().unwrap();
+        let expected_index = fresh.take_feature_index().unwrap();
+        for bounds in [[0., 0., 128., 128.], [56., 56., 72., 72.], [56., 20., 72., 36.], [56., 92., 72., 108.]] {
+            let q = serde_json::json!({ "bounds": bounds }).to_string();
+            assert_eq!(
+                actual_index.query_json(&q).unwrap(),
+                expected_index.query_json(&q).unwrap(),
+                "{label}: query mismatch for {q}"
+            );
+        }
+    }
+}

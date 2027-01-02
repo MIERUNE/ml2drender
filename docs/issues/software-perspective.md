@@ -1,10 +1,12 @@
 ---
 type: Issue
 title: Experimental software perspective
-status: draft
+status: deprecated
 ---
 
 # Experimental software perspective
+
+This issue is closed. Software perspective support for terrain, elevated lines, building patterns, distant terrain coverage and depth handling landed through [#896](https://github.com/MIERUNE/ml2drender/pull/896), [#905](https://github.com/MIERUNE/ml2drender/pull/905), [#908](https://github.com/MIERUNE/ml2drender/pull/908), [#910](https://github.com/MIERUNE/ml2drender/pull/910), [#911](https://github.com/MIERUNE/ml2drender/pull/911) and [#916](https://github.com/MIERUNE/ml2drender/pull/916). The remaining question on extra ground imagery for steep terrain is carried in [ADR 0009](../decisions/0009-pitched-views.md#open-questions).
 
 For ordinary Mercator and globe views, call `Renderer::set_pitch(degrees)` before `needs()` and draw with `render()`. This path projects geometry directly. It accepts 0 through 85 degrees and keeps tiles level. Mercator buildings require the `cpu-extrusion` feature. See [camera measurements](../measurements/tilted-camera.md).
 

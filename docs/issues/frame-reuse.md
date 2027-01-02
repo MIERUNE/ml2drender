@@ -1,10 +1,12 @@
 ---
 type: Issue
 title: One decision for reusing pixels between frames
-status: draft
+status: deprecated
 ---
 
 # One decision for reusing pixels between frames
+
+This issue is closed. Planning, pixel ownership, policy flags (`RetainedPolicy`) and shared layer dispatch are consolidated in [frame_cache.rs](../../crates/core/src/frame_cache.rs) and [layer_draw.rs](../../crates/core/src/layer_draw.rs). `kept.pan` (which can hold a resting drag background alongside a settled frame) and `kept.retained` remain separate slots intentionally.
 
 The renderer chooses a source of pixels before allocating a frame. The same module, [frame_cache.rs](../../crates/core/src/frame_cache.rs), now owns the four kinds of reusable pixels and handles changes that invalidate them. Full draws and clipped repaints share the [layer dispatch](../../crates/core/src/layer_draw.rs).
 

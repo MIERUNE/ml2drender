@@ -1,10 +1,12 @@
 ---
 type: Issue
 title: Background reuse during hover
-status: draft
+status: deprecated
 ---
 
 # Background reuse during hover
+
+This issue is closed without adding a separate hover background cache. Fixed-camera feature-state changes already use [partial redraws](spatial-invalidation.md) with picking enabled or disabled, so adding a dedicated background snapshot solely for hovers that restyle labels is not worth the extra cache complexity.
 
 This experiment concerns [sparse selection updates](../map-sessions.md#selections). It can proceed independently of [ADR 0004](../decisions/0004-reactivity.md).
 
