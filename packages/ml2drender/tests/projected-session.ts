@@ -93,6 +93,13 @@ async function checkMinzoom(session: MapSession | WorkerMapSession, init: Init) 
         const frame = (await session.render())!;
         assert.equal(tile.data[3], alpha, `tile ${x} at ${scale}`);
         assert.deepEqual(frame.image.data, tile.data, `session over tile ${x} at ${scale}`);
+        assert.ok(session.presentFrame(frame, () => {}));
+        const map = session.presented.getSnapshot()!;
+        const unit = extent / (512 * 2 ** 14);
+        close(map.screenToCrs([257, 254]), [east + unit, north + 2 * unit]);
+        close(map.crsToScreen([east + unit, north + 2 * unit]), [257, 254]);
+        const corner = [east + 0.001, north - 0.002] as const;
+        close(map.screenToCrs(map.crsToScreen(corner)!), [...corner]);
       }
     }
   } finally {
@@ -117,6 +124,11 @@ export async function checkProjectedSession(
     const first = session.presented.getSnapshot()!;
     const point = first.project(marker)!;
     close(first.unproject(point), marker);
+    // The geographic grid makes CRS units degrees. Check bearing, margin and fractional density.
+    close(first.crsToScreen(marker), point);
+    close(first.screenToCrs(point), marker);
+    assert.equal(first.crsToScreen([NaN, 0]), null);
+    assert.equal(first.screenToCrs([0, Infinity]), null);
     close(first.project(view.center), [126.5, 90.5]);
     const x = Math.floor(point[0] * frame.width / view.width);
     const y = Math.floor(point[1] * frame.height / view.height);
@@ -129,9 +141,11 @@ export async function checkProjectedSession(
     const second = (await session.render(undefined, { maxPixelRatio: 1, panOrigin: view }))!;
     assert.deepEqual(second.image.data, (await renderer.projected(crs).renderView({ ...moved, pixelRatio: 1 })).data);
     close(first.project(marker), point);
+    close(session.presented.getSnapshot()!.screenToCrs(point), marker);
     assert.ok(session.presentFrame(second, () => {}));
     const map = session.presented.getSnapshot()!;
     close(map.project(marker), [126.5, 90.5]);
+    close(map.screenToCrs([126.5, 90.5]), marker);
     close(map.project([12, 50.5]), [126.5 + 512 * 2 ** moved.zoom / 360, 90.5]);
     assert.deepEqual((await map.queryRenderedFeatures([126.5, 90.5])).features.map(f => f.id), [17]);
 
@@ -164,6 +178,13 @@ export async function checkProjectedSession(
     assert.equal(globe.unproject([1e9, 1e9]), null);
     const projected = globe.project(marker)!;
     close(globe.unproject(projected), marker);
+    const xy = renderer.projected(ortho).project(marker)!;
+    close(globe.screenToCrs(projected), xy);
+    close(globe.crsToScreen(xy), projected);
+    // The output plane continues beyond the orthographic disk, where no inverse exists.
+    const outside = globe.crsToScreen([8_000_000, 0])!;
+    assert.equal(globe.unproject(outside), null);
+    close(globe.screenToCrs(outside), [8_000_000, 0]);
     assert.deepEqual((await globe.queryRenderedFeatures(projected)).features.map(f => f.id), [17]);
 
     // Move the feature to the displayed center. Queries follow presentation, not submission.
@@ -182,7 +203,11 @@ export async function checkProjectedSession(
     assert.deepEqual(flat.image.data, (await renderer.renderView(view)).data);
     assert.ok(session.presentFrame(flat, () => {}));
     assert.notDeepEqual(session.presented.getSnapshot()!.project(marker), point);
+    assert.equal(session.presented.getSnapshot()!.crsToScreen(marker), null);
+    assert.equal(session.presented.getSnapshot()!.screenToCrs(point), null);
     close(first.project(marker), point);
+    close(first.crsToScreen(marker), point);
+    close(first.screenToCrs(point), marker);
 
     await checkOffsetLine(session, init);
     await checkMinzoom(session, init);
