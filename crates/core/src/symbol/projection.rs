@@ -89,6 +89,9 @@ impl<'a> LineProjector<'a> {
 
     /// Tile units → label plane (CSS px, or flat tile-scaled CSS px when `pitch_with_map_globe`).
     pub fn project(&self, p: P) -> P {
+        if self.bucket.screen_points {
+            return p;
+        }
         let (x, y) = (p[0] + self.translation[0], p[1] + self.translation[1]);
         if self.pitch_with_map_globe {
             return [x / self.to_tile, y / self.to_tile];
@@ -642,6 +645,7 @@ mod tests {
         SymbolBucket {
             id: 0,
             glyph_layer: None,
+            screen_points: false,
             tile,
             features: vec![],
             instances: vec![],
@@ -750,6 +754,7 @@ mod tests {
         SymbolBucket {
             id: 0,
             glyph_layer: None,
+            screen_points: false,
             tile: RenderTile { overscaled_z: 0, wrap: 0, canonical: TileId { z: 0, x: 0, y: 0 } },
             features: Vec::new(),
             instances: Vec::new(),

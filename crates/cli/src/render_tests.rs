@@ -66,6 +66,8 @@ struct Suite {
     assets: PathBuf,
     reports: PathBuf,
     reuse: Option<Mutex<BTreeMap<String, Value>>>,
+    /// Draw the last picture in bands of so many rows, like a large still.
+    band_rows: Option<usize>,
     #[cfg(feature = "gpu")]
     gpu: Option<gpu::Gpu>,
 }
@@ -334,6 +336,7 @@ pub fn run(root: &Path, filter: Option<&str>) {
         assets: root.join("fixtures/render/assets"),
         metal: metal::Metal::load(metal_dir, root, &reports, filter),
         reports,
+        band_rows: std::env::var("ML2D_BAND_ROWS").ok().map(|rows| rows.parse().expect("a number of rows")),
         #[cfg(feature = "gpu")]
         gpu,
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
@@ -848,6 +851,14 @@ fn render(
             borders.draw(&mut rgba, &suite.assets);
             rgba
         }),
+        None if let Some(rows) = suite.band_rows => {
+            let mut rgba = Vec::new();
+            let mut push = |px: &[[u8; 4]]| {
+                rgba.extend_from_slice(px.as_flattened());
+                true
+            };
+            if r.render_bands(0, rows, &mut push)? { Ok(rgba) } else { r.render() }
+        }
         None => r.render(),
     };
     let Some(reuse) = &suite.reuse else {
@@ -1468,6 +1479,7 @@ mod tests {
             #[cfg(feature = "gpu")]
             gpu: None,
             reuse: None,
+            band_rows: None,
         }
     }
 

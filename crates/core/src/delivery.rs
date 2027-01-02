@@ -420,6 +420,12 @@ impl Renderer {
             }
             seen_groups[group] = true;
             let mut scan = symbol::layout::GlyphScan::new(layer, &ctx);
+            if let Some(batch) = src.batch() {
+                let key = crate::batch::Batch::label_key(ctx.transform.zoom);
+                let labels = scan.batch(batch, &key, &mut plan.dependencies);
+                plan.labels.insert((index, key), labels);
+                continue;
+            }
             for (rt, tl, buckets) in &frame.get(self, name, src).layers {
                 let rt = *rt;
                 let Some(l) = self.source_layer(src, layer, tl.as_ref()) else { continue };

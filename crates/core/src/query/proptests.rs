@@ -13,7 +13,7 @@ use std::ops::RangeInclusive;
 
 const SIZE: u32 = 256;
 
-fn geometry() -> impl Strategy<Value = J> {
+pub(crate) fn geometry() -> impl Strategy<Value = J> {
     let position = || (-190.0f64..190.0, -80.0f64..80.0).prop_map(|(x, y)| json!([x, y]));
     let line = || prop::collection::vec(position(), 2..6);
     prop_oneof![
@@ -35,7 +35,7 @@ fn geometry() -> impl Strategy<Value = J> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Space {
+pub(crate) enum Space {
     Mercator,
     Globe,
     Identity,
@@ -43,7 +43,7 @@ enum Space {
     EqualEarth,
 }
 
-fn spaces() -> impl Strategy<Value = Space> {
+pub(crate) fn spaces() -> impl Strategy<Value = Space> {
     use Space::*;
     prop::sample::select(vec![Mercator, Globe, Identity, Geographic, EqualEarth])
 }
@@ -80,7 +80,7 @@ fn draw(geometries: &[J], space: Space, view: View, tilt: [f64; 2], layers: J) -
     (pixels, *r.take_feature_index().unwrap())
 }
 
-fn views() -> impl Strategy<Value = View> {
+pub(crate) fn views() -> impl Strategy<Value = View> {
     // A host that pans on and on passes longitudes of other worlds.
     let world = prop_oneof![6 => Just(0.0), 1 => Just(-360.0), 1 => Just(360.0)];
     let center = (-180.0f64..180.0, world).prop_map(|(lng, world)| lng + world);

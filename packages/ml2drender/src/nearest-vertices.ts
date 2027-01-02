@@ -25,9 +25,9 @@ export interface VertexQueryOptions {
 export interface VertexCandidate {
   source: string;
   id: Id;
-  /** The line or ring that holds the vertex, counted from 0 through all parts of the feature. */
+  /** The point, line or ring that holds the vertex, counted from 0 through all parts of the feature. */
   path: number;
-  /** Position in the path, from 0. The closing position of a ring is not listed. */
+  /** Position in the path, from 0. Always 0 for a point. The closing position of a ring is not listed. */
   vertex: number;
   /** The coordinates as submitted, east and north in CRS units. */
   xy: [east: number, north: number];
@@ -37,6 +37,8 @@ export interface VertexCandidate {
 
 function pathsOf({ type, coordinates }: { type: string; coordinates?: unknown }): readonly Path[] {
   switch (type) {
+    case 'Point': return [[coordinates as Position]];
+    case 'MultiPoint': return (coordinates as Position[]).map(position => [position]);
     case 'LineString': return [coordinates as Path];
     case 'MultiLineString': case 'Polygon': return coordinates as Path[];
     case 'MultiPolygon': return (coordinates as Path[][]).flat();

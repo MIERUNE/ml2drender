@@ -39,9 +39,13 @@ pub(super) fn draw_globe_mesh_tiled<'a>(
 
     // Track the written span of each row, including halo rows used by mip selection.
     let mut spans = [(inner_w, 0usize); BAND + 2];
+    let rows = dst.inner_rows(margin, inner_h);
     for (b_idx, bin) in band_bins.iter().enumerate() {
         let band_y0 = b_idx * BAND;
         let band_y1 = (band_y0 + BAND).min(inner_h);
+        if band_y1 <= rows.start || band_y0 >= rows.end {
+            continue;
+        }
         let buf_y0 = band_y0.saturating_sub(1);
         let buf_y1 = (band_y1 + 1).min(inner_h);
         // Clear only previously written pixels. Holes between spans must stay NaN.
@@ -54,7 +58,7 @@ pub(super) fn draw_globe_mesh_tiled<'a>(
         }
         rasterize_globe_band(&verts, grid_n, bin, inner_w, buf_y0..buf_y1, &mut band, &mut spans);
 
-        for row in band_y0..band_y1 {
+        for row in band_y0.max(rows.start)..band_y1.min(rows.end) {
             let local = row - buf_y0;
             let (lo, hi) = spans[local];
             if lo >= hi {

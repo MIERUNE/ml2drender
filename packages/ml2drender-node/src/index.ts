@@ -97,8 +97,17 @@ interface NativeRenderer {
   dispose(): void;
 }
 
+interface NativeCompiledStyle {
+  dispose(): void;
+}
+
 interface Binding extends CameraMath {
-  Renderer: new (style: string, fixed?: boolean) => NativeRenderer;
+  CompiledStyle: new (style: string, fixed?: boolean) => NativeCompiledStyle;
+  compileStyle(style: string, fixed?: boolean): Promise<NativeCompiledStyle>;
+  Renderer: {
+    new (style: string, fixed?: boolean): NativeRenderer;
+    fromStyle(style: NativeCompiledStyle): NativeRenderer;
+  };
   validateOverlay(style: string): void;
   validateStyle(style: string): void;
   /** Box (4 numbers), height over width, CRS units per CSS pixel at zoom 0. */
@@ -169,7 +178,7 @@ class NativeBackend implements Backend {
   readonly fitSize = binding.fitSize;
   readonly cameraBbox = binding.cameraBbox;
 
-  #style: string;
+  #style: string | NativeCompiledStyle;
   #images?: ImageSet;
   snapshot: StyleSnapshot;
   #disposed = false;
@@ -186,7 +195,7 @@ class NativeBackend implements Backend {
   #core: Core | undefined;
   #ticket = 0;
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, glJsBreaks: boolean, fixed: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
+  constructor(style: string | NativeCompiledStyle, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, glJsBreaks: boolean, fixed: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
@@ -487,8 +496,10 @@ class NativeBackend implements Backend {
     }
   }
 
-  #createNative(style: string): NativeRenderer {
-    const native = new binding.Renderer(style, this.#fixed);
+  #createNative(style: string | NativeCompiledStyle): NativeRenderer {
+    const native = typeof style === 'string'
+      ? new binding.Renderer(style, this.#fixed)
+      : binding.Renderer.fromStyle(style);
     if (this.#queryable) native.enableFeatureQueries();
     if (this.#glJsBreaks) native.setGlJsLineBreaks(true);
     if (this.#ttlMs === 0 || this.#tiles !== 'lru') {
@@ -547,6 +558,54 @@ class NativeBackend implements Backend {
   }
 }
 
+/** Options for {@link CompiledStyle.compile}. */
+export interface CompileStyleOptions {
+  /** Filters of vector and GeoJSON sources by source ID, baked into the compiled style. */
+  sourceFilters?: InitOptions['sourceFilters'];
+}
+
+interface CompiledStyleState {
+  readonly native: NativeCompiledStyle;
+  readonly snapshot: StyleSnapshot;
+  readonly sourceFilters?: string;
+  disposed: boolean;
+}
+
+const compiledStates = new WeakMap<CompiledStyle, CompiledStyleState>();
+
+/**
+ * A MapLibre style parsed and compiled once on libuv's thread pool for reuse across {@link MapRenderer} instances.
+ *
+ * Pass a `CompiledStyle` to `MapRenderer.init(compiled, options)` to skip recompiling the style across renderers,
+ * concurrent draws, and cache expirations while keeping each renderer's decoded tiles, sprites, and glyphs
+ * independent. Call `dispose()` (or use `using`) once no more renderers need to open new cores from this style;
+ * live cores already created from it keep their own references.
+ */
+export class CompiledStyle {
+  private constructor(state: CompiledStyleState) {
+    compiledStates.set(this, state);
+  }
+
+  /** Parse and compile a style on libuv's thread pool for reuse across renderers. */
+  static async compile(style: StyleSpecification, options: CompileStyleOptions = {}): Promise<CompiledStyle> {
+    const filters = sourceFiltersJson(options);
+    const [prepared, snapshot] = prepareStyle(style, filters);
+    const native = await binding.compileStyle(prepared, true);
+    return new CompiledStyle({ native, snapshot, sourceFilters: filters, disposed: false });
+  }
+
+  /** Release the compiled style handle immediately instead of waiting for garbage collection. Safe to repeat. */
+  dispose(): void {
+    const state = compiledStates.get(this);
+    if (!state || state.disposed) return;
+    state.disposed = true;
+    state.native.dispose();
+  }
+
+  /** Equivalent to `dispose()` at the end of a `using` scope. */
+  [Symbol.dispose](): void { this.dispose(); }
+}
+
 /**
  * Render a MapLibre Style as a static 2D RGBA image.
  *
@@ -558,16 +617,25 @@ class NativeBackend implements Backend {
  * ```
  */
 export class MapRenderer extends BaseMapRenderer {
-  /** Snapshot a style object and load the renderer. Resource URLs are passed to `loadResource` as written. */
-  static async init(style: StyleSpecification, options: InitOptions = {}): Promise<MapRenderer> {
+  /** Snapshot a style object (or reuse a {@link CompiledStyle}) and load the renderer. Resource URLs are passed to `loadResource` as written. */
+  static async init(style: StyleSpecification | CompiledStyle, options: InitOptions = {}): Promise<MapRenderer> {
     return new MapRenderer(createBackend(style, options));
   }
 }
 
-function createBackend(style: StyleSpecification, options: InitOptions, session?: SnapshotOptions) {
+function createBackend(style: StyleSpecification | CompiledStyle, options: InitOptions, session?: SnapshotOptions) {
   const ttlMs = cacheTtl(options);
-  const filters = sourceFiltersJson(options);
   const { queryable = false } = session ?? {};
+  if (style instanceof CompiledStyle) {
+    if (options.sourceFilters !== undefined) {
+      throw new TypeError('Pass sourceFilters to CompiledStyle.compile instead of MapRenderer.init');
+    }
+    const state = compiledStates.get(style);
+    if (!state) throw new TypeError('Invalid CompiledStyle');
+    if (state.disposed) throw new Error('CompiledStyle has been disposed');
+    return new NativeBackend(state.native, state.snapshot, options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), !session, state.sourceFilters, options.onResourceError);
+  }
+  const filters = sourceFiltersJson(options);
   const prepared = prepareStyle(style, filters, session ? 'session' : undefined);
   return new NativeBackend(...prepared, options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), !session, filters, options.onResourceError);
 }

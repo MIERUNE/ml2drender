@@ -434,8 +434,9 @@ impl Renderer {
     ///
     /// For vector tiles, the zoom that a distance calls for and the cameras that need it are those of GL JS
     /// (`coveringTiles`). GL JS uses that zoom for all tiles at once, which takes detail from the middle of the view as
-    /// soon as it tilts past that pitch. Here only what goes beyond `TOLERANCE` counts, as in mln-rs, so that the middle
-    /// keeps its zoom. Images and elevations follow `zoom_in_the_distance` at any tilt.
+    /// soon as it tilts past that pitch. By default only what goes beyond `TOLERANCE` counts, so that the middle keeps
+    /// its zoom; `set_gl_js_compat(true)` disables that tolerance to match GL JS tile zooms. Images and elevations
+    /// follow `zoom_in_the_distance` at any tilt.
     fn tiles_by_distance(
         &self,
         corners: &[[f64; 2]],
@@ -445,6 +446,7 @@ impl Renderer {
     ) -> Option<Vec<RenderTile>> {
         /// A little over the difference between the middle and the top of a view at 60 degrees.
         const TOLERANCE: f64 = 2.5;
+        let tolerance = if self.gl_js_compat { 0. } else { TOLERANCE };
         let (view, center) = self.tilted_view()?;
         let t = &self.transform;
         let h = f64::from(view.height);
@@ -460,7 +462,7 @@ impl Renderer {
             // `createCalculateTileZoomFunction` with its defaults, where the number of tiles does not matter.
             const LESS_PER_ANGLE: f64 = 0.99965 / 2.;
             let off = (distance / to_tile).log2() + LESS_PER_ANGLE * (height / to_tile).log2() - HALF_FOV.cos().log2();
-            let zoom = middle + (off.abs() - TOLERANCE).max(0.).copysign(off);
+            let zoom = middle + (off.abs() - tolerance).max(0.).copysign(off);
             zoom.floor().clamp(0., tile::MAX_TILE_ZOOM as f64) as u8
         };
         let shows = Transform::shows_tiles(corners);
@@ -871,6 +873,12 @@ mod tests {
             assert!(near.clone().count() > 0 && near.clone().all(|t| t.overscaled_z == 16), "{pitch}");
         }
         assert!(coarser);
+        // GL JS compatibility mode removes the tolerance so foreground tiles overscale like GL JS coveringTiles.
+        r.set_gl_js_compat(true);
+        assert!(r.set_pitch(75.));
+        let compat_tiles = r.covering(&r.sources["s"]);
+        assert!(compat_tiles.iter().any(|t| t.overscaled_z > 15));
+        assert!(compat_tiles.iter().any(|t| t.overscaled_z < 15));
     }
 
     #[cfg(feature = "cpu-extrusion")]

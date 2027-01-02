@@ -89,7 +89,6 @@ fn in_pixels(
         index.begin_layer(layer, clip);
     }
     let dpr = ctx.transform.pixel_ratio;
-    let pack = |c: [f32; 4]| u32::from_le_bytes(c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
     let globe = OnGlobe::new(layer, ctx);
     let mut rows = Vec::new();
     visit_circles(
@@ -121,24 +120,7 @@ fn in_pixels(
                     index.scale_there = scale;
                     index.circle(Hit::flat([x, y], size));
                 }
-                if size > 0.
-                    && size.is_finite()
-                    && x + size > clip[0] as f64
-                    && y + size > clip[1] as f64
-                    && x - size < (clip[2] as f64)
-                    && y - size < (clip[3] as f64)
-                {
-                    rows.push([
-                        (x as f32).to_bits(),
-                        (y as f32).to_bits(),
-                        (size as f32).to_bits(),
-                        blur.to_bits(),
-                        fill,
-                        stroke,
-                        edge.to_bits(),
-                        (scale as f32).to_bits(),
-                    ]);
-                }
+                append(&mut rows, clip, [x, y], size, blur, fill, stroke, edge, scale);
             }
             if let Some(index) = &mut index {
                 index.finish_feature(tf, f);
@@ -146,4 +128,59 @@ fn in_pixels(
         },
     );
     rows
+}
+
+#[expect(clippy::too_many_arguments)]
+fn append(
+    rows: &mut Vec<CircleRow>,
+    clip: [usize; 4],
+    [x, y]: [f64; 2],
+    size: f64,
+    blur: f32,
+    fill: u32,
+    stroke: u32,
+    edge: f32,
+    scale: f64,
+) {
+    if size > 0.
+        && size.is_finite()
+        && x + size > clip[0] as f64
+        && y + size > clip[1] as f64
+        && x - size < (clip[2] as f64)
+        && y - size < (clip[3] as f64)
+    {
+        rows.push([
+            (x as f32).to_bits(),
+            (y as f32).to_bits(),
+            (size as f32).to_bits(),
+            blur.to_bits(),
+            fill,
+            stroke,
+            edge.to_bits(),
+            (scale as f32).to_bits(),
+        ]);
+    }
+}
+
+pub(crate) fn batch(
+    batch: &crate::batch::Batch,
+    layer: &Layer,
+    ctx: &Ctx,
+    place: crate::batch::Placement,
+    clip: [usize; 4],
+    query: bool,
+) -> (Vec<CircleRow>, Option<crate::batch::BatchHits>) {
+    let mut rows = Vec::new();
+    let hits = visit_batch(batch, layer, ctx, place, query, |paint, points| {
+        let disk = CircleDisk::new(paint.radius, paint.stroke_width, paint.blur, ctx.transform.pixel_ratio);
+        let (fill, stroke) = (pack(paint.fill), pack(paint.stroke));
+        for &p in points {
+            append(&mut rows, clip, place.screen(p), disk.size, disk.blur, fill, stroke, disk.shader_edge(), 1.);
+        }
+    });
+    (rows, hits)
+}
+
+fn pack(c: [f32; 4]) -> u32 {
+    u32::from_le_bytes(c.map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))
 }

@@ -24,7 +24,7 @@ export type FeatureGeometry =
 export interface FeatureQueryOptions {
   /** Strings select base layers. Use a scope and local ID for an overlay. */
   layers?: readonly (string | { scope: string; id: string })[];
-  /** MapLibre filter evaluated against the captured tile feature. */
+  /** MapLibre filter evaluated against the captured feature. */
   filter?: FilterSpecification;
 }
 
@@ -36,7 +36,7 @@ export interface SourceQueryOptions {
 }
 
 export interface RenderedFeature {
-  /** Occurrence in a source tile and style layer. Never use this as a feature-state ID. */
+  /** Occurrence in a tile or batch and style layer. Never use this as a feature-state ID. */
   key: string;
   /** Omitted for the base style. Layer and source IDs are local to this scope. */
   scope?: string;
@@ -45,7 +45,7 @@ export interface RenderedFeature {
   sourceLayer?: string;
   /** Missing on anonymous features. Large MVT integers are exact decimal strings. */
   id?: number | string;
-  /** Tile-quantized source geometry, before paint translation or corner rounding. */
+  /** Original east/north coordinates for projected batches. Tiled features use tile-quantized geometry. */
   geometry?: FeatureGeometry;
   properties: Record<string, unknown>;
 }

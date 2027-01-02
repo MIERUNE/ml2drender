@@ -10,7 +10,7 @@ What must the public API add so that an editor outside the renderer can grab and
 
 ## Where the code stands
 
-Checked at `8ecdba2e6`, with `nearestVertices` added.
+Checked at `28125bad6`, with `nearestVertices` added.
 
 | Need | Today | Gap |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ Checked at `8ecdba2e6`, with `nearestVertices` added.
 | Screen to CRS units | `crsToScreen` and `screenToCrs` of the presented frame | None |
 | CRS units to longitude and latitude | `project` and `unproject` of `ProjectedRenderer`, one point per call | Bulk import calls into Wasm for every point |
 | Features under the pointer | `queryRenderedFeatures` | Returned geometry can be clipped and rounded by tiles, so look up the original by ID |
-| Edits of several features | `projectedBatches` of a `MapSession` snapshot, on WebGPU and the CPU, for solid fills and lines | Points and labels |
+| Edits of several features | `projectedBatches` of a `MapSession` snapshot, on WebGPU and the CPU, for solid fills, lines, circles and point symbols | Labels along lines |
 | Vertices near a point | `nearestVertices` of the presented frame, experimental | None for visible features. An editor searches the original coordinates itself for hidden ones |
 | Edges near a point | None | The closest point on each nearby segment |
 

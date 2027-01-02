@@ -39,6 +39,18 @@ const pictures: Record<string, () => void> = {
   'padding with bearing': () => { window.map.jumpTo({ bearing: 20, padding: { left: 200, top: 0, right: 0, bottom: 0 } }); },
   'pitch with bearing': () => { window.map.jumpTo({ pitch: 40, bearing: 20 }); },
   'max pitch': () => { window.map.jumpTo({ pitch: 60, bearing: 15 }); },
+  'steep pitch with sky': () => {
+    window.map.setMaxPitch(85);
+    window.map.setSky({
+      'sky-color': '#199EF3',
+      'sky-horizon-blend': 0.5,
+      'horizon-color': '#ffffff',
+      'horizon-fog-blend': 0.5,
+      'fog-color': '#0000ff',
+      'fog-ground-blend': 0.5,
+    });
+    window.map.jumpTo({ pitch: 75, bearing: 15 });
+  },
   'layer add and paint edit': () => {
     window.map.addSource('pin', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
     window.map.addLayer({ id: 'pin', type: 'circle', source: 'pin', paint: { 'circle-radius': 40, 'circle-color': 'red' } });
@@ -63,10 +75,6 @@ const pictures: Record<string, () => void> = {
 };
 
 const unsupported: Record<string, [action: () => void, message: RegExp]> = {
-  'steep pitch': [() => {
-    window.map.setMaxPitch(85);
-    window.map.setPitch(65);
-  }, /pitched past 60 degrees/],
   'pitched asymmetric padding': [() => {
     window.map.jumpTo({ pitch: 40, padding: { left: 200, top: 0, right: 0, bottom: 0 } });
   }, /pitched map with asymmetric padding/],

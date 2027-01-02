@@ -370,6 +370,16 @@ export async function checkNearestVertices(session: MapSession | WorkerMapSessio
   const near = await parts.nearestVertices(parts.crsToScreen([x + 9, y + 9])!, { radius: 1 });
   assert.deepEqual(near.map(v => [v.id, v.path, v.vertex]), [['07', 1, 2], ['road', 1, 1]]);
 
+  // Each point is a path of one vertex. A circle larger than the radius does not widen the search.
+  const dots = await show({ type: 'FeatureCollection', features: [
+    { type: 'Feature', id: 'mark', properties: {}, geometry: { type: 'Point', coordinates: [x, y] } },
+    { type: 'Feature', id: 'marks', properties: {}, geometry: { type: 'MultiPoint', coordinates: [[x + 20, y], [x, y]] } },
+  ] }, { style: { ...style, layers: [{ id: 'dots', source: 'lots', type: 'circle', paint: { 'circle-radius': 12 } }] } });
+  const dot = dots.crsToScreen(shared)!;
+  assert.deepEqual((await dots.nearestVertices(dot)).map(v => [v.id, v.path, v.vertex, v.xy]),
+    [['mark', 0, 0, [x, y]], ['marks', 1, 0, [x, y]]]);
+  assert.deepEqual(await dots.nearestVertices([dot[0] + 10, dot[1]], { radius: 4 }), []);
+
   const row = (id: number, dx = 0): Input => {
     const east = x + (id % 27 - 13) * 1.5 + dx, north = y + (Math.floor(id / 27) - 9) * 1.5;
     return { type: 'Feature', id, properties: {}, geometry: { type: 'LineString', coordinates: [[east, north], [east + 1, north]] } };

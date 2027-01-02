@@ -36,6 +36,7 @@ type Key = string | readonly string[];
 // Shared by every value derived from one collection.
 type Lineage = { next: number; negativeNext?: number; readonly key?: Key };
 const MAX_ROWS = 256;
+const TARGET_ROWS = MAX_ROWS * 3 / 4;
 const SHARD_BITS = 13;
 const SHARDS = 1 << SHARD_BITS;
 // Svelte's `$state` proxies objects whose prototype is Object.prototype, even frozen
@@ -185,7 +186,7 @@ export class FeatureSet {
       if (table.has(id)) throw new Error('Duplicate ID ' + id);
       reserve(counter, id);
       let chunk = chunks.at(-1);
-      if (!chunk || chunk.rows.length === MAX_ROWS * 3 / 4) {
+      if (!chunk || chunk.rows.length === TARGET_ROWS) {
         chunk = { key: Symbol(), rows: [] };
         chunks.push(chunk);
       }
@@ -264,14 +265,7 @@ export class FeatureSet {
     return makeId(this.#counter.key, fields);
   }
 
-  /** With a property key, an existing ID must still agree with the key. */
-  update(feature: Input): FeatureSet;
-  /** Check the derived key against a known target, even if the source has its own IDs. */
-  update(id: number | string, feature: Input): FeatureSet;
-  update(first: Id | Input, replacement?: Input): FeatureSet {
-    const target = typeof first === 'object' ? undefined : key(first);
-    const feature = typeof first === 'object' ? first : replacement;
-    if (!feature) throw new TypeError('Expected a feature');
+  #prepareUpdate(feature: Input, target?: Id): Input {
     const name = this.#counter.key;
     // Resolve a key only once. The one-argument form treats a supplied ID as
     // the original target, even if that row has since been removed.
@@ -287,6 +281,18 @@ export class FeatureSet {
       }
       input.id = derived;
     }
+    return input;
+  }
+
+  /** With a property key, an existing ID must still agree with the key. */
+  update(feature: Input): FeatureSet;
+  /** Check the derived key against a known target, even if the source has its own IDs. */
+  update(id: number | string, feature: Input): FeatureSet;
+  update(first: Id | Input, replacement?: Input): FeatureSet {
+    const target = typeof first === 'object' ? undefined : key(first);
+    const feature = typeof first === 'object' ? first : replacement;
+    if (!feature) throw new TypeError('Expected a feature');
+    const input = this.#prepareUpdate(feature, target);
     const id = target ?? key(input.id);
     const [i, j] = this.#locate(id);
     const { key: tag, rows } = this.#chunks[i];
@@ -301,6 +307,101 @@ export class FeatureSet {
     updated[j] = row;
     chunks[i] = { key: tag, rows: updated };
     return new FeatureSet(chunks, this.#index, this.#counter, this.size, this.#positions);
+  }
+
+  /**
+   * Apply one batch of full features and removals. Existing IDs keep their
+   * positions. New IDs append in input order. Each ID may occur only once
+   * across both iterables. Removing an unknown ID throws.
+   */
+  patch({ upsert = [], remove = [] }: { upsert?: Iterable<Input>; remove?: Iterable<Id> }): FeatureSet {
+    // Locate every edit in the original layout. No intermediate snapshots or
+    // changes to the shared ID allocator if validation or an iterator fails.
+    if (typeof remove === 'string') throw new TypeError('Expected a collection of IDs to remove');
+    const seen = new Set<Id>();
+    const claim = (id: Id) => {
+      if (seen.has(id)) throw new Error('Duplicate ID ' + id);
+      seen.add(id);
+    };
+    const changed = new Map<number, Map<number, IndexedFeature | null>>();
+    const edit = (i: number, j: number, row: IndexedFeature | null) => {
+      let rows = changed.get(i);
+      if (!rows) changed.set(i, rows = new Map());
+      rows.set(j, row);
+    };
+    const added: IndexedFeature[] = [];
+    for (const feature of upsert) {
+      const input = this.#prepareUpdate(feature);
+      const id = key(input.id);
+      claim(id);
+      const at = this.#find(id);
+      if (!at) {
+        added.push(own(input));
+        continue;
+      }
+      const [i, j] = at;
+      const previous = this.#chunks[i].rows[j];
+      const row = own(input, undefined, previous);
+      if (row !== previous) edit(i, j, row);
+    }
+    const removed: Id[] = [];
+    for (const value of remove) {
+      const id = key(value);
+      claim(id);
+      const [i, j] = this.#locate(id);
+      edit(i, j, null);
+      removed.push(id);
+    }
+    if (!changed.size && !added.length) return this;
+
+    // Only an empty block changes the positions of later blocks. No rows
+    // move between surviving blocks, so their index entries stay valid.
+    let chunks = this.#chunks.slice();
+    let empty = false;
+    for (const [i, edits] of changed) {
+      const old = chunks[i];
+      const rows = old.rows.slice();
+      // Apply replacements before compacting deleted slots. Most blocks
+      // have only one replacement and need no scan.
+      let compact = false;
+      for (const [j, row] of edits) {
+        if (row === null) compact = true;
+        else rows[j] = row;
+      }
+      if (compact) {
+        let end = 0;
+        for (let j = 0; j < rows.length; ++j) {
+          if (edits.get(j) !== null) rows[end++] = rows[j];
+        }
+        rows.length = end;
+      }
+      chunks[i] = { key: old.key, rows };
+      if (!rows.length) empty = true;
+    }
+    if (empty) chunks = chunks.filter(chunk => chunk.rows.length);
+    let index = this.#index;
+    if (added.length || removed.length) {
+      index = revise(index, write => {
+        for (const id of removed) write(id).delete(id);
+        let tail = chunks.at(-1);
+        const originalTail = tail && this.#chunks[this.#positions.get(tail.key)!];
+        for (const row of added) {
+          if (!tail || tail.rows.length >= TARGET_ROWS) {
+            tail = { key: Symbol(), rows: [] };
+            chunks.push(tail);
+          } else if (tail === originalTail) {
+            tail = { key: tail.key, rows: tail.rows.slice() };
+            chunks[chunks.length - 1] = tail;
+          }
+          tail.rows.push(row);
+          const id = key(row.id);
+          write(id).set(id, tail.key);
+          reserve(this.#counter, id);
+        }
+      });
+    }
+    const positions = !empty && chunks.length === this.#chunks.length ? this.#positions : undefined;
+    return new FeatureSet(chunks, index, this.#counter, this.size + added.length - removed.length, positions);
   }
 
   /**
@@ -436,9 +537,13 @@ export class FeatureSet {
       const chunk = before.#chunks[i];
       const at = sameLayout ? i : this.#positions.get(chunk.key);
       if (at !== undefined && this.#chunks[at] === chunk) continue;
+      // A sparse edit can touch hundreds of blocks but only one row per
+      // block. A shared row at the same offset already has a known match.
+      const next = at === undefined ? undefined : this.#chunks[at].rows;
       const rows = chunk.rows;
       for (let j = 0; j < rows.length; ++j) {
         const row = rows[j];
+        if (row === next?.[j]) continue;
         old.set(key(row.id), { pos: i * MAX_ROWS + j, row });
       }
     }
@@ -453,7 +558,17 @@ export class FeatureSet {
         last = (at + 1) * MAX_ROWS - 1;
         continue;
       }
-      for (const row of chunk.rows) {
+      const previous = at === undefined ? undefined : before.#chunks[at].rows;
+      const rows = chunk.rows;
+      for (let j = 0; j < rows.length; ++j) {
+        const row = rows[j];
+        if (at !== undefined && row === previous?.[j]) {
+          // An unchanged row still constrains insertions and moves around it.
+          const pos = at * MAX_ROWS + j;
+          if (pos <= last) return { kind: 'replace' };
+          last = pos;
+          continue;
+        }
         const id = key(row.id);
         const prior = old.get(id);
         if (!prior) {

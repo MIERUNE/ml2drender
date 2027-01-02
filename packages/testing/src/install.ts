@@ -67,6 +67,7 @@ interface Wasm {
   out_len(): number;
   renderer_new(ptr: number, len: number, ...view: number[]): number;
   renderer_set_gl_js_line_breaks(handle: number, enabled: number): void;
+  renderer_set_gl_js_compat?(handle: number, enabled: number): void;
   renderer_free(handle: number): void;
   renderer_set_style(handle: number, ptr: number, len: number): number;
   renderer_set_view(handle: number, ...view: number[]): number | void;
@@ -356,7 +357,8 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
         if (handle) check(w, w.renderer_set_style(handle, ptr, len));
         else {
           check(w, handle = w.renderer_new(ptr, len, ...view));
-          w.renderer_set_gl_js_line_breaks(handle, 1);
+          if (w.renderer_set_gl_js_compat) w.renderer_set_gl_js_compat(handle, 1);
+          else w.renderer_set_gl_js_line_breaks(handle, 1);
         }
       });
       const sprite = JSON.stringify(style.sprite) ?? '';
@@ -426,6 +428,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
 
     if (pitch !== sent.pitch) {
       if (pitch > 0 && !w.renderer_set_pitch) throw new Error('This renderer.wasm build does not support pitched views');
+      if (pitch > 60 && !w.renderer_set_gl_js_compat) throw new Error('This renderer.wasm build does not support GL JS steep-pitch compatibility');
       if (w.renderer_set_pitch && !w.renderer_set_pitch(handle, pitch)) throw new Error(`Unsupported pitch ${pitch}`);
       sent.pitch = pitch;
       changed = true;
@@ -615,9 +618,7 @@ const DEFAULT_FOV = 36.86989764584402;
 function unsupported(map: GLMap & Internals, style: StyleSpecification): string[] {
   const found: string[] = [];
   const pitch = map.getPitch();
-  // Past 60 degrees ml2d-render intentionally keeps center tile zoom instead of GL JS's variable zoom,
-  // which shifts foreground labels relative to WebGL.
-  if (pitch > 60) found.push('A map pitched past 60 degrees');
+  if (pitch > 85) found.push('A map pitched past 85 degrees');
   if (pitch > 0) {
     const padding = map.getPadding();
     if (padding.left !== padding.right || padding.top !== padding.bottom) found.push('A pitched map with asymmetric padding');

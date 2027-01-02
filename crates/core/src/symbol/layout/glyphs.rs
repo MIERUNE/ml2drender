@@ -507,6 +507,16 @@ pub(super) fn prepare_labels(
     style: &LabelStyle,
     features: Vec<BucketFeature>,
 ) -> Vec<SymbolFeature> {
+    prepare_at(layer, ctx, &tf.tile, style, features)
+}
+
+fn prepare_at(
+    layer: &Layer,
+    ctx: &Ctx,
+    tile: &RenderTile,
+    style: &LabelStyle,
+    features: Vec<BucketFeature>,
+) -> Vec<SymbolFeature> {
     if features.is_empty() {
         return Vec::new();
     }
@@ -524,7 +534,7 @@ pub(super) fn prepare_labels(
     let lookup = |name: &str| names.contains(name);
     let env;
     let mut text_scan = if style.has_text && dynamic().next().is_some() {
-        env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
+        env = ctx.eval_environment(tile.overscaled_z as f64).with_image_lookup(&lookup);
         let plan = layer.text_field_plan.get_or_init(|| std::sync::Arc::new(layer.property_plan(dynamic())));
         Some(plan.scan(&env))
     } else {
@@ -536,12 +546,41 @@ pub(super) fn prepare_labels(
             let row = text_scan.as_mut().map_or(&[][..], |scan| f.properties(scan, None));
             #[cfg(test)]
             for (key, value) in dynamic().zip(row) {
-                assert_eq!(value.to_json(), ctx.layout(layer, key, Some(&f), &tf.tile).to_json());
+                assert_eq!(value.to_json(), ctx.layout(layer, key, Some(&f), tile).to_json());
             }
             let text = feature_text(style, &f, row);
             SymbolFeature::new(f, text)
         })
         .collect()
+}
+
+pub(super) fn batch_labels(
+    layer: &Layer,
+    ctx: &Ctx,
+    batch: &crate::batch::Batch,
+    tile: &RenderTile,
+) -> Vec<SymbolFeature> {
+    let style = LabelStyle::new(layer, ctx, tile);
+    let env = ctx.eval_environment(tile.overscaled_z as f64);
+    let features = batch
+        .rows
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, row)| {
+            if row.points().is_empty() {
+                return None;
+            }
+            let f = row.feature();
+            if layer
+                .filter()
+                .is_some_and(|filter| !filter.evaluate(&env.context().with_feature(&f.feature)).is_truthy())
+            {
+                return None;
+            }
+            Some(BucketFeature { index: slot, ..f.clone() })
+        })
+        .collect();
+    prepare_at(layer, ctx, tile, &style, features)
 }
 
 /// One layer's inputs for glyph collection. Adjacent tiles often share a layout
@@ -557,6 +596,17 @@ pub(crate) struct GlyphScan<'a> {
 impl<'a> GlyphScan<'a> {
     pub(crate) fn new(layer: &'a Layer, ctx: &'a Ctx<'a>) -> Self {
         Self { layer, ctx, zoom: None, style: LabelStyle::default(), check_vertical: false }
+    }
+
+    pub(crate) fn batch(
+        &self,
+        batch: &crate::batch::Batch,
+        tile: &RenderTile,
+        out: &mut Dependencies,
+    ) -> Vec<SymbolFeature> {
+        let labels = batch_labels(self.layer, self.ctx, batch, tile);
+        collect_codepoints(&labels, self.needs_vertical_forms(tile), out);
+        labels
     }
 
     /// `edited` lists the only features to look at.

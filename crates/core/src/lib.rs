@@ -21,6 +21,11 @@ pub use compiled_style::CompiledStyle;
 mod delivery;
 #[cfg(test)]
 use delivery::is_simple_lossless_webp;
+#[cfg(feature = "cpu")]
+mod bands;
+#[doc(hidden)]
+#[cfg(feature = "cpu")]
+pub use bands::{RowFormat, Still};
 mod draw_view;
 mod edits;
 mod export;
@@ -709,6 +714,8 @@ pub struct Renderer {
     collision_debug: bool,
     text_quality: render::TextQuality,
     line_breaking: render::LineBreaking,
+    /// Match MapLibre GL JS more closely where ml2d-render intentionally departs from it (see `set_gl_js_compat`).
+    gl_js_compat: bool,
     /// Active non-Mercator projection, recent CRS history, and optional suspended sibling views.
     projection: ProjectionState,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
@@ -905,6 +912,7 @@ impl Renderer {
             collision_debug: false,
             text_quality: render::TextQuality::GlJs,
             line_breaking: render::LineBreaking::default(),
+            gl_js_compat: false,
             projection: ProjectionState::default(),
             keep_buckets: true,
             output_space: OutputSpace::default(),
@@ -1699,6 +1707,22 @@ impl Renderer {
         }
     }
 
+    /// Match MapLibre GL JS rendering more closely where ml2d-render intentionally departs from it
+    /// (GL JS line breaking and GL JS variable tile zooms past 60 degrees pitch). Turning it on
+    /// also sets `LineBreaking::GlJs` and `TextQuality::GlJs`; turning it off restores
+    /// `LineBreaking::Unicode`.
+    pub fn set_gl_js_compat(&mut self, enabled: bool) {
+        if self.gl_js_compat != enabled {
+            self.invalidate_frame();
+            self.gl_js_compat = enabled;
+            self.recheck_draw_zooms();
+        }
+        self.set_line_breaking(if enabled { LineBreaking::GlJs } else { LineBreaking::Unicode });
+        if enabled {
+            self.set_text_quality(TextQuality::GlJs);
+        }
+    }
+
     /// Find the words of scripts without spaces, so that their labels can wrap. `None` (default) uses
     /// the dictionary of the `word-breaks` feature. Without it, they stay on one line.
     pub fn set_word_breaker(&mut self, breaker: Option<WordBreaker>) {
@@ -1992,7 +2016,7 @@ impl Renderer {
                 Ok(())
             })?;
         }
-        Ok(target.px.into_flattened())
+        Ok(target.px.data.into_flattened())
     }
 
     /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`);
@@ -2239,7 +2263,7 @@ impl Renderer {
             clear,
             None,
         );
-        base.pixels = surface.px;
+        base.pixels = surface.px.data;
     }
 
     fn index_scroll_base<'a>(
@@ -2551,6 +2575,9 @@ impl Renderer {
             warped_pending: false,
             // Heatmaps have no depth test. Reapply them over opaque-pass pixels.
             heatmaps: Vec::new(),
+            #[cfg(feature = "cpu-extrusion")]
+            held_buildings: None,
+            held_heatmaps: None,
             last_bucket_use: self.last_bucket_use(&visible),
             index: index.as_deref_mut(),
             padding: &mut layer_max_pad,
@@ -2605,7 +2632,7 @@ impl Renderer {
                     self.kept.prepare(PreparedBase {
                         ticket: self.clock,
                         next_layer: i,
-                        pixels: target.px,
+                        pixels: target.px.data,
                         _reservation: reservation,
                     });
                     return Some(FrameOutput::Owned(Vec::new()));
@@ -2615,7 +2642,7 @@ impl Renderer {
             // Once past the highest opaque layer (including its own translucent outline pass),
             // nothing can read `target.occ` again; release it before later layers allocate.
             if i > top_opaque && !target.occ.is_empty() {
-                target.occ = Vec::new();
+                target.occ = Default::default();
                 target.cull = false;
             }
             if boundary_aa_before == Some(i)
@@ -2637,7 +2664,7 @@ impl Renderer {
                 && i == base.stop
                 && base.pixels.is_empty()
             {
-                base.pixels.clone_from(&target.px);
+                base.pixels.clone_from(&target.px.data);
             }
             // Preserve layer order, including any overlays above symbols.
             // A later opaque pass would require restoring the depth buffer too.
@@ -2647,7 +2674,7 @@ impl Renderer {
             {
                 *slot = Some(frame_cache::FadeBackground {
                     stop: i,
-                    pixels: out.as_ref().unwrap_or(&target).px.clone(),
+                    pixels: out.as_ref().unwrap_or(&target).px.data.clone(),
                     queries: full.index.as_deref_mut().map(FeatureIndex::snapshot_prefix).unwrap_or_default(),
                 });
             }
@@ -2709,7 +2736,7 @@ impl Renderer {
                 LayerPass::Full { draw: &mut full, raster: raster.as_ref() },
             );
         }
-        target.occ = Vec::new();
+        target.occ = Default::default();
         target.cull = false;
         draw_fog(self.style.layers.len(), &mut target, &mut out, &mut full);
         self.finish_frame_surfaces(
@@ -2740,7 +2767,7 @@ impl Renderer {
         let w = output.w;
         let rgba = if retain_after {
             debug_assert_eq!(margin, 0);
-            let pixels = Rc::new(output.px);
+            let pixels = Rc::new(output.px.data);
             self.kept.settle(RetainedFrame::settled(
                 Rc::clone(&pixels),
                 (w, h),
@@ -2751,7 +2778,7 @@ impl Renderer {
             ));
             FrameOutput::Retained(pixels, None)
         } else {
-            FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
+            FrameOutput::Owned(crop(output.px.data.into_flattened(), w, margin))
         };
         self.keep_hit_inputs(hit_inputs);
         self.kept.save_backgrounds(pan, fade_background);
