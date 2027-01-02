@@ -17,27 +17,40 @@ concurrency:
 
 jobs:
   build:
+    needs: changes
+    # Also where the changes job is skipped or fails.
+    if: ${{ !cancelled() }}
     uses: ./.github/workflows/build.yml
     with:
+      # Only the package names in lint.sh depend on documentation. Pushes to main build everything all the same, since
+      # wasm-release.yml publishes the Wasm of that run.
       # macOS runners are few, and their queue must not hold back the other jobs: on main, ci-macos.yml runs the
       # macOS jobs, on pull requests the macos job below, and the merge queue leaves them out.
-      runners: other
+      runners: ${{ needs.changes.outputs.docs-only == 'true' && 'lint' || 'other' }}
 
-  # Which macOS jobs a pull request needs: "macos" (all), "webgpu" or "none". The renderer is the same code on Linux
+  # Whether a pull request or a merge queue entry changes only Markdown files, which leaves out most jobs. All others
+  # wait for this job, and ubuntu-slim starts in seconds when the queue of ubuntu-latest takes minutes.
+  # And which macOS jobs a pull request needs: "macos" (all), "webgpu" or "none". The renderer is the same code on Linux
   # (arm64 too), where the addon, the wheel and the C API of the Swift package are compiled. So only changes to what is
   # particular to a Mac run everything, and ci-macos.yml covers the rest after the merge. WebGPU has no other test.
   changes:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
+      docs-only: ${{ steps.docs.outputs.docs-only }}
       runners: ${{ steps.diff.outputs.runners }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
+      - id: docs
+        run: sh scripts/docs-only.sh "$BASE" | tee -a "$GITHUB_OUTPUT"
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
       - id: diff
+        if: github.event_name == 'pull_request'
         run: |
           files=$(git diff --name-only HEAD^1 HEAD | grep -v '\.md$' || true)
           if echo "$files" | grep -qE '^crates/(apple|napi|python)/|^packages/ml2drender-node/|^Package\.swift$|^scripts/build-(apple|native)|^rust-toolchain\.toml$|^\.cargo/|^\.github/workflows/(build|ci|ci-macos)\.yml$'; then
@@ -58,10 +71,14 @@ jobs:
       runners: ${{ needs.changes.outputs.runners || 'macos' }}
 
   fuzz:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     uses: ./.github/workflows/fuzz.yml
 
   # advisories.yml checks advisories.
   deny:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -74,6 +91,8 @@ jobs:
       - run: cargo deny --locked check licenses bans sources
 
   wasm-render:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -118,11 +137,32 @@ jobs:
           name: scalar-render-report
           path: target/test-report/wasm/render
 
+  # The ruleset of main requires these names. A skipped job counts as passed, but a skipped matrix or workflow never
+  # reports the names of its jobs, and the merge would wait for them. So report them here for documentation.
+  docs-only:
+    name: ${{ matrix.check }}
+    needs: changes
+    if: needs.changes.outputs.docs-only == 'true'
+    strategy:
+      matrix:
+        check:
+          - build / native (linux, x64)
+          - build / native (linux, arm64)
+          - build / native (win32, x64)
+          - fuzz / properties
+          - fuzz / resource
+          - fuzz / style
+          - fuzz / webp
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - run: echo "Only documentation changed."
+
   # The render test summary as a PR comment (updated in place on every push).
   test-report:
-    needs: build
+    needs: [changes, build]
     # Fork PRs get a read-only token: they only get the job summary.
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

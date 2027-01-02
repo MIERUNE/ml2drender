@@ -10,7 +10,7 @@ on:
   workflow_call:
     inputs:
       runners:
-        description: Jobs to run. "all", "macos" (those on macOS runners), "webgpu" (one of those) or "other" (the rest).
+        description: Jobs to run. "all", "macos" (those on macOS runners), "webgpu" (one of those), "other" (the rest) or "lint".
         type: string
         default: all
 
@@ -23,7 +23,7 @@ env:
 
 jobs:
   lint:
-    if: contains(fromJSON('["all","other"]'), inputs.runners)
+    if: contains(fromJSON('["all","other","lint"]'), inputs.runners)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -268,11 +268,11 @@ jobs:
 
   # The Node-API addon and the Python wheel, built and tested on each platform.
   native:
-    if: inputs.runners != 'webgpu'
+    if: contains(fromJSON('["all","macos","other"]'), inputs.runners)
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON('{"all":["linux","darwin","win32"],"macos":["darwin"],"other":["linux","win32"],"webgpu":[""]}')[inputs.runners] }}
+        platform: ${{ fromJSON('{"all":["linux","darwin","win32"],"macos":["darwin"],"other":["linux","win32"],"webgpu":[""],"lint":[""]}')[inputs.runners] }}
         arch: [x64, arm64]
         exclude:
           - { platform: win32, arch: arm64 }
