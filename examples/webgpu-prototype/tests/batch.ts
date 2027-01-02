@@ -1,3 +1,5 @@
+import { createBrowserSession } from '../../../packages/ml2drender/src/browser-entry.ts';
+import { FeatureSet, MapRenderer, type StyleSpecification } from '../../../packages/ml2drender/src/index.ts';
 import { withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
 import { Core, loadCore, type View } from '../src/core.ts';
 import { Executor } from '../src/executor.ts';
@@ -63,7 +65,38 @@ const style = (data: F[]) => ({ version: 8, sources: {
   { id: 'above', type: 'line', source: 't', paint: { 'line-width': 5, 'line-color': '#222' } },
 ] });
 
+// Exercise the public declaration as well as the renderer protocol below.
+async function checkSession() {
+  const module = await WebAssembly.compileStreaming(fetch('/ml2drender_wasm.wasm'));
+  const map = createBrowserSession({ wasm: module, execution: 'main', renderer: 'webgpu', queryable: true });
+  const base = style([]) as StyleSpecification;
+  const print = await MapRenderer.init(base, { wasm: module });
+  const grid = { projjson: crs, tileMatrixSet: { origin: [-262144, 262144] as [number, number], extentAtZoom0: 524288 } };
+  const view = { center: [HOME[0]!, HOME[1]!] as [number, number], zoom: 12, width: 512, height: 512 };
+  const initial = FeatureSet.from(parcels(0).map(project));
+  const moved = parcels(.0002).map(project).reduce((set, f) => set.update(f), initial);
+  try {
+    for (const set of [initial, moved, initial]) {
+      const projectedBatches = { b: { projjson: crs, data: set.data } };
+      const applied = await map.submit({ style: base, crs: grid, view, projectedBatches });
+      if (applied.status !== 'applied') throw new Error(JSON.stringify(applied));
+      const frame = await map.render();
+      if (frame?.renderer !== 'webgpu') throw new Error(frame?.fallback ?? 'Missing WebGPU frame');
+      const cpu = await print.projected(grid).renderView(view, { projectedBatches });
+      const pixels = await frame.readImage();
+      if (differ(pixels.data, cpu.data).far >= 64) throw new Error('Browser session differs from CPU print');
+      if (!map.presentFrame(frame, () => {})) throw new Error('Could not present batch');
+      const hits = await map.presented.getSnapshot()!.queryRenderedFeatures([207, 256]);
+      if (!hits.features.some(f => f.id === COUNT + 1)) throw new Error('Missing parcel hit');
+    }
+  } finally {
+    map.dispose();
+    print.dispose();
+  }
+}
+
 export async function compare() {
+  await checkSession();
   let all = Array.from({ length: COUNT }, (_, i) => shape(i));
   const view: View = { center: [0, 0], zoom: 0, width: 512, height: 512 };
   const batch = new Core(wasm, style([]), view), tiled = new Core(wasm, style(all), view);
@@ -165,7 +198,7 @@ export async function compare() {
   return out;
 }
 
-function differ(a: Uint8Array, b: Uint8Array) {
+function differ(a: ArrayLike<number>, b: ArrayLike<number>) {
   if (!a.length || a.length !== b.length) throw new Error('Unexpected image dimensions');
   let [some, far, max, ink] = [0, 0, 0, 0];
   for (let i = 0; i < a.length; i += 4) {

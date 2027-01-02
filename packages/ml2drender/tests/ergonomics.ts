@@ -13,7 +13,8 @@ import { ContinuousRenderer } from '../internal/continuous.ts';
 import { checkDownloads } from './download-fuzz.ts';
 import { editLayers, type LayerEdit, setFilter, setLayerZoomRange, setLayoutProperty, setPaintProperty, setStyle } from './edits.ts';
 import { checkResourceErrors } from './resource-errors.ts';
-import { checkProjectedSession } from './projected-session.ts';
+import { createBrowserSession } from '../src/browser-entry.ts';
+import { checkProjectedBatches, checkProjectedSession } from './projected-session.ts';
 import { checkSession } from './session.ts';
 import { checkTransitions } from './transitions.ts';
 import { symbolResources } from './symbol-resources.ts';
@@ -24,6 +25,13 @@ await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercator
 const complete = (options?: InitOptions) => createMapSession({ ...options, progressive: false, wasm });
 await checkSession(complete);
 await checkProjectedSession(complete({ queryable: true }), style => MapRenderer.init(style, { wasm }));
+// The standard module cannot open a GPU painter. Keep projected coordinates on CPU fallback.
+const fallbackSession = createBrowserSession({ wasm, renderer: 'webgpu', execution: 'main', queryable: true });
+try {
+  await checkProjectedBatches(fallbackSession, style => MapRenderer.init(style, { wasm }), true);
+} finally {
+  fallbackSession.dispose();
+}
 
 // During a pause, only the revision with a pending draw needs to be cancelled on resume.
 {

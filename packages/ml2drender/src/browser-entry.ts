@@ -322,11 +322,11 @@ export function createBrowserSession({ execution = 'worker', renderer = 'cpu', .
 export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
   const {
     canvas, onViewChange, onSubmit,
-    style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, sourceVersions,
+    style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, projectedBatches, sourceVersions,
     projection, interactive, dragRotate, inertia, pixelPan, adaptivePixelRatio, doubleClickZoom, keyboard,
     reducedMotion, pixelRatio, now, scheduleFrame, cancelFrame, ResizeObserver, ...sessionOptions
   } = options;
-  let state: BrowserMapState = { style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, sourceVersions };
+  let state: BrowserMapState = { style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, projectedBatches, sourceVersions };
   let size: ViewportSize | undefined;
   const session = createBrowserSession(sessionOptions);
 

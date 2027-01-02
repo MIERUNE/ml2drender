@@ -117,6 +117,7 @@ impl Renderer {
                     return self.install_batch(&source, &import.crs, import.rows);
                 }
                 (Part::Abort, _, None, None) => {}
+                (Part::Detach, None, None, None) => self.remove_batch(&source),
                 _ => return Err(invalid()),
             }
             return Ok(0);
@@ -174,6 +175,7 @@ enum Part {
     Append,
     Commit,
     Abort,
+    Detach,
 }
 
 // Deserialize each feature straight into its final row. Only one temporary
