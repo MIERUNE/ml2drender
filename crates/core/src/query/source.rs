@@ -223,7 +223,7 @@ impl FeatureIndex {
             let Some(layer) = layer else { continue };
             let scale = EXTENT / layer.extent.max(1) as f64;
             let canonical = ex::CanonicalTileId { z: tile.z, x: tile.x, y: tile.y };
-            for (feature_index, f) in layer.features.iter().enumerate() {
+            for (feature_index, f) in layer.features.iter().enumerate().filter(|(_, f)| !f.is_vacant()) {
                 let geom_type = feature_geometry_type(f.ty);
                 let host = HostShape { geometry: &f.geometry, ty: f.ty, scale, tile: canonical };
                 if let Some(filter) = &filter {

@@ -790,6 +790,19 @@ fn geometry_from_paths(
     })
 }
 
+/// Hits without the index of each feature in its tile, which an edit of other features leaves alone.
+/// It must still tell the hits of a layer apart.
+#[cfg(test)]
+pub(crate) fn hits_without_index(hits: &str) -> Vec<serde_json::Value> {
+    let mut hits: Vec<serde_json::Value> = serde_json::from_str(hits).unwrap();
+    let mut seen = crate::hash::HashSet::default();
+    for hit in &mut hits {
+        assert!(seen.insert(format!("{} {}", hit["layer"], hit["occurrence"])), "the same hit twice");
+        hit["occurrence"].as_array_mut().unwrap().pop();
+    }
+    hits
+}
+
 #[cfg(test)]
 mod proptests;
 

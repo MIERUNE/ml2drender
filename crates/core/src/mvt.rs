@@ -72,6 +72,22 @@ pub struct Feature {
     pub geometry: Geometry,
 }
 
+impl Feature {
+    /// What an edit leaves in place of a feature that is gone, so that the others keep their index.
+    pub(crate) fn vacant() -> Self {
+        Self {
+            id: None,
+            ty: GeomType::Unknown,
+            properties: Default::default(),
+            geometry: Geometry::Ready(Default::default()),
+        }
+    }
+
+    pub(crate) fn is_vacant(&self) -> bool {
+        self.ty == GeomType::Unknown && matches!(&self.geometry, Geometry::Ready(paths) if paths.points.is_empty())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub name: String,

@@ -154,8 +154,8 @@ pub(crate) struct Update {
 pub(crate) struct Dirty {
     buffer: f64,
     bounds: Vec<[f64; 4]>,
+    /// Each row once, those that were removed first.
     changed_rows: Vec<usize>,
-    had_removals: bool,
 }
 
 impl Dirty {
@@ -169,10 +169,6 @@ impl Dirty {
 
     pub(crate) fn changed_rows(&self) -> &[usize] {
         &self.changed_rows
-    }
-
-    pub(crate) fn had_removals(&self) -> bool {
-        self.had_removals
     }
 
     pub(crate) fn touches(&self, tile: TileId) -> bool {
@@ -272,15 +268,10 @@ impl GeoJsonIndex {
             self.hidden = None;
         }
         let rows = self.edits.as_mut().unwrap();
-        let mut dirty = Dirty {
-            buffer: self.options.buffer / EXTENT,
-            bounds: Vec::new(),
-            changed_rows: Vec::new(),
-            had_removals: false,
-        };
+        let mut dirty = Dirty { buffer: self.options.buffer / EXTENT, bounds: Vec::new(), changed_rows: Vec::new() };
         for id in update.remove {
             if let Some(i) = rows.positions.remove(&id) {
-                dirty.had_removals = true;
+                dirty.changed_rows.push(i);
                 rows.replace(i, Parts::default(), &self.features, &mut dirty);
             }
         }
@@ -290,9 +281,7 @@ impl GeoJsonIndex {
                 rows.next += 1;
                 i
             });
-            if !dirty.changed_rows.contains(&i) {
-                dirty.changed_rows.push(i);
-            }
+            dirty.changed_rows.push(i);
             rows.replace(i, parts, &self.features, &mut dirty);
         }
         dirty

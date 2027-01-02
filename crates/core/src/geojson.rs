@@ -556,16 +556,15 @@ impl GeoJsonIndex {
         (self.tile(z, x, y), None)
     }
 
-    /// Attempt to patch `changed_rows` in place inside an existing cached tile `layer`.
-    /// Succeeds only when every changed `(world, row)` produces the exact same number of clipped
-    /// tile features as before (preserving every other feature's `feat_idx` in `layer.features`).
-    /// On success, appends each patched `(tile, feat_idx)` to `patched_out` and returns `true`.
-    /// On failure, leaves `layer` completely unmodified and returns `false`.
+    /// Patch `changed_rows` in the cached tile `layer`, where every other feature keeps its index. Rows
+    /// that are gone leave vacant features, and those after the last one are added at the end.
+    /// Appends each patched `(tile, feat_idx)` to `patched_out`. Returns `false` and changes nothing if
+    /// a feature would have to come between others, or if too many are vacant.
     pub(crate) fn try_patch_tile(
         &self,
         tile: crate::tile::TileId,
         layer: &mut Layer,
-        ordinals: &[(u8, usize)],
+        ordinals: &mut Vec<(u8, usize)>,
         changed_rows: &[usize],
         patched_out: &mut Vec<(crate::tile::TileId, usize)>,
     ) -> bool {
@@ -578,6 +577,8 @@ impl GeoJsonIndex {
         let clip = TileClip::new(tile.z, tile.x, tile.y, &self.options);
         let mut scratch = ClipScratch::default();
         let mut replacements: Vec<(usize, Feature)> = Vec::new();
+        let mut added: Vec<((u8, usize), Feature)> = Vec::new();
+        let mut vacated = 0;
         for &row in changed_rows {
             for world in 0..3usize {
                 let key = (world as u8, row);
@@ -586,18 +587,39 @@ impl GeoJsonIndex {
                 let mut next = start;
                 for source in rows.row_features(world, row, &self.features) {
                     clip.emit(source, &mut scratch, |f| {
-                        replacements.push((next, f));
-                        next += 1;
+                        if next < end {
+                            replacements.push((next, f));
+                            next += 1;
+                        } else {
+                            added.push((key, f));
+                        }
                     });
                 }
-                if next != end {
-                    return false;
+                for i in (next..end).filter(|&i| !layer.features[i].is_vacant()) {
+                    replacements.push((i, Feature::vacant()));
+                    vacated += 1;
                 }
             }
+        }
+        added.sort_by_key(|(key, _)| *key);
+        if added.first().is_some_and(|(key, _)| ordinals.last().is_some_and(|last| key < last)) {
+            return false;
+        }
+        let vacant = || layer.features.iter().filter(|f| f.is_vacant()).count() + vacated;
+        if vacated > 0 && vacant() > PATCHED_TILE.max(layer.features.len() / 4) {
+            return false;
         }
         for (idx, f) in replacements {
             layer.features[idx] = f;
             patched_out.push((tile, idx));
+        }
+        if layer.features.capacity() - layer.features.len() < added.len() {
+            layer.features.reserve_exact(added.len() + layer.features.len() / 16);
+        }
+        for (key, f) in added {
+            patched_out.push((tile, layer.features.len()));
+            layer.features.push(f);
+            ordinals.push(key);
         }
         true
     }
@@ -605,6 +627,8 @@ impl GeoJsonIndex {
 
 /// Tiles with more features are patched by an edit, instead of made again.
 pub(crate) const PATCHED_TILE: usize = 256;
+/// Edits of more rows make the tiles again.
+pub(crate) const MAX_PATCHED_ROWS: usize = 1024;
 
 #[derive(Default)]
 struct ClipScratch {
@@ -1188,10 +1212,10 @@ mod tests {
         let mut index = geojson_index(&data, &json!({"buffer":0}));
         index.enable_updates(&data);
         let mut layer = index.tile(1, 0, 0);
-        index.commit_update(index.prepare_update(&[point(1, -45), point(2, 90)], &[]).unwrap());
+        index.commit_update(index.prepare_update(&[point(1, -45), point(2, -70)], &[]).unwrap());
         let tile = crate::tile::TileId { z: 1, x: 0, y: 0 };
         let mut patched = vec![(tile, 42)];
-        assert!(!index.try_patch_tile(tile, &mut layer, &[(1, 0), (1, 1)], &[0, 1], &mut patched));
+        assert!(!index.try_patch_tile(tile, &mut layer, &mut vec![(1, 0), (1, 2)], &[0, 1], &mut patched));
         assert_eq!(patched, [(tile, 42)]);
         assert!(matches!(layer.features[0].geometry, Geometry::Point([4096, _])));
     }

@@ -53,19 +53,31 @@ impl PointBucket {
     fn patched(mut self, layer: &Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Self> {
         let (mut new, mut changed) = (Vec::new(), Vec::new());
         for index in self.edits.take_stale() {
-            let position = self.features.binary_search_by_key(&index, |f| f.index).ok();
-            let (slot, feature) = match (position, ctx.prepare_bucket_feature(layer, tf, index)) {
-                (Some(slot), Some(feature)) => (slot, feature),
-                (None, None) => continue,
+            let position = self.features.binary_search_by_key(&index, |f| f.index);
+            let feature = ctx.prepare_bucket_feature(layer, tf, index);
+            new.clear();
+            if feature.is_some() {
+                new.extend(tf.points_in_tile(index).map(|p| p.map(|v| v as f32)));
+            }
+            let slot = match (position, feature) {
+                (Ok(slot), Some(feature)) => {
+                    self.features[slot] = feature;
+                    slot
+                }
+                // It keeps its place without any points.
+                (Ok(slot), None) => slot,
+                (Err(_), None) => continue,
+                (Err(slot), Some(feature)) if slot == self.features.len() => {
+                    self.features.push(feature);
+                    self.ranges.push(self.points.len()..self.points.len());
+                    slot
+                }
                 _ => return None,
             };
-            new.clear();
-            new.extend(tf.points_in_tile(index).map(|p| p.map(|v| v as f32)));
             let old = self.ranges[slot].clone();
             let (range, unused) = replace(&mut self.points, old, new.len(), new.iter().copied());
             self.ranges[slot] = range;
             self.edits.unused += unused;
-            self.features[slot] = feature;
             changed.push(slot);
         }
         if self.edits.is_sparse(self.points.len()) {
@@ -91,7 +103,7 @@ impl PointBucket {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.points.is_empty()
+        self.ranges.iter().all(Range::is_empty)
     }
 
     pub(super) fn features(&self) -> &[BucketFeature] {

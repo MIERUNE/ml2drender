@@ -334,7 +334,8 @@ pub(crate) fn prepare<'a>(
         (true, false) => Outline::Everywhere,
     };
     let mut shapes = tile_shapes(layer, ctx, tiles, clip, shared, held, |tf| {
-        Some(fill_bucket_for_tile(layer, ctx, tf, lp.rounding)).filter(|bucket| !bucket.groups.is_empty())
+        Some(fill_bucket_for_tile(layer, ctx, tf, lp.rounding))
+            .filter(|bucket| bucket.groups.iter().any(|(_, polygons)| !polygons.is_empty()))
     })?;
     for shapes in &mut shapes {
         if let Some(idx) = &mut index {
