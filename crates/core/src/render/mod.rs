@@ -47,7 +47,7 @@ mod simd;
 mod tile_warp;
 mod tilted;
 #[cfg(simd)]
-pub(crate) mod v128;
+pub(crate) use simd::lanes as v128;
 #[cfg(simd)]
 pub(crate) mod x4;
 

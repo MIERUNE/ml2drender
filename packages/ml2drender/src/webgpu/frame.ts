@@ -38,7 +38,7 @@ export interface Header {
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
     /** From units of a tile to pixels from the middle of the screen: a turn that also scales, and a shift. */
     rotation?: [number, number, number, number];
-    /** Instead of `rotation`, for buildings of a projected tile: Tilt::bend in crates/core/src/gpu/camera.rs. */
+    /** Instead of `rotation`, for buildings of a projected tile: TileCamera::bend in crates/core/src/gpu/camera.rs. */
     bend?: number[];
     /** The elevation of the view's center in meters, and pixels per meter. */
     heights?: [number, number];

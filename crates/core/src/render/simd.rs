@@ -1,5 +1,7 @@
 //! Portable four-lane drawing operations.
 
+pub(crate) mod lanes;
+
 use fearless_simd::prelude::*;
 use fearless_simd::{f32x4, i32x4, u8x16, u32x4};
 

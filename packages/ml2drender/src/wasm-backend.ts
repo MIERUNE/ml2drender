@@ -498,6 +498,9 @@ export class WasmBackend implements Backend {
   /** Point a core at `view`. */
   private setView(handle: number, view: (CoreView & { pan?: PixelPan }) | CoreBox, projjsonBytes?: Uint8Array) {
     const w = this.wasm;
+    const pitch = 'projjson' in view ? 0 : view.pitch ?? 0;
+    if (w.renderer_set_pitch) check(w, w.renderer_set_pitch(handle, pitch));
+    else if (pitch) throw new Error('This Wasm module does not support pitch');
     if (!('projjson' in view)) {
       const ok = view.pan && w.renderer_set_pixel_pan
         ? w.renderer_set_pixel_pan(handle, view.lng, view.lat, view.zoom, view.width, view.height,

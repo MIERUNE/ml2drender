@@ -225,7 +225,14 @@ enum Part {
     /// Whether they face the camera of a map with terrain.
     Circles(Vec<CircleRow>, bool),
     /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3], Option<SurfacePatch>, Option<Box<Patterned>>),
+    Buildings(
+        Surface,
+        Option<camera::TileCamera>,
+        Option<Ground>,
+        [f64; 3],
+        Option<SurfacePatch>,
+        Option<Box<Patterned>>,
+    ),
     GlobeBuildings(Box<render::GlobeBuildings>),
     Background([f32; 4]),
     /// The color of a globe that does not fill the view.

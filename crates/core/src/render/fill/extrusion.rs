@@ -12,7 +12,7 @@ pub(crate) use on_globe::{GlobeBuildings, globe_extrusions};
 
 use crate::gpu::{
     Surface, SurfacePatch, WALL_TAG,
-    camera::{Camera, GroundChange, Tilt, tile_meter},
+    camera::{Camera, GroundChange, TileCamera, tile_meter},
     extrusion_triangles,
 };
 use crate::query::BuildingTile;
@@ -269,7 +269,7 @@ impl ExtrusionMesh {
 
 pub(crate) struct TileMesh {
     pub(crate) tile: RenderTile,
-    pub(crate) tilt: Tilt,
+    pub(crate) tilt: TileCamera,
     /// Whether the vertices are output pixels, which last for one frame, and not units of the tile.
     pub(crate) pixels: bool,
     pub(crate) mesh: Rc<ExtrusionMesh>,
