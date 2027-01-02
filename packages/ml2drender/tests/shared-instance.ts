@@ -4,7 +4,7 @@
 // Run: node tests/shared-instance.ts (after pnpm build:wasm)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createMapSession, MapRenderer, type StyleSpecification } from '../src/index.ts';
+import { CompiledStyle, createMapSession, MapRenderer, type StyleSpecification } from '../src/index.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 const features = Array.from({ length: 2000 }, (_, i) => {
@@ -294,6 +294,56 @@ try {
     await slow;
     map.dispose();
     assert.deepEqual(oldestTickets, [1, 3, 4, 1]);
+  }
+
+  // First-class CompiledStyle compiles once into the shared Wasm instance and reuses its handle
+  // across zero-TTL renderers without recompiling or evicting from the bounded cache.
+  {
+    const beforeAlloc = allocated.length;
+    const beforeFree = freed.length;
+    const filtered: StyleSpecification = {
+      version: 8,
+      sources: { g: { type: 'geojson', data: { type: 'FeatureCollection', features: [
+        { type: 'Feature', properties: { keep: 1 }, geometry: { type: 'Point', coordinates: [0, 0] } },
+        { type: 'Feature', properties: { keep: 0 }, geometry: { type: 'Point', coordinates: [0, 0] } },
+      ] } } },
+      layers: [
+        { id: 'bg', type: 'background', paint: { 'background-color': '#ffffff' } },
+        { id: 'pt', type: 'circle', source: 'g', paint: { 'circle-color': '#ff0000', 'circle-radius': 10 } },
+      ],
+    };
+    const compiled = await CompiledStyle.compile(filtered, {
+      wasm: module,
+      sourceFilters: { g: ['==', ['get', 'keep'], 1] },
+    });
+    assert.equal(allocated.length, beforeAlloc + 1, 'CompiledStyle.compile allocates one handle');
+    const handle = allocated.at(-1)!;
+    // Inherits wasm and memoryLimit from CompiledStyle when omitted.
+    const r1 = await MapRenderer.init(compiled, { cache: { ttlMs: 0 } });
+    const r2 = await MapRenderer.init(compiled, { cache: { ttlMs: 0 } });
+    const r3 = await MapRenderer.init(compiled); // positive TTL uses a dedicated Wasm instance
+    const dotView = { center: [0, 0] as [number, number], zoom: 0, width: 16, height: 16 };
+    const [img1, img2, img3] = await Promise.all([r1.renderView(dotView), r2.renderView(dotView), r3.renderView(dotView)]);
+    assert.deepEqual(img1.data, img2.data);
+    assert.deepEqual(img1.data, img3.data);
+    assert.deepEqual([...img1.data.subarray((8 * 16 + 8) * 4, (8 * 16 + 8) * 4 + 4)], [255, 0, 0, 255]);
+    assert.equal(allocated.length, beforeAlloc + 2, 'zero-TTL renderers reuse handle; dedicated instance compiles once');
+    assert.equal(freed.length, beforeFree + 1, 'dedicated instance frees its temporary handle, keeping compiled handle live');
+    // Option mismatches and duplicate sourceFilters reject cleanly.
+    await assert.rejects(MapRenderer.init(compiled, { sourceFilters: { g: true } }), TypeError);
+    await assert.rejects(MapRenderer.init(compiled, { wasm }), TypeError);
+    await assert.rejects(MapRenderer.init(compiled, { memoryLimit: 64 << 20 }), RangeError);
+    // Disposing CompiledStyle frees its handle once and rejects new cores, while a live positive-TTL core keeps rendering.
+    compiled.dispose();
+    compiled[Symbol.dispose]();
+    assert.equal(freed.length, beforeFree + 2);
+    assert.equal(freed.at(-1), handle);
+    await assert.rejects(MapRenderer.init(compiled), /disposed/);
+    await assert.rejects(r1.renderView(dotView), /disposed/);
+    assert.deepEqual((await r3.renderView(dotView)).data, img1.data);
+    r1.dispose();
+    r2.dispose();
+    r3.dispose();
   }
 } finally {
   WebAssembly.instantiate = instantiate;

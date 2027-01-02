@@ -1,8 +1,8 @@
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
-  attachMapCanvas, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
+  attachMapCanvas, CompiledStyle, createCache, createCanvasPresenter, createMapSession, createMercatorMotion, createOverlayCollector,
   FeatureSet, fitMercatorBounds, MapRenderer, transformMercatorView,
-  type ClusterFeature, type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult,
+  type ClusterFeature, type CompileStyleOptions, type MapCanvasController, type CanvasPresenter, type DisplaySession, type FeatureQueryResult,
   type FeatureState, type InitOptions, type MapImage, type OverlayCollector, type OverlayRegistration,
   type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View, type WorkerMapSession,
 } from '../src/index';
@@ -253,3 +253,11 @@ function editSites(features: FeatureSet['data']['features']) {
   sites.transfer(moved);
   return source;
 }
+
+async function reuseCompiledStyle(style: StyleSpecification, options: CompileStyleOptions) {
+  using compiled: CompiledStyle = await CompiledStyle.compile(style, { ...options, wasm });
+  const renderer: MapRenderer = await MapRenderer.init(compiled, { cache: { ttlMs: 0 } });
+  renderer.dispose();
+  compiled.dispose();
+}
+void reuseCompiledStyle;

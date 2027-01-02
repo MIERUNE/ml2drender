@@ -16,9 +16,9 @@ import type { GlyphLoader, InitOptions, RetryPolicy } from './index.ts';
 import type { WasmCache } from './shared-cache.ts';
 import type { StyleEdit } from './snapshot.ts';
 import {
-  assertDrawable, cachedStyle, compileHandle, discardInstance, isLocalStyle,
-  type LocalStyle, OVERLAP_RENDERS, panView, type PixelPan, projections, readGlyphNeeds,
-  screenCamera, styles, takeFeatureIndex, wasmCoordinates, type ViewArgs, viewArgs, type WasmExports,
+  assertDrawable, cachedStyle, compileHandle, discardInstance, isCompiledStyleRef, isLocalStyle,
+  OVERLAP_RENDERS, panView, type PixelPan, projections, readGlyphNeeds,
+  screenCamera, type StyleInput, styles, takeFeatureIndex, wasmCoordinates, type ViewArgs, viewArgs, type WasmExports,
 } from './wasm-bridge.ts';
 import {
   brokenInstances, check, encoder, gpuFrameOutput, markTrap, numericOutput, outputText, withBytes, withOutput, withText,
@@ -90,8 +90,8 @@ export class WasmBackend implements Backend {
   private readonly wasm: WasmExports;
   private readonly coordinates: ReturnType<typeof wasmCoordinates>;
   private readonly resources: WasmResourceLoader;
-  /** JSON, its bytes, or an isolated snapshot including host glyphs. */
-  private style: string | Uint8Array | LocalStyle;
+  /** JSON, its bytes, an isolated snapshot including host glyphs, or a caller-owned compiled style. */
+  private style: StyleInput;
   private glyphPattern?: RegExp;
   private images?: ImageSet;
   snapshot: StyleSnapshot;
@@ -100,7 +100,7 @@ export class WasmBackend implements Backend {
   constructor(
     settings: BackendSettings,
     wasm: WasmExports,
-    style: string | Uint8Array | LocalStyle,
+    style: StyleInput,
     snapshot: StyleSnapshot,
     sourceFilters?: string,
   ) {
@@ -747,7 +747,16 @@ export class WasmBackend implements Backend {
     const w = this.wasm;
     const scope = this.settings.shared?.acquire(w, this.settings.clock());
     let handle: number;
-    if (style instanceof Uint8Array) {
+    if (isCompiledStyleRef(style)) {
+      if (style.disposed) throw new Error('CompiledStyle has been disposed');
+      if (this.wasm === style.wasm && !brokenInstances.has(style.wasm)) {
+        handle = this.wasm.renderer_from_style(style.handle, ...args);
+      } else {
+        const id = compileHandle(this.wasm, style.input, true);
+        handle = this.wasm.renderer_from_style(id, ...args);
+        if (!brokenInstances.has(this.wasm)) this.wasm.style_free(id);
+      }
+    } else if (style instanceof Uint8Array) {
       handle = withBytes(w, style, (ptr, len) => create(ptr, len, ...args, +this.settings.fixed));
     } else {
       // A local font table belongs to just this renderer. Composed overlays
