@@ -356,6 +356,19 @@ await session.submitView({ ...view, bearing: 30 }); // Keeps the grid.
 
 Use the drawing loop above. On the presented map, `project` and `unproject` convert between
 longitude/latitude and CSS pixels, and `queryRenderedFeatures` takes those same pixels.
+`screenToCrs` and `crsToScreen` convert between CSS pixels and the units of `crs` directly, such as
+meters, so that coordinates edited in that CRS need no detour through degrees. GeoJSON sources
+still take longitude and latitude.
+
+```ts
+const map = session.presented.getSnapshot();
+const xy = map?.screenToCrs([event.offsetX, event.offsetY]); // [x, y] in EPSG:32654
+```
+
+Here x points to the right and y up on a map without bearing, whatever axis order the CRS
+defines. In the Japanese plane rectangular CRS, x is thus the easting, which surveyors call Y.
+Both functions return `null` for a frame without an explicit `crs`.
+
 A center outside the CRS is rejected. To restore the style projection, submit a complete
 snapshot without `crs`.
 
@@ -837,7 +850,8 @@ Coordinates are CSS pixels from the top left of the displayed image. Size the im
 to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped margin, bearing,
 zoom limits and the active projection. Mercator preserves explicit longitude wraps.
 An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
-return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
+return `null`. For a frame with an explicit CRS, `screenToCrs` and `crsToScreen` use CRS units
+instead, like `project` and `unproject` of `ProjectedRenderer`.
 
 The displayed map also has the `attributions` and `isLoading` of its frame. Use them for a credit line
 that matches the picture and for a loading indicator. See [source attribution](#source-attribution) before
