@@ -10,6 +10,7 @@ use super::{
 };
 use render::raster::{LayerBlend, Target};
 use render::raster_layer::RasterParams;
+use std::rc::Rc;
 
 /// Per-frame state used only when painting a full target. Reuse it across layers.
 pub(super) struct FullDraw<'a> {
@@ -17,7 +18,12 @@ pub(super) struct FullDraw<'a> {
     pub(super) placement_margin: f64,
     pub(super) warp: Option<&'a reproject::Warp>,
     pub(super) warped_pending: bool,
-    pub(super) heatmaps: Vec<render::heatmap::HeatmapResult>,
+    pub(super) heatmaps: Vec<Rc<render::heatmap::HeatmapResult>>,
+    /// With bands of rows: what those of one picture share of its buildings, by layer.
+    #[cfg(feature = "cpu-extrusion")]
+    pub(super) held_buildings: Option<&'a mut HashMap<usize, Option<render::extrusion::Held>>>,
+    /// The heatmap of each layer, for the next band of the picture.
+    pub(super) held_heatmaps: Option<&'a mut HashMap<usize, Option<Rc<render::heatmap::HeatmapResult>>>>,
     pub(super) last_bucket_use: HashMap<(&'a str, usize), (usize, bool)>,
     pub(super) index: Option<&'a mut FeatureIndex>,
     pub(super) padding: &'a mut [f64],
@@ -174,7 +180,15 @@ impl Renderer {
                 self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
                     LayerType::Heatmap => {
                         let Some(draw) = full.as_mut() else { return };
-                        if let Some(hm) = render::heatmap::draw_heatmap(dest, layer, lctx, tiles) {
+                        let held = draw.held_heatmaps.as_ref().and_then(|held| held.get(&i).cloned());
+                        let hm = match held {
+                            Some(hm) => hm.inspect(|hm| hm.blend_all(dest)),
+                            None => render::heatmap::draw_heatmap(dest, layer, lctx, tiles).map(Rc::new),
+                        };
+                        if let Some(held) = &mut draw.held_heatmaps {
+                            held.insert(i, hm.clone());
+                        }
+                        if let Some(hm) = hm {
                             #[cfg(feature = "scene-capture")]
                             if let Some(scene) = draw.scene.as_deref_mut().filter(|_| capture)
                                 && hm.has_alpha()
@@ -189,11 +203,17 @@ impl Renderer {
                         let partial = full.is_none();
                         #[cfg(feature = "scene-capture")]
                         let mut scene = None;
+                        #[cfg(feature = "cpu-extrusion")]
+                        let mut held = None;
                         let (index, pad) = match full.as_mut() {
                             Some(draw) => {
                                 #[cfg(feature = "scene-capture")]
                                 {
                                     scene = draw.scene.as_deref_mut().filter(|_| capture);
+                                }
+                                #[cfg(feature = "cpu-extrusion")]
+                                if *layer.layer_type() == LayerType::FillExtrusion {
+                                    held = draw.held_buildings.as_deref_mut().map(|h| h.entry(i).or_default());
                                 }
                                 let index =
                                     draw.index.as_deref_mut().and_then(|index| (!index.skip(i)).then_some(index));
@@ -212,6 +232,8 @@ impl Renderer {
                             pad,
                             #[cfg(feature = "cpu-extrusion")]
                             partial,
+                            #[cfg(feature = "cpu-extrusion")]
+                            held,
                             #[cfg(feature = "scene-capture")]
                             scene,
                         );
@@ -226,7 +248,7 @@ impl Renderer {
                 if let Some(off) = &offscreen {
                     #[cfg(feature = "scene-capture")]
                     if let Some(scene) = full.and_then(|f| f.scene.as_deref_mut())
-                        && off.px.iter().any(|p| p[3] > 0)
+                        && off.px.data.iter().any(|p| p[3] > 0)
                     {
                         scene.require_raster(i);
                     }
@@ -250,6 +272,7 @@ impl Renderer {
         index: Option<&mut FeatureIndex>,
         pad: Option<render::PaintPadHint<'_>>,
         #[cfg(feature = "cpu-extrusion")] partial: bool,
+        #[cfg(feature = "cpu-extrusion")] held: Option<&mut Option<render::extrusion::Held>>,
         #[cfg(feature = "scene-capture")] scene: Option<&mut Scene>,
     ) {
         match layer.layer_type() {
@@ -267,7 +290,20 @@ impl Renderer {
             }
             #[cfg(feature = "cpu-extrusion")]
             LayerType::FillExtrusion => {
-                render::draw_fill_extrusion(target, layer, ctx, tiles, !self.tiled(), partial, index);
+                let extrusions = self.style.layers.iter().filter(|l| *l.layer_type() == LayerType::FillExtrusion);
+                // Fog stays behind buildings.
+                let shared_depth = extrusions.count() > 1 || self.pitch > 60.;
+                render::draw_fill_extrusion(
+                    target,
+                    layer,
+                    ctx,
+                    tiles,
+                    !self.tiled(),
+                    partial,
+                    shared_depth,
+                    index,
+                    held,
+                );
             }
             LayerType::Line => render::line::draw(
                 target,

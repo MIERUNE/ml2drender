@@ -375,7 +375,7 @@ fn projected_raw_line_preserves_curvature() {
         #[cfg(feature = "scene-capture")]
         None,
     );
-    let key = crate::render::BucketKey::geometry(&style.layers[0], &ctx);
+    let key = crate::render::BucketKey::geometry(&style.layers[0], &ctx, &tf.tile);
     let bucket = tf.cached_bucket::<LineBucket>(key).unwrap();
     let geom = bucket.geom.borrow();
     let LineGeom::Raw(raw) = &*geom else { panic!("expected fast path") };
@@ -650,7 +650,7 @@ fn draw_world(paths: Vec<Vec<[i32; 2]>>, ty: GeomType, draws: usize) -> Vec<[u8;
             #[cfg(feature = "scene-capture")]
             None,
         );
-        px = target.px;
+        px = target.px.data;
     }
     px
 }

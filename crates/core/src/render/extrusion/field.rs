@@ -242,8 +242,34 @@ pub(super) fn field(
     let m_per_cell = ((m_per_px * grid.scale).log2() * 1024.).round() / 1024.;
     let m_per_cell = m_per_cell.exp2();
     let casts = light.casts_shadows();
-    let mut shapes = collect(layer, ctx, tiles, buildings, &grid, m_per_cell);
-    let max_height = shapes.shapes.iter().fold(0f32, |v, s| v.max(s.height));
+    // A projection can drop footprints, which only their points tell.
+    let known = (!ctx.transform.is_projected()).then(|| heights(tiles, buildings));
+    let polygon = |height: f32| -> Vec<_> { area(f64::from(height)).into_iter().map(|p| grid.at(p)).collect() };
+    let ao_cells = if ao.intensity > 0. { (ao.radius_m / m_per_cell) as f32 } else { 0. };
+    let pad = (ao_cells.ceil() as usize).min(super::MAX_PAD_PX);
+    let shift = (4 * pad).next_power_of_two().trailing_zeros().clamp(6, 9);
+    let width = f64::from(1u32 << shift);
+    let reach = |h: f32| if casts { f64::from(h) / m_per_cell * light.tan_polar } else { 0. };
+    // Leave out what no strip will look at, with a cell to spare for rounding.
+    let window = known.filter(|&(height, _)| height > 0.).map(|(height, raised)| {
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for [x, y] in polygon(height) {
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        let beside = pad as f64 + 2. + 1.;
+        // Strips start and end at whole multiples of their width, and a moving view gets 64 more rows.
+        let [l, t, r, b] =
+            [b[0] - 2. - width - beside, b[1] - 67. - beside, b[2] + 2. + width + beside, b[3] + 67. + beside];
+        // Shadows below raised structures merge on their way, so all before them count.
+        [l, if raised { f64::NEG_INFINITY } else { t }, r, b]
+    });
+    #[cfg(test)]
+    let window = window.filter(|_| !super::tests::ALL_CASTERS.get());
+    let needed = |[left, top, right, bottom]: [f64; 4], height: f32| {
+        window.is_none_or(|[l, t, r, b]| !(right < l || left > r || top > b || bottom + reach(height) < t))
+    };
+    let mut shapes = collect(layer, ctx, tiles, buildings, &grid, m_per_cell, needed);
+    let max_height = known.map_or_else(|| shapes.shapes.iter().fold(0f32, |v, s| v.max(s.height)), |k| k.0);
     if max_height <= 0. {
         if !partial && let Some(store) = ctx.shadow_strips {
             store.borrow_mut().remove(layer.id());
@@ -251,8 +277,6 @@ pub(super) fn field(
         return None;
     }
     let step = (f64::from(max_height) / STEPS).log2().ceil().exp2();
-    let ao_cells = if ao.intensity > 0. { (ao.radius_m / m_per_cell) as f32 } else { 0. };
-    let pad = (ao_cells.ceil() as usize).min(super::MAX_PAD_PX);
     // Occlusion from beyond the padding depends on where a strip starts.
     let store = ctx.shadow_strips.filter(|_| ctx.keep_buckets && ao_cells <= super::MAX_PAD_PX as f32);
     if store.is_none()
@@ -273,18 +297,15 @@ pub(super) fn field(
     key.write_u64(ctx.transform.crs_key().unwrap_or(0));
     let key = key.finish();
 
-    let polygon: Vec<_> = area(f64::from(max_height)).into_iter().map(|p| grid.at(p)).collect();
+    let polygon = polygon(max_height);
     if !polygon.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
         return None;
     }
-    let shift = (4 * pad).next_power_of_two().trailing_zeros().clamp(6, 9);
-    let width = f64::from(1u32 << shift);
     let across = polygon.iter().map(|p| p[0]);
     let first = ((across.clone().fold(f64::INFINITY, f64::min) - 2.) / width).floor() as i64;
     let last = ((across.fold(f64::NEG_INFINITY, f64::max) + 2.) / width).floor() as i64;
     let count = usize::try_from(last.checked_sub(first)?.checked_add(1)?).ok()?;
 
-    let reach = |h: f32| if casts { f64::from(h) / m_per_cell * light.tan_polar } else { 0. };
     let mut causes = vec![Vec::new(); count];
     for (i, (shape, &hash)) in shapes.shapes.iter().zip(&shapes.hashes).enumerate() {
         let [left, top, right, bottom] = shape.bbox;
@@ -393,6 +414,22 @@ pub(super) fn field(
     Some((field, grid))
 }
 
+/// The greatest height, and whether any building hangs over the ground.
+fn heights(tiles: &[TileFeatures], buildings: &Buildings) -> (f32, bool) {
+    let (mut height, mut raised) = (0f32, false);
+    buildings.visit(|i, b| {
+        let (top, base) = (b.height as f32, b.base as f32);
+        let hangs = base > 0.01 && top > base;
+        if b.is_area()
+            && (top > height || hangs && !raised)
+            && b.footprints().any(|f| !f.triangles.is_empty() && !repeated(tiles, i, &f.points[..f.ring_lens[0]]))
+        {
+            (height, raised) = (height.max(top), raised || hangs);
+        }
+    });
+    (height, raised)
+}
+
 fn collect(
     layer: &Layer,
     ctx: &Ctx,
@@ -400,6 +437,7 @@ fn collect(
     buildings: &Buildings,
     grid: &Grid,
     m_per_cell: f64,
+    needed: impl Fn([f64; 4], f32) -> bool,
 ) -> Shapes {
     let mut out = Shapes {
         shapes: Vec::new(),
@@ -460,7 +498,7 @@ fn collect(
                 bbox = [bbox[0].min(p[0]), bbox[1].min(p[1]), bbox[2].max(p[0]), bbox[3].max(p[1])];
                 p
             }));
-            if super::off_map(ctx, &out.points[start..]) {
+            if !needed(bbox, b.height as f32) || super::off_map(ctx, &out.points[start..]) {
                 out.points.truncate(start);
                 continue;
             }

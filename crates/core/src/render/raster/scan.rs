@@ -6,8 +6,13 @@ use super::{Rgba, Target};
 
 /// Visit pixels whose centers are covered by the triangle (top-left fill rule), with
 /// barycentric weights.
-pub fn for_each_pixel(w: usize, h: usize, p: [[f64; 2]; 3], mut f: impl FnMut(usize, usize, [f64; 3])) {
-    let Some(setup) = Setup::new([0, 0, w, h], p) else { return };
+pub fn for_each_pixel(w: usize, h: usize, p: [[f64; 2]; 3], f: impl FnMut(usize, usize, [f64; 3])) {
+    for_each_pixel_in([0, 0, w, h], p, f);
+}
+
+/// `for_each_pixel` within `[x0, y0, x1, y1]`.
+pub fn for_each_pixel_in(clip: [usize; 4], p: [[f64; 2]; 3], mut f: impl FnMut(usize, usize, [f64; 3])) {
+    let Some(setup) = Setup::new(clip, p) else { return };
     setup.runs(|y, x0, x1| {
         let cy = y as f64 + 0.5;
         for x in x0..x1 {
@@ -26,7 +31,12 @@ pub fn for_each_pixel(w: usize, h: usize, p: [[f64; 2]; 3], mut f: impl FnMut(us
 
 /// `for_each_pixel` by runs: `f(y, x0, x1)` for the covered pixels `x0..x1` of row `y`.
 pub fn for_each_run(w: usize, h: usize, p: [[f64; 2]; 3], f: impl FnMut(usize, usize, usize)) {
-    if let Some(setup) = Setup::new([0, 0, w, h], p) {
+    for_each_run_in([0, 0, w, h], p, f);
+}
+
+/// `for_each_run` within `[x0, y0, x1, y1]`.
+pub fn for_each_run_in(clip: [usize; 4], p: [[f64; 2]; 3], f: impl FnMut(usize, usize, usize)) {
+    if let Some(setup) = Setup::new(clip, p) {
         setup.runs(f);
     }
 }

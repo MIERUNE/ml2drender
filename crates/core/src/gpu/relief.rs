@@ -93,7 +93,7 @@ impl Depth {
             let points = tri.map(|[x, y, z, _]| {
                 [(f32::from_bits(x) as f64 / step) as f32, (f32::from_bits(y) as f64 / step) as f32, f32::from_bits(z)]
             });
-            super::software::rasterize(size, &mut pixels, points, |_, _, _| {});
+            super::software::rasterize(super::software::Strip::whole(size), &mut pixels, points, |_, _, _| {});
         };
         if let Some(rows) = rows {
             for &tri in rows.as_chunks::<3>().0 {

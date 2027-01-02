@@ -2,15 +2,15 @@
 //!
 //! The triangles of the ground only leave their depth. Every pixel then looks up the map once, however many triangles
 //! cover it, and these are so small that the work of each would count.
-use super::{Camera, Drape, Pixel, sample};
-use crate::render::raster::for_each_run;
+use super::{Camera, Drape, Map, Pixel, Strip, sample};
+use crate::render::raster::for_each_run_in;
 
 /// Pixels at a time.
 const RUN: usize = 64;
 
 /// The ground as far as it has been drawn.
 pub(super) struct Ground {
-    size: [usize; 2],
+    strip: Strip,
     /// The inverse of the distance from the camera, which is 1 in the center of the view. Zero without ground.
     near: Vec<f32>,
     /// The light times that, if it counts.
@@ -18,9 +18,9 @@ pub(super) struct Ground {
 }
 
 impl Ground {
-    pub(super) fn new(size: [usize; 2], lit: bool) -> Self {
-        let n = size[0] * size[1];
-        Self { size, near: vec![0.; n], light: vec![0.; if lit { n } else { 0 }] }
+    pub(super) fn new(strip: Strip, lit: bool) -> Self {
+        let n = strip.len();
+        Self { strip, near: vec![0.; n], light: vec![0.; if lit { n } else { 0 }] }
     }
 
     /// A triangle of `Camera::ground_vertices`.
@@ -39,9 +39,9 @@ impl Ground {
         let [n0, nx, ny] = along(near);
         let lit = !self.light.is_empty();
         let [l0, lx, ly] = if lit { along([0, 1, 2].map(|i| v[i][3] * near[i])) } else { [0.; 3] };
-        let [w, h] = self.size;
-        for_each_run(w, h, p, |y, x0, x1| {
-            let row = y * w + x0..y * w + x1;
+        let strip = self.strip;
+        for_each_run_in(strip.clip(), p, |y, x0, x1| {
+            let row = strip.start(y) + x0..strip.start(y) + x1;
             let (dx, dy) = (x0 as f64 + 0.5 - p[0][0], y as f64 + 0.5 - p[0][1]);
             let (n, step) = ((n0 + nx * dx + ny * dy) as f32, nx as f32);
             if !lit {
@@ -65,20 +65,19 @@ impl Ground {
     pub(super) fn paint(
         mut self,
         drape: Drape,
-        map: &[Pixel],
-        picture: [usize; 2],
+        [w, h]: [usize; 2],
+        map: Map,
         bare: Pixel,
         strength: f64,
         output: &mut [Pixel],
     ) -> Vec<f32> {
-        let [w, h] = self.size;
         let center = [w as f64 * 0.5, h as f64 * 0.5];
         let mut at = [[0f32; RUN]; 2];
-        for y in 0..h {
+        for y in self.strip.top..self.strip.bottom {
             let row = drape.row(center, y as f64 + 0.5);
             for x in (0..w).step_by(RUN) {
                 let n = RUN.min(w - x);
-                let run = y * w + x..y * w + x + n;
+                let run = self.strip.start(y) + x..self.strip.start(y) + x + n;
                 let near = &mut self.near[run.clone()];
                 if near.iter().all(|n| *n <= 0.) {
                     near.fill(f32::INFINITY);
@@ -88,7 +87,7 @@ impl Ground {
                 let out = &mut output[run.clone()];
                 for (i, out) in out.iter_mut().enumerate() {
                     if near[i] > 0. {
-                        *out = look_up(map, picture, [at[0][i], at[1][i]]).unwrap_or(bare);
+                        *out = look_up(map, [at[0][i], at[1][i]]).unwrap_or(bare);
                     }
                 }
                 if !self.light.is_empty() {
@@ -112,7 +111,8 @@ impl Ground {
 
 /// `None` outside the picture.
 #[inline]
-fn look_up(map: &[Pixel], [w, h]: [usize; 2], [x, y]: [f32; 2]) -> Option<Pixel> {
+fn look_up(map: Map, [x, y]: [f32; 2]) -> Option<Pixel> {
+    let [w, h] = map.size;
     // Also without a place.
     if !(x >= 0. && y >= 0. && x < w as f32 && y < h as f32) {
         return None;
@@ -120,16 +120,16 @@ fn look_up(map: &[Pixel], [w, h]: [usize; 2], [x, y]: [f32; 2]) -> Option<Pixel>
     let (left, top) = ((x - 0.5).max(0.), (y - 0.5).max(0.));
     let (i, j) = (left as usize, top as usize);
     if i + 1 >= w || j + 1 >= h {
-        return Some(sample(map, [w, h], [x, y].map(f64::from)));
+        return Some(sample(map, [x, y].map(f64::from)));
     }
-    let (upper, lower) = (&map[j * w + i..][..2], &map[(j + 1) * w + i..][..2]);
+    let (upper, lower) = (&map.row(j)[i..][..2], &map.row(j + 1)[i..][..2]);
     let [a, b, c, d] = [upper[0], upper[1], lower[0], lower[1]];
     // Most of a map has one color.
     if a == b && c == d && a == c {
         return Some(a);
     }
     if [a, b, c, d].iter().any(|p| p[3] < 255) {
-        return Some(sample(map, [w, h], [x, y].map(f64::from)));
+        return Some(sample(map, [x, y].map(f64::from)));
     }
     let (u, v) = (left - i as f32, top - j as f32);
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;

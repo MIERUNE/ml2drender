@@ -322,8 +322,9 @@ impl Sky {
                 let src255 = color.map(|c| c * share * 255.);
                 let rest = 1. - color[3] * share;
                 let row_off = y * w + x0;
+                let deep = if has_depth { target.depth_row(y) + x0 } else { 0 };
                 let pixels = &mut target.px[row_off..row_off + (x1 - x0)];
-                let depths = if has_depth { &target.depth[row_off..row_off + (x1 - x0)] } else { &[] };
+                let depths = if has_depth { &target.depth[deep..deep + (x1 - x0)] } else { &[] };
                 let mut world_iter = warp.pixel_world_row(y, x0, x1);
                 blend_fog_row(pixels, depths, &mut world_iter, src255, rest);
             }
@@ -362,8 +363,9 @@ impl Sky {
             let dist_cz = -dist * cz_g;
             for y in y0..y1 {
                 let row_off = y * w + x0;
+                let deep = if has_depth { target.depth_row(y) + x0 } else { 0 };
                 let pixels = &mut target.px[row_off..row_off + (x1 - x0)];
-                let depths = if has_depth { &target.depth[row_off..row_off + (x1 - x0)] } else { &[] };
+                let depths = if has_depth { &target.depth[deep..deep + (x1 - x0)] } else { &[] };
                 let dy = (y as f64 + 0.5 - cy) * inv_ratio;
                 let (ux_step, uy_step) = (rcos * inv_ratio, -rsin * inv_ratio);
                 let dx0 = (x0 as f64 + 0.5 - cx) * inv_ratio;
@@ -420,8 +422,9 @@ impl Sky {
         let upright = camera.upright();
         for y in y0..y1 {
             let row_off = y * w + x0;
+            let deep = if has_depth { target.depth_row(y) + x0 } else { 0 };
             let pixels = &mut target.px[row_off..row_off + (x1 - x0)];
-            let depths = if has_depth { &target.depth[row_off..row_off + (x1 - x0)] } else { &[] };
+            let depths = if has_depth { &target.depth[deep..deep + (x1 - x0)] } else { &[] };
             for (dx, (px, p)) in pixels.iter_mut().zip(warp.pixel_world_row(y, x0, x1)).enumerate() {
                 if !p[0].is_finite() || (has_depth && depths[dx] > 0.) {
                     continue;
@@ -644,10 +647,10 @@ mod tests {
             let (bsin, bcos) = view.bearing.to_radians().sin_cos();
             (proj, bsin, bcos)
         });
-        for (i, p) in warp.pixel_world().enumerate() {
+        for (i, p) in warp.pixel_world_rows(y0..y1) {
             let (x, y) = (i % w, i / w);
-            let hidden = target.depth.get(i).is_some_and(|&d| d > 0.);
-            if hidden || !(x0..x1).contains(&x) || !(y0..y1).contains(&y) {
+            let hidden = !target.depth.is_empty() && target.depth[target.depth_row(y) + x] > 0.;
+            if hidden || !(x0..x1).contains(&x) {
                 continue;
             }
             let p = if let Some((proj, bsin, bcos)) = &exact_globe {
@@ -756,7 +759,7 @@ mod tests {
             let sky_diff = fast
                 .px
                 .iter()
-                .zip(&ref_t.px)
+                .zip(ref_t.px.iter())
                 .flat_map(|(a, b)| (0..4).map(move |c| a[c].abs_diff(b[c])))
                 .max()
                 .unwrap_or(0);
@@ -767,7 +770,7 @@ mod tests {
             sky.draw_fog(&mut fast, &view, &warp, 0.85);
             draw_fog_reference(&sky, &mut ref_t, &view, &warp, 0.85);
             let mut worst = (0u8, 0usize, 0usize, [0u8; 4], [0u8; 4]);
-            for (i, (&a, &b)) in fast.px.iter().zip(&ref_t.px).enumerate() {
+            for (i, (&a, &b)) in fast.px.iter().zip(ref_t.px.iter()).enumerate() {
                 let (x, y) = (i % 93, i / 93);
                 let d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
                 if d > worst.0 {

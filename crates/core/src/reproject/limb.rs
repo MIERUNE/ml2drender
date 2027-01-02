@@ -248,13 +248,16 @@ impl Warp {
     /// Conflation-free subpixel anti-aliasing along non-globe projection domain boundaries.
     /// No-op for globe projections and full-coverage views (`all_valid == true`).
     pub(crate) fn apply_boundary_aa(&self, target: &mut Target) {
+        let drawn = target.clip[1] * target.w..target.clip[3] * target.w;
+        let held = |i: &usize| drawn.contains(i);
         let pixels = self.boundary_pixels();
         if pixels.is_empty() {
             return;
         }
         // Snapshot pre-scaled neighbor colors before mutating any `center_inside` boundary pixel.
-        let saved: Vec<[u8; 4]> = pixels.iter().map(|bp| bp.neighbor.map_or([0; 4], |ni| target.px[ni])).collect();
-        for (bp, bg_u8) in pixels.iter().zip(saved) {
+        let saved: Vec<[u8; 4]> =
+            pixels.iter().map(|bp| bp.neighbor.filter(held).map_or([0; 4], |ni| target.px[ni])).collect();
+        for (bp, bg_u8) in pixels.iter().zip(saved).filter(|(bp, _)| drawn.contains(&bp.idx)) {
             let cov = bp.cov16 as f32 * (1.0 / 16.0);
             if bp.center_inside {
                 let p = target.px[bp.idx];

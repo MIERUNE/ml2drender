@@ -1325,7 +1325,7 @@ mod tests {
                         shader.triangle(&mut got, mask, tri, vary);
                         raster::triangle(&mut expected, mask, tri, vary, &mut |v| shader.shade(v));
                         assert!(expected.px.iter().any(|p| *p != [41, 76, 9, 110]));
-                        for (i, (actual, want)) in got.px.iter().zip(&expected.px).enumerate() {
+                        for (i, (actual, want)) in got.px.iter().zip(&expected.px.data).enumerate() {
                             assert_eq!(
                                 actual,
                                 want,
@@ -1379,7 +1379,7 @@ mod tests {
                         };
                         raster::triangle(&mut expected, None, [q[0], q[1], q[2]], [v[0], v[1], v[2]], &mut shade);
                         raster::triangle(&mut expected, None, [q[0], q[2], q[3]], [v[0], v[2], v[3]], &mut shade);
-                        for (a, e) in actual.px.iter().zip(&expected.px) {
+                        for (a, e) in actual.px.iter().zip(&expected.px.data) {
                             for k in 0..4 {
                                 assert!(
                                     a[k].abs_diff(e[k]) <= 1,

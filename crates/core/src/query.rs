@@ -827,7 +827,7 @@ pub(crate) fn hits_without_index(hits: &str) -> Vec<serde_json::Value> {
 }
 
 #[cfg(test)]
-mod proptests;
+pub(crate) mod proptests;
 
 #[cfg(test)]
 mod spatial_tests {

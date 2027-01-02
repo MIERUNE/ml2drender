@@ -1293,9 +1293,14 @@ impl Warp {
         }
     }
 
+    /// Whether this is a flat Mercator map under a tilted camera.
+    pub(crate) fn is_tilted_plane(&self) -> bool {
+        self.globe && self.globeness == 0.
+    }
+
     /// The world copy of a tile that is on the map, whatever `tile.wrap` is. A tilted flat map has them all.
     pub(crate) fn tile_wrap(&self, tile: &crate::tile::RenderTile) -> f64 {
-        if self.globe && self.globeness == 0. {
+        if self.is_tilted_plane() {
             return tile.wrap.into();
         }
         let n = (1u64 << tile.canonical.z) as f64;
@@ -1343,6 +1348,15 @@ impl Warp {
     pub(crate) fn pixel_world_row(&self, y: usize, x0: usize, x1: usize) -> impl Iterator<Item = [f64; 2]> + '_ {
         let o = self.offset;
         self.world_row(y + o, x0 + o, x1 + o)
+    }
+
+    /// `pixel_world` of some rows, with the pixels' indices.
+    pub(crate) fn pixel_world_rows(
+        &self,
+        rows: std::ops::Range<usize>,
+    ) -> impl Iterator<Item = (usize, [f64; 2])> + '_ {
+        let ([w, _], o) = (self.size, self.offset);
+        rows.flat_map(move |y| (y * w..).zip(self.world_row(y + o, o, o + w)))
     }
 
     // A cell can straddle the limb even if all four corners miss the disk.
@@ -1943,7 +1957,12 @@ impl Warp {
                                                 (sy3 + 0.5) as f32,
                                             );
                                             if let Some(c) = x4::sample_linear_texels_norm_skip(
-                                                &src.px, src.w, src.h, tx, ty, &k_simd,
+                                                &src.px.data,
+                                                src.w,
+                                                src.h,
+                                                tx,
+                                                ty,
+                                                &k_simd,
                                             ) {
                                                 x4::blend_unit4(
                                                     dst,
@@ -2022,7 +2041,7 @@ impl Warp {
                 }
             }
         }
-        src.px.fill([0; 4]);
+        src.px.data.fill([0; 4]);
     }
 }
 
@@ -3387,7 +3406,7 @@ mod tests {
                 let mut actual = Target::cleared(warp.size[0], warp.size[1], [40, 60, 80, 255]);
                 warp.composite(&mut src, &t, &mut actual);
                 assert!(src.px.iter().all(|&p| p == [0; 4]), "src must be cleared");
-                for (idx, (e, a)) in expected.px.iter().zip(&actual.px).enumerate() {
+                for (idx, (e, a)) in expected.px.iter().zip(&actual.px.data).enumerate() {
                     for ch in 0..4 {
                         assert!(
                             e[ch].abs_diff(a[ch]) <= 1,

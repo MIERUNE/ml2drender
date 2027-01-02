@@ -21,6 +21,9 @@ pub use compiled_style::CompiledStyle;
 mod delivery;
 #[cfg(test)]
 use delivery::is_simple_lossless_webp;
+mod bands;
+#[doc(hidden)]
+pub use bands::{RowFormat, Still};
 mod draw_view;
 mod edits;
 mod export;
@@ -1959,7 +1962,7 @@ impl Renderer {
                 Ok(())
             })?;
         }
-        Ok(target.px.into_flattened())
+        Ok(target.px.data.into_flattened())
     }
 
     /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`);
@@ -2199,7 +2202,7 @@ impl Renderer {
             clear,
             None,
         );
-        base.pixels = surface.px;
+        base.pixels = surface.px.data;
     }
 
     fn index_scroll_base<'a>(
@@ -2511,6 +2514,9 @@ impl Renderer {
             warped_pending: false,
             // Heatmaps have no depth test. Reapply them over opaque-pass pixels.
             heatmaps: Vec::new(),
+            #[cfg(feature = "cpu-extrusion")]
+            held_buildings: None,
+            held_heatmaps: None,
             last_bucket_use: self.last_bucket_use(&visible),
             index: index.as_deref_mut(),
             padding: &mut layer_max_pad,
@@ -2565,7 +2571,7 @@ impl Renderer {
                     self.kept.prepare(PreparedBase {
                         ticket: self.clock,
                         next_layer: i,
-                        pixels: target.px,
+                        pixels: target.px.data,
                         _reservation: reservation,
                     });
                     return Some(FrameOutput::Owned(Vec::new()));
@@ -2575,7 +2581,7 @@ impl Renderer {
             // Once past the highest opaque layer (including its own translucent outline pass),
             // nothing can read `target.occ` again; release it before later layers allocate.
             if i > top_opaque && !target.occ.is_empty() {
-                target.occ = Vec::new();
+                target.occ = Default::default();
                 target.cull = false;
             }
             if boundary_aa_before == Some(i)
@@ -2597,7 +2603,7 @@ impl Renderer {
                 && i == base.stop
                 && base.pixels.is_empty()
             {
-                base.pixels.clone_from(&target.px);
+                base.pixels.clone_from(&target.px.data);
             }
             // Preserve layer order, including any overlays above symbols.
             // A later opaque pass would require restoring the depth buffer too.
@@ -2607,7 +2613,7 @@ impl Renderer {
             {
                 *slot = Some(frame_cache::FadeBackground {
                     stop: i,
-                    pixels: out.as_ref().unwrap_or(&target).px.clone(),
+                    pixels: out.as_ref().unwrap_or(&target).px.data.clone(),
                     queries: full.index.as_deref_mut().map(FeatureIndex::snapshot_prefix).unwrap_or_default(),
                 });
             }
@@ -2669,7 +2675,7 @@ impl Renderer {
                 LayerPass::Full { draw: &mut full, raster: raster.as_ref() },
             );
         }
-        target.occ = Vec::new();
+        target.occ = Default::default();
         target.cull = false;
         draw_fog(self.style.layers.len(), &mut target, &mut out, &mut full);
         self.finish_frame_surfaces(
@@ -2700,7 +2706,7 @@ impl Renderer {
         let w = output.w;
         let rgba = if retain_after {
             debug_assert_eq!(margin, 0);
-            let pixels = Rc::new(output.px);
+            let pixels = Rc::new(output.px.data);
             self.kept.settle(RetainedFrame::settled(
                 Rc::clone(&pixels),
                 (w, h),
@@ -2711,7 +2717,7 @@ impl Renderer {
             ));
             FrameOutput::Retained(pixels, None)
         } else {
-            FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
+            FrameOutput::Owned(crop(output.px.data.into_flattened(), w, margin))
         };
         self.keep_hit_inputs(hit_inputs);
         self.kept.save_backgrounds(pan, fade_background);

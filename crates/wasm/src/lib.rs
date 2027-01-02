@@ -9,7 +9,8 @@
 mod local;
 
 use ml2drender::{
-    CompiledStyle, FrameOutput, GlyphCache, Projection, Renderer, ScreenCamera, ScreenProjection, SpriteCache, View,
+    CompiledStyle, FrameOutput, GlyphCache, Projection, Renderer, RowFormat, ScreenCamera, ScreenProjection,
+    SpriteCache, Still, View,
     reproject::{ProjectedView, TileMatrixSet},
 };
 use std::cell::{Cell, RefCell};
@@ -34,6 +35,8 @@ thread_local! {
     /// The frame whose pieces OUT lists.
     #[cfg(feature = "gpu-prototype")]
     static GPU_FRAME: RefCell<Option<ml2drender::GpuFrame>> = const { RefCell::new(None) };
+    /// The file whose pieces OUT lists.
+    static FILE: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
     /// Numeric results of point, camera and tile matrix queries, read via `xy_ptr`.
     static XY: RefCell<[f64; 6]> = const { RefCell::new([0.0; 6]) };
     static LAST_TILE_MATRIX: RefCell<Option<(String, String, TileMatrixSet)>> = const { RefCell::new(None) };
@@ -242,6 +245,7 @@ pub extern "C" fn feature_index_query(handle: u32, ptr: *const u8, len: usize) -
 fn set_out(bytes: Vec<u8>) {
     #[cfg(feature = "gpu-prototype")]
     GPU_FRAME.with(|f| *f.borrow_mut() = None);
+    FILE.take();
     OUT.with(|o| *o.borrow_mut() = FrameOutput::Owned(bytes));
 }
 
@@ -859,6 +863,32 @@ pub extern "C" fn renderer_render(r: u32, oldest: f64) -> u32 {
     with_renderer(r, |renderer| {
         clear_out();
         frame_output(renderer.render_output(oldest as u64).map(|rgba| (rgba, false)))
+    })
+}
+
+/// Like `renderer_render`, for a PNG, or a lossy WebP if `quality` is at most 100. A large picture is encoded while it
+/// is drawn, to never hold all of its pixels. Returns 1 with the addresses and lengths of the pieces of the file
+/// in the output buffer, 2 with RGBA that is left to encode, or 0 with an error message.
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_render_still(r: u32, oldest: f64, quality: u32) -> u32 {
+    with_renderer(r, |renderer| {
+        clear_out();
+        let format = match u8::try_from(quality) {
+            #[cfg(feature = "extra-encoders")]
+            Ok(quality @ ..=100) => RowFormat::Webp(quality),
+            _ => RowFormat::Png,
+        };
+        match renderer.render_still(oldest as u64, format) {
+            Ok(Still::Encoded(file)) => {
+                set_out(
+                    file.iter().flat_map(|p| [p.as_ptr() as u32, p.len() as u32]).flat_map(u32::to_le_bytes).collect(),
+                );
+                FILE.set(file);
+                1
+            }
+            Ok(Still::Pixels(rgba)) => frame_output(Ok((rgba, true))),
+            Err(e) => frame_output(Err(e)),
+        }
     })
 }
 

@@ -403,7 +403,8 @@ impl Canvas<'_> {
     #[inline(always)]
     fn put_rgba(&mut self, x: usize, y: usize, depth: f32, shade: impl FnOnce() -> [u8; 4]) {
         let i = y * self.target.w + x;
-        let nearest = self.target.depth[i];
+        let deep = self.target.depth_row(y) + x;
+        let nearest = self.target.depth[deep];
         if depth < nearest || !self.target.visible(i) {
             return;
         }
@@ -421,7 +422,7 @@ impl Canvas<'_> {
             // Reserve all-zero for untouched pixels. The compositor skips zero alpha.
             *color = if rgba[3] == 0 { [1, 0, 0, 0] } else { rgba };
         }
-        self.target.depth[i] = depth;
+        self.target.depth[deep] = depth;
     }
 
     /// `put` for a row of pixels. `depth` and `rgb` get the horizontal center of a pixel, and `rgb` the unrounded
@@ -444,7 +445,8 @@ impl Canvas<'_> {
         }
         let alpha = self.alpha;
         let row = y * self.target.w;
-        let depths = &mut self.target.depth[row + from..row + to];
+        let deep = self.target.depth_row(y);
+        let depths = &mut self.target.depth[deep + from..deep + to];
         if self.colors.is_empty() {
             let pixels = &mut self.target.px[row + from..row + to];
             for (k, (px, nearest)) in pixels.iter_mut().zip(depths).enumerate() {
@@ -483,7 +485,8 @@ impl Canvas<'_> {
         }
         let color = u32::from_ne_bytes([r, g, b, self.alpha]);
         let row = y * self.target.w;
-        let depths = &mut self.target.depth[row + from..row + to];
+        let deep = self.target.depth_row(y);
+        let depths = &mut self.target.depth[deep + from..deep + to];
         if self.colors.is_empty() {
             let pixels = &mut self.target.px[row + from..row + to];
             let (pixels, depths) = cfg_select! {
@@ -554,7 +557,8 @@ impl Canvas<'_> {
         let Self { target, colors, .. } = self;
         let [x0, y0, x1, _] = target.clip;
         for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
-            let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
+            let row_at = y * target.w;
+            let pixels = &mut target.px[row_at + x0..row_at + x1];
             if patterned {
                 for (px, &src) in pixels.iter_mut().zip(row) {
                     if src[3] != 0 {
@@ -619,6 +623,23 @@ fn entirely_outside(ring: &[[f64; 2]]) -> bool {
 pub(super) enum Output<'a> {
     Frame(&'a mut Target, Option<&'a mut crate::FeatureIndex>),
     Hits([usize; 4], &'a mut crate::FeatureIndex),
+    /// Only fills `Spans`.
+    Plan([usize; 4]),
+}
+
+/// What the bands of a picture share.
+#[derive(Default)]
+pub(super) struct Spans {
+    /// The first and last row of each building, in drawing order. The first pass over a picture finds them, so that
+    /// the others skip the buildings that do not reach them.
+    rows: Vec<[i32; 2]>,
+    origins: PatternOrigins,
+}
+
+impl Spans {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -632,10 +653,12 @@ pub(super) fn draw(
     opacity: Option<f32>,
     shadows: Option<(&Field, &Grid)>,
     tilt: Option<&BuildingCamera>,
+    spans: Option<&mut Spans>,
 ) {
     let (clip, target, index) = match output {
         Output::Frame(t, i) => (t.clip, Some(t), i),
         Output::Hits(clip, i) => (clip, None, Some(i)),
+        Output::Plan(clip) => (clip, None, None),
     };
     let [x0, y0, x1, y1] = clip;
     if x0 >= x1 || y0 >= y1 {
@@ -644,7 +667,9 @@ pub(super) fn draw(
     let scene = Scene::new(clip, layer, ctx, light, opacity, shadows, tilt);
     let canvas = target.map(|target| {
         if target.depth.is_empty() {
-            target.depth = vec![0.; target.w * target.h];
+            // A band of the picture needs the depths of its own rows, and keeps them for the next layer.
+            target.depth = vec![0.; target.px.data.len()];
+            target.depth_top = target.px.base / target.w;
         }
         let layered = scene.patterned || opacity != Some(1.);
         let colors = if layered { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
@@ -652,8 +677,25 @@ pub(super) fn draw(
     });
     let mut sink = Sink { canvas, index, scan: raster::Scan::default() };
     let (mut outline, mut clipped, mut placed) = (Outline::default(), Vec::new(), None);
-    let mut origins = PatternOrigins::default();
+    let mut own = PatternOrigins::default();
+    let (mut spans, origins) = match spans {
+        Some(spans) => (Some(&mut spans.rows), &mut spans.origins),
+        None => (None, &mut own),
+    };
+    let mut number = 0;
+    let known = spans.as_ref().is_some_and(|spans| !spans.is_empty());
     buildings.visit(|i, building| {
+        let mut span = None;
+        if let Some(spans) = &mut spans {
+            if !known {
+                spans.push([i32::MAX, i32::MIN]);
+                span = spans.last_mut();
+            } else if spans[number][0] > y1 as i32 || spans[number][1] < y0 as i32 {
+                number += 1;
+                return;
+            }
+            number += 1;
+        }
         let tile = &tiles[i].tile;
         if placed.as_ref().is_none_or(|&(of, _)| of != i) {
             placed = Some((i, super::tile_to_screen(layer, ctx, tile)));
@@ -679,7 +721,7 @@ pub(super) fn draw(
             {
                 continue;
             }
-            if !block.shows(&mut outline) {
+            if !block.shows(&mut outline, span.as_deref_mut()) {
                 continue;
             }
             let outer = &outline.ground[..footprint.ring_lens[0]];
@@ -688,7 +730,7 @@ pub(super) fn draw(
                 block.draw_roof(&mut sink, &footprint, &outline, triangles, roof.as_ref());
             }
             if building.height > building.base {
-                block.draw_walls(&mut sink, &footprint, &outline.ground, roof.as_ref(), tile, to_screen, &mut origins);
+                block.draw_walls(&mut sink, &footprint, &outline.ground, roof.as_ref(), tile, to_screen, origins);
             }
         }
         if let Some(hits) = &mut sink.index {
@@ -847,11 +889,16 @@ impl<'a> Block<'a> {
         pack(if self.scene.opacity.is_some() { rgba } else { rgba.map(|v| v * self.building.opacity) })
     }
 
-    /// Whether a part of the output can show the building. Without a tilt, also places its top.
-    fn shows(&self, outline: &mut Outline) -> bool {
+    /// Whether a part of the output can show the building, whose rows also go to `span`. Without a tilt, also places
+    /// its top.
+    fn shows(&self, outline: &mut Outline, span: Option<&mut [i32; 2]>) -> bool {
         let &Self { scene, building, .. } = self;
         if let Some(tilt) = scene.tilt {
             let heights = [building.base, building.height.max(building.base)].map(|z| z * scene.px_per_m);
+            if let Some(span) = span {
+                // A tilt only knows whether the building shows.
+                *span = [i32::MIN, i32::MAX];
+            }
             return tilt.shows(&outline.ground, heights, scene.clip);
         }
         // It leans away from the center from its base to its top, or up to the camera.
@@ -867,6 +914,9 @@ impl<'a> Block<'a> {
                 bounds[2].max(bp[0]).max(tp[0]),
                 bounds[3].max(bp[1]).max(tp[1]),
             ];
+        }
+        if let Some(span) = span {
+            *span = [span[0].min(bounds[1].floor() as i32), span[1].max(bounds[3].ceil() as i32)];
         }
         let [x0, y0, x1, y1] = scene.clip.map(|v| v as f64);
         !(bounds[0] > x1 || bounds[1] > y1 || bounds[2] < x0 || bounds[3] < y0)
