@@ -443,6 +443,33 @@ impl Transform {
         w.world_to_screen([p[0] / self.world_size, p[1] / self.world_size])
     }
 
+    /// World pixel (CSS) raised by `height_m` meters → `(screen_px, dist_ratio, occluded, pitched_correction)`.
+    pub(crate) fn world_to_screen_elevated(
+        &self,
+        p: [f64; 2],
+        height_m: f64,
+        absolute: bool,
+    ) -> ([f64; 2], f64, bool, f64) {
+        if let Some(w) = &self.warp {
+            return w.project_elevated([p[0] / self.world_size, p[1] / self.world_size], height_m, absolute);
+        }
+        let base = self.world_to_screen(p);
+        if height_m == 0.0 || !height_m.is_finite() {
+            return (base, 1.0, false, 1.0);
+        }
+        let cos_lat = mercator_lat(p[1] / self.world_size).to_radians().cos().max(1e-6);
+        let h_px = height_m * self.world_size / (std::f64::consts::TAU * crate::projection::EARTH_RADIUS_M * cos_lat);
+        let dist = 1.5 * self.viewport_size[1];
+        let w = dist - h_px;
+        if w <= dist * 0.01 {
+            return ([f64::NAN; 2], 0.0, true, 1.0);
+        }
+        let s = dist / w;
+        let cx = self.width * 0.5 * self.pixel_ratio;
+        let cy = self.height * 0.5 * self.pixel_ratio;
+        ([cx + (base[0] - cx) * s, cy + (base[1] - cy) * s], s, false, 1.0)
+    }
+
     /// World-space shift of MapLibre's pixel-aligned projection (`_alignedProjMatrix`), used
     /// for rasters: rounds the center to the pixel grid, with half-pixel corrections for odd
     /// viewport sizes rotated by the bearing.

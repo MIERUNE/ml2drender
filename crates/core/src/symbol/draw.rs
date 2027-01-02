@@ -631,14 +631,26 @@ fn collect_pass_items(
                     None => continue,
                 }
             } else {
-                let pitched = globe_warp.filter(|_| pitch_with_map);
+                let height_m = res.height_offset(bucket, sym.feature);
+                let elevated = !bucket.screen_points && (height_m != 0.0 || res.height_anchor_absolute);
+                let pitched = globe_warp.filter(|_| pitch_with_map && !elevated);
+                let project_point = |anchor: P| -> (P, f64) {
+                    if elevated {
+                        let t_anchor = [anchor[0] + translation[0], anchor[1] + translation[1]];
+                        let (s, dr, _, _) =
+                            t.world_to_screen_elevated(to_world(t_anchor), height_m, res.height_anchor_absolute);
+                        ([s[0] / t.pixel_ratio, s[1] / t.pixel_ratio], dr)
+                    } else {
+                        (projector.project(anchor), 1.0)
+                    }
+                };
                 let base = if pitched.is_some() {
                     [sym.anchor[0] + translation[0], sym.anchor[1] + translation[1]]
                 } else {
-                    projector.project(sym.anchor)
+                    project_point(sym.anchor).0
                 };
                 let map_aligned_angle = if globe_warp.is_some() && !pitch_with_map {
-                    let east = projector.project([sym.anchor[0] + 1.0, sym.anchor[1]]);
+                    let east = project_point([sym.anchor[0] + 1.0, sym.anchor[1]]).0;
                     (east[1] - base[1]).atan2(east[0] - base[0])
                 } else {
                     map_angle
@@ -663,8 +675,16 @@ fn collect_pass_items(
                         let a_tile = if bucket.screen_points { sym.anchor } else { sym.anchor.map(int16) };
                         let t_anchor = [a_tile[0] + translation[0], a_tile[1] + translation[1]];
                         // GL JS leaves the translation out for labels that lie on the map.
-                        let dr = globe_dist_ratio(if pitched.is_some() { a_tile } else { t_anchor });
-                        let persp = if globe_warp.is_some() { (0.5 + 0.5 * dr).clamp(0.0, 4.0) } else { 1.0 };
+                        let (base_pt, dr) = if elevated {
+                            project_point(a_tile)
+                        } else {
+                            (
+                                if pitched.is_some() { [0.0; 2] } else { projector.project(a_tile) },
+                                globe_dist_ratio(if pitched.is_some() { a_tile } else { t_anchor }),
+                            )
+                        };
+                        let persp =
+                            if globe_warp.is_some() || elevated { (0.5 + 0.5 * dr).clamp(0.0, 4.0) } else { 1.0 };
                         let render_size = text_size.for_feature(
                             t.zoom,
                             inst.text
@@ -695,8 +715,7 @@ fn collect_pass_items(
                             } else {
                                 shift
                             };
-                            let base = projector.project(a_tile);
-                            [base[0] + shift[0], base[1] + shift[1]]
+                            [base_pt[0] + shift[0], base_pt[1] + shift[1]]
                         };
                         (point, vertical_angle(placement.orientation == Some(WritingMode::Vertical)))
                     }
@@ -925,6 +944,7 @@ fn draw_pass(
                         &mut pass,
                         &mut fixed_params,
                         ctx,
+                        res,
                         bucket,
                         item,
                         rotate_with_map,
@@ -1133,9 +1153,25 @@ pub(super) fn symbol_font_scale(size: f64, is_text: bool) -> f64 {
     if is_text { size / 24.0 } else { size }
 }
 
-/// How much the distance of a label's anchor on a globe changes its size.
-fn globe_size(ctx: &Ctx, bucket: &SymbolBucket, sym: &PlacedSymbol, item: &Item, pitch_with_map: bool) -> f64 {
+/// How much the distance of a label's anchor on a globe (or elevated above the ground) changes its size.
+fn globe_size(
+    ctx: &Ctx,
+    res: &Resolved,
+    bucket: &SymbolBucket,
+    sym: &PlacedSymbol,
+    item: &Item,
+    pitch_with_map: bool,
+) -> f64 {
     let t = ctx.transform;
+    let height_m = res.height_offset(bucket, sym.feature);
+    let elevated = !bucket.screen_points && (height_m != 0.0 || res.height_anchor_absolute);
+    if elevated {
+        let world =
+            ctx.tile_to_world(&bucket.tile)([sym.anchor[0] + item.translation[0], sym.anchor[1] + item.translation[1]]);
+        let (_, dr, _, _) = t.world_to_screen_elevated(world, height_m, res.height_anchor_absolute);
+        let distance_ratio = if pitch_with_map { 1.0 / dr.max(1e-6) } else { dr };
+        return (0.5 + 0.5 * distance_ratio).clamp(0.0, 4.0);
+    }
     let Some(warp) = t.warp().filter(|w| w.perspective_marks()) else { return 1. };
     let world =
         ctx.tile_to_world(&bucket.tile)([sym.anchor[0] + item.translation[0], sym.anchor[1] + item.translation[1]]);
@@ -1161,6 +1197,7 @@ fn draw_symbol(
     pass: &mut PassPaint<'_, '_>,
     fixed_params: &mut Option<([u32; 2], SdfParams)>,
     ctx: &Ctx,
+    res: &Resolved,
     bucket: &SymbolBucket,
     item: &Item,
     rotate_with_map: bool,
@@ -1175,7 +1212,7 @@ fn draw_symbol(
     let globe_warp = t.warp().filter(|w| w.perspective_marks());
     let to_world = ctx.tile_to_world(&bucket.tile);
     if !is_offset {
-        size *= globe_size(ctx, bucket, sym, item, pitch_with_map);
+        size *= globe_size(ctx, res, bucket, sym, item, pitch_with_map);
     }
     let font_scale = symbol_font_scale(size, m.is_text);
     // The globe shader scales this width by each pixel's depth.

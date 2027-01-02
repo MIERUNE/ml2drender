@@ -622,6 +622,8 @@ impl Builder<'_> {
         let tile = bucket.tile;
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
+        let height_prop = (point && res.height_offset_const.is_none())
+            .then(|| self.layer.layout(crate::expression::style::Layout::SymbolHeightOffset));
         use crate::expression::style::Layout;
         let names = self.ctx.images.names();
         let lookup = |name: &str| names.contains(name);
@@ -689,8 +691,12 @@ impl Builder<'_> {
             if self.layer.promote_id.is_some() {
                 f.id = f.feature.id.clone().map(crate::mvt::FeatureId::from);
             }
+            let height_offset = height_prop.map(|hp| num(&self.ctx.eval(hp, Some(f), &tile, tile.overscaled_z as f64)));
             label.set_icon(icon);
             label.set_sort_key(sort_key);
+            if let Some(h) = height_offset {
+                label.set_height_offset(h);
+            }
             true
         });
         if res.placement == "line" {

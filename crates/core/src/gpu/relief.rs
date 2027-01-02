@@ -51,6 +51,15 @@ impl Relief {
             Self::Globe(bent) => bent.correction(m),
         }
     }
+
+    /// `(screen_px, dist_ratio, occluded, pitched_correction)` at `m` raised by `height_m` meters
+    /// above either the sampled terrain (`!absolute`) or sea level (`absolute`).
+    pub(crate) fn project_elevated(&self, m: [f64; 2], height_m: f64, absolute: bool) -> ([f64; 2], f64, bool, f64) {
+        match self {
+            Self::Flat(flat) => flat.project_elevated(m, height_m, absolute),
+            Self::Globe(bent) => bent.project_elevated(m, height_m, absolute),
+        }
+    }
 }
 
 /// A regular grid supports ray queries. A projected mesh can fold over
@@ -228,8 +237,17 @@ impl Flat {
 
     /// The output pixel and the distance from the camera of a point (world = 1), `raise` output pixels above the ground.
     fn place(&self, m: [f64; 2], raise: f64) -> Option<([f64; 2], f64)> {
-        let far = self.far.as_ref().filter(|(far, ..)| !self.near.0.covers(m) && far.covers(m));
-        let height = far.map_or(&self.near.0, |(far, ..)| far).sample(m);
+        self.place_at(m, 0., false, raise)
+    }
+
+    fn place_at(&self, m: [f64; 2], height_m: f64, absolute: bool, raise: f64) -> Option<([f64; 2], f64)> {
+        let base = if absolute {
+            0.
+        } else {
+            let far = self.far.as_ref().filter(|(far, ..)| !self.near.0.covers(m) && far.covers(m));
+            far.map_or(&self.near.0, |(far, ..)| far).sample(m)
+        };
+        let height = base + height_m;
         // Start before pitch so elevation and camera tilt are applied together once.
         let [u, v] = if let Some(warp) = self.t.warp() {
             if !warp.within_branch(m[0]) {
@@ -253,6 +271,14 @@ impl Flat {
         if raise == 0. { Some(place) } else { at(z + raise * place.1 / self.focal) }
     }
 
+    fn project_elevated(&self, m: [f64; 2], height_m: f64, absolute: bool) -> ([f64; 2], f64, bool, f64) {
+        let Some((at, w)) = self.place_at(m, height_m, absolute, 0.) else {
+            return ([f64::NAN; 2], 0., true, 1.);
+        };
+        let occluded = self.hides_at(m, height_m, absolute);
+        (at, self.focal / w, occluded, 1.)
+    }
+
     /// NaN behind the camera.
     fn screen(&self, m: [f64; 2]) -> [f64; 2] {
         self.place(m, 0.).map_or([f64::NAN; 2], |(at, _)| at)
@@ -265,7 +291,11 @@ impl Flat {
 
     /// Whether the ground hides what stands at a point. Outside the view, nothing is hidden.
     fn hides(&self, m: [f64; 2]) -> bool {
-        let Some((at, w)) = self.place(m, RAISE * self.t.pixel_ratio) else { return true };
+        self.hides_at(m, 0., false)
+    }
+
+    fn hides_at(&self, m: [f64; 2], height_m: f64, absolute: bool) -> bool {
+        let Some((at, w)) = self.place_at(m, height_m, absolute, RAISE * self.t.pixel_ratio) else { return true };
         if (0..2).any(|i| !(0.0..2. * self.center[i]).contains(&at[i])) {
             return false;
         }

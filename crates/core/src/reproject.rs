@@ -519,6 +519,26 @@ impl Warp {
         (dist_ratio, !(in_meridian && in_front), corr)
     }
 
+    /// Project Mercator world point `p` (world = 1) raised by `height_m` meters to output device pixels.
+    /// Returns `(screen_px, dist_ratio, occluded, pitched_correction)`.
+    pub fn project_elevated(&self, p: [f64; 2], height_m: f64, absolute: bool) -> ([f64; 2], f64, bool, f64) {
+        #[cfg(feature = "gpu-prototype")]
+        if let Some(relief) = &self.relief {
+            return relief.project_elevated(p, height_m, absolute);
+        }
+        let _ = absolute;
+        if !self.globe {
+            return (self.world_to_screen(p), 1.0, false, 1.0);
+        }
+        let in_meridian = !self.central_x.is_some_and(|c| (p[0] - c).abs() > 0.5);
+        let (crs, dist_ratio, in_front, cos_lat) =
+            self.proj.globe_project_elevated(p[0] * 360.0 - 180.0, p[1], height_m, &self.rows);
+        let corr = (1.0 - self.globeness) + self.globeness * (self.planet_scale / cos_lat.max(1e-6));
+        let screen = if crs[0].is_finite() && crs[1].is_finite() { self.crs_to_screen(crs) } else { [f64::NAN; 2] };
+        let occluded = !(in_meridian && in_front && screen[0].is_finite() && screen[1].is_finite());
+        (screen, dist_ratio, occluded, corr)
+    }
+
     pub(crate) fn globe_symbol_vertex(&self, p: [f64; 2]) -> ([f64; 2], f32) {
         let (crs, scale) = self.proj.globe_symbol_vertex(p[0] * 360.0 - 180.0, p[1], &self.rows);
         (self.crs_to_screen(crs), scale as f32)

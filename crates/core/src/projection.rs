@@ -403,6 +403,87 @@ impl Projection {
         (dist_ratio, in_front, cosphi)
     }
 
+    /// For a `Globe` (or tilted flat Mercator) projection: project Mercator `(lng, y)` raised
+    /// vertically by `height_m` meters. Returns `(crs_xy, dist_ratio, in_front_of_horizon, cos_lat)`.
+    pub(crate) fn globe_project_elevated(
+        &self,
+        lng: f64,
+        y: f64,
+        height_m: f64,
+        cache: &LatitudeCache,
+    ) -> ([f64; 2], f64, bool, f64) {
+        let Method::Globe(g) = &self.0 else {
+            let c = self.project_world_row(lng, y, cache);
+            return (c, 1.0, c[0].is_finite(), 1.0);
+        };
+        if !(lng.is_finite() && y.is_finite() && height_m.is_finite()) {
+            return ([f64::NAN; 2], 1.0, false, 1.0);
+        }
+        let (sinphi, cosphi) = cache.mercator_sin_cos(y);
+        let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
+        let lam = if g.globeness >= 0.9999 { g.globe_lam(lng) } else { g.lam(lng) };
+
+        let (f_xy, f_w) = if g.globeness < 0.9999 {
+            let flat_xy = g.flat(lam, phi);
+            let h_px = height_m * g.world_size / (2.0 * PI * EARTH_RADIUS_M * cosphi.max(1e-6));
+            match &g.tilt {
+                None => (flat_xy, g.dist - h_px),
+                Some(tilt) => tilt.apply(flat_xy, -h_px, g.dist),
+            }
+        } else {
+            ([0.0; 2], g.dist)
+        };
+
+        let (s_xy, s_w, horizon_ok) = if g.globeness > 0.0 {
+            let (sinlam, coslam) = lam.fast_sin_cos();
+            let nx = cosphi * sinlam;
+            let ny = sinphi * g.cosph0 - cosphi * g.sinph0 * coslam;
+            let nz = sinphi * g.sinph0 + cosphi * g.cosph0 * coslam;
+            let one_minus_z = if nz > 0.9999 {
+                let s_dphi = (0.5 * (phi - g.phi_0)).sin();
+                let s_lam = (0.5 * lam).sin();
+                2.0 * (s_dphi * s_dphi + cosphi * g.cosph0 * s_lam * s_lam)
+            } else {
+                1.0 - nz
+            };
+            let h_r = height_m / EARTH_RADIUS_M;
+            let radial = 1.0 + h_r;
+            let xy = [g.radius * radial * nx, g.radius * radial * ny];
+            let below = g.radius * (one_minus_z - h_r * nz);
+            let (s_xy, s_w, facing, far) = match &g.tilt {
+                None => (xy, g.dist + below, radial * nz, 1.0 + g.h_over_r),
+                Some(tilt) => {
+                    let (s_xy, s_w) = tilt.apply(xy, below, g.dist);
+                    let facing = radial * tilt.facing([nx, ny], one_minus_z);
+                    (s_xy, s_w, facing, tilt.far)
+                }
+            };
+            let horizon_ok = if g.globeness > 0.2 {
+                let below_h = g.horizon_z - facing;
+                below_h <= 1e-12
+                    || (h_r > 0.0 && below_h * below_h * far * far <= h_r * (2.0 + h_r) * (far * far - 1.0) + 1e-12)
+            } else {
+                true
+            };
+            (s_xy, s_w, horizon_ok)
+        } else {
+            ([0.0; 2], g.dist, true)
+        };
+
+        let w = f_w * (1.0 - g.globeness) + s_w * g.globeness;
+        let in_front = horizon_ok && w > g.least_w();
+        let dist_ratio = if w > 1e-12 { g.dist / w } else { 1.0 };
+        let crs = if w > 1e-12 {
+            [
+                (f_xy[0] * (1.0 - g.globeness) + s_xy[0] * g.globeness) * dist_ratio,
+                (f_xy[1] * (1.0 - g.globeness) + s_xy[1] * g.globeness) * dist_ratio,
+            ]
+        } else {
+            [f64::NAN; 2]
+        };
+        (crs, dist_ratio, in_front, cosphi)
+    }
+
     /// For a pure `Globe` projection (`globeness >= 0.9999`): CRS coordinates (even if behind the
     /// horizon, matching `globe_rotate_clip(lng, lat, 0, 0)`) and whether the point is in front of
     /// the horizon, in a single cached pass.
