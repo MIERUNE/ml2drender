@@ -48,6 +48,9 @@ impl LayerPaintSpec {
     /// bounds (excludes fills with `fill-rounded-corner-distance`).
     #[inline]
     pub(crate) fn for_dirty_extent(layer: &Layer) -> Option<&'static Self> {
+        if layer.is_custom() {
+            return None;
+        }
         let spec = Self::for_type(layer.layer_type())?;
         if spec.kind == PaintExtentKind::Fill && super::fill::rounding(layer).is_some() {
             return None;

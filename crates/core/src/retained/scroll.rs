@@ -32,7 +32,7 @@ impl Renderer {
             geometry |= layer.layer_type() != &LayerType::Background;
             match layer.layer_type() {
                 LayerType::Background if !render::background::has_pattern(layer) => {}
-                LayerType::Circle => {}
+                LayerType::Circle if !layer.is_custom() => {}
                 LayerType::Fill if render::fill::can_scroll(layer, &vis_ctx, direct, progressive) => {}
                 LayerType::Line if render::line::can_scroll(layer, direct, progressive) => {}
                 _ => return None,

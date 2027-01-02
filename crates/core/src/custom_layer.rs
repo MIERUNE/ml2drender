@@ -5,6 +5,9 @@
 //! a URL in `needs()`. The host reads the input with [`Renderer::custom_layer_input`], builds the geometry in any
 //! language and hands it to `provide`. No code of the host runs while drawing.
 //!
+//! Instead of geometry, an application that links the renderer can register a [`CustomPainter`], which writes the pixels
+//! of the CPU target itself. It gets the same values and the host is then not asked for geometry.
+//!
 //! The URL has a digest of the input, so that geometry is never reused after an edit, a new style or a new state.
 //!
 //! All numbers are little-endian and 4 bytes wide.
@@ -18,6 +21,9 @@ use crate::hash::{FxHasher, HashMap};
 use crate::render::raster::{Rgba, Target};
 use crate::render::{Ctx, TileFeatures};
 use crate::{Data, Error, FrameTiles, J, Renderer, expression as ex, style};
+mod painter;
+
+pub use painter::{Canvas, CustomPainter, CustomPoints, CustomValues};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::hash::Hasher;
@@ -121,6 +127,8 @@ pub(crate) struct CustomGeometry {
     inputs: RefCell<HashMap<String, Vec<u8>>>,
     /// `None`: the host has no implementation.
     shapes: HashMap<String, Option<Vec<Shape>>>,
+    /// By layer type.
+    pub(super) painters: HashMap<String, Arc<dyn CustomPainter>>,
 }
 
 struct Shape {
@@ -158,14 +166,27 @@ fn read_shapes(bytes: &[u8]) -> Result<Vec<Shape>, &'static str> {
         .collect()
 }
 
-/// The values of the points that `tf` owns, or `None` if it has none to draw.
-fn input(custom: &CustomLayer, layer: &style::Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Vec<u8>> {
+/// The points that a tile owns and the values of the layer's properties for each, in tile units.
+struct Values {
+    points: Vec<[f32; 2]>,
+    columns: Vec<CustomValues>,
+}
+
+/// `None` if the tile has nothing to draw.
+fn values(custom: &CustomLayer, layer: &style::Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Values> {
     let mut points = Vec::new();
-    let mut columns: Vec<Vec<u8>> = vec![Vec::new(); custom.columns.len()];
+    let mut columns: Vec<_> = custom
+        .columns
+        .iter()
+        .map(|c| match c.kind {
+            Kind::Number => CustomValues::Numbers(Vec::new()),
+            Kind::Color => CustomValues::Colors(Vec::new()),
+        })
+        .collect();
     for f in &ctx.bucket_features(layer, tf, None) {
         let before = points.len();
-        points.extend(tf.points_in_tile(f.index).flat_map(|p| p.map(|v| (v as f32).to_le_bytes())));
-        let count = (points.len() - before) / 2;
+        points.extend(tf.points_in_tile(f.index).map(|p| p.map(|v| v as f32)));
+        let count = points.len() - before;
         if count == 0 {
             continue;
         }
@@ -176,25 +197,39 @@ fn input(custom: &CustomLayer, layer: &style::Layer, ctx: &Ctx, tf: &TileFeature
         }
         for (column, out) in custom.columns.iter().zip(&mut columns) {
             let value = column.value.evaluate(&eval);
-            let bytes = match column.kind {
-                Kind::Number => (if let ex::Value::Number(v) = value { v as f32 } else { 0. }).to_le_bytes(),
-                Kind::Color => value.as_color().map_or([0; 4], |color| {
-                    let [r, g, b, a] = color.premultiplied_rgba();
-                    let byte = |v: f64| (v * 255.).round().clamp(0., 255.) as u8;
-                    let straight = |v: f64| if a > 0. { byte(v / a) } else { 0 };
-                    [straight(r), straight(g), straight(b), byte(a)]
-                }),
-            };
-            out.extend(std::iter::repeat_n(bytes, count).flatten());
+            match out {
+                CustomValues::Numbers(out) => {
+                    let number = if let ex::Value::Number(v) = value { v as f32 } else { 0. };
+                    out.extend(std::iter::repeat_n(number, count));
+                }
+                CustomValues::Colors(out) => {
+                    let color = value.as_color().map_or([0; 4], |color| {
+                        let [r, g, b, a] = color.premultiplied_rgba();
+                        let byte = |v: f64| (v * 255.).round().clamp(0., 255.) as u8;
+                        let straight = |v: f64| if a > 0. { byte(v / a) } else { 0 };
+                        [straight(r), straight(g), straight(b), byte(a)]
+                    });
+                    out.extend(std::iter::repeat_n(color, count));
+                }
+            }
         }
     }
-    if points.is_empty() {
-        return None;
-    }
-    let header = [VERSION, points.len() as u32 / 2, columns.len() as u32, tf.tile.overscaled_z as u32];
+    (!points.is_empty()).then_some(Values { points, columns })
+}
+
+/// What a host outside this process reads.
+fn input(custom: &CustomLayer, layer: &style::Layer, ctx: &Ctx, tf: &TileFeatures) -> Option<Vec<u8>> {
+    let Values { points, columns } = values(custom, layer, ctx, tf)?;
+    let header = [VERSION, points.len() as u32, columns.len() as u32, tf.tile.overscaled_z as u32];
     let mut out: Vec<u8> = header.into_iter().flat_map(u32::to_le_bytes).collect();
-    out.extend(points.into_iter().flatten());
-    columns.iter().for_each(|c| out.extend(c));
+    out.reserve(4 * points.len() * (2 + columns.len()));
+    out.extend(points.into_iter().flatten().flat_map(f32::to_le_bytes));
+    for column in columns {
+        match column {
+            CustomValues::Numbers(v) => out.extend(v.into_iter().flat_map(f32::to_le_bytes)),
+            CustomValues::Colors(v) => out.extend(v.into_iter().flatten()),
+        }
+    }
     Some(out)
 }
 
@@ -225,6 +260,9 @@ impl Renderer {
             let Some(custom) = self.style.custom_layers.get(layer.id()).filter(|_| !layer.is_hidden(&eval)) else {
                 continue;
             };
+            if self.custom_geometry.painters.contains_key(&custom.ty) {
+                continue;
+            }
             let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s)) else { continue };
             if matches!(src.data, Data::Pending(..)) {
                 continue;
@@ -273,8 +311,10 @@ impl Renderer {
         ctx: &Ctx,
         tiles: &[TileFeatures],
     ) {
+        if let Some(painter) = self.custom_geometry.painters.get(&custom.ty) {
+            return painter::draw(&**painter, target, custom, layer, ctx, tiles);
+        }
         let t = ctx.transform;
-        let globe = t.warp().filter(|w| w.perspective_marks());
         for tf in tiles {
             let Some(input) = input(custom, layer, ctx, tf) else { continue };
             let Some(Some(shapes)) = self.custom_geometry.shapes.get(&url(&custom.ty, &input)) else { continue };
@@ -286,9 +326,7 @@ impl Renderer {
                     Some((anchor, place)) if anchor == shape.anchor => place,
                     _ => {
                         let w = to_world(shape.anchor);
-                        let hidden = globe.is_some_and(|g| g.hides(w.map(|v| v / t.world_size)));
-                        (!hidden && t.on_map(w).is_some_and(|s| s[0].is_finite() && s[1].is_finite()))
-                            .then(|| t.local_frame(w))
+                        on_screen(ctx, w).map(|_| t.local_frame(w))
                     }
                 };
                 last = Some((shape.anchor, place));
@@ -302,6 +340,15 @@ impl Renderer {
             }
         }
     }
+}
+
+/// The place of a point of the world in the picture, unless it is off the map or behind the ground.
+fn on_screen(ctx: &Ctx, world: [f64; 2]) -> Option<[f64; 2]> {
+    let t = ctx.transform;
+    if t.warp().is_some_and(|w| w.perspective_marks() && w.hides(world.map(|v| v / t.world_size))) {
+        return None;
+    }
+    t.on_map(world).filter(|s| s[0].is_finite() && s[1].is_finite())
 }
 
 /// Fill a convex polygon of four corners, some of which may coincide, with edges one pixel soft.

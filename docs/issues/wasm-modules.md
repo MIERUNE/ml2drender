@@ -102,6 +102,13 @@ Try a 2D wind barbs layer between a fill and its labels. This exercises a reason
 
 Compare the command format with the [rendering backend experiments](rendering-backends.md). Keep Rust bucket layouts private. A layer that needs arbitrary pixel shading may need a different interface. Decide whether to expose a public plugin API after testing a second use case.
 
+### Two ways to write one
+
+1. **One implementation for both backends.** The layer returns shapes and the renderer paints them on the CPU and on WebGPU. This suits marks such as wind barbs.
+2. **An implementation per backend.** The CPU one writes pixels itself and the WebGPU one brings WGSL. This suits effects that depend on the color below or on each pixel's place, and code tuned by hand. Writing only one of the two is fine. The other backend then leaves the layer out and reports it by name, or uses shapes if the author supplies them too.
+
+The style looks the same either way: a type name and its properties. The renderer does not run WGSL on the CPU.
+
 ### First trial
 
 The `custom-layers` Cargo feature, which no published build enables, draws [wind barbs](../../examples/custom-layer) from one geometry format. The layer exists in Rust and in TypeScript. The Rust file is linked into the core tests and also compiles to a Wasm module of its own. Both draw the same picture ([checks and cost](../measurements/custom-layer.md)).
@@ -114,16 +121,27 @@ The trial leaves these open:
 
 - The CPU draws the layer. WebGPU lists it as skipped. Draw the same shapes there and compare the pictures.
 - Input is limited to points. Hatching, the likely second use, needs polygons and shapes whose corners each have a place on the map.
-- Hits, partial redraws of a map session, layer edits and layer opacity do not know custom layers yet.
+- Hits, layer edits and layer opacity do not know custom layers yet. An edit to one, or a pan that shows one, redraws the whole picture, because nothing is known about how far a layer paints.
 - Built geometry is kept until the renderer goes. It needs the limits that tiles have.
 - Every `needs()` and every draw evaluates the properties again to find the digest. A revision of the tile and the state would be cheaper.
 - Expressions cannot gain functions. Start with macros that expand into existing expressions when a style compiles: they need no calls while drawing and give every backend the same values.
 
-### Shading pixels
+### Writing pixels on the CPU
 
-Some layers need a color per pixel rather than shapes. A layer could bring WGSL for WebGPU and a function over a batch of pixels for the CPU, and a backend without its version would report the layer by name. Layers that only target browsers with a GPU could bring just WGSL.
+In the second trial, an application that links the renderer registers a painter for a type. The [example](../../examples/custom-layer/glow.rs) draws lights that add up where they overlap, which shapes cannot express. It has a plain version that visits every pixel and a tuned one with the same output. The tuned one took less time than a `circle` layer at the same points ([timings](../measurements/custom-layer.md#painters)).
 
-[Slang](https://shader-slang.org/slang/user-guide/targets.html) might produce both from one source. It emits WGSL, with support for WebGPU described as work in progress, and has [preliminary support for CPU code](https://github.com/shader-slang/slang/blob/master/docs/cpu-target.md) as C++ for compute shaders. Its documentation describes no direct Wasm output. Going through C++ and Clang is plausible and untested. The author of a layer would run these tools, so the renderer stays pure Rust. Try one shader both ways and compare pixels before choosing an interface around it.
+- **What a painter gets.** The premultiplied pixels of each row, the rectangle to stay within, the screen positions of the visible points, and their evaluated properties in one array per property. It can ask where the pixels of a row are on the map, in flat, rotated and projected views.
+- **Hidden pixels.** The renderer draws opaque fills before the layers below them, so a pixel can already show a layer from above. A painter can skip such pixels and say that it does. For any other painter the renderer saves and restores them.
+- **Any part of the picture.** Redraws after an edit ask for a part, and [drawing in bands](https://github.com/MIERUNE/ml2drender/pull/1024) will do so for large pictures. A painter must produce the same pixel whichever part is asked for.
+
+Open points:
+
+- Wasm and JavaScript cannot share the pixel buffer cheaply. Try letting them return an RGBA image through `needs()` and `provide()`, drawn without reading the color below.
+- Input is limited to points, and work done per tile cannot be kept between draws yet.
+- Tilted views and globes go through the same code but have no tests.
+- The WebGPU half: WGSL that can call the renderer's own functions for projection, fog and terrain.
+
+Authors can generate WGSL from [Slang](https://shader-slang.org/slang/user-guide/targets.html) if they like. The renderer only needs to accept WGSL.
 
 ## Could SVG and glTF be optional output backends?
 

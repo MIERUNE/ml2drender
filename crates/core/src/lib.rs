@@ -17,9 +17,15 @@ mod cache_profile;
 #[path = "../examples/support/camera.rs"]
 mod camera;
 mod compiled_style;
+// Examples in the tests use the names that applications see.
+#[cfg(all(test, feature = "custom-layers"))]
+extern crate self as ml2d_render;
 #[cfg(feature = "custom-layers")]
 mod custom_layer;
 pub use compiled_style::CompiledStyle;
+#[cfg(feature = "custom-layers")]
+#[doc(hidden)]
+pub use custom_layer::{Canvas, CustomPainter, CustomPoints, CustomValues};
 mod delivery;
 #[cfg(test)]
 use delivery::is_simple_lossless_webp;

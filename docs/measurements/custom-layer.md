@@ -21,6 +21,17 @@ Medians of 15 new renderers, each drawing a 1024 × 1024 view of 9 tiles. The ma
 
 The same view without the layer rendered in 57 to 60 ms. With a `circle` layer at the same points it took 65 ms for 900 points and 83 ms for 10,000. Each barb has several shapes, and the trial shades them one pixel at a time. It also evaluates the properties again in every `needs()` and draw.
 
+## Painters
+
+Milliseconds to draw lights of radius 20 px in a 1024 × 1024 view from a kept renderer, native release build on macOS arm64. Each cell is the range of the fastest draw over three runs, because other builds kept the machine busy (load average about 55).
+
+| Lights | `circle` with blur | Tuned painter | Plain painter |
+| ---: | ---: | ---: | ---: |
+| 100 | 1.1 | 0.5 | 279–375 |
+| 1,000 | 11–28 | 3.3–3.7 | not measured |
+
+The plain painter visits every pixel for every light. The falloff of the lights differs from that of a blurred circle, so the comparison shows the order of the cost rather than equal work. Measured on 2027-01-03.
+
 ## Size
 
 | Module | Raw | `gzip -9` |
@@ -33,6 +44,7 @@ The same view without the layer rendered in 57 to 60 ms. With a `circle` layer a
 
 - TypeScript and Wasm produced identical pictures at both sizes.
 - Core tests cover the turn with the map, local north in a sinusoidal view, edits, missing and malformed answers, and wrong declarations. Property tests compare polygon rows with single pixels and a reused renderer with a fresh one.
+- Painters: property tests compare the tuned painter with the plain one, and edited maps with fresh ones. Other tests check the place of each pixel in rotated and sinusoidal views against formulas, and pans that bring in new tiles.
 
 ## Repeat
 

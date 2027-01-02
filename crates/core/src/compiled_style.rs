@@ -196,6 +196,9 @@ impl CompiledStyle {
         style.identity_proj = identity_proj;
         #[cfg(feature = "custom-layers")]
         {
+            for layer in &mut style.layers {
+                layer.custom = custom_layers.contains_key(layer.id());
+            }
             style.custom_layers = Arc::new(custom_layers);
         }
         Ok(Self { style: Arc::new(style), sources })
