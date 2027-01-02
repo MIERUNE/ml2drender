@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: "Reading inline GeoJSON collections, 2026-12-31"
-status: draft
+status: stable
 ---
 
 # Reading inline GeoJSON collections, 2026-12-31

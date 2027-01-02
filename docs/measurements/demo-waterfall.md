@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: Tile latency with elevation and warm glyphs
-status: draft
+status: stable
 ---
 
 # Tile latency with elevation and warm glyphs

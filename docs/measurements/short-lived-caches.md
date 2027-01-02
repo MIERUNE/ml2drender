@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: Caches for short-lived renderers on random city tiles
-status: draft
+status: stable
 ---
 
 # Caches for short-lived renderers on random city tiles

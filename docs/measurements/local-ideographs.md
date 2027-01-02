@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: Drawing ideographs with the device's fonts
-status: draft
+status: stable
 ---
 
 # Drawing ideographs with the device's fonts

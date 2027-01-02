@@ -122,3 +122,4 @@ The decision covers the shared camera and its size budget. Individual style chan
 - The notes of A say that lines on the CPU keep their width in the distance, unlike on the GPU, and that the CPU picture has small faults in the transition of a globe. Which of these have to be fixed before pitch is public?
 - Flat layers listed after buildings follow the order of the style in A, except on terrain. C paints them over the buildings. The render tests should decide.
 - Labels show through buildings by default, as in GL JS, and A has an option to hide them. Should that option be public?
+- In software perspective views over steep terrain, how much extra ground imagery should be prepared beyond the flat footprint within the 32 MiB scratch budget?
