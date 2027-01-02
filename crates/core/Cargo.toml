@@ -7,6 +7,8 @@ license.workspace = true
 publish = false
 
 [features]
+# Experimental binary import into the existing projected batch store.
+batch-columns = []
 default = ["cpu"]
 # Software RGBA rasterizer, pixel-reuse caches, and raster/DEM tile export.
 cpu = []

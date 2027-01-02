@@ -1,4 +1,7 @@
 //! Transactional import and edits. Only committed rows live on the source.
+#[cfg(any(test, feature = "batch-columns"))]
+mod columns;
+
 use super::{Batch, BatchUpdate, Row, crs_key, key};
 use crate::{Error, Renderer, expression as ex, mvt::FeatureId, source::SourceStorage};
 use serde::{Deserialize, Deserializer};

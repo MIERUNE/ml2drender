@@ -1103,6 +1103,15 @@ pub extern "C" fn renderer_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
     })
 }
 
+/// Append a binary column page between the ordinary batch begin and commit.
+#[cfg(feature = "batch-columns")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_batch_columns(r: u32, ptr: *const u8, len: usize) -> u32 {
+    with_inputs([(ptr, len)], |[page]| {
+        with_renderer(r, |renderer| encoded(renderer.append_batch_columns(page).map(|()| Vec::new())))
+    })
+}
+
 #[cfg(feature = "gpu-prototype")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_gpu_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
