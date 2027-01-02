@@ -306,6 +306,15 @@ jobs:
         with:
           name: napi-${{ matrix.platform }}-${{ matrix.arch }}
           path: packages/ml2drender-node/native/*.node
+      - name: Download the manylinux image
+        # maturin-action pulls it only once, and a broken download fails the job. What is pulled here is not downloaded again.
+        if: runner.os == 'Linux'
+        run: |
+          for wait in 10 30 60 0; do
+            docker pull --quiet "quay.io/pypa/manylinux2014_$(uname -m):latest" && exit 0
+            sleep "$wait"
+          done
+          exit 1
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build
