@@ -489,7 +489,7 @@ impl Buildings {
 /// Heights that both renderers must give the roofs of a footprint from -20 to 20 and from -40 to 40, from the
 /// eaves at 0 to the ridge at 1.
 #[cfg(test)]
-pub(in crate::render) const ROOF_HEIGHTS: [(RoofShape, [f64; 2], f64); 12] = [
+pub(in crate::render) const ROOF_HEIGHTS: [(RoofShape, [f64; 2], f64); 15] = [
     (RoofShape::Gambrel, [0., 30.], 1.),
     (RoofShape::Gambrel, [13., 0.], 0.7),
     (RoofShape::Gambrel, [-16.5, 40.], 0.35),
@@ -503,4 +503,7 @@ pub(in crate::render) const ROOF_HEIGHTS: [(RoofShape, [f64; 2], f64); 12] = [
     (RoofShape::HalfHipped, [-20., 0.], 0.),
     (RoofShape::Hipped, [0., 40.], 0.),
     (RoofShape::Gabled, [10., 40.], 0.5),
+    (RoofShape::Round, [12., 40.], 0.8),
+    (RoofShape::Dome, [12., -20.], 0.8),
+    (RoofShape::Dome, [-4., 32.], 0.6),
 ];

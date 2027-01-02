@@ -149,7 +149,7 @@ impl Scene<'_> {
                 let shapes = (effects.len() - 2 * b.mesh.contacts) / 3 + b.mesh.contacts;
                 let mut spans = Spans::new(shapes, self.picture[1]);
                 let none = Strip { w: self.picture[0], top: 0, bottom: 0 };
-                ground_effects(self.picture, none, &mut [], b, &self.light, self.plane, Some(&mut spans));
+                ground_effects(self.picture, none, [&mut [], &mut []], b, &self.light, self.plane, Some(&mut spans));
                 b.spans[1] = spans;
             }
         }
@@ -651,11 +651,16 @@ impl Renderer {
         if scene.buildings.iter().all(|b| b.mesh.effects.is_empty()) {
             return;
         }
-        let mut mask = vec![0u8; map.len()];
+        // Shadows take away sunlight and contacts ambient light, so that the two add up.
+        let mask = |any: bool| vec![0u8; if any { map.len() } else { 0 }];
+        let mut shadows = mask(scene.buildings.iter().any(|b| b.mesh.effects.len() > 2 * b.mesh.contacts));
+        let mut contacts = mask(scene.buildings.iter().any(|b| b.mesh.contacts > 0));
         for b in scene.buildings.iter().filter(|b| !b.mesh.effects.is_empty()) {
-            ground_effects(scene.picture, strip, &mut mask, b, &scene.light, scene.plane, None);
+            ground_effects(scene.picture, strip, [&mut shadows, &mut contacts], b, &scene.light, scene.plane, None);
         }
-        for (pixel, dark) in map.iter_mut().zip(mask) {
+        let at = |mask: &[u8], i: usize| mask.get(i).copied().unwrap_or(0);
+        for (i, pixel) in map.iter_mut().enumerate() {
+            let dark = at(&shadows, i).saturating_add(at(&contacts, i));
             if dark > 0 {
                 over(pixel, [0, 0, 0, dark]);
             }
@@ -1335,7 +1340,7 @@ fn over(dst: &mut Pixel, src: Pixel) {
 fn ground_effects(
     [w, h]: [usize; 2],
     strip: Strip,
-    mask: &mut [u8],
+    [shadow_mask, contact_mask]: [&mut [u8]; 2],
     Building { mesh, tilt, ao: [strength, radius], spans, .. }: &Building,
     light: &render::ExtrusionLight,
     plane: Option<Plane>,
@@ -1376,13 +1381,13 @@ fn ground_effects(
         if spans.misses(shape, strip) {
             continue;
         }
-        let alpha = (f32::from_bits(tri[0][3]) as f64 * light.shadow * 255.).round() as u8;
+        let alpha = (f32::from_bits(tri[0][3]) as f64 * light.ground_shadow() * 255.).round() as u8;
         let p = tri.map(|v| {
             let [x, y, z] = point(v).map(f64::from);
             on_ground(x + z * sx * tilt.meter, y + z * sy * tilt.meter)
         });
         cover(shape, p, &mut |y, x0, x1| {
-            let slice = &mut mask[strip.start(y) + x0..strip.start(y) + x1];
+            let slice = &mut shadow_mask[strip.start(y) + x0..strip.start(y) + x1];
             #[cfg(simd)]
             let start = {
                 let (chunks, _) = slice.as_chunks_mut::<16>();
@@ -1413,7 +1418,7 @@ fn ground_effects(
         }
         let [a, b, c, d] = edge.map(|v| f32::from_bits(v) as f64);
         let ([x, y], [u, v]) = (on_ground(a, b), on_ground(c, d));
-        let alpha = f32::from_bits(params[3]) as f64 * strength * 255.;
+        let alpha = f32::from_bits(params[3]) as f64 * light.ground_occlusion(*strength) * 255.;
         let (dx, dy) = (u - x, v - y);
         let len = dx * dx + dy * dy;
         if len == 0. || r <= 0. {
@@ -1428,7 +1433,7 @@ fn ground_effects(
             let ([start, py], [next, _]) = (at(x0), at(x0 + 1));
             let [dx, dy, start, py, step] = [dx, dy, start - x, py - y, next - start].map(|v| v as f32);
             let [per_len, per_r, alpha] = [1. / len, 1. / r, alpha].map(|v| v as f32);
-            let slice = &mut mask[strip.start(row) + x0..strip.start(row) + x1];
+            let slice = &mut contact_mask[strip.start(row) + x0..strip.start(row) + x1];
             #[cfg(simd)]
             let done = {
                 let (chunks, _) = slice.as_chunks_mut::<4>();
@@ -1452,7 +1457,8 @@ fn ground_effects(
                             let t = ((px * dxv + pydy) * per_len_v).max_precise(zero).min_precise(one);
                             let a = px - t * dxv;
                             let b = pyv - t * dyv;
-                            let shade = (alpha_v * (one - (a * a + b * b).sqrt() * per_r_v) + half).max_precise(zero);
+                            let near = (one - (a * a + b * b).sqrt() * per_r_v).max_precise(zero);
+                            let shade = alpha_v * near * near.sqrt() + half;
                             let vals = shade.to_int_precise::<i32x4<_>>().to_array();
                             for (pixel, v) in chunk.iter_mut().zip(vals) {
                                 *pixel = (*pixel).max(v.min(255) as u8);
@@ -1469,8 +1475,9 @@ fn ground_effects(
                 let px = start + step * (done + i) as f32;
                 let t = ((px * dx + py * dy) * per_len).clamp(0., 1.);
                 let (a, b) = (px - t * dx, py - t * dy);
-                let shade = alpha * (1. - (a * a + b * b).sqrt() * per_r) + 0.5;
-                *pixel = (*pixel).max(shade as u8);
+                // As in AoKernel, which does the same for a flat map.
+                let near = (1. - (a * a + b * b).sqrt() * per_r).max(0.);
+                *pixel = (*pixel).max((alpha * near * near.sqrt() + 0.5) as u8);
             }
         };
         let [ex, ey] = [dx, dy].map(|v| v * r / len.sqrt());

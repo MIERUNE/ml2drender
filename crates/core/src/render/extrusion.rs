@@ -82,27 +82,15 @@ impl LightParams {
         let shadow_intensity = parsed.shadow_intensity;
 
         // Bound the horizontal extent of CPU shadow sweeps near the horizon.
-        let polar = parsed.polar_deg.clamp(0.0, 88.0).to_radians();
+        let polar = parsed.polar_rad();
         let sun = SunDirection::new(parsed.screen_azimuth_rad(ctx), polar);
         let dir = sun.vector(radius);
 
         let explicit_ambient = parsed.ambient();
 
-        // Separate horizontal ground irradiance into ambient (occluded by Ground AO) and direct
-        // sunlight (occluded by directional shadow):
-        //   factor[c] = (amb[c] * ao + dir[c] * (1 - shadow * shadow_intensity)) / (amb[c] + dir[c])
-        // Avoids darkening sunlit direct light with AO or double-multiplying AO over shadows.
-        let direct_scalar = intensity * dir[2].clamp(0.0, 1.0) as f32;
-        let implicit_amb_i = 1.0 - intensity;
-        let mut ground_amb_share = [0.0f32; 3];
-        let mut ground_dir_share = [0.0f32; 3];
-        for c in 0..3 {
-            let amb = explicit_ambient.map_or(color[c] * implicit_amb_i, |a| a[c]);
-            let dir = color[c] * direct_scalar;
-            let total = (amb + dir).max(1e-5);
-            ground_amb_share[c] = amb / total;
-            ground_dir_share[c] = dir / total;
-        }
+        // Occlusion only takes away ambient light from the ground, and a shadow only sunlight, so that neither
+        // darkens what the other has already taken away.
+        let [ground_amb_share, ground_dir_share] = parsed.ground_shares();
 
         #[cfg(simd)]
         let ground_gray = ground_amb_share[0] == ground_amb_share[1]

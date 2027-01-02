@@ -28,8 +28,9 @@ interface MaskDraw {
   signature: string;
 }
 
-// Shadows and ground AO share a single mask. Projected roof and wall triangles
-// overlap, so regular alpha blending would multiply the same shadow many times.
+// The red channel has the shadows and the green one the occlusion by walls. Projected roof and
+// wall triangles overlap, so each keeps its maximum: regular alpha blending would multiply the same
+// shadow many times. Shadows take away sunlight and occlusion ambient light, so the two add up.
 export class GroundEffects {
   readonly #mask: GPURenderPipeline;
   readonly #caster: GPURenderPipeline;
@@ -49,10 +50,11 @@ export class GroundEffects {
     const mask = device.createShaderModule({ code: `
       struct View { transform: vec4f, pixel: vec2f, size: vec2f, rotation: vec4f, shadow: f32, ao: f32, radius: f32, sun: vec2f, tilt: vec4f }
       @group(0) @binding(0) var<uniform> view: View;
-      struct Pixel { @builtin(position) pos: vec4f, @location(0) strength: f32 }
-      fn project(p: vec3f) -> Pixel {
+      // The number near is 1 at a wall and 0 where its occlusion ends.
+      struct Pixel { @builtin(position) pos: vec4f, @location(0) strength: vec2f, @location(1) near: f32 }
+      fn project(p: vec2f, strength: vec2f, near: f32) -> Pixel {
         let r = view.rotation;
-        var xy = p.xy;
+        var xy = p;
         if (any(r.xy != vec2f(0))) {
           xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw + view.size * 0.5;
         }
@@ -60,15 +62,15 @@ export class GroundEffects {
         let t = view.tilt;
         if (t.z > 0) {
           let d = xy - view.size * 0.5;
-          return Pixel(vec4f(vec2f(d.x, -d.y * t.y) / view.size * 2, 0, 1 - d.y * t.x / t.z), p.z);
+          return Pixel(vec4f(vec2f(d.x, -d.y * t.y) / view.size * 2, 0, 1 - d.y * t.x / t.z), strength, near);
         }
-        return Pixel(vec4f(xy * view.transform.xy + view.transform.zw, 0, 1), p.z);
+        return Pixel(vec4f(xy * view.transform.xy + view.transform.zw, 0, 1), strength, near);
       }
       // A corner, its height in meters and the opacity.
-      @vertex fn vs(@location(0) p: vec4f) -> Pixel { return project(vec3f(p.xy + p.z * view.sun, p.w * view.shadow)); }
+      @vertex fn vs(@location(0) p: vec4f) -> Pixel { return project(p.xy + p.z * view.sun, vec2f(p.w * view.shadow, 0), 1); }
       // The highest point on each light ray can cast onto a lower roof.
       @vertex fn caster(@location(0) p: vec4f) -> Pixel {
-        return project(vec3f(p.xy + p.z * view.sun, select(0., p.z, p.w > 0.)));
+        return project(p.xy + p.z * view.sun, vec2f(select(0., p.z, p.w > 0.), 0), 1);
       }
       // A contact instance stores two endpoints, a unit perpendicular
       // and the feature opacity. Expand the two strips and a cap at the first
@@ -81,27 +83,31 @@ export class GroundEffects {
       @vertex fn contact(@builtin(vertex_index) i: u32, @location(0) edge: vec4f,
                          @location(1) band: vec4f) -> Pixel {
         var p = edge.xy;
-        var strength = band.w * view.ao;
+        var near = 1.;
         if (i < 12u) {
           let k = i % 6u;
           if (k == 1u || k >= 4u) { p = edge.zw; }
           if (k >= 2u && k <= 4u) {
             p += view.radius * select(-band.xy, band.xy, i >= 6u);
-            strength = 0.;
+            near = 0.;
           }
         } else if (i % 3u != 0u) {
           let sector = (i - 12u) / 3u;
           p += view.radius * cap[(sector + i % 3u - 1u) % 12u];
-          strength = 0.;
+          near = 0.;
         }
-        return project(vec3f(p, strength));
+        return project(p, vec2f(0, band.w * view.ao), near);
       }
-      @fragment fn fs(p: Pixel) -> @location(0) f32 { return p.strength; }
+      @fragment fn fs(p: Pixel) -> @location(0) vec2f {
+        // As in AoKernel in crates/core/src/render/extrusion/occlusion.rs.
+        let near = max(p.near, 0);
+        return p.strength * near * sqrt(near);
+      }
     ` });
     const max: GPUBlendComponent = { operation: 'max', srcFactor: 'one', dstFactor: 'one' };
     const layout = device.createPipelineLayout({ bindGroupLayouts: [viewLayout] });
     const fragment: GPUFragmentState = { module: mask,
-      targets: [{ format: 'r8unorm', blend: { color: max, alpha: max } }] };
+      targets: [{ format: 'rg8unorm', blend: { color: max, alpha: max } }] };
     this.#mask = device.createRenderPipeline({ layout, fragment,
       vertex: { module: mask, entryPoint: 'vs', buffers: [
         { arrayStride: 16, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] },
@@ -127,7 +133,7 @@ export class GroundEffects {
         return vec4f(select(-1., 3., i == 1u), select(-1., 3., i == 2u), 0., 1.);
       }
       @fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
-        return vec4f(0., 0., 0., textureLoad(darkness, vec2i(p.xy), 0).r);
+        return vec4f(0., 0., 0., min(1., dot(textureLoad(darkness, vec2i(p.xy), 0).rg, vec2f(1))));
       }
     ` });
     const over: GPUBlendComponent = { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' };
@@ -186,7 +192,7 @@ export class GroundEffects {
     if (target?.texture.width !== width || target.texture.height !== height) {
       target?.texture.destroy();
       target?.base?.texture.destroy();
-      const texture = this.device.createTexture({ size, format: 'r8unorm',
+      const texture = this.device.createTexture({ size, format: 'rg8unorm',
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       const view = texture.createView();
       const bind = this.device.createBindGroup({ layout: this.#composite.getBindGroupLayout(0),
@@ -244,7 +250,7 @@ export class GroundEffects {
     // shrink or disappear. Keep the maximum before bilinear draping.
     if (fixed.length && changed.length) {
       if (!target.base) {
-        const texture = this.device.createTexture({ size, format: 'r8unorm',
+        const texture = this.device.createTexture({ size, format: 'rg8unorm',
           usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
         target.base = { texture, view: texture.createView(), signature: '' };
       }

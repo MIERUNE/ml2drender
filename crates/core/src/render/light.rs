@@ -132,10 +132,27 @@ impl SceneLight {
         })
     }
 
+    /// The height of the sun in degrees from vertical, which bounds the length of shadows.
+    pub(super) fn polar_rad(&self) -> f64 {
+        self.polar_deg.clamp(0., 88.).to_radians()
+    }
+
+    /// How much of the light of level ground is ambient, which occlusion takes away, and how much comes straight from
+    /// the sun, which a shadow takes away. They add up to 1.
+    pub(super) fn ground_shares(&self) -> [[f32; 3]; 2] {
+        let direct = self.intensity * (self.radius * self.polar_rad().cos()).clamp(0., 1.) as f32;
+        let ambient = self.ambient().unwrap_or(self.color.map(|c| c * (1. - self.intensity)));
+        let mut shares = [ambient, self.color.map(|c| c * direct)];
+        for c in 0..3 {
+            let total = (shares[0][c] + shares[1][c]).max(1e-5);
+            shares.iter_mut().for_each(|share| share[c] /= total);
+        }
+        shares
+    }
+
     /// Light azimuth in screen space (radians clockwise from top of viewport).
     #[cfg(feature = "cpu-extrusion")]
     #[inline]
-    #[cfg(feature = "cpu-extrusion")]
     pub(super) fn screen_azimuth_rad(&self, ctx: &Ctx) -> f64 {
         // The light of the viewport turns with the bearing, but not with the roll.
         let t = ctx.transform;

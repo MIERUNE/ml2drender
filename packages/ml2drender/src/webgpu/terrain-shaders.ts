@@ -291,6 +291,8 @@ fn covered(p: Paint, base: vec4f) -> vec4f {
   let color = p.ink + base * (1.0 - p.ink.a);
   return vec4f(color.rgb * (1.0 - p.dark), color.a + (1.0 - color.a) * p.dark);
 }
+/** The mask has shadows and the occlusion by walls, which add up as in GroundEffects. */
+fn dark(mask: vec2f) -> f32 { return min(1., mask.r + mask.g); }
 /** The point is in pixels from the corner of the view. */
 fn paintAt(xy: vec2f) -> Paint {
   let dx = dpdx(xy) / view.size;
@@ -300,13 +302,13 @@ fn paintAt(xy: vec2f) -> Paint {
     let map = view.maps[i];
     let uv = (xy - map.xy) * map.z / view.size;
     if (map.w == 0 || any(uv < vec2f(0)) || any(uv >= vec2f(1))) { continue; }
-    var d = 0.0;
-    if (i == 0) { d = textureSampleLevel(nearDark, smoothly, uv, 0.0).r; }
-    if (i == 1) { d = textureSampleLevel(middleDark, smoothly, uv, 0.0).r; }
-    if (i == 2) { d = textureSampleLevel(wholeDark, smoothly, uv, 0.0).r; }
-    if (i == 0) { return Paint(textureSampleGrad(near, smoothly, uv, dx * map.z, dy * map.z), d); }
-    if (i == 1) { return Paint(textureSampleGrad(middle, smoothly, uv, dx * map.z, dy * map.z), d); }
-    return Paint(textureSampleGrad(whole, smoothly, uv, dx * map.z, dy * map.z), d);
+    var d = vec2f();
+    if (i == 0) { d = textureSampleLevel(nearDark, smoothly, uv, 0.0).rg; }
+    if (i == 1) { d = textureSampleLevel(middleDark, smoothly, uv, 0.0).rg; }
+    if (i == 2) { d = textureSampleLevel(wholeDark, smoothly, uv, 0.0).rg; }
+    if (i == 0) { return Paint(textureSampleGrad(near, smoothly, uv, dx * map.z, dy * map.z), dark(d)); }
+    if (i == 1) { return Paint(textureSampleGrad(middle, smoothly, uv, dx * map.z, dy * map.z), dark(d)); }
+    return Paint(textureSampleGrad(whole, smoothly, uv, dx * map.z, dy * map.z), dark(d));
   }
   return Paint(vec4f(), 0.0);
 }
