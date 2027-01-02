@@ -84,7 +84,7 @@ pub fn clip_line(lines: &[Vec<P>], x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<Ve
 }
 
 fn line_length(line: &[P]) -> f64 {
-    line.windows(2).map(|w| dist(w[0], w[1])).sum()
+    line.array_windows().map(|&[a, b]| dist(a, b)).sum()
 }
 
 /// `checkMaxAngle`: whether the label fits along the line without bending too sharply.
@@ -172,7 +172,7 @@ pub fn center_anchor(line: &[P], max_angle: f64, angle_window_size: f64, label_l
 }
 
 /// `getAnchors` (`symbol-placement: line`).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn line_anchors(
     line: &[P],
     spacing: f64,
@@ -198,7 +198,7 @@ pub fn line_anchors(
     resample(line, offset, spacing, angle_window_size, max_angle, label_length, continued, false, extent)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resample(
     line: &[P],
     offset: f64,

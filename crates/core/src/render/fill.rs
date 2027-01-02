@@ -392,7 +392,7 @@ impl FillPolygon {
 
     // Build only on the first visible, solid draw. Rings that pass the intersection
     // check emit their oriented boundary directly without calling `earcut` or sorting edges.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn boundary_lazy<'a>(
         &self,
         points: &[[f64; 2]],
@@ -672,8 +672,7 @@ fn clip_globe_rings(rings: &[Vec<[f64; 2]>], lo: f64, hi: f64) -> Vec<Vec<[f64; 
     let clipped = mvt::clip_axis(rings, GeomType::Polygon, lo, hi, 0);
     // Preserve the original vertices unless a cut has edges in both directions.
     let mut directions = [0u8; 2];
-    for edge in clipped.iter().flat_map(|ring| ring.windows(2)) {
-        let ([x, y], [xx, yy]) = (edge[0], edge[1]);
+    for &[[x, y], [xx, yy]] in clipped.iter().flat_map(|ring| ring.array_windows()) {
         if x == xx && (x == lo || x == hi) && y != yy {
             let seen = &mut directions[usize::from(x == hi)];
             *seen |= if y < yy { 1 } else { 2 };

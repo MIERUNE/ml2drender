@@ -186,7 +186,7 @@ impl<const N: usize> RowPlaneVec<N> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn row_pub<const N: usize>(
     t: &mut Target,
@@ -214,7 +214,7 @@ pub(super) fn row_pub<const N: usize>(
 
 /// Interpolate `l` before `cut` and `r` from it on. The writer receives the visibility
 /// mask including clipped tail lanes and must preserve every masked-out destination.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn row_with<const N: usize>(
     t: &mut Target,
@@ -395,7 +395,7 @@ pub(crate) fn store_opaque_rgb4(t: &mut Target, i: usize, rgb: [v128; 3], f255: 
 
 /// Compact inline SrcOver blend for premultiplied `[0, 1]` colors (omitting clamping and
 /// the separate opaque branch when the caller already fast-paths opaque runs).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn blend_unit4(
     t: &mut Target,

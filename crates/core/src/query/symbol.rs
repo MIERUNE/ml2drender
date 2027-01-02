@@ -38,7 +38,7 @@ impl QueryBox {
         let ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
         corners.iter().any(|&p| contains(query, p))
             || ring.iter().any(|&p| contains(self.bounds, p))
-            || ring.windows(2).any(|p| corners.windows(2).any(|q| crosses(p[0], p[1], q[0], q[1])))
+            || ring.array_windows().any(|&[a, b]| corners.array_windows().any(|&[c, d]| crosses(a, b, c, d)))
     }
 }
 

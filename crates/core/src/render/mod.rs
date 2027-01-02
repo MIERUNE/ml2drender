@@ -1640,8 +1640,7 @@ mod tests {
         let curve = |[x, _]: [f64; 2]| [16. * x, 8. * x * (1. - x * x)];
         let points = densify(&line, 2., BEND_PX, curve);
         assert!(points.len() > 2);
-        for pair in points.windows(2) {
-            let [a, b] = [pair[0], pair[1]];
+        for &[a, b] in points.array_windows() {
             for i in 1..64 {
                 let t = i as f64 / 64.;
                 let y = curve([a[0] + t * (b[0] - a[0]), 0.])[1];

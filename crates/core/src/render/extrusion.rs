@@ -326,7 +326,7 @@ pub(crate) fn query(
     visit_roofs(layer, ctx, tiles, &buildings, clip.map(|v| v as f64), m_per_px, Some(index), |_, _, _, _| {});
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn visit_roofs<'a>(
     layer: &Layer,
     ctx: &Ctx<'a>,

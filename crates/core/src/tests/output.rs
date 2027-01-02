@@ -280,7 +280,7 @@ fn png_roundtrip_preserves_rgba_dimensions_and_margin_crop() {
 
 #[test]
 fn png_rejects_mismatched_dimensions() {
-    assert!(matches!(encode_png(&[0; 16], 3, 1), Err(Error::ImageEncoding(_))));
+    std::assert_matches!(encode_png(&[0; 16], 3, 1), Err(Error::ImageEncoding(_)));
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn webp_roundtrip_is_lossless() {
     let mut decoded = vec![0; decoder.output_buffer_size().unwrap()];
     decoder.read_image(&mut decoded).unwrap();
     assert_eq!(decoded, rgba);
-    assert!(matches!(encode_webp(&rgba, 4, 3), Err(Error::ImageEncoding(_))));
+    std::assert_matches!(encode_webp(&rgba, 4, 3), Err(Error::ImageEncoding(_)));
 }
 
 #[test]
@@ -325,9 +325,9 @@ fn lossy_webp_quality_and_exact_alpha() {
         assert!(decoded.data.iter().skip(3).step_by(4).eq(rgba.iter().skip(3).step_by(4)));
         assert!(image::Texture::decode_tile(&bytes).is_some());
     }
-    assert!(matches!(encode_webp_lossy(&rgba, 33, 17, 101), Err(Error::ImageEncoding(_))));
-    assert!(matches!(encode_webp_lossy(&[], u32::MAX, u32::MAX, 50), Err(Error::ImageEncoding(_))));
-    assert!(matches!(encode_webp(&[], u32::MAX, u32::MAX), Err(Error::ImageEncoding(_))));
+    std::assert_matches!(encode_webp_lossy(&rgba, 33, 17, 101), Err(Error::ImageEncoding(_)));
+    std::assert_matches!(encode_webp_lossy(&[], u32::MAX, u32::MAX, 50), Err(Error::ImageEncoding(_)));
+    std::assert_matches!(encode_webp(&[], u32::MAX, u32::MAX), Err(Error::ImageEncoding(_)));
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn jpeg_flattens_over_black() {
     let rgb = decoder.decode().unwrap();
     assert_eq!(decoder.dimensions(), Some((16, 1)));
     assert!(rgb[..3].iter().all(|&v| v > 240) && rgb[rgb.len() - 3..].iter().all(|&v| v < 15));
-    assert!(matches!(encode_jpeg(&rgba, 4, 3, 90), Err(Error::ImageEncoding(_))));
+    std::assert_matches!(encode_jpeg(&rgba, 4, 3, 90), Err(Error::ImageEncoding(_)));
 }
 
 #[test]

@@ -154,6 +154,6 @@ mod tests {
         assert_eq!(&out[..2], &points[..2]);
         assert_eq!(out[2], [3000., 3950.]);
         assert_eq!(out.last(), Some(&[1000., 3950.]));
-        assert!(out.windows(2).all(|w| w[0] != w[1]));
+        assert!(out.array_windows().all(|[a, b]| a != b));
     }
 }

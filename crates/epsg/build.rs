@@ -28,8 +28,8 @@ fn words(text: &str) -> Vec<&str> {
     let kind = |b: u8| (b.is_ascii_alphabetic(), b.is_ascii_digit());
     let mut start = 0;
     let mut parts = Vec::new();
-    for (i, pair) in text.as_bytes().windows(2).enumerate() {
-        if kind(pair[0]) != kind(pair[1]) {
+    for (i, &[a, b]) in text.as_bytes().array_windows().enumerate() {
+        if kind(a) != kind(b) {
             parts.push(&text[start..=i]);
             start = i + 1;
         }
@@ -45,8 +45,8 @@ fn compress<'a>(texts: &[&'a str]) -> Vec<Vec<&'a str>> {
     loop {
         let mut counts = HashMap::new();
         for row in &rows {
-            for pair in row.windows(2) {
-                *counts.entry((pair[0], pair[1])).or_insert(0usize) += 1;
+            for &[a, b] in row.array_windows() {
+                *counts.entry((a, b)).or_insert(0usize) += 1;
             }
         }
         let mut changed = false;

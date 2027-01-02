@@ -164,7 +164,7 @@ pub(super) fn blend_neutral4(t: &mut super::Target, i: usize, mut c: [v128; 4], 
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn step_const_row_checked(
     slice: &mut [[u8; 4]],
     row0: &[[u8; 4]],
@@ -195,7 +195,7 @@ fn step_const_row_checked(
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn step_linear_checked(
     slice: &mut [[u8; 4]],
     lvl: &Level,
@@ -226,7 +226,7 @@ fn step_linear_checked(
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn blend_const_row_tail(
     t: &mut super::Target,
     i: usize,
@@ -252,7 +252,7 @@ fn blend_const_row_tail(
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn blend_linear_tail(
     t: &mut super::Target,
     i: usize,
@@ -276,7 +276,7 @@ fn blend_linear_tail(
 /// North-up unmasked scanline fast path for opaque neutral rasters at full opacity
 /// (`gx[1] == 0`, `Filter::Linear`): hoists vertical lookup and row slices once per row and
 /// stores opaque RGB pixels inline without reading the destination framebuffer.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn draw_opaque_const_row(
     t: &mut super::Target,
@@ -415,7 +415,7 @@ pub(super) fn draw_opaque_const_row(
 /// General (rotated) scanline fast path for opaque neutral rasters at full opacity
 /// (`Filter::Linear`): samples 3 channels directly and stores unmasked 4-pixel blocks inline
 /// without out-of-line shader/blend calls or framebuffer reads.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn draw_opaque_row(
     t: &mut super::Target,

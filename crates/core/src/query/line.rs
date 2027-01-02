@@ -119,17 +119,12 @@ impl Line {
                 && rect[1] == rect[3]
             {
                 let [x, y] = plane.untilted([rect[0], rect[1]]);
-                let near = |pair: &[Point]| {
-                    crate::render::line::intersects(
-                        plane.untilted(pair[0]),
-                        plane.untilted(pair[1]),
-                        self.radius,
-                        [x, y, x, y],
-                    )
+                let near = |&[a, b]: &[Point; 2]| {
+                    crate::render::line::intersects(plane.untilted(a), plane.untilted(b), self.radius, [x, y, x, y])
                 };
-                return points.windows(2).any(near);
+                return points.array_windows().any(near);
             }
-            points.windows(2).any(|pair| crate::render::line::intersects(pair[0], pair[1], self.radius, rect))
+            points.array_windows().any(|&[a, b]| crate::render::line::intersects(a, b, self.radius, rect))
         })
     }
 }

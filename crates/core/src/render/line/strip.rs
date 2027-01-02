@@ -496,7 +496,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     /// Draw a feature. `warped` is set in projected views: a lazy getter for the tile's rotation
     /// grid (only built when a conformal affine cannot replace `line_rotations`), and the
     /// coordinates of the vertices if they are kept.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn draw(
         &self,
         target: &mut Target,
@@ -590,13 +590,13 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         broken.clear();
         if projected && !all_near {
             let to_screen = |q| ctx.transform.world_to_screen((self.to_world)(q));
-            broken.extend(points.windows(2).map(|w| bent(to_screen, w[0].0, w[1].0, w[0].1, w[1].1, BENT_MIN)));
+            broken.extend(points.array_windows().map(|[a, b]| bent(to_screen, a.0, b.0, a.1, b.1, BENT_MIN)));
         }
         Some((has_along, has_dash_shift))
     }
 
     #[cfg(feature = "gpu-prototype")]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn project_gpu(
         &self,
         scratch: &mut VertexScratch,
@@ -792,7 +792,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     }
 
     /// Other projections: project the centre line and extrude it on the screen.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn project_warped(
         &self,
         stroke: &Stroke,
@@ -907,7 +907,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
 
     /// `fill` for a tilted camera: what is behind it or past the horizon is cut off, and what varies along a
     /// triangle does so on the map, not on the screen.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn fill_tilted(
         &self,
         target: &mut Target,
@@ -963,7 +963,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
     }
 
     /// Fragment shader. `texture_x` is the texture coordinate of a vertex along the line.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn fill(
         &self,
         target: &mut Target,

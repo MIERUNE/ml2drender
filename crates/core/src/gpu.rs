@@ -932,7 +932,7 @@ impl Renderer {
         Ok(bytes)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     fn build_gpu_frame(
         &self,
         meshes: &mut Meshes,

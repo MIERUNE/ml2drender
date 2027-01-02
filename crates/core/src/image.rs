@@ -736,8 +736,7 @@ mod tests {
             // Sampling at level 0 does not materialize mipmaps.
             let _ = texture.level(Filter::Linear, Filter::Linear, 0.0);
             assert!(texture.mips.get().is_none());
-            for pair in all_levels(&texture).windows(2) {
-                let (src, dst) = (pair[0], pair[1]);
+            for [src, dst] in all_levels(&texture).array_windows() {
                 assert_eq!((dst.w, dst.h), ((src.w / 2).max(1), (src.h / 2).max(1)));
                 for y in 0..dst.h {
                     for x in 0..dst.w {
@@ -771,7 +770,7 @@ mod tests {
         bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
         assert!(Image::decode(&bytes).is_none());
         assert!(Texture::decode_tile(&bytes).is_none());
-        assert!(matches!(ml2d_png::decode_rgba8(&bytes, 1 << 20), Err(ml2d_png::Error::TooLarge)));
+        std::assert_matches!(ml2d_png::decode_rgba8(&bytes, 1 << 20), Err(ml2d_png::Error::TooLarge));
     }
 
     #[test]

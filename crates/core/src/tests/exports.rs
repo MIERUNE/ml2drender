@@ -44,7 +44,7 @@ fn vector_selection_spans_zooms_and_export_reloads_omitted_attributes() {
             let props = &layer.features[0].properties;
             assert_eq!(props.get("unused").is_some(), export || layer.name != "p");
             for k in ["low", "high", "fid", geojson::CLIP_START, geojson::CLIP_END] {
-                assert!(matches!(props.get(k), Some(expression::PropertyRef::String(s)) if s.as_str() == k));
+                std::assert_matches!(props.get(k), Some(expression::PropertyRef::String(s)) if s.as_str() == k);
             }
         }
     }
@@ -80,7 +80,7 @@ fn exports_sources_as_projected_vector_tiles() {
     let layers = mvt::decode(&r.export_tile(0).unwrap(), |_| true).unwrap();
     assert_eq!(layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["g"]);
     let f = &layers[0].features[0];
-    assert!(matches!(f.properties.get("k").and_then(|v| v.as_str()), Some("square")));
+    std::assert_matches!(f.properties.get("k").and_then(|v| v.as_str()), Some("square"));
     let ring = f.geometry.iter().next().unwrap();
     for (lng, lat) in [(2.0, 2.0), (8.0, 2.0), (8.0, 8.0), (2.0, 8.0)] {
         assert!(ring.iter().any(|&p| near(p, lng, lat)), "corner ({lng}, {lat}) in {ring:?}");
@@ -145,9 +145,9 @@ fn exports_sources_as_projected_vector_tiles() {
     assert_eq!((polygon.len(), polygon[0].geometry.iter().len()), (1, 1), "{polygon:?}");
     assert!(polygon[0].id.is_none(), "the pieces' ids differ");
     let ring = polygon[0].geometry.iter().next().unwrap();
-    assert!(!ring.windows(2).any(|w| w[0][0] == 0 && w[1][0] == 0), "{ring:?}");
+    assert!(!ring.array_windows().any(|[a, b]| a[0] == 0 && b[0] == 0), "{ring:?}");
     assert!(ring.iter().any(|&p| near(p, 3.0, 8.0)) && ring.iter().any(|&p| near(p, 3.0, 2.0)));
-    let area: i64 = ring.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum();
+    let area: i64 = ring.array_windows().map(|[a, b]| a[0] as i64 * b[1] as i64 - b[0] as i64 * a[1] as i64).sum();
     assert!(area > 0, "{ring:?}");
 
     // Rendering again needs the style's resources, not the export's.
@@ -278,7 +278,7 @@ fn exports_follow_the_edge_of_a_geostationary_view() {
     };
     let dist = |p: [i32; 2]| ((p[0] as f64 - 2048.0).powi(2) + (p[1] as f64 - 2048.0).powi(2)).sqrt();
     let area = |ring: &[[i32; 2]]| {
-        ring.windows(2).map(|w| w[0][0] as f64 * w[1][1] as f64 - w[1][0] as f64 * w[0][1] as f64).sum::<f64>() / 2.0
+        ring.array_windows().map(|[a, b]| a[0] as f64 * b[1] as f64 - b[0] as f64 * a[1] as f64).sum::<f64>() / 2.0
     };
     // The world, all of it off the map but around it, is the disk the satellite sees, with its
     // hole after it (readers take the first ring's orientation for outer rings).
@@ -329,7 +329,7 @@ fn exports_follow_the_limb_of_a_polar_orthographic_view() {
     let rings: Vec<_> = layers.into_iter().flat_map(|l| l.features).flat_map(|f| f.geometry.to_vec()).collect();
     let dist = |p: &[i32; 2]| ((p[0] as f64 - 2048.0).powi(2) + (p[1] as f64 - 2048.0).powi(2)).sqrt();
     let area = |ring: &[[i32; 2]]| {
-        ring.windows(2).map(|w| w[0][0] as f64 * w[1][1] as f64 - w[1][0] as f64 * w[0][1] as f64).sum::<f64>() / 2.0
+        ring.array_windows().map(|[a, b]| a[0] as f64 * b[1] as f64 - b[0] as f64 * a[1] as f64).sum::<f64>() / 2.0
     };
     assert_eq!(rings.len(), 1, "{rings:?}");
     // The equator on the limb (the semi-major axis), 85°N, and the slit between them.

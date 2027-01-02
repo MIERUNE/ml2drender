@@ -291,7 +291,7 @@ impl Assembler {
         }
         let at = adjustment_at?;
         crate::sort_cold_by(&mut records, |a, b| a.0.cmp(&b.0));
-        if records.windows(2).any(|w| w[0].0 == w[1].0) {
+        if records.array_windows().any(|[a, b]| a.0 == b.0) {
             return None;
         }
         let selector = count.ilog2() as u16;

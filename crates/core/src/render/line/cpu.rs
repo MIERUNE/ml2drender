@@ -3,7 +3,7 @@ use super::*;
 
 #[cfg(feature = "scene-capture")]
 impl LineBucket {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn capture_scene(
         &self,
         scene: &mut crate::Scene,
@@ -98,7 +98,7 @@ pub(crate) fn draw(
 }
 
 /// Draw the features of a tessellated bucket, starting with `from`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_tessellated(
     target: &mut Target,
     style: &LineStyle,
