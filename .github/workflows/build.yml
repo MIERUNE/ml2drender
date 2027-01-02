@@ -171,6 +171,10 @@ jobs:
           SOFTWARE_GPU: 1
       - name: Test on Node.js
         run: pnpm --filter @ml2drender/wasm test
+      - name: Replay projected parcel edits and CPU print output
+        run: |
+          node packages/ml2drender/tests/projected-batch-gpu.ts
+          node examples/browser/replay/parcels.mjs
       # In the runner's Chrome, drawing in a worker and on the page's thread.
       - name: Test the React and Svelte packages
         run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-places --workspace-concurrency 1 test
