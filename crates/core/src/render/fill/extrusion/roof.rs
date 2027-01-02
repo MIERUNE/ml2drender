@@ -1,8 +1,7 @@
 //! Split footprint triangles along ridges and changes of pitch. Starting from
 //! the triangulated footprint preserves cutouts and concave boundaries.
 use super::{RoofShape, Vertex};
-use crate::render::extrusion::RadialFootprint;
-use crate::render::roof::{Space, crossings, mix, side};
+use crate::render::roof::{RadialFootprint, Space, crossings, mix, side};
 
 type Point = [f64; 2];
 

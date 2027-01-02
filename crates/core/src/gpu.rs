@@ -832,6 +832,7 @@ impl Renderer {
     // The ordinary CPU renderer tilts buildings in Mercator only. Height-mode
     // lines need the mesh pass even when there is no elevation grid.
     fn needs_software_surface(&self, project_buildings: bool) -> bool {
+        let project_buildings = project_buildings || !cfg!(feature = "cpu-extrusion");
         let eval = self.eval_context(self.transform.zoom);
         self.style.layers.iter().any(|layer| {
             ((project_buildings && *layer.layer_type() == LayerType::FillExtrusion)

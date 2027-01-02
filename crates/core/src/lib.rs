@@ -2352,6 +2352,9 @@ impl Renderer {
             FramePlan::Repaint(rf) => {
                 #[cfg(test)]
                 self.probe.path.set(frame_bench::FramePath::Repaint);
+                if let Some((fades, time)) = animation {
+                    fades.reuse_settled_placement(time, self.transform.zoom);
+                }
                 return Some(self.render_dirty_regions(rf, &visible, raster_animation, index));
             }
             FramePlan::Draw { start, keep_frame, seed_pan } => (start, keep_frame, seed_pan),

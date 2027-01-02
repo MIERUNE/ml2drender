@@ -65,8 +65,7 @@ impl Renderer {
                 "perspective requires a map viewport without margins and pitch in 0..=60".into(),
             ));
         }
-        let direct =
-            !projected && !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some());
+        let direct = !projected && !self.lifts_ground() && !self.needs_software_surface(false);
         if !direct && self.turns_screen() {
             return Err(Error::Unsupported("roll with terrain, elevated lines or the perspective of a globe".into()));
         }

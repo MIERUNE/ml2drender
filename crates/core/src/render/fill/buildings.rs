@@ -1,9 +1,13 @@
 //! The buildings of a `fill-extrusion` layer before the camera and the light apply: footprints in
 //! tile units, heights in metres and unlit colors.
+#[cfg(feature = "cpu-extrusion")]
 use super::building_paint::BuildingPaint;
 use super::*;
+#[cfg(feature = "cpu-extrusion")]
 use crate::expression::Value;
+#[cfg(feature = "cpu-extrusion")]
 use crate::expression::style::{Layout, Paint};
+#[cfg(feature = "cpu-extrusion")]
 use crate::sprite::StyleImage;
 
 /// How a roof rises above its walls.
@@ -76,6 +80,7 @@ impl RoofShape {
     }
 }
 
+#[cfg(feature = "cpu-extrusion")]
 pub(in crate::render) struct Building<'a> {
     pub(in crate::render) feature: &'a BucketFeature,
     /// Metres above the ground.
@@ -95,6 +100,7 @@ pub(in crate::render) struct Building<'a> {
     outlines: &'a [[u32; 2]],
 }
 
+#[cfg(feature = "cpu-extrusion")]
 /// One polygon, its outer ring first. Not clipped to the tile.
 pub(in crate::render) struct Footprint<'a> {
     pub(in crate::render) points: &'a [[f64; 2]],
@@ -178,6 +184,7 @@ pub(in crate::render) fn clip_wall(c: [f64; 3], d: [f64; 3], foot: f64) -> Optio
     Some([[c[0], c[1], foot], [d[0], d[1], foot], c, d])
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl Footprint<'_> {
     /// The triangles of a footprint that came with an outline only.
     pub(in crate::render) fn triangulate(&self) -> Vec<[u32; 3]> {
@@ -215,6 +222,7 @@ impl Footprint<'_> {
     }
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl Building<'_> {
     /// Whether it has a roof. Lines only have walls.
     pub(in crate::render) fn is_area(&self) -> bool {
@@ -236,6 +244,7 @@ impl Building<'_> {
     }
 }
 
+#[cfg(feature = "cpu-extrusion")]
 /// The buildings of a layer, evaluated once for all that a frame draws from them.
 pub(in crate::render) struct Buildings {
     /// By tile.
@@ -243,6 +252,7 @@ pub(in crate::render) struct Buildings {
     all: Vec<Evaluated>,
 }
 
+#[cfg(feature = "cpu-extrusion")]
 struct Evaluated {
     tile: usize,
     feature: usize,
@@ -258,6 +268,7 @@ struct Evaluated {
     roof_direction: Option<f64>,
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl Buildings {
     /// `needed` is the part of a tile, in tile units, outside of which a footprint cannot matter.
     /// `None` keeps the whole tile.

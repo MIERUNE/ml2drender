@@ -39,7 +39,7 @@ pub(crate) mod pattern;
 mod point_bucket;
 pub mod raster;
 pub mod raster_layer;
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod roof;
 mod rounded;
 #[cfg(simd)]
@@ -806,7 +806,7 @@ fn ramp_texel(c: &crate::expression::color::Color) -> [u8; 4] {
 }
 
 /// Straight RGB for light and extrusion colors, whose alpha is ignored.
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 fn opaque_rgb(v: &Value) -> Option<[f32; 3]> {
     v.as_color()?;
     let [r, g, b, a] = color(v, 1.);

@@ -1,6 +1,8 @@
 //! Projected building faces. CPU vertices carry inverse distance or height,
 //! while WebGPU vertices carry the device depth.
-use super::{Bounds, FeatureIndex, Record, Shape, tile::overlaps};
+use super::Bounds;
+#[cfg(feature = "cpu-extrusion")]
+use super::{FeatureIndex, Record, Shape, tile::overlaps};
 
 pub(super) type Triangle = [[f32; 3]; 3];
 
@@ -28,12 +30,14 @@ pub(super) fn intersects(tri: Triangle, [x, y, r, b]: Bounds) -> bool {
     })
 }
 
+#[cfg(feature = "cpu-extrusion")]
 pub(super) fn bounds(tri: Triangle) -> Bounds {
     let [a, b, c] = tri;
     [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1]), a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])]
         .map(f64::from)
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl FeatureIndex {
     pub(crate) fn building_face(&mut self, face: [[f64; 3]; 3]) {
         self.tile_roof(face, None);
