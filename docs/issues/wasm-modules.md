@@ -132,7 +132,7 @@ In the second trial, an application that links the renderer registers a painter 
 
 - **What a painter gets.** The premultiplied pixels of each row, the rectangle to stay within, the screen positions of the visible points, and their evaluated properties in one array per property. It can ask where the pixels of a row are on the map, in flat, rotated and projected views.
 - **Hidden pixels.** The renderer draws opaque fills before the layers below them, so a pixel can already show a layer from above. A painter can skip such pixels and say that it does. For any other painter the renderer saves and restores them.
-- **Any part of the picture.** Redraws after an edit ask for a part, and [drawing in bands](https://github.com/MIERUNE/ml2drender/pull/1024) will do so for large pictures. A painter must produce the same pixel whichever part is asked for.
+- **Any part of the picture.** Redraws after an edit ask for a part, and [large pictures](../measurements/picture-bands.md) are drawn in bands of rows. A painter must produce the same pixel whichever part is asked for.
 
 Open points:
 

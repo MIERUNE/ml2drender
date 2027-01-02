@@ -73,7 +73,8 @@ impl Canvas<'_> {
     pub fn row(&mut self, y: usize) -> &mut [[u8; 4]] {
         let [left, top, right, bottom] = self.target.clip;
         assert!((top..bottom).contains(&y), "row {y} is outside {top}..{bottom}");
-        &mut self.target.px[y * self.target.w..][left..right]
+        let start = y * self.target.w;
+        &mut self.target.px[start + left..start + right]
     }
 
     /// The parts of row `y` within `xs` that no opaque layer above covers.

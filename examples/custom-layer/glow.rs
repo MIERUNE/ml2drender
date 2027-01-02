@@ -22,7 +22,7 @@ fn light(squared: f32) -> u32 {
 #[inline(always)]
 fn add(px: &mut [u8; 4], color: [u8; 4], light: u32) {
     for (out, c) in px.iter_mut().zip(color) {
-        *out = (u32::from(*out) + (u32::from(c) * light >> 8)).min(255) as u8;
+        *out = (u32::from(*out) + ((u32::from(c) * light) >> 8)).min(255) as u8;
     }
 }
 

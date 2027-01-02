@@ -1,3 +1,4 @@
+use super::super::tests::in_bands;
 use super::*;
 use crate::View;
 use crate::custom_layer::PROPERTY;
@@ -234,6 +235,16 @@ proptest! {
         let style = style(&lights, ground, roof.map(|(w, s, dx, dy)| [w, s, w + dx, s + dy]), None);
         let plain = renderer(&style, view, glow::PLAIN).render().unwrap();
         prop_assert!(plain == renderer(&style, view, glow::TUNED).render().unwrap());
+    }
+
+    #[test]
+    fn bands_match_the_whole_picture(
+        lights in lights(), view in views(), rows in 1usize..50, tuned: bool,
+        roof in prop::option::of((-25f64..20., -25f64..20., 0.1f64..30., 0.1f64..30.)),
+    ) {
+        let style = style(&lights, "#102030", roof.map(|(w, s, dx, dy)| [w, s, w + dx, s + dy]), None);
+        let mut r = renderer(&style, view, if tuned { glow::TUNED } else { glow::PLAIN });
+        prop_assert!(in_bands(&mut r, rows) == r.render().unwrap());
     }
 
     // A moved marker draws only the pixels around it again, and the lights with them. A changed light has no known reach.

@@ -53,6 +53,17 @@ fn draw(r: &mut Renderer) -> (Vec<u8>, usize) {
     }
 }
 
+/// The picture drawn a few rows at a time.
+pub(super) fn in_bands(r: &mut Renderer, rows: usize) -> Vec<u8> {
+    let mut all = Vec::new();
+    let drawn = r.render_bands(0, rows, &mut |px| {
+        all.extend_from_slice(px.as_flattened());
+        true
+    });
+    assert!(drawn.unwrap());
+    all
+}
+
 fn view(center: [f64; 2], zoom: f64) -> View {
     View { center, zoom, bearing: 0., width: 128, height: 128, pixel_ratio: 1., margin: 0, tiled: false }
 }
@@ -225,6 +236,7 @@ proptest! {
     fn a_reused_renderer_matches_a_fresh_one(
         points in prop::collection::vec((prop::array::uniform2(-20f64..20.), 0f64..360., 0f64..120.), 1..6),
         centers in prop::collection::vec((prop::array::uniform2(-20f64..20.), 2f64..6., -180f64..180.), 1..4),
+        rows in 1usize..50,
     ) {
         let style = style(wind(&points), paint());
         let mut reused = Renderer::new(&style, view([0., 0.], 1.)).unwrap();
@@ -232,7 +244,9 @@ proptest! {
             let at = View { bearing, ..view(center, zoom) };
             reused.set_view(at);
             let mut fresh = Renderer::new(&style, at).unwrap();
-            prop_assert!(draw(&mut reused).0 == draw(&mut fresh).0);
+            let picture = draw(&mut fresh).0;
+            prop_assert!(draw(&mut reused).0 == picture);
+            prop_assert!(in_bands(&mut fresh, rows) == picture);
         }
     }
 
