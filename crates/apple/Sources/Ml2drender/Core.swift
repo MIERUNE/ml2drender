@@ -87,6 +87,9 @@ final class Core {
     /// Tiles needed or provided from now on are kept for render `ticket` (see ``render(retaining:)``).
     func setTicket(_ ticket: UInt64) { ml2d_renderer_set_ticket(handle, ticket) }
 
+    /// The render of `ticket` is over: tiles only it needed may go.
+    func endTicket(_ ticket: UInt64) { ml2d_renderer_end_ticket(handle, ticket) }
+
     func attributions() throws -> [Attribution] {
         try JSONDecoder().decode([Attribution].self, from: take(ml2d_renderer_attributions(handle)))
     }

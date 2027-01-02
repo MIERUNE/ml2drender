@@ -512,6 +512,8 @@ impl Renderer {
                 match tiled.tiles.get(&id) {
                     None => {
                         fetch.insert(id);
+                        // Whichever draw's request delivers it, this one needs it too.
+                        stamp(&mut last_used, id, self.clock);
                         if self.preview {
                             self.preview_tiles(src, t, min_z, &mut draw);
                         }

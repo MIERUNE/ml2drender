@@ -232,6 +232,15 @@ pub unsafe extern "C" fn ml2d_renderer_set_ticket(r: *mut Renderer, ticket: u64)
     unsafe { &mut *r }.set_ticket(ticket);
 }
 
+/// The render of `ticket` is over: tiles only it needed may go (see `Renderer::end_ticket`).
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_end_ticket(r: *mut Renderer, ticket: u64) {
+    unsafe { &mut *r }.end_ticket(ticket);
+}
+
 /// Current source attributions as JSON.
 ///
 /// # Safety

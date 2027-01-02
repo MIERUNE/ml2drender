@@ -6,7 +6,7 @@ status: draft
 
 # Tile cache memory during pans and edits
 
-Keep the 48 MiB tile budget for now. How should a host handle one slow resource request while newer views continue to finish? The oldest active render can protect every tile used since it started, even when there are only two draws in flight.
+Keep the 48 MiB tile budget for now. One slow request no longer keeps the tiles of every later draw. What remains is how many draws a host should run at once, since each one in progress still protects its own tiles.
 
 ## What the accounting fix covers
 
@@ -18,15 +18,19 @@ At [`676894f3`](https://github.com/MIERUNE/ml2drender/commit/676894f3cfa18db3def
 
 The Wasm host tracks outstanding tickets on each Rust renderer. A slow request on a retired renderer no longer pins tiles on its replacement. The [overlap test](../../packages/ml2drender/tests/shared-instance.ts) delays ticket 1, completes ticket 2 on the same renderer and then expires the TTL. Tickets 3 and 4 on the replacement allow eviction up to their own ticket, while the original draw still finishes with ticket 1. This also isolates overlapping batches with zero TTL.
 
-## What still drives the peak
+## Draws that ended
 
-With the oldest ticket held open, even a zero-byte test budget kept all 12 GeoJSON tiles. Advancing the oldest ticket let the per-source limit reduce the count to eight. The same test budget then kept just the current tile.
+The core used to know only the oldest ticket in progress, so it kept every tile used since. Hosts now also report each draw that finished, failed or was cancelled ([`Renderer::end_ticket`](../../crates/core/src/lib.rs)). A tile stays protected while any draw that needs it is in progress, including a draw that waits for another tile or shares the request. With one request open over 160 later draws, [Wasm memory](../measurements/tile-cache-budget.md#one-stalled-request) stayed at 12.5 MiB instead of reaching 108.7 MiB. A binding that does not report the end of a draw behaves as before.
+
+## What drove the peak before
+
+These results predate `end_ticket`. With the oldest ticket held open, even a zero-byte test budget kept all 12 GeoJSON tiles. Advancing the oldest ticket let the per-source limit reduce the count to eight. The same test budget then kept just the current tile.
 
 In the [Tokyo pan](../measurements/tile-cache-budget.md#peak-wasm-memory-on-a-tokyo-pan), one source peaked at 9.25 MiB in serial execution and 10.50 MiB when the first response waited for eleven later draws. Repeating the geometry across 15 source caches raised those peaks to 69.88 and 97.13 MiB. Resolving the first response after three later draws kept the peak at 70.38 MiB with the same five reloads. This artificial workload shows the effect of ticket lifetime. It gives no general limit on the number of requests a host should start.
 
 ## Next checks
 
-1. **Measure the oldest ticket.** Replay a real mix of slow, failed and cancelled requests. Log the age of the [oldest ticket](../../packages/ml2drender/src/wasm-backend.ts), completed draws since it started, bytes protected and bytes eligible for eviction. At the next eviction after it finishes, explain any excess over budget by the remaining protected entries. Count tile and bucket rebuilds separately.
+1. **Measure the draws in progress.** Replay a real mix of slow, failed and cancelled requests. Log the [tickets in progress](../../packages/ml2drender/src/wasm-backend.ts), bytes they protect and bytes eligible for eviction. Explain any excess over budget by the protected entries. Count tile and bucket rebuilds separately.
 2. **Compare host scheduling policies.** In an interactive session, cancel a superseded view only when its result is no longer wanted. Keep shared loads alive for other consumers. For independent tile jobs, compare queuing new work with the current behavior. Measure total time, p95 including the delayed draw, refetches and peak memory together. Match pixels and ordered hits with a fresh renderer and retain queries on the displayed frame until presentation.
 3. **Locate live memory.** Repeat with old query results retained and then released. Separate live Wasm allocations, JS buffers, GPU buffers and [source indexing](../measurements/tile-cache-budget.md#geojson-source-indexing) from cache estimates. Linear memory can stay at its peak after the allocations have been freed.
 

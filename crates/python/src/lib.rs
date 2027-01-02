@@ -116,6 +116,11 @@ impl Renderer {
         self.core().set_ticket(ticket);
     }
 
+    /// The render of `ticket` is over (see `ml2drender::Renderer::end_ticket`).
+    fn end_ticket(&mut self, ticket: u64) {
+        self.core().end_ticket(ticket);
+    }
+
     fn attributions(&mut self) -> Vec<(&str, &str)> {
         self.core().attributions().into_iter().map(|a| (a.source, a.html)).collect()
     }

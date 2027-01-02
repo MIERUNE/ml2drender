@@ -571,6 +571,14 @@ pub extern "C" fn renderer_set_ticket(r: u32, ticket: f64) {
     })
 }
 
+/// The render of `ticket` is over: tiles only it needed may go (see `Renderer::end_ticket`).
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_end_ticket(r: u32, ticket: f64) {
+    with_renderer(r, |renderer| {
+        renderer.end_ticket(ticket as u64);
+    })
+}
+
 /// Supply glyph PBFs by font stack and code points (`renderer_glyph_needs` /
 /// `renderer_provide_glyphs`) instead of range URLs through `renderer_needs` / `renderer_provide`.
 #[unsafe(no_mangle)]

@@ -306,6 +306,12 @@ impl Renderer {
         with(self.shared()?, |r| r.set_ticket(ticket as u64))
     }
 
+    /// The render of `ticket` is over (see `ml2drender::Renderer::end_ticket`).
+    #[napi]
+    pub fn end_ticket(&self, ticket: f64) -> Result<()> {
+        with(self.shared()?, |r| r.end_ticket(ticket as u64))
+    }
+
     #[napi]
     pub fn set_keep_buckets(&self, keep: bool) -> Result<()> {
         with(self.shared()?, |r| r.set_keep_buckets(keep))

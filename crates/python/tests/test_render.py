@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import unittest
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Barrier, BrokenBarrierError, Event, Lock, Thread, get_ident
@@ -815,6 +816,31 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         tiles = [ml2drender.Tile(1, 0, 0, 512), ml2drender.Tile(1, 1, 0, 512), ml2drender.Tile(1, 0, 0, 512, 2.0)]
         await asyncio.wait_for(asyncio.gather(*(renderer.render_tile(t) for t in tiles)), timeout=2)
         self.assertEqual(len(loaded), len(set(loaded)))
+
+    async def test_a_stalled_render_keeps_only_its_own_tiles(self):
+        # Including one shared with a render that finished since, but not those of every later render.
+        stalled = asyncio.Event()
+        loads = Counter()
+
+        async def load(url):
+            loads[url] += 1
+            if url == "test://3/1/3":
+                await stalled.wait()
+
+        style = copy.deepcopy(STYLE)
+        style["sources"]["points"] = {"type": "vector", "tiles": ["test://{z}/{x}/{y}"]}
+        style["layers"] = [{**STYLE["layers"][1], "source-layer": "points"}]
+        renderer = ml2drender.MapRenderer(style, load)
+        view = ml2drender.View(center=(-135, 21.9), zoom=3, width=500, height=300)
+        slow = asyncio.create_task(renderer.render_view(view))
+        await asyncio.sleep(0)
+        for x, y in [(0, 3), *((2 + i % 6, i // 6) for i in range(24)), (2, 0)]:
+            await renderer.render_tile(ml2drender.Tile(3, x, y, 512))
+        self.assertEqual(loads["test://3/2/0"], 2)
+        self.assertFalse(slow.done())
+        stalled.set()
+        await asyncio.wait_for(slow, timeout=2)
+        self.assertEqual(loads["test://3/0/3"], 1)
 
     async def test_failure_cancels_other_loads(self):
         started = asyncio.Event()
