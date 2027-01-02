@@ -29,6 +29,17 @@ button:hover, select:hover, summary:hover { background: #ffffff17; }
 #difference { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 #stage:not([data-layout="difference"]) :is(#difference, #legend) { display: none; }
 #zoom { padding: 3px 9px; background: var(--panel); border-radius: 7px; font-variant-numeric: tabular-nums; }
+#camera { display: flex; align-items: center; gap: 4px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#turn { pointer-events: auto; }
+#turn[hidden] { display: none; }
+#turn summary { padding: 3px 9px; background: var(--panel); }
+#turn summary:hover { background: #243338; }
+#turn .menu { inset: auto auto calc(100% + 8px) 50%; translate: -50%; width: min(290px, 100vw - 24px); }
+#turn label { align-items: center; }
+#turn label span { width: 52px; }
+#turn label output { width: 38px; text-align: right; }
+#turn input { flex: 1; min-width: 0; accent-color: var(--accent); }
+#turn small { padding: 4px 10px; }
 #legend { gap: 10px; padding: 6px 12px; font-size: 12px; white-space: nowrap; }
 #legend div { display: flex; flex-wrap: wrap; justify-content: space-between; width: 190px; color: var(--muted); font-variant-numeric: tabular-nums; }
 #legend i { flex: 0 0 100%; height: 8px; border-radius: 3px; background: linear-gradient(90deg, #000, #51127c, #b73779, #fc8961, #fcfdbf); }

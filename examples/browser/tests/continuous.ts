@@ -25,7 +25,7 @@ test('continuous views stay at full scale and skip intermediate cameras while bu
     on: (name: string, fn: () => void) => events.set(name, fn),
     off: (name: string) => events.delete(name),
     getCanvas: () => ({ clientWidth: 501, clientHeight: 300, before() {} }),
-    getZoom: () => zoom, getBearing: () => 0, getCenter: () => ({ toArray: () => [0, 0] }),
+    getZoom: () => zoom, getBearing: () => 0, getPitch: () => 0, getRoll: () => 0, getCenter: () => ({ toArray: () => [0, 0] }),
     isMoving: () => false, isStyleLoaded: () => true,
   };
   const views: View[] = [];
@@ -85,7 +85,7 @@ test('continuous views stay at full scale and skip intermediate cameras while bu
 test('pan uses the cumulative output-pixel grid and settles on the exact camera', async () => {
   const events = new Map<string, () => void>();
   let peerEnd: (() => void) | undefined;
-  let moving = false, following = false, projection = 'mercator', zoom = 15.25, bearing = 0;
+  let moving = false, following = false, projection = 'mercator', zoom = 15.25, bearing = 0, pitch = 0, roll = 0;
   const origin: View['center'] = [13.405, 52.52];
   const world = 512 * 2 ** zoom;
   const latY = (lat: number) => Math.asinh(Math.tan(lat * Math.PI / 180));
@@ -100,7 +100,7 @@ test('pan uses the cumulative output-pixel grid and settles on the exact camera'
     on: (name: string, fn: () => void) => events.set(name, fn),
     off: (name: string) => events.delete(name),
     getCanvas: () => ({ clientWidth: 501, clientHeight: 300, before() {} }),
-    getZoom: () => zoom, getBearing: () => bearing, getCenter: () => ({ toArray: () => center }),
+    getZoom: () => zoom, getBearing: () => bearing, getPitch: () => pitch, getRoll: () => roll, getCenter: () => ({ toArray: () => center }),
     getProjection: () => ({ type: projection }), isMoving: () => moving, isStyleLoaded: () => true,
   };
   const peer = {
@@ -175,11 +175,19 @@ test('pan uses the cumulative output-pixel grid and settles on the exact camera'
   await move(1.2, 0.7);
   assert.deepEqual(views.at(-1)!.center, center);
   assert.equal(views.at(-1)!.pan, undefined);
-  bearing = 30;
-  await move(1.3, 0.7);
+  for (const turn of [() => { bearing = 30; }, () => { bearing = 0; pitch = 40; }, () => { pitch = 0; roll = 10; }]) {
+    turn();
+    await move(1.3, 0.7);
+    await move(1.4, 0.7);
+    assert.deepEqual(views.at(-1)!.center, center);
+    assert.equal(views.at(-1)!.pan, undefined);
+  }
+  // A turn in place is drawn too.
+  const turned = views.length;
+  pitch = 20;
   await move(1.4, 0.7);
-  assert.deepEqual(views.at(-1)!.center, center);
-  assert.equal(views.at(-1)!.pan, undefined);
+  assert.equal(views.length, turned + 1);
+  assert.deepEqual([views.at(-1)!.pitch, views.at(-1)!.roll], [20, 10]);
   stop();
   assert.equal(peerEnd, undefined);
 });

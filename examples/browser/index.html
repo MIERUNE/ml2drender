@@ -72,7 +72,19 @@
     <div class="pill" id="legend" title="Color difference by HyAB. Black against white is 100.">
       <span>ΔE HyAB</span><div><i></i><span>0</span><span>6</span><span>25</span><span>56</span><span>100+</span></div>
     </div>
-    <output id="zoom" aria-label="Zoom" aria-live="off"></output>
+    <div id="camera">
+      <output id="zoom" aria-label="Zoom" aria-live="off"></output>
+      <details id="turn">
+        <summary title="Rotate, tilt and roll the map"></summary>
+        <div class="menu">
+          <label><span>Bearing</span><input type="range" name="bearing" min="-180" max="180"><output></output></label>
+          <label><span>Pitch</span><input type="range" name="pitch" min="0" max="85"><output></output></label>
+          <label><span>Roll</span><input type="range" name="roll" min="-180" max="180"><output></output></label>
+          <small>Or drag with the right mouse button to rotate and tilt, and with Ctrl as well to roll.</small>
+          <button type="button">Level, with north up</button>
+        </div>
+      </details>
+    </div>
     <div id="projection" role="group" aria-label="Projection">
       <div class="segmented">
         <button type="button" data-value="globe">Globe</button>

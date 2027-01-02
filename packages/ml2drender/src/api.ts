@@ -407,6 +407,8 @@ export interface CoreView {
   zoom: number;
   bearing: number;
   pitch?: number;
+  /** Turns the screen after the tilt. Not in `View` yet: only the demo sets it. */
+  roll?: number;
   width: number;
   height: number;
   pixelRatio: number;

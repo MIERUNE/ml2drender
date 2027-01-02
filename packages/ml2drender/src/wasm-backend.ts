@@ -201,11 +201,12 @@ export class WasmBackend implements Backend {
   async gpuFrame(view: CoreView | CoreBox, signal: AbortSignal) {
     const draw = this.wasm.renderer_gpu_frame_ms;
     if (!draw) throw new Error('This Wasm build has no WebGPU prototype');
+    const pitch = 'projjson' in view ? 0 : view.pitch ?? 0;
     let bytes = new Uint8Array();
     await this.run(view, new Uint8Array(), undefined, signal,
       loading => { this.isLoading = loading; },
       (handle, oldest) => {
-        const ok = draw(handle, 0, oldest, performance.now(), this.settings.fadeDuration);
+        const ok = draw(handle, pitch, oldest, performance.now(), this.settings.fadeDuration);
         if (ok) bytes = piecesOutput(this.wasm);
         return ok;
       });
@@ -621,6 +622,9 @@ export class WasmBackend implements Backend {
     const pitch = 'projjson' in view ? 0 : view.pitch ?? 0;
     if (w.renderer_set_pitch) check(w, w.renderer_set_pitch(handle, pitch));
     else if (pitch) throw new Error('This Wasm module does not support pitch');
+    const roll = 'projjson' in view ? 0 : view.roll ?? 0;
+    if (w.renderer_set_roll) check(w, w.renderer_set_roll(handle, roll));
+    else if (roll) throw new Error('This Wasm module does not support roll');
     if (!('projjson' in view)) {
       const ok = view.pan && w.renderer_set_pixel_pan
         ? w.renderer_set_pixel_pan(handle, view.lng, view.lat, view.zoom, view.width, view.height,

@@ -4,7 +4,9 @@ import type { Marks } from './guide.ts';
 import type { Crs } from './projections.ts';
 import presetList from './projjson-presets.json';
 
-export interface Camera { zoom: number; lat: number; lng: number }
+export interface Camera extends Turn { zoom: number; lat: number; lng: number }
+/** How the camera is turned, in degrees. Only Web Mercator and the globe can be. */
+export interface Turn { bearing?: number; pitch?: number; roll?: number }
 interface Box { west_longitude: number; south_latitude: number; east_longitude: number; north_latitude: number }
 /** A projection with its parameters set for a region. */
 export interface CrsPreset {
@@ -284,6 +286,7 @@ export async function convertCamera(camera: Camera, from: Crs | undefined, to: C
     return Number.isFinite(value) ? value : 0;
   };
   const zoom = camera.zoom - offset(from) + offset(to);
-  if (to) return within(to, { ...camera, zoom }, size);
+  if (to) return within(to, { zoom, lat: camera.lat, lng: camera.lng }, size);
+  // Without `to` the map can turn, so a turn stays.
   return { ...camera, lat: Math.min(Math.max(camera.lat, -85), 85), zoom: Math.min(Math.max(zoom, 0), 22) };
 }

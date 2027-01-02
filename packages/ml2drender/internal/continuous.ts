@@ -1,7 +1,7 @@
 // A renderer that draws one changing camera frame by frame. Applications use `createMapSession` for that.
 // The demo needs to read styles leniently, as `MapRenderer` does, and to draw on WebGPU. Benchmarks and tests
 // use it to reach the frames under a session. The package does not contain or export this file.
-import { BaseMapRenderer, coreBox, coreView, type Crs, projectedGrid, renderedImage, type StyleSpecification, type View } from '../src/api.ts';
+import { BaseMapRenderer, coreBox, coreState, type CoreView, coreView, type Crs, projectedGrid, renderedImage, type RenderOptions, type StyleSpecification, type View } from '../src/api.ts';
 import { createBackend } from '../src/create-backend.ts';
 import type { InitOptions } from '../src/index.ts';
 import type { WasmBackend } from '../src/wasm-backend.ts';
@@ -22,6 +22,18 @@ export interface ContinuousOptions extends InitOptions {
   onError?: (error: unknown) => void;
 }
 
+/** A camera that can also roll, which `View` does not offer yet. */
+export interface RolledView extends View {
+  /** Degrees that the screen turns clockwise on the map after the tilt, as in GL JS. */
+  roll?: number;
+}
+
+function rolledView(view: RolledView): CoreView {
+  const { roll = 0 } = view;
+  if (!Number.isFinite(roll)) throw new RangeError('roll must be finite');
+  return { ...coreView(view, false), roll };
+}
+
 export class ContinuousRenderer extends BaseMapRenderer {
   /** Its WASM instance, which tests read. */
   private readonly backend: WasmBackend;
@@ -37,18 +49,24 @@ export class ContinuousRenderer extends BaseMapRenderer {
   /** Whether the last rendered view was missing resources. */
   get isLoading(): boolean { return this.backend.isLoading; }
 
+  override async renderView(view: RolledView, options?: RenderOptions) {
+    if (view.roll === undefined) return super.renderView(view, options);
+    const input = rolledView(view);
+    return renderedImage(this.backend, input, await this.backend.render(input, coreState(options), options?.signal));
+  }
+
   /** Command stream for the WebGPU demo, requiring a prototype Wasm build. */
-  gpuFrame(view: View, signal: AbortSignal, crs?: Crs) {
-    if (!crs) return this.backend.gpuFrame(coreView(view, false), signal);
+  gpuFrame(view: RolledView, signal: AbortSignal, crs?: Crs) {
+    if (!crs) return this.backend.gpuFrame(rolledView(view), signal);
     const { projjson, cameraBox } = projectedGrid(this.backend, crs);
     return this.backend.gpuFrame(coreBox(projjson, cameraBox(view)), signal);
   }
 
   /** Use the logical view for unsupported cameras or older Wasm builds. */
-  async renderPixelPan(view: View, pan: PixelPan, signal?: AbortSignal) {
-    const sample = coreView(view, false);
+  async renderPixelPan(view: RolledView, pan: PixelPan, signal?: AbortSignal) {
+    const sample = rolledView(view);
     const { origin: [lng, lat], dx, dy } = pan;
-    if (sample.bearing || sample.margin || !Number.isFinite(lng) || !Number.isFinite(lat)
+    if (sample.bearing || sample.pitch || sample.roll || sample.margin || !Number.isFinite(lng) || !Number.isFinite(lat)
         || dx !== (dx | 0) || dy !== (dy | 0)) return this.renderView(view, { signal });
     // Snapshot the anchor too. Other draws may use the same instance between resource arrivals.
     const input = { ...sample, pan: { origin: [lng, lat] as View['center'], dx, dy } };
