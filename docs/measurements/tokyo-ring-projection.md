@@ -1,3 +1,9 @@
+---
+type: Measurement
+title: Reusing Mercator ring vertices for fill outlines
+status: stable
+---
+
 # Reusing Mercator ring vertices for fill outlines
 
 The interior and the antialiased outline visit the same visible polygons

@@ -1,3 +1,9 @@
+---
+type: Measurement
+title: Streaming polygon rings into the fill mesh
+status: stable
+---
+
 # Streaming polygon rings into the fill mesh
 
 Baseline `560e3962`. The old classifier built a list of every polygon in a

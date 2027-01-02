@@ -1,6 +1,7 @@
 ---
 type: Measurement
 title: Editor-side vertex and edge spatial indexing on dense geometries
+status: stable
 ---
 
 # Editor-side vertex and edge spatial indexing on dense geometries

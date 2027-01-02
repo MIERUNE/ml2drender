@@ -8,6 +8,7 @@ title: ml2drender documentation
 | Topic | Start here |
 | --- | --- |
 | Project goals and current capabilities | [Why ml2drender](vision.md) |
+| Current priorities | [What to work on next](focus.md) |
 | Architecture decisions | [ADR index](decisions/README.md) |
 | Open questions and proposed changes | [Issue index](issues/README.md) |
 | Rendering backends, display lists and a terminal map | [Design proposal](issues/rendering-backends.md) |

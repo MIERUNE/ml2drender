@@ -1,3 +1,9 @@
+---
+type: Measurement
+title: Preparing a style for a single static image
+status: stable
+---
+
 # Preparing a style for a single static image
 
 Both JavaScript backends serialize the style for the renderer. They also keep
