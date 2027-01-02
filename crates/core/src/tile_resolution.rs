@@ -206,6 +206,9 @@ impl Renderer {
         // coarser than the output (`Warp::picture_ratio`).
         let zoom_at = |ratio: f64, w: &Warp| self.transform.covering_zoom(tile_size * w.pixel_ratio / ratio, raster);
         let z = match self.active_warp() {
+            // The picture of a tilted map also holds the distance, so it can be coarser than what is near the camera.
+            // `coarser_in_the_distance` picks the zoom of each tile.
+            Some(_) if raster && self.tilted_view().is_some() => self.transform.covering_zoom(tile_size, true),
             // Not below the source's minzoom only because finer tiles would not show.
             Some(w) if raster => {
                 let z = zoom_at(w.picture_ratio, w);
@@ -820,8 +823,9 @@ mod tests {
 
     #[test]
     fn a_steeper_view_keeps_the_detail_in_the_middle() {
-        let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["{z}/{x}/{y}"]}},
-            "layers":[{"id":"l","type":"fill","source":"s","source-layer":"l"}]}"#;
+        let style = r#"{"version":8,"sources":{"s":{"type":"vector","tiles":["{z}/{x}/{y}"]},
+            "r":{"type":"raster","tiles":["{z}/{x}/{y}"],"tileSize":256}},
+            "layers":[{"id":"l","type":"fill","source":"s","source-layer":"l"},{"id":"r","type":"raster","source":"r"}]}"#;
         let center = [139.767, 35.681];
         let view = View { center, zoom: 15.2, width: 1024, height: 768, tiled: false, ..View::tile(0, 0, 0, 512) };
         let mut r = crate::Renderer::new(style, view).unwrap();
@@ -837,6 +841,10 @@ mod tests {
             assert_eq!(middle.unwrap().overscaled_z, 15, "{pitch}");
             assert!(tiles.iter().all(|t| t.overscaled_z <= 15), "{pitch}");
             coarser |= tiles.iter().any(|t| t.overscaled_z < 15);
+            // Below the middle of the view nothing is farther away.
+            let images = r.covering(&r.sources["r"]);
+            let near = images.iter().filter(|t| f64::from(t.canonical.y) >= y * 2f64.powi(t.canonical.z.into()));
+            assert!(near.clone().count() > 0 && near.clone().all(|t| t.overscaled_z == 16), "{pitch}");
         }
         assert!(coarser);
     }
