@@ -4,6 +4,7 @@
 use super::*;
 use header::{LabelBuffers, Under};
 use render::{ExtrusionLight, GlobeBuildings, PatternView, background::gpu::Sheeted, globe::GlobeCamera};
+use std::ops::Deref;
 
 /// What the parts of a frame share. All of it is known before the first of them is written.
 pub(super) struct Scene<'a> {
@@ -12,7 +13,7 @@ pub(super) struct Scene<'a> {
     /// What the shaders need to tilt the ground.
     pub tilt: [f64; 4],
     /// The light of the style, which only buildings evaluate.
-    pub light: &'a dyn Fn() -> &'a ExtrusionLight,
+    pub light: &'a dyn Deref<Target = ExtrusionLight>,
     /// The camera of what stands on the ground.
     pub relief: Option<&'a Warp>,
     /// The ground of a globe.
@@ -477,7 +478,7 @@ impl<'a> Changes<'a> {
             draw["base"] = json!(self.base(scene.clear));
         }
         if let Some(view) = view {
-            let light = (scene.light)();
+            let light = scene.light;
             draw["rotation"] = json!(view.rotation);
             if let Some(bend) = view.bend {
                 draw["bend"] = json!(bend.as_flattened());
@@ -514,7 +515,7 @@ impl<'a> Changes<'a> {
         let pattern = patterns.map(|patterns| header::GlobePattern {
             mesh: self.rows((key, Rows::Patterns), Surface::new(patterns.into()), None),
         });
-        let light = (scene.light)();
+        let light = scene.light;
         let ([dx, dy, dz, intensity], [r, g, b], direct) = light.uniforms();
         let direction = [dx, dy, dz].map(f64::from);
         self.draws.push(Draw::GlobeBuilding {
