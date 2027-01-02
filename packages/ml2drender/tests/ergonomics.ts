@@ -25,11 +25,19 @@ await checkCamera(createMapSession({ wasm }), transformMercatorView, fitMercator
 const complete = (options?: InitOptions) => createMapSession({ ...options, progressive: false, wasm });
 await checkSession(complete);
 await checkProjectedSession(complete({ queryable: true }), style => MapRenderer.init(style, { wasm }));
-// The standard module cannot open a GPU painter. Keep projected coordinates on CPU fallback.
+// A failed WebGPU open fetches the bundled CPU module. Serve the browser asset
+// from disk for Node, which cannot fetch a file URL.
+const cpuAsset = new URL('../wasm/ml2drender_wasm.wasm', import.meta.url);
+const fallbackFetch = mock.method(globalThis, 'fetch', async (url: string) => {
+  assert.equal(url, cpuAsset.href);
+  return new Response(readFileSync(cpuAsset));
+});
 const fallbackSession = createBrowserSession({ wasm, renderer: 'webgpu', execution: 'main', queryable: true });
 try {
   await checkProjectedBatches(fallbackSession, style => MapRenderer.init(style, { wasm }), true);
+  assert.equal(fallbackFetch.mock.callCount(), 1);
 } finally {
+  fallbackFetch.mock.restore();
   fallbackSession.dispose();
 }
 
