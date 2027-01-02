@@ -226,6 +226,7 @@ combinations/symbol-translucent--symbol-translucent
 custom-layer-js/depth
 custom-layer-js/null-island
 debug/collision
+debug/collision-horizon-cutoff
 debug/collision-icon-text-line-translate
 debug/collision-icon-text-point-translate
 debug/collision-lines
@@ -300,6 +301,7 @@ fill-extrusion-height/default
 fill-extrusion-height/function
 fill-extrusion-height/negative
 fill-extrusion-height/property-function
+fill-extrusion-height/steep-pitch-near-horizon
 fill-extrusion-height/zoom-and-property-function
 fill-extrusion-multiple/interleaved-layers
 fill-extrusion-multiple/multiple
@@ -320,6 +322,7 @@ fill-extrusion-pattern/opacity
 fill-extrusion-rounded-corner-distance/clamped
 fill-extrusion-rounded-corner-distance/grid-snapping
 fill-extrusion-rounded-corner-distance/hole
+fill-extrusion-rounded-corner-distance/houses
 fill-extrusion-rounded-corner-distance/meter-scale
 fill-extrusion-rounded-corner-distance/smooth-shading
 fill-extrusion-rounded-corner-distance/spikes
@@ -883,6 +886,7 @@ projection/globe/atmosphere/atmosphere-blend/interpolate-to-1
 projection/globe/atmosphere/base
 projection/globe/atmosphere/light-position-map
 projection/globe/atmosphere/ligth-position-viewport
+projection/globe/atmosphere/pitched
 projection/globe/atmosphere/zoom
 projection/globe/background
 projection/globe/background-opacity
@@ -910,6 +914,9 @@ projection/globe/fill-planet-tiles
 projection/globe/fill-seams/checkerboard
 projection/globe/fill-seams/ocean
 projection/globe/fill-translate
+projection/globe/fog
+projection/globe/fog-high-altitude
+projection/globe/fog-transition
 projection/globe/heatmap
 projection/globe/hillshade
 projection/globe/icon-text-translate-map
@@ -926,6 +933,9 @@ projection/globe/pole-cap
 projection/globe/raster-planet
 projection/globe/raster-pole
 projection/globe/raster-warped
+projection/globe/sky
+projection/globe/sky-transition
+projection/globe/sky-vertical-perspective
 projection/globe/terrain/circle-pitch-alignment/map-scale-map
 projection/globe/terrain/circle-pitch-alignment/map-scale-viewport
 projection/globe/terrain/circle-pitch-alignment/viewport-scale-map
@@ -944,6 +954,8 @@ projection/globe/text-variable-anchor/pitched
 projection/globe/text-variable-anchor/pitched-and-rotated
 projection/globe/text-variable-anchor/rotated
 projection/globe/vertical-perspective-circle-translate/around-the-world
+projection/globe/vertical-perspective-clipping-mask
+projection/globe/vertical-perspective-overscaled
 projection/globe/vertical-perspective-zoom-20
 projection/globe/zoom-transition
 projection/identity/bounds
@@ -983,6 +995,7 @@ raster-layer-blend/under-opaque-fill-antialiased
 raster-loading/missing
 raster-masking/overlapping
 raster-masking/overlapping-vector
+raster-npot-mipmap/pitch-60
 raster-opacity/default
 raster-opacity/function
 raster-opacity/literal
@@ -1322,6 +1335,25 @@ satellite-v9/z0
 sky/atmosphere-blend/default
 sky/atmosphere-blend/function
 sky/atmosphere-blend/global-state
+sky/fog-without-terrain
+sky/fog-without-terrain-fill-extrusion
+sky/fog-without-terrain-layer-order
+sky/fog-without-terrain-roll
+sky/horizon-color/default
+sky/horizon-color/function
+sky/horizon-color/global-state
+sky/horizon-high-zoom
+sky/roll/roll-0
+sky/roll/roll10
+sky/roll/roll180
+sky/roll/roll45-with-text
+sky/roll/roll90
+sky/sky-color/default
+sky/sky-color/function
+sky/sky-color/global-state
+sky/sky-horizon-blend/default
+sky/sky-horizon-blend/function
+sky/sky-horizon-blend/global-state
 sparse-tileset/overdraw
 sparse-tileset/overdraw204
 sparse-tileset/rasterbase

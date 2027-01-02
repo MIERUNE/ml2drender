@@ -14,7 +14,7 @@ pub(crate) struct Atmosphere {
     sky: RootProperties<Sky>,
     light: Option<RootProperties<Light>>,
     // By AtmosphereKey.
-    timing: [PaintTransition; 2],
+    timing: [PaintTransition; AtmosphereKey::COUNT],
     rays: RefCell<RayCache>,
 }
 
@@ -67,7 +67,11 @@ impl Atmosphere {
         Some(Self::new(sky.unwrap_or_else(|| self.sky.clone()), light.or_else(|| self.light.clone()), self.timing))
     }
 
-    pub fn new(sky: RootProperties<Sky>, light: Option<RootProperties<Light>>, timing: [PaintTransition; 2]) -> Self {
+    pub fn new(
+        sky: RootProperties<Sky>,
+        light: Option<RootProperties<Light>>,
+        timing: [PaintTransition; AtmosphereKey::COUNT],
+    ) -> Self {
         Self { sky, light, timing, rays: RefCell::default() }
     }
 
@@ -76,8 +80,15 @@ impl Atmosphere {
     }
 
     pub(crate) fn property(&self, key: AtmosphereKey) -> PropertyValue {
+        let sky = |key| (self.sky.get(key), Value::Number(0.));
         let (value, default) = match key {
-            AtmosphereKey::Blend => (self.sky.get(Sky::AtmosphereBlend), Value::Number(0.)),
+            AtmosphereKey::Blend => sky(Sky::AtmosphereBlend),
+            AtmosphereKey::SkyColor => sky(Sky::SkyColor),
+            AtmosphereKey::HorizonColor => sky(Sky::HorizonColor),
+            AtmosphereKey::FogColor => sky(Sky::FogColor),
+            AtmosphereKey::FogGroundBlend => sky(Sky::FogGroundBlend),
+            AtmosphereKey::HorizonFogBlend => sky(Sky::HorizonFogBlend),
+            AtmosphereKey::SkyHorizonBlend => sky(Sky::SkyHorizonBlend),
             AtmosphereKey::Sun => (
                 self.light.as_ref().and_then(|light| light.get(Light::Position)),
                 Value::Array(DEFAULT_POSITION.map(Value::Number).into()),
@@ -107,6 +118,23 @@ impl Atmosphere {
             (x, y) = (x * c - y * s, x * s + y * c);
         }
         [x as f32, y as f32, z as f32]
+    }
+
+    /// The sky and the fog around and above the ground.
+    pub(crate) fn sky(&self, env: &Environment<'_>, transitions: &PaintTransitions) -> super::sky::Sky {
+        let ctx = EvalContext::from(env);
+        let eval = |key| transitions.evaluate_atmosphere(key, &self.property(key), &ctx);
+        let color = |key| super::color(&eval(key), 1.);
+        let share = |key| eval(key).as_f64().unwrap_or(0.).clamp(0., 1.);
+        super::sky::Sky {
+            sky: color(AtmosphereKey::SkyColor),
+            horizon: color(AtmosphereKey::HorizonColor),
+            fog: color(AtmosphereKey::FogColor),
+            fog_ground_blend: share(AtmosphereKey::FogGroundBlend),
+            horizon_fog_blend: share(AtmosphereKey::HorizonFogBlend),
+            sky_horizon_blend: share(AtmosphereKey::SkyHorizonBlend),
+            atmosphere_blend: share(AtmosphereKey::Blend),
+        }
     }
 
     /// What shows of the air, or `None` if nothing does. `departing` fades out an atmosphere the
