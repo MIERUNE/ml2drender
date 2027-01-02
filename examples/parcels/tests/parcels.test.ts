@@ -189,10 +189,9 @@ try {
       hits.some(f => f.layer.id === 'parcels-fill' && f.id === parcel.id),
       `Expected fill hit for ${parcel.id}`,
     );
-    assert.ok(
-      hits.some(f => f.layer.id === 'parcels-labels' && f.id === parcel.id),
-      `Expected label hit for ${parcel.id}`,
-    );
+    const label = hits.find(f => f.layer.id === 'parcels-labels' && f.id === parcel.id);
+    assert.ok(label, `Expected label hit for ${parcel.id}`);
+    assert.deepEqual(label.geometry, { type: 'Point', coordinates: parcelLabelPoint(parcel.ring) });
   }
 
   // --- Step 1: Begin drag on corner shared by parcel-101 and parcel-102 ---

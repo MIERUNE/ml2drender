@@ -37,9 +37,16 @@ impl Batch {
         // The draw warp may have a smaller margin than the source coverage warp.
         let warp = ctx.transform.warp().expect("validated projected batch");
         let place = Placement::new(warp, warp.middle()).expect("validated batch placement");
+        if *layer.layer_type() == LayerType::Circle {
+            let hits = render::circle::draw_batch(target, self, layer, ctx, place, index.is_some());
+            if let (Some(index), Some(hits)) = (index, hits) {
+                index.batch_layer(layer, target.clip, hits);
+            }
+            return;
+        }
         let env = ctx.eval_environment(ctx.transform.zoom.floor());
         let show = |row: &Row| {
-            row.feature().ty != GeomType::Unknown
+            matches!(row.feature().ty, GeomType::Polygon | GeomType::LineString)
                 && layer.filter().is_none_or(|filter| {
                     filter.evaluate(&env.context().with_feature(&row.feature().feature)).is_truthy()
                 })
