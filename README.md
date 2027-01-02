@@ -591,6 +591,13 @@ such as `generateId` and `promoteId` can override it.
 removing the old row and inserting the new one. Read `size` or iterate over
 `features()` to avoid building the full array that `data.features` returns.
 
+For several edits at once, `sites.patch({ upsert: changedSites, remove: deletedIds })`
+returns a single new set. Both inputs are optional iterables. Pass complete features
+with IDs or key properties. When both are present they must agree. Existing IDs keep
+their drawing order and new IDs append in input order. An ID may occur only once
+across the batch. A duplicate or a missing removal target rejects the entire edit.
+Submit the result's `.data` and keep `sites` for undo.
+
 Sessions can send sparse changes to a worker and apply small edits by ID.
 Reordering rows, changing many features or using clustering, filtering or an ID
 override can require a full source replacement. Allow memory for both versions
