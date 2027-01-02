@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { checkProjectedSession } from './projected-session.ts';
 import { readFileSync } from 'node:fs';
 import {
-  MapRenderer, createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
+  FeatureSet, MapRenderer, createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
   type MapOverlay, type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
 } from '../src/index.ts';
 
@@ -43,6 +43,43 @@ const dotStyle = (x: number, color = '#70eece', id = 1): StyleSpecification => (
 });
 
 const view: View = { center: [0, 0], zoom: 12, width: 128, height: 64, margin: 0 };
+
+// Mixed edits and undo must produce the same picture and picks as a fresh GeoJSON source.
+{
+  const { port1, port2 } = new MessageChannel();
+  const stop = serveWorkerSession(port2, () => createMapSession({ wasm, queryable: true, progressive: false }));
+  const worker = createWorkerSession(port1);
+  const point = (id: number, x: number) => ({
+    type: 'Feature' as const, id, properties: { name: String(id) },
+    geometry: { type: 'Point' as const, coordinates: [x * degree, 0] },
+  });
+  const base = FeatureSet.from(Array.from({ length: 600 }, (_, id) => point(id, id === 1 ? 0 : id === 400 ? 36 : 300)));
+  const moved = base.patch({ remove: [1], upsert: [point(400, -36), point(600, 0)] });
+  try {
+    for (const [set, center] of [[base, 1], [moved, 600], [base, 1]] as const) {
+      const style = dotStyle(0);
+      style.sources.point = { type: 'geojson', data: set.data };
+      assert.equal((await worker.submit({ style, view })).status, 'applied');
+      const frame = await worker.render();
+      assert.ok(frame);
+      const fresh = await MapRenderer.init(JSON.parse(JSON.stringify(style)), { wasm });
+      try {
+        assert.deepEqual(frame.image.data, (await fresh.renderView(view)).data);
+      } finally {
+        fresh.dispose();
+      }
+      assert(worker.present(frame, () => {}));
+      const shown = worker.presented.getSnapshot()!;
+      const hits = await shown.queryRenderedFeatures([64, 32]);
+      assert.deepEqual(hits.features.map(feature => feature.id), [center]);
+    }
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
 
 // 1. Byte-exact rendering, dirty-rect FrameUpdate preservation, Symbol sourceVersions,
 //    synchronous presentation and coordinates, and async queryRenderedFeatures over MessageChannel.

@@ -246,6 +246,9 @@ function editSites(features: FeatureSet['data']['features']) {
   if (!site) return;
   const moved = sites.update(id, { ...site, geometry: { type: 'Point', coordinates: [139, 35] } });
   const restored: FeatureSet = moved.remove(id).insert(site);
+  const patched: FeatureSet = moved.patch({ upsert: [site], remove: new Set<string>() });
+  // @ts-expect-error Removals use displayed IDs.
+  patched.patch({ remove: [{ line: 'A', code: 1 }] });
   const source: StyleSpecification['sources'][string] = { type: 'geojson', data: restored.data };
   // @ts-expect-error Select a row by its displayed ID.
   sites.get({ line: 'A', code: 1 });
