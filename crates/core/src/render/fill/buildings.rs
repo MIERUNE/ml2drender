@@ -316,9 +316,17 @@ impl Buildings {
         let (mut edges, mut rings) = (Vec::new(), RingCheck::default());
         let mut out = Self { buckets: Vec::with_capacity(tiles.len()), all: Vec::new() };
         for (tile, tf) in tiles.iter().enumerate() {
-            let bucket = fill_bucket_for_tile(layer, ctx, tf, rounding);
             // A varying opacity picks the compositor, so look at all of them in every view.
             let needed = const_opacity.and_then(|_| needed(&tf.tile));
+            let bucket = match needed {
+                // Nothing will reuse the bucket, so leave out what this picture does not need.
+                Some(part) if !ctx.keep_buckets && !ctx.queryable && rounding.is_none() => {
+                    // Rounding to f32 must not leave out more than `unneeded`.
+                    let [l, t, r, b] = part.map(|v| v as f32);
+                    ctx.clipped_fill(layer, tf, [l - 1., t - 1., r + 1., b + 1.], true)
+                }
+                _ => fill_bucket_for_tile(layer, ctx, tf, rounding),
+            };
             let unneeded = |p: &FillPolygon| {
                 needed.is_some_and(|[l, t, r, b]| {
                     let [x0, y0, x1, y1] = p.bounds.map(f64::from);
