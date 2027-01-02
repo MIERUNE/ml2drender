@@ -10,7 +10,7 @@ struct SurfaceView {
   lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
   /** The color of the ground where nothing is painted. */
   base: vec4f,
-  /** Of each picture of the ground: its corner from that of the view, its scale, and whether it is there. */
+  /** Of buildings of a projected tile, the terms of its place. Of each picture of the ground: its corner from that of the view, its scale, and whether it is there. */
   maps: array<vec4f, 3>,
   shadowRay: vec4f,
 }
@@ -36,7 +36,12 @@ fn surfacePosition(p: vec3f, word: u32) -> vec4f {
   }
   if (view.terrain == 0.0 && view.camera.z > 0.0) {
     let r = view.rotation;
-    let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+    var xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+    if (view.wallParams.z == 2.0) {
+      let m = view.maps;
+      let q = p.xy / 4096.0 - 1.0;
+      xy = m[0].xy + q.x * (m[0].zw + q.x * m[1].zw + q.y * m[2].zw) + q.y * (m[1].xy + q.y * m[2].xy);
+    }
     return perspective(xy, (p.z - view.focus) * view.scale);
   }
   return vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
