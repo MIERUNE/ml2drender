@@ -101,17 +101,28 @@ fn random_changes(seed: u64, conformal: bool) {
     if later {
         r.defer_feature_hits();
     }
-    let mut asked: Option<(Box<FeatureIndex>, Vec<String>)> = None;
+    let mut asked: Option<(Box<FeatureIndex>, Vec<Vec<J>>)> = None;
     r.set_projected_view(&at).unwrap();
     let mut gpu = Gpu::default();
     let mut awaited = 0;
     for step in 0..40 {
-        let what = random.below(7);
+        let what = random.below(9);
         match what {
             0 | 1 => {
-                let id = random.below(features.len());
-                features[id] = regular(id, place(id), 0.001 + random.next() * 0.005, 3 + random.below(6));
-                r.update_geojson("s", &[features[id].clone()], &[]).unwrap();
+                let i = random.below(features.len());
+                let id = features[i]["id"].as_u64().unwrap() as usize;
+                features[i] = regular(id, place(id % 400), 0.001 + random.next() * 0.005, 3 + random.below(6));
+                r.update_geojson("s", &[features[i].clone()], &[]).unwrap();
+            }
+            // Some go, and others come behind the rest.
+            7 | 8 => {
+                let gone: Vec<J> =
+                    (0..random.below(4)).map(|_| features.remove(random.below(features.len()))["id"].clone()).collect();
+                let new: Vec<J> = (0..random.below(4))
+                    .map(|k| regular(1000 + step * 4 + k, place(random.below(400)), 0.004, 3 + k))
+                    .collect();
+                r.update_geojson("s", &new, &gone).unwrap();
+                features.extend(new);
             }
             2 => {
                 let on: Vec<J> = (0..random.below(5))
@@ -150,7 +161,7 @@ fn random_changes(seed: u64, conformal: bool) {
         assert_same(&gpu, &expected, &format!("seed {seed}, step {step}, change {what}"));
         let index = fresh.take_feature_index().unwrap();
         let wanted = hits(&mut fresh, index);
-        assert!(wanted.iter().any(|hit| hit.len() > 2), "something to hit");
+        assert!(wanted.iter().any(|hit| !hit.is_empty()), "something to hit");
         let index = r.take_feature_index().unwrap();
         // A frame without a change for the hits keeps those that it has.
         assert!(!index.awaits_hits() || later);
@@ -362,7 +373,7 @@ fn hits_asked_later_equal_those_of_the_frame_in_every_projected_view() {
         }
         for (index, wanted) in held {
             for (found, layer) in found.iter_mut().zip(&layers) {
-                *found += wanted.iter().filter(|h| h.contains(layer["id"].as_str().unwrap())).count();
+                *found += wanted.iter().flatten().filter(|hit| hit["layer"] == layer["id"]).count();
             }
             assert!(hits(&mut later, index) == wanted, "{conformal} {unit} {pitch}");
         }
@@ -419,7 +430,7 @@ fn buildings_in_units_of_their_tile_are_where_the_crs_has_them() {
             });
             let bent = |drawn: &[(J, Vec<u8>)]| drawn.iter().filter(|(d, _)| d["bend"].is_array()).count();
             assert_eq!([bent(&a.0), bent(&b.0)], [a.0.len(), 0], "{conformal} {d} {unit} {bearing}");
-            assert!(a.1.iter().filter(|hit| hit.len() > 4).count() > 20, "something to hit");
+            assert!(a.1.iter().filter(|hits| !hits.is_empty()).count() > 20, "something to hit");
             let other = a.1.iter().zip(&b.1).filter(|(a, b)| a != b).count();
             assert_eq!(other, 0, "{conformal} {d} {unit} {bearing}");
         }

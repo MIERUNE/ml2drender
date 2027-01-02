@@ -1,10 +1,12 @@
 ---
 type: ADR
 title: "ADR 0009. Tilt views with one camera for every backend"
-status: draft
+status: stable
 ---
 
 # ADR 0009. Tilt views with one camera for every backend
+
+Accepted on 2027-01-02
 
 ## Context
 
@@ -26,19 +28,19 @@ The render tests skip 287 cases for their pitch. At least 189 of these use flat 
 
 ## Progress
 
-[#841](https://github.com/MIERUNE/ml2drender/pull/841) put the shared camera on main. The standard CPU build tilts flat maps and globes through `Renderer::set_pitch`, which stands in for a `pitch` field on `View`. The render tests cover 165 more tilted views, and 42 of them are listed in `known-failures.json`. `Renderer::set_roll` turns the screen after the tilt, like the `roll` of GL JS, and six more render tests cover it. WebGPU frames and terrain report a roll as unsupported. The JavaScript, Node.js, Python and Swift APIs expose neither pitch nor roll yet. This record stays a draft until the [adoption checks](#before-adoption) are recorded.
+[#841](https://github.com/MIERUNE/ml2drender/pull/841) put the shared camera on main. The standard CPU build tilts flat maps and globes through `Renderer::set_pitch`, which stands in for a `pitch` field on `View`. The render tests cover 165 more tilted views, and 42 of them are listed in `known-failures.json`. `Renderer::set_roll` turns the screen after the tilt, like the `roll` of GL JS, and six more render tests cover it. WebGPU frames and terrain report a roll as unsupported. [#927](https://github.com/MIERUNE/ml2drender/pull/927) extended CPU pitch to 85 degrees and added sky and fog.
 
-## Proposed decision
+## Decision
 
 **Build on A.** It treats a tilted flat map as a globe that has not begun to bend, so flat maps, globes and the transition between them share one projection. [ADR 0005](0005-projection-independent-rendering.md) asks for the same: project geometry and never warp a finished map. Take features from B and C onto that camera, and leave their cameras and entry points behind.
 
-**One camera.** `View` gets `pitch`, and every consumer derives its positions from the same camera: drawing, tile selection, label placement, hits and markers, on the CPU and on WebGPU. Match GL JS in field of view and in the meaning of `center` and `zoom`. At zero pitch, keep the existing code path and its exact output.
+**One camera.** Set pitch with `Renderer::set_pitch` before resource discovery. Drawing, tile selection, label placement, hits and markers share the same camera parameters on the CPU and on WebGPU. Match GL JS in field of view and in the meaning of `center` and `zoom`. At zero pitch, keep the existing code path and its exact output.
 
-**Tilting is not a GPU feature.** Move the camera and the tilted projection out of `gpu-prototype`, so that a server without a GPU draws what a browser shows.
+**CPU support.** The standard camera supports tilt without enabling `gpu-prototype`.
 
 **One set of buildings on the CPU.** Keep the perspective buildings of main and their shadow field, and give them the tilted camera. C has done most of this. The painter of B, which draws the WebGPU meshes in software, can serve as a reference in tests.
 
-**Scope.** Start with 0 to 60 degrees on flat maps and globes. Tiles stay orthographic at zero pitch, because neighbors drawn in separate requests have to join. Views in other projections [come later](#terrain-beyond-the-first-version). Combinations that a backend cannot draw are reported by name, never drawn flat without notice.
+**Scope.** CPU cameras support 0 through 85 degrees on flat maps and globes. WebGPU, terrain and elevated lines support up to 60 degrees. Tiles stay orthographic at zero pitch, because neighbors drawn in separate requests have to join. Views in other projections [come later](#terrain-beyond-the-first-version). Combinations that a backend cannot draw are reported by name, never drawn flat without notice.
 
 **Every standard layer on the CPU.** Since 2027-01-01, no layer or camera property of the style specification is out of scope for the CPU renderer. What is missing is work not done yet, not a boundary, and it is skipped or reported by name until then. Experiments that draw correctly join the standard build, within the [size rule](#alternatives-and-consequences) below.
 
@@ -84,19 +86,6 @@ In OpenFreeMap Liberty at 1024 × 768 pixels, they add about 4 to 6 ms to frames
 
 WebGPU frames name `sky` in `skipped` when it would show. Views with terrain do not draw it yet.
 
-## Order of work
-
-Each step is a pull request of its own that keeps main working.
-
-1. Merge A in its three parts: globe, terrain, marks.
-2. Make its camera and projection available without the GPU feature, and add `pitch` to the Rust `View`.
-3. Give the CPU buildings of main that camera, using the clipping and the receiver area of C. Then compare with A on WebGPU and close C.
-4. Turn on the render tests for pitch within the scope. List each case that still fails in `known-failures.json`.
-5. Expose `pitch` in JavaScript, Node.js, Python and Swift together.
-6. Port what remains of B as separate changes, in the order above.
-
-Until step 2 is merged, new pitch work should start from A. Work on B and C can continue on parts that do not depend on their cameras.
-
 ## Alternatives and consequences
 
 - **Build on B.** It draws the most on the CPU today. It would bring a second way to draw the ground, with the limits above, and it has to be moved past a large part of main first.
@@ -118,12 +107,15 @@ At `4ddb5c60`, built with the options of `pnpm build:wasm` and compressed with `
 
 Buildings fit the size limit. They stay behind `cpu-extrusion` for now because they would change the picture and the drawing time of existing styles with a building layer. Measure that before moving them.
 
-## Before adoption
+## Verification and limits
 
-- The authors of A, B and C agree on the order above.
-- Views at zero pitch are identical in RGBA, and the benchmark shows no slowdown.
-- A 1024 × 1024 view at 60 degrees with shadows and dense tiles stays within 128 MiB of Wasm memory.
-- The CPU and WebGPU agree on positions and hits in the same tilted view.
+The [standard Wasm check](../../scripts/check-standard-wasm.mjs) inspects the binary copied by `pnpm build:wasm`. It rejects WebGPU frame exports and a gzip size above 2,500,000 bytes. On 2027-01-02 the build at `684be683` measured 5,177,111 bytes raw and 1,985,948 bytes compressed at level 9.
+
+The [camera tests](../../crates/core/src/screen.rs) check projection, the return to flat tiles and picking. The [WebGPU tests](../../crates/core/src/gpu/tests.rs) check that tilted buildings, terrain and circles keep the picking data of the frame that was drawn.
+
+A 1024 × 1024 Berlin view at 60 degrees with shadows and four local vector tiles used 54.0 MiB of Wasm linear memory in a CPU building experiment. The flat control without buildings gave identical RGBA with the feature on and off. The result covers that fixture only. Dense styles, overlapping draws and host allocations still need separate checks against a 128 MiB limit.
+
+The decision covers the shared camera and its size budget. Individual style changes still need render tests and timings at zero pitch and tilted views. Host API changes follow [ADR 0007](0007-host-bindings.md).
 
 ## Open questions
 

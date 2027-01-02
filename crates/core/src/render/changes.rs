@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Edits further back than this many features read the whole bucket again.
-const MAX_LOGGED: usize = 256;
+const MAX_LOGGED: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Revision {
@@ -45,7 +45,9 @@ impl<T: Clone + Ord> ChangeLog<T> {
             return;
         }
         self.now.revision += 1;
-        self.slots.retain(|(_, slot)| !changed.contains(slot));
+        let mut sorted: Vec<&T> = changed.iter().collect();
+        sorted.sort_unstable();
+        self.slots.retain(|(_, slot)| sorted.binary_search(&slot).is_err());
         self.slots.extend(changed.iter().map(|slot| (self.now.revision, slot.clone())));
         let extra = self.slots.len().saturating_sub(MAX_LOGGED);
         if let Some((revision, _)) = self.slots.drain(..extra).next_back() {

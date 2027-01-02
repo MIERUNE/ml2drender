@@ -519,6 +519,8 @@ impl BatchMesh {
                 let Reach::Each { of, most } = held else { unreachable!("all strokes came before") };
                 let of = Arc::make_mut(of);
                 for (slot, s) in slots {
+                    // Features behind the others come with their strokes.
+                    of.resize(of.len().max(slot + 1), 0.);
                     of[*slot] = reach(s);
                     *most = most.max(of[*slot]);
                 }

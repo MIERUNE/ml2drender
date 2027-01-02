@@ -688,7 +688,7 @@ The table is from commit `f570fbcb`, where a new color or opacity also dropped t
 | | after | 29.5–30.1 | 30.3–30.8 |
 | Nothing | after | 2.1–2.3 | 2.7 |
 
-Commit `aa4ef003`, measured above as after, still laid out all labels of a tile for one edited point. Now only the labels of the edited features are laid out again, and take the places of the old ones. The tile is still laid out again if a feature gains or loses a label, gets another `symbol-sort-key`, or was the only one that could make a flag of the whole tile true, for labels along lines, and while labels fade. Edits of every kind of point label matched a new renderer in pixels, places and flags. Milliseconds to apply a change among 100,000 points and draw it, before and after, in two alternating runs of 21 changes each.
+Commit `aa4ef003`, measured above as after, still laid out all labels of a tile for one edited point. Now only the labels of the edited features are laid out again, and take the places of the old ones. At that commit, a feature that gained or lost a label still made it lay out the whole tile, which is [no longer so](../../docs/measurements/browser-map-webgpu.md#other-edits). The tile is still laid out again if a feature gets another `symbol-sort-key`, or was the only one that could make a flag of the whole tile true, for labels along lines, and while labels fade. Edits of every kind of point label matched a new renderer in pixels, places and flags. Milliseconds to apply a change among 100,000 points and draw it, before and after, in two alternating runs of 21 changes each.
 
 | Change | | Prepare for the GPU | Draw on the CPU |
 | --- | --- | ---: | ---: |

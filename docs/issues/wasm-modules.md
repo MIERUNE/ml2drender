@@ -51,6 +51,8 @@ Local `workerd` 2026-12-10 passed all 24 comparisons across four configurations,
 
 ### Which bytes could move?
 
+The [2027-01-02 feature comparison](../measurements/standard-build.md) measured the complete builds with and without optional encoders, and with the WebGPU command producer.
+
 As a screening test, remove each export group independently from the same default Wasm build at `3654a1e9`. Run Binaryen 132's `remove-unused-module-elements` on each variant and the unchanged control. The control measured 5,752,175 bytes raw and 2,113,335 bytes with Node 26.13 `gzipSync` at level 9.
 
 | Exports removed | Fewer raw bytes | Fewer gzip bytes |
