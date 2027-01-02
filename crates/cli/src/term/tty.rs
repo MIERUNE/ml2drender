@@ -159,13 +159,13 @@ fn parse_csi_16t(resp: &[u8]) -> Option<f64> {
 /// Spawn a background thread reading raw TTY input and pushing parsed `HostEvent::Input` events.
 pub fn spawn_input_reader(tx: Sender<HostEvent>) {
     std::thread::spawn(move || {
-        #[cfg(unix)]
-        let mut reader: Box<dyn Read> = match std::fs::File::open("/dev/tty") {
-            Ok(f) => Box::new(f),
-            Err(_) => Box::new(io::stdin()),
+        let mut reader: Box<dyn Read> = cfg_select! {
+            unix => match std::fs::File::open("/dev/tty") {
+                Ok(f) => Box::new(f),
+                Err(_) => Box::new(io::stdin()),
+            },
+            _ => Box::new(io::stdin()),
         };
-        #[cfg(not(unix))]
-        let mut reader: Box<dyn Read> = Box::new(io::stdin());
 
         let mut parser = InputParser::default();
         let mut buf = [0u8; 256];

@@ -219,28 +219,30 @@ pub(crate) fn draw_quad(
                         let mixed = f.mix(parent_texel, child_texel);
                         Some(params.shade(mixed, neutral))
                     };
-                    #[cfg(simd)]
-                    {
-                        let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, f.t);
-                        crate::render::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| {
-                            shade4.shade_fade(level, parent_level, t, &fade4, k)
-                        });
+                    cfg_select! {
+                        simd => {
+                            let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, f.t);
+                            crate::render::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| {
+                                shade4.shade_fade(level, parent_level, t, &fade4, k)
+                            });
+                        }
+                        _ => raster::triangle(target, mask, p, v, &mut shade),
                     }
-                    #[cfg(not(simd))]
-                    raster::triangle(target, mask, p, v, &mut shade);
                     continue;
                 }
                 let mut shade = |t: &[f32; 3]| {
                     let texel = tex.sample(t[0] / t[2], t[1] / t[2], params.mag, Filter::Linear, lambda);
                     Some(params.shade(texel, neutral))
                 };
-                #[cfg(simd)]
-                {
-                    let level = tex.level(params.mag, Filter::Linear, lambda);
-                    crate::render::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| shade4.shade(level, t, k));
+                cfg_select! {
+                    simd => {
+                        let level = tex.level(params.mag, Filter::Linear, lambda);
+                        crate::render::x4::triangle(target, mask, p, v, &mut shade, &mut |t, k| {
+                            shade4.shade(level, t, k)
+                        });
+                    }
+                    _ => raster::triangle(target, mask, p, v, &mut shade),
                 }
-                #[cfg(not(simd))]
-                raster::triangle(target, mask, p, v, &mut shade);
             }
         }
     }

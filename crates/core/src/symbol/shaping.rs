@@ -894,10 +894,10 @@ pub fn shape_text<'a>(
     }
     // Reuse glyph lookups for a single unstyled LTR line.
     // The full path below handles wrapping, trimming, bidi, images and marks.
-    #[cfg(feature = "font-faces")]
-    let faces = faces_for(text, glyphs, default_font_stack);
-    #[cfg(not(feature = "font-faces"))]
-    let faces: Option<()> = None;
+    let faces = cfg_select! {
+        feature = "font-faces" => faces_for(text, glyphs, default_font_stack),
+        _ => None::<()>,
+    };
     // A single text section without an OpenType face or a loaded PBF
     // stack cannot produce a glyph, even after wrapping or bidi reordering.
     let plain = if faces.is_none() {
@@ -1056,10 +1056,10 @@ pub fn shape_text<'a>(
             input.chars = replacements;
         }
     }
-    #[cfg(feature = "font-faces")]
-    let (original, offsets) = local.unzip();
-    #[cfg(not(feature = "font-faces"))]
-    let (original, offsets) = (None::<String>, None::<Vec<usize>>);
+    let (original, offsets) = cfg_select! {
+        feature = "font-faces" => local.unzip(),
+        _ => (None::<String>, None::<Vec<usize>>),
+    };
     // Keep the PBF string allocation out of the line breaker's temporary storage.
     let breaks = ctx.line_breaks(
         &input,

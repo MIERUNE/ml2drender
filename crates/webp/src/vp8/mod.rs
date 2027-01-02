@@ -96,32 +96,25 @@ impl Plane {
     }
 
     fn add_ac(&mut self, x: usize, y: usize, coeff: Block) {
-        #[cfg(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        ))]
-        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            self.add_ac_simd(simd, x, y, coeff);
-        });
-        #[cfg(not(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        )))]
-        {
-            let residual = inverse(coeff, false);
-            for (j, row) in residual.as_chunks::<4>().0.iter().enumerate() {
-                let start = (y + j) * self.stride + x;
-                let dst = self.data[start..].first_chunk_mut::<4>().unwrap();
-                for i in 0..4 {
-                    dst[i] = clip(i32::from(dst[i]) + row[i]);
+        cfg_select! {
+            all(
+                feature = "simd",
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                    target_arch = "x86_64"
+                )
+            ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                self.add_ac_simd(simd, x, y, coeff);
+            }),
+            _ => {
+                let residual = inverse(coeff, false);
+                for (j, row) in residual.as_chunks::<4>().0.iter().enumerate() {
+                    let start = (y + j) * self.stride + x;
+                    let dst = self.data[start..].first_chunk_mut::<4>().unwrap();
+                    for i in 0..4 {
+                        dst[i] = clip(i32::from(dst[i]) + row[i]);
+                    }
                 }
             }
         }

@@ -264,7 +264,7 @@ mod simd_impl {
     }
 
     #[inline(always)]
-    fn score_block_with<S: Simd>(
+    pub(super) fn score_block_with<S: Simd>(
         simd: S,
         pixels: &[Pixel],
         width: usize,
@@ -398,7 +398,7 @@ mod simd_impl {
     }
 
     #[inline(always)]
-    fn transform_row0_with<S: Simd>(simd: S, row: &[Pixel], out: &mut [Pixel]) -> bool {
+    pub(super) fn transform_row0_with<S: Simd>(simd: S, row: &[Pixel], out: &mut [Pixel]) -> bool {
         let mut alpha_scalar = row[0][3];
         out[0] = sub_green_pixel(sub_pixel(row[0], BLACK));
         let mut alpha_and = u8x16::splat(simd, 255);
@@ -418,7 +418,7 @@ mod simd_impl {
     }
 
     #[inline(always)]
-    fn transform_row_with<S: Simd>(
+    pub(super) fn transform_row_with<S: Simd>(
         simd: S,
         row: &[Pixel],
         top: &[Pixel],
@@ -440,166 +440,79 @@ mod simd_impl {
         }
         alpha_scalar != 255 || !alpha_all_opaque(alpha_and)
     }
-
-    #[inline]
-    pub(super) fn score_block(
-        pixels: &[Pixel],
-        width: usize,
-        x0: usize,
-        x1: usize,
-        y0: usize,
-        y1: usize,
-    ) -> [u32; NUM_CANDIDATES] {
-        #[cfg(target_arch = "aarch64")]
-        {
-            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
-            score_block_with(simd, pixels, width, x0, x1, y0, y1)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let simd = fearless_simd::WasmSimd128::assume_supported();
-            score_block_with(simd, pixels, width, x0, x1, y0, y1)
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
-                score_block_with(simd, pixels, width, x0, x1, y0, y1)
-            })
-        }
-    }
-
-    #[inline]
-    pub(super) fn transform_row0(row: &[Pixel], out: &mut [Pixel]) -> bool {
-        #[cfg(target_arch = "aarch64")]
-        {
-            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
-            transform_row0_with(simd, row, out)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let simd = fearless_simd::WasmSimd128::assume_supported();
-            transform_row0_with(simd, row, out)
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
-                transform_row0_with(simd, row, out)
-            })
-        }
-    }
-
-    #[inline]
-    pub(super) fn transform_row(row: &[Pixel], top: &[Pixel], modes: &[u8], shift: usize, out: &mut [Pixel]) -> bool {
-        #[cfg(target_arch = "aarch64")]
-        {
-            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
-            transform_row_with(simd, row, top, modes, shift, out)
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let simd = fearless_simd::WasmSimd128::assume_supported();
-            transform_row_with(simd, row, top, modes, shift, out)
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
-                transform_row_with(simd, row, top, modes, shift, out)
-            })
-        }
-    }
 }
 
 fn score_block(pixels: &[Pixel], width: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> [u32; NUM_CANDIDATES] {
-    #[cfg(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    ))]
-    {
-        simd_impl::score_block(pixels, width, x0, x1, y0, y1)
-    }
-    #[cfg(not(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    )))]
-    {
-        score_block_scalar(pixels, width, x0, x1, y0, y1)
+    cfg_select! {
+        all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon") => {
+            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+            simd_impl::score_block_with(simd, pixels, width, x0, x1, y0, y1)
+        }
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128") => {
+            let simd = fearless_simd::WasmSimd128::assume_supported();
+            simd_impl::score_block_with(simd, pixels, width, x0, x1, y0, y1)
+        }
+        all(feature = "simd", target_arch = "x86_64") => fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+            simd_impl::score_block_with(simd, pixels, width, x0, x1, y0, y1)
+        }),
+        _ => score_block_scalar(pixels, width, x0, x1, y0, y1),
     }
 }
 
 /// Transform row 0 into `out` and return whether any source pixel had alpha != 255.
 fn transform_row0(row: &[Pixel], out: &mut [Pixel]) -> bool {
-    #[cfg(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    ))]
-    {
-        simd_impl::transform_row0(row, out)
-    }
-    #[cfg(not(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    )))]
-    {
-        let mut alpha_and = row[0][3];
-        out[0] = sub_green_pixel(sub_pixel(row[0], BLACK));
-        for x in 1..row.len() {
-            alpha_and &= row[x][3];
-            out[x] = sub_green_pixel(sub_pixel(row[x], row[x - 1]));
+    cfg_select! {
+        all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon") => {
+            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+            simd_impl::transform_row0_with(simd, row, out)
         }
-        alpha_and != 255
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128") => {
+            let simd = fearless_simd::WasmSimd128::assume_supported();
+            simd_impl::transform_row0_with(simd, row, out)
+        }
+        all(feature = "simd", target_arch = "x86_64") => fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+            simd_impl::transform_row0_with(simd, row, out)
+        }),
+        _ => {
+            let mut alpha_and = row[0][3];
+            out[0] = sub_green_pixel(sub_pixel(row[0], BLACK));
+            for x in 1..row.len() {
+                alpha_and &= row[x][3];
+                out[x] = sub_green_pixel(sub_pixel(row[x], row[x - 1]));
+            }
+            alpha_and != 255
+        }
     }
 }
 
 /// Transform a non-zero row into `out` and return whether any source pixel had alpha != 255.
 fn transform_row(row: &[Pixel], top: &[Pixel], modes: &[u8], shift: usize, out: &mut [Pixel]) -> bool {
-    #[cfg(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    ))]
-    {
-        simd_impl::transform_row(row, top, modes, shift, out)
-    }
-    #[cfg(not(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    )))]
-    {
-        let width = row.len();
-        let mut alpha_and = row[0][3];
-        out[0] = sub_green_pixel(sub_pixel(row[0], top[0]));
-        let block = 1usize << shift;
-        for (bx, &mode) in modes.iter().enumerate() {
-            let x0 = (bx * block).max(1);
-            let x1 = ((bx + 1) * block).min(width);
-            if x0 < x1 {
-                alpha_and &= transform_segment_scalar(mode, row, top, x0, x1, out);
-            }
+    cfg_select! {
+        all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon") => {
+            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+            simd_impl::transform_row_with(simd, row, top, modes, shift, out)
         }
-        alpha_and != 255
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128") => {
+            let simd = fearless_simd::WasmSimd128::assume_supported();
+            simd_impl::transform_row_with(simd, row, top, modes, shift, out)
+        }
+        all(feature = "simd", target_arch = "x86_64") => fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+            simd_impl::transform_row_with(simd, row, top, modes, shift, out)
+        }),
+        _ => {
+            let width = row.len();
+            let mut alpha_and = row[0][3];
+            out[0] = sub_green_pixel(sub_pixel(row[0], top[0]));
+            let block = 1usize << shift;
+            for (bx, &mode) in modes.iter().enumerate() {
+                let x0 = (bx * block).max(1);
+                let x1 = ((bx + 1) * block).min(width);
+                if x0 < x1 {
+                    alpha_and &= transform_segment_scalar(mode, row, top, x0, x1, out);
+                }
+            }
+            alpha_and != 255
+        }
     }
 }
 
@@ -639,26 +552,19 @@ impl RunStream {
 
     #[inline(always)]
     fn push_row(&mut self, row: &[Pixel], mut emit: impl FnMut(Pixel, usize)) {
-        #[cfg(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        ))]
-        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            self.push_row_with(row, |block, before| crate::diff_mask_64_simd(simd, block, before), &mut emit);
-        });
-        #[cfg(not(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        )))]
-        self.push_row_with(row, crate::diff_mask_64_scalar, &mut emit);
+        cfg_select! {
+            all(
+                feature = "simd",
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                    target_arch = "x86_64"
+                )
+            ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                self.push_row_with(row, |block, before| crate::diff_mask_64_simd(simd, block, before), &mut emit);
+            }),
+            _ => self.push_row_with(row, crate::diff_mask_64_scalar, &mut emit),
+        }
     }
 
     #[inline(always)]

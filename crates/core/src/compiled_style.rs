@@ -32,8 +32,9 @@ impl CompiledStyle {
         Self::check(style_json, |code| code != expression::style::DiagnosticCode::UnknownSource)
     }
 
-    /// Reject every declaration that [`compile`](Self::compile) would skip or replace with a default.
-    /// Warnings do not reject the style.
+    /// Reject every declaration that [`compile`](Self::compile) would skip or replace with a default,
+    /// source types outside the style specification, and unknown fields in `transition` and in GeoJSON, image and
+    /// video sources. Unknown fields at the root and in tiled sources, and other warnings, do not reject the style.
     pub fn validate(style_json: &str) -> Result<(), Error> {
         Self::check(style_json, |_| true)
     }
@@ -57,7 +58,13 @@ impl CompiledStyle {
         if !errors.is_empty() {
             return Err(Error::StyleDiagnostics(errors.into()));
         }
-        Ok(())
+        // Sources are checked one by one, as in an edit. The root itself allows unknown fields.
+        match document.get("transition") {
+            Some(transition) => edits::check_known_fields(
+                serde_json::json!({"version": 8, "sources": {}, "layers": [], "transition": transition}),
+            ),
+            None => Ok(()),
+        }
     }
 
     /// Compile the style once without fetching any resources.
@@ -124,10 +131,10 @@ impl CompiledStyle {
         // Otherwise release the source JSON before allocating the layer plans.
         #[cfg(feature = "font-faces")]
         let mut style = parse(json, source_filters)?;
-        #[cfg(feature = "font-faces")]
-        let script_check = style.script_check();
-        #[cfg(not(feature = "font-faces"))]
-        let script_check = &symbol::is_supported_script;
+        let script_check = cfg_select! {
+            feature = "font-faces" => style.script_check(),
+            _ => &symbol::is_supported_script,
+        };
         for (id, mut src) in sources_json {
             // Full styles are lenient. Keep valid entries of a mixed promoteId
             // map here, while standalone source edits reject invalid entries.

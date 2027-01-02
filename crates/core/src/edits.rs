@@ -92,7 +92,35 @@ pub(crate) fn check_source(id: &str, source: J) -> Result<crate::VmSource, Error
     {
         return Err(invalid_source(id));
     }
+    check_source_kind(id, &source)?;
     crate::VmSource::parse(id, source).map_err(Error::StyleDiagnostics)
+}
+
+/// Reject a type outside the style specification and, in a source with a closed set of fields, an unknown one.
+///
+/// Tiled sources stay open. The specification lets them carry any TileJSON field, raster-dem included.
+fn check_source_kind(id: &str, source: &J) -> Result<(), Error> {
+    match source["type"].as_str() {
+        Some("geojson" | "image" | "video") => {
+            // Only the names matter. Leave out the values, which can hold a large inline collection.
+            let fields = source.as_object().into_iter().flatten();
+            let names: serde_json::Map<_, _> =
+                fields.map(|(k, v)| (k.clone(), if k == "type" { v.clone() } else { J::Null })).collect();
+            let mut sources = serde_json::Map::new();
+            sources.insert(id.to_owned(), J::Object(names));
+            check_known_fields(serde_json::json!({"version": 8, "sources": sources, "layers": []}))
+        }
+        Some("vector" | "raster" | "raster-dem") | None => Ok(()),
+        Some(kind) => Err(Error::Style(format!("sources[{id:?}].type: unknown source type {kind:?}"))),
+    }
+}
+
+/// Reject the fields that the VM does not know in a document holding only the sections to check.
+/// Without the rest of the root, a finding cannot come from a root field, whose unknown names are allowed.
+pub(crate) fn check_known_fields(sections: J) -> Result<(), Error> {
+    use crate::expression::style::{DiagnosticCode, lint};
+    let unknown: Vec<_> = lint(&sections).into_iter().filter(|d| d.code == DiagnosticCode::UnknownProperty).collect();
+    if unknown.is_empty() { Ok(()) } else { Err(Error::StyleDiagnostics(unknown.into())) }
 }
 
 struct DeclarationScratch {
@@ -862,6 +890,10 @@ impl Renderer {
         retired: HashSet<&str>,
     ) {
         self.feature_state.remove_sources(retired.iter().copied());
+        #[cfg(feature = "gpu-prototype")]
+        if !retired.is_empty() {
+            self.retain_gpu_batches(|id| !retired.contains(id));
+        }
         // The editor validated the final graph. Bind promoted IDs and decoder
         // inputs to the new generation, including layers added in this batch.
         let style = Rc::make_mut(&mut self.style);

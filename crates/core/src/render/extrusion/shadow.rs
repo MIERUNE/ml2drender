@@ -147,10 +147,11 @@ impl ShadowSweep {
     // Advance a full row of rays at once. Entries in the two height rows
     // include a halo for the two splat taps and the DDA corner sample.
     fn run(&self, heights: &[f32], mask: Option<&[bool]>) -> Vec<f32> {
-        #[cfg(simd)]
-        return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => self.run_simd(simd, [heights], [1.], mask));
-        #[cfg(not(simd))]
-        self.run_scalar(heights, mask)
+        cfg_select! {
+            simd => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                self.run_simd(simd, [heights], [1.], mask)),
+            _ => self.run_scalar(heights, mask),
+        }
     }
 
     #[cfg(simd)]
@@ -426,11 +427,11 @@ impl ShadowSweep {
     /// only rays carrying floating spans use compact inline interval lists, with sequential
     /// memory access to `heights`, `columns`, and `shadow`.
     fn run_intervals(&self, heights: &[f32], columns: &ShadowColumns) -> Vec<f32> {
-        #[cfg(simd)]
-        return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-            self.run_intervals_simd(simd, heights, columns));
-        #[cfg(not(simd))]
-        self.run_intervals_scalar(heights, columns)
+        cfg_select! {
+            simd => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                self.run_intervals_simd(simd, heights, columns)),
+            _ => self.run_intervals_scalar(heights, columns),
+        }
     }
 
     #[cfg(simd)]
@@ -1478,11 +1479,11 @@ pub(super) fn smooth_shadows_depth_aware(
     if bw < 3 || bh < 3 {
         return raw;
     }
-    #[cfg(simd)]
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-        smooth_rows(simd, &mut raw, height_buf, bw, bh, bounds));
-    #[cfg(not(simd))]
-    smooth_rows_scalar(&mut raw, height_buf, bw, bh, bounds);
+    cfg_select! {
+        simd => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+            smooth_rows(simd, &mut raw, height_buf, bw, bh, bounds)),
+        _ => smooth_rows_scalar(&mut raw, height_buf, bw, bh, bounds),
+    }
     raw
 }
 

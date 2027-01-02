@@ -239,10 +239,10 @@ impl Renderer {
             let layer = &self.style.layers[i];
             #[cfg(feature = "gpu-prototype")]
             let lifted = lifted.as_ref().filter(|(layers, ..)| layers.contains(&i));
-            #[cfg(feature = "gpu-prototype")]
-            let (ctx, size) = lifted.map_or((&ctx, size), |(_, ctx, size)| (ctx, *size));
-            #[cfg(not(feature = "gpu-prototype"))]
-            let ctx = &ctx;
+            let (ctx, size) = cfg_select! {
+                feature = "gpu-prototype" => lifted.map_or((&ctx, size), |(_, ctx, size)| (ctx, *size)),
+                _ => (&ctx, size),
+            };
             if let Some((name, src)) = layer.source().and_then(|s| self.sources.get_key_value(s))
                 && let Some((_, tiles)) = inputs.tiles.iter().find(|(n, _)| n == name)
             {

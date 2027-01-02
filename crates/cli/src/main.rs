@@ -3,6 +3,7 @@ mod explain;
 mod pixelmatch;
 mod quality;
 mod render_tests;
+#[cfg(not(target_os = "wasi"))]
 mod term;
 
 use std::path::{Path, PathBuf};
@@ -13,10 +14,9 @@ compile_error!("The WASM render tests must exercise SIMD. Build from the workspa
 compile_error!("The `scalar` feature tests the code without SIMD. Build for WASI with an empty RUSTFLAGS.");
 
 fn workspace() -> &'static Path {
-    if cfg!(target_os = "wasi") {
-        Path::new("/")
-    } else {
-        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap()
+    cfg_select! {
+        target_os = "wasi" => Path::new("/"),
+        _ => Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap(),
     }
 }
 
@@ -34,7 +34,15 @@ fn main() {
     let filter = args.get(1).map(String::as_str);
     match args.first().map(String::as_str) {
         Some("render-tests") => render_tests::run(root, filter),
-        Some("term") => term::run(root, &args[1..]),
+        Some("term") => {
+            cfg_select! {
+                target_os = "wasi" => {
+                    eprintln!("term subcommand is not supported on WASI");
+                    std::process::exit(2);
+                }
+                _ => term::run(root, &args[1..]),
+            }
+        }
         #[cfg(not(target_os = "wasi"))]
         Some("explain") => explain::run(root, &args[1..]),
         Some("compare") if (3..=4).contains(&args.len()) => {

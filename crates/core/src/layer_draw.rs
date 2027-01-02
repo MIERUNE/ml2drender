@@ -109,10 +109,10 @@ impl Renderer {
             LayerInput::Symbols { placed, group } => {
                 let placement_margin = full.as_ref().map_or(0.0, |f| f.placement_margin);
                 // Uneven ground has those that lie on it in its picture. The others are drawn where they stand.
-                #[cfg(feature = "gpu-prototype")]
-                let upright = lctx.stands;
-                #[cfg(not(feature = "gpu-prototype"))]
-                let upright = None;
+                let upright = cfg_select! {
+                    feature = "gpu-prototype" => lctx.stands,
+                    _ => None,
+                };
                 symbol::draw::draw_symbol_layer(
                     main,
                     layer,

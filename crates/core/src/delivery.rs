@@ -457,12 +457,12 @@ impl Renderer {
     /// last part, `needs()` still lists the URL. End an interrupted transfer
     /// with `provide(url, None)` or replace it with the full response.
     pub fn provide_part(&mut self, url: &str, part: &[u8], total: usize) {
-        let partial = self.parts.entry(url.to_owned()).or_insert_with(|| Partial {
-            received: 0,
-            #[cfg(feature = "font-faces")]
-            bytes: (!self.glyphs.store.pending_font(url)).then(|| Vec::with_capacity(total.min(1 << 26))),
-            #[cfg(not(feature = "font-faces"))]
-            bytes: Some(Vec::with_capacity(total.min(1 << 26))),
+        let partial = self.parts.entry(url.to_owned()).or_insert_with(|| {
+            let stream_font = cfg_select! {
+                feature = "font-faces" => self.glyphs.store.pending_font(url),
+                _ => false,
+            };
+            Partial { received: 0, bytes: (!stream_font).then(|| Vec::with_capacity(total.min(1 << 26))) }
         });
         partial.received = partial.received.saturating_add(part.len());
         if partial.received > total {

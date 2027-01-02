@@ -1,3 +1,5 @@
+import type { Payload } from './frame.ts';
+
 // One point per partially covered pixel. Read the surface before smoothing
 // any neighbors, just like Warp::apply_boundary_aa.
 const boundary = `
@@ -33,7 +35,7 @@ export class ProjectedBoundary {
 
   constructor(device: GPUDevice) { this.#device = device; }
 
-  prepare(out: { boundary?: [number, number] | null }, payload: Uint8Array<ArrayBuffer>) {
+  prepare(out: { boundary?: [number, number] | null }, payload: Payload) {
     this.#edgeCount = out.boundary?.[1] ?? 0;
     if (out.boundary) {
       const size = this.#edgeCount * 12;
@@ -41,7 +43,7 @@ export class ProjectedBoundary {
         this.#edgeBuffer?.destroy();
         this.#edgeBuffer = this.#device.createBuffer({ size, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
       }
-      this.#device.queue.writeBuffer(this.#edgeBuffer, 0, payload, out.boundary[0], size);
+      this.#device.queue.writeBuffer(this.#edgeBuffer, 0, payload.subarray(out.boundary[0], out.boundary[0] + size));
     } else {
       this.#snapshot?.destroy();
       this.#snapshot = undefined;

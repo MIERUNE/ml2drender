@@ -29,22 +29,21 @@ pub(super) fn row<const CH: usize>(
     adler: &mut Adler32,
     previous_size: usize,
 ) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let simd = fearless_simd::Level::baseline().as_neon().unwrap();
-        row_with::<_, CH>(simd, sink, row, above, scratch, adler, previous_size)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let simd = fearless_simd::WasmSimd128::assume_supported();
-        row_with::<_, CH>(simd, sink, row, above, scratch, adler, previous_size)
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        let level = scratch.level;
-        fearless_simd::dispatch!(level, simd => {
+    cfg_select! {
+        target_arch = "aarch64" => {
+            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
             row_with::<_, CH>(simd, sink, row, above, scratch, adler, previous_size)
-        })
+        }
+        target_arch = "wasm32" => {
+            let simd = fearless_simd::WasmSimd128::assume_supported();
+            row_with::<_, CH>(simd, sink, row, above, scratch, adler, previous_size)
+        }
+        target_arch = "x86_64" => {
+            let level = scratch.level;
+            fearless_simd::dispatch!(level, simd => {
+                row_with::<_, CH>(simd, sink, row, above, scratch, adler, previous_size)
+            })
+        }
     }
 }
 
@@ -100,10 +99,10 @@ fn same_row<S: Simd>(simd: S, row: &[u8], above: &[u8]) -> bool {
         for (x, y) in r.as_chunks::<16>().0.iter().zip(a.as_chunks::<16>().0) {
             diff |= u8x16::from_slice(simd, x) ^ u8x16::from_slice(simd, y);
         }
-        #[cfg(target_arch = "wasm32")]
-        let changed = core::arch::wasm32::v128_any_true(diff.into());
-        #[cfg(not(target_arch = "wasm32"))]
-        let changed = diff.reduce_max() != 0;
+        let changed = cfg_select! {
+            target_arch = "wasm32" => core::arch::wasm32::v128_any_true(diff.into()),
+            _ => diff.reduce_max() != 0,
+        };
         if changed {
             return false;
         }

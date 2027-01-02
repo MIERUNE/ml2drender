@@ -112,11 +112,13 @@ impl Face {
         if buffer.glyph_infos().len() > 64 {
             return None;
         }
-        #[cfg(feature = "render-tests")]
-        let (em, bold, last_resort) =
-            self.fixture.as_ref().map_or((EM, false, false), |f| (EM * f.scale, f.bold, f.last_resort));
-        #[cfg(not(feature = "render-tests"))]
-        let (em, bold, last_resort) = (EM, false, false);
+        let defaults = (EM, false, false);
+        let (em, bold, last_resort) = cfg_select! {
+            feature = "render-tests" => {
+                self.fixture.as_ref().map_or(defaults, |f| (EM * f.scale, f.bold, f.last_resort))
+            }
+            _ => defaults,
+        };
         let scale = em as f64 / f64::from(self.font.units_per_em());
         let mut layers = Vec::new();
         let (mut x, mut y) = (0., 0.);

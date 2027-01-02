@@ -225,7 +225,7 @@ pub struct Ctx<'a> {
     pub(crate) tiled: bool,
     #[cfg(feature = "cpu-extrusion")]
     pub(crate) light: Option<&'a ex::style::RootProperties<ex::style::Light>>,
-    global_state: Option<&'a ex::GlobalState>,
+    pub(crate) global_state: Option<&'a ex::GlobalState>,
     pub(crate) source_state: Option<ex::GlobalState>,
     feature_states: Option<&'a FeatureStates>,
     // A context borrows one immutable transform and lives for one render. Keeping the
@@ -390,10 +390,10 @@ impl<'a> Ctx<'a> {
     }
 
     fn script_check(&self) -> &'a (dyn Fn(&str) -> bool + Sync) {
-        #[cfg(feature = "font-faces")]
-        return self.script_check;
-        #[cfg(not(feature = "font-faces"))]
-        &crate::symbol::is_supported_script
+        cfg_select! {
+            feature = "font-faces" => self.script_check,
+            _ => &crate::symbol::is_supported_script,
+        }
     }
 
     fn eval_globals(&self, zoom: f64) -> ex::Globals {

@@ -270,6 +270,18 @@ impl Warp {
         (pitch != 0.).then(|| pitch.to_radians().sin_cos().into())
     }
 
+    /// Whether every pixel of the output is in the tile that its place on a level, untilted map has.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn shows_plain_tiles(&self) -> bool {
+        // A place past the latitudes of Mercator has exactly the last one here.
+        let inside = |p: &[f64; 2]| 0. < p[1] && p[1] < 1.;
+        self.all_valid
+            && !self.globe
+            && self.perspective.is_none()
+            && self.relief.is_none()
+            && self.nodes.iter().all(inside)
+    }
+
     /// Whether this warp renders MapLibre's globe / vertical-perspective projection.
     pub fn is_globe(&self) -> bool {
         self.globe
@@ -1172,8 +1184,13 @@ impl Warp {
         self.crs_to_screen(self.world_to_crs(p))
     }
 
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn middle(&self) -> [f64; 2] {
+        [f64::midpoint(self.bbox[0], self.bbox[2]), f64::midpoint(self.bbox[1], self.bbox[3])]
+    }
+
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
-    #[cfg(feature = "cpu-extrusion")]
+    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
