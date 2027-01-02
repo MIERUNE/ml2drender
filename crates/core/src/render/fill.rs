@@ -629,7 +629,12 @@ fn fill_bucket_for_tile(
     let meters = rounding.map_or(0., |p| num(&ctx.eval(p, None, &tf.tile, tf.tile.overscaled_z as f64)));
     if meters > 0. {
         let crs = ctx.transform.crs_key();
-        let key = BucketKey::RoundedFill { layout: layer.bucket_id, crs, meters: meters.to_bits() };
+        let key = BucketKey::RoundedFill {
+            layout: layer.bucket_id,
+            crs,
+            copy: ctx.transform.world_copy(&tf.tile),
+            meters: meters.to_bits(),
+        };
         tf.cached_bucket(key)
             .and_then(|bucket| updated_bucket(bucket, key, layer, ctx, tf, meters))
             .unwrap_or_else(|| tf.store_bucket(key, FillBucket::new(layer, ctx, tf, meters)))
@@ -659,7 +664,7 @@ fn fill_geometry_of(
     smooth: bool,
 ) -> Rc<FillBucket> {
     if let Some(bucket) = tf.cached_geometry(layer, ctx, step, smooth)
-        && let Some(bucket) = updated_bucket(bucket, BucketKey::geometry(layer, ctx), layer, ctx, tf, 0.)
+        && let Some(bucket) = updated_bucket(bucket, BucketKey::geometry(layer, ctx, &tf.tile), layer, ctx, tf, 0.)
     {
         return bucket;
     }

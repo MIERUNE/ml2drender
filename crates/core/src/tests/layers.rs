@@ -256,7 +256,7 @@ fn opaque_cover_skips_hidden_fill_buckets_but_preserves_queries() {
     let view = View::tile(2, 1, 1, 512);
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
     let has_bucket = |r: &Renderer| {
-        let key = render::BucketKey::Geometry { layout: r.style.layers[0].layout_group_index(), crs: None };
+        let key = render::BucketKey::Geometry { layout: r.style.layers[0].layout_group_index(), crs: None, copy: 0 };
         r.sources["base"].buckets().unwrap().borrow().values().any(|b| b.borrow().contains_key(&key))
     };
     let pixels = r.render().unwrap();
@@ -283,8 +283,11 @@ fn margin_builds_no_fill_or_line_buckets_for_tiles_with_no_pixel_inside() {
         let mut r = Renderer::new(style, View { margin, ..view }).unwrap();
         assert!(r.needs().is_empty());
         let rgba = r.render().unwrap();
-        let draw_keys =
-            [0, 1].map(|i| render::BucketKey::Geometry { layout: r.style.layers[i].layout_group_index(), crs: None });
+        let draw_keys = [0, 1].map(|i| render::BucketKey::Geometry {
+            layout: r.style.layers[i].layout_group_index(),
+            crs: None,
+            copy: 0,
+        });
         let buckets: Vec<_> = r.sources["g"]
             .buckets()
             .unwrap()

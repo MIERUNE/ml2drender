@@ -1293,9 +1293,14 @@ impl Warp {
         }
     }
 
+    /// Whether this is a flat Mercator map under a tilted camera.
+    pub(crate) fn is_tilted_plane(&self) -> bool {
+        self.globe && self.globeness == 0.
+    }
+
     /// The world copy of a tile that is on the map, whatever `tile.wrap` is. A tilted flat map has them all.
     pub(crate) fn tile_wrap(&self, tile: &crate::tile::RenderTile) -> f64 {
-        if self.globe && self.globeness == 0. {
+        if self.is_tilted_plane() {
             return tile.wrap.into();
         }
         let n = (1u64 << tile.canonical.z) as f64;
