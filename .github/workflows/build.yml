@@ -153,13 +153,12 @@ jobs:
       - run: rustup toolchain install # rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build:wasm
+      # Each of these keeps about one core busy for one or two minutes, so they run side by side: the standard module,
+      # the one that createBrowserMap loads with renderer: 'webgpu', that of the prototype, and the addon. test:libm4
+      # compares the hillshade's four-lane libm with std's on wasm32 (a toolchain update may change them).
+      - run: pnpm run "/^(build:(native|wasm|wasm:webgpu|wasm:prototype)|test:libm4)$/"
       - run: node scripts/check-standard-wasm.mjs
-      # The hillshade's four-lane libm against std's on wasm32 (a toolchain update may change them).
-      - run: pnpm test:libm4
       - run: pnpm typecheck
-      # Also the module that createBrowserMap loads with renderer: 'webgpu'.
-      - run: pnpm --filter demo-webgpu-prototype build:wasm
       - name: Prepare and edit 40,000 projected polygons within 128 MiB of Wasm memory
         run: node docs/measurements/untiled-memory.mjs 40000 128
       - run: node --test examples/webgpu-prototype/tests/terrain.test.ts
@@ -182,7 +181,7 @@ jobs:
       - name: Test the Cloudflare Worker offline in workerd
         run: pnpm test:workers
       - name: Test that @ml2d/render-node gives what @ml2d/render gives
-        run: pnpm build:native && pnpm test:parity
+        run: pnpm test:parity
       - name: Test the offline EPSG catalog on both renderers
         run: pnpm --filter @ml2d/projection test
       - name: Test on Deno
