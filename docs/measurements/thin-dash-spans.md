@@ -1,3 +1,9 @@
+---
+type: Measurement
+title: Thin dashed strokes on static tiles
+status: stable
+---
+
 # Thin dashed strokes on static tiles
 
 Baseline `22769346`. A profile of eight Tokyo tiles attributed about 13% of

@@ -1,3 +1,9 @@
+---
+type: Measurement
+title: Native Metal replay
+status: stable
+---
+
 # Native Metal replay
 
 A Rust host reads the private frame from `Renderer::gpu_frame` and runs the browser's [fill and line shaders](../../../packages/ml2drender/src/webgpu/map-shaders.ts) through wgpu. Node loads the WGSL strings directly from the TypeScript module. The host uses the vertex and index buffers, shade tables, transforms and draw ranges from the frame.

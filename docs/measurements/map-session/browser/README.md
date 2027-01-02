@@ -1,3 +1,9 @@
+---
+type: Measurement
+title: Svelte session thread comparison
+status: stable
+---
+
 # Svelte session thread comparison
 
 This small browser app compares two placements of the same Wasm session. A Svelte 5

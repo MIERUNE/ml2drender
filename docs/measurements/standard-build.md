@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: "Standard Wasm, building layers and camera zoom"
-status: draft
+status: stable
 ---
 
 # Standard Wasm, building layers and camera zoom

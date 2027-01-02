@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: Overlapping glyph requests with slow tiles
-status: draft
+status: stable
 ---
 
 # Overlapping glyph requests with slow tiles

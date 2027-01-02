@@ -19,14 +19,16 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 
 ## What works today
 
+[What to work on next](focus.md) lists what the renderer can already draw but the public API cannot reach yet.
+
 | Output | Availability |
 | --- | --- |
-| CPU images and tiles, including [projected output](../README.md#projected-coordinate-reference-systems) | JavaScript, Python and Swift |
+| CPU images and tiles, including [projected output](../README.md#projected-coordinate-reference-systems) | JavaScript, Python and Swift. Mercator images can be tilted up to 85 degrees. |
 | Interactive CPU maps | JavaScript sessions support Web Mercator, zero-pitch globe views and explicit CRSs. The Rust CPU core also tilts flat maps and globes through `Renderer::set_pitch`. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
 | Buildings on the CPU | Opt-in `cpu-extrusion` experiment on flat and tilted maps and tiles; globe buildings, terrain and elevated lines run on the CPU through the [software perspective](issues/software-perspective.md) pass. |
 | Terminal map | [Experimental example](../examples/terminal/README.md) |
 | Interactive WebGPU maps | [Experimental option](../README.md#draw-with-webgpu) of `createBrowserMap` for globes and flat maps in Web Mercator and explicit CRSs. Tilt and terrain are in the [prototype](../examples/webgpu-prototype/README.md) only. |
-| Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates and feature queries. Browser controls follow the projected grid. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
+| Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates, feature queries and [data in the units of the CRS](measurements/untiled-batches.md). Browser controls follow the projected grid. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
 | Browser tests without WebGL | Private [`@ml2d/testing`](../packages/testing/README.md) package for Playwright and Vitest browser mode. See [open gaps](issues/testing-package.md). |
 | SVG export | [Design proposal](issues/svg-export.md) |
 

@@ -10,6 +10,7 @@ license: BSD-3-Clause
 This bundle follows the latest published [Open Knowledge Format specification](https://github.com/open-knowledge-format/open-knowledge-format/blob/main/SPEC.md). The `okf_version` field identifies the version used by these records. See [Maintaining the records](README.md#maintaining-the-records) for upgrades.
 
 * [Why ml2drender](vision.md) - Use one map definition for interactive editing, server images and projected tiles.
+* [What to work on next](focus.md) - See which open issues come first and why.
 * [What a map session guarantees](map-sessions.md) - Rely on submission outcomes, the displayed frame and its queries.
 * [ml2drender documentation](README.md) - Find the project documentation and record conventions.
 * [ml2drender reports and tools](measurements/README.md) - Browse measurements, image comparisons, and reproduction tools.
@@ -25,7 +26,7 @@ This bundle follows the latest published [Open Knowledge Format specification](h
 * [ADR 0006](decisions/0006-text-and-glyph-providers.md) - Accepted 2026-12-25 · Separate glyph supply from label placement.
 * [ADR 0007](decisions/0007-host-bindings.md) - Accepted 2026-12-25 · Keep rendering semantics consistent across host bindings.
 * [ADR 0008](decisions/0008-source-access.md) - Draft · Separate data access from rendering.
-* [ADR 0009](decisions/0009-pitched-views.md) - Draft · Tilt views with one camera for every backend.
+* [ADR 0009](decisions/0009-pitched-views.md) - Accepted 2027-01-02 · Tilt views with one camera for every backend.
 * [ADR 0010](decisions/0010-interactive-editing.md) - Draft · Support editing without owning it.
 
 # Open design issues

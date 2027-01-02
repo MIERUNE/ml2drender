@@ -1,3 +1,9 @@
+---
+type: Measurement
+title: Direct scan conversion of ordered quadrilaterals
+status: stable
+---
+
 # Direct scan conversion of ordered quadrilaterals
 
 The baseline is `dbbde814`, which includes the single-buffer sweep in #636.

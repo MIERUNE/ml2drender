@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: "CPU Mercator and globe views with shared camera pitch"
-status: draft
+status: stable
 ---
 
 # CPU Mercator and globe views with shared camera pitch

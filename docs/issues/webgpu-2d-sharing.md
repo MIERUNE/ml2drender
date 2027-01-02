@@ -1,10 +1,12 @@
 ---
 type: Issue
 title: Sharing logic between the 2D CPU renderer and the WebGPU prototype
-status: draft
+status: deprecated
 ---
 
 # Sharing logic between the 2D CPU renderer and the WebGPU prototype
+
+This issue is closed. Shared style evaluation, building roof/lighting helpers, line/raster/circle/symbol preparation and layer dispatch landed through [#913](https://github.com/MIERUNE/ml2drender/pull/913), [#914](https://github.com/MIERUNE/ml2drender/pull/914) and [#915](https://github.com/MIERUNE/ml2drender/pull/915). Remaining differences between Rust rasterizers and WGSL shaders are structural and guarded by CPU-vs-WebGPU parity tests; future backend boundaries are tracked in [Rendering backends](rendering-backends.md).
 
 The CPU renderer and the WebGPU prototype share style evaluation, geometry buckets and label placement. This issue tracks the remaining differences and complements [Rendering backends](rendering-backends.md).
 

@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: Static map CPU time through PNG encoding
-status: draft
+status: stable
 ---
 
 # Static map CPU time through PNG encoding
