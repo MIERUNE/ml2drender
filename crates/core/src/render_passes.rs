@@ -212,7 +212,7 @@ impl Renderer {
         let resolved = frame.get(self, name, src);
         let buckets = &placed.layers[group].1;
         index.begin_layer(layer, clip);
-        index.symbols(ctx, size, buckets, boxes, &|bi| {
+        index.symbols(ctx, size, buckets, boxes, src.batch(), &|bi| {
             let (tile, layers, _) = resolved.layers.get(bi)?;
             debug_assert_eq!(*tile, buckets[bi].tile);
             self.source_layer(src, layer, layers.as_ref())
@@ -271,6 +271,15 @@ impl Renderer {
             };
             let mut layout = builder.buckets();
             let mut buckets = Vec::new();
+            if let Some(batch) = src.batch() {
+                let key = crate::batch::Batch::label_key(t.zoom);
+                if let Ok(place) = batch.label_placement(&self.projection, layer, ctx, self.queries_enabled) {
+                    let prepared = labels.as_mut().and_then(|map| map.remove(&(index, key)));
+                    buckets.push(std::rc::Rc::new(layout.batch(batch, key, place, prepared)));
+                }
+                symbol_layers.push((index, buckets));
+                continue;
+            }
             // A bearing filter changes bucket membership as the camera turns. Avoid
             // caching a stale selection or accumulating one bucket per angle.
             let dynamic =
@@ -514,7 +523,8 @@ impl Renderer {
                     *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
                 });
         if occlusion {
-            target.occ.resize(target.w * target.h, 0);
+            target.occ.data.resize(target.px.data.len(), 0);
+            target.occ.base = target.px.base;
             // The first opaque layer can overwrite whole runs, including
             // pixels previously covered at the same depth.
             target.cull = false;
@@ -558,7 +568,7 @@ impl Renderer {
                 depth -= u8::from(opaque_drawn[i]);
             }
             if !target.cull {
-                target.occ = Vec::new();
+                target.occ = Default::default();
             }
         }
         opaque_drawn

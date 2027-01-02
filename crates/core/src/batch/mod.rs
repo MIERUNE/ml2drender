@@ -22,7 +22,7 @@ pub(crate) type P = [f64; 2];
 #[derive(Clone)]
 pub(crate) struct Row {
     feature: BucketFeature,
-    /// Lines, or the rings of polygons, in the CRS.
+    /// A point list, lines or the rings of polygons in the CRS.
     paths: Vec<Vec<P>>,
     /// The first ring of each polygon.
     polygons: Vec<usize>,
@@ -42,6 +42,10 @@ fn bounds(paths: &[Vec<P>]) -> [f64; 4] {
 }
 
 impl Row {
+    pub(crate) fn points(&self) -> &[P] {
+        if self.feature.ty == GeomType::Point { &self.paths[0] } else { &[] }
+    }
+
     pub(crate) fn paths(&self) -> impl ExactSizeIterator<Item = &[P]> {
         self.paths.iter().map(Vec::as_slice)
     }
@@ -90,9 +94,9 @@ impl Row {
         let geometry = &f["geometry"];
         let kind = geometry["type"].as_str().ok_or_else(|| invalid("a feature without a geometry"))?;
         let coordinates = geometry["coordinates"].as_array().ok_or_else(|| invalid("no coordinates"))?;
+        let point = |p: &J| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]);
         let path = |v: &J| -> Result<Vec<P>, Error> {
             let points = v.as_array().ok_or_else(|| invalid("a line is not an array"))?;
-            let point = |p: &J| Some([p.get(0)?.as_f64()?, p.get(1)?.as_f64()?]);
             points.iter().map(|p| point(p).ok_or_else(|| invalid("a position is not two numbers"))).collect()
         };
         let (mut paths, mut polygons) = (Vec::new(), Vec::new());
@@ -107,6 +111,14 @@ impl Row {
             Ok(())
         };
         let ty = match kind {
+            "Point" => {
+                paths.push(vec![point(&geometry["coordinates"]).ok_or_else(|| invalid("invalid point"))?]);
+                GeomType::Point
+            }
+            "MultiPoint" => {
+                paths.push(path(&geometry["coordinates"])?);
+                GeomType::Point
+            }
             "Polygon" => polygon(&geometry["coordinates"]).map(|()| GeomType::Polygon)?,
             "MultiPolygon" => {
                 coordinates.iter().try_for_each(polygon)?;
@@ -124,11 +136,12 @@ impl Row {
         };
         if paths.is_empty()
             || paths.iter().any(|p| match ty {
+                GeomType::Point => p.is_empty(),
                 GeomType::Polygon => p.len() < 4 || p.first() != p.last(),
                 _ => p.len() < 2,
             })
         {
-            return Err(invalid("expected a line or a closed polygon ring"));
+            return Err(invalid("expected points, a line or a closed polygon ring"));
         }
         let properties = match ex::Value::from_json(&f["properties"]) {
             ex::Value::Object(o) => ex::Properties::Object(o),
@@ -137,8 +150,11 @@ impl Row {
         let id = Some(feature_id(&f["id"])?);
         let mut feature = ex::Feature::new(properties);
         feature.id = id.as_ref().map(FeatureId::to_value);
-        feature.geometry_type =
-            Some(if ty == GeomType::Polygon { ex::GeometryType::Polygon } else { ex::GeometryType::LineString });
+        feature.geometry_type = Some(match ty {
+            GeomType::Point => ex::GeometryType::Point,
+            GeomType::Polygon => ex::GeometryType::Polygon,
+            _ => ex::GeometryType::LineString,
+        });
         let bounds = bounds(&paths);
         let feature = BucketFeature { spatial: None, feature, id, ty, sort_key: 0., index: 0 };
         Ok(Self { feature, paths, polygons, multi: kind.starts_with("Multi"), bounds })
@@ -226,6 +242,16 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
+    // The layout engine evaluates style at integer zoom. No source coordinates
+    // are encoded in this key or rounded to tile units.
+    pub(crate) fn label_key(zoom: f64) -> crate::tile::RenderTile {
+        let mut key = crate::render::dummy_tile();
+        let z = zoom.floor().clamp(0., 30.) as u8;
+        key.canonical.z = z;
+        key.overscaled_z = z;
+        key
+    }
+
     fn new(crs: String, rows: Vec<Arc<Row>>) -> Self {
         let mut batch = Self {
             crs,
@@ -362,6 +388,20 @@ fn crs_key(json: &str) -> Result<String, Error> {
 }
 
 impl Batch {
+    pub(crate) fn label_placement(
+        &self,
+        projection: &ProjectionState,
+        layer: &crate::style::Layer,
+        ctx: &crate::render::Ctx,
+        queries: bool,
+    ) -> Result<Placement, Error> {
+        let coverage = self.warp(projection)?;
+        style::validate_layer(layer, ctx, queries)?;
+        // The CPU can draw with a smaller margin than the source coverage.
+        let warp = ctx.transform.warp().unwrap_or(coverage);
+        Placement::new(warp, warp.middle())
+    }
+
     pub(crate) fn warp<'a>(&self, projection: &'a ProjectionState) -> Result<&'a Warp, Error> {
         if let Some(ActiveProjection::Projected(view, warp)) = projection.active()
             && projection.batch_crs.get_or_init(|| crs_key(&view.projjson).ok()).as_ref() == Some(&self.crs)
@@ -396,6 +436,10 @@ impl Placement {
         let at = warp.crs_to_screen(origin);
         let turn = if north_up { [1., 0.] } else { east.map(|v| v / scale[0]) };
         Ok(Self { turn, to_screen: [scale[0], scale[1], at[0], at[1]], origin })
+    }
+
+    pub(crate) fn screen(&self, [x, y]: P) -> P {
+        self.place([x - self.origin[0], self.origin[1] - y])
     }
 
     /// Output pixels of a point relative to `origin`.

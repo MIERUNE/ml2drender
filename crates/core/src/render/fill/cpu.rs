@@ -59,7 +59,8 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
 ) {
     // Reading `occ` while drawing needs it out of the target, so its culling is applied here instead.
     let (w, layer_index) = (target.w, target.layer);
-    let occ = if outline_hidden && pass == Pass::Translucent { std::mem::take(&mut target.occ) } else { Vec::new() };
+    let occ =
+        if outline_hidden && pass == Pass::Translucent { std::mem::take(&mut target.occ) } else { Default::default() };
     let cull = target.cull;
     target.cull = cull && occ.is_empty();
     let below = |i: usize| occ[i] < layer_index || !cull && occ[i] != layer_index;
@@ -285,6 +286,7 @@ pub(crate) fn draw(
     }
     let hide_self = pass == Pass::Translucent && lp.outline_hidden;
     let is_projected = ctx.transform.is_projected();
+    let plane = ctx.transform.warp().and_then(|warp| warp.plane());
     // The layer's opaque interior hides its own outline (the depth test). In `Pass::All`,
     // `covered` records the interior (tile masks are disjoint, so one buffer serves all tiles);
     // in `Pass::Translucent`, the opaque pass recorded it in `Target::occ` as this layer.
@@ -323,7 +325,7 @@ pub(crate) fn draw(
             (clip, mask.is_none().then_some(clip))
         };
         let tr = ctx.translate(layer, "fill", &tf.tile);
-        let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
+        let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile).on_ground(ctx, &tf.tile, tr));
         let build = |area: Option<[f32; 4]>| {
             // Partial meshes never enter the persistent tile cache.
             if let (Some(group), Some(a)) = (partial, area)
@@ -393,6 +395,7 @@ pub(crate) fn draw(
                 },
                 constant_opaque: lp.constant_opaque,
                 is_projected,
+                plane,
                 index: index.as_deref_mut(),
                 #[cfg(feature = "scene-capture")]
                 scene: scene.as_deref_mut(),

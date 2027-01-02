@@ -660,7 +660,7 @@ fn collect_pass_items(
                 let (point, glyph_angle) = match shift_source {
                     Some(None) => continue,
                     Some(Some(v)) => {
-                        let a_tile = [int16(sym.anchor[0]), int16(sym.anchor[1])];
+                        let a_tile = if bucket.screen_points { sym.anchor } else { sym.anchor.map(int16) };
                         let t_anchor = [a_tile[0] + translation[0], a_tile[1] + translation[1]];
                         // GL JS leaves the translation out for labels that lie on the map.
                         let dr = globe_dist_ratio(if pitched.is_some() { a_tile } else { t_anchor });

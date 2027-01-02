@@ -66,6 +66,8 @@ struct Suite {
     assets: PathBuf,
     reports: PathBuf,
     reuse: Option<Mutex<BTreeMap<String, Value>>>,
+    /// Draw the last picture in bands of so many rows, like a large still.
+    band_rows: Option<usize>,
     #[cfg(feature = "gpu")]
     gpu: Option<gpu::Gpu>,
 }
@@ -334,11 +336,20 @@ pub fn run(root: &Path, filter: Option<&str>) {
         assets: root.join("fixtures/render/assets"),
         metal: metal::Metal::load(metal_dir, root, &reports, filter),
         reports,
+        band_rows: std::env::var("ML2D_BAND_ROWS").ok().map(|rows| rows.parse().expect("a number of rows")),
         #[cfg(feature = "gpu")]
         gpu,
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
     let exclusions = read_json(&crate::test_data().join("exclusions.json"));
+    #[cfg(feature = "gpu")]
+    let exclusions = {
+        let mut rules = exclusions;
+        if suite.gpu.is_some() {
+            rules["globe_layer_types"].as_object_mut().unwrap().remove("fill-extrusion");
+        }
+        rules
+    };
     #[cfg(feature = "font-faces")]
     let exclusions = {
         let mut rules = exclusions;
@@ -840,6 +851,14 @@ fn render(
             borders.draw(&mut rgba, &suite.assets);
             rgba
         }),
+        None if let Some(rows) = suite.band_rows => {
+            let mut rgba = Vec::new();
+            let mut push = |px: &[[u8; 4]]| {
+                rgba.extend_from_slice(px.as_flattened());
+                true
+            };
+            if r.render_bands(0, rows, &mut push)? { Ok(rgba) } else { r.render() }
+        }
         None => r.render(),
     };
     let Some(reuse) = &suite.reuse else {
@@ -1182,13 +1201,11 @@ fn style_exclusion(ex: &Value, style: &Value, is_static: bool) -> Option<String>
         return Some("non-mercator projection".into());
     }
     let globe = matches!(style["projection"]["type"].as_str(), Some("globe" | "vertical-perspective"));
-    if globe && style["layers"].as_array().is_some_and(|l| l.iter().any(|l| l["type"] == "fill-extrusion")) {
-        return Some("fill-extrusion on a globe (3D)".into());
-    }
     let layers = style["layers"].as_array().into_iter().flatten();
     let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
     let checks = [
         layers.clone().find_map(|l| rule("layer_types", l["type"].as_str()?)),
+        layers.clone().filter(|_| globe).find_map(|l| rule("globe_layer_types", l["type"].as_str()?)),
         layers.clone().find_map(|l| l["layout"].as_object()?.keys().find_map(|k| rule("layout_properties", k))),
         sources.clone().find_map(|s| rule("source_types", s["type"].as_str()?)),
         sources.clone().find_map(|s| rule("source_encodings", s["encoding"].as_str()?)),
@@ -1377,7 +1394,8 @@ mod tests {
 
     #[test]
     fn static_zero_exaggeration_keeps_other_exclusions() {
-        let rules = json!({"style_properties":{"terrain":"terrain"}});
+        let rules =
+            json!({"style_properties":{"terrain":"terrain"}, "globe_layer_types":{"fill-extrusion":"building"}});
         let style = json!({
             "projection":{"type":"globe"}, "pitch":60,
             "terrain":{"source":"dem","exaggeration":0},
@@ -1461,6 +1479,7 @@ mod tests {
             #[cfg(feature = "gpu")]
             gpu: None,
             reuse: None,
+            band_rows: None,
         }
     }
 

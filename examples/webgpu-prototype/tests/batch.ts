@@ -1,3 +1,4 @@
+import { loadParcelGlyphs } from '../../parcels/src/glyphs.ts';
 import { createBrowserSession } from '../../../packages/ml2drender/src/browser-entry.ts';
 import { FeatureSet, MapRenderer, type StyleSpecification } from '../../../packages/ml2drender/src/index.ts';
 import { withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
@@ -68,26 +69,50 @@ const style = (data: F[]) => ({ version: 8, sources: {
 // Exercise the public declaration as well as the renderer protocol below.
 async function checkSession() {
   const module = await WebAssembly.compileStreaming(fetch('/ml2drender_wasm.wasm'));
-  const map = createBrowserSession({ wasm: module, execution: 'main', renderer: 'webgpu', queryable: true });
+  const map = createBrowserSession({ wasm: module, execution: 'main', renderer: 'webgpu', queryable: true, loadGlyphs: loadParcelGlyphs });
   const base = style([]) as StyleSpecification;
-  const print = await MapRenderer.init(base, { wasm: module });
+  base.glyphs = '{fontstack}/{range}.pbf';
+  base.sources.marks = { type: 'geojson', data: { type: 'FeatureCollection', features: [] } };
+  base.sources.tiledLabel = { type: 'geojson', data: {
+    type: 'Feature', id: 9, properties: {}, geometry: { type: 'Point', coordinates: HOME },
+  } };
+  const layout = { 'text-field': '101', 'text-font': ['sans'], 'text-size': 14 };
+  base.layers.push(
+    { id: 'marks', type: 'circle', source: 'marks', paint: { 'circle-radius': 6 } },
+    { id: 'lower', type: 'symbol', source: 'tiledLabel', layout },
+    { id: 'upper', type: 'symbol', source: 'marks', layout },
+  );
+  const marks = FeatureSet.from([{ type: 'Feature', id: 3, properties: {},
+    geometry: { type: 'MultiPoint', coordinates: [forward(HOME), forward([HOME[0]! + .0004, HOME[1]!])] },
+  }]);
+  const print = await MapRenderer.init(base, { wasm: module, loadGlyphs: loadParcelGlyphs });
   const grid = { projjson: crs, tileMatrixSet: { origin: [-262144, 262144] as [number, number], extentAtZoom0: 524288 } };
   const view = { center: [HOME[0]!, HOME[1]!] as [number, number], zoom: 12, width: 512, height: 512 };
+  let now = 0;
   const initial = FeatureSet.from(parcels(0).map(project));
   const moved = parcels(.0002).map(project).reduce((set, f) => set.update(f), initial);
   try {
     for (const set of [initial, moved, initial]) {
-      const projectedBatches = { b: { projjson: crs, data: set.data } };
+      const projectedBatches = { b: { projjson: crs, data: set.data }, marks: { projjson: crs, data: marks.data } };
       const applied = await map.submit({ style: base, crs: grid, view, projectedBatches });
       if (applied.status !== 'applied') throw new Error(JSON.stringify(applied));
-      const frame = await map.render();
+      let frame = await map.render(now += 500);
+      for (let i = 1; frame && (frame.isLoading || frame.needsRedraw) && i <= 10; i++) {
+        await new Promise(resolve => setTimeout(resolve, 10));
+        frame = await map.render(now += 500);
+      }
       if (frame?.renderer !== 'webgpu') throw new Error(frame?.fallback ?? 'Missing WebGPU frame');
       const cpu = await print.projected(grid).renderView(view, { projectedBatches });
       const pixels = await frame.readImage();
-      if (differ(pixels.data, cpu.data).far >= 64) throw new Error('Browser session differs from CPU print');
+      const delta = differ(pixels.data, cpu.data);
+      if (frame.isLoading || frame.needsRedraw) throw new Error('Labels did not settle');
+      if (delta.far >= 64) throw new Error('Browser session differs from CPU print ' + JSON.stringify(delta));
       if (!map.presentFrame(frame, () => {})) throw new Error('Could not present batch');
       const hits = await map.presented.getSnapshot()!.queryRenderedFeatures([207, 256]);
       if (!hits.features.some(f => f.id === COUNT + 1)) throw new Error('Missing parcel hit');
+      const center = await map.presented.getSnapshot()!.queryRenderedFeatures([256, 256]);
+      const layers = center.features.filter(f => f.id === 3 || f.id === 9).map(f => f.layer.id);
+      if (layers.join(',') !== 'upper,marks') throw new Error('Unexpected point hits ' + layers);
     }
   } finally {
     map.dispose();

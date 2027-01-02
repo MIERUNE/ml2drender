@@ -121,7 +121,7 @@ The [second prototype](../measurements/untiled-batches.md#replay-the-projected-b
 
 ### CPU drawing from the same rows
 
-The Rust renderer and standard Wasm accept projected batches of solid fills and lines. On Wasm and Node, `MapSession.submit` and projected `MapRenderer` draws accept the same `projectedBatches` declaration. The [parcel example](../../examples/parcels) uses it for parcel rings and keeps labels and handles in geographic point sources. The CPU subtracts the view center in double precision and draws directly in the output target, interleaved with tiled layers. Both backends keep the rows shown by each frame for picking when requested. The first query builds the grid. An edit of a few vertices reaches the worker and the renderer as those vertices. It still invalidates the CPU frame, so a sparse change can cost a full redraw.
+The Rust renderer and standard Wasm accept projected batches of solid fills, lines, circles and point symbols. On Wasm and Node, `MapSession.submit` and projected `MapRenderer` draws accept the same `projectedBatches` declaration. The [parcel example](../../examples/parcels) uses it for parcel rings and lot-number anchors. Overlay handles use geographic points. The CPU subtracts the view center in double precision and draws directly in the output target, interleaved with tiled layers. Both backends keep the rows shown by each frame for picking when requested. The first query builds the grid. An edit of a few vertices reaches the worker and the renderer as those vertices. It still invalidates the CPU frame, so a sparse change can cost a full redraw.
 
 The batch and projected view must have the same PROJJSON definition after parsing and sorting object keys. A host that needs another CRS must choose an explicit conversion. See [the replay and limits](../measurements/untiled-batches.md#cpu-replay).
 
@@ -131,7 +131,7 @@ Open questions for wider use follow.
 2. Measure precision for wide collections with camera-relative integer coordinates.
 3. Measure scattered edits that force many chunks to grow or move the origin.
 4. Measure a drag in a browser from input to presentation. The results so far cover only the preparation of a frame.
-5. Draw points, then labels, whose layout and placement depend most on tiles.
+5. Measure glyph collection and placement for large point batches, including a pan with few points on screen.
 
 ### What a raster window needs
 

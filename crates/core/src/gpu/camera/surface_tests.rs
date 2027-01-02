@@ -186,7 +186,7 @@ fn projected_faces_clip_at_the_cut_and_share_the_interpolated_edge() {
 #[test]
 fn projected_ground_queries_return_to_the_pitched_picture() {
     for pitch in [0., 35., 60.] {
-        let t = projected(Warp::for_camera(&geographic(), None, pitch).unwrap().0);
+        let t = projected(Warp::for_camera(&geographic(), None, pitch, [0.; 4]).unwrap().0);
         let camera = Camera::new(&t, pitch, None, false);
         for h in [-1000., 0., 4500.] {
             let p = point(&t, 10.4, 60.25, h);
@@ -211,7 +211,7 @@ fn pitched_output_matches_the_surface_camera_after_rotation() {
         let flat = projected(Warp::new(&view).unwrap().0);
         for pitch in [0., 35., 60.] {
             let camera = Camera::new(&flat, pitch, None, false);
-            let (warp, _) = Warp::for_camera(&view, None, pitch).unwrap();
+            let (warp, _) = Warp::for_camera(&view, None, pitch, [0.; 4]).unwrap();
             let tilted = projected(warp);
             let warp = tilted.warp().unwrap();
             let surface = Camera::new(&tilted, pitch, None, false);

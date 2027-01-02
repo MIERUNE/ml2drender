@@ -196,7 +196,8 @@ impl Atmosphere {
         };
         // The cache relies on the symmetry of a camera that looks straight down.
         if let Some(axis) = air.tilt {
-            air.draw_tilted(target, axis);
+            // Not the middle of an output that has more on one side.
+            air.draw_tilted(target, axis, warp.crs_to_screen([0.; 2]).map(|v| v as f32));
             return;
         }
         let Air { camera, focal, sun, blend, .. } = air;
@@ -211,10 +212,10 @@ impl Air {
         turn(upright([x, y, -self.focal], self.roll), axis)
     }
 
-    fn draw_tilted(&self, target: &mut Target, axis: [f32; 2]) {
+    fn draw_tilted(&self, target: &mut Target, axis: [f32; 2], middle: [f32; 2]) {
         let ([x0, y0, x1, y1], w) = (target.clip, target.w);
-        let middle = [w, target.h].map(|n| n as f32 * 0.5);
-        for (y, row) in target.px.chunks_exact_mut(w).enumerate().take(y1).skip(y0) {
+        for y in y0..y1 {
+            let row = &mut target.px[y * w..(y + 1) * w];
             let dy = middle[1] - y as f32 - 0.5;
             let mut sample = |x: usize| {
                 let ray = normalize(self.tilted_ray(axis, x as f32 + 0.5 - middle[0], dy));
@@ -268,7 +269,8 @@ impl RayCache {
         let max_blocks = if use_chords { MAX_ENDPOINTS } else { MAX_BLOCKS };
         // Chords store the result for one opaque row. Only sparse spans
         // can accept different subdivision requests from the opposite row.
-        let paired = !use_chords && key.can_pair_rows();
+        let whole = target.px.base == 0 && target.px.data.len() == target.w * target.h;
+        let paired = whole && !use_chords && key.can_pair_rows();
         let end_y = if paired { target.h.div_ceil(2) } else { y1 };
         let height = end_y - y0;
         let rows = if shared.is_some() { height.min(max_blocks / per_row) } else { 0 };
@@ -312,8 +314,8 @@ impl RayCache {
             let cached = if pack { blocks.len() != 0 } else { (first..first + rows).contains(&y) };
             let mut next_block = || if cached { blocks.next() } else { None };
             let ray = |x: usize| integrate(camera, normalize([x as f32 - cx, dy, -focal]), sun, table);
-            let (top, bottom) = target.px.split_at_mut((y + 1) * target.w);
-            let row = &mut top[y * target.w..];
+            let (top, bottom) = target.px.data.split_at_mut((y + 1) * target.w - target.px.base);
+            let row = &mut top[y * target.w - target.px.base..];
             let reflected = target.h - 1 - y;
             let mut opposite = (paired && y < reflected).then(|| {
                 let start = (reflected - y - 1) * target.w;
@@ -1221,7 +1223,7 @@ mod tests {
                     *pixel = [x as u8 / 2, y as u8, 20, alpha];
                 }
                 // Two asymmetrical clips force independent integration.
-                let mut separate = Target::from_pixels(w, h, paired.px.clone());
+                let mut separate = Target::from_pixels(w, h, paired.px.data.clone());
                 for (lo, hi) in [(2, h / 2), (h / 2, h - 2)] {
                     separate.clip = [2, lo, w - 2, hi];
                     RayCache::draw(None, &mut separate, camera, 120., sun, blend);
@@ -1667,7 +1669,7 @@ mod tests {
                 target.clip = [x0, y0, x1, y1];
             }
             let [fast, plain] = &mut targets;
-            air.draw_tilted(fast, axis);
+            air.draw_tilted(fast, axis, [fast.w, fast.h].map(|n| n as f32 * 0.5));
             let seen = draw_tilted_plainly(&air, plain, axis);
             let pairs = fast.px.as_flattened().iter().zip(plain.px.as_flattened());
             (pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0), seen)

@@ -109,13 +109,17 @@ pub(in crate::render::dem) fn draw_direct<'a>(
     let grid = DirectTiles::build(tiles, |&dem| dem);
     let globe = warp.is_globe();
     let local_vp = params.local_viewport && !globe;
+    let rows = dst.inner_rows(m, inner_h);
     let mut prev: Vec<[f64; 2]> = Vec::new();
     let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut next: Vec<[f64; 2]> = Vec::new();
     if local_vp {
         prev.reserve(inner_w);
         next.reserve(inner_w);
-        warp.fill_inner_world_row(m, &mut curr);
+        if rows.start > 0 {
+            warp.fill_inner_world_row(m + rows.start - 1, &mut prev);
+        }
+        warp.fill_inner_world_row(m + rows.start, &mut curr);
     }
     let cos_lut = mercator_cos_lat_lut();
     // No DEM covers a polar cap. Stretching the slopes of Mercator's last row over it would turn the
@@ -171,7 +175,7 @@ pub(in crate::render::dem) fn draw_direct<'a>(
             (params.fallback_turn[0], params.fallback_turn[1])
         }
     };
-    for row in 0..inner_h {
+    for row in rows {
         let y = m + row;
         let has_next = local_vp && row + 1 < inner_h;
         if local_vp {
@@ -305,7 +309,7 @@ pub(in crate::render::dem) fn capture(scene: &mut crate::Scene, i: usize, target
         })
     {
         // Keep a single shaded base below vector strokes and labels.
-        let pixels = target.px.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+        let pixels = target.px.data.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
         scene.items.push(SceneItem::Terrain { pixels });
     } else if drawn {
         scene.require_raster(i);

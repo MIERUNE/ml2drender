@@ -23,6 +23,27 @@ pub(crate) fn validate_layer(layer: &Layer, ctx: &Ctx, queries: bool) -> Result<
     let props = layer.paint_properties();
     let layout = layer.layout_properties();
     let (prefix, paint): (_, &[Paint]) = match layer.layer_type() {
+        LayerType::Symbol => {
+            if layer.needs_geometry()
+                || layer
+                    .layout(Layout::SymbolPlacement)
+                    .evaluate(&ctx.eval_context(ctx.transform.zoom.floor()))
+                    .as_str()
+                    != Some("point")
+            {
+                return unsupported("only point labels without geometry expressions are supported");
+            }
+            if ctx.translate(layer, "icon", &dummy_tile()) != [0.; 2] {
+                return unsupported("icon-translate");
+            }
+            ("text", &[])
+        }
+        LayerType::Circle => {
+            if layout.is_set(Layout::CircleSortKey) {
+                return unsupported("circle sort keys");
+            }
+            ("circle", &render::circle::KEYS)
+        }
         LayerType::Fill => {
             if props.is_set(Paint::FillPattern)
                 || render::fill::rounding(layer).is_some()
@@ -55,7 +76,7 @@ pub(crate) fn validate_layer(layer: &Layer, ctx: &Ctx, queries: bool) -> Result<
                 ],
             )
         }
-        _ => return unsupported("only fill and line are supported"),
+        _ => return unsupported("only fill, line, circle and point labels are supported"),
     };
     if ctx.translate(layer, prefix, &dummy_tile()) != [0.; 2] {
         return unsupported(&format!("{prefix}-translate"));

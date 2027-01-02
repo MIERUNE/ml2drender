@@ -26,6 +26,11 @@ fn parcel(dx: f64) -> J {
     json!({"type":"Feature","id":"parcel","properties":{"color":"#ff0000","width":4},
         "geometry":{"type":"Polygon","coordinates":[ring(0.04),ring(0.01)]}})
 }
+fn parcel_named(id: &str, dx: f64) -> J {
+    let mut parcel = parcel(dx);
+    parcel["id"] = json!(id);
+    parcel
+}
 fn layers() -> J {
     json!([{"id":"land","source":"s","type":"fill","paint":{"fill-color":["get","color"]}},
         {"id":"edge","source":"s","type":"line","paint":{"line-color":"blue","line-width":["get","width"]}}])
@@ -78,6 +83,28 @@ fn projected_parcel_stays_in_place_at_print_density() {
 }
 
 #[test]
+fn bands_of_rows_show_the_same_batch() {
+    for (bearing, opacity) in [(0., 1.), (32., 1.), (32., 0.5)] {
+        let v = view(2., bearing);
+        let mut layers = layers();
+        layers[0]["paint"]["fill-opacity"] = json!(opacity);
+        layers[1]["paint"]["line-layer-opacity"] = json!(opacity);
+        let mut r = start(&v, layers);
+        r.set_batch("s", &v.projjson, &json!([parcel(0.), parcel_named("other", 0.02)])).unwrap();
+        let whole = r.render().unwrap();
+        for rows in [1, 7, 100] {
+            let mut bands = Vec::new();
+            let drawn = r.render_bands(0, rows, &mut |px| {
+                bands.extend_from_slice(px.as_flattened());
+                true
+            });
+            assert!(drawn.unwrap());
+            assert!(bands == whole, "{bearing} {opacity} {rows}");
+        }
+    }
+}
+
+#[test]
 fn cpu_batch_replacement_and_detach_invalidate_retained_pixels() {
     let v = view(1., 32.);
     let mut r = start(&v, layers());
@@ -103,13 +130,16 @@ fn cpu_batch_replacement_and_detach_invalidate_retained_pixels() {
 fn cpu_batches_reject_unsupported_layers_and_views() {
     let v = view(1., 0.);
     for layer in [
-        json!({"id":"a","type":"circle","source":"s"}),
+        json!({"id":"a","type":"heatmap","source":"s"}),
+        json!({"id":"a","type":"symbol","source":"s","layout":{"symbol-placement":"line","icon-image":"marker"}}),
+        json!({"id":"a","type":"circle","source":"s","layout":{"circle-sort-key":3}}),
         json!({"id":"a","type":"line","source":"s","paint":{"line-dasharray":[2,2]}}),
         json!({"id":"a","type":"fill","source":"s","layout":{"fill-sort-key":3}}),
     ] {
         let mut r = start(&v, json!([layer]));
         r.set_batch("s", &v.projjson, &json!([parcel(0.)])).unwrap();
         assert!(matches!(r.render(), Err(Error::Unsupported(_))));
+        assert!(matches!(r.render_bands(0, 9, &mut |_| true), Err(Error::Unsupported(_))));
     }
     let mut r = start(&v, layers());
     r.set_batch("s", &v.projjson, &json!([parcel(0.)])).unwrap();
@@ -201,13 +231,18 @@ fn moved_vertices_equal_replaced_features() {
         json!({"type":"MultiPolygon","coordinates":[[ring(3., 3., 2.), ring(3., 3., 1.)], [ring(3., -3., 2.)]]}),
         json!({"type":"LineString","coordinates":line(0.)}),
         json!({"type":"MultiLineString","coordinates":[line(4.), line(-4.)]}),
+        json!({"type":"Point","coordinates":at(1., 1.)}),
+        json!({"type":"MultiPoint","coordinates":line(2.)}),
     ];
     let mut data: Vec<J> = geometries
         .iter()
         .enumerate()
         .map(|(id, g)| json!({"type":"Feature","id":id,"properties":{"color":"#ff0000","width":2},"geometry":g}))
         .collect();
-    let mut r = start(&view, layers());
+    let mut layers = layers();
+    layers.as_array_mut().unwrap().push(json!({"id":"dots","type":"circle","source":"s",
+        "paint":{"circle-radius":["get","width"],"circle-color":"green"}}));
+    let mut r = start(&view, layers.clone());
     r.enable_feature_queries();
     let mut rev = r.set_batch("s", &view.projjson, &json!(data)).unwrap();
     r.render().unwrap();
@@ -216,11 +251,17 @@ fn moved_vertices_equal_replaced_features() {
         let shown = hits(&before, 64);
         let mut moves = Vec::new();
         for _ in 0..=below(3) {
-            let id = below(4);
+            let id = below(data.len());
             let g = &mut data[id]["geometry"];
+            if id == 4 {
+                let to = at(below(1200) as f64 / 100. - 6., below(1200) as f64 / 100. - 6.);
+                moves.push(json!(["4", 0, 0, to[0], to[1]]));
+                g["coordinates"] = to;
+                continue;
+            }
             let ring = id < 2;
             let paths: Vec<&mut J> = match g["type"].as_str().unwrap() {
-                "LineString" => vec![&mut g["coordinates"]],
+                "LineString" | "MultiPoint" => vec![&mut g["coordinates"]],
                 "MultiPolygon" => g["coordinates"]
                     .as_array_mut()
                     .unwrap()
@@ -245,7 +286,7 @@ fn moved_vertices_equal_replaced_features() {
         let edit = json!({"source":"s","base":rev,"move":moves,"upsert":[extra]});
         rev = r.apply_batch_json(edit.to_string().as_bytes()).unwrap();
         let all: Vec<&J> = data.iter().chain([&extra]).collect();
-        let mut fresh = start(&view, layers());
+        let mut fresh = start(&view, layers.clone());
         fresh.enable_feature_queries();
         fresh.set_batch("s", &view.projjson, &json!(all)).unwrap();
         assert!(r.render().unwrap() == fresh.render().unwrap(), "step {step}");
@@ -293,4 +334,100 @@ fn invalid_vertex_moves_change_nothing() {
     assert!(r.render().unwrap() == image);
     let next = r.move_batch_vertices("s", rev, [good]).unwrap();
     assert!(next > rev && r.render().unwrap() != image);
+}
+
+#[test]
+fn point_and_multipoint_do_not_connect_or_fill() {
+    let v = ProjectedView { margin: 0, ..view(1., 0.) };
+    let mut layers = layers();
+    layers.as_array_mut().unwrap().push(json!({"id":"dots","type":"circle","source":"s",
+        "paint":{"circle-radius":["get","width"],"circle-color":["get","color"],"circle-stroke-width":1}}));
+    let mut r = start(&v, layers);
+    r.enable_feature_queries();
+    let points = json!([
+        {"type":"Feature","id":7,"properties":{"color":"blue","width":3},"geometry":{"type":"MultiPoint",
+            "coordinates":[[X-0.04,Y],[X+0.04,Y],[X,Y+0.04]]}},
+        {"type":"Feature","id":8,"properties":{"color":"red","width":5},"geometry":{"type":"Point","coordinates":[X-0.04,Y]}}
+    ]);
+    for (kind, coords) in [("Point", json!([X])), ("MultiPoint", json!([])), ("MultiPoint", json!([[X, Y], [0]]))] {
+        let mut bad = points.clone();
+        bad[0]["geometry"] = json!({"type":kind,"coordinates":coords});
+        assert!(r.set_batch("s", &v.projjson, &bad).is_err());
+    }
+    let rev = r.set_batch("s", &v.projjson, &points).unwrap();
+    let pixels = r.render().unwrap();
+    let before = r.take_feature_index().unwrap();
+    let at = |x| &pixels[(64 * 128 + x) * 4..][..4];
+    assert_eq!(at(24usize), [255, 0, 0, 255]);
+    assert_eq!(at(64), [0; 4]);
+    assert_eq!(at(104), [0, 0, 255, 255]);
+    assert!(hits(&before, 64).is_empty());
+    let first = hits(&before, 24);
+    assert_eq!(first.iter().map(|f| f["id"].as_f64().unwrap()).collect::<Vec<_>>(), [8., 7.]);
+    assert_eq!(first[1]["geometry"], points[0]["geometry"]);
+    assert_eq!(first[0]["geometry"], points[1]["geometry"]);
+    #[cfg(feature = "gpu-prototype")]
+    {
+        r.gpu_frame().unwrap();
+        assert_eq!(hits(&r.take_feature_index().unwrap(), 24), first);
+    }
+    r.edit_batch("s", rev, &json!([]), &json!([8])).unwrap();
+    r.render().unwrap();
+    assert_eq!(hits(&r.take_feature_index().unwrap(), 24).len(), 1);
+    assert_eq!(hits(&before, 24), first);
+}
+
+#[test]
+fn point_labels_request_glyphs_collide_and_keep_the_displayed_row() {
+    let v = ProjectedView { margin: 0, ..view(1., 27.) };
+    let style = json!({"version":8,"glyphs":"{fontstack}/{range}.pbf",
+        "sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":[]}}},
+        "layers":[{"id":"lots","type":"symbol","source":"s","layout":{"text-field":["get","name"],"text-font":["font"]}}]});
+    let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 128)).unwrap();
+    r.set_projected_view(&v).unwrap();
+    r.set_local_ideographs(true);
+    r.enable_feature_queries();
+    let point = |id, x, name: &str| json!({"type":"Feature","id":id,"properties":{"name":name},"geometry":{"type":"Point","coordinates":[x,Y]}});
+    let rev = r.set_batch("s", &v.projjson, &json!([point(1, X, "あ"), point(2, X, "あ")])).unwrap();
+    assert!(r.needs().is_empty());
+    assert_eq!(r.local_glyph_needs(), [("font".into(), vec!['あ' as u32])]);
+    let sdf = vec![255; 44 * 44];
+    let glyph = |c: char| crate::LocalGlyph {
+        codepoint: c as u32,
+        width: 16.,
+        height: 16.,
+        left: 0.,
+        top: -8.,
+        advance: 24.,
+        sdf: &sdf,
+    };
+    r.provide_local_glyphs("font", &[glyph('あ')]);
+    let first = r.render().unwrap();
+    assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    let before = r.take_feature_index().unwrap();
+    let labels = hits(&before, 64);
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0]["geometry"], json!({"type":"Point","coordinates":[X,Y]}));
+    #[cfg(feature = "gpu-prototype")]
+    {
+        r.gpu_frame().unwrap();
+        assert_eq!(hits(&r.take_feature_index().unwrap(), 64), labels);
+    }
+    // A short pan while fades are active must not leave the old anchor on screen.
+    let _ = r.render_frame_ms(0, Some(0.), 300.).unwrap();
+    let panned = ProjectedView { bbox: [X - 0.024, Y - 0.064, X + 0.104, Y + 0.064], ..view(1., 0.) };
+    r.set_projected_view(&panned).unwrap();
+    let (during, _) = r.render_frame_ms(0, Some(16.), 300.).unwrap();
+    let index = r.take_feature_index().unwrap();
+    assert_eq!(hits(&index, 24), labels);
+    assert!(hits(&index, 64).is_empty());
+    assert!(during == r.render().unwrap());
+    r.set_projected_view(&v).unwrap();
+    r.edit_batch("s", rev, &json!([point(1, X + 0.04, "い")]), &json!([2])).unwrap();
+    assert!(r.needs().is_empty());
+    assert_eq!(r.local_glyph_needs(), [("font".into(), vec!['い' as u32])]);
+    r.provide_local_glyphs("font", &[glyph('い')]);
+    assert!(first != r.render().unwrap());
+    assert!(hits(&r.take_feature_index().unwrap(), 64).is_empty());
+    assert_eq!(hits(&before, 64), labels);
 }

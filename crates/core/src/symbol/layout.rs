@@ -451,6 +451,7 @@ impl ZoomLayout<'_> {
         SymbolBucket {
             id: SymbolBucket::next_id(),
             glyph_layer: None,
+            screen_points: false,
             tile,
             features: Vec::new(),
             instances: Vec::new(),
@@ -499,11 +500,43 @@ impl<'a> BucketBuilder<'a> {
     }
 
     pub(crate) fn build(&mut self, tf: &TileFeatures, prepared: Option<Vec<SymbolFeature>>) -> SymbolBucket {
-        let builder = self.builder;
-        let tile = tf.tile;
         let labels = prepared.unwrap_or_else(|| self.prepare_labels(tf));
+        self.build_at(tf.tile, Some(tf), labels)
+    }
+
+    pub(crate) fn batch(
+        &mut self,
+        batch: &crate::batch::Batch,
+        tile: RenderTile,
+        place: crate::batch::Placement,
+        prepared: Option<Vec<SymbolFeature>>,
+    ) -> SymbolBucket {
+        let builder = self.builder;
+        let mut labels = prepared.unwrap_or_else(|| glyphs::batch_labels(builder.layer, builder.ctx, batch, &tile));
+        let t = builder.ctx.transform;
+        labels.retain_mut(|label| {
+            let points: Vec<_> = batch
+                .rows
+                .get(label.f.index)
+                .points()
+                .iter()
+                .map(|&p| place.screen(p).map(|x| x / t.pixel_ratio))
+                .filter(|p| p.iter().all(|x| x.is_finite()))
+                .collect();
+            if points.is_empty() {
+                return false;
+            }
+            label.geometry.push(points);
+            true
+        });
+        self.build_at(tile, None, labels)
+    }
+
+    fn build_at(&mut self, tile: RenderTile, tf: Option<&TileFeatures>, labels: Vec<SymbolFeature>) -> SymbolBucket {
+        let builder = self.builder;
         let layout = self.at_zoom(&tile);
         let mut bucket = layout.bucket(tile);
+        bucket.screen_points = tf.is_none();
         let res = &layout.resolved;
         if labels.is_empty() {
             return bucket;
@@ -581,12 +614,12 @@ impl Builder<'_> {
     fn populate(
         &self,
         bucket: &mut SymbolBucket,
-        tf: &TileFeatures,
+        tf: Option<&TileFeatures>,
         res: &Resolved,
         icons: &IconInput,
         mut features: Vec<SymbolFeature>,
     ) -> Vec<SymbolFeature> {
-        let tile = tf.tile;
+        let tile = bucket.tile;
         let point = res.placement == "point";
         let sort_prop = res.sort_by_key.then(|| self.layer.layout(crate::expression::style::Layout::SymbolSortKey));
         use crate::expression::style::Layout;
@@ -602,19 +635,19 @@ impl Builder<'_> {
         } else {
             None
         };
-        let scale = EXTENT / tf.layer.extent as f64;
+        let scale = tf.map_or(1., |tf| EXTENT / tf.layer.extent as f64);
         let int_scale = scale.trunc() == scale;
         let mut scratch_pts = Vec::new();
         let mut scratch_offsets = Vec::new();
         let all_outside: fn(&[[f64; 2]]) -> bool = |pts| pts.iter().all(|p| is_outside(*p));
         features.retain_mut(|label| {
             let f = &mut label.f;
-            let raw_geom = &tf.layer.features[f.index].geometry;
+            let raw_geom = tf.map(|tf| &tf.layer.features[f.index].geometry);
             let is_inline_point =
-                point && f.ty == GeomType::Point && matches!(raw_geom, crate::mvt::Geometry::Point(_));
+                point && f.ty == GeomType::Point && matches!(raw_geom, Some(crate::mvt::Geometry::Point(_)));
             if is_inline_point
                 && !self.tiled
-                && let crate::mvt::Geometry::Point(p) = raw_geom
+                && let Some(crate::mvt::Geometry::Point(p)) = raw_geom
             {
                 let q = [p[0] as f64 * scale, p[1] as f64 * scale];
                 let pt = if int_scale { q } else { q.map(f64::round) };
@@ -639,7 +672,7 @@ impl Builder<'_> {
             if !has_text && icon.is_none() {
                 return false;
             }
-            if !is_inline_point {
+            if !is_inline_point && let Some(raw_geom) = raw_geom {
                 let reject = (point && !self.tiled && f.ty == GeomType::Point).then_some(all_outside);
                 let Some(paths) = raw_geom.scaled_paths_unless(scale, &mut scratch_pts, &mut scratch_offsets, reject)
                 else {
@@ -690,7 +723,7 @@ impl Builder<'_> {
     fn layout_feature<'a, 'g>(
         &'g self,
         bucket: &mut SymbolBucket,
-        tf: &TileFeatures,
+        tf: Option<&TileFeatures>,
         feature: &'a SymbolFeature,
         fi: usize,
         res: &Resolved,
@@ -703,7 +736,7 @@ impl Builder<'_> {
     ) {
         let tile = bucket.tile;
         let f = &feature.f;
-        let inline_pt = Self::inline_point(tf, feature, res);
+        let inline_pt = tf.and_then(|tf| Self::inline_point(tf, feature, res));
         let cells_off = cfg_select! {
             feature = "scene-capture" => self.ctx.cells.is_none(),
             _ => true,
@@ -1010,7 +1043,7 @@ impl Builder<'_> {
             }
         }
         bucket.instances.push(SymbolInstance {
-            anchor: [int16(anchor.x), int16(anchor.y)],
+            anchor: if bucket.screen_points { [anchor.x, anchor.y] } else { [int16(anchor.x), int16(anchor.y)] },
             text: text_idx,
             vertical_text: None,
             icon: None,
@@ -1276,7 +1309,7 @@ impl Builder<'_> {
     fn add_at_points(&self, bucket: &mut SymbolBucket, feature: &SymbolFeature, inline_pt: Option<P>, c: &AddSymbol) {
         let mut add = |[x, y]: P| {
             let anchor = Anchor { x, y, segment: None };
-            if self.keeps_anchor(&anchor) {
+            if bucket.screen_points || self.keeps_anchor(&anchor) {
                 self.add_symbol(bucket, feature, anchor, 0..0, c);
             }
         };
@@ -1496,7 +1529,7 @@ impl Builder<'_> {
             }
         }
         bucket.instances.push(SymbolInstance {
-            anchor: [int16(anchor.x), int16(anchor.y)],
+            anchor: if bucket.screen_points { [anchor.x, anchor.y] } else { [int16(anchor.x), int16(anchor.y)] },
             text: text_idx,
             vertical_text,
             icon: icon_index,

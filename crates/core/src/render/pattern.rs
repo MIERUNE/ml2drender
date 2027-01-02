@@ -32,6 +32,15 @@ pub struct TilePattern {
     /// projected tiles. Not scaled by the view's zoom: that differs between neighboring tiles of a
     /// projected map (it follows the Mercator scale at each tile's center), and so would the pattern.
     screen: Option<(crate::reproject::PixelGrid, f64)>,
+    /// See `on_ground`.
+    ground: Option<Ground>,
+}
+
+/// Where a tile of a tilted flat map shows on the screen.
+struct Ground {
+    plane: crate::query::Plane,
+    /// The tile position in the middle of the view, and the steps from there to the right and down without the tilt.
+    tile: [[f64; 2]; 3],
 }
 
 impl TilePattern {
@@ -49,7 +58,32 @@ impl TilePattern {
         let ((ux, lx), (uy, ly)) = (split(px), split(py));
         let screen =
             ctx.transform.warp().filter(|w| !w.is_globe()).map(|w| (w.pixel_grid(), ctx.transform.pixel_ratio));
-        TilePattern { tile_ratio: size_at_nearest / EXTENT, pixel_upper: [ux, uy], pixel_lower: [lx, ly], screen }
+        TilePattern {
+            tile_ratio: size_at_nearest / EXTENT,
+            pixel_upper: [ux, uy],
+            pixel_lower: [lx, ly],
+            screen,
+            ground: None,
+        }
+    }
+
+    /// On a tilted flat map, take the position of a vertex from where it is drawn. A vertex behind the camera is drawn
+    /// at another place than its own. `offset` is that of the layer in the world.
+    pub(super) fn on_ground(mut self, ctx: &Ctx, tile: &RenderTile, offset: [f64; 2]) -> Self {
+        let t = ctx.transform;
+        self.ground =
+            t.warp().and_then(|warp| Some((warp.plane()?, warp.globe_center()?))).map(|(plane, [lng, lat])| {
+                let (corner, side) = (ctx.tile_to_world(tile)([0.; 2]), ctx.tile_px(tile));
+                let center = [crate::tile::mercator_x(lng), crate::tile::mercator_y(lat)].map(|v| v * t.world_size);
+                // Where steps of 32 pixels to the east and to the south lead without the tilt.
+                let at = |x: f64, y: f64| plane.untilted(t.world_to_screen([center[0] + x, center[1] + y]));
+                let (east, south) = (at(32., 0.), at(0., 32.));
+                let scale = 32. * EXTENT / side / (east[0] * south[1] - east[1] * south[0]);
+                let middle = [0, 1].map(|i| (center[i] - corner[i] - offset[i]) * EXTENT / side);
+                let (right, down) = ([south[1] * scale, -east[1] * scale], [-south[0] * scale, east[0] * scale]);
+                Ground { plane, tile: [middle, right, down] }
+            });
+        self
     }
 
     /// The integer part of the position of the tile's corner, as the shader reads it.
@@ -78,7 +112,13 @@ impl TilePattern {
 
     /// The pattern position of a vertex at tile position `pos`, drawn at output pixel `screen`.
     pub fn pos(&self, size: [f32; 2], pos: [f64; 2], screen: [f64; 2]) -> [f32; 2] {
-        self.screen_pos(size, screen).unwrap_or_else(|| self.pattern_pos(size, pos))
+        self.screen_pos(size, screen).unwrap_or_else(|| {
+            let pos = self.ground.as_ref().map_or(pos, |Ground { plane, tile: [mid, right, down] }| {
+                let [x, y] = plane.untilted(screen);
+                [0, 1].map(|i| mid[i] + x * right[i] + y * down[i])
+            });
+            self.pattern_pos(size, pos)
+        })
     }
 
     /// Projected patterns need only the screen pixel, so callers can skip inverse projection.
@@ -831,7 +871,7 @@ mod tests {
                 for t in [&mut actual, &mut expected] {
                     t.cull = true;
                     t.layer = 1;
-                    t.occ = vec![0; w * h];
+                    t.occ = vec![0; w * h].into();
                     t.occ[3 * w + 5] = 2;
                     t.occ[5 * w + 12] = 2;
                     t.occ[7 * w + 9] = 2;

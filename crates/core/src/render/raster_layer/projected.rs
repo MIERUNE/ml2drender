@@ -35,7 +35,11 @@ pub(crate) fn draw_direct_tiled<'a>(
     let mut prev: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut next: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
-    warp.fill_inner_world_row(m, &mut curr);
+    let rows = dst.inner_rows(m, inner_h);
+    if rows.start > 0 {
+        warp.fill_inner_world_row(m + rows.start - 1, &mut prev);
+    }
+    warp.fill_inner_world_row(m + rows.start, &mut curr);
     // Resolve the parent on a cursor miss, including transitions to a tile with no fade.
     let mut cursor = TileCursor::<(&'a Texture, Option<&ParentFade>)>::new();
     let load = |id: TileId, tex: &'a Texture| (tex, fades.get(&id));
@@ -45,7 +49,7 @@ pub(crate) fn draw_direct_tiled<'a>(
     let direct_store = all_opaque && params.opacity == 1.0 && !dst.cull;
     #[cfg(simd)]
     let bias = crate::render::v128::f32x4_splat(crate::render::v128::hoist(0.5_f32.next_down()));
-    for row in 0..inner_h {
+    for row in rows.clone() {
         let y = m + row;
         let has_next = row + 1 < inner_h;
         if has_next {
@@ -217,7 +221,8 @@ pub(crate) fn draw_direct_image(
     #[cfg(simd)]
     let (shade4, k) = (simd::Shade::new(params, neutral), crate::render::x4::K::new());
     const LANES: usize = if cfg!(simd) { 4 } else { 1 };
-    image_sample_batches::<LANES>(warp, corners, warp_params, tex, |i, samples| {
+    let rows = dst.clip[1]..dst.clip[3];
+    image_sample_batches::<LANES>(warp, rows, corners, warp_params, tex, |i, samples| {
         let samples =
             samples.map(|s| s.map(|(u, v, lambda)| (tex.level_index(params.mag, Filter::Linear, lambda), u, v)));
         #[cfg(simd)]
@@ -252,7 +257,7 @@ pub(super) fn image_samples(
     tex: &Texture,
     mut sample: impl FnMut(usize, f32, f32, f32),
 ) -> bool {
-    image_sample_batches::<1>(warp, corners, warp_params, tex, |i, [hit]| {
+    image_sample_batches::<1>(warp, 0..warp.size[1], corners, warp_params, tex, |i, [hit]| {
         if let Some((u, v, lambda)) = hit {
             sample(i, u, v, lambda);
         }
@@ -263,6 +268,7 @@ pub(super) fn image_samples(
 /// Pad partial batches with missing samples so they never cross a row boundary.
 fn image_sample_batches<const LANES: usize>(
     warp: &crate::reproject::Warp,
+    rows: std::ops::Range<usize>,
     corners: [P; 4],
     warp_params: [f64; 3],
     tex: &Texture,
@@ -401,7 +407,12 @@ fn image_sample_batches<const LANES: usize>(
     let mut prev: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut curr: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
     let mut next: Vec<[f64; 2]> = Vec::with_capacity(inner_w);
-    warp.fill_inner_world_row(m, &mut curr);
+    let first = rows.start.max(m) - m;
+    let rows = first..(rows.end.min(m + inner_h).max(m) - m).max(first);
+    if rows.start > 0 {
+        warp.fill_inner_world_row(m + rows.start - 1, &mut prev);
+    }
+    warp.fill_inner_world_row(m + rows.start, &mut curr);
     let diff = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
         let mut dx = b[0] - a[0];
         if dx > 0.5 {
@@ -415,7 +426,7 @@ fn image_sample_batches<const LANES: usize>(
         if a[0] * a[0] + a[1] * a[1] <= b[0] * b[0] + b[1] * b[1] { a } else { b }
     };
     let mut drawn = false;
-    for row in 0..inner_h {
+    for row in rows.clone() {
         let y = m + row;
         let has_next = row + 1 < inner_h;
         if has_next {

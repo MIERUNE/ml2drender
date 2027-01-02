@@ -94,6 +94,8 @@ test('middle insertion, reorder and dense changes require a full replacement', (
   const base = FeatureSet.from(points(20));
   assert.equal(diffFeatures(base.insert(point(100), 1), base).kind, 'replace');
   assert.equal(diffFeatures(base.remove(0).insert(point(0)), base).kind, 'replace');
+  // All remaining rows share their original offsets, but a new ID cannot precede them.
+  assert.equal(diffFeatures(base.remove(0).insert(point(100), 1), base).kind, 'replace');
   let dense = base;
   for (let i = 0; i < 9; ++i) dense = dense.update(point(i, i + 1));
   assert.equal(diffFeatures(dense, base).kind, 'replace');
@@ -137,7 +139,7 @@ test('replay edits across randomly skipped snapshots against an ordinary array',
   for (let i = 0; i < 1200; ++i) {
     const j = rand(rows.length);
     const id = rows[j].id;
-    switch (rand(5)) {
+    switch (rand(6)) {
       case 0:
         set = set.remove(id);
         rows = rows.toSpliced(j, 1);
@@ -150,6 +152,14 @@ test('replay edits across randomly skipped snapshots against an ordinary array',
         set = set.insert(point(i + 1000));
         rows = [...rows, point(i + 1000)];
         break;
+      case 3: {
+        const k = (j + 1) % rows.length;
+        const update = point(rows[k].id, i);
+        const addition = point(i + 1000);
+        set = set.patch({ upsert: [addition, update], remove: [id] });
+        rows = [...rows.with(k, update).toSpliced(j, 1), addition];
+        break;
+      }
       default:
         set = set.update(point(id, i));
         rows = rows.with(j, point(id, i));
@@ -457,6 +467,96 @@ test('large indexed and ordinary collections use bounded transfers', () => {
   submit(set.data, true);
   submit(set.update(point(5, 5)).data, false);
   submit({ type: 'FeatureCollection', features: points(16384) }, true);
+});
+
+test('one patch keeps existing positions and shares unchanged rows across worker snapshots', () => {
+  const base = FeatureSet.from(points(1000));
+  const next = base.patch({
+    upsert: [point(1005), point(991, 9), point(3, 8), point('07')],
+    remove: new Set(['8', 990]),
+  });
+  const expected = base.remove(8).remove(990).insert(point(1005)).update(point(991, 9)).update(point(3, 8)).insert(point('07'));
+  assert.deepEqual(list(next), list(expected));
+  assert.equal(next.size, 1000);
+  assert.equal(next.get(8), undefined);
+  assert.equal(next.get(4), base.get(4));
+  assert.equal(next.get(445), base.get(445));
+  assert.equal(base.get(991).geometry.coordinates[0], 0);
+  const delta = diffFeatures(next, base);
+  assert.equal(delta.kind, 'patch');
+  assert.deepEqual(ids(delta.upsert), [3, 991, 1005, '07']);
+  assert.deepEqual(replay(list(base), delta), list(next));
+  const wire = transferFeatures(next, base);
+  assert.equal(wire.kind, 'patch');
+  assert.equal(wire.edits.flatMap(e => e.rows.added).length, 4);
+  const before = receive(base);
+  const after = receive(next, base, before);
+  assert.deepEqual(list(after), list(next));
+  assert.deepEqual(plain(diffFeatures(after, before)), plain(delta));
+  assert.deepEqual(list(receive(base, next, after)), list(base));
+  assert.equal(next.insert(point(undefined)).get(1006).id, 1006);
+});
+
+test('patch handles empty blocks, changing the last block and large append streams', () => {
+  const base = FeatureSet.from(points(385));
+  const trimmed = base.patch({ remove: Array.from({ length: 193 }, (_, i) => 192 + i) });
+  const one = base.remove(191);
+  const small = one.patch({ remove: Array.from({ length: 193 }, (_, i) => 192 + i), upsert: [point(500)] });
+  assert.equal(small.get(500).id, 500);
+  assert.equal(one.size, 384);
+  assert.deepEqual(ids(list(one)), ids(points(385)).filter(id => id !== 191));
+  assert.deepEqual(ids(list(small)), [...ids(points(191)), 500]);
+  assert.equal(trimmed.get(191).id, 191);
+  assert.equal(base.size, 385);
+  assert.deepEqual(ids(list(base)), points(385).map(p => p.id));
+  const empty = base.patch({ remove: ids(list(base)) });
+  assert.equal(empty.size, 0);
+  const grown = empty.patch({ upsert: points(1300).values() });
+  assert.deepEqual(list(grown), points(1300));
+  assert.equal(grown.get('1299').id, 1299);
+  assert.equal(grown.remove(192).get(193).id, 193);
+  assert.deepEqual(list(receive(grown, empty, receive(empty))), list(grown));
+});
+
+test('patch validates the whole input before reserving IDs and snapshots streamed rows', () => {
+  const base = FeatureSet.from([point(7)]);
+  assert.equal(base.patch({}), base);
+  assert.equal(base.patch({ upsert: [point(7)] }), base);
+  assert.throws(() => base.patch({ upsert: [point(99), point('99')] }), /Duplicate/);
+  assert.throws(() => base.patch({ remove: ['7', 7] }), /Duplicate/);
+  assert.throws(() => base.patch({ remove: '7' }), /collection/);
+  assert.throws(() => base.patch({ upsert: [point(7)], remove: ['7'] }), /Duplicate/);
+  assert.throws(() => base.patch({ upsert: [point(99)], remove: [2] }), /Unknown/);
+  assert.throws(() => base.patch({ upsert: [point(undefined)] }), /Invalid/);
+  function* broken() { yield point(Number.MAX_SAFE_INTEGER); throw new Error('stop'); }
+  assert.throws(() => base.patch({ upsert: broken() }), /stop/);
+  assert.equal(base.insert(point(undefined)).get(8).id, 8);
+  const row = point(7, 1);
+  function* stream() {
+    yield row;
+    row.id = 9;
+    row.geometry.coordinates[0] = 2;
+    yield row;
+  }
+  const next = base.patch({ upsert: stream() });
+  row.geometry.coordinates[0] = 3;
+  assert.deepEqual(next.get(7).geometry.coordinates, [1, 0]);
+  assert.deepEqual(next.get(9).geometry.coordinates, [2, 0]);
+  assert(Object.isFrozen(next.get(9).geometry.coordinates));
+});
+
+test('patch derives stable keys once and rejects attempts to rename an existing feature', () => {
+  const site = (code, x) => ({ ...point(undefined, x), properties: { code, line: 'A' } });
+  const base = FeatureSet.from([site(7, 0)], { key: ['line', 'code'] });
+  const id = base.idOf({ line: 'A', code: 7 });
+  let reads = 0;
+  const changed = { ...site(7, 1), properties: { line: 'A', get code() { return ++reads === 1 ? '7' : 9; } } };
+  const next = base.patch({ upsert: [changed, site('07', 2)] });
+  assert.equal(reads, 1);
+  assert.equal(next.get(id).geometry.coordinates[0], 1);
+  assert.equal(next.size, 2);
+  assert.throws(() => base.patch({ upsert: [{ ...site(1, 2), id }] }), /key/);
+  assert.throws(() => base.patch({ upsert: [site(7, 1), site('7', 2)] }), /Duplicate/);
 });
 
 test('projected sources keep revisioned edits across worker transfer, pans and undo', async () => {

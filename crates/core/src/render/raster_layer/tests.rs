@@ -43,7 +43,7 @@ fn aligned_copy_rejects_subpixel_and_transformed_quads() {
     ] {
         assert!(!copy_aligned(&mut dst, q, &level));
     }
-    assert_eq!(dst.px, [[0; 4]; 16]);
+    assert_eq!(dst.px.data, [[0; 4]; 16]);
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn projected_raster_selects_child_and_parent_mips_along_the_tilt() {
     // All three probes are inside one tile. Its parent has half the
     // resolution on the ground, including where both use linear filtering.
     let view = ProjectedView::fit(&ml2d_projection::test_crs::geographic(), [40., 19., 60., 39.], 128, 1., 0);
-    let (warp, _) = Warp::for_camera(&view, None, 55.).unwrap();
+    let (warp, _) = Warp::for_camera(&view, None, 55., [0.; 4]).unwrap();
     let texture = || std::sync::Arc::new(Texture::from_premultiplied(512, 512, vec![[255; 4]; 512 * 512], true));
     let tile = TileId { z: 1, x: 1, y: 0 };
     let child = texture();
