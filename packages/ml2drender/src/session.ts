@@ -130,6 +130,12 @@ export interface PresentedMap {
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
   unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
+  /** CSS pixels to units of the submitted `crs`, without a detour through degrees. Returns null if the
+   * frame was drawn without an explicit CRS. The CRS may have no longitude and latitude there.
+   * At bearing 0, x points to the right and y up, whatever axis order the CRS defines. */
+  toCrs(point: readonly [x: number, y: number]): [x: number, y: number] | null;
+  /** Units of the submitted `crs` to CSS pixels. Returns null if the frame was drawn without an explicit CRS. */
+  fromCrs(xy: readonly [x: number, y: number]): [x: number, y: number] | null;
   /** Query circles, fills, lines and placed symbols at a point, in a box, or across the viewport.
    * Symbol hits use the current placement's padded collision boxes, including line label circles.
    * Line hits include dash gaps and use round ends and joins for every line style.
@@ -488,6 +494,8 @@ function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQu
     revision, sequence, view, attributions, isLoading, renderer, ...(fallback !== undefined && { fallback }),
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
+    toCrs: ([x, y]) => camera.toCrs?.(x, y) ?? null,
+    fromCrs: ([x, y]) => camera.fromCrs?.(x, y) ?? null,
     queryRenderedFeatures: query?.query ?? disabled,
     querySourceFeatures: query?.querySource ?? disabled,
     getClusterExpansionZoom: query?.clusterExpansionZoom ?? disabled,

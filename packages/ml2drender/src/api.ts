@@ -471,6 +471,9 @@ export interface ScreenCamera {
   readonly state: CameraState;
   project(lng: number, lat: number): [x: number, y: number] | null;
   unproject(x: number, y: number): [lng: number, lat: number] | null;
+  /** CSS pixels to CRS units and back, only for an explicit CRS. */
+  toCrs?(x: number, y: number): [x: number, y: number] | null;
+  fromCrs?(x: number, y: number): [x: number, y: number] | null;
 }
 
 /** Detached from the live renderer. The session owns it until retirement. */

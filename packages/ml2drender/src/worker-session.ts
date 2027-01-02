@@ -54,6 +54,12 @@ export interface WorkerPresentedMap {
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
   unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
+  /** CSS pixels to units of the submitted `crs`, without a detour through degrees. Returns null if the
+   * frame was drawn without an explicit CRS. The CRS may have no longitude and latitude there.
+   * At bearing 0, x points to the right and y up, whatever axis order the CRS defines. */
+  toCrs(point: readonly [x: number, y: number]): [x: number, y: number] | null;
+  /** Units of the submitted `crs` to CSS pixels. Returns null if the frame was drawn without an explicit CRS. */
+  fromCrs(xy: readonly [x: number, y: number]): [x: number, y: number] | null;
   /** Query rendered features on this displayed frame inside the worker.
    * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): Promise<FeatureQueryResult>;
@@ -678,6 +684,8 @@ export function createWorkerSession(
       ...(fallback !== undefined && { fallback }),
       project: lngLat => knownCamera().project(...lngLat),
       unproject: point => knownCamera().unproject(...point),
+      toCrs: point => knownCamera().toCrs?.(...point) ?? null,
+      fromCrs: xy => knownCamera().fromCrs?.(...xy) ?? null,
       async queryRenderedFeatures(geometry, queryOptions) {
         ensureActive();
         return rpc<FeatureQueryResult>(id => send({ type: 'query', id, sequence, geometry, options: queryOptions }));

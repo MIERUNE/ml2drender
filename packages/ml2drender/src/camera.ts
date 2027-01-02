@@ -310,18 +310,22 @@ export function projectedCamera(box: CoreBox, math: Pick<ProjectionMath, 'forwar
   const sx = screenScale(width, pixelRatio), sy = screenScale(height, pixelRatio);
   const dx = (east - west) / width, dy = (north - south) / height;
   const cx = width / 2, cy = height / 2;
+  const fromCrs = (x: number, y: number) => {
+    const [u, v] = rotateScreen((x - west) / dx - cx, (north - y) / dy - cy, -bearing, sx, sy);
+    return finite([cx + u, cy + v]);
+  };
+  const toCrs = (x: number, y: number) => {
+    const [u, v] = rotateScreen(x - cx, y - cy, bearing, sx, sy);
+    return finite([west + (cx + u) * dx, north - (cy + v) * dy]);
+  };
   return {
-    state: box, coordinates: math,
+    state: box, coordinates: math, fromCrs, toCrs,
     project(lng, lat) {
       if (!Number.isFinite(lng) || !(lat >= -90 && lat <= 90)) return null;
-      const [x, y] = math.forward(projjson, lng, lat);
-      const [u, v] = rotateScreen((x - west) / dx - cx, (north - y) / dy - cy, -bearing, sx, sy);
-      return finite([cx + u, cy + v]);
+      return fromCrs(...math.forward(projjson, lng, lat));
     },
     unproject(x, y) {
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-      const [u, v] = rotateScreen(x - cx, y - cy, bearing, sx, sy);
-      const xy = finite([west + (cx + u) * dx, north - (cy + v) * dy]);
+      const xy = toCrs(x, y);
       return xy && math.inverse(projjson, ...xy);
     },
   };

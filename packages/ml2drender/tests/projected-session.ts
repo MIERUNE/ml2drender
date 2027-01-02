@@ -100,6 +100,43 @@ async function checkMinzoom(session: MapSession | WorkerMapSession, init: Init) 
   }
 }
 
+/** Plane coordinates in meters survive a way to the screen and back. */
+async function checkPlane(session: MapSession | WorkerMapSession, renderer: BaseMapRenderer) {
+  const plane = {
+    projjson: epsg(6677), // Japan Plane Rectangular CS IX
+    tileMatrixSet: { origin: [-2_000_000, 2_000_000] as [number, number], extentAtZoom0: 4_000_000 },
+  };
+  const { project } = renderer.projected(plane);
+  for (const [zoom, bearing] of [[16, 0], [19.3, -52]]) {
+    const camera: View = { center: [139.767, 35.681], zoom, width: 301, height: 200, pixelRatio: 1.5, bearing, margin: 4 };
+    assert.equal((await session.submit({ style, crs: plane, view: camera })).status, 'applied');
+    assert.ok(session.presentFrame((await session.render())!, () => {}));
+    const map = session.presented.getSnapshot()!;
+    const unit = plane.tileMatrixSet.extentAtZoom0 / 512 / 2 ** zoom;
+    for (const point of [[150.5, 100], [0, 0], [300.25, 17], [-900, 4000]] as const) {
+      const xy = map.toCrs(point)!;
+      close(map.fromCrs(xy), [...point]);
+      const expected = project(map.unproject(point)!)!;
+      assert.ok(Math.hypot(xy[0] - expected[0], xy[1] - expected[1]) < 1e-6, JSON.stringify({ xy, expected }));
+    }
+    // Easting before northing, unlike the axes of this CRS.
+    const corner: [number, number] = [-5992.873, -35361.604];
+    const at = renderer.projected(plane).unproject(corner)!;
+    assert.ok(at[0] < 139.8333 && at[1] > 35.6 && at[1] < 36, `${at}`);
+    close(map.fromCrs(corner), map.project(at)!);
+    const back = map.toCrs(map.fromCrs(corner)!)!;
+    assert.ok(Math.hypot(back[0] - corner[0], back[1] - corner[1]) < 1e-8);
+    // A pixel to the right is one unit along the turned axis.
+    const [a, b] = [map.toCrs([150, 100])!, map.toCrs([151, 100])!];
+    const turned = Math.atan2(b[1] - a[1], b[0] - a[0]) * 180 / Math.PI;
+    // A frame has whole output pixels, here 452 for 301 * 1.5, so its pixels are not exactly square.
+    assert.ok(Math.abs(Math.hypot(b[0] - a[0], b[1] - a[1]) / unit - 1) < 0.01);
+    assert.ok(Math.abs(turned + bearing) < 0.2, `${turned} ${bearing}`);
+    assert.equal(map.toCrs([NaN, 0]), null);
+    assert.equal(map.fromCrs([0, Infinity]), null);
+  }
+}
+
 /** Compare each session to the independent image API and check picking on the displayed frame. */
 export async function checkProjectedSession(
   session: MapSession | WorkerMapSession, init: Init,
@@ -118,6 +155,9 @@ export async function checkProjectedSession(
     const point = first.project(marker)!;
     close(first.unproject(point), marker);
     close(first.project(view.center), [126.5, 90.5]);
+    // This CRS is in degrees.
+    close(first.toCrs(point), marker);
+    close(first.fromCrs(marker), point);
     const x = Math.floor(point[0] * frame.width / view.width);
     const y = Math.floor(point[1] * frame.height / view.height);
     assert.equal(frame.image.data[4 * (y * frame.width + x) + 3], 255);
@@ -162,6 +202,7 @@ export async function checkProjectedSession(
     const globe = session.presented.getSnapshot()!;
     assert.equal(globe.project(back), null);
     assert.equal(globe.unproject([1e9, 1e9]), null);
+    assert.ok(globe.toCrs([1e9, 1e9]), 'the plane goes on where the Earth does not');
     const projected = globe.project(marker)!;
     close(globe.unproject(projected), marker);
     assert.deepEqual((await globe.queryRenderedFeatures(projected)).features.map(f => f.id), [17]);
@@ -182,8 +223,12 @@ export async function checkProjectedSession(
     assert.deepEqual(flat.image.data, (await renderer.renderView(view)).data);
     assert.ok(session.presentFrame(flat, () => {}));
     assert.notDeepEqual(session.presented.getSnapshot()!.project(marker), point);
+    assert.equal(session.presented.getSnapshot()!.toCrs(point), null);
+    assert.equal(session.presented.getSnapshot()!.fromCrs(marker), null);
+    close(first.toCrs(point), marker);
     close(first.project(marker), point);
 
+    await checkPlane(session, renderer);
     await checkOffsetLine(session, init);
     await checkMinzoom(session, init);
   } finally {

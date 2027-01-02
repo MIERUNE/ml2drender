@@ -10,13 +10,13 @@ What must the public API add so that an editor outside the renderer can grab and
 
 ## Where the code stands
 
-Checked at `684be683`.
+Checked at `684be683`, and the conversion to CRS units when it was added.
 
 | Need | Today | Gap |
 | --- | --- | --- |
 | Screen to longitude and latitude | `unproject` of the presented frame | None |
 | CRS units to longitude and latitude | `project` and `unproject` of `ProjectedRenderer`, one point per call | Bulk import calls into Wasm for every point |
-| Screen to CRS units | `projectedCamera` in `packages/ml2drender/src/camera.ts` computes them on the way to longitude and latitude | Not public on a presented frame |
+| Screen to CRS units | `toCrs` and `fromCrs` of the presented frame, also in a worker session | None |
 | Features under the pointer | `queryRenderedFeatures` | Returned geometry can be clipped and rounded by tiles |
 | Edits of several features with a base revision | [Batches](../measurements/untiled-batches.md) in `crates/core/src/gpu/batch.rs` | Behind `gpu-prototype` and not connected to `MapSession` |
 | Vertices and edges near a point | None | The batch keeps `f64` coordinates in its CRS and a grid of feature bounds that could supply them |
@@ -46,7 +46,7 @@ Limit the query to batches. Tiled sources hold clipped and rounded paths and can
 
 ## Order of work
 
-1. Expose conversion between the screen and CRS units on the presented frame. It is useful without the rest.
+1. Done: `toCrs` and `fromCrs` convert between the screen and CRS units on the presented frame. They return `null` if it has no explicit CRS.
 2. Accept batches in `MapSession`, with the fallback for views and layers that cannot draw them.
 3. Add the vertex query.
 4. Build the [shared vertex example](../decisions/0010-interactive-editing.md#before-adoption) under `examples/`.
