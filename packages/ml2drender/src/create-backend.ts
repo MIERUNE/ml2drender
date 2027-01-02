@@ -13,15 +13,16 @@ import { encoder, wasmLimit } from './wasm-memory.ts';
 export type FrameSettings = Partial<Pick<BackendSettings,
   'queryable' | 'reusePixelBuffer' | 'retryPolicy' | 'onArrival' | 'onInvalidate' | 'onError' | 'painter'>> & { symbolFadeDuration?: number };
 
-/** `frames` draws a changing view: a session's, or that of the demo's renderer (`internal/continuous.ts`). */
+/** `frames` draws a changing view: a session's, or that of the demo's renderer (`internal/continuous.ts`).
+ * Without it the backend draws independent images and its layers cannot be edited. */
 export async function createBackend(
   style: StyleSpecification, options: InitOptions,
-  frames: FrameSettings = {},
+  frames?: FrameSettings,
 ): Promise<WasmBackend> {
   const {
     queryable = false, reusePixelBuffer = false, retryPolicy = 'backoff', onArrival, onInvalidate, onError, symbolFadeDuration = 0,
     painter,
-  } = frames;
+  } = frames ?? {};
   const ttlMs = cacheTtl(options);
   const tiles = cacheTiles(options);
   if (onInvalidate && (!ttlMs || tiles !== 'lru')) {
@@ -100,5 +101,6 @@ export async function createBackend(
     retryPolicy,
     onArrival,
     painter,
+    fixed: !frames,
   }, wasm, input, snapshot, sourceFilters);
 }

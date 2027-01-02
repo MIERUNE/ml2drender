@@ -116,7 +116,7 @@ pub extern "C" fn ml2d_epsg_codes() -> Ml2dEpsgCodes {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ml2d_renderer_new(style: *const u8, len: usize) -> *mut Renderer {
     let style = unsafe { text(style, len) };
-    match guard(|| Renderer::new(&style, View::tile(0, 0, 0, 256))) {
+    match guard(|| Renderer::new_fixed(&style, View::tile(0, 0, 0, 256))) {
         Ok(r) => Box::into_raw(Box::new(r)),
         Err(e) => {
             set_error(e);

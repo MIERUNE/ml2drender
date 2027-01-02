@@ -36,6 +36,11 @@ impl IsolatedRenderer {
         Renderer::new(style, View::tile(0, 0, 0, 256)).map(Self)
     }
 
+    /// See [`Renderer::new_fixed`].
+    pub fn new_fixed(style: &str) -> Result<Self, Error> {
+        Renderer::new_fixed(style, View::tile(0, 0, 0, 256)).map(Self)
+    }
+
     forward! {
         set_view(view: View);
         set_projected_view(view: &ProjectedView) -> Result<(), Error>;

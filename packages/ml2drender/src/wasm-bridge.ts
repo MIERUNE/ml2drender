@@ -12,13 +12,14 @@ import { markWordStarts } from './words.ts';
 export interface WasmExports extends CacheExports, MemoryExports {
   init_memory_limit?(bytes: number): number;
   out_update?(): number;
-  style_compile(ptr: number, len: number): number;
+  /** A `fixed` style compiles faster but rejects layer edits. Older builds ignore the flag. */
+  style_compile(ptr: number, len: number, fixed?: number): number;
   validate_overlay(ptr: number, len: number): number;
   validate_style(ptr: number, len: number): number;
   style_compile_with_local_glyphs?(ptr: number, len: number, glyphs: number, size: number): number;
   renderer_set_compiled_style?(handle: number, style: number): number;
   renderer_from_style(style: number, ...view: ViewArgs): number;
-  renderer_new(stylePtr: number, styleLen: number, ...view: ViewArgs): number;
+  renderer_new(stylePtr: number, styleLen: number, ...args: [...ViewArgs, fixed?: number]): number;
   renderer_new_checked?: WasmExports['renderer_new'];
   renderer_set_view(handle: number, ...view: ViewArgs): number | void;
   renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
@@ -246,18 +247,20 @@ export function packGlyphs(glyphs: readonly LocalGlyph[]): Uint8Array {
 const STYLE_LIMIT = 4;
 export const styles = new WeakMap<WasmExports, Styles>();
 
-export function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle): number {
+export function compileHandle(w: WasmExports, style: string | Uint8Array | LocalStyle, fixed = false): number {
   const handle = isLocalStyle(style)
     ? withText(w, style.json, (ptr, len) =>
         withBytes(w, style.glyphs, (p, n) => w.style_compile_with_local_glyphs!(ptr, len, p, n)))
-    : withBytes(w, typeof style === 'string' ? encoder.encode(style) : style, (ptr, len) => w.style_compile(ptr, len));
+    : withBytes(w, typeof style === 'string' ? encoder.encode(style) : style, (ptr, len) => w.style_compile(ptr, len, +fixed));
   check(w, handle);
   return handle;
 }
 
 // Look up the handle immediately before renderer_from_style, with no await in
 // between. A MapRenderer can outlive any number of evictions.
-export function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: number, scope?: Styles): number | undefined {
+export function cachedStyle(
+  w: WasmExports, style: string | LocalStyle, layers: number, scope?: Styles, fixed = false,
+): number | undefined {
   const id = typeof style === 'string' ? style : style.key;
   let owner = scope ?? styles.get(w);
   if (!owner) {
@@ -268,8 +271,12 @@ export function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: 
   const hit = cache.get(id);
   if (hit) {
     cache.delete(id);
-    cache.set(id, hit);
-    return hit.handle;
+    // Independent images and sessions can share this cache. Only an editable style serves both.
+    if (fixed || !hit.fixed) {
+      cache.set(id, hit);
+      return hit.handle;
+    }
+    w.style_free(hit.handle);
   }
   // Estimate before compiling so the new style can reuse evicted memory.
   // Allow two bytes per UTF-16 unit for the key, four for compiled data and
@@ -284,8 +291,8 @@ export function cachedStyle(w: WasmExports, style: string | LocalStyle, layers: 
     w.style_free(old.handle);
     total -= old.bytes;
   }
-  const handle = compileHandle(w, style);
-  cache.set(id, { handle, bytes });
+  const handle = compileHandle(w, style, fixed);
+  cache.set(id, { handle, bytes, fixed });
   return handle;
 }
 
