@@ -1,5 +1,5 @@
 // CPU projected parcel edits. Run with Node after building the standard Wasm module.
-// node scripts/bench-cpu-batch.mjs path/to/ml2drender_wasm.wasm [count] [--columns | --columns-first]
+// node scripts/bench-cpu-batch.mjs path/to/ml2drender_wasm.wasm [count] [--columns | --columns-first] [--queries] [--thread-cpu]
 import {strict as assert} from 'node:assert';
 import {readFileSync} from 'node:fs';
 import {createWasmMemory} from '../packages/ml2drender/src/wasm-memory.ts';
@@ -7,6 +7,12 @@ import {createWasmMemory} from '../packages/ml2drender/src/wasm-memory.ts';
 const module = new WebAssembly.Module(readFileSync(process.argv[2]));
 const count = Number(process.argv[3] ?? 100_000);
 assert(Number.isSafeInteger(count) && count > 0);
+const threadCpu = process.argv.includes('--thread-cpu');
+const now = threadCpu ? () => {
+  const {user, system} = process.threadCpuUsage();
+  return (user + system) / 1000;
+} : () => performance.now();
+const queries = process.argv.includes('--queries');
 const crs = readFileSync(new URL('../crates/epsg/data/6677.json', import.meta.url), 'utf8');
 const side = Math.ceil(Math.sqrt(count));
 const style = {version: 8, sources: {s: {type: 'geojson', data: {type: 'FeatureCollection', features: []}}}, layers: [
@@ -68,9 +74,9 @@ function run(fresh, binary) {
     const ptr = check(w.alloc(bytes.length));
     try {
       new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
-      const start = performance.now();
+      const start = now();
       const result = check(fn(ptr, bytes.length));
-      insideMs += performance.now() - start;
+      insideMs += now() - start;
       return result;
     } finally { w.dealloc(ptr, bytes.length); }
   }
@@ -87,7 +93,7 @@ function run(fresh, binary) {
   }
   const id = Math.floor(count / 2);
   transferred = insideMs = 0;
-  const start = performance.now();
+  const start = now();
   batch({part: 'begin', crs});
   for (let i = 0; i < count; i += 1024) {
     const length = Math.min(1024, count - i);
@@ -99,18 +105,42 @@ function run(fresh, binary) {
     }
   }
   const base = batch({part: 'commit'});
-  const imported = performance.now();
-  const stats = {count, format: binary ? 'columns' : 'json', transferred, insideMs, importMs: imported - start};
+  const imported = now();
+  const stats = {count, clock: threadCpu ? 'cpu' : 'wall', format: binary ? 'columns' : 'json', transferred, insideMs, importMs: imported - start};
+  if (queries && !fresh) w.renderer_enable_feature_queries(r);
   const before = draw();
-  const drawn = performance.now();
+  const drawn = now();
   if (fresh) { w.renderer_free(r); return before; }
+  let shown, original;
+  function query(index, row) {
+    const u = (row % side + 0.5) * 512 / side;
+    const v = (Math.floor(row / side) + 0.5) * 512 / side;
+    input({bounds: [u, v, u + 0.1, v + 0.1]}, (p, n) => w.feature_index_query(index, p, n));
+    return Buffer.from(output());
+  }
+  if (queries) {
+    shown = check(w.renderer_take_feature_index(r));
+    const first = now();
+    original = query(shown, id);
+    const warm = now();
+    for (let i = 0; i < 128; i++) query(shown, Math.floor(i * count / 128));
+    stats.queryMs = (now() - warm) / 128;
+    stats.firstQueryMs = warm - first;
+    assert(JSON.parse(original.toString()).some(hit => hit.properties.edited === false));
+  }
   transferred = 0;
+  const editing = now();
   batch({base, upsert: [parcel(id, true)]});
-  const patched = performance.now();
+  const patched = now();
+  const editBytes = transferred;
   const after = draw();
-  const end = performance.now();
+  const end = now();
   assert(!after.equals(before));
-  console.log({...stats, editBytes: transferred, drawMs: drawn - imported, editMs: patched - drawn,
+  if (queries) {
+    assert(query(shown, id).equals(original), 'edit changed the displayed index');
+    w.feature_index_free(shown);
+  }
+  console.log({...stats, editBytes, drawMs: drawn - imported, editMs: patched - editing,
     redrawMs: end - patched, wasmLinearMiB: memory.buffer.byteLength / 2 ** 20});
   w.renderer_free(r);
   return {before, after};

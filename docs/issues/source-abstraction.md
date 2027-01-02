@@ -148,7 +148,7 @@ Before proposing an API, draw windows on WebGPU and in tilted views, pass elevat
 
 The [column page experiment](../measurements/columnar-batches.md) feeds ordered pages of projected lines and polygons to Wasm and Rust. It validates offsets at import, preserves IDs and distinguishes absent properties from nulls. One edit still uses the usual ID and base revision. The host must resynchronize after a stale revision. Connections, byte ranges, cancellation and scheduling stay in the host.
 
-The next measurement is the cost of keeping coordinates and attributes in columns after import, including the effect on edits and retained frames. Drawing between MVT layers in a full style also remains to be tested. Compare the GeoJSON path separately with its own tiled reference.
+The optional importer now shares coordinate buffers and an attribute dictionary within each page. A displayed frame or even one unchanged row can keep the whole page alive. Measure how page size affects memory after scattered edits. Drawing between MVT layers in a full style also remains to be tested. Compare the GeoJSON path separately with its own tiled reference.
 
 ## Acceptance criteria
 

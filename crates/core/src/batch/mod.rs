@@ -19,12 +19,54 @@ use update::feature_id;
 pub(crate) use grid::Grid;
 pub(crate) type P = [f64; 2];
 
+#[cfg(any(test, feature = "batch-columns"))]
+struct Coordinates {
+    offsets: Vec<usize>,
+    xy: Vec<P>,
+}
+
+/// JSON edits own their paths. Imported rows hold a range of paths in an
+/// immutable page, so editing one row never copies the remaining coordinates.
+enum Geometry {
+    Owned {
+        paths: Vec<Vec<P>>,
+        polygons: Vec<usize>,
+    },
+    #[cfg(any(test, feature = "batch-columns"))]
+    Page {
+        coords: Arc<Coordinates>,
+        parts: std::ops::Range<usize>,
+    },
+}
+
+impl Geometry {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned { paths, .. } => paths.len(),
+            #[cfg(any(test, feature = "batch-columns"))]
+            Self::Page { parts, .. } => parts.len(),
+        }
+    }
+
+    fn path(&self, i: usize) -> &[P] {
+        match self {
+            Self::Owned { paths, .. } => &paths[i],
+            #[cfg(any(test, feature = "batch-columns"))]
+            Self::Page { coords, parts } => {
+                let k = parts.start + i;
+                &coords.xy[coords.offsets[k]..coords.offsets[k + 1]]
+            }
+        }
+    }
+
+    fn paths(&self) -> impl ExactSizeIterator<Item = &[P]> {
+        (0..self.len()).map(|i| self.path(i))
+    }
+}
+
 pub(crate) struct Row {
     feature: BucketFeature,
-    /// A point list, lines or the rings of polygons in the CRS.
-    paths: Vec<Vec<P>>,
-    /// The first ring of each polygon.
-    polygons: Vec<usize>,
+    geometry: Geometry,
     multi: bool,
     /// Of `paths`: west, south, east, north.
     bounds: [f64; 4],
@@ -38,11 +80,11 @@ pub(crate) fn union(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 
 impl Row {
     pub(crate) fn points(&self) -> &[P] {
-        if self.feature.ty == GeomType::Point { &self.paths[0] } else { &[] }
+        if self.feature.ty == GeomType::Point { self.geometry.path(0) } else { &[] }
     }
 
     pub(crate) fn paths(&self) -> impl ExactSizeIterator<Item = &[P]> {
-        self.paths.iter().map(Vec::as_slice)
+        self.geometry.paths()
     }
 
     pub(crate) fn feature(&self) -> &BucketFeature {
@@ -69,16 +111,34 @@ impl Row {
             let feature = ex::Feature::new(ex::Properties::default());
             let feature =
                 BucketFeature { spatial: None, feature, id: None, ty: GeomType::Unknown, sort_key: 0., index: 0 };
-            Arc::new(Self { feature, paths: Vec::new(), polygons: Vec::new(), multi: false, bounds: NOWHERE })
+            Arc::new(Self {
+                feature,
+                geometry: Geometry::Owned { paths: Vec::new(), polygons: Vec::new() },
+                multi: false,
+                bounds: NOWHERE,
+            })
         }))
     }
 
     /// The rings of each area. As in a tile, a fill also closes lines, each of which is an area here.
     pub(crate) fn areas(&self) -> impl Iterator<Item = impl Iterator<Item = &[P]>> {
-        let lines = if self.polygons.is_empty() { self.paths.len() } else { 0 };
-        let ends = self.polygons.iter().skip(1).copied().chain([self.paths.len()]);
-        let polygons = self.polygons.iter().zip(ends).map(|(&start, end)| &self.paths[start..end]);
-        polygons.chain((0..lines).map(|i| &self.paths[i..=i])).map(|rings| rings.iter().map(Vec::as_slice))
+        let starts: &[usize] = match &self.geometry {
+            Geometry::Owned { polygons, .. } => polygons,
+            // A polygon page has one exterior per row, followed by its holes.
+            #[cfg(any(test, feature = "batch-columns"))]
+            Geometry::Page { .. } => {
+                if self.feature.ty == GeomType::Polygon {
+                    &[0]
+                } else {
+                    &[]
+                }
+            }
+        };
+        let len = self.geometry.len();
+        let lines = if starts.is_empty() { len } else { 0 };
+        let ends = starts.iter().skip(1).copied().chain([len]);
+        let polygons = starts.iter().zip(ends).map(|(&start, end)| start..end);
+        polygons.chain((0..lines).map(|i| i..i + 1)).map(|rings| rings.map(|i| self.geometry.path(i)))
     }
 
     fn parse(f: &J) -> Result<Self, Error> {
@@ -133,19 +193,24 @@ impl Row {
             ex::Value::Object(o) => ex::Properties::Object(o),
             _ => ex::Properties::default(),
         };
-        Self::from_parts(feature_id(&f["id"])?, properties, ty, paths, polygons, kind.starts_with("Multi"))
+        Self::from_parts(
+            feature_id(&f["id"])?,
+            properties,
+            ty,
+            Geometry::Owned { paths, polygons },
+            kind.starts_with("Multi"),
+        )
     }
 
     fn from_parts(
         id: FeatureId,
         properties: ex::Properties,
         ty: GeomType,
-        paths: Vec<Vec<P>>,
-        polygons: Vec<usize>,
+        geometry: Geometry,
         multi: bool,
     ) -> Result<Self, Error> {
-        if paths.is_empty()
-            || paths.iter().any(|p| match ty {
+        if geometry.len() == 0
+            || geometry.paths().any(|p| match ty {
                 GeomType::Point => p.is_empty(),
                 GeomType::Polygon => p.len() < 4 || p.first() != p.last(),
                 _ => p.len() < 2,
@@ -161,9 +226,9 @@ impl Row {
             GeomType::Polygon => ex::GeometryType::Polygon,
             _ => ex::GeometryType::LineString,
         });
-        let bounds = paths.iter().flatten().fold(NOWHERE, |b, p| union(b, [p[0], p[1], p[0], p[1]]));
+        let bounds = geometry.paths().flatten().fold(NOWHERE, |b, p| union(b, [p[0], p[1], p[0], p[1]]));
         let feature = BucketFeature { spatial: None, feature, id, ty, sort_key: 0., index: 0 };
-        Ok(Self { feature, paths, polygons, multi, bounds })
+        Ok(Self { feature, geometry, multi, bounds })
     }
 }
 
