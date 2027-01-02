@@ -40,7 +40,6 @@ mod frame_cache;
 mod layer_draw;
 mod layer_traits;
 use layer_draw::LayerPass;
-#[cfg(feature = "gpu-prototype")]
 mod batch;
 pub(crate) mod geojson;
 #[cfg(feature = "gpu-prototype")]
@@ -306,7 +305,6 @@ struct ProjectionTransition {
 /// retention) and optional sibling camera cache (for interleaved projected renders).
 #[derive(Default)]
 struct ProjectionState {
-    #[cfg(feature = "gpu-prototype")]
     batch_crs: std::cell::OnceCell<Option<String>>,
     active: Option<ActiveProjection>,
     /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
@@ -377,7 +375,6 @@ impl ProjectionState {
             Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
             _ => None,
         };
-        #[cfg(feature = "gpu-prototype")]
         if self.batch_crs.get().is_some()
             && !matches!(
                 (&self.active, &next),
@@ -640,7 +637,6 @@ pub struct Renderer {
     defer_hits: bool,
     #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
-    #[cfg(feature = "gpu-prototype")]
     batch_state: batch::BatchState,
     /// How far the camera tilts, in degrees.
     pitch: f64,
@@ -866,7 +862,6 @@ impl Renderer {
             feature_index: None,
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
-            #[cfg(feature = "gpu-prototype")]
             batch_state: Default::default(),
             pitch: 0.,
             roll: 0.,
@@ -972,7 +967,6 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_state.retain_sources(|id| retained_sources.contains(id));
-        #[cfg(feature = "gpu-prototype")]
         self.retain_batch_resources(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
@@ -1992,6 +1986,7 @@ impl Renderer {
     /// Like [Self::render_retaining], with shareable output for bindings.
     #[doc(hidden)]
     pub fn render_output(&mut self, oldest: u64) -> Result<FrameOutput, Error> {
+        self.validate_batches()?;
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -2085,6 +2080,7 @@ impl Renderer {
         if interrupt.is_some_and(|stop| stop()) {
             return Ok(None);
         }
+        self.validate_batches()?;
         let pending = self.frame_needs();
         let glyph_only = pending.glyph_only;
         self.preview = !pending.is_empty();

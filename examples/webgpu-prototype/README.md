@@ -106,7 +106,7 @@ The layers on the ground are painted into up to three pictures as large as the v
 
 ### Camera and elevation input
 
-Set `View.pitch` in degrees from 0 (straight down) to 60. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. The tiles are those of the ground in view, so a building beyond its far edge is missing even if its roof would show.
+Set `View.pitch` in degrees from 0 (straight down) to 85, or to 60 with terrain, elevated lines or an explicit PROJJSON. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. The tiles are those of the ground in view, so a building beyond its far edge is missing even if its roof would show.
 
 ```ts
 core.setTerrain({

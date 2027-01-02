@@ -5,14 +5,19 @@
 use super::*;
 use crate::{
     Error, HashMap,
+    image::Texture,
     render::{
         dummy_tile,
         globe::{GlobeCamera, NUMBERS},
-        gpu::{RampKey, placement},
+        gpu::{
+            RampKey,
+            picture::{Picture, Pixels},
+            placement,
+        },
     },
     sprite::StyleImage,
 };
-use std::hash::Hash;
+use std::{hash::Hash, sync::Arc};
 
 /// Corners, fixed offsets, least scale, texture rectangle, and where its pixels are.
 pub(crate) type QuadWords = [u32; 14];
@@ -25,6 +30,31 @@ pub(crate) type PaintWords = [u32; 6];
 const GLYPH: u32 = 0;
 const SDF_ICON: u32 = 1;
 const ICON: u32 = 2;
+
+/// The overlay of the CPU as a picture of the whole view. It shows where labels collide, which nobody needs to be fast.
+pub(crate) fn collision_debug(
+    ctx: &Ctx,
+    debug: &[Vec<Option<crate::symbol::placement::CollisionDebug>>],
+    (w, h): (usize, usize),
+) -> Option<Picture> {
+    debug.iter().flatten().any(Option::is_some).then(|| {
+        let mut target = Target::new(w, h);
+        draw_collision_debug(&mut target, ctx, debug);
+        let (x, y) = (w as f32, h as f32);
+        let corner = |u: f32, v: f32| [u * x, v * y, u, v, 1.];
+        let [a, b, c, d] = [corner(0., 0.), corner(1., 0.), corner(0., 1.), corner(1., 1.)];
+        Picture {
+            pixels: Pixels::Image(Arc::new(Texture::from_premultiplied(w, h, target.px.data, false)), 0),
+            nearest: true,
+            vertices: vec![a, b, c, c, b, d],
+            place: [0.; 2],
+            under: None,
+            owner: None,
+            globe: None,
+            flat: None,
+        }
+    })
+}
 
 /// The images and quads that all layers share. The executor holds a copy, which only grows.
 #[derive(Default)]
@@ -210,6 +240,8 @@ pub(crate) struct TileLabels {
     pub(crate) upright: bool,
     /// Of labels that lie on the ground of a globe, `GlobeCamera::numbers` and the turn of the flat tile.
     pub(crate) globe: Option<([f32; NUMBERS], [f64; 2])>,
+    /// Of labels on the ground that follow a rolled viewport, `ground_axes`.
+    pub(crate) axes: Option<[[f64; 2]; 2]>,
     pub(crate) gamma: f32,
     pub(crate) linear: bool,
     /// Whether each pass draws the halo and the fill.
@@ -323,8 +355,11 @@ pub(crate) fn gpu_labels(
             _ => None,
         };
         let scale = on_terrain.map_or(scale, |(_, scale)| scale);
-        let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
         let rotation = if is_text { res.text_rotation_alignment } else { res.icon_rotation_alignment };
+        // Labels along lines are never aligned to the viewport.
+        let axes = (ground.is_some() && ctx.transform.roll_deg != 0. && rotation != "map")
+            .then(|| crate::symbol::ground_axes(ctx));
+        let is_offset = layer.layout_properties().is_set(crate::expression::style::Layout::IconOffset);
         // Labels of one tile can lie between those of another. On the ground each tile has its own units, so that
         // these are draws of their own.
         let across = ground.is_none() && sorted && items.iter().any(|item| item.bucket != items[0].bucket);
@@ -359,6 +394,7 @@ pub(crate) fn gpu_labels(
                 to_screen: on_globe.map_or([scale[0], scale[1], corner[0], corner[1]], |(_, to_screen)| to_screen),
                 globe: on_globe.map(|(globe, _)| globe),
                 upright,
+                axes,
                 gamma: sdf_gamma_base(ctx, is_text, pitched),
                 linear: !mixed && first.filter == Filter::Linear,
                 passes: if mixed {
@@ -388,7 +424,11 @@ pub(crate) fn gpu_labels(
                         let (at, angle) = if ground.is_none() && on_terrain.is_none() {
                             (position.0, position.1 + item.symbol_rotation)
                         } else {
-                            let (at, angle) = on_ground(ctx, bucket, item, position, rotation == "map");
+                            let (at, angle) = if axes.is_some() {
+                                position
+                            } else {
+                                on_ground(ctx, bucket, item, position, rotation == "map")
+                            };
                             match &on_terrain {
                                 Some((flat, scale)) => {
                                     let at = flat.transform.world_to_screen(flat.tile_to_world(&bucket.tile)(at));

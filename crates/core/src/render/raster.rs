@@ -145,7 +145,7 @@ pub type Rgba = [f32; 4];
 /// two fixed-size stores from the ends. Only a replacement can safely write
 /// overlapping pixels twice. Leave long spans to the regular fill loop.
 #[inline]
-fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+pub(in crate::render) fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
     #[inline]
     fn ends<const N: usize>(pixels: &mut [[u8; 4]], px: [u8; 4]) {
         let last = pixels.len() - N;

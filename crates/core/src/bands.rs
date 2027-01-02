@@ -174,6 +174,7 @@ impl Renderer {
 
     /// What a frame changes in the renderer before it draws.
     pub(crate) fn begin_bands(&mut self, oldest: u64) -> Result<(), Error> {
+        self.validate_batches()?;
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }

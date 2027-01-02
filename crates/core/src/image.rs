@@ -148,7 +148,7 @@ cfg_select! {
 
 pub struct Texture {
     base: StoredLevel,
-    max_mip: u32,
+    pub(crate) max_mip: u32,
     opaque: bool,
     // Allocate the slots on first minification. Their addresses stay fixed while
     // a sampler holds a reference to one level and requests another.

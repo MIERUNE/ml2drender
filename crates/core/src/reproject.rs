@@ -1204,7 +1204,6 @@ impl Warp {
         self.crs_to_screen(self.world_to_crs(p))
     }
 
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn middle(&self) -> [f64; 2] {
         [f64::midpoint(self.bbox[0], self.bbox[2]), f64::midpoint(self.bbox[1], self.bbox[3])]
     }

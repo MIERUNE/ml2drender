@@ -150,7 +150,7 @@ impl Stroke {
 
     /// How far a vertex is from the centre line.
     #[inline(always)]
-    fn extrude(&self, v: &Vertex) -> P {
+    pub(super) fn extrude(&self, v: &Vertex) -> P {
         let [nx, ny] = self.shift(v);
         let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
         [nx + self.outset * ex, ny + self.outset * ey]
@@ -1201,7 +1201,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
 }
 
 #[inline]
-fn edge_alpha(round: f32, up: f32, outset: f32, inset: f32, blur: f32) -> f32 {
+pub(super) fn edge_alpha(round: f32, up: f32, outset: f32, inset: f32, blur: f32) -> f32 {
     let d = (round * round + up * up).sqrt() * outset;
     ((d - (inset - blur)).min(outset - d) / blur).clamp(0.0, 1.0)
 }
