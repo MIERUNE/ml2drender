@@ -58,7 +58,9 @@ fn crs(which: usize) -> (String, [f64; 2], f64) {
         1 => (projected("Lambert Conic Conformal (2SP)", WGS84, &conic), [200e3, 300e3], 1.),
         2 => (projected("Lambert Azimuthal Equal Area", WGS84, &europe), [0., 0.], 1.),
         3 => (geographic(), [139.7, 35.7], 1. / 111e3),
-        _ => (projected("Equal Earth", WGS84, &[]), [0., 0.], 1.),
+        4 => (projected("Equal Earth", WGS84, &[]), [0., 0.], 1.),
+        // Around the north pole.
+        _ => (projected("Lambert Azimuthal Equal Area", WGS84, &[("Latitude of natural origin", 90.)]), [0., 0.], 1.),
     }
 }
 
@@ -92,13 +94,26 @@ fn compare(which: usize, from: [f64; 2], unit: f64, bearing: f64, deeper: u32) -
     .ok()?;
     let transform = r.transform.reprojected(Rc::clone(r.active_warp().unwrap()));
     let ctx = r.ctx_for(&transform);
+    let warp = transform.warp().unwrap();
+    // Around a pole, the list of tiles has no end.
+    if !warp.shows_plain_tiles() {
+        return None;
+    }
     let z = r.transform.covering_zoom(512., false);
     let tile = |(x, y, wrap): (i32, i32, i32)| {
         let canonical = TileId { z: z as u8, x: x as u32, y: y as u32 };
         RenderTile { overscaled_z: z as u8, wrap, canonical }
     };
     let cover = r.transform.covering_tiles(z).into_iter().filter(|t| (0..1 << z).contains(&t.1));
-    let mut tiles: Vec<RenderTile> = cover.map(tile).collect();
+    // With the copies across the antimeridian, as in a frame.
+    let n = f64::from(1 << z);
+    let copies = |t: RenderTile| {
+        let x = (f64::from(t.wrap) * n + f64::from(t.canonical.x)) / n;
+        let shifts = warp.branch_shifts(x, x + 1. / n).chain([0]);
+        shifts.map(move |k| RenderTile { wrap: t.wrap + k, ..t })
+    };
+    let tiles: std::collections::BTreeSet<RenderTile> = cover.map(tile).flat_map(copies).collect();
+    let mut tiles: Vec<RenderTile> = tiles.into_iter().collect();
     for (k, t) in tiles.clone().iter().enumerate() {
         let TileId { z, x, y } = t.canonical;
         let parts = (0..4).filter(|part| deeper.rotate_right(k as u32 * 4) >> part & 1 == 1);
@@ -132,7 +147,7 @@ fn views() -> impl Strategy<Value = (usize, [f64; 2], f64, f64, u32)> {
     let from = [-3.0..3.0f64, -3.0..3.0];
     let bearing = prop_oneof![Just(0.), -180.0..180.0];
     let deeper = prop_oneof![Just(0), any::<u32>()];
-    (0..5usize, from, (-1.0..5.0f64).prop_map(|e| 10f64.powf(e)), bearing, deeper)
+    (0..6usize, from, (-1.0..5.0f64).prop_map(|e| 10f64.powf(e)), bearing, deeper)
 }
 
 proptest! {
@@ -151,6 +166,29 @@ proptest! {
 fn views_reach_both_answers() {
     let found = |unit: f64| (0..5).filter(|&which| compare(which, [0.3, -0.2], unit, 20., 0x1234).is_some()).count();
     assert_eq!([found(0.3), found(30.), found(3e3)], [5; 3]);
+    // Beside the latitudes around the pole.
+    assert!(compare(5, [3., 2.], 3e3, 20., 0x1234).is_some());
     // The picture goes beyond the latitudes of Mercator, or beyond the map.
     assert!(found(1e5) < 3, "{}", found(1e5));
+}
+
+#[test]
+fn the_surroundings_of_a_pole_have_an_owner() {
+    // The pole is inside the picture, where the last latitudes of Mercator leave a gap between the outlines.
+    for (which, from, unit) in [(1, [0., 2.311972854142088], 17788.40348206961), (5, [0.3, 0.1], 6e4)] {
+        assert!(compare(which, from, unit, 0., 0).is_none());
+    }
+}
+
+#[test]
+fn copies_of_a_tile_do_not_share_an_outline() {
+    // The antimeridian runs up the middle of the picture.
+    assert!(compare(5, [0., 2.014255787981364], 4860.1781002094995, 0., 0).is_none());
+}
+
+#[test]
+fn outlines_of_bent_tiles_stay_in_them() {
+    // A quarter of the equator is an edge of a tile, and its middle does not see all of it.
+    let found = compare(5, [0., -2.6455738416763133], 18347.122847031915, -40.16295422684278, 0);
+    assert!(found.is_none_or(|found| found.far == 0), "a fan is outside its tile");
 }

@@ -273,7 +273,8 @@ impl Warp {
     /// Whether every pixel of the output is in the tile that its place on a level, untilted map has.
     #[cfg(feature = "gpu-prototype")]
     pub(crate) fn shows_plain_tiles(&self) -> bool {
-        let inside = |p: &[f64; 2]| (0. ..=1.).contains(&p[1]);
+        // A place past the latitudes of Mercator has exactly the last one here.
+        let inside = |p: &[f64; 2]| 0. < p[1] && p[1] < 1.;
         self.all_valid
             && !self.globe
             && self.perspective.is_none()

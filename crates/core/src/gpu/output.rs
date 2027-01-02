@@ -60,11 +60,17 @@ const FLAT: f64 = 1. / 16.;
 const MAX_PIECES: usize = 64;
 
 /// The same ownership as `owners`, from the outlines of the tiles instead of a number for every pixel. `None` where
-/// outlines do not tell it: outside the projection, past the latitudes of Mercator, and on a tilted plane or terrain.
+/// outlines do not tell it: outside the projection, past the latitudes of Mercator, along the antimeridian, and on a
+/// tilted plane or terrain.
 ///
 /// Every edge has the same number of pieces, so that neighbors share the points of their common edge.
 pub(super) fn outlines(ctx: &crate::render::Ctx, tiles: &[RenderTile]) -> Option<Cover> {
     if tiles.is_empty() || !ctx.transform.warp()?.shows_plain_tiles() {
+        return None;
+    }
+    // Two copies of a tile along the antimeridian can have the same place, and an outline cannot tell which one shows.
+    let mut places = std::collections::HashSet::new();
+    if !tiles.iter().all(|tile| places.insert(tile.canonical)) {
         return None;
     }
     let mut pieces = 1;
@@ -80,6 +86,29 @@ pub(super) fn outlines(ctx: &crate::render::Ctx, tiles: &[RenderTile]) -> Option
         if pieces > MAX_PIECES {
             return None;
         }
+    }
+    // Around a pole, pixels past the last latitude belong to the tiles there. That can fit between the nodes of a warp.
+    let [w, h] = ctx.transform.pixel_size().map(|n| n as f64);
+    let ends = |tile: &RenderTile| {
+        let (y, last) = (tile.canonical.y, (1 << tile.canonical.z) - 1);
+        [(y == 0, 0), (y == last, 2)].into_iter().filter_map(|(there, edge)| there.then_some(edge))
+    };
+    let told = |tile: &RenderTile| {
+        let points = edge_points(ctx, tile, pieces);
+        let pairs: Vec<_> = (0..points.len()).map(|i| [points[i], points[(i + 1) % points.len()]]).collect();
+        let shows = |[a, b]: [[f64; 2]; 2]| {
+            let meets = |k: usize, size: f64| a[k].max(b[k]) > -1. && a[k].min(b[k]) < size + 1.;
+            meets(0, w) && meets(1, h)
+        };
+        let shows_end =
+            ends(tile).any(|edge| pairs[edge * pieces..(edge + 1) * pieces].iter().any(|&pair| shows(pair)));
+        // A fan stays in a tile if the middle sees all its edges. That of a wide, curved tile may not.
+        let [x, y] = place(ctx, tile, [EXTENT / 2.; 2]);
+        let turn = |[a, b]: &[[f64; 2]; 2]| (a[0] - x) * (b[1] - y) - (a[1] - y) * (b[0] - x);
+        !shows_end && (pairs.iter().all(|pair| turn(pair) > 0.) || pairs.iter().all(|pair| turn(pair) < 0.))
+    };
+    if !tiles.iter().all(told) {
+        return None;
     }
     let mut order: Vec<usize> = (0..tiles.len()).collect();
     // One of a higher zoom owns the pixels that it shares with its parents.
