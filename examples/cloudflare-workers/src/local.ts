@@ -52,14 +52,22 @@ function observe(renderer: MapRenderer) {
   return w.memory;
 }
 
+let active = 0;
 export default {
-  fetch(request: Request, env: { MOCK_PORT: string; ENABLE_BENCH_CONTROLS: string }) {
+  async fetch(request: Request, env: { MOCK_PORT: string; ENABLE_BENCH_CONTROLS: string }) {
     if (!/^\d+$/.test(env.MOCK_PORT)) return new Response('Mock port required', { status: 503 });
     if (request.headers.has('X-Test-Timeout')) {
       request = new Request(request, { signal: AbortSignal.timeout(300) });
     }
-    return serve(request, env.ENABLE_BENCH_CONTROLS === '1', {
-      origin: 'http://127.0.0.1:' + env.MOCK_PORT, observe, current,
-    });
+    const atStart = ++active;
+    try {
+      const response = await serve(request, env.ENABLE_BENCH_CONTROLS === '1', {
+        origin: 'http://127.0.0.1:' + env.MOCK_PORT, observe, current,
+      });
+      response.headers.set('X-Active-At-Start', String(atStart));
+      return response;
+    } finally {
+      active--;
+    }
   },
 };
