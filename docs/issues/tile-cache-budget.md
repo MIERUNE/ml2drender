@@ -6,7 +6,7 @@ status: draft
 
 # Tile cache memory during pans and edits
 
-Keep the 48 MiB tile budget for now. One slow request no longer keeps the tiles of every later draw. What remains is how many draws a host should run at once, since each one in progress still protects its own tiles.
+Keep the 48 MiB tile budget for now. One slow request no longer keeps the tiles of every later draw. Each draw in progress still protects its own tiles, so the host limits how many run at once. [Dense Tokyo tiles](../measurements/concurrent-draws.md) needed up to about 1 MiB each, and a limit of 32 kept Wasm memory below 40 MiB.
 
 ## What the accounting fix covers
 
