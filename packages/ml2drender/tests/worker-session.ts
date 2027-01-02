@@ -1007,4 +1007,30 @@ for (const immutable of [false, true]) {
   }
 }
 
+// A picture from a GPU reaches the page without being read back, which would wait for the GPU and copy every pixel.
+{
+  const { port1, port2 } = new MessageChannel();
+  const session = createMapSession({ wasm });
+  // Node has no ImageBitmap. A port can also be transferred and closed.
+  const bitmap = new MessageChannel().port1 as unknown as ImageBitmap;
+  const stop = serveWorkerSession(port2, { ...session, async render(nowMs, hints) {
+    const { revision, sequence, view, width, height, attributions, isLoading, needsRedraw } = (await session.render(nowMs, hints))!;
+    return { revision, sequence, view, width, height, attributions, isLoading, needsRedraw, renderer: 'webgpu', bitmap,
+      get image(): never { throw new Error('the picture was read back'); }, readImage: () => Promise.reject(new Error('the picture was read back')) };
+  } });
+  const worker = createWorkerSession(port1);
+  try {
+    await worker.submit({ style: dotStyle(0), view });
+    const frame = (await worker.render())!;
+    assert.equal(frame.renderer, 'webgpu');
+    assert.ok(frame.bitmap);
+    assert.equal(frame.needsRedraw, false);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 console.log('ok: worker-session');

@@ -34,7 +34,9 @@ async function measure(renderer: 'cpu' | 'webgpu', scene: string, count: number,
   let longest = 0;
   const observer = new PerformanceObserver(list => { for (const e of list.getEntries()) longest = Math.max(longest, e.duration); });
   observer.observe({ type: 'longtask' });
-  const run = async (change: (i: number) => void) => {
+  const pixel = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true })!;
+  /** `complete` also waits until the GPU has drawn the frame, by reading a pixel of it. */
+  const run = async (change: (i: number) => void, complete = false) => {
     const times: number[] = [];
     for (let i = 0; i < repeats; i++) {
       const before = presented.getSnapshot()!.sequence;
@@ -44,20 +46,38 @@ async function measure(renderer: 'cpu' | 'webgpu', scene: string, count: number,
         setTimeout(reject, 5000, new Error(`No frame after change ${i} `+ errors));
         const stop = presented.subscribe(now => { if (now && now.sequence > before) queueMicrotask(() => { stop(); resolve(); }); });
       });
+      if (complete) {
+        pixel.drawImage(canvas, 0, 0, 1, 1, 0, 0, 1, 1);
+        pixel.getImageData(0, 0, 1, 1);
+      }
       times.push(performance.now() - start);
       await new Promise(requestAnimationFrame);
     }
     return { median: at(times, 0.5), p95: at(times, 0.95) };
   };
   const [lng, lat] = camera.center;
-  const pan = await run(i => map.update({ center: [lng + (i + 1) * 2e-5, lat] }));
+  const panTo = (i: number) => map.update({ center: [lng + (i + 1) * 2e-5, lat] });
+  const pan = await run(panTo), panComplete = await run(panTo, true);
   const zoom = await run(i => map.update({ center: [lng, lat], zoom: camera.zoom + (i % 40 + 1) * 0.02 }));
   map.update({ zoom: camera.zoom });
   await wait(300);
-  const edit = scene === 'parcels' ? await run(i => map.update({ style: edited(300 + i % 50) })) : undefined;
+  const editTo = (i: number) => map.update({ style: edited(300 + i % 50) });
+  const edit = scene === 'parcels' ? await run(editTo) : undefined;
+  const editComplete = scene === 'parcels' ? await run(editTo, true) : undefined;
+  // One change for each display refresh, as during a drag.
+  let frames = 0;
+  const stop = presented.subscribe(() => { frames++; });
+  const from = performance.now();
+  for (let i = 0; performance.now() - from < 2000; i++) {
+    if (scene === 'parcels') editTo(i);
+    else panTo(i % 200);
+    await new Promise(requestAnimationFrame);
+  }
+  const perSecond = Math.round(frames / (performance.now() - from) * 1000);
+  stop();
   const { renderer: drawn, fallback } = presented.getSnapshot()!;
   observer.disconnect();
-  const result = { renderer: drawn, fallback, size: [canvas.width, canvas.height], first: Math.round(first), loaded: Math.round(loaded), pan, zoom, edit, longest: Math.round(longest), errors };
+  const result = { renderer: drawn, fallback, size: [canvas.width, canvas.height], first: Math.round(first), loaded: Math.round(loaded), pan, panComplete, zoom, edit, editComplete, perSecond, longest: Math.round(longest), errors };
   return { result, dispose: () => map.dispose() };
 }
 let last: { dispose(): void } | undefined;

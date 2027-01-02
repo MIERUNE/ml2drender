@@ -6,36 +6,48 @@ status: stable
 
 # Browser maps on CPU and WebGPU
 
-`createBrowserMap` with `renderer: 'webgpu'` prepares frames in the same worker as the CPU renderer, draws them on an offscreen canvas and transfers an `ImageBitmap` to the page. This compares both renderers of one build, based on `45823e88`, through the public API.
+`createBrowserMap` with `renderer: 'webgpu'` prepares frames in the same worker as the CPU renderer, draws them on an offscreen canvas and transfers an `ImageBitmap` to the page. This compares both renderers of one build, based on `125439c0` without the readback described below, through the public API.
 
 ## Time from an update to its frame
 
-Milliseconds from `map.update()` until the page has issued the drawing of the new frame, as medians of 40 changes, with the 95th percentile in parentheses. Two runs of each renderer alternate (CPU, WebGPU, WebGPU, CPU), and a range shows both. The canvas has 2880 × 1800 pixels. Measured on an Apple silicon Mac in Chrome with feature queries on.
+Milliseconds from `map.update()` until the page has issued the drawing of the new frame, as medians of 40 changes. Two runs of each renderer alternate (CPU, WebGPU, WebGPU, CPU), and a range shows both. "Complete" also waits until a pixel of the canvas can be read, so it includes the work of the GPU. The canvas has 2880 × 1800 pixels. Measured on an Apple silicon Mac in Chrome with feature queries on.
 
-| Scene | Change | CPU | WebGPU |
-| --- | --- | ---: | ---: |
-| OpenFreeMap Liberty, Tokyo, z14 | Pan | 57.2–64.7 (72) | 19.1–22.4 (28) |
-| | Zoom by 0.02 | 32.5–36.0 (60) | 18.0–19.8 (27) |
-| 50,000 parcels with edges | Pan | 71.3–71.7 (73) | 13.9–14.0 (18) |
-| | Zoom by 0.02 | 41.9–42.2 (70) | 13.6–13.9 (22) |
-| | Move a corner | 30.8–31.8 (40) | 14.4–14.5 (26) |
-| 2,000 parcels with edges | Pan | 15.4–15.6 (18) | 10.3–10.7 (13) |
-| | Zoom by 0.02 | 12.6–13.2 (16) | 10.1–10.6 (12) |
-| | Move a corner | 7.3–7.6 (10) | 10.9–11.7 (12) |
+| Scene | Change | CPU | WebGPU | CPU, complete | WebGPU, complete |
+| --- | --- | ---: | ---: | ---: | ---: |
+| OpenFreeMap Liberty, Tokyo, z14 | Pan | 64.7–65.1 | 4.4–4.5 | 68.9–69.8 | 14.6–15.7 |
+| | Zoom by 0.02 | 37.4–38.4 | 4.2–4.5 | | |
+| 50,000 parcels with edges | Pan | 79.3–87.5 | 0.8–0.9 | 84.0–91.7 | 8.0–8.5 |
+| | Zoom by 0.02 | 48.4–51.3 | 0.8–0.9 | | |
+| | Move a corner | 35.2–37.0 | 2.2 | 41.3–41.9 | 9.3–9.4 |
+| 2,000 parcels with edges | Pan | 16.2–17.1 | 0.8–0.9 | 21.8–22.3 | 6.4–9.5 |
+| | Zoom by 0.02 | 14.8–15.1 | 0.7–0.8 | | |
+| | Move a corner | 8.9–9.2 | 1.1–1.3 | 12.1–14.4 | 7.0–7.2 |
 
-WebGPU times exclude what the GPU still does after the page has issued the drawing. They include waiting for the animation frame that starts a draw.
+With one change for each display refresh, as during a drag, this many frames showed per second on a 60 Hz display. Parcels were edited, and Liberty was panned.
 
-A small edit of a small map is slower with WebGPU. The CPU repaints only the changed rectangle, while WebGPU draws the whole view and hands over a picture.
+| Scene | CPU | WebGPU |
+| --- | ---: | ---: |
+| OpenFreeMap Liberty | 15–16 | 61 |
+| 50,000 parcels | 26–27 | 61 |
+| 2,000 parcels | 60–61 | 60–61 |
+
+Some edits of 50,000 parcels take longer: the 95th percentile is 18.5–19.0 ms with WebGPU, where the median is 2.2 ms. The cause is not known yet.
+
+## Reading pictures back
+
+Up to `125439c0`, the worker read every WebGPU picture back from the GPU before sending it. It only needed to know whether the frame was still fading, but asked the `image` of the frame, which waits for the GPU and copies all pixels. The [full record of that version](https://github.com/MIERUNE/ml2drender/blob/125439c0/docs/measurements/browser-map-webgpu.md) has 10.9–11.7 ms for an edit of 2,000 parcels, slower than the CPU, and 13.9–14.0 ms for a pan of 50,000.
+
+The wait also kept the worker from running ahead of the GPU. Without it, the GPU does not fall behind: when 50,000 parcels were edited and panned for 2.5 seconds as fast as frames showed, or about 200 times per second, the time from submitting a frame to its completion stayed at 14–15 ms.
 
 ## First frame and memory
 
-The first frame came 74–107 ms later with WebGPU, from a local server. That excludes the download of the larger module, which has 2.37 MB instead of 1.88 MB after gzip.
+The first frame came 71–236 ms later with WebGPU, from a local server. That excludes the download of the larger module, which has 2.37 MB instead of 1.88 MB after gzip.
 
 | Scene | Chrome's page process, CPU | WebGPU | GPU process, CPU | WebGPU |
 | --- | ---: | ---: | ---: | ---: |
-| OpenFreeMap Liberty | 594–605 MiB | 698–767 MiB | 159 MiB | 224–227 MiB |
-| 50,000 parcels | 711–712 MiB | 1,055–1,196 MiB | 124 MiB | 190 MiB |
-| 2,000 parcels | 501–522 MiB | 620–621 MiB | 144–164 MiB | 179 MiB |
+| OpenFreeMap Liberty | 661–667 MiB | 730–772 MiB | 195–197 MiB | 230–241 MiB |
+| 50,000 parcels | 789–918 MiB | 773–774 MiB | 167–184 MiB | 211 MiB |
+| 2,000 parcels | 480–494 MiB | 346 MiB | 187–208 MiB | 156–157 MiB |
 
 These are resident sizes of whole processes after the changes, including garbage not yet collected. They can miss memory that the driver holds.
 
