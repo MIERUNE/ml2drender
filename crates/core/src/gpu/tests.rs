@@ -49,7 +49,7 @@ fn interleaved_surface_uploads_keep_their_frame_and_vertex_offsets() {
     // Images share the payload but have their own entries in the header.
     assert_eq!(out.len(), 36);
     let tex = crate::image::Texture::from_premultiplied(1, 1, vec![9_u32.to_le_bytes()], false);
-    out.run(Run::Pixels(Pixels::Image(Rc::new(tex), 0).upload()));
+    out.run(Run::Pixels(Pixels::Image(Arc::new(tex), 0).upload()));
     out.surface(3, &rows, 1..3);
     out.words(4, "index", 0, &[10]);
     assert_eq!(out.payload.len(), 8);
@@ -97,7 +97,7 @@ fn frame_keeps_only_the_uploaded_mip_slopes_and_elevations() {
     send_sync::<GpuFrame>();
 
     let img = Image { w: 8, h: 8, data: [128, 7, 15, 255].repeat(64) };
-    let tex = Rc::new(Texture::new(&img, true));
+    let tex = Arc::new(Texture::new(&img, true));
     let dem = Dem::new(&img, "mapbox", [0.; 4]).unwrap();
     let tile = Rc::new(DemTile::new(Rc::new(SharedDem::new(dem)), vec![]));
     let pointers = [
@@ -973,7 +973,7 @@ fn the_color_and_the_width_of_a_line_change_apart() {
     };
     let before = [0, 1].map(|k| plan(&scene, k).unwrap());
     scene.set_paint("line-width", by_key(5));
-    assert!(std::rc::Rc::ptr_eq(&before[0], &plan(&scene, 0).unwrap()));
+    assert!(std::sync::Arc::ptr_eq(&before[0], &plan(&scene, 0).unwrap()));
     assert!(plan(&scene, 1).is_none());
     // The first line keeps its width.
     assert_written(&mut scene, [("shade1", 399 * 16)]);

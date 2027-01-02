@@ -494,7 +494,7 @@ pub(super) fn prepare_labels(
         .flatten()
     };
     let mut text_scan = if style.has_text && dynamic().next().is_some() {
-        let plan = layer.text_field_plan.get_or_init(|| Rc::new(layer.property_plan(dynamic())));
+        let plan = layer.text_field_plan.get_or_init(|| std::sync::Arc::new(layer.property_plan(dynamic())));
         let scan = plan.scan(&env);
         Some(scan)
     } else {

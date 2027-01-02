@@ -609,14 +609,14 @@ impl Renderer {
                         // A DEM tile that fails to decode also lets a parent show through.
                         let raster = src.kind.is_raster();
                         let decoded = match (src.kind, bytes) {
-                            (_, Some([])) if raster => Some(TileData::Raster(Rc::new(image::Texture::new(
+                            (_, Some([])) if raster => Some(TileData::Raster(Arc::new(image::Texture::new(
                                 &image::Image { w: 1, h: 1, data: vec![0; 4] },
                                 true,
                             )))),
                             (SourceKind::Raster, Some(b)) => pixels
                                 .map(|p| image::Texture::from_decoded(p, true))
                                 .or_else(|| image::Texture::decode_tile(b))
-                                .map(|t| TileData::Raster(Rc::new(t))),
+                                .map(|t| TileData::Raster(Arc::new(t))),
                             (SourceKind::RasterDem, Some(b)) => {
                                 let factors = src.dem_factors();
                                 pixels
@@ -672,7 +672,7 @@ impl Renderer {
                     if next.is_none() {
                         fail("image", "it is not a valid or supported image");
                     }
-                    *texture = Some(next.map(Rc::new));
+                    *texture = Some(next.map(Arc::new));
                 }
                 _ => {}
             }

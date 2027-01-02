@@ -634,7 +634,8 @@ pub struct Renderer {
     glyph_preview: bool,
     #[cfg(test)]
     probe: frame_bench::Probe,
-    style: Rc<style::Style>,
+    style: Arc<style::Style>,
+    atmosphere_rays: std::cell::RefCell<render::atmosphere::RayCache>,
     transform: Transform,
     sources: HashMap<String, Source>,
     sprites: sprite::Sprites,
@@ -806,13 +807,14 @@ impl Renderer {
         Self::build(compiled.style.clone(), compiled.sources.clone(), view)
     }
 
-    fn build(style: Rc<style::Style>, definitions: HashMap<String, CompiledSource>, view: View) -> Self {
+    fn build(style: Arc<style::Style>, definitions: HashMap<String, CompiledSource>, view: View) -> Self {
         let sprites = sprite::Sprites::new(&style.sprites, view.pixel_ratio);
         let glyphs = delivery::GlyphDelivery::from_style(&style);
         let sources = definitions.into_iter().map(|(id, def)| (id, Source::from_compiled(def))).collect();
         let bucket_inputs = render::bucket_inputs(&style.layers);
         let mut r = Self {
             style,
+            atmosphere_rays: Default::default(),
             transform: Transform::new([0.0; 2], 0.0, 0.0, 1.0, 1.0, 1.0),
             sources,
             sprites,
@@ -1002,6 +1004,7 @@ impl Renderer {
         #[cfg(feature = "gpu-prototype")]
         self.gpu.invalidate_extrusion_styles();
         self.style = compiled.style.clone();
+        *self.atmosphere_rays.get_mut() = Default::default();
         self.style_revision = 0;
         self.bucket_inputs = render::bucket_inputs(&self.style.layers);
         match self.projection.active() {
