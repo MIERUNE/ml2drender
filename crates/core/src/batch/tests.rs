@@ -104,6 +104,8 @@ fn cpu_batches_reject_unsupported_layers_and_views() {
     let v = view(1., 0.);
     for layer in [
         json!({"id":"a","type":"heatmap","source":"s"}),
+        json!({"id":"a","type":"symbol","source":"s","layout":{"symbol-placement":"line","icon-image":"marker"}}),
+        json!({"id":"a","type":"circle","source":"s","layout":{"circle-sort-key":3}}),
         json!({"id":"a","type":"line","source":"s","paint":{"line-dasharray":[2,2]}}),
         json!({"id":"a","type":"fill","source":"s","layout":{"fill-sort-key":3}}),
     ] {
@@ -195,6 +197,11 @@ fn point_and_multipoint_do_not_connect_or_fill() {
             "coordinates":[[X-0.04,Y],[X+0.04,Y],[X,Y+0.04]]}},
         {"type":"Feature","id":8,"properties":{"color":"red","width":5},"geometry":{"type":"Point","coordinates":[X-0.04,Y]}}
     ]);
+    for (kind, coords) in [("Point", json!([X])), ("MultiPoint", json!([])), ("MultiPoint", json!([[X, Y], [0]]))] {
+        let mut bad = points.clone();
+        bad[0]["geometry"] = json!({"type":kind,"coordinates":coords});
+        assert!(r.set_batch("s", &v.projjson, &bad).is_err());
+    }
     let rev = r.set_batch("s", &v.projjson, &points).unwrap();
     let pixels = r.render().unwrap();
     let before = r.take_feature_index().unwrap();
@@ -254,6 +261,16 @@ fn point_labels_request_glyphs_collide_and_keep_the_displayed_row() {
         r.gpu_frame().unwrap();
         assert_eq!(hits(&r.take_feature_index().unwrap(), 64), labels);
     }
+    // A short pan while fades are active must not leave the old anchor on screen.
+    let _ = r.render_frame_ms(0, Some(0.), 300.).unwrap();
+    let panned = ProjectedView { bbox: [X - 0.024, Y - 0.064, X + 0.104, Y + 0.064], ..view(1., 0.) };
+    r.set_projected_view(&panned).unwrap();
+    let (during, _) = r.render_frame_ms(0, Some(16.), 300.).unwrap();
+    let index = r.take_feature_index().unwrap();
+    assert_eq!(hits(&index, 24), labels);
+    assert!(hits(&index, 64).is_empty());
+    assert!(during == r.render().unwrap());
+    r.set_projected_view(&v).unwrap();
     r.edit_batch("s", rev, &json!([point(1, X + 0.04, "い")]), &json!([2])).unwrap();
     assert!(r.needs().is_empty());
     assert_eq!(r.local_glyph_needs(), [("font".into(), vec!['い' as u32])]);

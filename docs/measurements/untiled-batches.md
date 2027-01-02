@@ -22,7 +22,7 @@ The replay streams squares in EPSG:6677 in pages of 1,024, draws a 512 × 512 vi
 
 Both paths support solid fills, lines, circles and point symbols. They reject patterns, dashes, gradients, translated layers, fill, line and circle sort keys, rounded fill corners and line offsets with picking.
 
-Circles and point symbols use explicit `Point` or `MultiPoint` anchors. Layout runs on projected coordinates in CSS pixels. Batch and tiled labels share glyph requests and collision placement. A hit returns the original coordinates of the entire feature. Line placement and automatic polygon anchors are outside this path. Glyph collection scans the batch and placement runs at each view, so the polygon transfer figures below do not describe label costs.
+Circles and point symbols use explicit `Point` or `MultiPoint` anchors. Layout runs on projected coordinates in CSS pixels. Batch and tiled labels share glyph requests and collision placement. A hit returns the original coordinates of the entire feature. Batch symbols move immediately on edits and camera changes. They skip tile label fades to keep old screen anchors out of the new view. Line placement and automatic polygon anchors are outside this path. Glyph collection scans the batch and placement runs at each view, so the polygon transfer figures below do not describe label costs.
 
 The CPU reports unsupported visible layers as render errors. The GPU frame lists skipped layers. The browser comparison checks pixel differences and ordered hits across camera changes and edits.
 
