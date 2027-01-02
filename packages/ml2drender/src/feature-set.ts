@@ -128,8 +128,8 @@ function diffChunk(previous: IndexedFeature[], next: IndexedFeature[]): Pick<Chu
 }
 
 // Keep the wire format and renderer edits out of the public class.
-/** Also collects the earlier version of each replaced feature in `previous`. */
-export let diffFeatures: (next: FeatureSet, before: FeatureSet, previous?: Map<IndexedFeature, IndexedFeature>) => Change;
+/** Also collects the earlier version of each replaced feature in `replaced`. */
+export let diffFeatures: (next: FeatureSet, before: FeatureSet, replaced?: Map<IndexedFeature, IndexedFeature>) => Change;
 type BatchSink = (batches: Iterable<unknown[]>) => void;
 export let transferFeatures: (next: FeatureSet, before?: FeatureSet, send?: BatchSink) => FeatureTransfer;
 export let receiveFeatures: (wire: FeatureTransfer, before?: FeatureSet) => Collection;
@@ -143,7 +143,7 @@ export let receivedJson: (set: FeatureSet) => string | undefined;
  */
 export class FeatureSet {
   static {
-    diffFeatures = (next, before, previous) => next.#diff(before, previous);
+    diffFeatures = (next, before, replaced) => next.#diff(before, replaced);
     transferFeatures = (next, before, send) => next.#transfer(before, send);
     receiveFeatures = FeatureSet.#receive;
     receivedJson = set => set.#receivedJson();
@@ -426,7 +426,7 @@ export class FeatureSet {
   }
 
   // Compare two values directly. No log to drain or parent to retain.
-  #diff(before: FeatureSet, previous?: Map<IndexedFeature, IndexedFeature>): Change {
+  #diff(before: FeatureSet, replaced?: Map<IndexedFeature, IndexedFeature>): Change {
     const upsert: IndexedFeature[] = [];
     const remove: string[] = [];
     if (this === before) return { kind: 'patch', upsert, remove };
@@ -470,7 +470,7 @@ export class FeatureSet {
           old.delete(id);
           if (!sameValue(row, prior.row)) {
             upsert.push(row);
-            previous?.set(row, prior.row);
+            replaced?.set(row, prior.row);
           }
         }
         if (upsert.length > limit) return { kind: 'replace' };
