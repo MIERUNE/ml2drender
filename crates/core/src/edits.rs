@@ -714,7 +714,7 @@ impl Renderer {
         // The hits would stay correct, but this releases the tiles, which are then patched without a copy.
         self.settle_hits();
         let source = self.sources.get_mut(id).unwrap();
-        let (dirty, patched, all_dirty) = source.apply_geojson_update(update, super::MAX_DIRTY_CHANGES);
+        let (dirty, patched, all_dirty) = source.apply_geojson_update(update);
         if self.has_labels_from(|source| source == id) {
             self.glyphs.clear_requests();
         }
@@ -1383,11 +1383,17 @@ mod tests {
             for (tile, buckets) in cache.iter() {
                 for bucket in buckets.borrow().values().filter_map(|b| b.downcast_ref::<SymbolBucket>()) {
                     let flags = [bucket.has_cursive_text, bucket.icons_in_text, bucket.icons_need_linear];
+                    // Features without labels can stay.
+                    let mut shown: Vec<usize> = bucket.instances.iter().map(|i| i.feature).collect();
+                    shown.dedup();
+                    let demands: Vec<u8> = shown.iter().map(|&f| bucket.demands[f]).collect();
+                    let rank = |feature: usize| shown.binary_search(&feature).unwrap();
+                    assert!([&bucket.text, &bucket.icon].iter().all(|list| list.is_sorted_by_key(|s| s.feature)));
                     let instances: Vec<_> =
-                        bucket.instances.iter().map(|i| (i.anchor, i.feature, i.text, i.icon)).collect();
+                        bucket.instances.iter().map(|i| (i.anchor, rank(i.feature), i.text, i.icon)).collect();
                     out.push(format!(
-                        "{tile:?} {flags:?} {} {:?} {:?} {instances:?}",
-                        bucket.sdf_icons, bucket.demands, bucket.sort_key_ranges
+                        "{tile:?} {flags:?} {} {demands:?} {:?} {instances:?}",
+                        bucket.sdf_icons, bucket.sort_key_ranges
                     ));
                 }
             }
@@ -1440,8 +1446,16 @@ mod tests {
                         *["mark", "fine", "", "missing"].get(random(24)).unwrap_or(&["dot", "dot", "mark"][id % 3]);
                     let key = *[9, 0, 1, 2, 3].get(random(40)).unwrap_or(&(id % 4));
                     let new = feature(id, names[random(8)], icon, key, geometry);
-                    r.update_geojson("s", std::slice::from_ref(&new), &[]).unwrap();
-                    features[id] = new;
+                    let at = features.iter().position(|f| f["id"] == id).unwrap();
+                    // One that is put back comes last.
+                    let gone = if random(5) == 0 { vec![json!(id)] } else { Vec::new() };
+                    r.update_geojson("s", std::slice::from_ref(&new), &gone).unwrap();
+                    if gone.is_empty() {
+                        features[at] = new;
+                    } else {
+                        features.remove(at);
+                        features.push(new);
+                    }
                 }
                 supply(&mut r);
                 crate::cache_profile::WORK.take();

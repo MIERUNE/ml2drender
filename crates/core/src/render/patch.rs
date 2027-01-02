@@ -1,7 +1,7 @@
 //! What edits of single features leave behind in a bucket that keeps the others.
 
 /// More edited features than this rebuild the bucket.
-const MAX_STALE: usize = 256;
+const MAX_STALE: usize = 1024;
 /// Replaced data that may stay in a bucket whatever its size, in elements.
 pub(super) const MIN_UNUSED: usize = 4096;
 
@@ -31,8 +31,9 @@ impl Edits {
             return false;
         }
         let mut stale = self.stale.borrow_mut();
+        let known = stale.len();
         for &feature in features {
-            if !stale.contains(&feature) {
+            if !stale[..known].contains(&feature) {
                 stale.push(feature);
             }
         }
@@ -47,8 +48,11 @@ impl Edits {
         std::cell::Ref::map(self.stale.borrow(), Vec::as_slice)
     }
 
+    /// In the order of the source layer, so that added features come last.
     pub(crate) fn take_stale(&self) -> Vec<usize> {
-        self.stale.take()
+        let mut stale = self.stale.take();
+        stale.sort_unstable();
+        stale
     }
 
     /// Whether what is left unused among `len` elements takes up too much.

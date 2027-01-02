@@ -692,7 +692,6 @@ impl Source {
     pub(crate) fn apply_geojson_update(
         &mut self,
         update: geojson::Update,
-        max_dirty_changes: usize,
     ) -> (geojson::Dirty, Vec<(TileId, usize)>, bool) {
         let Data::GeoJson { index, .. } = &mut self.data else { unreachable!() };
         let index = Arc::make_mut(index);
@@ -700,9 +699,7 @@ impl Source {
         let mut patched: Vec<(TileId, usize)> = Vec::new();
         // The edited features of each patched tile, as a range of `patched`.
         let mut patched_tiles = HashMap::default();
-        let patchable = !dirty.had_removals()
-            && !dirty.changed_rows().is_empty()
-            && dirty.changed_rows().len() <= max_dirty_changes;
+        let patchable = (1..=geojson::MAX_PATCHED_ROWS).contains(&dirty.changed_rows().len());
         let mut all_dirty = !patchable;
         if let SourceStorage::GeoJson { vector, geojson_tile_rows, .. } = &mut self.storage {
             let vector_layers = vector.vector_layers.get_mut();

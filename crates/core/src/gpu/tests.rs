@@ -568,25 +568,26 @@ struct Scene {
     r: Renderer,
     gpu: Gpu,
     /// Indexes to ask later, with the hits of their own frame. `None` asks at once.
-    later: Option<Vec<(Box<FeatureIndex>, Vec<String>)>>,
+    later: Option<Vec<(Box<FeatureIndex>, Vec<Vec<J>>)>>,
     shown: usize,
 }
 
 /// The hits at a grid of points.
-fn hits(r: &mut Renderer, mut index: Box<FeatureIndex>) -> Vec<String> {
+fn hits(r: &mut Renderer, mut index: Box<FeatureIndex>) -> Vec<Vec<J>> {
     if index.awaits_hits() {
         r.settle_hits();
     }
     index.complete();
     // A box finds all buildings in it, and a point only the nearest one.
     let point = |x: usize, y: usize| {
-        [1, 0].map(|d| index.query_json(&json!({"bounds":[x, y, x + d, y + d]}).to_string()).unwrap()).concat()
+        let at = |d| index.query_json(&json!({"bounds":[x, y, x + d, y + d]}).to_string()).unwrap();
+        [1, 0].map(|d| crate::query::hits_without_index(&at(d))).concat()
     };
     (0..512).step_by(24).flat_map(|x| (0..512).step_by(24).map(move |y| (x, y))).map(|(x, y)| point(x, y)).collect()
 }
 
 #[track_caller]
-fn assert_hits(r: &mut Renderer, index: Box<FeatureIndex>, expected: &[String]) {
+fn assert_hits(r: &mut Renderer, index: Box<FeatureIndex>, expected: &[Vec<J>]) {
     for (i, (actual, expected)) in hits(r, index).iter().zip(expected).enumerate() {
         assert_eq!(actual, expected, "hits at point {i}");
     }
@@ -618,6 +619,11 @@ impl Scene {
             Some(old) => *old = feature,
             None => self.features.push(feature),
         }
+    }
+
+    fn remove(&mut self, id: usize) {
+        self.features.retain(|f| f["id"] != id);
+        self.r.update_geojson("s", &[], &[json!(id)]).unwrap();
     }
 
     /// Turn on exactly these features.
@@ -730,12 +736,61 @@ fn a_feature_that_outgrows_its_place_gets_room_for_the_next_edit() {
     }
     // A tile in too many pieces moves to a new mesh, where the feature keeps its room.
     let mut whole = 0;
-    for id in 0..70 {
+    for id in (0..140).step_by(2) {
         scene.edit(regular(id, place(id), 0.004, 5));
         whole += usize::from(scene.show() > 400 * mesh_bytes(4));
     }
     assert_eq!(whole, 1);
     assert_eq!(edit(&mut scene, 10), 14 * VERTEX + 24 * 4);
+}
+
+#[test]
+fn added_and_removed_features_leave_the_others_in_the_buffers() {
+    let mut scene = Scene::new(json!({}));
+    let all = scene.features.len();
+    for id in 1000..1010 {
+        scene.edit(regular(id, place(id - 900), 0.004, 4));
+        // Its triangles with room to grow, and the classes of all features.
+        assert!(scene.show() <= 2 * mesh_bytes(4) + (all + 10) * 4 + 64);
+        assert_eq!(scene.gpu.header["draws"][0]["pieces"].as_array().unwrap().len(), 1);
+    }
+    for id in [3, 1004, 210] {
+        scene.remove(id);
+        assert!(scene.show() <= 2 * mesh_bytes(4) + 4);
+    }
+    // Put back, they come last.
+    scene.edit(regular(210, place(210), 0.004, 4));
+    assert!(scene.show() <= 2 * mesh_bytes(4) + (all + 11) * 4 + 64);
+    // Values of their own, instead of classes.
+    scene.set_paint("fill-color", json!(["interpolate", ["linear"], ["get", "key"], 0, "#f00", 400, "#00f"]));
+    scene.show();
+    scene.edit(regular(1010, place(77), 0.004, 4));
+    assert!(scene.show() <= 2 * mesh_bytes(4) + (all + 12) * 16 + 64);
+    scene.edit(regular(1010, place(78), 0.004, 4));
+    assert!(scene.show() <= 2 * mesh_bytes(4) + 16);
+}
+
+#[test]
+fn features_that_move_together_and_then_alone_match_a_new_renderer() {
+    // More than a small delta of hits holds, and as many as a tile replaces or more.
+    for (layers, ids, counts) in [(both(), 0, [300, 300, 1, 2]), (vec![circle()], 1000, [600, 1100, 1, 600])] {
+        let mut scene = if ids == 0 { Scene::with(layers) } else { dots(circle()) };
+        for (step, count) in counts.into_iter().enumerate() {
+            let shifted = |id: usize| {
+                let [x, y] = if ids == 0 { place(id) } else { [(id % 40) as f64 * 0.002 - 0.04, 0.02] };
+                [x + 0.0005 * (step + 1) as f64, y]
+            };
+            let moved: Vec<J> = (ids..ids + count)
+                .map(|id| if ids == 0 { regular(id, shifted(id), 0.003, 4) } else { point(id, shifted(id)) })
+                .collect();
+            scene.r.update_geojson("s", &moved, &[]).unwrap();
+            for f in moved {
+                let at = scene.features.iter().position(|old| old["id"] == f["id"]).unwrap();
+                scene.features[at] = f;
+            }
+            scene.show();
+        }
+    }
 }
 
 #[test]

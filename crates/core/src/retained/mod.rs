@@ -101,7 +101,7 @@ type TileIdIndexKey = (String, Option<String>, Option<String>);
 
 /// Scope of query-layer invalidation for one edited source on a retained fixed-camera frame.
 pub(crate) enum DirtyFeatures {
-    /// Full layer index rebuild required (insert/remove/cross-tile move or more than MAX_QUERY_ROWS rows).
+    /// Full layer index rebuild required (a tile made again or more than MAX_QUERY_ROWS rows).
     All,
     /// Exact `(canonical_tile, feat_idx)` slots patched in place without shifting other indexes.
     Patched(Vec<(TileId, usize)>),
