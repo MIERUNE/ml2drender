@@ -53,7 +53,7 @@ On the CPU, drawing the whole view takes most of the first edit, and the runs at
 
 Edits that changed which features a tile has, or more than 24 rows, made the tiles they touched again. Now the tile keeps an empty slot for a removed feature and puts an added one behind the others. The fills, lines, points and labels made from it are patched, and the GPU gets only the changed parts, for up to 1,024 rows.
 
-Milliseconds until the page has issued the drawing with WebGPU, as medians of 25 edits in two runs each, on the same canvas. The runs alternate between `24b24fae` (before, after, after, before). Every parcel has an edge and a highlight fill that depends on feature state, and with labels also its ID as text. All parcels are declared again for every edit.
+Milliseconds until the page has issued the drawing with WebGPU, as medians of 25 edits in two runs each, on the same canvas. Before is the version of `8b77bf11`, and the runs alternate (before, after, after, before). Every parcel has an edge and a highlight fill that depends on feature state, and with labels also its ID as text. All parcels are declared again for every edit.
 
 | Parcels | Edit | Before | After | With labels, before | After |
 | ---: | --- | ---: | ---: | ---: | ---: |

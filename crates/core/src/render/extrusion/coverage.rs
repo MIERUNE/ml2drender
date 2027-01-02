@@ -228,14 +228,14 @@ fn mark_groups<S: fearless_simd::Simd>(simd: S, groups: &mut [[u16; 8]], bits: u
 #[cfg(any(test, not(simd)))]
 #[inline]
 pub(super) fn fringe_owners(owners: &mut [u32], heights: &[f32], masks: &[u16], shapes: &[FeatureShape], id: u32) {
-    #[cfg(simd)]
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
-        fringe_owners_simd(simd, owners, heights, masks, shapes, id));
-    #[cfg(not(simd))]
-    {
-        for ((owner, &height), &mask) in owners.iter_mut().zip(heights).zip(masks) {
-            if height < 0.0 && (mask == 0 || shapes[id as usize].height >= shapes[*owner as usize].height) {
-                *owner = id;
+    cfg_select! {
+        simd => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+            fringe_owners_simd(simd, owners, heights, masks, shapes, id)),
+        _ => {
+            for ((owner, &height), &mask) in owners.iter_mut().zip(heights).zip(masks) {
+                if height < 0.0 && (mask == 0 || shapes[id as usize].height >= shapes[*owner as usize].height) {
+                    *owner = id;
+                }
             }
         }
     }
@@ -357,10 +357,10 @@ pub(super) fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
                 let ax1 = x1.min(ao_win.x1);
                 if ax0 < ax1 {
                     let ai = ao_win.index(ax0, y);
-                    #[cfg(simd)]
-                    ao_emitter.write_run_simd(simd, ai, ax1 - ax0, ao_strength, ao_code);
-                    #[cfg(not(simd))]
-                    ao_emitter.write_run_scalar(ai, ax1 - ax0, ao_strength, ao_code);
+                    cfg_select! {
+                        simd => ao_emitter.write_run_simd(simd, ai, ax1 - ax0, ao_strength, ao_code),
+                        _ => ao_emitter.write_run_scalar(ai, ax1 - ax0, ao_strength, ao_code),
+                    }
                 }
             }
             if flat && columns.is_none() {

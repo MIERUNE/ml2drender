@@ -17,27 +17,16 @@ impl Filter {
             limit = (limit >> (1 + i32::from(sharp > 4))).clamp(1, 9 - sharp);
         }
         let hev = i32::from(self.level >= 15) + i32::from(self.level >= 40);
-        #[cfg(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        ))]
-        {
-            simd_impl::apply(self, planes, x, y, simple, limit, hev);
-        }
-        #[cfg(not(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        )))]
-        {
-            self.apply_scalar(planes, x, y, simple, limit, hev);
+        cfg_select! {
+            all(
+                feature = "simd",
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                    target_arch = "x86_64"
+                )
+            ) => simd_impl::apply(self, planes, x, y, simple, limit, hev),
+            _ => self.apply_scalar(planes, x, y, simple, limit, hev),
         }
     }
 
@@ -155,14 +144,12 @@ mod simd_impl {
 
     #[inline(always)]
     fn any_nonzero<S: Simd>(v: i16x8<S>) -> bool {
-        #[cfg(target_arch = "wasm32")]
-        {
-            core::arch::wasm32::v128_any_true(v.into())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let w = u64x2::from_bytes(v.to_bytes()).to_array();
-            (w[0] | w[1]) != 0
+        cfg_select! {
+            target_arch = "wasm32" => core::arch::wasm32::v128_any_true(v.into()),
+            _ => {
+                let w = u64x2::from_bytes(v.to_bytes()).to_array();
+                (w[0] | w[1]) != 0
+            }
         }
     }
 

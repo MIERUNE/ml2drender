@@ -3,50 +3,25 @@
 //! Host owns terminal I/O, input coalescing, resource loading, and progressive redraws via
 //! `Renderer::render_frame_ms`. Vector paths and labels come from scene capture.
 
-#[cfg(not(target_os = "wasi"))]
 mod braille;
-#[cfg(not(target_os = "wasi"))]
 mod camera;
-#[cfg(not(target_os = "wasi"))]
 mod color;
-#[cfg(not(target_os = "wasi"))]
-use color::Palette;
-#[cfg(not(target_os = "wasi"))]
 mod input;
-#[cfg(not(target_os = "wasi"))]
 mod scene_render;
-#[cfg(not(target_os = "wasi"))]
 pub(crate) mod tty;
 
-#[cfg(not(target_os = "wasi"))]
 use braille::{CellGrid, RenderMode, render_rgba_into_grid, write_diff_with_scratch, write_snapshot};
-#[cfg(not(target_os = "wasi"))]
 use camera::{Camera, Viewport};
-#[cfg(not(target_os = "wasi"))]
+use color::Palette;
 use input::{InputEvent, Key, MouseButton, MouseKind};
-#[cfg(not(target_os = "wasi"))]
 use ml2drender::{FeatureIndex, Renderer, ScreenCamera, ScreenProjection};
-#[cfg(not(target_os = "wasi"))]
 use scene_render::{SceneScratch, overlay_scene_labels_with_scratch, render_scene_vectors_with_scratch};
-#[cfg(not(target_os = "wasi"))]
 use serde_json::Value;
-#[cfg(not(target_os = "wasi"))]
 use std::io::{self, Write};
-use std::path::Path;
-#[cfg(not(target_os = "wasi"))]
-use std::path::PathBuf;
-#[cfg(not(target_os = "wasi"))]
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-#[cfg(not(target_os = "wasi"))]
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "wasi")]
-pub fn run(_root: &Path, _args: &[String]) {
-    eprintln!("term subcommand is not supported on WASI");
-    std::process::exit(2);
-}
-
-#[cfg(not(target_os = "wasi"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TermBackend {
     /// Direct vector paths (Background/Fill/Line/Circle) -> Braille + whole-cell Unicode/emoji labels.
@@ -57,7 +32,6 @@ enum TermBackend {
     Rgba,
 }
 
-#[cfg(not(target_os = "wasi"))]
 impl TermBackend {
     fn for_frame(self, scene: Option<&ml2drender::Scene>) -> Self {
         if self == Self::Vector
@@ -88,7 +62,6 @@ impl TermBackend {
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 struct Options {
     style: String,
     globe: bool,
@@ -108,7 +81,6 @@ struct Options {
     assets: Option<PathBuf>,
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn usage() -> &'static str {
     "usage: ml2drender term <style.json|url> [options]\n\
      options:\n  \
@@ -137,7 +109,6 @@ fn usage() -> &'static str {
        b / v / l / m / q              cycle glyphs, backend, labels, monochrome, quit"
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
     let mut style: Option<String> = None;
     let mut globe = false;
@@ -282,13 +253,11 @@ fn parse_args(root: &Path, args: &[String]) -> Result<Options, String> {
     })
 }
 
-#[cfg(not(target_os = "wasi"))]
 struct SymbolLayerVisibility {
     id: String,
     original: Value,
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn add_hillshade(json: &mut String) -> Result<bool, String> {
     let mut doc: Value = serde_json::from_str(json).map_err(|e| format!("invalid style JSON: {e}"))?;
     // Respect the style's source, paint, ordering and visibility even if the
@@ -325,7 +294,6 @@ fn add_hillshade(json: &mut String) -> Result<bool, String> {
     Ok(true)
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn projected_style(json: &str, globe: bool) -> Result<String, String> {
     let mut doc: Value = serde_json::from_str(json).map_err(|e| format!("invalid style JSON: {e}"))?;
     let root = doc.as_object_mut().ok_or("style must be a JSON object")?;
@@ -333,19 +301,16 @@ fn projected_style(json: &str, globe: bool) -> Result<String, String> {
     Ok(doc.to_string())
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn globe_requested(style_json: &str) -> bool {
     serde_json::from_str::<Value>(style_json)
         .ok()
         .is_some_and(|doc| matches!(doc["projection"]["type"].as_str(), Some("globe" | "vertical-perspective")))
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn is_globe(cam: Option<ScreenCamera>) -> bool {
     matches!(cam.map(|c| c.projection), Some(ScreenProjection::Globe(_)))
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn set_labels(renderer: &mut Renderer, layers: &[SymbolLayerVisibility], visible: bool) {
     for sym in layers {
         let val = if visible { sym.original.clone() } else { Value::String("none".into()) };
@@ -353,7 +318,6 @@ fn set_labels(renderer: &mut Renderer, layers: &[SymbolLayerVisibility], visible
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<SymbolLayerVisibility>), String> {
     let doc: Value = serde_json::from_str(style_json).map_err(|e| format!("invalid style JSON: {e}"))?;
     let center = doc
@@ -383,7 +347,6 @@ fn extract_style_defaults(style_json: &str) -> Result<([f64; 2], f64, f64, Vec<S
     Ok((center, zoom, bearing, symbol_layers))
 }
 
-#[cfg(not(target_os = "wasi"))]
 pub fn run(root: &Path, args: &[String]) {
     let opts = match parse_args(root, args) {
         Ok(o) => o,
@@ -434,7 +397,6 @@ pub fn run(root: &Path, args: &[String]) {
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn run_once(
     style_json: &str,
     style_dir: Option<PathBuf>,
@@ -525,7 +487,6 @@ fn run_once(
     Ok(())
 }
 
-#[cfg(not(target_os = "wasi"))]
 #[allow(clippy::too_many_arguments)]
 fn render_to_grid(
     rgba: &[u8],
@@ -594,7 +555,6 @@ fn render_to_grid(
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 struct DragState {
     button: MouseButton,
     start_col: u16,
@@ -605,14 +565,12 @@ struct DragState {
     projection: ScreenProjection,
 }
 
-#[cfg(not(target_os = "wasi"))]
 struct LastClick {
     at: Instant,
     col: u16,
     row: u16,
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn run_interactive(
     style_json: &str,
     style_dir: Option<PathBuf>,
@@ -1001,13 +959,11 @@ fn run_interactive(
     Ok(())
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn make_viewport(cols: u16, rows: u16, cell_aspect: f64) -> Viewport {
     let pane_rows = if rows >= 2 { rows - 1 } else { rows };
     Viewport::new(0, 0, cols, pane_rows, cell_aspect)
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn text_cells(vp: &Viewport) -> ml2drender::TextCells {
     let (w, h) = vp.render_size();
     ml2drender::TextCells {
@@ -1016,12 +972,10 @@ fn text_cells(vp: &Viewport) -> ml2drender::TextCells {
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn fallback_screen_camera(camera: &Camera, vp: &Viewport) -> ScreenCamera {
     ScreenCamera { view: camera.view(vp), projection: ScreenProjection::Mercator, pitch: 0., roll: 0. }
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn dispatch_needs(renderer: &mut Renderer, loader: &mut tty::ResourceLoader) {
     // Cached local/previous responses can immediately unlock the next stage (e.g. TileJSON -> tiles).
     for _ in 0..8 {
@@ -1042,7 +996,6 @@ fn dispatch_needs(renderer: &mut Renderer, loader: &mut tty::ResourceLoader) {
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn apply_drag(
     drag: &mut Option<DragState>,
     camera: &mut Camera,
@@ -1076,7 +1029,6 @@ fn apply_drag(
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 fn inspect_cell(vp: &Viewport, index: Option<&FeatureIndex>, col: u16, row: u16) -> Option<String> {
     let bounds = vp.cell_bounds_px(col, row)?;
     let index = index?;
@@ -1114,7 +1066,6 @@ fn inspect_cell(vp: &Viewport, index: Option<&FeatureIndex>, col: u16, row: u16)
     }
 }
 
-#[cfg(not(target_os = "wasi"))]
 #[allow(clippy::too_many_arguments)]
 fn format_status(
     cam: &Camera,
@@ -1162,7 +1113,6 @@ fn format_status(
     s
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn center_and_size_require_exactly_two_values() {
     let parse = |flag: &str, value: &str| parse_args(Path::new("."), &["style.json".into(), flag.into(), value.into()]);
@@ -1182,7 +1132,6 @@ fn center_and_size_require_exactly_two_values() {
     }
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn braille_is_default_for_all_palettes() {
     let parse = |flags: &[&str]| {
@@ -1196,7 +1145,6 @@ fn braille_is_default_for_all_palettes() {
     assert_eq!(parse(&["--mode", "smooth"]).mode, RenderMode::Smooth);
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn globe_start_and_projection_round_trip() {
     let parse = |flags: &[&str]| {
@@ -1223,7 +1171,6 @@ fn globe_start_and_projection_round_trip() {
     }
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn vector_fallback_tracks_visible_layers() {
     use serde_json::json;
@@ -1244,7 +1191,6 @@ fn vector_fallback_tracks_visible_layers() {
     }
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn vector_fallback_requires_drawn_pixels() {
     use serde_json::json;
@@ -1318,7 +1264,6 @@ fn vector_fallback_requires_drawn_pixels() {
     }
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn captured_text_stays_out_of_the_frame() {
     use serde_json::json;
@@ -1373,7 +1318,6 @@ fn captured_text_stays_out_of_the_frame() {
     assert_eq!(render(true, &[false, true, false, true]).0, blank);
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn mapterhorn_shades_the_base_before_vector_strokes() {
     let mut style = r##"{"version":8,"sources":{"roads":{"type":"geojson","data":{
@@ -1418,7 +1362,6 @@ fn mapterhorn_shades_the_base_before_vector_strokes() {
     }
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn style_hillshade_takes_precedence_over_mapterhorn() {
     let json = r#"{"version":8,"sources":{"dem":{"type":"raster-dem","tiles":["https://example.org/{z}/{x}/{y}.png"]}},
@@ -1432,7 +1375,6 @@ fn style_hillshade_takes_precedence_over_mapterhorn() {
     assert!(needs.iter().all(|r| r.url.starts_with("https://example.org/")));
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn high_zoom_globe_can_switch_to_mercator_before_zooming_out() {
     let base = r#"{"version":8,"sources":{},"layers":[{"id":"bg","type":"background"}]}"#;
@@ -1446,7 +1388,6 @@ fn high_zoom_globe_can_switch_to_mercator_before_zooming_out() {
     assert!(!is_globe(renderer.screen_camera()));
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 fn terrain_snapshot_excludes_later_opaque_fills() {
     let style = serde_json::json!({
@@ -1481,7 +1422,6 @@ fn terrain_snapshot_excludes_later_opaque_fills() {
     assert_eq!(&rgba[4 * mid..4 * mid + 4], &[255, 0, 0, 255]);
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
 #[test]
 #[ignore = "run in release mode with --nocapture"]
 fn term_frame_bench() {
@@ -1678,7 +1618,7 @@ fn term_frame_bench() {
     }
 }
 
-#[cfg(all(test, not(target_os = "wasi")))]
+#[cfg(test)]
 mod cell_tests {
     use super::*;
     use ml2drender::{CellText, SceneItem};
@@ -1881,7 +1821,6 @@ mod cell_tests {
         assert!(!r.needs().is_empty());
     }
 
-    #[cfg(not(target_os = "wasi"))]
     #[test]
     fn parse_args_rejects_non_finite_and_non_positive_values() {
         let root = Path::new(".");

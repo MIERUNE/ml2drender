@@ -376,6 +376,12 @@ pub(crate) struct Projected {
 }
 
 impl Projected {
+    pub(crate) fn mesh(stride: usize, project: impl FnOnce(&mut Self)) -> Mesh {
+        let mut out = Self { mesh: Mesh::default(), stride };
+        project(&mut out);
+        out.mesh
+    }
+
     pub(crate) fn start(&mut self) -> (u32, &mut Mesh) {
         let base = (self.mesh.vertices.len() / self.stride) as u32;
         (base, &mut self.mesh)
@@ -1134,12 +1140,11 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             S::STRIDE
         };
         let geometry = if projected {
-            let mut out = Projected { mesh: Mesh::default(), stride };
-            source.project(layer, ctx, tf, clip, &mut out);
-            if out.mesh.vertices.is_empty() {
+            let mesh = Projected::mesh(stride, |out| source.project(layer, ctx, tf, clip, out));
+            if mesh.vertices.is_empty() {
                 continue;
             }
-            out.mesh.contiguous(shapes.slots(), stride)
+            mesh.contiguous(shapes.slots(), stride)
         } else if measures {
             let same = known.held.filter(|_| known.changed.as_ref().is_some_and(Vec::is_empty));
             let key = same.and_then(|held| held.hashes.first().copied());

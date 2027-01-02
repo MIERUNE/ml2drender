@@ -279,10 +279,10 @@ impl Renderer {
         let inputs = symbol::placement::Inputs::new(ctx, &placement_input, self.tiled());
         let last = self.last_placement.take();
         // Reports, the overlay and character cells need more than the result.
-        #[cfg(feature = "label-reports")]
-        let plain = !self.label_reports;
-        #[cfg(not(feature = "label-reports"))]
-        let plain = true;
+        let plain = cfg_select! {
+            feature = "label-reports" => !self.label_reports,
+            _ => true,
+        };
         #[cfg(feature = "scene-capture")]
         let plain = plain && ctx.cells.is_none();
         let plain = plain && !self.collision_debug;

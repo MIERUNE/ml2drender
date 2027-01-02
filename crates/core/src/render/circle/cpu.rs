@@ -100,10 +100,10 @@ pub(crate) fn draw(
             // corners, fills the alpha==1 core with a single run (`replace_run`/`blend_run`), and
             // shades only the narrow AA fringes. Keep 4-wide SIMD for large heavily-blurred circles
             // where most of the disk is fringe.
-            #[cfg(simd)]
-            let use_strips = core_r >= 0.45 || size <= 6.0;
-            #[cfg(not(simd))]
-            let use_strips = true;
+            let use_strips = cfg_select! {
+                simd => core_r >= 0.45 || size <= 6.0,
+                _ => true,
+            };
             if use_strips {
                 let clip = target.clip;
                 let y0 = ((c[1] - size - 0.5).ceil() as i64).max(clip[1] as i64);
@@ -162,16 +162,16 @@ pub(crate) fn draw(
             let q = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
             let pos = q.map(|e| [c[0] + e[0] * size, c[1] + e[1] * size]);
             let v = q.map(|e| [e[0] as f32, e[1] as f32]);
-            #[cfg(simd)]
-            {
-                let mut shade4 = |e: &[crate::render::v128::v128; 2], k: &x4::K| circle4.shade(e, k);
-                x4::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade, &mut shade4);
-                x4::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade, &mut shade4);
-            }
-            #[cfg(not(simd))]
-            {
-                raster::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade);
-                raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
+            cfg_select! {
+                simd => {
+                    let mut shade4 = |e: &[crate::render::v128::v128; 2], k: &x4::K| circle4.shade(e, k);
+                    x4::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade, &mut shade4);
+                    x4::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade, &mut shade4);
+                }
+                _ => {
+                    raster::triangle(target, None, [pos[0], pos[1], pos[2]], [v[0], v[1], v[2]], &mut shade);
+                    raster::triangle(target, None, [pos[0], pos[2], pos[3]], [v[0], v[2], v[3]], &mut shade);
+                }
             }
         }
         if let Some(index) = &mut index {

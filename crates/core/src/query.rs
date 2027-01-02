@@ -694,13 +694,13 @@ impl FeatureIndex {
             }
             let mut emit = |src: &LayerIndex, id: usize| -> Result<(), Error> {
                 let record = &src.records[id];
-                let shows = |_i: usize| {
-                    #[cfg(feature = "gpu-prototype")]
-                    return !self.hides_marks
-                        || on_ground(layer)
-                        || !src.stands.get(_i).is_some_and(|&at| self.is_behind_building(at));
-                    #[cfg(not(feature = "gpu-prototype"))]
-                    true
+                let shows = cfg_select! {
+                    feature = "gpu-prototype" => |i: usize| {
+                        !self.hides_marks
+                            || on_ground(layer)
+                            || !src.stands.get(i).is_some_and(|&at| self.is_behind_building(at))
+                    },
+                    _ => |_: usize| true,
                 };
                 if record.shapes.clone().any(|i| src.shapes[i].intersects(src, clip, bounds) && shows(i)) {
                     emit_record(&src.info, record)?;
