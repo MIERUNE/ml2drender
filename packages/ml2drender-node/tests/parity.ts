@@ -1,4 +1,4 @@
-// @ml2drender/node and @ml2drender/wasm are one API on two backends: the same calls give the same pixels, bytes
+// @ml2d/render-node and @ml2d/render are one API on two backends: the same calls give the same pixels, bytes
 // and errors.
 // Run: node tests/parity.ts (after pnpm build:native and pnpm build:wasm)
 import assert from 'node:assert/strict';
@@ -705,4 +705,4 @@ for (const suite of simdSuites) {
   }
 }
 
-console.log(`ok: @ml2drender/node and @ml2drender/wasm agree on ${cases.length} exact calls and ${simdSuites.length} SIMD suites`);
+console.log(`ok: @ml2d/render-node and @ml2d/render agree on ${cases.length} exact calls and ${simdSuites.length} SIMD suites`);

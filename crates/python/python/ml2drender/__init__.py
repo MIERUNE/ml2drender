@@ -1,6 +1,6 @@
 """MapLibre style 2D renderer with asynchronous HTTP resource fetching.
 
-The API is that of the JavaScript packages (``@ml2drender/wasm`` and ``@ml2drender/node``), with
+The API is that of the JavaScript packages (``@ml2d/render`` and ``@ml2d/render-node``), with
 Python names; this module is a port of their ``api.ts``.
 """
 

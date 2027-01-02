@@ -1,4 +1,4 @@
-import type { Crs, View } from '@ml2drender/wasm';
+import type { Crs, View } from '@ml2d/render';
 import { MercatorCoordinate, type Map as MapLibreMap } from 'maplibre-gl';
 import type { ContinuousView } from './render-worker';
 import type { TileWorker } from './worker-client';

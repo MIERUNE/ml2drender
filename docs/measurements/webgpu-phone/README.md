@@ -70,7 +70,7 @@ In a separate replay with queries enabled, each WebGPU schedule redrew the settl
 
 ## Reproduction
 
-Use a disposable checkout of `45823e88` with the locked dependencies for `demo-browser`, `demo-webgpu-prototype`, `@ml2drender/testing` and `@ml2drender/wasm`. Copy this directory into `docs/measurements/webgpu-phone`. Supply a local [recording](../gl-js-experience.md) covering both routes in `recorded` and run from the checkout root. The [patch](replay.patch) refuses missing responses and serves the module locally. The [worker](worker.ts) uses the prototype's private frame format. Chrome must support WebGPU and the runner must be able to pause its own renderer processes.
+Use a disposable checkout of `45823e88` with the locked dependencies for `demo-browser`, `demo-webgpu-prototype`, `@ml2d/testing` and `@ml2d/render`. Copy this directory into `docs/measurements/webgpu-phone`. Supply a local [recording](../gl-js-experience.md) covering both routes in `recorded` and run from the checkout root. The [patch](replay.patch) refuses missing responses and serves the module locally. The [worker](worker.ts) uses the prototype's private frame format. Chrome must support WebGPU and the runner must be able to pause its own renderer processes.
 
 ```sh
 dir=docs/measurements/webgpu-phone

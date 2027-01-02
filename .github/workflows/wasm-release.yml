@@ -56,7 +56,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/npm" "$RUNNER_TEMP/extract" "$RUNNER_TEMP/out"
           gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name npm --dir "$RUNNER_TEMP/npm"
-          tarball=$(ls "$RUNNER_TEMP/npm"/ml2drender-wasm-*.tgz | head -n 1)
+          tarball=$(ls "$RUNNER_TEMP/npm"/ml2d-render-[0-9]*.tgz | head -n 1)
           test -f "$tarball"
           tar -xzf "$tarball" -C "$RUNNER_TEMP/extract" package/wasm/ml2drender_wasm.wasm
           cp "$RUNNER_TEMP/extract/package/wasm/ml2drender_wasm.wasm" "$RUNNER_TEMP/out/ml2drender_wasm.wasm"

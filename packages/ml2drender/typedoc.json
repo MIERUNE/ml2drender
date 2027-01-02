@@ -1,6 +1,6 @@
 {
   "$schema": "https://typedoc.org/schema.json",
-  "name": "@ml2drender/wasm",
+  "name": "@ml2d/render",
   "entryPoints": [
     "src/index.ts",
     "src/browser-entry.ts"

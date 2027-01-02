@@ -3,6 +3,12 @@
 set -eux
 cd "$(dirname "$0")/.."
 
+# The npm packages are @ml2d/*. Changes merged from the upstream repository can bring its names back.
+if git grep -n '@ml2drender[/]' -- . ':!*.patch'; then
+  echo 'Use the @ml2d/* package names (see "Development" in README.md).' >&2
+  exit 1
+fi
+
 # Any warning fails, including those of Cargo itself (unused dependencies), which `-D warnings` does not reach.
 export CARGO_BUILD_WARNINGS=deny
 

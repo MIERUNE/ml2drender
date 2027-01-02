@@ -12,7 +12,7 @@ Wheels are built for Linux (x86-64, arm64; glibc), macOS (x86-64, arm64) and Win
 
 ## Usage
 
-The API is that of the JavaScript packages ([`@ml2drender/wasm` and `@ml2drender/node`](https://github.com/Kanahiro/ml2drender#javascript-api)), with Python names.
+The API is that of the JavaScript packages ([`@ml2d/render` and `@ml2d/render-node`](https://github.com/Kanahiro/ml2drender#javascript-api)), with Python names.
 
 Swift, Python and Node use the ICU4X dictionary to wrap Thai, Lao, Khmer and Burmese labels. WebAssembly uses the host’s `Intl.Segmenter` when available. Different dictionaries can change line breaks, label collisions and the resulting pixels.
 

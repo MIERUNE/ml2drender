@@ -8,8 +8,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@ml2drender/react": "workspace:*",
-    "@ml2drender/wasm": "workspace:*",
+    "@ml2d/react": "workspace:*",
+    "@ml2d/render": "workspace:*",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

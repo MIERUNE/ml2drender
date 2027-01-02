@@ -29,7 +29,7 @@ The default Wasm build grew from 4,999,264 to 5,001,709 bytes, or from 1,781,564
 
 ## Reproduction
 
-Build the package with `pnpm build:wasm` and `pnpm --filter @ml2drender/wasm build`. With libwebp's `cwebp` and Pillow installed, create the images from the renderer fixtures, then run the [comparison](host-image-decoding.mjs). Pass the path of Chrome as a second argument on other systems.
+Build the package with `pnpm build:wasm` and `pnpm --filter @ml2d/render build`. With libwebp's `cwebp` and Pillow installed, create the images from the renderer fixtures, then run the [comparison](host-image-decoding.mjs). Pass the path of Chrome as a second argument on other systems.
 
 ```sh
 images=$(mktemp -d)

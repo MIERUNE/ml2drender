@@ -1,4 +1,4 @@
-import type { GlyphLoader, InitOptions } from '@ml2drender/wasm';
+import type { GlyphLoader, InitOptions } from '@ml2d/render';
 
 type Resource = NonNullable<InitOptions['loadResource']>;
 type Kind = 'mvt' | 'dem' | 'glyph' | 'resource' | 'tile';

@@ -1,4 +1,4 @@
-// The public API of @ml2drender/wasm and @ml2drender/node: its types, and `BaseMapRenderer`, which both packages'
+// The public API of @ml2d/render and @ml2d/render-node: its types, and `BaseMapRenderer`, which both packages'
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { FilterSpecification, LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
@@ -298,8 +298,8 @@ export interface Attribution {
 }
 
 /**
- * A rendered RGBA image, with encoders. They run inside WASM (`@ml2drender/wasm`) or on libuv's thread pool
- * (`@ml2drender/node`); don't modify `data` until they resolve.
+ * A rendered RGBA image, with encoders. They run inside WASM (`@ml2d/render`) or on libuv's thread pool
+ * (`@ml2d/render-node`); don't modify `data` until they resolve.
  */
 export interface RenderedImage {
   /** One credit per attributed source in first visible layer order, independent of pixel coverage. */
@@ -348,7 +348,7 @@ export interface InitOptions {
    * Decoded resources (tiles and their layer geometry, sprites, glyphs) are kept inside the
    * renderer and reused by later renders; the first render ttlMs or more after they started
    * being kept drops them. With 0, overlapping renders share resources in bounded batches
-   * (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time, each with its own).
+   * (`@ml2d/render`; `@ml2d/render-node` renders one at a time, each with its own).
    * The last render in each batch releases them, except for glyphs in `cache.shared`.
    * Infinity never expires. Default: 5 minutes.
    * A Wasm session keeps drawing expired tiles, images and source
@@ -385,7 +385,7 @@ export interface InitOptions {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
     /**
-     * `@ml2drender/wasm` only. Reuse compiled styles across resource expiration. Defaults to false unless an explicit Wasm cache enables it.
+     * `@ml2d/render` only. Reuse compiled styles across resource expiration. Defaults to false unless an explicit Wasm cache enables it.
      * Each Wasm instance retains up to four styles within an estimated 32 MiB
      * budget for JSON keys, compiled data and inline GeoJSON indexes. Larger
      * styles still render without reuse. With zero TTL, renderers of the same
@@ -1033,8 +1033,8 @@ export class StyleSnapshot {
 }
 
 /**
- * Render a MapLibre Style as a static 2D RGBA image: what `MapRenderer` of `@ml2drender/wasm` and of
- * `@ml2drender/node` do, on their own backends.
+ * Render a MapLibre Style as a static 2D RGBA image: what `MapRenderer` of `@ml2d/render` and of
+ * `@ml2d/render-node` do, on their own backends.
  */
 export abstract class BaseMapRenderer {
   readonly #backend: Backend;

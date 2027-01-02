@@ -33,7 +33,7 @@ cargo test --release --locked -p ml2drender --lib circle_queries
 cargo test --release --locked -p ml2drender --lib fill_queries
 cargo test --release --locked -p ml2drender --lib line_queries
 cargo test --release --locked -p ml2drender --lib symbol_queries
-pnpm --filter @ml2drender/wasm test
+pnpm --filter @ml2d/render test
 pnpm test:node
 pnpm test:parity
 ```
@@ -48,7 +48,7 @@ After building both bindings, run the following from the repository root.
 
 ```sh
 cargo test --release --locked -p ml2drender --lib sprite::tests
-pnpm --filter @ml2drender/wasm test
+pnpm --filter @ml2d/render test
 pnpm test:node
 ```
 

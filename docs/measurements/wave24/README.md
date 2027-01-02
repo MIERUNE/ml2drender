@@ -161,7 +161,7 @@ for checkout in "$BASE" "$PWD"; do
   (
     set -e
     cd "$checkout"
-    pnpm --filter demo-browser --filter demo-webgpu-prototype --filter @ml2drender/testing --filter @ml2drender/wasm install --offline --frozen-lockfile --ignore-scripts
+    pnpm --filter demo-browser --filter demo-webgpu-prototype --filter @ml2d/testing --filter @ml2d/render install --offline --frozen-lockfile --ignore-scripts
     output=target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
     mkdir -p packages/ml2drender/wasm examples/webgpu-prototype/public
     cargo rustc --offline --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations

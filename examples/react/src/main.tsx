@@ -1,5 +1,5 @@
-import { Map, Marker, Overlay, type Camera, type OverlayProps } from '@ml2drender/react';
-import type { StyleSpecification } from '@ml2drender/wasm';
+import { Map, Marker, Overlay, type Camera, type OverlayProps } from '@ml2d/react';
+import type { StyleSpecification } from '@ml2d/render';
 import type { Feature } from 'geojson';
 import { StrictMode, useMemo, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';

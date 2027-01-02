@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { MapRenderer, type StyleSpecification, type View } from '@ml2drender/wasm';
+import { MapRenderer, type StyleSpecification, type View } from '@ml2d/render';
 import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 
 test('animated views fade individual icons and labels, reverse smoothly, then match static rendering', async t => {
