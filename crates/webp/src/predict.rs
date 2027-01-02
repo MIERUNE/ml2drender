@@ -7,7 +7,7 @@
 
 use crate::bits::{Bits, Data, Writer};
 use crate::prefix;
-use crate::{Error, MAX_COPY, MAX_WORDS, Pixel, SHORT, length, reserved, runs};
+use crate::{Error, Image, MAX_COPY, MAX_WORDS, Pixel, SHORT, length, reserved, runs};
 
 #[cfg(all(
     feature = "simd",
@@ -37,7 +37,7 @@ const SCORE_CAP: u8 = 32;
 /// Decide whether the image benefits from predictor transform + subtract-green.
 /// Flat vector maps and palette images (many repeated colors across samples) and random noise
 /// (high predictor residual) return `false` so they stay on the zero-overhead no-predictor path.
-pub(crate) fn should_use_predictor(pixels: &[Pixel], width: usize, height: usize) -> bool {
+pub(crate) fn should_use_predictor(image: &mut Image<'_>, width: usize, height: usize) -> bool {
     if width < 16 || height < 16 {
         return false;
     }
@@ -57,11 +57,7 @@ pub(crate) fn should_use_predictor(pixels: &[Pixel], width: usize, height: usize
     while idx < total && sampled < TARGET_SAMPLES {
         let y = 1 + idx / interior_w;
         let x = 1 + idx % interior_w;
-        let pos = y * width + x;
-        let cur = pixels[pos];
-        let l = pixels[pos - 1];
-        let t = pixels[pos - width];
-        let tl = pixels[pos - width - 1];
+        let [tl, t, l, cur] = image.neighborhood(width, x, y);
         changes += usize::from(cur != l || cur != t);
         let word = u32::from_le_bytes(cur);
         let slot = (word.wrapping_mul(0x1e35_a7bd) >> 24) as usize;
@@ -539,19 +535,33 @@ fn choose_block_mode(pixels: &[Pixel], width: usize, x0: usize, x1: usize, y0: u
 }
 
 // Feed consecutive transformed rows into a distance-1 run emitter that carries runs across rows.
-struct RunStream {
+pub(super) struct RunStream {
     prev: Pixel,
     copies: usize,
     started: bool,
 }
 
 impl RunStream {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self { prev: [0; 4], copies: 0, started: false }
     }
 
     #[inline(always)]
-    fn push_row(&mut self, row: &[Pixel], mut emit: impl FnMut(Pixel, usize)) {
+    pub(super) fn push_run(&mut self, pixel: Pixel, len: usize, emit: &mut impl FnMut(Pixel, usize)) {
+        if self.started {
+            if pixel == self.prev {
+                self.copies += len;
+                return;
+            }
+            emit(self.prev, self.copies);
+        }
+        self.prev = pixel;
+        self.copies = len - 1;
+        self.started = true;
+    }
+
+    #[inline(always)]
+    pub(super) fn push_row(&mut self, row: &[Pixel], mut emit: impl FnMut(Pixel, usize)) {
         cfg_select! {
             all(
                 feature = "simd",
@@ -577,17 +587,7 @@ impl RunStream {
         if row.is_empty() {
             return;
         }
-        if !self.started {
-            self.prev = row[0];
-            self.copies = 0;
-            self.started = true;
-        } else if row[0] == self.prev {
-            self.copies += 1;
-        } else {
-            emit(self.prev, self.copies);
-            self.prev = row[0];
-            self.copies = 0;
-        }
+        self.push_run(row[0], 1, emit);
         let mut i = 1;
         const BLOCK: usize = 64;
         while i + BLOCK <= row.len() {
@@ -630,7 +630,7 @@ impl RunStream {
     }
 
     #[inline(always)]
-    fn finish(self, mut emit: impl FnMut(Pixel, usize)) {
+    pub(super) fn finish(self, mut emit: impl FnMut(Pixel, usize)) {
         if self.started {
             emit(self.prev, self.copies);
         }
@@ -659,22 +659,25 @@ fn write_predictor_transform(out: &mut Writer, shift: usize, grid: &[u8]) {
 /// Encode `pixels` using block-adaptive SIMD Predictor + SubtractGreen transforms.
 /// Caches transformed residuals when they fit within 4 MiB so Pass 2 avoids recomputing
 /// predictions; falls back to single-row streaming when larger or under tight memory limits.
-pub(crate) fn encode_predicted(pixels: &[Pixel], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-    encode_predicted_with(pixels, width, height, pixels.len() <= MAX_WORDS)
+pub(crate) fn encode_predicted(image: &mut Image<'_>, width: u32, height: u32) -> Result<Vec<u8>, Error> {
+    let cache = matches!(image, Image::Whole(_)) && (width * height) as usize <= MAX_WORDS;
+    encode_predicted_with(image, width, height, cache)
 }
 
-fn encode_predicted_with(pixels: &[Pixel], width: u32, height: u32, allow_cache: bool) -> Result<Vec<u8>, Error> {
+fn encode_predicted_with(image: &mut Image<'_>, width: u32, height: u32, allow_cache: bool) -> Result<Vec<u8>, Error> {
     let (w, h) = (width as usize, height as usize);
     let shift = choose_shift(w, h);
     let block = 1usize << shift;
     let cols = w.div_ceil(block);
     let rows_grid = h.div_ceil(block);
+    // Mode scoring needs a block of rows and its top neighbor.
+    image.prepare(w * h.min(block + 1))?;
 
     let mut grid = reserved::<u8>(cols * rows_grid).ok_or(Error::TooLarge)?;
     let mut cached = if allow_cache {
-        match reserved::<Pixel>(pixels.len()) {
+        match reserved::<Pixel>(w * h) {
             Some(mut buf) => {
-                buf.resize(pixels.len(), [0; 4]);
+                buf.resize(w * h, [0; 4]);
                 Some(buf)
             }
             None => None,
@@ -715,48 +718,31 @@ fn encode_predicted_with(pixels: &[Pixel], width: u32, height: u32, allow_cache:
             green[256 + length(copies).0] += 1;
         }
     };
-    if let Some(buf) = &mut cached {
-        for by in 0..rows_grid {
-            let y0 = by * block;
-            let y1 = (y0 + block).min(h);
-            let row_start = grid.len();
-            for bx in 0..cols {
-                let x0 = (bx * block).max(1);
-                let x1 = ((bx + 1) * block).min(w);
-                grid.push(choose_block_mode(pixels, w, x0, x1, y0.max(1), y1));
-            }
-            let modes = &grid[row_start..row_start + cols];
-            for y in y0..y1 {
-                let row = &pixels[y * w..(y + 1) * w];
-                let dst = &mut buf[y * w..(y + 1) * w];
-                has_alpha |= if y == 0 {
-                    transform_row0(row, dst)
-                } else {
-                    transform_row(row, &pixels[(y - 1) * w..y * w], modes, shift, dst)
-                };
-                stream.push_row(dst, &mut count_run);
-            }
+    for by in 0..rows_grid {
+        let y0 = by * block;
+        let y1 = (y0 + block).min(h);
+        let first = y0.saturating_sub(1);
+        let pixels = image.rows(w, first, y1);
+        let row_start = grid.len();
+        for bx in 0..cols {
+            let x0 = (bx * block).max(1);
+            let x1 = ((bx + 1) * block).min(w);
+            grid.push(choose_block_mode(pixels, w, x0, x1, 1, y1 - first));
         }
-    } else {
-        for by in 0..rows_grid {
-            let y0 = by * block;
-            let y1 = (y0 + block).min(h);
-            let row_start = grid.len();
-            for bx in 0..cols {
-                let x0 = (bx * block).max(1);
-                let x1 = ((bx + 1) * block).min(w);
-                grid.push(choose_block_mode(pixels, w, x0, x1, y0.max(1), y1));
-            }
-            let modes = &grid[row_start..row_start + cols];
-            for y in y0..y1 {
-                let row = &pixels[y * w..(y + 1) * w];
-                has_alpha |= if y == 0 {
-                    transform_row0(row, &mut row_buf)
-                } else {
-                    transform_row(row, &pixels[(y - 1) * w..y * w], modes, shift, &mut row_buf)
-                };
-                stream.push_row(&row_buf, &mut count_run);
-            }
+        let modes = &grid[row_start..];
+        for y in y0..y1 {
+            let i = (y - first) * w;
+            let row = &pixels[i..i + w];
+            let dst = match &mut cached {
+                Some(buf) => &mut buf[y * w..(y + 1) * w],
+                None => &mut row_buf[..],
+            };
+            has_alpha |= if y == 0 {
+                transform_row0(row, dst)
+            } else {
+                transform_row(row, &pixels[i - w..i], modes, shift, dst)
+            };
+            stream.push_row(dst, &mut count_run);
         }
     }
     stream.finish(&mut count_run);
@@ -789,6 +775,15 @@ fn encode_predicted_with(pixels: &[Pixel], width: u32, height: u32, allow_cache:
     };
 
     // Pass 2: emit from cached transformed buffer (zero recomputation) or stream row-by-row.
+    let mut recompute = |y: usize, dst: &mut [Pixel]| {
+        let pixels = image.rows(w, y.saturating_sub(1), y + 1);
+        if y == 0 {
+            transform_row0(pixels, dst);
+        } else {
+            let modes = &grid[(y >> shift) * cols..((y >> shift) + 1) * cols];
+            transform_row(&pixels[w..], &pixels[..w], modes, shift, dst);
+        }
+    };
     if literals_only {
         out.data(|mut data| {
             if let Some(buf) = &cached {
@@ -797,13 +792,7 @@ fn encode_predicted_with(pixels: &[Pixel], width: u32, height: u32, allow_cache:
                 }
             } else {
                 for y in 0..h {
-                    let row = &pixels[y * w..(y + 1) * w];
-                    if y == 0 {
-                        transform_row0(row, &mut row_buf);
-                    } else {
-                        let modes = &grid[(y >> shift) * cols..((y >> shift) + 1) * cols];
-                        transform_row(row, &pixels[(y - 1) * w..y * w], modes, shift, &mut row_buf);
-                    }
+                    recompute(y, &mut row_buf);
                     for &p in &row_buf {
                         data.write(emit_literal(p));
                     }
@@ -842,13 +831,7 @@ fn encode_predicted_with(pixels: &[Pixel], width: u32, height: u32, allow_cache:
         } else {
             let mut stream = RunStream::new();
             for y in 0..h {
-                let row = &pixels[y * w..(y + 1) * w];
-                if y == 0 {
-                    transform_row0(row, &mut row_buf);
-                } else {
-                    let modes = &grid[(y >> shift) * cols..((y >> shift) + 1) * cols];
-                    transform_row(row, &pixels[(y - 1) * w..y * w], modes, shift, &mut row_buf);
-                }
+                recompute(y, &mut row_buf);
                 stream.push_row(&row_buf, |p, copies| write_run(&mut data, p, copies));
             }
             stream.finish(|p, copies| write_run(&mut data, p, copies));
@@ -870,13 +853,13 @@ mod tests {
                 pixels.push([x, y, x + y, 255]);
             }
         }
-        assert!(should_use_predictor(&pixels, 64, 64));
+        assert!(should_use_predictor(&mut Image::Whole(&pixels), 64, 64));
 
         // Quantizing the gradient to a few land-cover colors creates long flat runs.
         for p in &mut pixels {
             *p = [p[0] & 0x30, p[1] & 0x30, 0, 255];
         }
-        assert!(!should_use_predictor(&pixels, 64, 64));
+        assert!(!should_use_predictor(&mut Image::Whole(&pixels), 64, 64));
 
         // Frequent color changes alone do not justify prediction on noisy imagery.
         let mut seed = 1u32;
@@ -885,7 +868,7 @@ mod tests {
             let [_, r, g, b] = seed.to_le_bytes();
             *p = [r, g, b, 255];
         }
-        assert!(!should_use_predictor(&pixels, 64, 64));
+        assert!(!should_use_predictor(&mut Image::Whole(&pixels), 64, 64));
     }
 
     #[test]
@@ -946,8 +929,8 @@ mod tests {
                         pixels.push([r, g, b, a]);
                     }
                 }
-                let encoded = encode_predicted_with(&pixels, w as u32, h as u32, true).unwrap();
-                let streamed = encode_predicted_with(&pixels, w as u32, h as u32, false).unwrap();
+                let encoded = encode_predicted_with(&mut Image::Whole(&pixels), w as u32, h as u32, true).unwrap();
+                let streamed = encode_predicted_with(&mut Image::Whole(&pixels), w as u32, h as u32, false).unwrap();
                 assert_eq!(encoded, streamed, "cached vs streamed mismatch {w}x{h} alpha_zero={alpha_zero}");
                 let decoded = crate::decode_rgba8(&encoded).unwrap();
                 assert_eq!((decoded.width, decoded.height), (w, h));
