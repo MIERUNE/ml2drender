@@ -144,9 +144,13 @@ A [CPU prototype](../measurements/raster-windows.md) drew windows of a raster st
 
 Before proposing an API, draw windows on WebGPU and in tilted views, pass elevation through the same contract, and mix overview levels while a view loads.
 
-Columnar input and drawing between MVT layers in a full style remain to be tested. Compare the GeoJSON path separately with its own tiled reference.
+### Columnar projected batch input
 
-Then feed the same ordered batch to Wasm and to a native host. Try contiguous coordinates with offsets for parts and features, stable IDs, and attribute columns that distinguish missing values from nulls. Validate lengths and offsets once per batch. Compare an edit of one feature, keyed by ID and base revision, with replacing the whole batch. A patch against the wrong revision should trigger resynchronization. Connections, byte ranges, cancellation and scheduling stay in the host.
+A [columnar prototype](../measurements/columnar-batches.md) feeds contiguous `[x, y]` `f64` coordinates, monotonic `u32` part/feature offsets, safe integer or UTF-8 string IDs, and typed attribute columns (`Bool`, `Int64`, `Float64`, `String` with separate `present` and `nulls` bitmaps distinguishing missing keys from explicit `null`s) into `ml2d-render` via Rust slices (`Renderer::{set_batch_columnar, edit_batch_columnar}`) and the binary `MLCB` v1 bridge (`renderer_batch_columnar` on standard Wasm, `apply_batch_columnar` on Node-API). Attributes share one `TagTable` per batch or streamed page.
+
+Across 100,000 EPSG:6677 polygons interleaved between tiled layers, columnar input cut bytes copied into Wasm by 48.4% (`18.70 MB` → `9.64 MB`), sped up import by ~10× (`346 ms` → `32 ms` Wasm, `33 ms` native), and lowered streamed peak Wasm linear memory by 34.5% (`59.94 MiB` → `39.25 MiB`) while matching JSON and fresh renders byte-for-byte across Wasm and Native (`+9.4 KB` gzip / `+0.44%` in standard Wasm). Single-feature revisioned patches copied `179 B` (`0.15 ms` Wasm, `0.03 ms` native) and rejected stale base revisions atomically before resynchronization.
+
+Remaining work on this path: zero-copy `&[u8]` decoding without temporary `Vec` copies, point/label geometry kinds once #1030 lands, and optional JS/GeoArrow adapter bindings in `@ml2d/data`.
 
 ## Acceptance criteria
 

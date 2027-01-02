@@ -20,9 +20,25 @@ impl BatchState {
         }
     }
 
-    fn advance(&mut self) -> Result<u32, Error> {
+    pub(super) fn advance(&mut self) -> Result<u32, Error> {
         self.serial = self.serial.checked_add(1).ok_or_else(|| Error::Style("batch revision exhausted".into()))?;
         Ok(self.serial)
+    }
+
+    pub(super) fn take_importing(&mut self) -> Option<Import> {
+        self.importing.take()
+    }
+
+    pub(super) fn set_importing(&mut self, import: Import) {
+        self.importing = Some(import);
+    }
+
+    pub(super) fn clear_importing(&mut self) {
+        self.importing = None;
+    }
+
+    pub(super) fn begin_import(&mut self, source: String, crs: String) {
+        self.importing = Some(Import { source, crs, rows: Vec::new() });
     }
 }
 
@@ -34,7 +50,7 @@ impl Renderer {
         self.install_batch(source, projjson, parse(features)?)
     }
 
-    fn install_batch(&mut self, source: &str, projjson: &str, rows: Vec<Arc<Row>>) -> Result<u32, Error> {
+    pub(super) fn install_batch(&mut self, source: &str, projjson: &str, rows: Vec<Arc<Row>>) -> Result<u32, Error> {
         let Some(src) = self
             .sources
             .get_mut(source)
@@ -162,10 +178,10 @@ fn parse(features: &J) -> Result<Vec<Arc<Row>>, Error> {
     features.iter().map(|feature| Row::parse(feature).map(Arc::new)).collect()
 }
 
-struct Import {
-    source: String,
-    crs: String,
-    rows: Vec<Arc<Row>>,
+pub(super) struct Import {
+    pub(super) source: String,
+    pub(super) crs: String,
+    pub(super) rows: Vec<Arc<Row>>,
 }
 
 #[derive(Deserialize)]

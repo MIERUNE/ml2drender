@@ -1,4 +1,5 @@
 //! Projected features in stable draw order, independent of backend buffers.
+pub(crate) mod columnar;
 mod cpu;
 mod grid;
 pub(crate) mod style;

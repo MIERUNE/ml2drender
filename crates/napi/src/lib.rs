@@ -376,6 +376,12 @@ impl Renderer {
         with(self.shared()?, |r| r.apply_batch_json(json.as_bytes()))?.map_err(error)
     }
 
+    /// Apply a binary `MLCB` v1 columnar batch snapshot, revisioned patch, detach, or streamed part.
+    #[napi]
+    pub fn apply_batch_columnar(&self, bytes: &[u8]) -> Result<u32> {
+        with(self.shared()?, |r| r.apply_batch_columnar(bytes))?.map_err(error)
+    }
+
     /// Replace or patch feature states against a revision of this renderer.
     #[napi]
     pub fn sync_feature_states(&self, base: u32, json: String) -> Result<u32> {

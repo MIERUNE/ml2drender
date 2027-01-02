@@ -57,6 +57,7 @@ impl IsolatedRenderer {
         set_global_state_json(json: Option<&str>) -> Result<(), Error>;
         set_feature_states_json(json: Option<&str>) -> Result<(), Error>;
         apply_batch_json(json: &[u8]) -> Result<u32, Error>;
+        apply_batch_columnar(bytes: &[u8]) -> Result<u32, Error>;
         sync_feature_states_json(base: u32, json: &str) -> Result<u32, Error>;
         sync_images_json(base: u32, json: &str, data: &[u8]) -> Result<u32, Error>;
         set_style(style: &str) -> Result<(), Error>;

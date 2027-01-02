@@ -43,6 +43,9 @@ mod layer_draw;
 mod layer_traits;
 use layer_draw::LayerPass;
 mod batch;
+pub use batch::columnar::{
+    ColumnarBatch, ColumnarColumn, ColumnarGeomTypes, ColumnarGeometryKind, ColumnarIds, ColumnarValues,
+};
 pub(crate) mod geojson;
 #[cfg(feature = "gpu-prototype")]
 mod gpu;
