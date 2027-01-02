@@ -519,7 +519,7 @@ final class RenderTests: XCTestCase {
         XCTAssertThrowsError(try crs.toStyle { _ in "" }) { XCTAssert(invalidArgument($0)) }
     }
 
-    func testExtrusionAndUnknownLayerSkipped() async throws {
+    func testBuildingShowsAndUnknownLayerIsSkipped() async throws {
         let box = [[[130, 30], [150, 30], [150, 45], [130, 45], [130, 30]]]
         let renderer = try MapRenderer(style: json([
             "version": 8,
@@ -531,8 +531,7 @@ final class RenderTests: XCTestCase {
             ],
         ]))
         let image = try await renderer.renderView(View(center: LngLat(140, 37), zoom: 4, width: 64, height: 32))
-        // Both unsupported layers leave the white background intact.
-        XCTAssertEqual(at(image, 32, 16), [255, 255, 255, 255])
+        XCTAssertEqual(at(image, 32, 16), [11, 11, 255, 255])
     }
 
     func testCustomMissing() async throws {
