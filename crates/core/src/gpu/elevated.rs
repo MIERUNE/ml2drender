@@ -122,8 +122,7 @@ impl Stroke<'_> {
             (len > 1e-8).then(|| [x / len, y / len])
         };
         let mut previous = if closed { normal(points[points.len() - 2], points[0]) } else { None };
-        for (i, pair) in points.windows(2).enumerate() {
-            let (mut a, mut b) = (pair[0], pair[1]);
+        for (i, &[mut a, mut b]) in points.array_windows().enumerate() {
             let Some(n) = normal(a, b) else { continue };
             if let Some(m) = previous {
                 let cross = m[0] * n[1] - m[1] * n[0];

@@ -686,7 +686,7 @@ mod tests {
         r.set_view(hi);
         assert!(r.needs().is_empty());
         assert!(r.sprites.images().is_empty());
-        assert!(matches!(r.sprites.current.sources[0].png, Some(None)));
+        std::assert_matches!(r.sprites.current.sources[0].png, Some(None));
         r.set_style(style).unwrap();
         r.set_view(lo);
         assert!(r.needs().is_empty());

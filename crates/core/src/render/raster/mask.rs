@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(masks[2].bounding_clip([0, 0, 64, 64]), [0, 0, 0, 0]);
 
         let rect = Mask::from_quad(64, 64, [[4., 8.], [20., 8.], [20., 30.], [4., 30.]]);
-        assert!(matches!(rect.draw_clip([10, 0, 64, 25]), Some(([10, 8, 20, 25], None))));
+        std::assert_matches!(rect.draw_clip([10, 0, 64, 25]), Some(([10, 8, 20, 25], None)));
         assert!(rect.draw_clip([20, 0, 64, 64]).is_none());
 
         // Rotated quad uses Coverage::Rows and populates tight bounds matching covered pixels.

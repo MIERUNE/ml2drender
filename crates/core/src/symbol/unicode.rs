@@ -3,7 +3,7 @@
 
 /// `ranges` are ascending and disjoint.
 fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
-    debug_assert!(ranges.windows(2).all(|w| w[0].1 < w[1].0));
+    debug_assert!(ranges.array_windows().all(|[a, b]| a.1 < b.0));
     let i = ranges.partition_point(|&(_, end)| end < cp);
     ranges.get(i).is_some_and(|&(start, _)| start <= cp)
 }
@@ -333,7 +333,7 @@ pub fn verticalized(c: char) -> Option<char> {
         ('｢', '﹁'),
         ('｣', '﹂'),
     ];
-    debug_assert!(MAP.windows(2).all(|w| w[0].0 < w[1].0));
+    debug_assert!(MAP.array_windows().all(|[a, b]| a.0 < b.0));
     MAP.binary_search_by_key(&c, |m| m.0).ok().map(|i| MAP[i].1)
 }
 

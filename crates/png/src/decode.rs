@@ -740,7 +740,7 @@ mod tests {
                 DecodeLimits { max_deflate_blocks: 1, ..limits },
                 DecodeLimits { max_deflate_blocks: 0, ..limits },
             ] {
-                assert!(matches!(decode_rgba8_with_limits(&bytes, lower), Err(Error::TooLarge)), "{lower:?}");
+                std::assert_matches!(decode_rgba8_with_limits(&bytes, lower), Err(Error::TooLarge), "{lower:?}");
             }
         }
     }
@@ -748,7 +748,7 @@ mod tests {
     #[test]
     fn pixel_limit_alone_cannot_disable_the_heap_limit() {
         let bytes = file(&[ihdr(65536, 65536, 8, 6, 0), chunk(b"IDAT", &[]), chunk(b"IEND", &[])]);
-        assert!(matches!(decode_rgba8(&bytes, usize::MAX), Err(Error::TooLarge)));
+        std::assert_matches!(decode_rgba8(&bytes, usize::MAX), Err(Error::TooLarge));
     }
 
     #[test]

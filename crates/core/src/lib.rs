@@ -2112,7 +2112,7 @@ impl Renderer {
         FrameOutput::Owned(vec![0; len])
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn apply_scroll_base<'a>(
         &'a self,
         base: &mut retained::PanBackground,

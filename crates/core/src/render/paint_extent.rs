@@ -141,7 +141,6 @@ pub(crate) fn layer_paint_translate(layer: &Layer, ctx: &Ctx, tile: &RenderTile)
 /// Returns `Ok(None)` when `f` is excluded by either filter, `Ok(Some(pad_px))` with the
 /// conservative paint padding under the current `ctx` state, or `Err(())` when the layer is
 /// ineligible (transitioning, unsupported type, or non-finite size).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn feature_layer_paint_pad_px(
     layer: &Layer,
     ctx: &Ctx,

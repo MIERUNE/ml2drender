@@ -876,7 +876,7 @@ pub(super) fn draw_sdf_glyph_direct(
 
 /// Two varyings for affine quads, three for map-aligned quads on the globe.
 /// Keep the perspective divide out of the affine pixel loop.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn draw_textured_quad<const N: usize>(
     target: &mut Target,
     fades: Option<(&mut SymbolFades, &Item)>,

@@ -339,7 +339,7 @@ fn new_vector_layer_widens_decode_inputs_and_keeps_promoted_ids() {
     assert_eq!(r.style.layers[0].promote_id.as_deref(), Some("code"));
     assert!(r.sources["v"].requirements().unwrap()["towns"].keys.contains("code"));
     r.enable_feature_queries();
-    assert!(matches!(r.sources["v"].requirements().unwrap()["towns"].keys, crate::PropertyKeys::All));
+    std::assert_matches!(r.sources["v"].requirements().unwrap()["towns"].keys, crate::PropertyKeys::All);
 }
 
 #[test]
@@ -352,7 +352,7 @@ fn added_line_and_symbol_layers_keep_query_attributes_across_reordering() {
         r.apply_layer_edits([crate::LayerEdit::add_layer(layer, None)]).unwrap();
         let inputs = &r.sources["v"].requirements().unwrap()[id];
         assert!(inputs.queryable);
-        assert!(matches!(inputs.keys, crate::PropertyKeys::All));
+        std::assert_matches!(inputs.keys, crate::PropertyKeys::All);
     }
     assert_eq!(r.style.symbols, [(1, 1)]);
     let label_id = r.style.layers[1].index;

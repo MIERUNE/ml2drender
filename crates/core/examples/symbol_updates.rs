@@ -4,7 +4,7 @@
 use ml2drender::{Renderer, View, encode_png};
 use serde_json::json;
 use std::time::Instant;
-#[allow(dead_code)]
+#[expect(dead_code)]
 #[path = "support/camera.rs"]
 mod camera;
 

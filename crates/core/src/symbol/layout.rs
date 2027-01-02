@@ -684,7 +684,7 @@ impl Builder<'_> {
         Some(if scale.trunc() == scale { q } else { q.map(f64::round) })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn layout_feature<'a, 'g>(
         &'g self,
         bucket: &mut SymbolBucket,
@@ -911,7 +911,7 @@ impl Builder<'_> {
 
     /// Emit a single-line horizontal point label directly from a stack glyph run into
     /// `bucket.quads`, returning `false` when general shaping is needed.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn try_layout_direct_point<'g>(
         &'g self,
         bucket: &mut SymbolBucket,
@@ -1032,7 +1032,7 @@ impl Builder<'_> {
     }
 
     /// Shapes the text of a feature for each justification and writing mode it can be placed with.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn shape_label<'a, 'c>(
         &self,
         feature: &'a SymbolFeature,

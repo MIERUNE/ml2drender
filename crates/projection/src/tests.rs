@@ -621,7 +621,7 @@ fn projjson_matches_proj_string() {
     .forward(2.35, 48.85);
     assert_eq!(a, b);
     let geographic = r#"{"type":"GeographicCRS","name":"WGS 84","datum":{"type":"GeodeticReferenceFrame","name":"WGS84","ellipsoid":{"name":"WGS 84","semi_major_axis":6378137,"inverse_flattening":298.257223563}}}"#;
-    assert!(matches!(Projection::parse(geographic).unwrap().method, Method::LongLat));
+    std::assert_matches!(Projection::parse(geographic).unwrap().method, Method::LongLat);
     assert!(Projection::parse(r#"{"type":"BoundCRS"}"#).is_err());
     // PROJ's own geos method and satellite height, matched by name.
     let himawari = r#"{"type":"ProjectedCRS","name":"Himawari","base_crs":{"name":"Himawari geographic","datum":{"type":"GeodeticReferenceFrame","name":"Himawari",

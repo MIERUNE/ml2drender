@@ -45,7 +45,7 @@ pub(crate) fn solid_color(layer: &Layer, ctx: &Ctx, w: usize, h: usize) -> Optio
     let covered = match ctx.transform.warp() {
         Some(world) => world.all_valid,
         #[cfg(feature = "gpu-prototype")]
-        None if ctx.globe.is_some() => ctx.globe.is_some_and(|globe| globe.covers_view),
+        None if let Some(globe) = ctx.globe => globe.covers_view,
         None => covers_view(ctx.transform, w, h),
     };
     covered.then(|| paint(layer, ctx)).flatten()

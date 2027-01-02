@@ -39,7 +39,7 @@ fn globe_world_cut_separates_disconnected_parts_before_horizon_clipping() {
         let parts = clip_globe_rings(&[shifted], wrap, wrap + 1.);
         assert_eq!(parts.len(), 2);
         assert!(parts.iter().all(
-            |part| part.first() == part.last() && part.windows(2).all(|edge| (edge[0][1] - edge[1][1]).abs() < 0.2)
+            |part| part.first() == part.last() && part.array_windows().all(|[a, b]| (a[1] - b[1]).abs() < 0.2)
         ));
         assert!(parts.iter().any(|part| part[0][1] < 0.5));
         assert!(parts.iter().any(|part| part[0][1] > 0.5));
@@ -304,12 +304,12 @@ fn polygon_scan_matches_its_triangles() {
         let mut starts = vec![0];
         starts.extend(holes.iter().map(|&h| h as usize));
         starts.push(points.len());
-        let lens: Vec<usize> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        let lens: Vec<usize> = starts.array_windows().map(|[a, b]| b - a).collect();
         if holes.is_empty() && convex_ring_outline(&points, &mut outline) {
         } else if rings.outline(&points, &lens, &mut outline) {
             // `earcut` gives something else for a hole outside the outer ring.
             let area = |i: &[u32]| signed_area(&[0, 1, 2].map(|k| points[i[k] as usize])).abs();
-            let areas = starts.windows(2).map(|w| signed_area(&points[w[0]..w[1]]).abs());
+            let areas = starts.array_windows().map(|&[a, b]| signed_area(&points[a..b]).abs());
             let net: f64 = areas.enumerate().map(|(k, a)| if k == 0 { a } else { -a }).sum();
             if indices.chunks(3).map(area).sum::<f64>() != net {
                 continue;

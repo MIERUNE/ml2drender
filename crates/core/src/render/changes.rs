@@ -92,7 +92,7 @@ mod tests {
         // Fill the log until it forgets the first entries.
         log.record(&(100..100 + MAX_LOGGED - 2).collect::<Vec<_>>());
         assert_eq!(log.since(start), Rebuilt);
-        assert!(matches!(log.since(middle), Updated(slots) if slots.len() == MAX_LOGGED));
+        std::assert_matches!(log.since(middle), Updated(slots) if slots.len() == MAX_LOGGED);
         let last = log.now();
         log.record(&[1]);
         assert_eq!(log.since(middle), Rebuilt);

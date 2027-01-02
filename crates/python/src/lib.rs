@@ -42,7 +42,7 @@ impl Renderer {
     }
 
     /// Point the renderer at a Web Mercator camera (`ml2drender::View`), keeping the resources it has.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn set_view(
         &mut self,
         lng: f64,
@@ -61,7 +61,7 @@ impl Renderer {
 
     /// Point the renderer at a box of the CRS `projjson` (PROJJSON text) turned around its center by
     /// `bearing` (`ml2drender::reproject::ProjectedView`), keeping the resources it has.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn set_projected_view(
         &mut self,
         projjson: String,

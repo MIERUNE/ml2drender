@@ -37,13 +37,13 @@ mod tests {
     #[test]
     fn png_rejects_a_mismatched_buffer_as_before() {
         let err = encode_png(&[0; 3], 1, 1).unwrap_err();
-        assert!(matches!(err, Error::ImageEncoding(msg) if msg == "3 bytes is not 1x1 RGBA"));
+        std::assert_matches!(err, Error::ImageEncoding(msg) if msg == "3 bytes is not 1x1 RGBA");
     }
 
     #[test]
     fn png_rejects_invalid_dimensions_before_allocating_rows() {
         for (w, h) in [(0, 1), (1, 0), (1 << 31, 1 << 31), (u32::MAX, u32::MAX)] {
-            assert!(matches!(encode_png(&[], w, h), Err(Error::ImageEncoding(_))));
+            std::assert_matches!(encode_png(&[], w, h), Err(Error::ImageEncoding(_)));
         }
     }
 }

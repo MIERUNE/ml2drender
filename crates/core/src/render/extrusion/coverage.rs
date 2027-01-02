@@ -314,7 +314,7 @@ fn raise_span<#[cfg(simd)] S: fearless_simd::Simd>(#[cfg(simd)] simd: S, slice: 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn rasterize_roof<#[cfg(simd)] S: fearless_simd::Simd>(
     #[cfg(simd)] simd: S,
     shapes: &[FeatureShape],
@@ -461,7 +461,7 @@ fn pixel_submask(px: usize, a: usize, b: usize) -> u16 {
 }
 
 #[cfg(simd)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rasterize_roof_simd<S: fearless_simd::Simd>(
     simd: S,
     shapes: &[FeatureShape],
@@ -745,7 +745,7 @@ fn rasterize_roof_simd<S: fearless_simd::Simd>(
 }
 
 #[cfg(not(simd))]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rasterize_roof_scalar(
     shapes: &[FeatureShape],
     faces: &[RoofFace],

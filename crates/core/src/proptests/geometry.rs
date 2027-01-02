@@ -77,8 +77,8 @@ proptest! {
         for p in &out {
             prop_assert!(p[0].is_finite() && p[1].is_finite());
         }
-        for w in out.windows(2) {
-            let d = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        for [a, b] in out.array_windows() {
+            let d = (b[0] - a[0]).hypot(b[1] - a[1]);
             prop_assert!(d <= max * 1.0001 + 1e-6, "segment length {d} exceeded max {max}");
         }
     }

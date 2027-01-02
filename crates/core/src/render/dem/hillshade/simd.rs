@@ -318,7 +318,7 @@ impl Standard {
 
     /// Fast path for a north-up unmasked scanline (`gx[1] == 0`, `Filter::Linear`): hoists
     /// vertical texel lookup, row slices, and `inv_scale` once per row and blends inline.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     #[inline(never)]
     pub fn draw_const_row(
         &self,
@@ -499,7 +499,7 @@ impl Standard {
     /// Direct projected sampling and blending for four pixels in one tile: pre-scaled texel
     /// coordinates `(tx, ty)`, `inv_scale = 8.0 / cos(lat)`, and optional local-viewport
     /// rotation `(cos, sin)`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     #[inline]
     pub fn blend_direct(
         &self,

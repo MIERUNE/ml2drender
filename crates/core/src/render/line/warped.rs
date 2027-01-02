@@ -40,7 +40,7 @@ impl<'a> WarpedTile<'a> {
 
     /// Draw feature `i` of a bucket, leaving out what the triangle strip leaves out: segments to
     /// points off the map, and those across a singularity of the projection (`bent`).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn draw_feature(
         &self,
         painter: &line_segment::PathPainter,
@@ -152,7 +152,7 @@ impl<'a> WarpedTile<'a> {
     }
 
     /// `draw_path` for a part inside `range`. An end where the path was `cut` has no cap.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_part(
         &self,
         painter: &line_segment::PathPainter,
@@ -223,9 +223,9 @@ pub(super) fn edge_anchored_into(
         let line = &points[s..starts.get(l + 1).copied().unwrap_or(points.len())];
         anchors.clear();
         anchors.extend(
-            line.windows(2)
-                .filter(|w| inside(w[0].0) != inside(w[1].0))
-                .map(|w| (w[0].2 + (w[1].2 - w[0].2) * crossing(w[0].0, w[1].0)) * k),
+            line.array_windows()
+                .filter(|[a, b]| inside(a.0) != inside(b.0))
+                .map(|[a, b]| (a.2 + (b.2 - a.2) * crossing(a.0, b.0)) * k),
         );
         if anchors.is_empty() {
             out.extend(line.iter().map(|p| p.2 * k));

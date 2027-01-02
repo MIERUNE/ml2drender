@@ -78,7 +78,7 @@ impl Renderer {
         Some((src, RasterParams::new(layer, ctx)?))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn draw_layer<'a>(
         &'a self,
         main: &mut Target,
@@ -238,7 +238,7 @@ impl Renderer {
     }
 
     /// Draws a fill, line or circle layer. `pass` applies to fills, `pad` to lines and circles.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_vector_layer(
         &self,
         target: &mut render::raster::Target,

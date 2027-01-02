@@ -1118,9 +1118,9 @@ mod tests {
         let index = geojson_index(&data, &json!({"promoteId":"key","buffer":0}));
         let tile = index.tile(0, 0, 0);
         assert_eq!(tile.features.len(), 3);
-        assert!(matches!(tile.features[0].geometry, Geometry::Point([4096, 4096])));
+        std::assert_matches!(tile.features[0].geometry, Geometry::Point([4096, 4096]));
         assert_eq!(tile.features[1].geometry.to_vec(), [vec![[4096, 4096], [6144, 4096]]]);
-        assert!(matches!(tile.features[2].geometry, Geometry::Point([6144, 4096])));
+        std::assert_matches!(tile.features[2].geometry, Geometry::Point([6144, 4096]));
         for feature in &tile.features {
             assert_eq!(feature.id.as_ref().unwrap().wire_id(), Some(42));
             let Properties::Object(props) = &feature.properties else { panic!() };
@@ -1171,7 +1171,7 @@ mod tests {
         let mut patched = vec![(tile, 42)];
         assert!(!index.try_patch_tile(tile, &mut layer, &[(1, 0), (1, 1)], &[0, 1], &mut patched));
         assert_eq!(patched, [(tile, 42)]);
-        assert!(matches!(layer.features[0].geometry, Geometry::Point([4096, _])));
+        std::assert_matches!(layer.features[0].geometry, Geometry::Point([4096, _]));
     }
 
     #[test]
@@ -1180,7 +1180,7 @@ mod tests {
         let index = geojson_index(&data, &json!({"buffer":0}));
         let nw = index.tile(1, 0, 0);
         assert_eq!(nw.features.len(), 1);
-        assert!(matches!(nw.features[0].geometry, Geometry::Point([4096, _])));
+        std::assert_matches!(nw.features[0].geometry, Geometry::Point([4096, _]));
         assert!(nw.features[0].id.is_none());
         assert!(index.tile(1, 1, 1).features.is_empty());
         assert_eq!(index.tile(0, 0, 0).features[0].geometry.iter().len(), 3);
@@ -1191,9 +1191,9 @@ mod tests {
         let data = json!({"type":"MultiPoint","coordinates":[[-179,0],[179,0]]});
         let tile = geojson_index(&data, &json!({})).tile(0, 0, 0);
         assert_eq!(tile.features.len(), 3);
-        assert!(matches!(tile.features[0].geometry, Geometry::Point([8215, 4096])));
+        std::assert_matches!(tile.features[0].geometry, Geometry::Point([8215, 4096]));
         assert_eq!(tile.features[1].geometry.to_vec(), [vec![[23, 4096]], vec![[8169, 4096]]]);
-        assert!(matches!(tile.features[2].geometry, Geometry::Point([-23, 4096])));
+        std::assert_matches!(tile.features[2].geometry, Geometry::Point([-23, 4096]));
 
         let index = geojson_index(&data, &json!({"cluster":true,"generateId":true}));
         assert!(index.features.iter().all(Vec::is_empty));

@@ -210,7 +210,7 @@ fn depth_range(corners: &[Corner]) -> [f64; 2] {
 
 /// The triangles of a convex polygon.
 fn fan(corners: &[Corner]) -> impl Iterator<Item = [Corner; 3]> + '_ {
-    corners[1..].windows(2).map(|edge| [corners[0], edge[0], edge[1]])
+    corners[1..].array_windows().map(|&[a, b]| [corners[0], a, b])
 }
 
 /// A raised roof above output pixels.
@@ -230,7 +230,6 @@ const STRIPS: usize = 8;
 type Line = [f64; 3];
 
 /// The lines along which a roof bends, apart from radial faces.
-#[allow(clippy::large_enum_variant)] // One at a time, on the stack.
 pub(super) enum Creases {
     /// Each bends the whole roof, or is a strip of a curve.
     Across(Vec<Line>),
@@ -606,7 +605,7 @@ pub(super) enum Output<'a> {
     Hits([usize; 4], &'a mut crate::FeatureIndex),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn draw(
     output: Output<'_>,
     layer: &Layer,
@@ -806,8 +805,8 @@ pub(super) fn draw(
                     if let Some(tilt) = tilt {
                         let corner = |p: Point| [p[0], p[1], f64::from(roof.at(p).0) * px_per_m, 0.];
                         let first = corner(part[0]);
-                        for edge in part[1..].windows(2) {
-                            let tri = [first, corner(edge[0]), corner(edge[1])];
+                        for &[a, b] in part[1..].array_windows() {
+                            let tri = [first, corner(a), corner(b)];
                             tilt.polygon(&tri, &mut |seen| {
                                 // From below, a roof shows its other side.
                                 let turns = |[a, b, c]: [Corner; 3]| {
@@ -826,8 +825,8 @@ pub(super) fn draw(
                         [x, y, 1. / w, 0.]
                     };
                     let first = corner(part[0]);
-                    for edge in part[1..].windows(2) {
-                        fill([first, corner(edge[0]), corner(edge[1])], [inv_bottom, 1. / top]);
+                    for &[a, b] in part[1..].array_windows() {
+                        fill([first, corner(a), corner(b)], [inv_bottom, 1. / top]);
                     }
                 };
                 for triangle in triangles {

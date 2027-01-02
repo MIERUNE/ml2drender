@@ -38,7 +38,7 @@ mod tests {
         let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data");
         assert_eq!(EPSG_CODES.len(), catalog::LENGTHS.len());
         assert_eq!(EPSG_CODES.len() + 1, catalog::STARTS.len());
-        assert!(EPSG_CODES.windows(2).all(|w| w[0] < w[1]));
+        assert!(EPSG_CODES.array_windows().all(|[a, b]| a < b));
         for (&code, &len) in EPSG_CODES.iter().zip(catalog::LENGTHS) {
             let json = epsg(code).unwrap();
             assert_eq!(json.len(), len as usize);

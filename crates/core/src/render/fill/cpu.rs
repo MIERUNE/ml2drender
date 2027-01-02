@@ -44,7 +44,7 @@ pub(super) fn clip_outline_edge_z0(
 }
 
 /// Outlines are drawn after all fills (MapLibre's separate outline pass).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
     target: &mut Target,
     ctx: &Ctx,
