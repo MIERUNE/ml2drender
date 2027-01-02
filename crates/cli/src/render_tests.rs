@@ -339,6 +339,14 @@ pub fn run(root: &Path, filter: Option<&str>) {
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
     let exclusions = read_json(&crate::test_data().join("exclusions.json"));
+    #[cfg(feature = "gpu")]
+    let exclusions = {
+        let mut rules = exclusions;
+        if suite.gpu.is_some() {
+            rules["globe_layer_types"].as_object_mut().unwrap().remove("fill-extrusion");
+        }
+        rules
+    };
     #[cfg(feature = "font-faces")]
     let exclusions = {
         let mut rules = exclusions;
@@ -1182,13 +1190,11 @@ fn style_exclusion(ex: &Value, style: &Value, is_static: bool) -> Option<String>
         return Some("non-mercator projection".into());
     }
     let globe = matches!(style["projection"]["type"].as_str(), Some("globe" | "vertical-perspective"));
-    if globe && style["layers"].as_array().is_some_and(|l| l.iter().any(|l| l["type"] == "fill-extrusion")) {
-        return Some("fill-extrusion on a globe (3D)".into());
-    }
     let layers = style["layers"].as_array().into_iter().flatten();
     let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
     let checks = [
         layers.clone().find_map(|l| rule("layer_types", l["type"].as_str()?)),
+        layers.clone().filter(|_| globe).find_map(|l| rule("globe_layer_types", l["type"].as_str()?)),
         layers.clone().find_map(|l| l["layout"].as_object()?.keys().find_map(|k| rule("layout_properties", k))),
         sources.clone().find_map(|s| rule("source_types", s["type"].as_str()?)),
         sources.clone().find_map(|s| rule("source_encodings", s["encoding"].as_str()?)),
@@ -1377,7 +1383,8 @@ mod tests {
 
     #[test]
     fn static_zero_exaggeration_keeps_other_exclusions() {
-        let rules = json!({"style_properties":{"terrain":"terrain"}});
+        let rules =
+            json!({"style_properties":{"terrain":"terrain"}, "globe_layer_types":{"fill-extrusion":"building"}});
         let style = json!({
             "projection":{"type":"globe"}, "pitch":60,
             "terrain":{"source":"dem","exaggeration":0},

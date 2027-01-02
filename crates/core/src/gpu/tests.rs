@@ -4770,3 +4770,281 @@ fn projected_pitch_expands_the_cover_and_updates_hits_before_drawing() {
     assert!(!r.set_gpu_pitch(30.));
     assert!(matches!(r.gpu_frame_at_pitch(30.), Err(Error::Unsupported(_))));
 }
+
+/// Hills on a globe or in its transition, which have more of the map in front of the camera than level ground.
+fn globe_hills(globeness: f64, view: View) -> Renderer {
+    let data = json!({"type":"FeatureCollection","features":(0..40).map(|i| {
+        let [x, y] = [0, 1].map(|k| view.center[k] + ([i % 8, i / 8][k] as f64 - 4.) * 90. / 2f64.powf(view.zoom));
+        let s = 50. / 2f64.powf(view.zoom);
+        json!({"type":"Feature","id":i + 1,"properties":{},"geometry":{"type":"Polygon",
+            "coordinates":[[[x, y], [x + s, y], [x + s, y + s], [x, y + s], [x, y]]]}})
+    }).collect::<Vec<_>>()});
+    let end = view.zoom / (1. - globeness);
+    let blend = json!(["interpolate", ["linear"], ["zoom"], 0, "vertical-perspective", end, "mercator"]);
+    let projection = if globeness == 1. { json!("vertical-perspective") } else { blend };
+    let style = json!({"version":8,"projection":{"type":projection},
+        "sky":{"atmosphere-blend":1},
+        "sources":{"s":{"type":"geojson","data":data}},
+        "layers":[{"id":"all","type":"background","paint":{"background-color":"blue"}},
+            {"id":"area","type":"fill","source":"s","paint":{"fill-color":"red"}},
+            {"id":"edge","type":"line","source":"s","paint":{"line-color":"white","line-width":3}}]});
+    Renderer::new(&style.to_string(), view).unwrap()
+}
+
+/// The lowest and the highest place are parts of the height of the camera.
+fn hills_around(view: &View, pitch: f64, low: f64, high: f64) -> ([f64; 4], [u32; 2], Vec<f32>) {
+    let n = 65;
+    let reach = (1200. / 2f64.powf(view.zoom)).min(80.);
+    let [x, y] = view.center;
+    let altitude = super::bent::Eye::tilted(view, 1., pitch.to_radians().sin_cos().into()).altitude();
+    let [low, high] = [low, high].map(|part| (part * altitude) as f32);
+    let wave = |i: usize| (i as f32 * 1.1).sin();
+    let at = |i: usize| low + (high - low) * (0.5 + 0.5 * wave(i % n) * wave(i / n));
+    ([x - reach, y - reach / 2., x + reach, y + reach / 2.], [n as u32; 2], (0..n * n).map(at).collect())
+}
+
+#[test]
+fn a_larger_picture_of_a_globe_is_the_same_within_the_view() {
+    for (globeness, zoom, pitch, bearing) in
+        [(1., 6., 60., 25.), (1., 3., 45., 0.), (1., 7., 0., 40.), (0.6, 9., 50., 200.)]
+    {
+        let view = View { center: [10., 40.], zoom, bearing, width: 200, height: 160, pixel_ratio: 1., ..view() };
+        let mut r = globe_hills(globeness, view);
+        assert!(r.set_pitch(pitch));
+        let level = r.render().unwrap();
+        let (bounds, size, heights) = hills_around(&view, pitch, 0., 0.4);
+        r.set_terrain(bounds, size.map(|n| n as _), heights).unwrap();
+        r.prepare_perspective_at_pitch(pitch).unwrap();
+        r.settle_gpu_ground();
+        let more = r.gpu.larger;
+        assert!(more.iter().sum::<f64>() > 20., "{globeness} {zoom} {more:?}");
+        let [left, top, right, bottom] = more.map(|n| n as usize);
+        r.gpu.ground_pitch = Some(pitch);
+        let picture = r.render().unwrap();
+        r.gpu.ground_pitch = None;
+        let w = 200 + left + right;
+        assert_eq!(picture.len(), w * (160 + top + bottom) * 4);
+        let inside = picture.chunks(w * 4).skip(top).take(160).flat_map(|row| &row[left * 4..(left + 200) * 4]);
+        // A plain picture has the size of the view again.
+        assert!(r.render().unwrap() == level);
+        let off: Vec<u8> = level.iter().zip(inside).map(|(a, b)| a.abs_diff(*b)).filter(|d| *d > 2).collect();
+        // Edges can fall on the other side of a pixel, since places in the picture are interpolated.
+        assert!(off.len() < 400, "{globeness} {zoom} {} {:?}", off.len(), off.iter().max());
+    }
+}
+
+#[test]
+fn the_picture_of_a_globe_has_all_ground_that_shows() {
+    for (globeness, zoom, pitch, bearing) in
+        [(1., 7., 60., 25.), (1., 5., 30., 0.), (1., 7., 0., 40.), (0.6, 9., 50., 200.), (0.1, 9., 60., 10.)]
+    {
+        let view = View { center: [10., 40.], zoom, bearing, width: 200, height: 160, pixel_ratio: 1., ..view() };
+        for (low, high) in [(0., 0.4), (-0.4, 0.), (-0.2, 0.2)] {
+            let mut r = globe_hills(globeness, view);
+            let (bounds, size, heights) = hills_around(&view, pitch, low, high);
+            r.set_terrain(bounds, size.map(|n| n as _), heights).unwrap();
+            r.prepare_perspective_at_pitch(pitch).unwrap();
+            r.settle_gpu_ground();
+            let ground = r.software_globe_ground().unwrap();
+            let [left, top, right, bottom] = r.gpu.larger;
+            let (mut shown, mut without) = (0, 0);
+            for (x, y) in (0..160).step_by(4).flat_map(|y| (0..200).step_by(4).map(move |x| (x, y))) {
+                let Some((m, _)) = ground.pick([x as f64 + 0.5, y as f64 + 0.5]) else { continue };
+                let [u, v] = ground.in_picture(m);
+                shown += 1;
+                let inside = (0. ..200. + left + right).contains(&u) && (0. ..160. + top + bottom).contains(&v);
+                without += usize::from(!inside);
+            }
+            assert!(shown > 1000, "{shown}");
+            assert_eq!(without, 0, "{globeness} {zoom} {pitch} {low} {high} {:?} of {shown}", r.gpu.larger);
+            r.render_at_pitch(pitch).unwrap();
+        }
+    }
+}
+
+/// Mountains that are higher than what the tiles are chosen for.
+#[test]
+fn the_picture_of_a_globe_with_mountains_has_all_ground_that_shows() {
+    let view = View { center: [10., 40.], zoom: 10., bearing: 20., width: 1024, height: 768, ..view() };
+    let mut r = globe_hills(1., view);
+    let (bounds, size, heights) = hills_around(&view, 60., 0.3, -0.9);
+    r.set_terrain(bounds, size.map(|n| n as _), heights).unwrap();
+    r.prepare_perspective_at_pitch(60.).unwrap();
+    r.settle_gpu_ground();
+    let ground = r.software_globe_ground().unwrap();
+    let [left, top, right, bottom] = r.gpu.larger;
+    assert!(left + top + right + bottom > 100.);
+    let (w, h) = (1024. + left + right, 768. + top + bottom);
+    for (x, y) in (0..=48).flat_map(|y| (0..=64).map(move |x| (x, y))) {
+        let Some((m, _)) = ground.pick([x as f64 * 15.9 + 0.5, y as f64 * 15.9 + 0.5]) else { continue };
+        let [u, v] = ground.in_picture(m);
+        assert!((0. ..w).contains(&u) && (0. ..h).contains(&v), "{x} {y} {u} {v} {:?}", r.gpu.larger);
+    }
+}
+
+/// Hills in an explicit CRS.
+fn projected_hills(pitch: f64, bearing: f64, low: f64, high: f64) -> (Renderer, crate::reproject::ProjectedView) {
+    let square = |i: usize| {
+        let [x, y] = [i % 8, i / 8].map(|k| 0.018 * (k as f64 - 4.));
+        let s = 0.01;
+        json!({"type":"Feature","id":i + 1,"properties":{},"geometry":{"type":"Polygon",
+            "coordinates":[[[x, y], [x + s, y], [x + s, y + s], [x, y + s], [x, y]]]}})
+    };
+    let features: Vec<J> = (0..64).map(square).collect();
+    let layers = [
+        json!({"id":"all","type":"background","paint":{"background-color":"blue"}}),
+        json!({"id":"area","source":"s","type":"fill","paint":{"fill-color":"red"}}),
+        json!({"id":"edge","source":"s","type":"line","paint":{"line-color":"white","line-width":3}}),
+    ];
+    let mut r = renderer(&features, &layers, view());
+    let crs = ml2d_projection::test_crs::geographic();
+    let mut v = crate::reproject::ProjectedView::fit(&crs, [-0.03, -0.02, 0.03, 0.02], 240, 1., 0);
+    v.bearing = bearing;
+    r.set_projected_view(&v).unwrap();
+    // Meters of the height of the camera.
+    let altitude = 1.5 * 0.04 * 111_320. * pitch.to_radians().cos();
+    let n = 97;
+    let wave = |i: usize| (i as f64 * 1.3).sin();
+    let at = |i: usize| ((low + (high - low) * (0.5 + 0.5 * wave(i % n) * wave(i / n))) * altitude) as f32;
+    r.set_terrain([-0.3, -0.3, 0.3, 0.3], [n as _; 2], (0..n * n).map(at).collect()).unwrap();
+    (r, v)
+}
+
+#[test]
+fn software_terrain_in_a_crs_shows_the_map_as_far_as_the_ground() {
+    let bare = |picture: &[u8]| picture.as_chunks::<4>().0.iter().filter(|p| **p == [202, 219, 184, 255]).count();
+    for (pitch, bearing) in [(0., 30.), (30., 0.), (60., 25.), (60., 200.)] {
+        for (low, high) in [(0., 0.4), (-0.4, 0.), (-0.2, 0.2), (0.3, 0.3)] {
+            let (mut r, view) = projected_hills(pitch, bearing, low, high);
+            let hilly = r.render_at_pitch(pitch).unwrap();
+            assert_eq!(hilly.len(), view.width as usize * view.height as usize * 4);
+            assert_eq!(bare(&hilly), 0, "{pitch} {bearing} {low} {high}");
+            assert!(r.render_at_pitch(pitch).unwrap() == hilly);
+            // Nor does the renderer keep the size of the picture.
+            assert_eq!(r.gpu.larger, [0.; 4]);
+            let (mut fresh, _) = projected_hills(pitch, bearing, low, high);
+            fresh.prepare_perspective_at_pitch(pitch).unwrap();
+            fresh.settle_gpu_ground();
+            assert_eq!(fresh.gpu.larger == [0.; 4], low == high, "{:?}", fresh.gpu.larger);
+            assert!(fresh.render_at_pitch(pitch).unwrap() == hilly);
+        }
+    }
+}
+
+#[test]
+fn a_larger_picture_of_a_crs_is_the_same_within_the_view() {
+    for (pitch, bearing) in [(0., 30.), (45., 0.), (60., 205.)] {
+        let (mut r, view) = projected_hills(pitch, bearing, -0.2, 0.3);
+        r.set_gpu_pitch(pitch);
+        let level = r.render().unwrap();
+        r.prepare_perspective_at_pitch(pitch).unwrap();
+        r.settle_gpu_ground();
+        let [left, top, right, bottom] = r.gpu.larger.map(|n| n as usize);
+        r.gpu.ground_pitch = Some(pitch);
+        let picture = r.render().unwrap();
+        r.gpu.ground_pitch = None;
+        let [width, height] = [view.width, view.height].map(|n| n as usize);
+        let w = width + left + right;
+        assert_eq!(picture.len(), w * (height + top + bottom) * 4);
+        assert!(left + top + right + bottom > 20);
+        let inside = picture.chunks(w * 4).skip(top).take(height).flat_map(|row| &row[left * 4..(left + width) * 4]);
+        // A plain picture has the size of the view again.
+        assert!(r.render().unwrap() == level);
+        let off = level.iter().zip(inside).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert!(off < 400, "{pitch} {off}");
+    }
+}
+
+#[test]
+fn a_larger_picture_finds_what_it_shows() {
+    let check = |r: &mut Renderer, pitch: f64, width: usize, name: &str| {
+        r.enable_feature_queries();
+        let pixels = r.render_at_pitch(pitch).unwrap();
+        let index = r.take_feature_index().unwrap();
+        let (mut seen, height) = ([0; 2], pixels.len() / 4 / width);
+        for (x, y) in (1..height).step_by(5).flat_map(|y| (1..width).step_by(5).map(move |x| (x, y))) {
+            // Not next to an edge.
+            let color = |x: usize, y: usize| &pixels[(y * width + x) * 4..][..4];
+            let red = color(x, y) == [255, 0, 0, 255];
+            let around = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)];
+            let inside = around.iter().all(|&(u, v)| u < width && v < height && color(u, v) == color(x, y));
+            if !inside || !(red || color(x, y) == [0, 0, 255, 255]) {
+                continue;
+            }
+            let at = [x as f64 + 0.5, y as f64 + 0.5];
+            let found = index.query_json(&json!({"bounds":[at[0],at[1],at[0],at[1]]}).to_string()).unwrap();
+            assert_eq!(found.contains("area"), red, "{name} {pitch} {at:?} {found}");
+            seen[usize::from(red)] += 1;
+        }
+        assert!(seen.iter().all(|n| *n > 50), "{name} {seen:?}");
+    };
+    for (pitch, bearing) in [(0., 30.), (60., 25.), (45., 200.)] {
+        let (mut r, view) = projected_hills(pitch, bearing, -0.2, 0.3);
+        check(&mut r, pitch, view.width as usize, "CRS");
+        for (globeness, zoom) in [(1., 7.), (0.6, 9.)] {
+            let view = View {
+                center: [10., 40.],
+                zoom,
+                bearing,
+                width: 200,
+                height: 160,
+                pixel_ratio: 1.,
+                ..super::tests::view()
+            };
+            let mut r = globe_hills(globeness, view);
+            let (bounds, size, heights) = hills_around(&view, pitch, -0.2, 0.3);
+            r.set_terrain(bounds, size.map(|n| n as _), heights).unwrap();
+            check(&mut r, pitch, 200, "globe");
+        }
+    }
+}
+
+#[test]
+fn a_host_that_prepares_no_larger_picture_gets_one_without_its_edges() {
+    let style = json!({"version":8,"sources":{"v":{"type":"vector","maxzoom":22,"tiles":["https://t/{z}/{x}/{y}"]}},
+        "layers":[{"id":"all","type":"background","paint":{"background-color":"blue"}},
+            {"id":"a","type":"fill","source":"v","source-layer":"a"}]});
+    let crs = ml2d_projection::test_crs::geographic();
+    // Level ground ends just before the next row of tiles.
+    let projected = crate::reproject::ProjectedView::fit(&crs, [-0.03, -0.038, 0.03, 0.002], 800, 1., 0);
+    for globe in [false, true] {
+        let mut style = style.clone();
+        let view = View { center: [10., 40.], zoom: 7., bearing: 25., width: 200, height: 160, ..view() };
+        if globe {
+            style["projection"] = json!({"type":"vertical-perspective"});
+        }
+        let fetch = |r: &mut Renderer| {
+            for _ in 0..8 {
+                r.settle_gpu_ground();
+                for need in r.needs() {
+                    r.provide(&need.url, None);
+                }
+            }
+        };
+        let make = || {
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            let (bounds, size, heights) = if globe {
+                hills_around(&view, 60., -0.2, 0.3)
+            } else {
+                r.set_projected_view(&projected).unwrap();
+                let hills = (0..97 * 97).map(|i| ((i % 97) as f32 * 1.3).sin() * 700.).collect();
+                ([-0.3, -0.3, 0.3, 0.3], [97; 2], hills)
+            };
+            r.set_terrain(bounds, size.map(|n| n as _), heights).unwrap();
+            r
+        };
+        let mut r = make();
+        r.set_gpu_pitch(60.);
+        fetch(&mut r);
+        let plain = r.render_at_pitch(60.).unwrap();
+        // It does show the edges with the tiles of the larger picture.
+        let mut r = make();
+        r.prepare_perspective_at_pitch(60.).unwrap();
+        fetch(&mut r);
+        assert!(r.gpu.larger != [0.; 4]);
+        let whole = r.render_at_pitch(60.).unwrap();
+        assert!(r.gpu.larger != [0.; 4]);
+        // A globe needs the same tiles for both.
+        assert_eq!(whole == plain, globe);
+    }
+}

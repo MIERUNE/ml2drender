@@ -529,3 +529,55 @@ fn a_tilted_map_fills_a_shape_in_the_second_copy_of_the_world() {
     let filled = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
     assert!(filled > 250, "{filled}");
 }
+
+/// The background has the same pattern, but finds the place on the ground for every pixel.
+#[test]
+fn a_tilted_map_shows_the_same_pattern_in_shapes_as_in_the_background() {
+    let row: Vec<u8> = (0..32).flat_map(|x| if x < 16 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+    // Another color in a corner tells up from down.
+    let png = [row.repeat(20), [0, 0, 255, 255].repeat(32 * 12)].concat();
+    let png = encode_png(&png, 32, 32).unwrap();
+    let draw = |layer: serde_json::Value, zoom: f64, pitch: f64, center: [f64; 2], pixel_ratio: f64| {
+        let (x, y) = (center[0], center[1]);
+        // Some corners are behind the camera.
+        let ring = [[x - 90., y - 30.], [x + 90., y - 30.], [x + 90., y + 40.], [x - 90., y + 40.], [x - 90., y - 30.]];
+        let style = serde_json::json!({
+            "version": 8, "sprite": "/sprite",
+            "sources": {"s": {"type": "geojson", "data": {"type": "Polygon", "coordinates": [ring]}}},
+            "layers": [layer]
+        });
+        let view = View {
+            center,
+            zoom,
+            bearing: 20.,
+            width: 256,
+            height: 256,
+            pixel_ratio,
+            tiled: false,
+            ..View::tile(0, 0, 0, 256)
+        };
+        let mut r = Renderer::new(&style.to_string(), view).unwrap();
+        assert!(r.set_pitch(pitch));
+        for need in r.needs() {
+            let json = br#"{"stripe":{"x":0,"y":0,"width":32,"height":32,"pixelRatio":1}}"#;
+            r.provide(&need.url, Some(if need.url.ends_with(".json") { json } else { &png }));
+        }
+        r.render().unwrap()
+    };
+    let fill = serde_json::json!({"id": "f", "type": "fill", "source": "s",
+        "paint": {"fill-pattern": "stripe", "fill-antialias": false}});
+    let background = serde_json::json!({"id": "b", "type": "background", "paint": {"background-pattern": "stripe"}});
+    for (zoom, pitch, center, ratio) in [
+        (3.4, 45., [0., 0.], 1.),
+        (3.4, 50., [30., 20.], 2.),
+        (4.4, 60., [-175., -10.], 1.),
+        (6.8, 60., [100., 30.], 1.),
+        (4., 0.5, [12., 40.], 1.),
+    ] {
+        let [a, b] = [&fill, &background].map(|layer| draw(layer.clone(), zoom, pitch, center, ratio));
+        let pixels = || a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, _)| a[3] == 255);
+        let other = pixels().filter(|(a, b)| (a[0] > a[2]) != (b[0] > b[2])).count();
+        assert!(pixels().count() > a.len() / 4 * 9 / 10);
+        assert!(other < 20, "{other} pixels differ at zoom {zoom}");
+    }
+}
