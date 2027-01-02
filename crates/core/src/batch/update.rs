@@ -10,7 +10,7 @@ pub(crate) struct BatchState {
     /// A multi-part snapshot stays invisible until its final validation.
     importing: Option<Import>,
     /// Shared by replacements and edits, so an old patch cannot target a new batch.
-    serial: u32,
+    pub(super) serial: u32,
 }
 
 impl BatchState {
@@ -27,10 +27,10 @@ impl BatchState {
 }
 
 impl Renderer {
-    /// Attach projected features to a GeoJSON source for subsequent WebGPU frames.
+    /// Attach projected features to a GeoJSON source for CPU and WebGPU frames.
     /// Each feature has a unique string or safe integer ID. Coordinates use the
     /// projected view's CRS (east, north). Returns the revision for the next edit.
-    pub fn set_gpu_batch(&mut self, source: &str, projjson: &str, features: &J) -> Result<u32, Error> {
+    pub fn set_batch(&mut self, source: &str, projjson: &str, features: &J) -> Result<u32, Error> {
         self.install_batch(source, projjson, parse(features)?)
     }
 
@@ -53,12 +53,13 @@ impl Renderer {
         let revision = batch.revision;
         batches.importing = None;
         src.storage = SourceStorage::Batch(Box::new(batch));
+        self.invalidate_frame();
         Ok(revision)
     }
 
     /// Replace existing IDs in place, append new ones and remove IDs. All
     /// validation precedes mutation. A stale revision requires a fresh snapshot.
-    pub fn edit_gpu_batch(&mut self, source: &str, base: u32, upsert: &J, remove: &J) -> Result<u32, Error> {
+    pub fn edit_batch(&mut self, source: &str, base: u32, upsert: &J, remove: &J) -> Result<u32, Error> {
         self.patch_batch(source, base, parse(upsert)?, remove)
     }
 
@@ -86,6 +87,7 @@ impl Renderer {
         batches.importing = None;
         batch.edit(BatchUpdate { upsert: rows, remove: removed });
         batch.revision = revision;
+        self.invalidate_frame();
         Ok(revision)
     }
 
@@ -93,7 +95,7 @@ impl Renderer {
     /// begin, append*, commit for one source. Intermediate revisions are zero.
     /// Dropping a renderer or interrupting the sequence discards staged rows.
     #[doc(hidden)]
-    pub fn gpu_batch_json(&mut self, json: &[u8]) -> Result<u32, Error> {
+    pub fn apply_batch_json(&mut self, json: &[u8]) -> Result<u32, Error> {
         // Take before decoding so even a malformed part aborts the import.
         let pending = self.batch_state.importing.take();
         let Request { source, crs, features, base, upsert, remove, part } =
@@ -115,6 +117,7 @@ impl Renderer {
                     return self.install_batch(&source, &import.crs, import.rows);
                 }
                 (Part::Abort, _, None, None) => {}
+                (Part::Detach, None, None, None) => self.remove_batch(&source),
                 _ => return Err(invalid()),
             }
             return Ok(0);
@@ -132,9 +135,10 @@ impl Renderer {
     }
 
     /// Restore the underlying GeoJSON source with fresh tile caches.
-    pub fn remove_gpu_batch(&mut self, source: &str) {
+    pub fn remove_batch(&mut self, source: &str) {
         if let Some(src) = self.sources.get_mut(source) {
             src.remove_batch();
+            self.invalidate_frame();
         }
         self.retain_batch_resources(|id| id != source);
     }
@@ -171,6 +175,7 @@ enum Part {
     Append,
     Commit,
     Abort,
+    Detach,
 }
 
 // Deserialize each feature straight into its final row. Only one temporary
@@ -218,4 +223,33 @@ fn read_rows<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Arc<Row>>>, D
     }
 
     d.deserialize_seq(Features).map(Some)
+}
+
+impl Renderer {
+    pub(crate) fn retain_batch_resources(&mut self, keep: impl Fn(&str) -> bool) {
+        self.batch_state.retain(&keep);
+        #[cfg(feature = "gpu-prototype")]
+        self.retain_batch_meshes(keep);
+    }
+}
+
+// Compatibility with hosts using the original WebGPU-only API.
+#[cfg(feature = "gpu-prototype")]
+impl Renderer {
+    pub fn set_gpu_batch(&mut self, source: &str, projjson: &str, features: &J) -> Result<u32, Error> {
+        self.set_batch(source, projjson, features)
+    }
+
+    pub fn edit_gpu_batch(&mut self, source: &str, base: u32, upsert: &J, remove: &J) -> Result<u32, Error> {
+        self.edit_batch(source, base, upsert, remove)
+    }
+
+    #[doc(hidden)]
+    pub fn gpu_batch_json(&mut self, json: &[u8]) -> Result<u32, Error> {
+        self.apply_batch_json(json)
+    }
+
+    pub fn remove_gpu_batch(&mut self, source: &str) {
+        self.remove_batch(source)
+    }
 }

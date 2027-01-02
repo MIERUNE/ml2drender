@@ -1,6 +1,8 @@
 //! Line layers: port of MapLibre's `LineBucket.addLine` geometry and the `line` shader.
 
 mod atlas;
+mod batch;
+pub(crate) use batch::draw_batch;
 mod cpu;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
@@ -33,7 +35,9 @@ pub(super) use style::{PAINT_SPEC, evaluate_pad_px};
 #[cfg(test)]
 use tessellate::offset_distances;
 use tessellate::{Builder, LineSlice, P, Vertex, add, mag, mult, overscaling, path_ranges, perp, sub, trim_path, unit};
-pub(super) use tessellate::{EXTRUDE_SCALE, MAX_OFFSET_MITER_LENGTH, offset_fallback, offset_near_join};
+pub(super) use tessellate::{
+    COS_HALF_SHARP_CORNER, EXTRUDE_SCALE, MAX_OFFSET_MITER_LENGTH, offset_fallback, offset_near_join,
+};
 use tile::{FeaturePaints, LineScratch, LineTile, StrokeClip};
 #[cfg(test)]
 use warped::edge_anchored;

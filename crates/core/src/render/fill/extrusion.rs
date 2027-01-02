@@ -316,8 +316,10 @@ impl PatternImages for Shared<'_> {
 
 /// The software renderer reads the images themselves. The place of one is its position here.
 #[derive(Default)]
+#[cfg(feature = "cpu")]
 pub(crate) struct ImageList(pub(crate) std::cell::RefCell<Vec<Rc<StyleImage>>>);
 
+#[cfg(feature = "cpu")]
 impl PatternImages for ImageList {
     fn image(&self, image: &Rc<StyleImage>) -> Image {
         let mut list = self.0.borrow_mut();
@@ -876,7 +878,7 @@ fn build_mesh(
                                 camera.clip_triangle(tri.map(vertex), |pos, above| {
                                     let shade = if radius > 0. { ao * (1. - above / radius).max(0.) } else { 0. };
                                     let grad = if gradient > 0. && height > foot {
-                                        0.72 + 0.28 * (above / (height - foot)).clamp(0., 1.)
+                                        light.gradient(above, foot, height)
                                     } else {
                                         1.
                                     };
@@ -894,11 +896,8 @@ fn build_mesh(
                         let cz = ((anchor + c[2]) as f32).to_bits();
                         rows.push([ax, ay, az, wall_rgba]);
                         rows.push([dx, dy, dz, wall_h]);
-                        let (Some([at, size, ratio]), Some(reach)) = (image, &reach) else {
-                            rows.push([WALL_TAG, cz, wall_rgba, 0]);
-                            return;
-                        };
                         rows.push([WALL_TAG, cz, wall_rgba, (foot as f32).to_bits()]);
+                        let (Some([at, size, ratio]), Some(reach)) = (image, &reach) else { return };
                         let [from, to] = [a, d].map(|v| u32::from(reach.at([v[0], v[1]])));
                         patterns.push([at, size | reach.first << 24, ratio, from | to << 16]);
                     });

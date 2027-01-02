@@ -103,6 +103,8 @@ impl Renderer {
     /// file is that of its pixels, except that a PNG has its data in several chunks.
     #[doc(hidden)]
     pub fn render_still(&mut self, oldest: u64, format: RowFormat) -> Result<Still, Error> {
+        #[cfg(feature = "gpu-prototype")]
+        self.forget_larger_picture();
         if let Some([w, h]) = self.still_size().filter(|[w, h]| w * h > LARGE)
             && let Some(file) = self.encode_bands(oldest, [w, h], BAND.div_ceil(w), format)?
         {
@@ -171,6 +173,8 @@ impl Renderer {
         rows: usize,
         sink: &mut dyn FnMut(&[[u8; 4]]) -> bool,
     ) -> Result<bool, Error> {
+        #[cfg(feature = "gpu-prototype")]
+        self.forget_larger_picture();
         // Nothing of this projection shows. The ordinary path has no picture to draw either.
         if self.active_warp().is_some_and(|w| w.is_empty()) {
             return Ok(false);
@@ -193,6 +197,7 @@ impl Renderer {
 
     /// What a frame changes in the renderer before it draws.
     pub(crate) fn begin_bands(&mut self, oldest: u64) -> Result<(), Error> {
+        self.validate_batches()?;
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }

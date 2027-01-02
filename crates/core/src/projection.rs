@@ -446,7 +446,7 @@ impl Projection {
     /// Cache the longitudes once and evaluate latitude once per row.
     pub(crate) fn pattern_grid(&self) -> Option<PatternGrid<'_>> {
         let Method::Globe(g) = &self.0 else { return None };
-        let n = Globe::limb_cells(g.world_size)?;
+        let n = outline_cells(g.world_size)?;
         if n != 128
             || g.tilt.is_some()
             || g.globeness != 1.
@@ -633,7 +633,7 @@ impl Projection {
         if g.globeness < 0.9999 || g.tilt.is_some() {
             return None;
         }
-        let cells = Globe::limb_cells(g.world_size)?;
+        let cells = outline_cells(g.world_size)?;
         let screen = |[x, y, z]: [f64; 3]| {
             let s = g.dist / (g.dist + g.radius * (1.0 - z));
             [x * s, y * s]
@@ -728,6 +728,20 @@ impl Projection {
             (u_min, u_max) = (l_min, l_max);
         }
         Some((triangles, inner))
+    }
+}
+
+/// GL JS halves subdivisions per tile down to 32. Across the world this gives
+/// 128 cells through z2 and 256 at z3. Bound the cost at higher zooms, where
+/// the horizon may span several tile LODs and a uniform mesh is less useful.
+pub(crate) fn outline_cells(world_size: f64) -> Option<usize> {
+    const Z3: f64 = 512.0 * 8.0 * (1.0 - 1e-9);
+    if world_size >= 2.0 * Z3 {
+        None
+    } else if world_size >= Z3 {
+        Some(256)
+    } else {
+        Some(128)
     }
 }
 
@@ -1002,20 +1016,6 @@ impl Globe {
 
     // Leave the exact horizon test (tolerance 1e-12) a wide rounding margin.
     const HORIZON_PAD: f64 = 1e-9;
-
-    // GL JS halves subdivisions per tile down to 32. Across the world this gives
-    // 128 cells through z2 and 256 at z3. Bound the cost at higher zooms, where
-    // the horizon may span several tile LODs and a uniform mesh is less useful.
-    fn limb_cells(world_size: f64) -> Option<usize> {
-        const Z3: f64 = 512.0 * 8.0 * (1.0 - 1e-9);
-        if world_size >= 2.0 * Z3 {
-            None
-        } else if world_size >= Z3 {
-            Some(256)
-        } else {
-            Some(128)
-        }
-    }
 
     fn new([lon_0, lat_0]: [f64; 2], radius: f64, dist: f64, world_size: f64, globeness: f64) -> Self {
         let phi_0 = lat_0.clamp(-90.0, 90.0).to_radians();
@@ -1361,7 +1361,7 @@ mod tests {
 
     #[test]
     fn globe_limb_resolution_at_integer_zooms() {
-        let cells = |z: f64| Globe::limb_cells(512.0 * 2f64.powf(z));
+        let cells = |z: f64| outline_cells(512.0 * 2f64.powf(z));
         assert_eq!(cells(2.999999), Some(128));
         assert_eq!(cells(3.0), Some(256));
         assert_eq!(cells(3.999999), Some(256));

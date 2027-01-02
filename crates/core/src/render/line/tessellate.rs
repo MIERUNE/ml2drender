@@ -4,7 +4,7 @@ use crate::render::EXTENT;
 use std::ops::Range;
 
 pub(in crate::render) const EXTRUDE_SCALE: f64 = 63.0;
-const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
+pub(in crate::render) const COS_HALF_SHARP_CORNER: f64 = 0.7933533402912352; // cos(75° / 2)
 const SHARP_CORNER_OFFSET: f64 = 15.0;
 const DEG_PER_TRIANGLE: f64 = 20.0;
 pub(in crate::render) const MAX_OFFSET_MITER_LENGTH: f64 = 2.0;
@@ -195,7 +195,6 @@ pub(super) fn trim_path(vertices: &[P], is_polygon: bool) -> Option<Range<usize>
 }
 
 impl Builder {
-    #[cfg(any(test, feature = "gpu-prototype"))]
     pub(super) fn as_slice(&self) -> LineSlice<'_> {
         LineSlice {
             vertices: &self.vertices,

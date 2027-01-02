@@ -1,5 +1,4 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
-#[cfg(feature = "gpu-prototype")]
 pub(crate) mod batch;
 pub(crate) mod deferred;
 #[cfg(feature = "gpu-prototype")]
@@ -280,8 +279,7 @@ pub(crate) struct LayerIndex {
     #[cfg(feature = "gpu-prototype")]
     buildings: Vec<extrusion::Placement>,
     /// Of features without tiles, instead of records.
-    #[cfg(feature = "gpu-prototype")]
-    batch: Option<crate::batch::BatchHits>,
+    batch: Option<Box<crate::batch::BatchHits>>,
     records: Vec<Record>,
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
@@ -319,7 +317,6 @@ impl LayerIndex {
             },
             #[cfg(feature = "gpu-prototype")]
             buildings: Vec::new(),
-            #[cfg(feature = "gpu-prototype")]
             batch: None,
             records: Vec::new(),
             shapes: Vec::new(),
@@ -339,10 +336,10 @@ impl LayerIndex {
 
     pub(crate) fn is_empty(&self) -> bool {
         #[cfg(feature = "gpu-prototype")]
-        if !self.buildings.is_empty() || self.batch.is_some() {
+        if !self.buildings.is_empty() {
             return false;
         }
-        self.records.is_empty() && self.delta.as_ref().is_none_or(|d| d.base.records.is_empty())
+        self.batch.is_none() && self.records.is_empty() && self.delta.as_ref().is_none_or(|d| d.base.records.is_empty())
     }
 
     #[cfg(test)]
@@ -445,10 +442,9 @@ impl FeatureIndex {
     }
 
     /// The hits of a layer whose features have no tiles.
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn batch_layer(&mut self, layer: &Layer, clip: [usize; 4], hits: crate::batch::BatchHits) {
         self.begin_layer(layer, clip);
-        self.active().batch = Some(hits);
+        self.active().batch = Some(Box::new(hits));
         self.finish();
     }
 
@@ -462,6 +458,7 @@ impl FeatureIndex {
 
     /// By the position of each layer in the style.
     #[cfg(feature = "gpu-prototype")]
+    #[cfg(feature = "cpu")]
     pub(crate) fn sort_layers(&mut self, order: &HashMap<&str, usize>) {
         self.layers.sort_by_key(|layer| order.get(layer.info.id.as_str()));
     }
@@ -647,7 +644,6 @@ impl FeatureIndex {
             } else {
                 bounds
             };
-            #[cfg(feature = "gpu-prototype")]
             if let Some(batch) = &layer.batch {
                 batch.query(&layer.info, bounds, filter.as_ref(), |hit| {
                     hits.serialize_element(hit).map_err(json_error)

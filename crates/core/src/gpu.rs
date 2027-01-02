@@ -8,6 +8,7 @@ use crate::{
     ActiveProjection, Error, FeatureIndex, HashMap, Renderer, View,
     expression::style::LayerType,
     gpu::relief::Relief,
+    image::Texture,
     layer_draw::LayerInput,
     query::{LayerIndex, deferred},
     render::{
@@ -44,6 +45,11 @@ pub(crate) mod terrain;
 
 type Key = (usize, RenderTile);
 
+/// What tells a layer of buildings from others in the stencil. Bit 0 is that of terrain.
+fn building_mark(layer: usize) -> u32 {
+    (layer % 127 + 1) as u32 * 2
+}
+
 /// What changes with time alone, and the time.
 struct Clocks<'a> {
     /// In durations of a fade.
@@ -54,6 +60,7 @@ struct Clocks<'a> {
 
 const TERRAIN: usize = usize::MAX;
 const GROUND_EFFECTS: usize = usize::MAX - 1;
+const FOG: usize = usize::MAX - 2;
 
 // Each building layer can also have a separate ground-mask draw.
 struct Ground {
@@ -65,8 +72,13 @@ struct Ground {
 // The same vertices back both the GPU upload and a frame's surface hits.
 mod elevated;
 mod output;
+mod parts;
+#[cfg(feature = "cpu")]
 mod software;
+#[cfg(feature = "cpu")]
 pub(crate) use software::GlobeRaster;
+#[cfg(not(feature = "cpu"))]
+pub(crate) enum GlobeRaster {}
 mod surface;
 pub(crate) use surface::{Surface, SurfaceRows};
 
@@ -126,10 +138,17 @@ pub(crate) struct Meshes {
     bent: Option<Arc<bent::Bent>>,
     /// And its picture.
     picture: Option<(Arc<bent::Bent>, Rc<Warp>)>,
-    /// Whether the CPU drapes a picture of the flat map that is already tilted.
+    /// Whether the CPU drapes a picture of a flat map or a globe that is already tilted.
     pub(crate) drapes: bool,
     /// That picture, if the view has one.
     pub(crate) draped: Option<terrain::Draped>,
+    /// By how many output pixels that of a globe or of an explicit CRS is larger than the view on the left, at the top,
+    /// on the right and at the bottom.
+    pub(crate) larger: [f64; 4],
+    /// How far the ground that a camera shows goes beyond the view.
+    extent: std::cell::RefCell<Option<terrain::Extent>>,
+    /// The view itself, if that is smaller than the picture of an explicit CRS.
+    pub(crate) projected_view: Option<Rc<Warp>>,
     /// Where labels and circles stand on the ground that the CPU draws, as long as it does.
     pub(crate) software_lift: Option<Rc<Warp>>,
     /// And where the labels are then.
@@ -224,15 +243,7 @@ enum Part {
     Grid(usize, Option<camera::GridView>),
     /// Whether they face the camera of a map with terrain.
     Circles(Vec<CircleRow>, bool),
-    /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
-    Buildings(
-        Surface,
-        Option<camera::TileCamera>,
-        Option<Ground>,
-        [f64; 3],
-        Option<SurfacePatch>,
-        Option<Box<Patterned>>,
-    ),
+    Buildings(Buildings),
     GlobeBuildings(Box<render::GlobeBuildings>),
     Background([f32; 4]),
     /// The color of a globe that does not fill the view.
@@ -248,6 +259,25 @@ enum Part {
     Pictures(&'static str, Vec<(Option<[usize; 2]>, Picture)>, Vec<f32>),
     /// Follows the kernels of its tiles.
     Heatmap(Heat),
+}
+
+/// The rows of a tile of buildings, or of something else that is drawn like them.
+struct Buildings {
+    rows: Surface,
+    /// How the view shows them, unless they are already in pixels.
+    view: Option<camera::TileCamera>,
+    ground: Option<Ground>,
+    /// `[wall_ao, wall_radius, gradient]`
+    wall: [f64; 3],
+    patch: Option<SurfacePatch>,
+    pattern: Option<Box<Patterned>>,
+}
+
+impl Buildings {
+    /// Rows in pixels.
+    fn flat(rows: Surface) -> Self {
+        Self { rows, view: None, ground: None, wall: [0.; 3], patch: None, pattern: None }
+    }
 }
 
 /// A texture that the executor holds.
@@ -789,7 +819,7 @@ impl Renderer {
         }
     }
 
-    /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more.
+    /// Tilt the view by 0 to 85 degrees, or up to 60 with terrain or a projected view, before asking for its needs, since it then shows more.
     /// False means the CPU needs the separate software perspective pass, or that the pitch is out of range.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
         self.gpu.drapes = false;
@@ -799,13 +829,13 @@ impl Renderer {
     fn tilt(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
         let previous = self.pitch;
-        // The CPU can tilt further.
-        if pitch > 60. || !self.set_pitch(pitch) {
+        if !self.set_pitch(pitch) {
             return false;
         }
         if let Some(ActiveProjection::Projected(view, warp)) = self.projection.active() {
             let supported = !view.tiled && view.margin == 0;
-            if supported && !warp.has_crs_pitch(pitch) {
+            let larger = self.has_old_picture();
+            if supported && (larger || !warp.has_crs_pitch(pitch)) {
                 self.set_projected_view(&view.clone()).expect("previously validated projected view");
             }
             return (pitch == 0. || supported)
@@ -818,7 +848,8 @@ impl Renderer {
                 Some(ActiveProjection::Globe { view, warp }) => (*view, warp.globeness() == 0.),
                 _ => (self.view, false),
             };
-            if self.tilts_flat_map(&view) != tilted {
+            let larger = self.has_old_picture();
+            if self.tilts_flat_map(&view) != tilted || larger {
                 self.refresh_style_projection();
             }
         }
@@ -829,8 +860,8 @@ impl Renderer {
             && (self.tiled() || self.transform.identity || !self.needs_software_surface(globe))
     }
 
-    // The ordinary CPU renderer tilts buildings in Mercator only. Height-mode
-    // lines need the mesh pass even when there is no elevation grid.
+    // The ordinary CPU renderer tilts buildings in Mercator only when `cpu-extrusion` is enabled.
+    // Height-mode lines need the mesh pass even when there is no elevation grid.
     fn needs_software_surface(&self, project_buildings: bool) -> bool {
         let project_buildings = project_buildings || !cfg!(feature = "cpu-extrusion");
         let eval = self.eval_context(self.transform.zoom);
@@ -841,7 +872,7 @@ impl Renderer {
         })
     }
 
-    /// Tilt the view by 0 to 60 degrees towards what is at its top.
+    /// Tilt the view by 0 to 85 degrees towards what is at its top, or to 60 with terrain or in a projected CRS.
     pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<GpuFrame, Error> {
         self.set_gpu_pitch(pitch);
         self.settle_gpu_ground();
@@ -892,11 +923,14 @@ impl Renderer {
         now_ms: Option<f64>,
         symbol_time: Option<f64>,
     ) -> Result<GpuFrame, Error> {
-        if !(0.0..=60.).contains(&pitch) {
-            return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
+        let flat_camera =
+            self.lifts_ground() || matches!(self.projection.active(), Some(ActiveProjection::Projected(..)));
+        let most = if flat_camera { 60. } else { crate::MAX_PITCH };
+        if !(0.0..=most).contains(&pitch) {
+            return Err(Error::Unsupported(format!("GPU pitch must be in 0..={most} degrees for this view")));
         }
-        if self.turns_screen() {
-            return unsupported("a roll");
+        if self.turns_screen() && self.lifts_ground() {
+            return unsupported("a roll with terrain");
         }
         let margin = self.active_warp().map_or(self.view.margin != 0, |warp| warp.margin != 0);
         if margin {
@@ -1187,7 +1221,7 @@ impl Renderer {
                 if !ground.is_empty() {
                     tiles.push((
                         (TERRAIN, render::dummy_tile()),
-                        Part::Buildings(Surface::new(ground.into()), None, None, [0.; 3], None, None),
+                        Part::Buildings(Buildings::flat(Surface::new(ground.into()))),
                     ));
                 }
             }
@@ -1216,12 +1250,31 @@ impl Renderer {
                 json!({"layer":"terrain","reason":"terrain on a globe seen from so far away or so close to a pole"}),
             );
         }
-        if let Some(warp) = self.active_warp()
-            && let Some((sky, view)) = self.sky(transform.zoom)
-            && sky.shows(warp.size, &view, warp)
-        {
-            skipped.push(json!({"layer":"sky","reason":"the sky above the horizon"}));
-        }
+        let sky = self.active_warp().and_then(|warp| {
+            let (sky, view) = self.sky(transform.zoom)?;
+            sky.gpu_sky(warp.size, &view, warp)
+        });
+        let visible: Vec<_> = self.style.layers.iter().map(|layer| !layer.is_hidden(&eval)).collect();
+        let mut fog = self.active_warp().zip(globe).and_then(|(warp, globe)| {
+            let (before, sky, view, opacity) = self.fog(&visible, transform.zoom)?;
+            static BLANK: std::sync::OnceLock<Arc<Texture>> = std::sync::OnceLock::new();
+            let blank = BLANK.get_or_init(|| Arc::new(Texture::from_premultiplied(1, 1, vec![[0; 4]], false)));
+            let pictures = globe.ground().into_iter().map(|tile| {
+                let picture = Picture {
+                    pixels: Pixels::Image(Arc::clone(blank), 0),
+                    nearest: true,
+                    vertices: Vec::new(),
+                    place: [0.; 2],
+                    under: None,
+                    owner: None,
+                    globe: Some(globe.numbers(&tile, [0.; 2])),
+                    flat: Some(render::gpu::placement(&ctx, &tile, [0.; 2])),
+                };
+                (None, picture)
+            });
+            let numbers = sky.gpu_fog(warp.size, &view, warp, opacity);
+            Some((before, ((FOG, render::dummy_tile()), Part::Pictures("fog", pictures.collect(), numbers))))
+        });
         // The layers that are drawn apart and then put on the others.
         let mut composites = HashMap::default();
         let shared = Shared::new(&self.feature_state.log, &mut meshes.sheet);
@@ -1243,6 +1296,7 @@ impl Renderer {
         }
         let labels_fade = clocks.labels.as_ref().is_some_and(|(fades, _)| fades.pending);
         for (i, layer) in self.style.layers.iter().enumerate() {
+            tiles.extend(fog.take_if(|(before, _)| *before == i).map(|(_, part)| part));
             // Labels of a hidden layer can still fade out.
             let leaving = *layer.layer_type() == LayerType::Symbol
                 && labels_fade
@@ -1329,7 +1383,7 @@ impl Renderer {
                             if !rows.is_empty() {
                                 tiles.push((
                                     (layer.index, render::dummy_tile()),
-                                    Part::Buildings(rows, None, None, [0.; 3], None, None),
+                                    Part::Buildings(Buildings::flat(rows)),
                                 ));
                             }
                             return Ok(());
@@ -1346,6 +1400,7 @@ impl Renderer {
                                         &tiles,
                                         clip,
                                         &camera,
+                                        scene_light(),
                                         Some(&shared),
                                         index.as_deref_mut(),
                                         None,
@@ -1388,19 +1443,27 @@ impl Renderer {
                                     let view = (!pixels).then_some(tilt);
                                     let rows = scene.patterns.clone();
                                     let pattern = pattern.map(|view| Patterned { rows, patch, view }.into());
-                                    let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces, pattern);
+                                    let rows = scene.rows.clone();
+                                    let part = Part::Buildings(Buildings {
+                                        rows,
+                                        view,
+                                        ground: None,
+                                        wall,
+                                        patch: faces,
+                                        pattern,
+                                    });
                                     tiles.push(((layer.index, tile), part));
                                 }
                                 if !scene.effects.is_empty() {
                                     let ground = Ground { layer: layer.index, contacts: scene.contacts, ao };
-                                    let part = Part::Buildings(
-                                        scene.effects.clone(),
-                                        Some(tilt),
-                                        Some(ground),
-                                        [0.; 3],
-                                        mask,
-                                        None,
-                                    );
+                                    let part = Part::Buildings(Buildings {
+                                        rows: scene.effects.clone(),
+                                        view: Some(tilt),
+                                        ground: Some(ground),
+                                        wall: [0.; 3],
+                                        patch: mask,
+                                        pattern: None,
+                                    });
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
                                 if !pixels {
@@ -1539,9 +1602,6 @@ impl Renderer {
                         );
                     }
                     LayerInput::Symbols { placed, group } => {
-                        if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
-                            return unsupported("collision boxes");
-                        }
                         let buckets = &placed.layers[group].1;
                         // Those that fade out are not among the shown ones.
                         let shown = if labels_fade { None } else { placed.shown.get(group) };
@@ -1560,6 +1620,14 @@ impl Renderer {
                             &mut shared.sheet.borrow_mut(),
                         )?;
                         tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l.into()))));
+                        if let Some(debug) = placed.debug.get(group)
+                            && let Some(picture) = crate::symbol::draw::gpu::collision_debug(label_ctx, debug, (w, h))
+                        {
+                            // Opaque, with the colors as they are.
+                            let numbers = vec![1., 0., 1., 0., 1., 1., 0., 0.];
+                            let part = Part::Pictures("raster", vec![(None, picture)], numbers);
+                            tiles.push(((layer.index, render::dummy_tile()), part));
+                        }
                         if let Some(index) = &mut index {
                             let size = ((view_w, view_h), view_clip);
                             self.index_symbols(index, layer, label_ctx, &mut frame, (placed, group), size);
@@ -1677,6 +1745,7 @@ impl Renderer {
                 composites.insert(layer.index, (opacity, blend));
             }
         }
+        tiles.extend(fog.map(|(_, part)| part));
         // A single max mask for all casters, including layers above the first.
         if !effects.is_empty() {
             let first = tiles
@@ -1705,613 +1774,52 @@ impl Renderer {
             }
         }
 
-        let outside = |part: &Part| matches!(part, Part::Shapes(_, s) if s.outline == Outline::Outside);
         // The rest cannot fail. Only now change what the executor is told to hold.
         meshes.hits = hits;
-        let (mut creates, mut resizes, mut draws) = (Vec::new(), Vec::new(), Vec::new());
-        let mut old = std::mem::take(&mut meshes.live);
-        let mut old_grids = std::mem::take(&mut meshes.grid_mesh);
-        let mut old_buildings = std::mem::take(&mut meshes.buildings);
-        let mut old_globe_buildings = std::mem::take(&mut meshes.globe_buildings);
-        let mut old_circles = std::mem::take(&mut meshes.circles);
-        let mut old_pictures = std::mem::take(&mut meshes.pictures);
-        meshes.heatmaps.clear();
-        let mut old_numbers = std::mem::take(&mut meshes.numbers);
-        let mut images = std::mem::take(&mut meshes.images);
-        images.iter_mut().for_each(|image| image.used = false);
-        let mut new_images = Vec::new();
-        let mut old_labels = std::mem::take(&mut meshes.labels);
-        let mut drops: Vec<u32> = old_sheet.into_iter().collect();
-        let mut grows = Vec::new();
-        let sizes = meshes.sheet.sizes();
-        let added = meshes.sheet.take_new();
-        if sizes != [0, 0] {
-            let room = sizes.map(|n| (n + n / 2).max(1024));
-            let bytes = |[quads, texels]: [usize; 2]| header::Sheet { quads: quads * 4, texels: texels * 4 };
-            let sheet = match &mut meshes.sheet_room {
-                Some((id, held)) => {
-                    if sizes.iter().zip(&*held).any(|(n, held)| n > held) {
-                        // Leave the one that still fits as it is.
-                        *held = [0, 1].map(|k| if sizes[k] > held[k] { room[k] } else { held[k] });
-                        grows.push(Create::Sheet { mesh: *id, sheet: bytes(*held) });
-                    }
-                    *id
-                }
-                None => {
-                    meshes.next += 1;
-                    creates.push(Create::Sheet { mesh: meshes.next, sheet: bytes(room) });
-                    meshes.sheet_room = Some((meshes.next, room));
-                    meshes.next
-                }
-            };
-            let quads = added.quads.as_flattened();
-            for (buffer, end, new) in [("quads", sizes[0], quads), ("texels", sizes[1], &added.texels)] {
-                if !new.is_empty() {
-                    out.words(sheet, buffer, end - new.len(), new);
-                }
-            }
-        }
-        // The ground of a style has the color of the background, and that of a host its own.
-        let of_style = meshes.host_grid.is_none() && meshes.grid.is_some();
-        let base = |clear: [u8; 4]| of_style.then(|| clear.map(|v| f32::from(v) / 255.));
-        // The outlines of a layer follow the interiors of all its tiles.
-        let (mut outlines, mut last, mut mark) = (Vec::new(), None, 0);
-        // The first draw of each layer.
-        let mut firsts: Vec<(usize, usize)> = Vec::new();
-        let sheet = meshes.sheet_room.map(|(id, _)| id);
+        let scene = parts::Scene {
+            ctx: &ctx,
+            tilt: camera.drape().parameters,
+            light: &scene_light,
+            relief: relief.as_deref(),
+            bent: bent.as_deref(),
+            span_tilt: above.as_ref().map(|above| {
+                let [w, h] = above.pixel_size().map(|size| size as f64 / 2.);
+                let [sin, cos, focal, _] = camera::Camera::new(transform, pitch, None, false).drape().parameters;
+                let roll = (self.transform.roll_deg - (self.transform.roll_deg / 360.).round() * 360.).to_radians();
+                [sin, cos, focal, w, h, (roll / 4.).tan()]
+            }),
+            projected: projected.is_some(),
+            world_owner,
+            covers: covers.len(),
+            clip,
+            view_clip,
+            clear,
+        };
+        let mut changes = parts::Changes::new(meshes, out, old_sheet);
+        let mut last = None;
         for (key, part) in tiles {
             if last.replace(key.0) != Some(key.0) {
-                draws.append(&mut outlines);
-                firsts.push((draws.len(), key.0));
-                // After so many layers, it matters little if an old mark hides a pixel of an outline.
-                mark = if outside(&part) || matches!(part, Part::Globe(_)) { mark % (NO_MARK - 1) + 1 } else { mark };
+                let outside = matches!(&part, Part::Shapes(_, s) if s.outline == Outline::Outside);
+                changes.begin_layer(key.0, outside || matches!(part, Part::Globe(_)));
             }
-            let mut lift = None;
-            let (owner, shapes) = match part {
-                Part::Shapes(owner, shapes) => (owner, *shapes),
-                Part::Lifted(mut shapes, shrinks) => {
-                    let [near, far] = [0, 1].map(|level| meshes.grid_mesh[level].map(|(id, _)| id));
-                    // Those of a globe are in the header.
-                    let numbers = match relief.as_ref().and_then(|warp| warp.relief()) {
-                        Some(Relief::Flat(flat)) => flat.numbers().to_vec(),
-                        _ => Vec::new(),
-                    };
-                    lift = Some(header::Lift { near, far, numbers: Numbers(numbers) });
-                    (shapes.clip, shapes.on_ground) = (view_clip, Some([false, shrinks]));
-                    (None, *shapes)
-                }
-                Part::Globe(color) => {
-                    let globe = globe.expect("a globe");
-                    let mut draw = json!({"kind":"globe","mesh":0,"clip":clip,"mark":mark,"pieces":[],"color":color});
-                    on_whole_globe(&mut draw, globe, &self.transform);
-                    draws.push(Draw::Other(draw));
-                    continue;
-                }
-                Part::Background(color) => {
-                    draws.push(Draw::Other(
-                        json!({"kind":"background","mesh":0,"clip":clip,"toScreen":color,"mark":0,"pieces":[]}),
-                    ));
-                    continue;
-                }
-                Part::Sheets(parts) => {
-                    for render::background::gpu::Sheeted { turn, to_screen, globe, fill } in parts {
-                        let (kind, color, repeat) = match fill {
-                            Ok((image, offset, along)) => {
-                                ("sheets", image, Some(header::SheetRepeat { offset: offset.map(f64::from), along }))
-                            }
-                            Err(color) => ("world", color, None),
-                        };
-                        draws.push(Draw::Sheet {
-                            kind,
-                            mesh: 0,
-                            clip,
-                            to_screen,
-                            turn,
-                            mark: 0,
-                            pieces: [],
-                            sheet,
-                            color: color.map(f64::from),
-                            repeat,
-                            owner: world_owner,
-                            globe: globe.map(Numbers::boxed),
-                        });
-                    }
-                    continue;
-                }
-                Part::Heatmap(Heat { numbers, spans, shift, pieces, cache, .. }) => {
-                    if let Some(cache) = cache {
-                        meshes.heatmaps.insert(key.0, cache);
-                    }
-                    let old = old_numbers.remove(&key.0);
-                    let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &numbers);
-                    let mut draw = json!({"kind":"heatmap","owner":world_owner,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":pieces,"spans":spans,"spanShift":shift});
-                    if let Some(above) = &above {
-                        let [w, h] = above.pixel_size().map(|size| size as f64 / 2.);
-                        let [sin, cos, focal, _] =
-                            camera::Camera::new(transform, pitch, None, false).drape().parameters;
-                        draw["spanTilt"] = json!([sin, cos, focal, w, h]);
-                    }
-                    if let Some(globe) = globe.filter(|globe| !globe.covers_view) {
-                        on_whole_globe(&mut draw, globe, &self.transform);
-                    }
-                    draws.push(Draw::Other(draw));
-                    meshes.numbers.insert(key.0, (id, cap, numbers));
-                    continue;
-                }
-                Part::Pictures(kind, pictures, numbers) => {
-                    let rows: Vec<[u32; 5]> =
-                        pictures.iter().flat_map(|(_, p)| &p.vertices).map(|v| v.map(f32::to_bits)).collect();
-                    let old = old_pictures.remove(&key.0);
-                    let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
-                    meshes.pictures.insert(key.0, (id, cap, rows));
-                    let rows: Vec<_> = numbers.into_iter().map(|v| [v.to_bits()]).collect();
-                    let old = old_numbers.remove(&key.0);
-                    let (numbers, ncap) =
-                        vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
-                    meshes.numbers.insert(key.0, (numbers, ncap, rows));
-                    let mut first = 0;
-                    for (owner, picture) in pictures {
-                        let owner = owner.map(|[i, n]| [if projected.is_some() { i + covers.len() } else { i }, n]);
-                        let mut image = |pixels: &Pixels| {
-                            let i = images.iter().position(|i| i.pixels.same(pixels)).unwrap_or_else(|| {
-                                meshes.next += 1;
-                                let upload = pixels.upload();
-                                let (width, height, _) = upload.read();
-                                let start = out.len();
-                                out.run(Run::Pixels(upload));
-                                let id = meshes.next;
-                                new_images.push(header::Image { image: id, start, width, height });
-                                images.push(Image { id, pixels: pixels.clone(), used: false });
-                                images.len() - 1
-                            });
-                            images[i].used = true;
-                            images[i].id
-                        };
-                        let id_of = image(&picture.pixels);
-                        let under = picture.under.map(|under| header::Under {
-                            image: image(&under.pixels),
-                            nearest: under.nearest,
-                            place: under.place.map(f64::from),
-                        });
-                        let count = picture.vertices.len();
-                        let (turn, to_screen) = picture.flat.unwrap_or(([1., 0.], [1., 1., 0., 0.]));
-                        draws.push(Draw::Picture {
-                            kind,
-                            mesh: id,
-                            clip,
-                            to_screen,
-                            mark: 0,
-                            turn,
-                            owner,
-                            pieces: [[first, count]],
-                            globe: picture.globe.map(Numbers::boxed),
-                            picture: header::Picture {
-                                image: id_of,
-                                direct: projected.is_some(),
-                                numbers,
-                                nearest: picture.nearest,
-                                place: picture.place.map(f64::from),
-                                under,
-                            },
-                        });
-                        first += count;
-                    }
-                    continue;
-                }
-                Part::Circles(rows, upright) => {
-                    let (id, cap) = vertex_buffer(
-                        &mut out,
-                        &mut meshes.next,
-                        &mut creates,
-                        &mut drops,
-                        old_circles.remove(&key.0),
-                        &rows,
-                    );
-                    let clip = if upright { view_clip } else { clip };
-                    draws.push(Draw::Other(json!({"kind":"circle","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,rows.len()]],"upright":upright})));
-                    meshes.circles.insert(key.0, (id, cap, rows));
-                    continue;
-                }
-                Part::Grid(level, view) => {
-                    let grid =
-                        if level == 0 { &meshes.grid } else { &meshes.far.as_ref().map(|far| Arc::clone(&far.0)) };
-                    let grid = grid.as_ref().expect("the grid of the view");
-                    let (id, sent) = match old_grids[level].take_if(|(_, shape)| *shape == grid.shape()) {
-                        Some((id, _)) => (id, meshes.sent_grid[level].take()),
-                        None => {
-                            meshes.next += 1;
-                            let count = grid.index_count();
-                            // Triangle lists can use every u16 index, including 65535.
-                            let index16 = grid.vertex_count() <= usize::from(u16::MAX) + 1;
-                            let index_bytes = if index16 { count.div_ceil(2) * 4 } else { count * 4 };
-                            creates.push(Create::Mesh {
-                                mesh: meshes.next,
-                                vertex: grid.vertex_count() * 16,
-                                index: index_bytes,
-                                index16,
-                                class: 0,
-                                modes: None,
-                                packed: None,
-                                shades: Vec::new(),
-                            });
-                            let indices = grid.indices();
-                            if index16 {
-                                out.words_u16(meshes.next, "index", 0, &indices);
-                            } else {
-                                out.owned_words(meshes.next, "index", 0, indices);
-                            }
-                            (meshes.next, None)
-                        }
-                    };
-                    let update = match &sent {
-                        Some(sent) if Arc::ptr_eq(sent, grid) => None,
-                        Some(sent) => grid.changes(sent),
-                        None => Some(camera::GridPatch::full(grid.size)),
-                    };
-                    if let (Some(sent), Some(true)) = (&sent, update.as_ref().map(camera::GridPatch::tall)) {
-                        // Around the ground of a style, only the border changes when the distance comes or goes.
-                        let all = |grid: &camera::HeightField| {
-                            [grid.vertices(0..grid.size[0] * grid.size[1]), grid.poles()].concat()
-                        };
-                        update_records(&mut out, id, "vertex", &all(sent), &all(grid));
-                    } else if let Some(update) = update {
-                        update.vertex_ranges(grid.size, |range| {
-                            out.owned_words(id, "vertex", range.start * 4, grid.vertices(range).into_flattened());
-                        });
-                        let poles = grid.poles();
-                        if !poles.is_empty() {
-                            let start = grid.size[0] * grid.size[1] * 4;
-                            out.owned_words(id, "vertex", start, poles.into_flattened());
-                        }
-                    }
-                    meshes.sent_grid[level] = Some(Arc::clone(grid));
-                    meshes.grid_mesh[level] = Some((id, grid.shape()));
-                    let pieces = match (&bent, view) {
-                        (_, Some(view)) => view.pieces(grid),
-                        (Some(bent), _) => bent.pieces(level),
-                        _ => Vec::new(),
-                    };
-                    draws.push(Draw::Other(
-                        json!({"kind":"terrain","mesh":id,"clip":clip,"toScreen":[1,1,0,0],"base":base(clear),
-                        "mark":0,"pieces":pieces,"grid":view.map(camera::GridView::uniforms),"bent":bent.is_some()}),
-                    ));
-                    continue;
-                }
-                Part::Buildings(rows, view, ground, wall, patch, pattern) => {
-                    let mut hold = |rows: Surface, patch, what| {
-                        let slot = ((ground.as_ref().map_or(key.0, |g| g.layer), key.1), what);
-                        let old = old_buildings.remove(&slot);
-                        let held = write_rows(&mut out, &mut meshes.next, &mut creates, &mut drops, old, rows, patch);
-                        let id = held.0;
-                        meshes.buildings.insert(slot, held);
-                        id
-                    };
-                    let count = rows.len();
-                    let id = hold(rows, patch, if ground.is_some() { Rows::Effects } else { Rows::Faces });
-                    let pattern = pattern.map(|pattern| {
-                        let Patterned { rows, patch, view: render::PatternView { corner, along, rise } } = *pattern;
-                        let mesh = hold(rows, patch, Rows::Patterns);
-                        let corner = corner.map(f64::from);
-                        json!({"mesh":mesh,"corner":corner,"along":along,"rise":rise})
-                    });
-                    let kind = match key.0 {
-                        TERRAIN => "terrain",
-                        _ if ground.is_some() => "effects",
-                        _ => "extrusion",
-                    };
-                    let mut draw =
-                        json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,count]]});
-                    if let Some(pattern) = pattern {
-                        draw["pattern"] = pattern;
-                        draw["sheet"] = json!(sheet);
-                    }
-                    if key.0 == TERRAIN {
-                        draw["base"] = json!(base(clear));
-                    }
-                    if let Some(view) = view {
-                        draw["rotation"] = json!(view.rotation);
-                        if let Some(bend) = view.bend {
-                            draw["bend"] = json!(bend.as_flattened());
-                        }
-                        if let Some(Ground { contacts, ao: [ao, radius], .. }) = ground {
-                            // Lengths on the ground in units of the tile.
-                            draw["contacts"] = json!(contacts);
-                            draw["ao"] = json!([ao, radius * view.meter]);
-                            draw["shadow"] = json!(scene_light().shadow);
-                            draw["sun"] = json!(scene_light().sun().map(|v| v * view.meter));
-                            if globe.is_some() {
-                                draw["tilt"] = json!(camera.drape().parameters);
-                            }
-                        } else {
-                            let (dir, ambient, direct) = scene_light().uniforms();
-                            draw["heights"] = json!([view.focus, view.scale]);
-                            draw["perspective"] = json!(camera.drape().parameters);
-                            draw["light"] = json!({
-                                "dir": dir,
-                                "ambient": [ambient[0], ambient[1], ambient[2], wall[0]],
-                                "direct": [direct[0], direct[1], direct[2], wall[1]],
-                                "gradient": wall[2],
-                                "explicitAmbient": scene_light().explicit_ambient,
-                            });
-                        }
-                    }
-                    draws.push(Draw::Other(draw));
-                    continue;
-                }
-                Part::GlobeBuildings(buildings) => {
-                    let render::GlobeBuildings { tile, place, rows, patterns } = *buildings;
-                    let old = old_globe_buildings.remove(&key);
-                    let (id, cap) = vertex_buffer(&mut out, &mut meshes.next, &mut creates, &mut drops, old, &rows);
-                    let pattern = patterns.map(|patterns| {
-                        let slot = (key, Rows::Patterns);
-                        let old = old_buildings.remove(&slot);
-                        let rows = Surface::new(patterns.into());
-                        let held = write_rows(&mut out, &mut meshes.next, &mut creates, &mut drops, old, rows, None);
-                        let mesh = held.0;
-                        meshes.buildings.insert(slot, held);
-                        header::GlobePattern { mesh }
-                    });
-                    let ([dx, dy, dz, intensity], [r, g, b], direct) = scene_light().uniforms();
-                    let direction = [dx, dy, dz].map(f64::from);
-                    let [x, y, z] = globe.expect("a globe").in_tile(&tile, direction);
-                    draws.push(Draw::GlobeBuilding {
-                        kind: "extrusion",
-                        mesh: id,
-                        clip,
-                        to_screen: place.to_screen,
-                        turn: place.turn,
-                        mark: 0,
-                        pieces: [[0, rows.len()]],
-                        globe: Numbers::boxed(place.numbers),
-                        globe_light: header::GlobeLight {
-                            explicit_ambient: scene_light().explicit_ambient,
-                            ambient: [r, g, b, intensity].map(f64::from),
-                            direct: direct.map(f64::from),
-                            on_globe: [x, y, z],
-                            on_map: direction,
-                        },
-                        sheet: if pattern.is_some() { sheet } else { None },
-                        pattern,
-                    });
-                    meshes.globe_buildings.insert(key, (id, cap, rows));
-                    continue;
-                }
-                Part::Labels(labels) => {
-                    let nth = (0..).find(|&n| !meshes.labels.contains_key(&(key, labels.is_text, n)));
-                    let key = (key, labels.is_text, nth.expect("a free number"));
-                    let before = old_labels.remove(&key);
-                    let new = HeldLabels::arrange(&labels, before.as_ref().map(|(_, held)| held));
-                    let (id, held) = match before {
-                        // Buffers of another size are new ones, which leave the old frame alone.
-                        Some((id, held)) if held.capacity == new.capacity => (id, Some(held)),
-                        before => {
-                            drops.extend(before.map(|(id, _)| id));
-                            meshes.next += 1;
-                            let [instance, record, paint] = new.capacity;
-                            creates.push(Create::Label {
-                                mesh: meshes.next,
-                                label: header::LabelBuffers {
-                                    instance: instance * 8,
-                                    record: record * 24,
-                                    paint: paint * 24,
-                                },
-                            });
-                            (meshes.next, None)
-                        }
-                    };
-                    let old = held.as_ref();
-                    update_records(&mut out, id, "instance", old.map_or(&[], |h| &h.instances), &new.instances);
-                    update_records(&mut out, id, "record", old.map_or(&[], |h| &h.records), &new.records);
-                    update_records(&mut out, id, "paint", old.map_or(&[], |h| &h.paints), &new.paints);
-                    let clip = if labels.upright { view_clip } else { clip };
-                    for [halo, fill] in &labels.passes {
-                        let globe = labels.globe.as_ref();
-                        draws.push(Draw::Label {
-                            mesh: id,
-                            kind: "label",
-                            pieces: [[0, new.instances.len()]],
-                            clip,
-                            to_screen: labels.to_screen,
-                            mark: 0,
-                            upright: labels.upright,
-                            globe: globe.map(|g| Numbers::boxed(g.0)),
-                            turn: globe.map(|g| g.1),
-                            label: header::Label {
-                                sheet,
-                                gamma: labels.gamma.into(),
-                                linear: labels.linear,
-                                halo: *halo,
-                                fill: *fill,
-                            },
-                        });
-                    }
-                    meshes.labels.insert(key, (id, new));
-                    continue;
-                }
-            };
-            let before = old.remove(&key);
-            let (id, held) = match shapes.geometry {
-                Geometry::Slots(slots, layout) => {
-                    let (id, mut held) = before.expect("slots change in a held tile");
-                    held.layout = layout;
-                    for Replaced { slot, at, mesh, hash } in slots {
-                        let [vertices, indices] = at.map(|v| v as usize);
-                        out.words(id, "vertex", vertices * shapes.stride, &mesh.vertices);
-                        out.words(id, "index", indices, &mesh.indices);
-                        set(&mut held.hashes, slot, hash);
-                    }
-                    let slots = held.layout.slots;
-                    for (k, (held, (inputs, new, _packed))) in held.channels.iter_mut().zip(shapes.channels).enumerate()
-                    {
-                        update(&mut out, &mut resizes, (id, k), held, new, slots);
-                        held.inputs = inputs;
-                    }
-                    held.revision = shapes.revision;
-                    (id, held)
-                }
-                Geometry::All(mesh, hashes, layout) => {
-                    let known = |k: usize| before.as_ref().and_then(|b| b.1.channels.get(k));
-                    let channels: Vec<_> = (0..)
-                        .zip(shapes.channels)
-                        .map(|(k, (inputs, new, packed))| complete(inputs, new, packed, known(k)))
-                        .collect();
-                    // A new mesh leaves frames that still use the old one alone.
-                    if let Some(before) = before {
-                        old.insert(key, before);
-                    }
-                    meshes.next += 1;
-                    let id = meshes.next;
-                    let [vertices, indices] = layout.capacity;
-                    let index16 = shapes.indexed && !layout.editable() && vertices <= 65535 && indices > 0;
-                    let index_bytes = if index16 { (indices as usize).div_ceil(2) * 4 } else { indices as usize * 4 };
-                    let modes: Vec<u32> = channels.iter().map(|c| class_mode(&c.classes)).collect();
-                    let sizes: Vec<_> =
-                        channels.iter().map(|c| c.shades.len() * if c.packed { 4 } else { 16 }).collect();
-                    creates.push(Create::Mesh {
-                        mesh: id,
-                        vertex: vertices as usize * shapes.stride * 4,
-                        index: index_bytes,
-                        index16,
-                        class: layout.slots * 4,
-                        modes: Some(modes),
-                        packed: Some(channels.iter().map(|c| c.packed).collect()),
-                        shades: sizes,
-                    });
-                    out.owned_words(id, "vertex", 0, mesh.vertices);
-                    if index16 {
-                        out.words_u16(id, "index", 0, &mesh.indices);
-                    } else {
-                        out.owned_words(id, "index", 0, mesh.indices);
-                    }
-                    for (k, channel) in channels.iter().enumerate() {
-                        if class_mode(&channel.classes) == CLASS_INDEXED {
-                            let classes = &channel.classes.as_ref().expect("indexed classes").1;
-                            out.words(id, CLASS[k], 0, classes);
-                        }
-                        out.shades(id, k, 0, &channel.shades, channel.packed);
-                    }
-                    (
-                        id,
-                        HeldTile {
-                            projected: shapes.projected,
-                            kind: shapes.kind,
-                            grid: shapes.grid,
-                            revision: shapes.revision,
-                            layout,
-                            hashes,
-                            channels,
-                        },
-                    )
-                }
-            };
-            // An interior leaves its mark, and an outline avoids it.
-            let (interior, avoid) = if shapes.outline == Outline::Outside { (mark, mark) } else { (0, NO_MARK) };
-            let repeat = shapes.repeat.as_ref().map(|repeat| match *repeat {
-                Repeat::Fill { offset, along, outlined } => {
-                    header::Repeat::Fill { offset: offset.map(f64::from), along, outlined }
-                }
-                Repeat::Line { along, offset, soft, dash, gradient, .. } => header::Repeat::Line {
-                    along,
-                    shift: offset,
-                    soft,
-                    dash: dash.map(|v| v.map(f64::from)),
-                    gradient: gradient.map(|v| v.map(f64::from)),
-                },
-            });
-            let (kind, outline) = match shapes.repeat {
-                Some(Repeat::Fill { .. }) if projected.is_some() => ("projectedFillPattern", "projectedOutlinePattern"),
-                Some(Repeat::Fill { .. }) => ("fillPattern", "outlinePattern"),
-                Some(Repeat::Line { pattern: true, .. }) => ("linePattern", ""),
-                _ => (shapes.kind, "outline"),
-            };
-            let draw = |kind, pieces, mark, inside: bool, lift: Option<header::Lift>| Draw::Shapes {
-                mesh: id,
-                kind,
-                pieces,
-                clip: shapes.clip,
-                to_screen: shapes.to_screen,
-                anchor: shapes.anchor,
-                mark,
-                turn: shapes.turn,
-                owner,
-                globe: shapes.globe.map(Numbers::boxed),
-                repeat: repeat.clone(),
-                sheet: repeat.as_ref().map(|_| sheet),
-                on_ground: shapes.on_ground.filter(|_| inside).map(|v| v.map(u8::from)),
-                upright: lift.as_ref().map(|_| true),
-                lift,
-                intensity: shapes.intensity.filter(|_| inside).map(f64::from),
-            };
-            draws.push(draw(kind, held.layout.pieces(usize::from(shapes.indexed)), interior, true, lift));
-            if shapes.outline != Outline::None {
-                outlines.push(draw(outline, held.layout.pieces(0), avoid, false, None));
-            }
-            meshes.live.insert(key, (id, held));
+            changes.add(&scene, key, part);
         }
-        draws.append(&mut outlines);
-        if let Some(globe) = globe.filter(|globe| globe.has_ends()) {
-            let mut starts = Vec::with_capacity(draws.len());
-            for mut draw in std::mem::take(&mut draws) {
-                starts.push(draws.len());
-                let other = draw.other_side(globe);
-                draws.push(draw);
-                draws.extend(other);
-            }
-            firsts.iter_mut().for_each(|first| first.0 = starts[first.0]);
+        let groups = changes.finish_layers(globe, &composites);
+        let unused_images = changes.drop_unused();
+        let parts::Changes { mut out, creates, grows, resizes, mut draws, drops, images, .. } = changes;
+        if let Some(sky) = sky {
+            draws.push(Draw::Other(json!({"kind":"sky","mesh":0,"clip":view_clip,"upright":true,"toScreen":[1,1,0,0],"mark":0,"pieces":[],"sky":sky})));
         }
-        let ends = firsts.iter().skip(1).map(|f| f.0).chain([draws.len()]);
-        let groups: Vec<_> = firsts
-            .iter()
-            .zip(ends)
-            .filter(|((first, _), end)| first < end)
-            .filter_map(|((first, layer), end)| {
-                let (opacity, blend) = composites.get(layer)?;
-                Some(header::Group { first: *first, end, opacity: *opacity, blend: blend.name() })
-            })
-            .collect();
         if let Some(air) = air {
             let [x, y, z] = air.sun;
-            draws.push(Draw::Other(json!({"kind":"air","mesh":0,"clip":view_clip,"upright":true,"toScreen":[x,y,z,air.blend],"mark":0,"pieces":[],"air":[air.camera[2],air.focal],"tilt":air.tilt.unwrap_or([0., 1.])})));
+            let tilt = [air.tilt.unwrap_or([0., 1.]), air.roll].concat();
+            draws.push(Draw::Other(json!({"kind":"air","mesh":0,"clip":view_clip,"upright":true,"toScreen":[x,y,z,air.blend],"mark":0,"pieces":[],"air":[air.camera[2],air.focal],"tilt":tilt})));
         }
-        drops.extend(old.into_values().map(|(id, _)| id));
-        drops.extend(old_grids.into_iter().flatten().map(|(id, _)| id));
-        drops.extend(old_buildings.into_values().map(|(id, _, _)| id));
-        drops.extend(old_globe_buildings.into_values().map(|(id, _, _)| id));
-        drops.extend(old_circles.into_values().map(|(id, _, _)| id));
-        drops.extend(old_pictures.into_values().map(|(id, _, _)| id));
-        drops.extend(old_numbers.into_values().map(|(id, _, _)| id));
-        let unused_images: Vec<u32> = images.iter().filter(|image| !image.used).map(|image| image.id).collect();
-        images.retain(|image| image.used);
-        meshes.images = images;
-        drops.extend(old_labels.into_values().map(|(id, _)| id));
-        drops.sort_unstable();
-        // Where each tile is. One of a higher zoom owns the pixels that it shares with its parents.
-        let quads = |cover: &Vec<RenderTile>| {
-            let mut order: Vec<usize> = (0..cover.len()).collect();
-            order.sort_by_key(|&i| cover[i].canonical.z);
-            if let Some(globe) = globe {
-                let numbers = |i: usize| {
-                    let (turn, to_screen) = render::gpu::placement(&ctx, &cover[i], [0.; 2]);
-                    let mut of = globe.numbers(&cover[i], [0.; 2]);
-                    let tile = header::GlobeTile(i + 1, [], Numbers(of), turn, to_screen);
-                    let mut other = to_screen;
-                    let copy = globe
-                        .other_side(&mut of, turn, &mut other)
-                        .then(|| header::GlobeTile(i + 1, [], Numbers(of), turn, other));
-                    std::iter::once(tile).chain(copy)
-                };
-                let mut left = cover.clone();
-                globe.once(&mut left);
-                let tiles = order.into_iter().filter(|&i| left.contains(&cover[i])).flat_map(numbers);
-                return Cover::Globe(tiles.collect());
-            }
-            Cover::Quads(order.into_iter().map(|i| (i + 1, ctx.tile_corners(&cover[i]))).collect())
-        };
         let mut covers: Vec<_> = covers
             .iter()
             .map(|tiles| match projected {
                 Some(_) => output::outlines(&ctx, tiles).unwrap_or_else(|| output::owners(&mut out, &ctx, tiles, w, h)),
-                None => quads(tiles),
+                None => output::quads(&ctx, tiles),
             })
             .collect();
         covers.extend(samples);
@@ -2354,34 +1862,11 @@ impl Renderer {
             groups,
             pending,
             skipped,
-            images: new_images,
+            images,
             unused_images,
         };
         Ok((out.finish(&header), index, inputs))
     }
-}
-
-/// Let a draw cover the globe and nothing beside it. A tilted flat map has as many worlds side by side as `tiles`, the
-/// view whose tiles it shows.
-fn on_whole_globe(draw: &mut J, globe: &render::globe::GlobeCamera, tiles: &Transform) {
-    let (numbers, turn, mut to_screen) = globe.world();
-    // The outline of a whole globe is that of a sphere, whatever the cells are.
-    let mut disk = i64::from(globe.globeness == 1.);
-    if globe.globeness == 0. {
-        let [w, h] = tiles.pixel_size().map(|n| n as f64);
-        let worlds = [[0., 0.], [w, 0.], [0., h], [w, h]]
-            .map(|p| ((tiles.screen_to_world(p)[0] - globe.flat.center[0]) / tiles.world_size).round() as i64);
-        let (first, last) = worlds.iter().fold((0, 0), |(a, b), &n| (n.min(a), n.max(b)));
-        let start = first as f64 * globe.flat.world_size * globe.flat.pixel_ratio;
-        to_screen[2] += start * turn[0];
-        to_screen[3] += start * turn[1];
-        // Less than zero is how many worlds the shader draws as one.
-        disk = first - last - 1;
-    }
-    draw["toScreen"] = json!(to_screen);
-    draw["turn"] = json!(turn);
-    draw["globe"] = json!(numbers.as_slice());
-    draw["disk"] = json!(disk);
 }
 
 /// Index the hits of a layer, or leave them for later if all are needed. The changes that updated its

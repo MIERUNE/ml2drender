@@ -20,13 +20,15 @@ pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use mask::Owners;
 pub use mask::{BitSet, Mask};
+#[cfg(all(test, feature = "gpu-prototype"))]
+pub use scan::for_each_pixel_in;
 #[cfg(test)]
 pub use scan::for_each_run;
+#[cfg(all(feature = "cpu", feature = "gpu-prototype"))]
+pub use scan::for_each_run_in;
 pub(super) use scan::{QuadSetup, RowPlane, Setup, solid_ring, triangle_setup};
 pub use scan::{Scan, convex_quad, for_each_pixel, line, smoothstep, triangle, varying_gradients};
 pub(crate) use scan::{edge_cut, triangle_with_blend};
-#[cfg(feature = "gpu-prototype")]
-pub use scan::{for_each_pixel_in, for_each_run_in};
 
 /// Values of consecutive pixels, addressed by their place in the whole picture. A band of a picture holds
 /// only its own rows, which start at `base`.
@@ -145,7 +147,7 @@ pub type Rgba = [f32; 4];
 /// two fixed-size stores from the ends. Only a replacement can safely write
 /// overlapping pixels twice. Leave long spans to the regular fill loop.
 #[inline]
-fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
+pub(in crate::render) fn fill_solid(pixels: &mut [[u8; 4]], px: [u8; 4]) {
     #[inline]
     fn ends<const N: usize>(pixels: &mut [[u8; 4]], px: [u8; 4]) {
         let last = pixels.len() - N;

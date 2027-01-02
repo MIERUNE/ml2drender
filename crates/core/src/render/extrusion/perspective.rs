@@ -8,7 +8,7 @@ use super::{
 use crate::expression::style::Paint;
 use crate::projection::Tilt;
 use crate::render::fill::{Building, Buildings, Footprint, on_boundary};
-use crate::render::light::Occlusion;
+use crate::render::light::{Occlusion, wall_gradient};
 use crate::render::roof::{Space, crossings, mix, side};
 use crate::render::{EXTENT, RenderTile, dummy_tile};
 
@@ -1602,9 +1602,7 @@ impl<'a> Wall<'a> {
         let normal = [dy / length * turn, -dx / length * turn];
         let facing = light.facing([normal[0] as f32, normal[1] as f32, 0.]);
         let gradient = if scene.gradient {
-            let steep = (building.height / 150.).sqrt() as f32;
-            let least = 0.98 - 0.28 * light.intensity;
-            [0., 1.].map(|v| ((v + building.base as f32) * steep).clamp(least, 1.))
+            [0., 1.].map(|t| wall_gradient(t, building.base as f32, building.height as f32, light.intensity))
         } else {
             [1.; 2]
         };

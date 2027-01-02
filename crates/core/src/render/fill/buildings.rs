@@ -230,7 +230,16 @@ impl Building<'_> {
     }
 
     pub(in crate::render) fn footprints(&self) -> impl Iterator<Item = Footprint<'_>> {
-        self.polygons.iter().map(|p| Footprint {
+        self.polygons.iter().map(|p| self.footprint_of(p))
+    }
+
+    /// The one that `footprints` gives after `n` others. A building can have thousands.
+    pub(in crate::render) fn footprint(&self, n: usize) -> Footprint<'_> {
+        self.footprint_of(&self.polygons[n])
+    }
+
+    fn footprint_of(&self, p: &FillPolygon) -> Footprint<'_> {
+        Footprint {
             points: &self.bucket.points[p.points.clone()],
             ring_lens: &self.bucket.ring_lens[p.ring_lens.clone()],
             triangles: p.triangles.get().map_or(&[], |range| &self.triangles[range.clone()]),
@@ -240,7 +249,7 @@ impl Building<'_> {
                 .filter(|_| p.triangles.get().is_none())
                 .map(|o| o.edges(self.outlines))
                 .filter(|edges| !edges.is_empty()),
-        })
+        }
     }
 }
 
@@ -266,6 +275,28 @@ struct Evaluated {
     shape: RoofShape,
     roof_height: Option<f64>,
     roof_direction: Option<f64>,
+}
+
+#[cfg(feature = "cpu-extrusion")]
+impl Evaluated {
+    fn building<'a>(&'a self, bucket: &'a FillBucket, triangles: &'a [u32], outlines: &'a [[u32; 2]]) -> Building<'a> {
+        Building {
+            feature: &bucket.features[self.feature],
+            height: self.height,
+            base: self.base,
+            opacity: self.opacity,
+            wall: self.wall,
+            roof: self.roof,
+            pattern: self.pattern.as_ref(),
+            shape: self.shape,
+            roof_height: self.roof_height,
+            roof_direction: self.roof_direction,
+            bucket,
+            polygons: &bucket.polygons[self.polygons.clone()],
+            triangles,
+            outlines,
+        }
+    }
 }
 
 #[cfg(feature = "cpu-extrusion")]
@@ -442,25 +473,16 @@ impl Buildings {
             let bucket = &*self.buckets[group[0].tile];
             let (triangles, outlines) = (bucket.triangles.borrow(), bucket.outline.borrow());
             for b in group {
-                let building = Building {
-                    feature: &bucket.features[b.feature],
-                    height: b.height,
-                    base: b.base,
-                    opacity: b.opacity,
-                    wall: b.wall,
-                    roof: b.roof,
-                    pattern: b.pattern.as_ref(),
-                    shape: b.shape,
-                    roof_height: b.roof_height,
-                    roof_direction: b.roof_direction,
-                    bucket,
-                    polygons: &bucket.polygons[b.polygons.clone()],
-                    triangles: &triangles,
-                    outlines: &outlines,
-                };
-                f(b.tile, &building);
+                f(b.tile, &b.building(bucket, &triangles, &outlines));
             }
         }
+    }
+
+    /// Like `visit`, for the building that it visits after `n` others.
+    pub(in crate::render) fn with<R>(&self, n: usize, f: impl FnOnce(usize, &Building) -> R) -> R {
+        let b = &self.all[n];
+        let bucket = &*self.buckets[b.tile];
+        f(b.tile, &b.building(bucket, &bucket.triangles.borrow(), &bucket.outline.borrow()))
     }
 }
 

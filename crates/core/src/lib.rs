@@ -21,8 +21,10 @@ pub use compiled_style::CompiledStyle;
 mod delivery;
 #[cfg(test)]
 use delivery::is_simple_lossless_webp;
+#[cfg(feature = "cpu")]
 mod bands;
 #[doc(hidden)]
+#[cfg(feature = "cpu")]
 pub use bands::{RowFormat, Still};
 mod draw_view;
 mod edits;
@@ -40,7 +42,6 @@ mod frame_cache;
 mod layer_draw;
 mod layer_traits;
 use layer_draw::LayerPass;
-#[cfg(feature = "gpu-prototype")]
 mod batch;
 pub(crate) mod geojson;
 #[cfg(feature = "gpu-prototype")]
@@ -306,7 +307,6 @@ struct ProjectionTransition {
 /// retention) and optional sibling camera cache (for interleaved projected renders).
 #[derive(Default)]
 struct ProjectionState {
-    #[cfg(feature = "gpu-prototype")]
     batch_crs: std::cell::OnceCell<Option<String>>,
     active: Option<ActiveProjection>,
     /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
@@ -362,6 +362,10 @@ impl ProjectionState {
         };
         // Only keep siblings of this CRS. Together the three inactive
         // cameras retain less than 1 MiB of nodes and PROJJSON.
+        #[cfg(feature = "gpu-prototype")]
+        if warp.is_larger() {
+            return;
+        }
         if next_view.projjson.len() <= 32 * 1024 && warp.can_suspend() {
             if views.len() == 3 {
                 views.remove(0);
@@ -377,7 +381,6 @@ impl ProjectionState {
             Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
             _ => None,
         };
-        #[cfg(feature = "gpu-prototype")]
         if self.batch_crs.get().is_some()
             && !matches!(
                 (&self.active, &next),
@@ -640,7 +643,6 @@ pub struct Renderer {
     defer_hits: bool,
     #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
-    #[cfg(feature = "gpu-prototype")]
     batch_state: batch::BatchState,
     /// How far the camera tilts, in degrees.
     pitch: f64,
@@ -866,7 +868,6 @@ impl Renderer {
             feature_index: None,
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
-            #[cfg(feature = "gpu-prototype")]
             batch_state: Default::default(),
             pitch: 0.,
             roll: 0.,
@@ -972,7 +973,6 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_state.retain_sources(|id| retained_sources.contains(id));
-        #[cfg(feature = "gpu-prototype")]
         self.retain_batch_resources(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
@@ -1160,6 +1160,13 @@ impl Renderer {
             };
             let [pitch, roll] = if view.tiled { [0.; 2] } else { [self.pitch, self.roll] };
             let (warp, mercator) = reproject::Warp::new_rolled_globe(&clamped, globeness, pitch, roll, more);
+            // What a globe shows on hills needs no other tiles for a larger picture.
+            #[cfg(feature = "gpu-prototype")]
+            let mercator = if globeness > 0. && more != [0.; 4] {
+                reproject::Warp::new_rolled_globe(&clamped, globeness, pitch, roll, [0.; 4]).1
+            } else {
+                mercator
+            };
             #[cfg(feature = "gpu-prototype")]
             let mercator = self.over_relief(&clamped, &warp, mercator);
             self.view = mercator.unwrap_or(clamped);
@@ -1167,7 +1174,7 @@ impl Renderer {
         } else {
             #[cfg(feature = "gpu-prototype")]
             {
-                self.gpu.draped = None;
+                (self.gpu.draped, self.gpu.larger, self.gpu.projected_view) = (None, [0.; 4], None);
             }
             self.view = view;
             self.replace_projection(None);
@@ -1547,8 +1554,16 @@ impl Renderer {
         let pitch = self.projected_pitch(view);
         if matches!(self.projection.active(), Some(ActiveProjection::Projected(v, warp)) if v == view && warp.has_crs_pitch(pitch))
         {
+            #[cfg(feature = "gpu-prototype")]
+            if self.has_old_picture() {
+                return self.show_projected(view, pitch);
+            }
             return Ok(());
         }
+        self.show_projected(view, pitch)
+    }
+
+    fn show_projected(&mut self, view: &reproject::ProjectedView, pitch: f64) -> Result<(), Error> {
         let tiled = self.tiled();
         self.claim_output(view.width, view.height, view.pixel_ratio);
         let cached = self.projection.take_suspended(view, pitch);
@@ -1559,9 +1574,11 @@ impl Renderer {
                 Some(ActiveProjection::Projected(v, warp)) if v.projjson == view.projjson => Some(warp.as_ref()),
                 _ => None,
             };
-            let (warp, camera) = reproject::Warp::for_camera(view, previous, pitch)?;
+            let (warp, camera) = reproject::Warp::for_camera(view, previous, pitch, [0.; 4])?;
             (ActiveProjection::Projected(view.clone(), Rc::new(warp)), camera)
         };
+        #[cfg(feature = "gpu-prototype")]
+        let (next, mercator) = self.drape_projected(next, mercator, pitch)?;
         self.projection.suspend_current(view, self.view);
         // An empty warp keeps the previous Mercator view. Its cached sprite
         // and {ratio} tiles must stay at that view's density as well.
@@ -1992,6 +2009,9 @@ impl Renderer {
     /// Like [Self::render_retaining], with shareable output for bindings.
     #[doc(hidden)]
     pub fn render_output(&mut self, oldest: u64) -> Result<FrameOutput, Error> {
+        self.validate_batches()?;
+        #[cfg(feature = "gpu-prototype")]
+        self.forget_larger_picture();
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -2078,13 +2098,17 @@ impl Renderer {
     ) -> Result<Option<(FrameOutput, bool)>, Error> {
         // The CPU draws no terrain, and so no more than the view from above.
         #[cfg(feature = "gpu-prototype")]
-        self.forget_reach();
+        {
+            self.forget_reach();
+            self.forget_larger_picture();
+        }
         if self.tiled() {
             return self.render_output(oldest).map(|rgba| Some((rgba, false)));
         }
         if interrupt.is_some_and(|stop| stop()) {
             return Ok(None);
         }
+        self.validate_batches()?;
         let pending = self.frame_needs();
         let glyph_only = pending.glyph_only;
         self.preview = !pending.is_empty();
@@ -2361,7 +2385,7 @@ impl Renderer {
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> =
             self.style.layers.iter().map(|l| self.draws_layer(l) && !l.is_hidden(&visible_ctx)).collect();
-        #[cfg(feature = "gpu-prototype")]
+        #[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
         if self.gpu.ground_pitch.is_some() {
             for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
                 *show &= *layer.layer_type() != LayerType::FillExtrusion

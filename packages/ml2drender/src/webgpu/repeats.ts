@@ -126,7 +126,7 @@ struct Out {
   if (image.y == 0 || (image.z > 0 && image.w == 0) || (image.z < 0 && tint.a == 0)) {
     return Out(${HIDDEN}, vec4f(), vec4f(), vec2f());
   }
-  return Out(project(p), image, tint, ${projected ? 'uv' : 'repeats(image, p)'});
+  return Out(settled(project(p)), image, tint, ${projected ? 'uv' : 'repeats(image, p)'});
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
   let dx = dpdx(in.v);
@@ -204,16 +204,17 @@ export const world = (view: string) => `${view}
 
 /** Match project_tilted in line/strip.rs for solid and textured strokes. */
 export const lineEdge = `
-struct LineEdge { position: vec4f, squeeze: f32 }
+struct LineEdge { position: vec4f, squeeze: f32, x: f32 }
 fn lineEdge(p: vec2f, offset: vec2f, outward: vec2f) -> LineEdge {
   let edge = moved(p, offset + outward);
-  if (view.globe[6].w == 0 || view.globe[8].y == 0 || edge.w <= 0) { return LineEdge(edge, 1); }
+  let x = worldX(p, offset + outward);
+  if (view.globe[6].w == 0 || view.globe[8].y == 0 || edge.w <= 0) { return LineEdge(edge, 1, x); }
   // Measure the clip-space displacement in CSS pixels at the depth of the edge.
   let center = moved(p, offset);
   let seen = length((edge.xy - center.xy) / view.pixel) / edge.w;
   let width = length(outward);
-  if (seen > 0 && width > 0) { return LineEdge(edge, width / seen); }
-  return LineEdge(edge, 1);
+  if (seen > 0 && width > 0) { return LineEdge(edge, width / seen, x); }
+  return LineEdge(edge, 1, x);
 }`;
 
 /**
@@ -250,6 +251,7 @@ struct Out {
   /** Where the dashes are and how many rows they have. */
   @location(3) @interpolate(flat) dash: vec2f,
   @location(4) @interpolate(flat) row: u32,
+  @location(5) x: f32,
 }
 @vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) along: f32, @location(3) longer: f32,
     ${kind === 'gradient' ? '@location(4) progress: f32, @location(5) row: u32, @location(6) flags: u32' : '@location(4) flags: u32'}) -> Out {
@@ -258,10 +260,10 @@ struct Out {
   let color = ${kind === 'dash' ? 'color0(slot)' : 'colors[pick0(slot)]'};
   let stroke = strokes[pickStroke(slot)];
   ${kind === 'dash'
-    ? `if (color.a == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }`
+    ? `if (color.a == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0, 0); }`
     : kind === 'linePattern'
-      ? `if (color.y == 0.0 || color.w == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }`
-      : `if (row == 0xffffffffu || color.x == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }`}
+      ? `if (color.y == 0.0 || color.w == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0, 0); }`
+      : `if (row == 0xffffffffu || color.x == 0.0 || stroke.x <= 0.0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0, 0); }`}
   let side = vec2f(f32((flags >> 30) & 1), select(-1.0, 1.0, flags >> 31 == 1));
   let extrude = vec4f(bytes) / 63;
   let edge = lineEdge(p, stroke.w * side.y * extrude.zw, stroke.x * extrude.xy);
@@ -276,7 +278,7 @@ struct Out {
   let size = sizeOf(color);
   x = along * size.y / size.x * view.dash.x / width;` : `
   if (dash.y != 0) {
-    if (dash.z <= 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0); }
+    if (dash.z <= 0) { return Out(${HIDDEN}, vec4f(), vec4f(), vec4f(), vec2f(), 0, 0); }
     let repeats = view.dash.x / dash.z / width;
     soft = view.dash.z / dash.z / width;
     // Dashes without gaps are a solid line, unless the line is very thin.
@@ -284,7 +286,7 @@ struct Out {
     x = along * repeats - longer * stroke.w * view.dash.y * repeats;
   }`}
   if (view.dash.y < 0) { x = along; }
-  return Out(edge.position, color, vec4f(stroke.xy, stroke.z * edge.squeeze, soft), vec4f(side, x, progress), dash.xy, row);
+  return Out(settled(edge.position), color, vec4f(stroke.xy, stroke.z * edge.squeeze, soft), vec4f(side, x, progress), dash.xy, row, edge.x);
 }
 fn distanceIn(at: u32, x: f32, y: u32) -> f32 {
   let i0 = u32(i32(floor(x))) & 255u;
@@ -311,7 +313,7 @@ fn ramp(row: u32, progress: f32) -> vec4f {
   return mix(unpack4x8unorm(texels[at + u32(i.x)]), unpack4x8unorm(texels[at + u32(i.y)]), fract(t));
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
-  if (foreign(in.position)) { discard; }
+  if (in.x < 0 || in.x > 8192 || foreign(in.position)) { discard; }
   let d = length(in.side.xy) * in.stroke.x;
   var alpha = clamp(min(d - (in.stroke.y - in.stroke.z), in.stroke.x - d) / in.stroke.z, 0, 1);
   let soft = in.stroke.w;

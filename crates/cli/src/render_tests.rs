@@ -5,6 +5,8 @@ mod flat;
 mod local;
 #[cfg(feature = "font-faces")]
 pub(crate) use local::ideographs_enabled;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod metal;
 mod structure;
 mod video;
@@ -66,6 +68,8 @@ struct Suite {
     reuse: Option<Mutex<BTreeMap<String, Value>>>,
     /// Draw the last picture in bands of so many rows, like a large still.
     band_rows: Option<usize>,
+    #[cfg(feature = "gpu")]
+    gpu: Option<gpu::Gpu>,
 }
 
 // Compare the entire framebuffer, including pixels outside a fixture's report crop.
@@ -321,6 +325,10 @@ impl InitialImage {
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
     let reports = root.join("target/test-report/render");
+    #[cfg(feature = "gpu")]
+    let gpu = gpu::Gpu::load(root);
+    #[cfg(feature = "gpu")]
+    let reports = if gpu.is_some() { root.join("target/test-report/render-webgpu") } else { reports };
     let metal_dir = std::env::var_os("ML2D_METAL_DIR").map(PathBuf::from);
     let suite = Suite {
         policy: quality::Policy::load(),
@@ -329,9 +337,19 @@ pub fn run(root: &Path, filter: Option<&str>) {
         metal: metal::Metal::load(metal_dir, root, &reports, filter),
         reports,
         band_rows: std::env::var("ML2D_BAND_ROWS").ok().map(|rows| rows.parse().expect("a number of rows")),
+        #[cfg(feature = "gpu")]
+        gpu,
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
     let exclusions = read_json(&crate::test_data().join("exclusions.json"));
+    #[cfg(feature = "gpu")]
+    let exclusions = {
+        let mut rules = exclusions;
+        if suite.gpu.is_some() {
+            rules["globe_layer_types"].as_object_mut().unwrap().remove("fill-extrusion");
+        }
+        rules
+    };
     #[cfg(feature = "font-faces")]
     let exclusions = {
         let mut rules = exclusions;
@@ -471,7 +489,18 @@ pub fn run(root: &Path, filter: Option<&str>) {
     }
     let quality = suite.quality.lock().unwrap();
     fs::write(out_dir.join("hyab.json"), json!({"levels": pixelmatch::LEVELS,"cases": *quality}).to_string()).unwrap();
-    invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
+    #[cfg(feature = "gpu")]
+    let on_gpu = suite.gpu.is_some();
+    #[cfg(not(feature = "gpu"))]
+    let on_gpu = false;
+    if on_gpu {
+        #[cfg(feature = "gpu")]
+        {
+            invalid |= !gpu::report(|id| suite.policy.kind(id), &results, filter, &mut md);
+        }
+    } else {
+        invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
+    }
     metal::report(suite.metal, out_dir, &results[..upstream_count], &mut md);
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
@@ -775,6 +804,20 @@ fn render(
     suite: &Suite,
     out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "gpu")]
+    let gpu = suite.gpu.as_ref().filter(|_| projected.is_none());
+    #[cfg(feature = "gpu")]
+    let id = out_dir.strip_prefix(&suite.reports).unwrap().to_string_lossy().replace('\\', "/");
+    #[cfg(feature = "gpu")]
+    if let Some(picture) = gpu.and_then(|gpu| gpu.picture(&id)) {
+        let borders = flat::borders(style);
+        return picture.map(|mut rgba| {
+            if let Some(borders) = borders {
+                borders.draw(&mut rgba, &suite.assets);
+            }
+            rgba
+        });
+    }
     let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
         ops.iter().any(|op| {
             op[0].as_str().is_some_and(|name| {
@@ -791,6 +834,13 @@ fn render(
         r.render().map_err(|e| e.to_string())?;
     }
     let final_clock = apply_operations(&mut r, style, view, suite)?;
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = gpu {
+        // A tilted or lifted view needs more tiles than the CPU's.
+        r.set_gpu_pitch(pitch(style));
+        load_resources(&mut r, suite)?;
+        return Err(gpu.write(&id, &mut r, (style, view.pixel_ratio), final_clock));
+    }
     load_resources(&mut r, suite)?;
     let borders = flat::borders(style);
     let render_final = |r: &mut Renderer| match final_clock {
@@ -1151,13 +1201,11 @@ fn style_exclusion(ex: &Value, style: &Value, is_static: bool) -> Option<String>
         return Some("non-mercator projection".into());
     }
     let globe = matches!(style["projection"]["type"].as_str(), Some("globe" | "vertical-perspective"));
-    if globe && style["layers"].as_array().is_some_and(|l| l.iter().any(|l| l["type"] == "fill-extrusion")) {
-        return Some("fill-extrusion on a globe (3D)".into());
-    }
     let layers = style["layers"].as_array().into_iter().flatten();
     let sources = style["sources"].as_object().into_iter().flat_map(|o| o.values());
     let checks = [
         layers.clone().find_map(|l| rule("layer_types", l["type"].as_str()?)),
+        layers.clone().filter(|_| globe).find_map(|l| rule("globe_layer_types", l["type"].as_str()?)),
         layers.clone().find_map(|l| l["layout"].as_object()?.keys().find_map(|k| rule("layout_properties", k))),
         sources.clone().find_map(|s| rule("source_types", s["type"].as_str()?)),
         sources.clone().find_map(|s| rule("source_encodings", s["encoding"].as_str()?)),
@@ -1346,7 +1394,8 @@ mod tests {
 
     #[test]
     fn static_zero_exaggeration_keeps_other_exclusions() {
-        let rules = json!({"style_properties":{"terrain":"terrain"}});
+        let rules =
+            json!({"style_properties":{"terrain":"terrain"}, "globe_layer_types":{"fill-extrusion":"building"}});
         let style = json!({
             "projection":{"type":"globe"}, "pitch":60,
             "terrain":{"source":"dem","exaggeration":0},
@@ -1427,6 +1476,8 @@ mod tests {
             metal: None,
             assets: PathBuf::new(),
             reports: PathBuf::new(),
+            #[cfg(feature = "gpu")]
+            gpu: None,
             reuse: None,
             band_rows: None,
         }

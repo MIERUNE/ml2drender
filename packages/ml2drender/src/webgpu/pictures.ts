@@ -46,14 +46,42 @@ fn belowAt(uv: vec2f) -> vec4f {
   if (view.color.y != 0) { return bilinear(parent, uv); }
   return textureSampleLevel(parent, linearSampler, uv, 0.0);
 }
+/** Like the CPU and GL JS, choose the level of a texture for each pixel, and average along the longer side of its
+ * footprint on a tilted map. See sample_anisotropic in crates/core/src/render/raster_layer/sampling.rs. */
+fn fitting(tex: texture_2d<f32>, nearest: bool, uv: vec2f, dx: vec2f, dy: vec2f) -> vec4f {
+  let size = vec2f(textureDimensions(tex));
+  let tx = dx * size;
+  let ty = dy * size;
+  let major = max(dot(tx, tx), dot(ty, ty));
+  let area = abs(tx.x * ty.y - tx.y * ty.x);
+  const SIN20 = 0.3420201;
+  let tilted = view.globe[6].w != 0 && view.globe[8].y > SIN20;
+  let ratio = select(1.0, clamp(major / area, 1, 16), tilted && area > 0 && major > 1);
+  let rho = major / (ratio * ratio);
+  if (rho <= 1 && nearest && ratio < 1.5) { return textureSampleLevel(tex, nearestSampler, uv, 0.0); }
+  let level = clamp(ceil(log2(max(rho, 1e-9)) / 2 - 0.5), 0, f32(textureNumLevels(tex) - 1));
+  let count = round(ratio);
+  let along = select(dy, dx, dot(tx, tx) >= dot(ty, ty));
+  var sum = vec4f();
+  for (var i = 0.0; i < count; i += 1) { sum += textureSampleLevel(tex, linearSampler, uv + along * ((i + 0.5) / count - 0.5), level); }
+  return sum / count;
+}
 @fragment fn fragment(in: Out) -> @location(0) vec4f {
+  let smooth_ = in.uvq.xy / in.uvq.z;
+  let dx = dpdx(smooth_);
+  let dy = dpdy(smooth_);
   if (foreign(in.position)) { discard; }
   let uv = pictureUV(in);
   var t: vec4f;
-  if (view.color.y != 0 && view.dash.x == 0) { t = bilinear(image, uv); }
+  if (textureNumLevels(image) > 1) { t = fitting(image, view.dash.x != 0, uv, dx, dy); }
+  else if (view.color.y != 0 && view.dash.x == 0) { t = bilinear(image, uv); }
   else { t = sampled(uv); }
   if (view.offset.w < 1) {
-    t = mix(belowAt(view.offset.yz + uv * view.offset.x), t, view.offset.w);
+    let at = view.offset.yz + uv * view.offset.x;
+    var below: vec4f;
+    if (textureNumLevels(parent) > 1) { below = fitting(parent, view.color.x != 0, at, dx * view.offset.x, dy * view.offset.x); }
+    else { below = belowAt(at); }
+    t = mix(below, t, view.offset.w);
   }
   let c = select(t.rgb, t.rgb / t.a, t.a > 0);
   let alpha = t.a * numbers[0];
@@ -150,8 +178,9 @@ export const relief = (view: string, globe = false) => `${picture(view, globe)}
   }
   let base = numbers[6 + low];
   let gap = numbers[6 + high] - base;
-  // Two stops in one place change the color at once.
+  // Two stops in one place change the color at once. At the place itself, take the first color, like ColorRamp::lookup.
   var t = select(0.0, 1.0, height > base);
+  if (gap == 0 && height == base) { low = 0; }
   if (gap != 0) { t = clamp((height - base) / gap, 0, 1); }
   let colors = 6 + count;
   return mix(color4(colors + low * 4), color4(colors + high * 4), t) * numbers[4];
@@ -160,13 +189,19 @@ export const relief = (view: string, globe = false) => `${picture(view, globe)}
 /** Adds the kernels of points in a target of a quarter of the size. */
 export const kernel = (view: string) => `${view}
 struct Out { @builtin(position) position: vec4f, @location(0) p: vec2f, @location(1) @interpolate(flat) peak: f32 }
+/** Corner i of the squares into which GL JS and the CPU cut a kernel on a globe. */
+fn kernelCorner(i: u32) -> vec2f {
+  let corner = vec2u(0x32u >> (i % 6), 0x2cu >> (i % 6)) & vec2u(1);
+  let at = vec2f(vec2u(i / 6 % 3, i / 18) + corner);
+  return sign(at - 1.5) * select(vec2f(3.0 / 7.0), vec2f(1), abs(at - 1.5) > vec2f(1));
+}
 @vertex fn vertex(@builtin(vertex_index) i: u32, @location(0) center: vec2f, @location(1) flags: u32) -> Out {
   let kernel = colors[pick0(flags & 0x3fffffff)];
   let peak = kernel.x * view.dash.x * 0.3989423;
   const ZERO = 1.0 / 255 / 16;
   if (flags >> 31 == 0 || !(peak > ZERO)) { return Out(vec4f(0, 0, 0, 1), vec2f(), 0); }
   let round = view.globe[6].w != 0;
-  let corner = select(vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1, squareCorner(i), round);
+  let corner = select(vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1)) * 2 - 1, kernelCorner(i), round);
   // Up to where the kernel falls to ZERO.
   let p = corner * sqrt(-2 * log(ZERO / peak)) / 3;
   // Of a tile across the end of a flat map, each copy has the points on its side.
@@ -175,6 +210,45 @@ struct Out { @builtin(position) position: vec4f, @location(0) p: vec2f, @locatio
   return Out(moved(center, p * kernel.y), p, peak);
 }
 @fragment fn fragment(in: Out) -> @location(0) vec4f { return vec4f(in.peak * exp(-4.5 * dot(in.p, in.p)), 0, 0, 0); }`;
+
+/**
+ * The fog over the ground of a tilted map, with the formulas of crates/core/src/render/sky.rs, which follow
+ * fog.fragment.glsl of GL JS. `numbers` are those of Sky::gpu_fog there.
+ */
+export const fog = (view: string) => `${view}
+@group(1) @binding(0) var<storage, read> numbers: array<f32>;
+/** Where the ground is on the globe, seen from the camera in distances of the middle of the view, and how far it is on the flat map. */
+struct Out { @builtin(position) position: vec4f, @location(0) at: vec4f }
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> Out {
+  let g = view.globe;
+  let p = cellCorner(i);
+  let end = (g[7].x - p.x) * g[7].y > 0;
+  let q = vec2f(select(p.x, g[7].x, end), clamp(p.y, 0, 8192));
+  var at = globePoint(apart(q));
+  if (abs(p.y) >= 30000) { at = vec3f(0, sign(-p.y) - g[4].y, -g[4].z); }
+  let v = vec4f(at, 1);
+  let round = vec3f(dot(g[0], v) * view.size.x / view.size.y / 3, dot(g[1], v) / 3, dot(g[3], v));
+  return Out(project(p), vec4f(round, 1 + place(q).y * g[8].y / 3));
+}
+fn color4(i: u32) -> vec4f { return vec4f(numbers[i], numbers[i + 1], numbers[i + 2], numbers[i + 3]); }
+@fragment fn fragment(in: Out) -> @location(0) vec4f {
+  let globeness = view.globe[4].w;
+  let ground = numbers[12];
+  let flat = numbers[15] * (1 - 1 / in.at.w);
+  let far = length(in.at.xyz) * view.globe[8].z / numbers[16];
+  let round = (far - 1) / max(far * numbers[17], 1e-12);
+  let depth = select(mix(flat, round, globeness), flat, globeness == 0);
+  if (depth <= ground) { discard; }
+  var late = 0.0;
+  if (numbers[13] < 1) { late = smoothstep(numbers[13], 1, depth); }
+  var color = pow(mix(color4(0), color4(4), late), vec4f(1 / 2.2));
+  if (globeness > 0 && globeness < 1 && flat >= 1) {
+    let up = upright(vec2f(in.position.x - view.size.x / 2, view.size.y / 2 - in.position.y)).y;
+    let above = (up - numbers[19]) * (1 - globeness);
+    if (above > 0) { color = mix(color4(8), color, select(0.0, pow(max(1 - above / numbers[18], 0), 2), numbers[18] > 0)); }
+  }
+  return color * pow(clamp((depth - ground) / (1 - ground), 0, 1), 2) * numbers[14];
+}`;
 
 /** The Gaussian integrated over a line segment or one strip of a polygon.
  * Inputs are device pixels, on a tilted map those of the map from above. Match render/heatmap/geometry.rs. */
@@ -194,7 +268,7 @@ struct Span {
   // On a tilted map, this is a point of the ground from the middle of the view.
   let tilt = view.offset;
   if (tilt.z != 0) {
-    return Span(vec4f(screen * vec2f(1, -tilt.y) / view.size * 2, 0, 1 - screen.y * tilt.x / tilt.z), shifted, size);
+    return Span(rolled(vec4f(screen * vec2f(1, -tilt.y) / view.size * 2, 0, 1 - screen.y * tilt.x / tilt.z)), shifted, size);
   }
   return Span(vec4f((screen / view.size * 2 - 1) * vec2f(1, -1), 0, 1), shifted, size);
 }
@@ -214,7 +288,7 @@ fn integral(x: f32, h: f32) -> f32 {
   var at = in.position.xy * (view.size / floor(view.size / 4));
   let tilt = view.offset;
   if (tilt.z != 0) {
-    at -= view.size / 2;
+    at = upright((at - view.size / 2) * vec2f(1, -1)) * vec2f(1, -1);
     let y = at.y / (tilt.y + at.y * tilt.x / tilt.z);
     at = vec2f(at.x * (1 - y * tilt.x / tilt.z), y);
   }

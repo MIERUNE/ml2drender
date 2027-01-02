@@ -911,7 +911,6 @@ impl Renderer {
         retired: HashSet<&str>,
     ) {
         self.feature_state.remove_sources(retired.iter().copied());
-        #[cfg(feature = "gpu-prototype")]
         if !retired.is_empty() {
             self.retain_batch_resources(|id| !retired.contains(id));
         }

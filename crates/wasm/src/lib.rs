@@ -9,10 +9,11 @@
 mod local;
 
 use ml2d_render::{
-    CompiledStyle, FrameOutput, GlyphCache, Projection, Renderer, RowFormat, ScreenCamera, ScreenProjection,
-    SpriteCache, Still, View,
+    CompiledStyle, FrameOutput, GlyphCache, Projection, Renderer, ScreenCamera, ScreenProjection, SpriteCache, View,
     reproject::{ProjectedView, TileMatrixSet},
 };
+#[cfg(feature = "cpu")]
+use ml2d_render::{RowFormat, Still};
 use std::cell::{Cell, RefCell};
 
 mod memory;
@@ -629,12 +630,14 @@ pub extern "C" fn renderer_progressive_needs(r: u32) -> usize {
 }
 
 /// Prepare the base of a static tile waiting on glyphs.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_prepare_base(r: u32) -> u32 {
     with_renderer(r, |renderer| renderer.prepare_base() as u32)
 }
 
 /// Release only the pixels prepared by the failed or cancelled ticket.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_discard_base(r: u32, ticket: f64) {
     with_renderer(r, |renderer| {
@@ -858,6 +861,7 @@ pub extern "C" fn renderer_provide_part(
 
 /// Returns 1 with RGBA in the output buffer, or 0 with an error message. Keeps the tiles of
 /// tickets `oldest` and later (see `renderer_set_ticket`).
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render(r: u32, oldest: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -869,16 +873,21 @@ pub extern "C" fn renderer_render(r: u32, oldest: f64) -> u32 {
 /// Like `renderer_render`, for a PNG, or a lossy WebP if `quality` is at most 100. A large picture is encoded while it
 /// is drawn, to never hold all of its pixels. Returns 1 with the addresses and lengths of the pieces of the file
 /// in the output buffer, 2 with RGBA that is left to encode, or 0 with an error message.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render_still(r: u32, oldest: f64, quality: u32) -> u32 {
     with_renderer(r, |renderer| {
         clear_out();
-        let format = match u8::try_from(quality) {
-            #[cfg(feature = "extra-encoders")]
-            Ok(quality @ ..=100) => RowFormat::Webp(quality),
-            _ => RowFormat::Png,
+        let lossy = u8::try_from(quality).ok().filter(|&quality| quality <= 100);
+        let still = match lossy {
+            // The encoder of this build refuses the pixels like those of a small picture.
+            Some(_) if cfg!(not(feature = "extra-encoders")) => {
+                renderer.render_output(oldest as u64).map(Still::Pixels)
+            }
+            Some(quality) => renderer.render_still(oldest as u64, RowFormat::Webp(quality)),
+            None => renderer.render_still(oldest as u64, RowFormat::Png),
         };
-        match renderer.render_still(oldest as u64, format) {
+        match still {
             Ok(Still::Encoded(file)) => {
                 set_out(
                     file.iter().flat_map(|p| [p.as_ptr() as u32, p.len() as u32]).flat_map(u32::to_le_bytes).collect(),
@@ -893,6 +902,7 @@ pub extern "C" fn renderer_render_still(r: u32, oldest: f64, quality: u32) -> u3
 }
 
 /// Render with symbol time measured in fade durations. A non-finite time disables fades.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render_frame(r: u32, oldest: f64, time: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -905,6 +915,7 @@ pub extern "C" fn renderer_render_frame(r: u32, oldest: f64, time: f64) -> u32 {
 /// `now_ms` is a monotonic timestamp in milliseconds (non-finite disables all fades);
 /// `symbol_fade_duration` is in milliseconds (`<= 0` or non-finite disables symbol fades
 /// while still allowing raster fades via `raster-fade-duration`).
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render_frame_ms(r: u32, oldest: f64, now_ms: f64, symbol_fade_duration: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -934,6 +945,7 @@ pub extern "C" fn renderer_render_interruptible(r: u32, oldest: f64, now_ms: f64
     })
 }
 
+#[cfg(feature = "cpu")]
 fn frame_output(result: Result<(FrameOutput, bool), ml2d_render::Error>) -> u32 {
     match result {
         Ok((rgba, pending)) => {
@@ -949,6 +961,7 @@ fn frame_output(result: Result<(FrameOutput, bool), ml2d_render::Error>) -> u32 
 
 /// See `Renderer::set_export_source`; an empty name is `None`. Returns 1, or 0 with an error
 /// message in the output buffer.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_set_export_source(r: u32, ptr: *const u8, len: usize) -> u32 {
     with_inputs([(ptr, len)], |[input]| {
@@ -1076,12 +1089,17 @@ fn gpu_frame(result: Result<ml2d_render::GpuFrame, ml2d_render::Error>) -> u32 {
 
 /// Features without tiles from JSON. A snapshot `{source, crs, features}` returns
 /// a revision. Pass it as `base` in the next edit `{source, base, upsert, remove}`.
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
+    with_inputs([(ptr, len)], |[json]| {
+        with_renderer(r, |renderer| encoded(renderer.apply_batch_json(json).map(|rev| rev.to_le_bytes().to_vec())))
+    })
+}
+
 #[cfg(feature = "gpu-prototype")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_gpu_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
-    with_inputs([(ptr, len)], |[json]| {
-        with_renderer(r, |renderer| encoded(renderer.gpu_batch_json(json).map(|rev| rev.to_le_bytes().to_vec())))
-    })
+    renderer_batch(r, ptr, len)
 }
 
 /// Prepare a frame for the WebGPU prototype (see `Renderer::gpu_frame`), listed in pieces. On success, take
@@ -1127,7 +1145,7 @@ pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {
 }
 
 /// Software camera sharing the grid installed by renderer_gpu_terrain.
-#[cfg(feature = "gpu-prototype")]
+#[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render_pitched(r: u32, pitch: f64, now: f64, fade: f64, lighting: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -1220,6 +1238,7 @@ pub extern "C" fn renderer_remove_image(r: u32, ptr: *const u8, len: usize) -> u
 
 /// Returns 1 with the export source's tile in the output buffer (see `Renderer::export_tile`), or 0
 /// with an error message.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_export_tile(r: u32, oldest: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -1270,6 +1289,7 @@ pub extern "C" fn encode_jpeg(ptr: *const u8, len: usize, width: u32, height: u3
 
 /// Pointer to `r`'s settled straight-RGBA pixels when clean and matching `width`×`height`,
 /// or null otherwise. Valid only while no mutating call runs on `r`.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_retained_rgba(r: u32, width: u32, height: u32) -> *const u8 {
     with_renderer(r, |renderer| match renderer.retained_rgba() {

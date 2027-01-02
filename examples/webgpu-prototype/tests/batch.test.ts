@@ -21,9 +21,11 @@ test('a sparse edit in a projected batch matches a fresh WebGPU frame', async t 
   await page.waitForFunction(() => 'compare' in window, null, { timeout: 20000 });
   const frames = await page.evaluate(() => (window as unknown as { compare: typeof compare }).compare());
   assert.deepEqual(errors, []);
-  assert.deepEqual(frames.map(f => f.name), ['first', 'pan', 'zoom', 'turn', 'dense', 'edit']);
+  assert.deepEqual(frames.map(f => f.name), ['first', 'pan', 'zoom', 'turn', 'dense', 'edit', 'drag', 'undo']);
   for (const frame of frames) {
     t.diagnostic(JSON.stringify(frame));
+    assert.ok(frame.direct.ink > 100000, 'empty CPU batch');
+    assert.ok(frame.direct.far < 64, 'too many pixels differ from the untiled CPU render by more than 32');
     assert.ok(frame.batch.ink > 100000, 'empty CPU reference');
     // Antialiased edges in tiles and in the uncut polygons round differently.
     assert.ok(frame.batch.far < 500, 'too many pixels differ from the tiled CPU render by more than 32');

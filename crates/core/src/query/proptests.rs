@@ -151,10 +151,10 @@ proptest! {
         ),
     ) {
         let tilt = if matches!(space, Space::Mercator | Space::Globe) { tilt } else { [0.0; 2] };
-        // Strokes that reach over the curved edge of the map are not always hit there. On a globe, nor are shifted ones
-        // whose middle is beyond the edge.
+        // Strokes that reach over the curved edge of the map are not always hit there. Where the whole globe
+        // shows, nor are strokes shifted so far that their middle is beyond the edge.
         prop_assume!(kind != "line" || space != Space::EqualEarth);
-        let (translate, offset) = if space == Space::Globe { ([0, 0], 0) } else { (translate, offset) };
+        let (translate, offset) = if space == Space::Globe && view.zoom < 1.0 { ([0, 0], 0) } else { (translate, offset) };
         let mut geometries = geometries;
         if kind == "line" && space == Space::Geographic {
             // The same at the straight sides of this map.
@@ -258,6 +258,27 @@ fn strokes_close_to_a_steep_camera_are_hit_at_their_edge() {
         }
         assert!(drawn > 1.0 && (drawn - hit).abs() <= 1.5, "row {y}: {drawn} drawn, {hit} hit");
     }
+}
+
+#[test]
+fn areas_up_to_the_horizon_have_no_gaps() {
+    // A part of the area is beyond the horizon, so its hits are tested in triangles.
+    let area = json!({"type": "Polygon", "coordinates": [[
+        [28.268285308642017, 9.439239801132066], [35.24591441448044, 33.9918575658611],
+        [9.690043854422253, 22.21057978516953], [15.224376343620195, 0.688827734618684],
+        [27.577302303016964, 8.488183284836913], [28.268285308642017, 9.439239801132066]
+    ]]});
+    let center = [9.92515823751105, 16.33367291305033];
+    let (zoom, bearing) = (4.645022629143458, -14.801764468240249);
+    let view = View { center, zoom, bearing, tiled: false, ..View::tile(0, 0, 0, SIZE) };
+    let layers = json!([{"id": "l", "type": "fill", "source": "s", "paint": {"fill-antialias": false}}]);
+    let (pixels, index) = draw(&[area], Space::Globe, view, [85.0, 0.0], layers);
+    let drawn = (0..SIZE as usize * SIZE as usize).filter(|i| pixels[i * 4 + 3] == 255);
+    let missed: Vec<_> = drawn
+        .map(|i| [(i % SIZE as usize) as f64 + 0.5, (i / SIZE as usize) as f64 + 0.5])
+        .filter(|&[x, y]| query(&index, [x, y, x, y]) == "[]")
+        .collect();
+    assert!(missed.is_empty(), "{missed:?}");
 }
 
 #[test]

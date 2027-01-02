@@ -42,7 +42,7 @@ jobs:
         include:
           - { name: workspace, args: "" }
           - { name: font-faces, args: "-p ml2d-render -p ml2d-cli --features font-faces" }
-          - { name: gpu-prototype, args: "-p ml2d-render --lib --no-default-features --features gpu-prototype" }
+          - { name: gpu-prototype, args: "-p ml2d-render --lib --no-default-features --features cpu,gpu-prototype" }
           - { name: gpu-with-cpu-buildings, args: "-p ml2d-render --lib --features gpu-prototype,cpu-extrusion" }
           - { name: default, args: "-p ml2d-render --lib" }
     name: rust (${{ matrix.name }})
