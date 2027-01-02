@@ -1,5 +1,5 @@
 // Editor-side vertex and edge spatial index benchmark & randomized parity check.
-// Uses only public `@ml2drender/wasm` entry points (`CrsScreenTransform`, `createMapSession`, `MapRenderer`).
+// Uses only public `@ml2d/render` entry points (`CrsScreenTransform`, `createMapSession`, `MapRenderer`).
 //
 // Run:
 //   node docs/measurements/edit-spatial-index.ts
