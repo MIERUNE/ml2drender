@@ -91,15 +91,20 @@ impl Layer {
     /// GL JS builds a bucket with the promoted ID after filtering and sorting
     /// against the original MVT feature. Keep the wire ID intact for export.
     pub fn promote_bucket_id(&self, feature: &mut ex::Feature) {
-        let Some(key) = &self.promote_id else { return };
-        let props = &feature.properties;
-        feature.id = match props.get(key) {
-            Some(value) => Some(crate::geojson::promoted_id(value.to_value())),
-            None if props.get("cluster").is_some_and(|v| v.to_value().is_truthy()) => {
-                props.get("cluster_id").map(|v| ex::Value::Number(v.to_value().to_js_number()))
-            }
-            None => None,
-        };
+        if let Some(key) = &self.promote_id {
+            feature.id = promoted_id(key, &feature.properties);
+        }
+    }
+}
+
+/// The ID of a feature of a source with this `promoteId`. A cluster, which lacks the property, keeps its own.
+pub(crate) fn promoted_id(key: &str, props: &ex::Properties) -> Option<ex::Value> {
+    match props.get(key) {
+        Some(value) => Some(crate::geojson::promoted_id(value.to_value())),
+        None if props.get("cluster").is_some_and(|v| v.to_value().is_truthy()) => {
+            props.get("cluster_id").map(|v| ex::Value::Number(v.to_value().to_js_number()))
+        }
+        None => None,
     }
 }
 

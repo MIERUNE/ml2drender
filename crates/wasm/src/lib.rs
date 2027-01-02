@@ -100,16 +100,6 @@ fn code_points(bytes: &[u8]) -> Option<Vec<u32>> {
     Some(points)
 }
 
-/// Forget the cached glyphs. Renderers keep those they have used.
-#[unsafe(no_mangle)]
-pub extern "C" fn glyph_cache_clear(handle: u32) {
-    GLYPHS.with_borrow(|caches| {
-        if let Some((_, cache)) = caches.entries.iter().find(|(id, _)| *id == handle) {
-            cache.clear();
-        }
-    });
-}
-
 /// Estimated size of the cached glyphs in bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn glyph_cache_size(handle: u32) -> usize {
@@ -1101,12 +1091,6 @@ pub extern "C" fn renderer_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
     with_inputs([(ptr, len)], |[json]| {
         with_renderer(r, |renderer| encoded(renderer.apply_batch_json(json).map(|rev| rev.to_le_bytes().to_vec())))
     })
-}
-
-#[cfg(feature = "gpu-prototype")]
-#[unsafe(no_mangle)]
-pub extern "C" fn renderer_gpu_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
-    renderer_batch(r, ptr, len)
 }
 
 /// Prepare a frame for the WebGPU prototype (see `Renderer::gpu_frame`), listed in pieces. On success, take

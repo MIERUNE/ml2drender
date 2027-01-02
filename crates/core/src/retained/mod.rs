@@ -442,8 +442,7 @@ impl Renderer {
         t: &Transform,
         corners: [[f64; 2]; 4],
         pad_px: f64,
-        w: usize,
-        h: usize,
+        [w, h]: [usize; 2],
         rects: &mut Vec<[usize; 4]>,
     ) -> bool {
         let (mut sx0, mut sy0, mut sx1, mut sy1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);

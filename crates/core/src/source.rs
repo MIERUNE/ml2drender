@@ -391,6 +391,15 @@ impl TileCache {
         self.stale_tiles = self.tiles.keys().chain(self.other_density.keys()).copied().collect();
     }
 
+    /// Forget a tile and how it was used. The result is its size in bytes, or `None` if no draw has used it.
+    fn remove(&mut self, id: TileId) -> Option<usize> {
+        self.last_used.get_mut().remove(&id)?;
+        self.stale_tiles.remove(&id);
+        self.only_zoom.get_mut().remove(&id);
+        let densities = [self.tiles.remove(&id), self.other_density.remove(&id)];
+        Some(densities.iter().flatten().flatten().map(TileData::bytes).sum())
+    }
+
     fn evict(&mut self, live: LiveTickets) -> hash::HashSet<TileId> {
         let (tiles, other) = (&self.tiles, &self.other_density);
         let evicted = evict_old(self.last_used.get_mut(), live, |id| tiles.contains_key(id) || other.contains_key(id));
@@ -1170,12 +1179,6 @@ fn buckets_bytes(buckets: &Rc<render::TileBuckets>) -> usize {
     buckets.borrow().values().map(|b| render::cache_bytes(b.as_ref())).sum()
 }
 
-fn tile_cache_entry_bytes(tiled: &TileCache, id: TileId) -> usize {
-    let primary = tiled.tiles.get(&id).and_then(Option::as_ref).map_or(0, TileData::bytes);
-    let other = tiled.other_density.get(&id).and_then(Option::as_ref).map_or(0, TileData::bytes);
-    primary + other
-}
-
 impl Source {
     /// Approximate heap bytes currently retained by this source's tile and bucket caches.
     pub(crate) fn cached_bytes(&self) -> usize {
@@ -1257,13 +1260,7 @@ impl Source {
     pub(crate) fn evict_entry(&mut self, entry: EvictEntry) -> usize {
         match (&mut self.storage, entry) {
             (SourceStorage::Vector { tiled, vector, slice_last_used, .. }, EvictEntry::Data(id)) => {
-                if tiled.last_used.get_mut().remove(&id).is_none() {
-                    return 0;
-                }
-                let mut freed = tile_cache_entry_bytes(tiled, id);
-                tiled.tiles.remove(&id);
-                tiled.other_density.remove(&id);
-                tiled.stale_tiles.remove(&id);
+                let Some(mut freed) = tiled.remove(id) else { return 0 };
                 slice_last_used.get_mut().retain(|(data, _), _| *data != id);
                 vector.vector_layers.get_mut().retain(|&(data, _, _), layers| {
                     if data == id {
@@ -1338,25 +1335,13 @@ impl Source {
                 freed
             }
             (SourceStorage::Raster { tiled }, EvictEntry::Data(id)) => {
-                if tiled.last_used.get_mut().remove(&id).is_none() {
-                    return 0;
-                }
-                let freed = tile_cache_entry_bytes(tiled, id);
-                tiled.tiles.remove(&id);
-                tiled.other_density.remove(&id);
-                tiled.stale_tiles.remove(&id);
+                let Some(freed) = tiled.remove(id) else { return 0 };
                 #[cfg(test)]
                 cache_profile::record(|c| c.tile_evictions += 1);
                 freed
             }
             (SourceStorage::RasterDem { tiled, dem_tiles, .. }, EvictEntry::Data(id)) => {
-                if tiled.last_used.get_mut().remove(&id).is_none() {
-                    return 0;
-                }
-                let mut freed = tile_cache_entry_bytes(tiled, id);
-                tiled.tiles.remove(&id);
-                tiled.other_density.remove(&id);
-                tiled.stale_tiles.remove(&id);
+                let Some(mut freed) = tiled.remove(id) else { return 0 };
                 dem_tiles.get_mut().retain(|_, ((data, neighbors, _, _), dt)| {
                     if *data == id || neighbors.iter().flatten().any(|&n| n == Some(id)) {
                         freed += dt.bytes();
@@ -1541,6 +1526,8 @@ mod tests {
         for (name, id, clock) in ids {
             let tiled = r.sources.get_mut(name).unwrap().tiled_mut().unwrap();
             tiled.tiles.insert(id, Some(TileData::Raster(big_tex())));
+            tiled.stale_tiles.insert(id);
+            tiled.only_zoom.get_mut().insert(id, None);
             stamp(tiled.last_used.get_mut(), id, clock);
         }
         assert_eq!(r.sources.values().map(Source::cached_bytes).sum::<usize>(), 4 * 16 * 1024);
@@ -1552,6 +1539,14 @@ mod tests {
         assert!(!r.sources["r2"].tiled().unwrap().tiles.contains_key(&ids[1].1));
         assert!(r.sources["r1"].tiled().unwrap().tiles.contains_key(&ids[2].1));
         assert!(r.sources["r2"].tiled().unwrap().tiles.contains_key(&ids[3].1));
+        // Nothing stays behind for the tiles that are gone.
+        for src in r.sources.values() {
+            let tiled = src.tiled().unwrap();
+            assert_eq!(
+                [tiled.last_used.borrow().len(), tiled.stale_tiles.len(), tiled.only_zoom.borrow().len()],
+                [tiled.tiles.len(); 3]
+            );
+        }
 
         // Even with a 0-byte budget, tiles at or newer than keep_since=5 are never evicted.
         r.evict_over_budget(5, 0);

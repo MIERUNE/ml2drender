@@ -3,8 +3,8 @@
 
 use super::{DirtyFeatures, RetainedFrame, TileFeatureIdIndex, TileIdIndexKey, bounding_rect, coalesce_within_budget};
 use crate::{
-    FeatureStateKey, FrameTiles, HashMap, LayerType, MAX_DIRTY_CHANGES, Rc, Renderer, ResolvedTiles, Source, TileId,
-    expression, geojson, mvt, render, style, symbol,
+    FeatureStateKey, FrameTiles, HashMap, LayerType, MAX_DIRTY_CHANGES, Rc, RenderTile, Renderer, ResolvedTiles,
+    Source, TileId, expression, mvt, render, style, symbol,
 };
 
 /// Repaint the common bounds of a recolored layer with more shapes in view than this.
@@ -23,31 +23,46 @@ fn layer_reads_feature_state(layer: &style::Layer) -> bool {
 
 fn mvt_feature_state_key<'a>(layer: &style::Layer, f: &'a mvt::Feature) -> Option<std::borrow::Cow<'a, str>> {
     if let Some(key) = &layer.promote_id {
-        let props = &f.properties;
-        let val = match props.get(key) {
-            Some(value) => Some(geojson::promoted_id(value.to_value())),
-            None if props.get("cluster").is_some_and(|v| v.to_value().is_truthy()) => {
-                props.get("cluster_id").map(|v| expression::Value::Number(v.to_value().to_js_number()))
-            }
-            None => None,
-        }?;
-        return Some(mvt::FeatureId::from(val).state_key().into_owned().into());
+        return Some(mvt::FeatureId::from(style::promoted_id(key, &f.properties)?).state_key().into_owned().into());
     }
     f.id.as_ref().map(mvt::FeatureId::state_key)
 }
 
+/// The corners of the bounds of a feature on the world, moved by the paint translate of a layer.
+fn feature_corners(
+    ctx: &render::Ctx,
+    tile: &RenderTile,
+    layer: &mvt::Layer,
+    feature: &mvt::Feature,
+    translate: [f64; 2],
+) -> Option<[[f64; 2]; 4]> {
+    let ([x0, y0], [x1, y1]) = feature.geometry.bounds()?;
+    let (scale, to_world) = (render::EXTENT / f64::from(layer.extent), ctx.tile_to_world(tile));
+    Some([[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(|p| {
+        let [x, y] = to_world(p.map(|v| f64::from(v) * scale));
+        [x + translate[0], y + translate[1]]
+    }))
+}
+
 impl Renderer {
+    /// Take the kept frame to record what to repaint on it, and what is recorded so far. `None` if an edit must
+    /// redraw everything.
+    fn take_dirty_rects(&mut self) -> Option<(Box<RetainedFrame>, Vec<[usize; 4]>)> {
+        let mut rf = self.kept.take_retained()?;
+        if !self.can_record_dirty_on(&rf) {
+            return None;
+        }
+        let rects = rf.dirty.take().unwrap_or_default();
+        Some((rf, rects))
+    }
+
     /// Record where the fill, line and circle layers at `layers` paint, after a change that only
     /// [recolors](crate::transition::recolors) them. Returns `false` if the frame must be redrawn.
     pub(crate) fn record_recolor_dirty(&mut self, layers: &[usize]) -> bool {
-        let Some(mut rf) = self.kept.take_retained() else {
+        let Some((mut rf, mut rects)) = self.take_dirty_rects() else {
             return false;
         };
-        if !self.can_record_dirty_on(&rf) {
-            return false;
-        }
-        let (w, h) = (rf.w, rf.h);
-        let mut rects = rf.dirty.take().unwrap_or_default();
+        let size = [rf.w, rf.h];
         let t = &self.transform;
         let ctx = self.ctx_for(t);
         let vis_ctx = self.eval_context(t.zoom);
@@ -74,8 +89,6 @@ impl Renderer {
                 let Some(l) = self.source_layer(src, layer, layers.as_ref()).filter(|l| l.extent != 0) else {
                     continue;
                 };
-                let scale = render::EXTENT / l.extent as f64;
-                let to_world = ctx.tile_to_world(tile);
                 for (fi, f) in l.features.iter().enumerate() {
                     let pad_px = match const_pad {
                         Some(pad) => pad,
@@ -86,18 +99,14 @@ impl Renderer {
                         },
                     };
                     max_pad = max_pad.max(pad_px);
-                    let Some((min, max)) = f.geometry.bounds() else { continue };
-                    let corners = [[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]].map(|p| {
-                        let wp = to_world(p.map(|v| v as f64 * scale));
-                        [wp[0] + tr[0], wp[1] + tr[1]]
-                    });
-                    if !Self::push_world_dirty_rect(t, corners, pad_px, w, h, &mut painted) {
+                    let Some(corners) = feature_corners(&ctx, tile, l, f, tr) else { continue };
+                    if !Self::push_world_dirty_rect(t, corners, pad_px, size, &mut painted) {
                         return false;
                     }
                     // Many shapes can still be close together. Follow their common bounds instead.
                     if painted.len() > MAX_RECOLORED_RECTS {
                         let all = bounding_rect(&painted);
-                        if (all[2] - all[0]) * (all[3] - all[1]) > w * h / 2 {
+                        if (all[2] - all[0]) * (all[3] - all[1]) > rf.w * rf.h / 2 {
                             return false;
                         }
                         painted.clear();
@@ -129,14 +138,10 @@ impl Renderer {
         dirty_bounds: &[[f64; 4]],
         patched_features: Option<Vec<(TileId, usize)>>,
     ) -> bool {
-        let Some(mut rf) = self.kept.take_retained() else {
+        let Some((mut rf, mut rects)) = self.take_dirty_rects() else {
             return false;
         };
-        if !self.can_record_dirty_on(&rf) {
-            return false;
-        }
-        let (w, h) = (rf.w, rf.h);
-        let mut rects = rf.dirty.take().unwrap_or_default();
+        let size = [rf.w, rf.h];
         let t = &self.transform;
         let ctx = self.ctx_for(t);
         let vis_ctx = self.eval_context(t.zoom);
@@ -147,7 +152,7 @@ impl Renderer {
             if layer.is_hidden(&vis_ctx) || layer.source() != Some(source_id) {
                 continue;
             }
-            let transitioning = self.paint_transitions.has_layer(i);
+            let transitioning = self.paint_transitions.has_layer(layer.index);
             if layer.layer_type() == &LayerType::Symbol {
                 if self.collision_debug || transitioning {
                     return false;
@@ -217,7 +222,7 @@ impl Renderer {
                     [mx1 * ws + tr[0], my1 * ws + tr[1]],
                     [mx0 * ws + tr[0], my1 * ws + tr[1]],
                 ];
-                if !Self::push_world_dirty_rect(t, corners, pad_px, w, h, &mut rects) {
+                if !Self::push_world_dirty_rect(t, corners, pad_px, size, &mut rects) {
                     return false;
                 }
             }
@@ -260,14 +265,10 @@ impl Renderer {
         if changed.len() > MAX_DIRTY_CHANGES {
             return false;
         }
-        let Some(mut rf) = self.kept.take_retained() else {
+        let Some((mut rf, mut rects)) = self.take_dirty_rects() else {
             return false;
         };
-        if !self.can_record_dirty_on(&rf) {
-            return false;
-        }
-        let (w, h) = (rf.w, rf.h);
-        let mut rects = rf.dirty.take().unwrap_or_default();
+        let size = [rf.w, rf.h];
         let t = &self.transform;
         let ctx = self.ctx_for(t);
         let vis_ctx = self.eval_context(t.zoom);
@@ -285,7 +286,7 @@ impl Renderer {
             if !layer_reads_feature_state(layer) {
                 continue;
             }
-            let transitioning = self.paint_transitions.has_layer(i);
+            let transitioning = self.paint_transitions.has_layer(layer.index);
             let (const_pad, tr) = match render::constant_layer_paint_extent(layer, &ctx, &dummy, transitioning) {
                 Some((pad, tr)) => (Some(pad), tr),
                 None => {
@@ -355,20 +356,14 @@ impl Renderer {
                         }
                     }
                 };
-                let Some((min, max)) = f.geometry.bounds() else { continue };
+                let Some(corners) = feature_corners(&ctx, tile, l, f, tr) else { continue };
                 if track_query {
                     let pair = (tile.canonical, fi);
                     if !query_patched.contains(&pair) {
                         query_patched.push(pair);
                     }
                 }
-                let scale = render::EXTENT / l.extent as f64;
-                let to_world = ctx.tile_to_world(tile);
-                let corners = [[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]].map(|p| {
-                    let wp = to_world(p.map(|v| v as f64 * scale));
-                    [wp[0] + tr[0], wp[1] + tr[1]]
-                });
-                if !Self::push_world_dirty_rect(t, corners, pad_px, w, h, &mut rects) {
+                if !Self::push_world_dirty_rect(t, corners, pad_px, size, &mut rects) {
                     return false;
                 }
             }
