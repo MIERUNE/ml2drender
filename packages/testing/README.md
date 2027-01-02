@@ -65,7 +65,8 @@ restore();
 - a rolled map, a map pitched past 85°, a pitched map with asymmetric padding, terrain, and `fill-extrusion` and custom layers (deck.gl, three.js)
 - canvas and video sources, MLT tiles, and sources added with `addSourceType`
 - `font-faces`, `symbol-height-offset`, projections added with `addProjection`, and the map options `crossSourceCollisions: false` and `zoomLevelsToOverscale` other than 4 (its default)
-- images drawn with WebGL, and sprite images that the app updates, replaces or removes
+- images drawn with WebGL
+- images added on `styleimagemissing`, which MapLibre GL JS 6 leaves out of the tile that asked. Add them in `setMissingStyleImageResolver`.
 - a pitched map or globe with `setVerticalFieldOfView`
 - labels whose characters combine into one shape, such as Hindi, Thai, and letters with a separate accent character
 - MapLibre GL JS 5 and older
@@ -77,7 +78,7 @@ Use WebGL for those tests. Keep a few tests on WebGL in any case: with this pack
 - **Screenshots** are close to WebGL but not identical. Create the baselines in the mode that you compare in.
 - **Label fades** are off in both modes. Paint transitions are not: each `setPaintProperty` takes 300 ms unless the style has `"transition": { "duration": 0 }`.
 - **Animations** are not painted. The canvas keeps the last settled picture while the map moves. If the map moves from the start, `load` fires with a blank canvas.
-- **Requests**: `settled` fetches the style's tiles, sprites and other sources a second time, apart from fonts. This matters for tests that count requests or answer each one once. It follows sources that the app refreshes or replaces, but not tiles that expire.
+- **Requests**: `settled` fetches the style's tiles and other sources a second time, but not its sprites and fonts. This matters for tests that count requests or answer each one once. It follows sources that the app refreshes or replaces, but not tiles that expire.
 - **Word wrapping** in Thai, Lao, Khmer and Burmese uses the browser's `Intl.Segmenter` when available. Labels that GL JS draws with multiple characters in a single glyph still require WebGL.
 - **Characters drawn with local fonts**, such as Japanese by default, are slightly softer than in WebGL.
 - **Debug overlays** (`showTileBoundaries`, `showCollisionBoxes`) are not painted.

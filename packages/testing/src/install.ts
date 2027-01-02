@@ -27,7 +27,11 @@ type ProtocolHandler = (request: object, controller: AbortController) => Promise
 interface Internals {
   painter: { context: unknown; render(...args: unknown[]): void };
   style: {
-    tileManagers: Record<string, { used: boolean; prepare(context: unknown): void }>;
+    tileManagers: Record<string, {
+      used: boolean;
+      prepare(context: unknown): void;
+      _inViewTiles: { getAllTiles(): GLTile[] };
+    }>;
     imageManager: {
       images: Record<string, GLImage>;
       beginFrame(): void;
@@ -41,8 +45,15 @@ interface Internals {
   _zoomLevelsToOverscale: number | undefined;
 }
 type RequestParameters = { url: string } & Pick<RequestInit, 'method' | 'headers' | 'body' | 'credentials' | 'cache'>;
+/** What a tile asked for while it loaded, by name, and the images it got. */
+interface GLTile {
+  dependencies: { icons?: Record<string, boolean>; patterns?: Record<string, boolean> };
+  imageAtlas?: { iconPositions: Record<string, unknown>; patternPositions: Record<string, unknown> } | null;
+}
 interface GLImage {
-  data: { width: number; height: number; data: Uint8Array };
+  /** Null while an image of a sprite has not been used. Its pixels are then in `spriteData`. */
+  data: { width: number; height: number; data: Uint8Array } | null;
+  spriteData?: { width: number; height: number; x: number; y: number; context: CanvasRenderingContext2D } | null;
   pixelRatio: number;
   sdf: boolean;
   stretchX?: [number, number][];
@@ -259,7 +270,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   let pending = true;
   let removed = false;
   /** What the renderer has been given. */
-  const sent = { style: '', sprite: '', globalState: '', featureStates: '', view: '', pitch: NaN, maxZoom: NaN };
+  const sent = { style: '', globalState: '', featureStates: '', view: '', pitch: NaN, maxZoom: NaN };
   const sentImages = new Map<string, GLImage>();
   const sentVersions = new Map<string, number>();
   /** Requests on their way, and those among them that the current view waits for. */
@@ -267,8 +278,6 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   const needed = new Set<string>();
   /** How often a source got new content under the same URLs. */
   const refreshes = new Map<string, number>();
-  /** Images that came with the style's sprite. */
-  const spriteImages = new Set<string>();
   const reported = new Set<string>();
   /** Features the app has given a state. GL JS merges the changes. */
   const stateful = new Map<string, FeatureIdentifier>();
@@ -329,7 +338,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
   const loaded = map.loaded;
   map.loaded = () => loaded.call(map) && (!pending || map.isMoving());
 
-  /** The style as the renderer gets it. */
+  /** The style as the renderer gets it. Without the sprite: its images come from GL JS, like those the app adds. */
   const rendererStyle = (style: StyleSpecification): string => {
     const sources: Record<string, object> = { ...style.sources };
     for (const [id, source] of Object.entries(style.sources)) {
@@ -345,7 +354,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
         ...tiles && { tiles: tiles.map((tile) => tile + mark) },
       };
     }
-    return JSON.stringify({ ...style, sources, glyphs: glyphsTemplate(style) });
+    return JSON.stringify({ ...style, sources, sprite: undefined, glyphs: glyphsTemplate(style) });
   };
 
   /** Bring the renderer up to date with the map. Returns whether anything changed. */
@@ -361,20 +370,12 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
           else w.renderer_set_gl_js_line_breaks(handle, 1);
         }
       });
-      const sprite = JSON.stringify(style.sprite) ?? '';
-      if (sprite !== sent.sprite) {
-        // The renderer drops every image with the old sprite.
-        sentImages.clear();
-        spriteImages.clear();
-      }
-      Object.assign(sent, { style: styleText, sprite, globalState: '', featureStates: '' });
+      Object.assign(sent, { style: styleText, globalState: '', featureStates: '' });
       changed = true;
     }
 
-    const { imageManager } = map.style;
-    // An image from a sprite has the key `spriteData`, also after GL JS has unpacked it. GL JS has
-    // called `render` of the images that tiles use by now (`painter.render`, `keepPreparing`).
-    const images = new Map(Object.entries(imageManager.images).filter(([, image]) => !('spriteData' in image)));
+    // GL JS has called `render` of the images that tiles use by now (`painter.render`, `keepPreparing`).
+    const images = new Map(Object.entries(map.style.imageManager.images));
     for (const [id, image] of sentImages) {
       if (images.get(id) === image && sentVersions.get(id) === image.version) continue;
       withText(w, id, (ptr, len) => check(w, w.renderer_remove_image(handle, ptr, len)));
@@ -383,14 +384,12 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     }
     for (const [id, image] of images) {
       if (sentImages.has(id)) continue;
-      if (spriteImages.has(id)) {
-        failUnsupported(`The replaced sprite image '${id}'`);
-        continue;
-      }
-      const { data, version = 0, pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight } = image;
+      const pixels = imagePixels(image);
+      if (!pixels) continue;
+      const { version = 0, pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight } = image;
       const options = { pixelRatio, sdf, stretchX, stretchY, content, textFitWidth, textFitHeight };
-      withText(w, id, (n, nl) => withBytes(w, data.data, (d, dl) => withText(w, JSON.stringify(options), (o, ol) =>
-        check(w, w.renderer_add_image(handle, n, nl, d, dl, data.width, data.height, o, ol)))));
+      withText(w, id, (n, nl) => withBytes(w, pixels.data, (d, dl) => withText(w, JSON.stringify(options), (o, ol) =>
+        check(w, w.renderer_add_image(handle, n, nl, d, dl, pixels.width, pixels.height, o, ol)))));
       sentImages.set(id, image);
       sentVersions.set(id, version);
       changed = true;
@@ -490,7 +489,7 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     const scheme = /^([a-z][a-z\d+.-]*):\/\//i.exec(url)?.[1];
     const handler = scheme === undefined ? undefined : handlers.get(scheme);
     if (handler) {
-      const json = type === 'Source' || type === 'SpriteJSON';
+      const json = type === 'Source';
       const { data } = await handler({ url, ...init, type: json ? 'json' : 'arrayBuffer' }, new AbortController());
       if (data instanceof ArrayBuffer) return new Uint8Array(data);
       if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
@@ -532,9 +531,10 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     if (synchronize(w, style, view, pitch) || context.globalCompositeOperation !== PAINTED) pending = true;
     const ready = loaded.call(map);
     if (ready) {
-      const { images } = map.style.imageManager;
-      for (const [id, image] of Object.entries(images)) if ('spriteData' in image) spriteImages.add(id);
-      for (const id of spriteImages) if (!images[id]) failUnsupported(`The removed sprite image '${id}'`);
+      for (const id of lateImages(map)) {
+        fail(`the image '${id}' was added after a tile had asked for it, and MapLibre GL JS leaves it out of that tile. `
+          + `Add it in setMissingStyleImageResolver, not on 'styleimagemissing', or before its layer.`);
+      }
       // Texts that GL JS has drawn as one shape, such as Devanagari and Thai syllables.
       const combined = Object.values(map.style.glyphManager.entries)
         .flatMap(({ glyphs }) => cachedGlyphs(glyphs).map(([text]) => text).filter((text) => [...text].length > 1));
@@ -660,7 +660,6 @@ function unsupported(map: GLMap & Internals, style: StyleSpecification): string[
   }
   for (const [id, image] of Object.entries(map.style.imageManager.images)) {
     if (image.isWebGLImage) found.push(`The WebGL image '${id}'`);
-    else if ('spriteData' in image && image.version) found.push(`The sprite image '${id}' after updateImage`);
   }
   return found;
 }
@@ -671,13 +670,32 @@ function resourceType(url: string, style: StyleSpecification): string {
     if ('url' in source && source.url === url) return 'Source';
     if (source.type === 'geojson' && source.data === url) return 'Source';
   }
-  const sprites = typeof style.sprite === 'string' ? [style.sprite] : (style.sprite ?? []).map((sprite) => sprite.url);
-  const path = url.split(/[?#]/)[0];
-  if (sprites.some((sprite) => path.startsWith(sprite.split(/[?#]/)[0]))) {
-    if (path.endsWith('.json')) return 'SpriteJSON';
-    if (path.endsWith('.png')) return 'SpriteImage';
-  }
   return 'Tile';
+}
+
+/** The pixels of an image, without making GL JS unpack it. Nothing for an empty one. */
+function imagePixels({ data, spriteData }: GLImage): { width: number; height: number; data: Uint8Array } | undefined {
+  if (data) return data;
+  if (!spriteData?.width || !spriteData.height) return undefined;
+  const { width, height, x, y, context } = spriteData;
+  return { width, height, data: new Uint8Array(context.getImageData(x, y, width, height).data.buffer) };
+}
+
+/**
+ * Images that the map has, but not the tiles that use them. GL JS reloads tiles for a new image, except
+ * those that are still loading without it, such as while it fires `styleimagemissing`.
+ */
+function lateImages(map: Internals): Set<string> {
+  const { imageManager: { images }, tileManagers } = map.style;
+  const late = new Set<string>();
+  for (const { used, _inViewTiles } of Object.values(tileManagers)) {
+    if (!used) continue;
+    for (const { dependencies: { icons = {}, patterns = {} }, imageAtlas } of _inViewTiles.getAllTiles()) {
+      for (const id of Object.keys(icons)) if (images[id] && !imageAtlas?.iconPositions[id]) late.add(id);
+      for (const id of Object.keys(patterns)) if (images[id] && !imageAtlas?.patternPositions[id]) late.add(id);
+    }
+  }
+  return late;
 }
 
 /** The glyphs GL JS has, each with the text it is for. GL JS keys them by variant, then by text. */
