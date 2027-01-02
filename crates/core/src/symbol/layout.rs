@@ -590,10 +590,9 @@ impl Builder<'_> {
         let names = self.ctx.images.names();
         let lookup = |name: &str| names.contains(name);
         let mut icon_scan = if matches!(icons, IconInput::Dynamic(_)) && res.sort_by_key {
-            let plan = self
-                .layer
-                .icon_sort_plan
-                .get_or_init(|| Rc::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey])));
+            let plan = self.layer.icon_sort_plan.get_or_init(|| {
+                std::sync::Arc::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey]))
+            });
             let env = self.ctx.eval_environment(tile.overscaled_z as f64).with_image_lookup(&lookup);
             let scan = plan.scan(&env);
             Some(scan)

@@ -1,6 +1,7 @@
 //! Which tile owns each pixel of a projected view.
 use super::{Cover, RenderTile, Writer};
 use crate::render::EXTENT;
+use crate::render::raster::Owners;
 
 /// Curved tile boundaries use the exact output-pixel ownership of the software backend.
 pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[RenderTile], w: usize, h: usize) -> Cover {
@@ -25,10 +26,17 @@ pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[Render
     }
     let masks = ctx.masks(tiles, w, h);
     if let Some(map) = masks.first().and_then(|m| m.owners()) {
-        for (row, ids) in bytes.chunks_exact_mut(2 * stride).zip(map.chunks_exact(w)) {
-            for (dst, id) in row.as_chunks_mut::<2>().0.iter_mut().zip(ids) {
-                *dst = (id.wrapping_add(1) as u16).to_le_bytes();
+        fn copy<T: Copy>(rows: std::slice::ChunksExactMut<u8>, map: &[T], w: usize, index: impl Fn(T) -> u16) {
+            for (row, ids) in rows.zip(map.chunks_exact(w)) {
+                for (dst, &id) in row.as_chunks_mut::<2>().0.iter_mut().zip(ids) {
+                    *dst = index(id).to_le_bytes();
+                }
             }
+        }
+        let rows = bytes.chunks_exact_mut(2 * stride);
+        match map {
+            Owners::Bytes(map) => copy(rows, map, w, |id| id.wrapping_add(1).into()),
+            Owners::Words(map) => copy(rows, map, w, |id| id.wrapping_add(1) as u16),
         }
         return Cover::Pixels { pixels: start };
     }
