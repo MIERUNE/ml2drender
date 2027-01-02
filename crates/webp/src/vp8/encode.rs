@@ -28,7 +28,7 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     drop(frame);
     let (control, residual) = coding.finish()?;
     drop(coding);
-    let alpha = pixels.iter().any(|p| p[3] != 255).then(|| pixels.iter().map(|p| p[3]));
+    let alpha = pixels.iter().any(|p| p[3] != 255).then_some(|i: usize| pixels[i][3]);
     container(alpha, width, height, &control, &residual)
 }
 
@@ -1064,24 +1064,26 @@ impl StoreCursor {
 
 // ALPH stores the green channel of a headerless VP8L stream. Horizontal
 // differences turn flat coverage and gradients into long constant runs.
-fn compress_alpha(alpha: impl ExactSizeIterator<Item = u8>, width: u32, height: u32) -> Option<Vec<u8>> {
-    let len = alpha.len();
-    let mut samples = reserved(len)?;
-    let mut above = 0;
-    let mut alpha = alpha;
-    for _ in 0..height {
-        let mut previous = above;
-        for x in 0..width {
-            let value = alpha.next()?;
-            if x == 0 {
-                above = value;
-            }
+fn compress_alpha(alpha: impl Fn(usize) -> u8, width: u32, height: u32) -> Option<Vec<u8>> {
+    let len = (width * height) as usize;
+    let w = width as usize;
+    let mut encoded = crate::rows::encode_rows(width, height, |y, x0, row| {
+        let start = y * w + x0;
+        let mut previous = if x0 > 0 {
+            alpha(start - 1)
+        } else if y == 0 {
+            0
+        } else {
+            alpha(start - w)
+        };
+        for (x, dst) in row.iter_mut().enumerate() {
+            let value = alpha(start + x);
             let a = value.wrapping_sub(previous);
-            samples.push([a, a, a, 255]);
+            *dst = [a, a, a, 255];
             previous = value;
         }
-    }
-    let mut encoded = crate::encode_rgba8(samples.as_flattened(), width, height).ok()?;
+    })
+    .ok()?;
     let size = u32::from_le_bytes(encoded[16..20].try_into().ok()?) as usize;
     if size - 5 >= len {
         return None;
@@ -1092,14 +1094,14 @@ fn compress_alpha(alpha: impl ExactSizeIterator<Item = u8>, width: u32, height: 
 }
 
 fn container(
-    alpha: Option<impl ExactSizeIterator<Item = u8> + Clone>,
+    alpha: Option<impl Fn(usize) -> u8 + Copy>,
     width: u32,
     height: u32,
     control: &Partition,
     residual: &Partition,
 ) -> Result<Vec<u8>, Error> {
     let len = (width * height) as usize;
-    let compressed = alpha.as_ref().filter(|_| len >= 32).and_then(|a| compress_alpha(a.clone(), width, height));
+    let compressed = alpha.filter(|_| len >= 32).and_then(|a| compress_alpha(a, width, height));
     let alpha_body = compressed.as_deref().map(|bytes| &bytes[25..]);
     let alpha_len = 1 + alpha_body.map_or(len, <[u8]>::len);
     let mut out = Vec::new();
@@ -1122,7 +1124,7 @@ fn container(
             out.extend_from_slice(data);
         } else {
             out.push(0);
-            out.extend(alpha);
+            out.extend((0..len).map(alpha));
         }
         if !out.len().is_multiple_of(2) {
             out.push(0);

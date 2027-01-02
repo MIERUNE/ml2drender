@@ -6,7 +6,10 @@ mod decode;
 pub use decode::{DecodedImage, decode_rgba8, decode_rgba8_with_limit};
 mod predict;
 mod prefix;
+mod rows;
 mod vp8;
+use rows::Image;
+pub use rows::RowEncoder;
 pub use vp8::{LossyRowEncoder, encode_lossy_rgba8};
 
 use bits::{Bits, Data, Writer};
@@ -232,15 +235,16 @@ pub fn encode_rgba8(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Err
         return Err(Error::Dimensions);
     }
     let pixels = rgba.as_chunks::<4>().0;
-    if predict::should_use_predictor(pixels, width as usize, height as usize) {
-        return predict::encode_predicted(pixels, width, height);
+    let mut image = Image::Whole(pixels);
+    if predict::should_use_predictor(&mut image, width as usize, height as usize) {
+        return predict::encode_predicted(&mut image, width, height);
     }
     let capacity = run_capacity(pixels);
     let mut log = Vec::new();
     if capacity != 0 && log.try_reserve_exact(capacity).is_ok() {
-        encode::<true>(pixels, width, height, log, capacity)
+        encode::<true>(image, width, height, log, capacity)
     } else {
-        encode::<false>(pixels, width, height, log, 0)
+        encode::<false>(image, width, height, log, 0)
     }
 }
 
@@ -277,13 +281,13 @@ fn run_capacity(pixels: &[Pixel]) -> usize {
 }
 
 fn encode<const RECORD: bool>(
-    pixels: &[Pixel],
+    mut image: Image<'_>,
     width: u32,
     height: u32,
     mut log: Vec<u32>,
     capacity: usize,
 ) -> Result<Vec<u8>, Error> {
-    let bits = cache_bits(pixels.len());
+    let bits = cache_bits((width * height) as usize);
     let mut cache = [0; CACHE_SIZE];
     let mut has_alpha = false;
     let mut green = [0; GREEN];
@@ -293,8 +297,9 @@ fn encode<const RECORD: bool>(
     let mut short = [0; SHORT];
     // Keep the histogram and log cursors in the loop that consumes the
     // change masks, avoiding a callback per run on detailed map tiles.
-    runs(
-        pixels,
+    image.runs(
+        width as usize,
+        height as usize,
         #[inline(always)]
         |pixel, mut copies| {
             let pixel = transform(pixel);
@@ -370,9 +375,9 @@ fn encode<const RECORD: bool>(
     let codes = Codes { green, red, blue, alpha };
     if literals_only {
         out.data(|mut data| {
-            for &pixel in pixels {
+            image.literals(width as usize, height as usize, |pixel| {
                 data.write(codes.literal(transform(pixel)));
-            }
+            });
             data
         });
         return Ok(out.finish());
@@ -382,7 +387,7 @@ fn encode<const RECORD: bool>(
     for n in 1..SHORT {
         short[n] = codes.copy(n);
     }
-    if replay {
+    if replay && let Image::Whole(pixels) = &image {
         if has_alpha {
             out.data(|data| codes.replay::<true>(data, pixels, &log, &short));
         } else {
@@ -391,8 +396,9 @@ fn encode<const RECORD: bool>(
     } else {
         cache.fill(0);
         out.data(|mut data| {
-            runs(
-                pixels,
+            image.runs(
+                width as usize,
+                height as usize,
                 #[inline(always)]
                 |pixel, copies| {
                     let pixel = transform(pixel);
@@ -509,9 +515,10 @@ mod tests {
             }
             pixels.resize(pixels.len().next_multiple_of(256), [11, 17, 30, 255]);
             let height = (pixels.len() / 256) as u32;
-            let expected = encode::<false>(&pixels, 256, height, Vec::new(), 0).unwrap();
+            let expected = encode::<false>(Image::Whole(&pixels), 256, height, Vec::new(), 0).unwrap();
             for capacity in 0..=24 {
-                let bytes = encode::<true>(&pixels, 256, height, Vec::with_capacity(capacity), capacity).unwrap();
+                let bytes =
+                    encode::<true>(Image::Whole(&pixels), 256, height, Vec::with_capacity(capacity), capacity).unwrap();
                 assert_eq!(expected, bytes, "alpha {alpha}, capacity {capacity}");
             }
         }
@@ -528,8 +535,8 @@ mod tests {
         }
         let cap = run_capacity(&image);
         assert!((1..image.len() / 2).contains(&cap));
-        let expected = encode::<false>(&image, 256, 128, Vec::new(), 0).unwrap();
-        assert_eq!(encode::<true>(&image, 256, 128, Vec::with_capacity(cap), cap).unwrap(), expected);
+        let expected = encode::<false>(Image::Whole(&image), 256, 128, Vec::new(), 0).unwrap();
+        assert_eq!(encode::<true>(Image::Whole(&image), 256, 128, Vec::with_capacity(cap), cap).unwrap(), expected);
     }
 
     #[test]
