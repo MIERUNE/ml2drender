@@ -1,5 +1,6 @@
-import type { FeatureSet } from './feature-set.ts';
-import { indexedCollections, indexedDiff, sameValue, type StyleEdit } from './snapshot.ts';
+import { diffFeatures, type FeatureSet } from './feature-set.ts';
+import { indexedCollections, sameValue, type StyleEdit } from './snapshot.ts';
+import { vertexMoves } from './vertex-moves.ts';
 
 /** Untiled features for a GeoJSON source. Coordinates are east, north in the
  * declared CRS. Use FeatureSet.data for incremental updates and undo. */
@@ -66,6 +67,23 @@ function replace(source: string, batch: ProjectedBatch, send: Send): number {
   }
 }
 
+/** An edit of the installed features. Of one that only changed its shape, send the moved vertices. */
+function edit(before: FeatureSet['data'], after: FeatureSet['data']) {
+  const left = indexedCollections.get(before), right = indexedCollections.get(after);
+  if (!left || !right) return;
+  const replaced: Parameters<typeof diffFeatures>[2] = new Map();
+  const change = diffFeatures(right, left, replaced);
+  if (change.kind !== 'patch') return;
+  const upsert: object[] = [], move: unknown[][] = [];
+  for (const row of change.upsert) {
+    const previous = replaced.get(row);
+    const moved = previous && vertexMoves(previous, row);
+    if (!moved) upsert.push(row);
+    else for (const [path, vertex, [x, y]] of moved) move.push([String(row.id), path, vertex, x, y]);
+  }
+  return { upsert, ...(move.length && { move }), remove: change.remove };
+}
+
 // Each core has its own revision clock. Reapply the complete declaration before
 // every resource round, including when two independent renders share one core.
 export function syncBatches(core: object, batches: ProjectedBatches | undefined, send: Send): void {
@@ -84,7 +102,7 @@ export function syncBatches(core: object, batches: ProjectedBatches | undefined,
     const prior = current.get(source);
     const reusable = prior?.revision && sameValue(prior.batch.projjson, batch.projjson);
     if (reusable && prior.batch.data === batch.data) continue;
-    const diff = reusable ? indexedDiff(prior.batch.data, batch.data) : undefined;
+    const diff = reusable ? edit(prior.batch.data, batch.data) : undefined;
     const revision = diff && prior
       ? send(JSON.stringify({ source, base: prior.revision, ...diff }))
       : replace(source, batch, send);

@@ -279,6 +279,11 @@ export async function checkProjectedBatches(session: MapSession | WorkerMapSessi
     assert.ok(session.presentFrame(moved, () => {}));
     assert.deepEqual(await center(), []);
     assert.deepEqual(await paint(before, [7]), initial);
+    // One corner past the center, so that the edge uncovers it. The renderer receives this vertex only.
+    const corner = parcel(0);
+    corner.geometry.coordinates[0][2] = [x - .009, y - .009];
+    assert.notDeepEqual(await paint(before.update(corner), []), initial);
+    assert.deepEqual(await paint(before, [7]), initial);
     assert.equal((await session.submitView({ ...view, bearing: 0 })).status, 'applied');
     assert.deepEqual((await session.render())!.image.data, (await print.renderView({ ...view, bearing: 0 }, options(before))).data);
     assert.equal((await session.submit({ style, view, crs: grid })).status, 'applied');

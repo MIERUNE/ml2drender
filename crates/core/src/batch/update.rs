@@ -1,5 +1,5 @@
 //! Transactional import and edits. Only committed rows live on the source.
-use super::{Batch, BatchUpdate, Row, crs_key, key};
+use super::{Batch, BatchUpdate, P, Row, crs_key, key};
 use crate::{Error, Renderer, expression as ex, mvt::FeatureId, source::SourceStorage};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value as J;
@@ -60,10 +60,31 @@ impl Renderer {
     /// Replace existing IDs in place, append new ones and remove IDs. All
     /// validation precedes mutation. A stale revision requires a fresh snapshot.
     pub fn edit_batch(&mut self, source: &str, base: u32, upsert: &J, remove: &J) -> Result<u32, Error> {
-        self.patch_batch(source, base, parse(upsert)?, remove)
+        self.patch_batch(source, base, parse(upsert)?, [], remove)
     }
 
-    fn patch_batch(&mut self, source: &str, base: u32, rows: Vec<Arc<Row>>, remove: &J) -> Result<u32, Error> {
+    /// Move vertices of existing features in one revision, without sending the features again.
+    /// Each has a feature ID, the number of its path, that of the vertex in the path, and the new
+    /// position in the CRS. Paths are lines or rings, counted through all parts of the feature.
+    /// The points of a feature are path 0.
+    /// The closing position of a ring follows its first vertex and has no number of its own.
+    pub fn move_batch_vertices<'a>(
+        &mut self,
+        source: &str,
+        base: u32,
+        moves: impl IntoIterator<Item = (&'a str, usize, usize, [f64; 2])>,
+    ) -> Result<u32, Error> {
+        self.patch_batch(source, base, Vec::new(), moves, &J::Array(Vec::new()))
+    }
+
+    fn patch_batch<'a>(
+        &mut self,
+        source: &str,
+        base: u32,
+        mut rows: Vec<Arc<Row>>,
+        moves: impl IntoIterator<Item = (&'a str, usize, usize, P)>,
+        remove: &J,
+    ) -> Result<u32, Error> {
         let batches = &mut self.batch_state;
         let Some(SourceStorage::Batch(batch)) = self.sources.get_mut(source).map(|src| &mut src.storage) else {
             return Err(Error::Style(format!("no untiled features in {source}")));
@@ -71,6 +92,8 @@ impl Renderer {
         if batch.revision != base {
             return Err(Error::Style(format!("stale batch revision for {source}")));
         }
+        // From here on, a moved feature is a replaced one. One that is also replaced or removed is a duplicate.
+        rows.extend(batch.moved(moves)?);
         let mut ids: crate::hash::HashSet<_> = rows.iter().filter_map(|r| key(r)).collect();
         if ids.len() != rows.len() {
             return Err(Error::Style("duplicate batch feature ID".into()));
@@ -98,11 +121,11 @@ impl Renderer {
     pub fn apply_batch_json(&mut self, json: &[u8]) -> Result<u32, Error> {
         // Take before decoding so even a malformed part aborts the import.
         let pending = self.batch_state.importing.take();
-        let Request { source, crs, features, base, upsert, remove, part } =
+        let Request { source, crs, features, base, upsert, moves, remove, part } =
             serde_json::from_slice(json).map_err(|e| Error::Style(e.to_string()))?;
         if let Some(part) = part {
             let invalid = || Error::Style("invalid batch import sequence".into());
-            if base.is_some() || upsert.is_some() || remove.is_some() {
+            if base.is_some() || upsert.is_some() || moves.is_some() || remove.is_some() {
                 return Err(invalid());
             }
             match (part, pending, crs, features) {
@@ -123,12 +146,14 @@ impl Renderer {
             return Ok(0);
         }
         match (crs, features, base) {
-            (Some(crs), Some(rows), None) if upsert.is_none() && remove.is_none() => {
+            (Some(crs), Some(rows), None) if upsert.is_none() && moves.is_none() && remove.is_none() => {
                 self.install_batch(&source, &crs, rows)
             }
-            (None, None, Some(base)) if upsert.is_some() || remove.is_some() => {
+            (None, None, Some(base)) if upsert.is_some() || moves.is_some() || remove.is_some() => {
                 let remove = remove.unwrap_or_else(|| J::Array(Vec::new()));
-                self.patch_batch(&source, base, upsert.unwrap_or_default(), &remove)
+                let moves = moves.unwrap_or_default();
+                let moves = moves.iter().map(|(id, path, vertex, x, y)| (id.as_str(), *path, *vertex, [*x, *y]));
+                self.patch_batch(&source, base, upsert.unwrap_or_default(), moves, &remove)
             }
             _ => Err(Error::Style("expected a batch snapshot or a revisioned edit".into())),
         }
@@ -201,6 +226,9 @@ struct Request {
     base: Option<u32>,
     #[serde(default, deserialize_with = "read_rows")]
     upsert: Option<Vec<Arc<Row>>>,
+    /// Feature ID, path, vertex, x and y.
+    #[serde(default, rename = "move", deserialize_with = "present")]
+    moves: Option<Vec<(String, usize, usize, f64, f64)>>,
     #[serde(default, deserialize_with = "present")]
     remove: Option<J>,
 }

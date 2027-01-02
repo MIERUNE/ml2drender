@@ -42,6 +42,25 @@ The Rust path kept nothing in the JavaScript heap. It used the grid of the batch
 
 **What remains is the frame.** A move of one vertex prepares the whole feature again and uploads 3.5 MB for the line and 4.7 MB with the fill. The next gain for long features is there, not in the editing code.
 
+## Through a session in a worker
+
+`MapSession` now sends only the moved vertices when an edit of a `FeatureSet` changes nothing else. The worker and the renderer both receive them. This is the whole path of one move, in milliseconds: the edit of the `FeatureSet`, `submit`, and a frame of 64 × 64 pixels drawn on the CPU and sent back. Each value is the median of 30 moves from the fastest of three runs, with the slowest in parentheses.
+
+| Path | 10,000 parcels | Coastline, line | Coastline, filled |
+| --- | ---: | ---: | ---: |
+| Whole features (`551e2735d`) | 1.4 (1.9) | 44 (51) | 50 (61) |
+| Moved vertices | 1.7 (2.1) | 9.5 (17) | 18 (24) |
+
+The steps on the coastline drawn as a line, each from its own fastest run:
+
+| Step | Whole features | Moved vertices |
+| --- | ---: | ---: |
+| Edit the `FeatureSet` | 3.2 | 3.2 |
+| `submit` until the worker applied it | 18 | 1.7 |
+| Apply to the renderer, draw and return the frame | 20 | 4.2 |
+
+Small features gain nothing: the difference for the parcels is within the noise. Every frame had the same pixels on both paths. Both used the same Wasm module, with a real `worker_threads` worker in Node.js, at a load average of 73 to 82. Snapping, WebGPU and a display are not included.
+
 ## Method
 
 One shared corner of four parcels, or one vertex of the coastline, follows a spiral of pointer positions within 105 CSS pixels at 0.2 m per pixel in EPSG:6677. Each move snaps to a vertex within 10 pixels or else to an edge within 8, edits the features and prepares a frame. The first 50 moves of each run are left out. Parcels used 2,000 moves and the coastline 110. The run order changed between the three rounds.
@@ -60,7 +79,7 @@ On the coastline all three paths wrote the same bytes for the GPU. On the parcel
 ## Limits
 
 - Node.js on an Apple M4 Pro with a load average of about 90 to 110. Compare the large differences only.
-- No Worker, no GPU and no display. The upload to the GPU and the delay of an asynchronous query are not included.
+- No GPU and no display, and a worker only in the section on sessions. The upload to the GPU and the delay of an asynchronous query are not included.
 - The Rust snap handles views without a tilt, and has no index within a feature.
 
 ## Reproduction

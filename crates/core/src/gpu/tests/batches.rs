@@ -355,6 +355,36 @@ fn only_what_vertices_depend_on_rebuilds_them() {
 }
 
 #[test]
+fn a_moved_shared_vertex_rebuilds_its_two_features_only() {
+    let mut batch = features(1000, &mut Random(6));
+    let [x, y] = CENTER;
+    // In different chunks. The ring of one starts at the shared vertex.
+    let ring = |dx: f64| json!([CENTER, [x + dx, y], [x + dx, y + 12.], [x, y + 12.], CENTER]);
+    let other = |dx: f64| json!([[x + dx, y], [x + dx, y + 12.], [x, y + 12.], CENTER, [x + dx, y]]);
+    for (id, ring) in [(5, ring(-12.)), (903, other(12.))] {
+        batch[id] = json!({"type":"Feature","id":id,"properties":{"kind":1},
+            "geometry":{"type":"Polygon","coordinates":[ring]}});
+    }
+    let view = camera(CENTER, 1., 17.);
+    let mut gpu = Gpu::default();
+    let mut r = start(&batch, &alone(), &view);
+    gpu.apply(&r.gpu_frame().unwrap());
+    let whole = gpu.written;
+    let built = r.gpu.batches.built();
+    let to = [x + 0.125, y - 0.75];
+    let moves = [("5", 0, 0, to), ("903", 0, 3, to), ("5", 0, 0, to)];
+    r.move_batch_vertices("batch", r.batch_revision("batch"), moves).unwrap();
+    gpu.apply(&r.gpu_frame().unwrap());
+    assert_eq!(r.gpu.batches.built() - built, 2 * 3, "two features for each layer");
+    assert_eq!(gpu.header["creates"], json!([]));
+    assert!(gpu.written < whole / 100, "{} of {whole}", gpu.written);
+    for (id, at) in [(5, 0), (5, 4), (903, 3)] {
+        batch[id]["geometry"]["coordinates"][0][at] = json!(to);
+    }
+    assert_same(&gpu, &mut r, &mut start(&batch, &alone(), &view));
+}
+
+#[test]
 fn an_edit_sends_its_feature_only() {
     let mut random = Random(6);
     let batch = features(1000, &mut random);
