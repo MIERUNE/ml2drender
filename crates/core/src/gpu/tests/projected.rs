@@ -93,12 +93,23 @@ fn random_changes(seed: u64, conformal: bool) {
     r.set_projected_view(&at).unwrap();
     let mut gpu = Gpu::default();
     for step in 0..40 {
-        let what = random.below(7);
+        let what = random.below(9);
         match what {
             0 | 1 => {
-                let id = random.below(features.len());
-                features[id] = regular(id, place(id), 0.001 + random.next() * 0.005, 3 + random.below(6));
-                r.update_geojson("s", &[features[id].clone()], &[]).unwrap();
+                let i = random.below(features.len());
+                let id = features[i]["id"].as_u64().unwrap() as usize;
+                features[i] = regular(id, place(id % 400), 0.001 + random.next() * 0.005, 3 + random.below(6));
+                r.update_geojson("s", &[features[i].clone()], &[]).unwrap();
+            }
+            // Some go, and others come behind the rest.
+            7 | 8 => {
+                let gone: Vec<J> =
+                    (0..random.below(4)).map(|_| features.remove(random.below(features.len()))["id"].clone()).collect();
+                let new: Vec<J> = (0..random.below(4))
+                    .map(|k| regular(1000 + step * 4 + k, place(random.below(400)), 0.004, 3 + k))
+                    .collect();
+                r.update_geojson("s", &new, &gone).unwrap();
+                features.extend(new);
             }
             2 => {
                 let on: Vec<J> = (0..random.below(5))
