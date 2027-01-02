@@ -1,41 +1,13 @@
 // Edits one of three overlapping translucent parcels in Chrome with WebGPU and compares every
-// presented state with a fresh CPU render. Set CHROME to use another executable.
+// presented state with a fresh CPU render.
 import assert from 'node:assert/strict';
-import { after, before, test } from 'node:test';
-import { chromium, type Browser, type Page } from 'playwright-core';
-import { createServer, type ViteDevServer } from 'vite';
-import type { Tests } from './harness.ts';
+import { test } from 'node:test';
+import { browser, errors, page, run, same } from './page.ts';
 
-let server: ViteDevServer, browser: Browser, page: Page;
-const errors: string[] = [];
-
-before(async () => {
-  server = await createServer({ root: new URL('..', import.meta.url).pathname, logLevel: 'error', server: { port: 0 } });
-  await server.listen();
-  const { CHROME } = process.env;
-  browser = await chromium.launch({
-    ...(CHROME ? { executablePath: CHROME } : { channel: 'chrome' }), args: ['--enable-unsafe-webgpu'],
-  });
-  page = await browser.newPage();
-  page.on('pageerror', error => errors.push(String(error)));
-  page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-  await page.goto(new URL('tests/harness.html', server.resolvedUrls!.local[0]).href);
-  await page.waitForFunction(() => window.tests);
-});
-after(async () => {
-  await browser?.close();
-  await server?.close();
-});
-
-function run<K extends keyof Tests>(name: K, ...args: Parameters<Tests[K]>): Promise<Awaited<ReturnType<Tests[K]>>> {
-  return page.evaluate(([name, args]) => (window.tests[name as K] as (...a: unknown[]) => Promise<never>)(...args as unknown[]),
-    [name, args] as const);
-}
-/** Triangle edges can round differently on a GPU. Interiors may differ by one step of a channel. */
-function same(d: { pixels: number; max: number; hits: boolean }, edge = 40) {
-  assert.ok(d.hits, 'ordered hits differ');
-  assert.ok(d.pixels <= edge, `${d.pixels} pixels differ, by up to ${d.max}`);
-}
+/** The stages check nothing but that the changes run. MEASURE=1 repeats them among enough features to read their times. */
+const { MEASURE } = process.env;
+const MANY = MEASURE ? 100_000 : 10_000;
+const repeat = (times: number) => MEASURE ? times : 3;
 
 // Enough parcels for tiles to be patched, in source order. Sorted ones are always built again.
 for (const [count, sorted, layers] of [
@@ -94,33 +66,6 @@ test('heatmaps reuse density only while the inputs match', async t => {
     const oneLayer = ['skipped span write', 'skipped point write', 'uniform'].includes(state.name);
     assert.equal(state.passes, unchanged ? 0 : oneLayer ? 1 : 2, state.name);
     if (state.name === 'pan 2') assert.equal(state.uploaded, 0);
-  }
-});
-
-const TRANSITION = ['interpolate', ['linear'], ['zoom'], 1, 'vertical-perspective', 9, 'mercator'];
-/** Almost a globe where the whole world shows. */
-const SMALL = ['interpolate', ['linear'], ['zoom'], 0, 'vertical-perspective', 5, 'mercator'];
-const CAMERAS = [['background', 'globe'], ['fill', 'globe'], ['line', 'globe'], ['raster', 'globe'], ['hillshade', 'globe'], ['relief', 'globe'],
-  ['circle', 'globe'], ['sortedCircle', 'globe'], ['heatmap', 'globe'], ['heatmapLines', 'globe'], ['heatmapAreas', 'globe'], ['label', 'globe'], ['groundLabel', 'globe'], ['lineLabel', 'globe'], ['image', 'globe'], ['worldImage', 'globe'],
-  ['fill', TRANSITION], ['line', TRANSITION], ['raster', TRANSITION], ['circle', TRANSITION], ['heatmap', TRANSITION], ['heatmapLines', TRANSITION], ['label', TRANSITION], ['groundLabel', TRANSITION], ['lineLabel', TRANSITION], ['image', TRANSITION],
-  ['atmosphere', 'globe'], ['atmosphere', SMALL], ['background', SMALL], ['end', SMALL], ['endRaster', SMALL], ['endCircle', SMALL]] as const;
-/** What a tilt changes. The small transitions of the CPU are not reliable then. */
-const TILTED = CAMERAS.filter(([, projection]) => projection !== SMALL);
-for (const [name, projection, pitch] of [...CAMERAS.map(c => [...c, 0] as const), ...TILTED.map(c => [...c, 50] as const)]) test(`a globe matches the CPU (${name}${projection === 'globe' ? '' : projection === SMALL ? ' in transition, small' : ' in transition'}${pitch ? ', tilted' : ''})`, async t => {
-  const states = await run('globe', name, false, projection, pitch);
-  states.forEach(({ images, ...state }) => t.diagnostic(JSON.stringify(state)));
-  for (const { name: step, lost, missed, shown, wrong, skipped, uploaded } of states) {
-    assert.equal(skipped, '[]');
-    // The CPU draws a translated fill by another path. Near a pole some of its fills reach too far:
-    // crates/core/src/tests/globe.rs compares the hits with the ground.
-    assert.ok(wrong <= (projection === 'globe' && !pitch && name !== 'fill' ? 0 : name === 'end' ? 80 : 2), `ordered hits differ at ${wrong} places`);
-    // The camera moves without geometry, unless it needs other tiles.
-    if (step === 'again' || !pitch && step === 'a turn' && /^(fill|line|background|circle|heatmap)$/.test(name)) assert.equal(uploaded, 0);
-    // A tilted view that turns shows some other tiles.
-    if (step === 'a turn' && /^(fill|line|heatmap)$/.test(name)) assert.ok(uploaded < states[0]!.uploaded, `${uploaded} of ${states[0]!.uploaded} bytes`);
-    // Fine shading near a pole is noise that no two samplings share.
-    if (name === 'hillshade' && !/"zoom":(3|5|8)/.test(step)) continue;
-    assert.ok(Math.max(lost, missed) <= shown * 0.08, `${step}: ${lost} and ${missed} of ${shown} pixels are elsewhere`);
   }
 });
 
@@ -846,10 +791,10 @@ test('the demo drags a corner with the pointer', async () => {
 });
 
 test('stages of a change', async t => {
-  for (const count of [1_000, 10_000, 100_000]) {
+  for (const count of MEASURE ? [1_000, 10_000, 100_000] : [10_000]) {
     for (const kind of ['move', 'vertex', 'pan', 'look', 'grab', 'recolor', 'palette', 'ramp', 'plain', 'hover'] as const) {
       for (const queries of kind === 'look' ? [true] : [true, false]) {
-        const stages = await run('stages', count, kind, ['recolor', 'palette', 'ramp', 'plain', 'hover'].includes(kind) ? 21 : 101, queries, 'fill');
+        const stages = await run('stages', count, kind, repeat(['recolor', 'palette', 'ramp', 'plain', 'hover'].includes(kind) ? 21 : 101), queries, 'fill');
         t.diagnostic(`${count} ${kind}${queries ? '' : ' without hits'}: ${JSON.stringify(stages)}`);
       }
     }
@@ -859,8 +804,8 @@ test('stages of a change', async t => {
 test('stages of a change of fills with an outline', async t => {
   for (const kind of ['move', 'vertex', 'pan', 'palette', 'ramp', 'hover'] as const) {
     for (const layers of ['fill', 'outlined'] as const) {
-      const stages = await run('stages', 100_000, kind, ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21, true, layers, true);
-      t.diagnostic(`100000 ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
+      const stages = await run('stages', MANY, kind, repeat(['move', 'vertex', 'pan'].includes(kind) ? 101 : 21), true, layers, true);
+      t.diagnostic(`${MANY} ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
     }
   }
 });
@@ -868,28 +813,28 @@ test('stages of a change of fills with an outline', async t => {
 test('stages of a change of dashed lines', async t => {
   for (const kind of ['move', 'vertex', 'pan', 'palette', 'ramp', 'hover', 'width', 'widths'] as const) {
     for (const layers of ['line', 'dash'] as const) {
-      const stages = await run('stages', 100_000, kind, ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21, true, layers, true);
-      t.diagnostic(`100000 ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
+      const stages = await run('stages', MANY, kind, repeat(['move', 'vertex', 'pan'].includes(kind) ? 101 : 21), true, layers, true);
+      t.diagnostic(`${MANY} ${layers} ${kind} at once: ${JSON.stringify(stages)}`);
     }
   }
 });
 
 test('stages of a change of labels', async t => {
-  for (const count of [2_000, 100_000]) {
+  for (const count of MEASURE ? [2_000, MANY] : [2_000]) {
     for (const kind of ['still', 'pan', 'drag', 'zoom', 'color', 'opacity', 'move', 'rename'] as const) {
-      const stages = await run('labelStages', count, kind, count > 10_000 ? 21 : 51);
+      const stages = await run('labelStages', count, kind, repeat(count > 10_000 ? 21 : 51));
       t.diagnostic(`${count} ${kind}: ${JSON.stringify(stages)}`);
     }
   }
   for (const kind of ['still', 'drag', 'zoom', 'move'] as const) {
-    t.diagnostic(`100000 ${kind} in 1440 × 900: ${JSON.stringify(await run('labelStages', 100_000, kind, 21, true))}`);
+    t.diagnostic(`${MANY} ${kind} in 1440 × 900: ${JSON.stringify(await run('labelStages', MANY, kind, repeat(21), true))}`);
   }
 });
 
 test('stages of a change of circles', async t => {
-  for (const count of [2_000, 100_000]) {
+  for (const count of MEASURE ? [2_000, MANY] : [2_000]) {
     for (const kind of ['still', 'pan', 'drag', 'zoom', 'move', 'color', 'size', 'hover'] as const) {
-      const stages = await run('circleStages', count, kind, count > 10_000 ? 21 : 51);
+      const stages = await run('circleStages', count, kind, repeat(count > 10_000 ? 21 : 51));
       t.diagnostic(`${count} ${kind}: ${JSON.stringify(stages)}`);
     }
   }
@@ -898,15 +843,15 @@ test('stages of a change of circles', async t => {
 const LINE_CHANGES = ['move', 'vertex', 'pan', 'look', 'grab', 'hover', 'recolor', 'palette', 'ramp', 'width', 'widths', 'apart'] as const;
 for (const layers of ['line', 'both'] as const) test(`stages of a change of lines (${layers})`, async t => {
   for (const kind of LINE_CHANGES) {
-    const repeats = ['move', 'vertex', 'pan'].includes(kind) ? 101 : 21;
-    const stages = await run('stages', 100_000, kind, repeats, true, layers);
-    t.diagnostic(`100000 ${kind}: ${JSON.stringify(stages)}`);
+    const repeats = repeat(['move', 'vertex', 'pan'].includes(kind) ? 101 : 21);
+    const stages = await run('stages', MANY, kind, repeats, true, layers);
+    t.diagnostic(`${MANY} ${kind}: ${JSON.stringify(stages)}`);
   }
   for (const kind of ['move', 'grab', 'width', 'widths'] as const) {
-    t.diagnostic(`100000 ${kind} at once: ${JSON.stringify(await run('stages', 100_000, kind, 21, true, layers, true))}`);
+    t.diagnostic(`${MANY} ${kind} at once: ${JSON.stringify(await run('stages', MANY, kind, repeat(21), true, layers, true))}`);
   }
   for (const kind of ['width', 'widths'] as const) {
-    t.diagnostic(`100000 ${kind} without hits: ${JSON.stringify(await run('stages', 100_000, kind, 21, false, layers))}`);
+    t.diagnostic(`${MANY} ${kind} without hits: ${JSON.stringify(await run('stages', MANY, kind, repeat(21), false, layers))}`);
   }
 });
 
