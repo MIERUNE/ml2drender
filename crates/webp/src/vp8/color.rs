@@ -301,15 +301,15 @@ fn downsample(rows: [&[Pixel; 8]; 2], luma: [&mut [u8; 8]; 2], u: &mut [u8; 4], 
     }
 }
 
-pub(super) fn yuv(pixels: &[Pixel], w: usize, h: usize, planes: &mut [Plane; 3]) {
+pub(super) fn yuv(pixels: &[Pixel], w: usize, h: usize, planes: &mut [Plane; 3], border: usize) {
     cfg_select! {
         all(
             feature = "simd",
             any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
         ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            yuv_with(pixels, w, h, planes, |input, luma, u, v| downsample_simd(simd, input, luma, u, v));
+            yuv_with(pixels, w, h, planes, border, |input, luma, u, v| downsample_simd(simd, input, luma, u, v));
         }),
-        _ => yuv_with(pixels, w, h, planes, downsample),
+        _ => yuv_with(pixels, w, h, planes, border, downsample),
     }
 }
 
@@ -319,13 +319,16 @@ fn yuv_with(
     w: usize,
     h: usize,
     [luma, u, v]: &mut [Plane; 3],
+    border: usize,
     mut block: impl FnMut([&[Pixel; 8]; 2], [&mut [u8; 8]; 2], &mut [u8; 4], &mut [u8; 4]),
 ) {
-    for (y, lines) in luma.data.chunks_exact_mut(2 * luma.stride).enumerate() {
+    // The first row of each plane can hold the previous band's reconstructed edge.
+    let data = &mut luma.data[border * luma.stride..];
+    for (y, lines) in data.chunks_exact_mut(2 * luma.stride).enumerate() {
         let (top, bottom) = lines.split_at_mut(luma.stride);
         let src = |i: usize| &pixels[i.min(h - 1) * w..][..w];
         let rows = [src(y * 2), src(y * 2 + 1)];
-        let start = y * u.stride;
+        let start = (border + y) * u.stride;
         let u = &mut u.data[start..][..u.stride];
         let v = &mut v.data[start..][..v.stride];
         for x in (0..luma.stride).step_by(8) {
@@ -355,7 +358,7 @@ fn color_blocks_match_scalar_at_edges() {
             let pixels: Vec<Pixel> =
                 (0..w * h).map(|i| [(i * 31) as u8, (i * 71 + 39) as u8, (i * 197 + 3) as u8, 255]).collect();
             let mut frame = super::planes(w.div_ceil(16), h.div_ceil(16)).unwrap();
-            yuv(&pixels, w, h, &mut frame);
+            yuv(&pixels, w, h, &mut frame, 0);
             let [luma, u, v] = &frame;
             let at = |x: usize, y: usize| pixels[y.min(h - 1) * w + x.min(w - 1)].map(i32::from);
             for (i, &sample) in luma.data.iter().enumerate() {

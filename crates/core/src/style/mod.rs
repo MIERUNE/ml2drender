@@ -9,12 +9,11 @@ use crate::source_filters::{SourceFilter, SourceFilters};
 pub use ex::PropertyValue;
 use ex::style::Transition;
 use serde_json::Value as J;
-use std::cell::OnceCell;
-use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 // Detaching from a shared style clones only handles to initialized plans.
 // An edited layer is prepared afresh, with empty slots.
-type PlanSlot = OnceCell<Rc<ex::plan::PropertyPlan>>;
+type PlanSlot = OnceLock<Arc<ex::plan::PropertyPlan>>;
 
 #[derive(Clone)]
 pub struct Layer {
@@ -36,8 +35,8 @@ pub struct Layer {
     #[cfg(feature = "gpu-prototype")]
     pub(crate) gpu_plans: [PlanSlot; 4],
     pub spec: ex::style::Layer,
-    pub(crate) source_filter: Option<Rc<SourceFilter>>,
-    pub filter_batch: Option<Rc<ex::plan::FilterGroup>>,
+    pub(crate) source_filter: Option<Arc<SourceFilter>>,
+    pub filter_batch: Option<Arc<ex::plan::FilterGroup>>,
 }
 
 impl Layer {
@@ -54,7 +53,7 @@ impl Layer {
     pub(crate) fn prepare(
         index: usize,
         spec: ex::style::Layer,
-        filter_batch: Option<Rc<ex::plan::FilterGroup>>,
+        filter_batch: Option<Arc<ex::plan::FilterGroup>>,
         filters: &SourceFilters,
     ) -> Self {
         // The opaque pass checks even hidden layers for a shader blend.
@@ -125,12 +124,12 @@ pub struct Style {
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
     #[cfg(feature = "font-faces")]
-    pub font_faces: Option<Rc<crate::symbol::opentype::FontFaces>>,
+    pub font_faces: Option<Arc<crate::symbol::opentype::FontFaces>>,
     pub layers: Vec<Layer>,
     // Monotonic within one style handle. Dead IDs never address a later layer.
     pub(crate) next_layer: usize,
     pub(crate) next_bucket: usize,
-    pub(crate) promote_ids: Rc<HashMap<String, crate::PromoteId>>,
+    pub(crate) promote_ids: Arc<HashMap<String, crate::PromoteId>>,
     pub(crate) identity_proj: bool,
     pub(crate) source_filters: SourceFilters,
     // Only layers that read global state or could not be fully compiled.
@@ -138,13 +137,13 @@ pub struct Style {
     // (layer index, placement group), in drawing order.
     pub symbols: Vec<(usize, usize)>,
     /// Compiled root `projection` section, if declared in the style.
-    pub projection: Option<Rc<ex::style::RootProperties<ex::style::Projection>>>,
+    pub projection: Option<Arc<ex::style::RootProperties<ex::style::Projection>>>,
     /// Compiled root `light` section, if declared in the style.
     #[cfg(feature = "cpu-extrusion")]
-    pub(crate) light: Option<Rc<ex::style::RootProperties<ex::style::Light>>>,
+    pub(crate) light: Option<Arc<ex::style::RootProperties<ex::style::Light>>>,
     #[cfg(feature = "gpu-prototype")]
-    pub(crate) terrain: Option<Rc<ex::style::RootProperties<ex::style::Terrain>>>,
-    pub(crate) atmosphere: Option<Rc<crate::render::atmosphere::Atmosphere>>,
+    pub(crate) terrain: Option<Arc<ex::style::RootProperties<ex::style::Terrain>>>,
+    pub(crate) atmosphere: Option<Arc<crate::render::atmosphere::Atmosphere>>,
     /// Global state keys read by `projection.type`.
     pub projection_state_keys: std::collections::BTreeSet<String>,
     /// Root `transition` defaults (`{ duration: 300, delay: 0 }` when omitted).
@@ -184,7 +183,7 @@ impl Style {
 
     fn parse_using(json: J, filters: serde_json::Map<String, J>, editable: bool) -> Result<Self, crate::Error> {
         #[cfg(feature = "font-faces")]
-        let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
+        let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Arc::new);
         // The style VM reads the transitions of layer paint, but not those of `sky` and `light`.
         let atmosphere_timing = [
             "/sky/atmosphere-blend-transition",
@@ -206,10 +205,10 @@ impl Style {
         let parts = parsed.into_parts();
         let source_filters = SourceFilters::compile(filters, parts.global_state)?;
         #[cfg(feature = "cpu-extrusion")]
-        let light = parts.light.clone().map(Rc::new);
+        let light = parts.light.clone().map(Arc::new);
         let atmosphere = parts
             .sky
-            .map(|sky| Rc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light, atmosphere_timing)));
+            .map(|sky| Arc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light, atmosphere_timing)));
         let (layers, symbols) = Self::prepare_layers(&parts.layers, &source_filters);
         let transition = parts.transition.unwrap_or_default();
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
@@ -220,7 +219,7 @@ impl Style {
             .map(|s| crate::sprite::SpriteSpec { id: s.id, url: s.url })
             .collect();
         let glyphs = parts.glyphs;
-        let projection = parts.projection.map(Rc::new);
+        let projection = parts.projection.map(Arc::new);
         let projection_state_keys = projection
             .as_ref()
             .and_then(|root| root.get(ex::style::Projection::Type))
@@ -244,7 +243,7 @@ impl Style {
             light,
             projection_state_keys,
             #[cfg(feature = "gpu-prototype")]
-            terrain: parts.terrain.map(Rc::new),
+            terrain: parts.terrain.map(Arc::new),
             atmosphere,
             editor,
             transition,
@@ -332,7 +331,7 @@ impl Style {
             if spec.layer_type() == &ex::style::LayerType::Symbol {
                 symbols.push((index, spec.layout_zoom_group_index()));
             }
-            layers.push(Layer::prepare(index, spec, filter_batch.map(Rc::new), filters));
+            layers.push(Layer::prepare(index, spec, filter_batch.map(Arc::new), filters));
         }
         (layers, symbols)
     }

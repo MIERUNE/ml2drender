@@ -1,11 +1,11 @@
 //! Per-renderer changes to an inline collection. Static draws do not build a row table.
-use super::{EXTENT, GFeature, GeoJsonIndex, J, Options, Parts, convert_feature, wrap};
+use super::{EXTENT, GFeature, GeoJsonIndex, J, Names, Options, Parts, convert_feature, wrap};
 use crate::{
     Error,
     hash::{HashMap, HashSet},
     tile::TileId,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, sync::Arc};
 
 // Match feature-state ID equivalence without allocating a decimal string for
 // every numeric ID. "7" aliases 7, while "07", "+7" and "-0" remain distinct.
@@ -154,8 +154,8 @@ pub(crate) struct Update {
 pub(crate) struct Dirty {
     buffer: f64,
     bounds: Vec<[f64; 4]>,
+    /// Each row once, those that were removed first.
     changed_rows: Vec<usize>,
-    had_removals: bool,
 }
 
 impl Dirty {
@@ -169,10 +169,6 @@ impl Dirty {
 
     pub(crate) fn changed_rows(&self) -> &[usize] {
         &self.changed_rows
-    }
-
-    pub(crate) fn had_removals(&self) -> bool {
-        self.had_removals
     }
 
     pub(crate) fn touches(&self, tile: TileId) -> bool {
@@ -206,7 +202,7 @@ impl GeoJsonIndex {
             }
             next = i + 1;
         }
-        self.hidden = Some(Rc::new(hidden));
+        self.hidden = Some(Arc::new(hidden));
     }
 
     /// The bounds of every feature, unless there are more than `limit`. Clusters depend on the zoom
@@ -240,6 +236,7 @@ impl GeoJsonIndex {
         let tolerance = (o.tolerance / ((1u64 << o.maxzoom) as f64 * EXTENT)).powi(2);
         let mut seen = HashSet::default();
         let mut converted = Vec::with_capacity(upsert.len());
+        let mut names = Names::default();
         for f in upsert {
             let id =
                 feature_key(f, o).ok_or_else(|| Error::Style("Expected a GeoJSON Feature with a stable ID".into()))?;
@@ -260,7 +257,7 @@ impl GeoJsonIndex {
                 return Err(Error::Style("Expected a GeoJSON geometry or null".into()));
             }
             let mut features = Vec::new();
-            convert_feature(&mut features, f, &f["geometry"], 0, tolerance, o);
+            convert_feature(&mut features, &mut names, f, &f["geometry"], 0, tolerance, o);
             converted.push((id, wrap(features, o)));
         }
         Ok(Update { initial, remove, upsert: converted })
@@ -272,15 +269,10 @@ impl GeoJsonIndex {
             self.hidden = None;
         }
         let rows = self.edits.as_mut().unwrap();
-        let mut dirty = Dirty {
-            buffer: self.options.buffer / EXTENT,
-            bounds: Vec::new(),
-            changed_rows: Vec::new(),
-            had_removals: false,
-        };
+        let mut dirty = Dirty { buffer: self.options.buffer / EXTENT, bounds: Vec::new(), changed_rows: Vec::new() };
         for id in update.remove {
             if let Some(i) = rows.positions.remove(&id) {
-                dirty.had_removals = true;
+                dirty.changed_rows.push(i);
                 rows.replace(i, Parts::default(), &self.features, &mut dirty);
             }
         }
@@ -290,9 +282,7 @@ impl GeoJsonIndex {
                 rows.next += 1;
                 i
             });
-            if !dirty.changed_rows.contains(&i) {
-                dirty.changed_rows.push(i);
-            }
+            dirty.changed_rows.push(i);
             rows.replace(i, parts, &self.features, &mut dirty);
         }
         dirty

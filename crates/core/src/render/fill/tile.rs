@@ -334,6 +334,10 @@ impl<F: Fn([f64; 2]) -> [f64; 2]> FillTile<'_, F> {
     pub(super) fn shape(&self, i: usize, clip: [usize; 4]) -> Option<FillShape<'_>> {
         let bucket = &*self.bucket;
         let polygon = &bucket.polygons[i];
+        // An edit took it away.
+        if polygon.ring_lens.is_empty() {
+            return None;
+        }
         let smooth = self.projection.is_smooth(polygon);
         let off_screen = match self.area {
             Some((area, smooth_only)) if !smooth_only || smooth => !bounds_overlap(polygon.bounds, area),

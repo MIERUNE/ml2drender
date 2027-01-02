@@ -10,7 +10,7 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(crate) enum Pixels {
     /// A level of an image.
-    Image(Rc<Texture>, usize),
+    Image(Arc<Texture>, usize),
     /// The slopes of an elevation tile.
     Slopes(Rc<DemTile>, f64, bool),
     /// The encoded elevations with their border.
@@ -20,7 +20,7 @@ pub(crate) enum Pixels {
 impl Pixels {
     pub(crate) fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Image(a, i), Self::Image(b, j)) => Rc::ptr_eq(a, b) && i == j,
+            (Self::Image(a, i), Self::Image(b, j)) => Arc::ptr_eq(a, b) && i == j,
             (Self::Slopes(a, ..), Self::Slopes(b, ..)) | (Self::Heights(a), Self::Heights(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }

@@ -15,7 +15,6 @@ pub(crate) struct Atmosphere {
     light: Option<RootProperties<Light>>,
     // By AtmosphereKey.
     timing: [PaintTransition; AtmosphereKey::COUNT],
-    rays: RefCell<RayCache>,
 }
 
 const EARTH: f32 = 6_371_000.;
@@ -72,7 +71,7 @@ impl Atmosphere {
         light: Option<RootProperties<Light>>,
         timing: [PaintTransition; AtmosphereKey::COUNT],
     ) -> Self {
-        Self { sky, light, timing, rays: RefCell::default() }
+        Self { sky, light, timing }
     }
 
     pub(crate) fn timing(&self, key: AtmosphereKey) -> PaintTransition {
@@ -180,6 +179,7 @@ impl Atmosphere {
     #[expect(clippy::too_many_arguments)]
     pub fn draw(
         &self,
+        rays: &RefCell<RayCache>,
         target: &mut Target,
         view: &View,
         warp: &Warp,
@@ -188,67 +188,59 @@ impl Atmosphere {
         departing: bool,
         retain: bool,
     ) {
-        let Some(Air { camera, focal, sun, blend, tilt, roll }) = self.air(view, warp, env, transitions, departing)
-        else {
+        let Some(air) = self.air(view, warp, env, transitions, departing) else {
             if retain {
-                *self.rays.borrow_mut() = RayCache::default();
+                *rays.borrow_mut() = RayCache::default();
             }
             return;
         };
-        // The cache relies on the symmetry of a camera that looks straight down,
-        // but each row is still monotone on either side of its closest approach
-        // to the globe axis, so the same adaptive span subdivision applies.
-        if let Some(axis) = tilt {
-            let ([x0, y0, x1, y1], w) = (target.clip, target.w);
-            if x0 >= x1 || y0 >= y1 {
-                return;
-            }
-            let middle = [w, target.h].map(|n| n as f32 * 0.5);
-            let ux = turn(upright([1., 0., 0.], roll), axis);
-            let ux64 = ux.map(f64::from);
-            for y in y0..y1 {
-                let dy = middle[1] - y as f32 - 0.5;
-                // Find the column where the row's ray plane comes closest to the -z globe axis
-                // so that both half-rows have monotone distance to the concentric spheres.
-                let p0 = turn(upright([-middle[0], dy, -focal], roll), axis).map(f64::from);
-                let s0 = -(p0[0] * ux64[0] + p0[1] * ux64[1] + p0[2] * ux64[2]);
-                let pp = [p0[0] + s0 * ux64[0], p0[1] + s0 * ux64[1], p0[2] + s0 * ux64[2]];
-                let mid = if pp[2] < -1e-9 {
-                    let pp2 = pp[0] * pp[0] + pp[1] * pp[1] + pp[2] * pp[2];
-                    let s_star = s0 + ux64[2] * pp2 / pp[2];
-                    (s_star - 0.5).round().clamp(x0 as f64, x1 as f64) as usize
-                } else if ux64[2] < 0. {
-                    x1
-                } else {
-                    x0
-                };
-                let mut sample = |x: usize| {
-                    let ray = normalize([x as f32 + 0.5 - middle[0], dy, -focal]);
-                    integrate(camera, turn(upright(ray, roll), axis), sun, &[])
-                        .map(|(rgba, ground)| (rgba.map(|v| v * blend), ground))
-                };
-                let row = &mut target.px[y * w..(y + 1) * w];
-                for range in [x0..mid, mid..x1] {
-                    if range.is_empty() {
-                        continue;
-                    }
-                    let last = range.end - 1;
-                    let mut left = sample(range.start);
-                    for x in (range.start..last).step_by(SPAN) {
-                        let end = (x + SPAN).min(last);
-                        let right = sample(end);
-                        shade_span(&mut row[x..end], x, left, right, &mut sample);
-                        left = right;
-                    }
-                    if let Some((rgba, _)) = left {
-                        screen(&mut row[last], rgba);
-                    }
-                }
-            }
+        // The cache relies on the symmetry of a camera that looks straight down.
+        if let Some(axis) = air.tilt {
+            air.draw_tilted(target, axis);
             return;
         }
-        let mut cache = retain.then(|| self.rays.borrow_mut());
+        let Air { camera, focal, sun, blend, .. } = air;
+        let mut cache = retain.then(|| rays.borrow_mut());
         RayCache::draw(cache.as_deref_mut(), target, camera, focal, sun, blend);
+    }
+}
+
+impl Air {
+    /// The ray through a place to the right of and above the middle of the screen.
+    fn tilted_ray(&self, axis: [f32; 2], x: f32, y: f32) -> Vec3 {
+        turn(upright([x, y, -self.focal], self.roll), axis)
+    }
+
+    fn draw_tilted(&self, target: &mut Target, axis: [f32; 2]) {
+        let ([x0, y0, x1, y1], w) = (target.clip, target.w);
+        let middle = [w, target.h].map(|n| n as f32 * 0.5);
+        for (y, row) in target.px.chunks_exact_mut(w).enumerate().take(y1).skip(y0) {
+            let dy = middle[1] - y as f32 - 0.5;
+            let mut sample = |x: usize| {
+                let ray = normalize(self.tilted_ray(axis, x as f32 + 0.5 - middle[0], dy));
+                let (rgba, ground) = integrate(self.camera, ray, self.sun, &[])?;
+                Some((rgba.map(|v| v * self.blend), ground))
+            };
+            // The angle between a ray and the center of the globe has one extremum along the row: where its
+            // derivative is zero. On either side it is monotone, so that equal endpoints cannot conceal a limb.
+            let nearest = self.tilted_ray(axis, 0., dy);
+            let along = turn(upright([1., 0., 0.], self.roll), axis);
+            let turning = middle[0] + along[2] * dot(nearest, nearest) / nearest[2];
+            let mid = ((turning - 0.5).ceil() as usize).clamp(x0, x1);
+            for range in [x0..mid, mid..x1] {
+                let Some(last) = range.clone().last() else { continue };
+                let mut left = sample(range.start);
+                for x in (range.start..last).step_by(SPAN) {
+                    let end = (x + SPAN).min(last);
+                    let right = sample(end);
+                    shade_span(&mut row[x..end], x, left, right, &mut sample);
+                    left = right;
+                }
+                if let Some((rgba, _)) = left {
+                    screen(&mut row[last], rgba);
+                }
+            }
+        }
     }
 }
 
@@ -563,7 +555,7 @@ impl Chords {
 }
 
 #[derive(Default)]
-struct RayCache {
+pub(crate) struct RayCache {
     key: Option<RayKey>,
     storage: Storage,
     table: Option<Arc<DensityTable>>,
@@ -925,6 +917,10 @@ fn scattering_alpha(depth: f32, brightest: f32) -> f32 {
 // camera ray each use three samples toward the sun to estimate optical depth.
 fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
     let [near, mut far] = interval(camera, ray, AIR)?;
+    // The line also extends behind the camera.
+    if far <= 0. {
+        return None;
+    }
     let near = near.max(0.);
     let surface = interval(camera, ray, EARTH).filter(|t| t[0] > 0.);
     if let Some([ground, _]) = surface {
@@ -995,6 +991,7 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
 mod tests {
     use super::*;
     use crate::Renderer;
+    use proptest::{prelude::*, strategy::ValueTree};
     use serde_json::json;
 
     #[test]
@@ -1038,8 +1035,7 @@ mod tests {
         let first = renderer.render().unwrap();
         // Full-width rows would exhaust the index. Skipping the outer
         // spans leaves room for both limbs and unused blocks at the end.
-        let sky = style.style.atmosphere.as_ref().unwrap();
-        let rays = sky.rays.borrow();
+        let rays = renderer.atmosphere_rays.borrow();
         let Storage::Sparse(cache) = &rays.storage else { panic!() };
         assert!(cache.blocks[0].seen != 0 && cache.blocks.last().unwrap().seen == 0);
         assert!(cache.samples.colors.len() < cache.samples.limit);
@@ -1395,7 +1391,7 @@ mod tests {
                 renderer.set_global_state_json(Some(&state)).unwrap();
             }
             assert!(live.render().unwrap() == reference.render().unwrap());
-            let rays = live.style.atmosphere.as_ref().unwrap().rays.borrow();
+            let rays = live.atmosphere_rays.borrow();
             assert_eq!(matches!(&rays.storage, Storage::Chords(c) if c.valid.any()), opacity == 1.);
         }
         // Sustained motion bypasses the endpoint cache until the camera settles.
@@ -1404,7 +1400,7 @@ mod tests {
                 renderer.set_view(View { zoom, ..view });
             }
             assert!(live.render().unwrap() == reference.render().unwrap());
-            let rays = live.style.atmosphere.as_ref().unwrap().rays.borrow();
+            let rays = live.atmosphere_rays.borrow();
             assert_eq!(matches!(&rays.storage, Storage::Chords(c) if c.valid.any()), reuse);
         }
     }
@@ -1435,20 +1431,18 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let sky = style.style.atmosphere.as_ref().unwrap();
         let view = View { width: 125, height: 93, tiled: false, ..View::tile(0, 0, 0, 512) };
         let mut once = Renderer::from_style(&style, view);
         once.set_keep_buckets(false);
         let first = once.render().unwrap();
-        assert!(sky.rays.borrow().key.is_none());
+        assert!(once.atmosphere_rays.borrow().key.is_none());
         let mut live = Renderer::from_style(&style, view);
         assert!(first == live.render().unwrap());
-        let rays = sky.rays.borrow();
+        let rays = live.atmosphere_rays.borrow();
         let Storage::Sparse(cache) = &rays.storage else { panic!() };
         assert!(!cache.blocks.is_empty());
         assert!(!cache.samples.colors.is_empty());
-        // Any attempt to update this sky through the other renderer would
-        // now require an exclusive borrow, even if it drew the same pixels.
+        // Another renderer sharing the compiled style has its own ray cache.
         once.set_view(View { zoom: 1., ..view });
         once.render().unwrap();
         drop(rays);
@@ -1605,64 +1599,126 @@ mod tests {
         }
     }
 
-    #[test]
-    fn tilted_and_rolled_adaptive_spans_match_direct_ray_marching() {
-        let style =
-            r#"{"version":8,"sources":{},"projection":{"type":"globe"},"sky":{"atmosphere-blend":1},"layers":[]}"#;
-        let mut renderer = crate::Renderer::new(
-            style,
-            View {
-                center: [10., 35.],
-                zoom: 2.5,
-                bearing: 15.,
-                width: 96,
-                height: 80,
-                pixel_ratio: 1.,
-                tiled: false,
-                margin: 0,
-            },
-        )
-        .unwrap();
-        let env = crate::expression::Environment::at_zoom(2.5);
-        let transitions = PaintTransitions::default();
-        for (pitch, roll) in [(35., 0.), (60., 25.), (75., -40.)] {
-            renderer.set_pitch(pitch);
-            renderer.set_roll(roll);
-            let Some(crate::ActiveProjection::Globe { view, warp }) = renderer.projection.active() else {
-                panic!("expected globe projection");
-            };
-            let atmo = renderer.style.atmosphere.as_ref().expect("atmosphere");
-            let Air { camera, focal, sun, blend, tilt, roll: roll_sc } =
-                atmo.air(view, warp, &env, &transitions, false).expect("air");
-            let axis = tilt.expect("tilted");
-            let (w, h) = (96usize, 80usize);
-            let mut adaptive = Target::new(w, h);
-            let mut direct = Target::new(w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    let px = if y > h / 3 { [40, 80, 120, 255] } else { [0, 0, 0, 0] };
-                    adaptive.px[y * w + x] = px;
-                    direct.px[y * w + x] = px;
-                }
+    /// Every pixel by itself.
+    fn draw_tilted_plainly(air: &Air, target: &mut Target, axis: [f32; 2]) -> [usize; 2] {
+        let [x0, y0, x1, y1] = target.clip;
+        let middle = [target.w, target.h].map(|n| n as f32 * 0.5);
+        let mut seen = [0; 2];
+        for (y, x) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))) {
+            // At the limb a pixel can depend on how its ray is rounded.
+            let ray = normalize(air.tilted_ray(axis, x as f32 + 0.5 - middle[0], middle[1] - y as f32 - 0.5));
+            if let Some((rgba, ground)) = integrate(air.camera, ray, air.sun, &[]) {
+                seen[usize::from(ground)] += 1;
+                screen(&mut target.px[y * target.w + x], rgba.map(|v| v * air.blend));
             }
-            atmo.draw(&mut adaptive, view, warp, &env, &transitions, false, false);
-            let middle = [w, h].map(|n| n as f32 * 0.5);
-            for y in 0..h {
-                for x in 0..w {
-                    let ray = normalize([x as f32 + 0.5 - middle[0], middle[1] - y as f32 - 0.5, -focal]);
-                    if let Some((rgba, _)) = integrate(camera, turn(upright(ray, roll_sc), axis), sun, &[]) {
-                        screen(&mut direct.px[y * w + x], rgba.map(|v| v * blend));
-                    }
-                }
-            }
-            let max_diff = adaptive
-                .px
-                .iter()
-                .zip(&direct.px)
-                .flat_map(|(a, b)| (0..4).map(move |c| a[c].abs_diff(b[c])))
-                .max()
-                .unwrap_or(0);
-            assert!(max_diff <= 1, "pitch={pitch} roll={roll} max_diff={max_diff}");
         }
+        seen
+    }
+
+    #[derive(Debug, Clone)]
+    struct Tilted {
+        size: [usize; 2],
+        clip: [f32; 4],
+        /// Earth radii from the center of the globe, and the angle between that and the axis of the camera.
+        far: f32,
+        axis: f32,
+        roll: f32,
+        focal: f32,
+        sun: [f32; 2],
+        blend: f32,
+        alpha: u8,
+    }
+
+    impl Tilted {
+        /// The largest difference from `draw_tilted_plainly`, and how many pixels show the halo and the ground.
+        fn compare(&self) -> (u8, [usize; 2]) {
+            let [w, h] = self.size;
+            let axis: [f32; 2] = self.axis.to_radians().sin_cos().into();
+            let ((sa, ca), (sp, cp)) = (self.sun[0].sin_cos(), self.sun[1].sin_cos());
+            let air = Air {
+                camera: [0., 0., self.far * EARTH],
+                focal: self.focal * h as f32,
+                sun: normalize([ca * sp, sa * sp, cp]),
+                blend: self.blend,
+                tilt: Some(axis),
+                roll: self.roll.to_radians().sin_cos().into(),
+            };
+            // Only some of the pixels are opaque, so that spans of both kinds and mixed ones occur.
+            let px: Vec<_> = (0..w * h)
+                .map(|i| if i % w / 24 % 3 == 1 { [20, 40, 60, self.alpha] } else { [30, 90, 160, 255] })
+                .collect();
+            let [a, b, c, d] = self.clip;
+            let part = |a: f32, b: f32, n: usize| [a.min(b), a.max(b)].map(|v| (v * n as f32).round() as usize);
+            let ([x0, x1], [y0, y1]) = (part(a, b, w), part(c, d, h));
+            let mut targets = [0, 1].map(|_| Target::from_pixels(w, h, px.clone()));
+            for target in &mut targets {
+                target.clip = [x0, y0, x1, y1];
+            }
+            let [fast, plain] = &mut targets;
+            air.draw_tilted(fast, axis);
+            let seen = draw_tilted_plainly(&air, plain, axis);
+            let pairs = fast.px.as_flattened().iter().zip(plain.px.as_flattened());
+            (pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0), seen)
+        }
+    }
+
+    fn tilted() -> impl Strategy<Value = Tilted> {
+        let edge = |end: f32| prop_oneof![3 => Just(end), 1 => 0f32..=1.];
+        let angle = prop_oneof![1 => Just(0f32), 1 => Just(90.), 1 => Just(180.), 4 => -180f32..180.];
+        (
+            [1usize..200, 1usize..48],
+            (edge(0.), edge(1.), edge(0.), edge(1.)),
+            prop_oneof![1 => 1.02f32..1.3, 2 => 1.3f32..12.],
+            prop_oneof![1 => Just(0f32), 6 => 0f32..90.],
+            angle,
+            0.5f32..3.,
+            [-PI..PI, 0f32..PI],
+            prop_oneof![1 => Just(1f32), 1 => 0.01f32..1.],
+            prop_oneof![1 => Just(255u8), 1 => Just(0), 1 => any::<u8>()],
+        )
+            .prop_map(|(size, (a, b, c, d), far, axis, roll, focal, sun, blend, alpha)| Tilted {
+                size,
+                clip: [a, b, c, d],
+                far,
+                axis,
+                roll,
+                focal,
+                sun,
+                blend,
+                alpha,
+            })
+    }
+
+    proptest! {
+        #![proptest_config(crate::proptests::cases(256))]
+
+        /// A chord may be a quarter of a code away at its middle, which can round to the next one. Elsewhere
+        /// it can be a little further off: 3 of 150,000 random views had a pixel two codes away, and none more.
+        #[test]
+        fn tilted_spans_match_single_pixels(view in tilted()) {
+            let (worst, _) = view.compare();
+            prop_assert!(worst <= 2, "{worst}");
+        }
+    }
+
+    #[test]
+    fn rays_away_from_the_globe_meet_no_air() {
+        for far in [1.02, 1.4, 12.] {
+            for lean in [0., 0.05, 0.2, 0.6] {
+                let ray = normalize([lean, 0., 1.]);
+                assert!(integrate([0., 0., far * EARTH], ray, [0., 0., 1.], &[]).is_none(), "{far} {lean}");
+            }
+        }
+    }
+
+    #[test]
+    fn tilted_views_show_the_halo_and_the_ground() {
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        let mut shown = [0; 2];
+        for _ in 0..64 {
+            let (_, seen) = tilted().new_tree(&mut runner).unwrap().current().compare();
+            shown = [0, 1].map(|k| shown[k] + usize::from(seen[k] > 0));
+        }
+        assert!(shown.iter().all(|n| *n >= 16), "{shown:?}");
     }
 }

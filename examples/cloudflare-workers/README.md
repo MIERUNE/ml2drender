@@ -51,6 +51,24 @@ The runner writes two local files under `examples/cloudflare-workers/dist/`.
 
 `X-Glyph-Wait` counts draws that requested glyphs even if other work covered all the latency. `X-Upstream-Bytes` counts response payload bytes read by the loader. `Server-Timing` reports summed upstream durations, which can overlap, and total elapsed time. The local probe splits `render` and `encode` at the Wasm encoder entry. Render time includes I/O. Encode time includes the copy of the finished file. Without this probe the optional trace records a combined `render_encoded` span. `X-Wasm-Memory-MiB` is available only with the local probe. The cache size estimate overlaps with linear memory. JS heap and in-flight buffers also count toward the [128 MB per-isolate limit](https://developers.cloudflare.com/workers/platform/limits/). Local concurrency tests cannot certify production memory usage.
 
+### Memory during overlapping requests
+
+After the standard Wasm build, run each concurrency level in a fresh local Worker from the repository root.
+
+```sh
+pnpm --filter demo-workers exec node tools/local.ts memory 1
+pnpm --filter demo-workers exec node tools/local.ts memory 4
+pnpm --filter demo-workers exec node tools/local.ts memory 8
+```
+
+Each run issues the same 80 requests, alternating 1024 × 1024 PNG tiles and static maps. The JSON records the baseline after the health check, each batch and a sample after one idle second. Compare later batches to see what stays allocated after the cache warms up. No garbage collection is forced.
+
+- `active` is the most handlers active at a request's start in this batch, including that request. It checks how much work actually overlapped in the isolate.
+- `wasmMiB` is the largest shared linear memory size reported by the responses. It can include growth from earlier batches.
+- `peak` and `end` give the sampled maximum and the end of the batch in bytes. The local inspector reports V8 heap in use (`usedSize`), embedder heap in use (`embedderHeapUsedSize`) and backing storage such as ArrayBuffers (`backingStorageSize`). The driver waits 10 ms between samples. Synchronous work can delay them and hide short spikes.
+
+Keep the counters separate. Their peaks can occur at different times, and the inspector does not account for all runtime allocations. This local experiment cannot certify a deployment against the Workers isolate limit. The synthetic resources favor cache reuse and the inspector itself adds overhead.
+
 ## Private deployment (Cloudflare Workers Builds)
 
 `wrangler.jsonc` disables `workers.dev` and preview URLs (`"workers_dev": false`, `"preview_urls": false`), caps per-request CPU time at 15 seconds and enables Workers observability. Attach a Custom Domain protected by [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) so unauthorized requests are blocked before the Worker starts. For an extra application-layer guard, set `AUTH_TOKEN` via `wrangler secret put AUTH_TOKEN` to require `Authorization: Bearer <token>` on every route including `/health`.

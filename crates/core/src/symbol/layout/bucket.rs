@@ -284,6 +284,14 @@ impl QuadArena {
         QuadSlice { chunk: chunk_idx as u32, start: start as u32, len: len as u32, patch_end }
     }
 
+    /// Give back the rest of the last chunk.
+    pub(super) fn shrink_to_fit(&mut self) {
+        if let Some(chunk) = self.chunks.last_mut() {
+            chunk.shrink_to_fit();
+        }
+        self.patches.shrink_to_fit();
+    }
+
     #[inline]
     pub(in crate::symbol) fn patches(&self, s: QuadSlice) -> Option<&[IconPatch]> {
         s.patch_end.map(|end| &self.patches[end.get() - s.len()..end.get()])

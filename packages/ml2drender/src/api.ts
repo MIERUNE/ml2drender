@@ -13,6 +13,8 @@ export interface View {
   zoom: number;
   /** Degrees clockwise from north (in a CRS: from its y axis) of the direction that is up. Default: 0. */
   bearing?: number;
+  /** MapRenderer camera tilt in degrees, 0 through 85. Defaults to 0. Projected views require 0. */
+  pitch?: number;
   /** Positive integer CSS pixels. */
   width: number;
   /** Positive integer CSS pixels. */
@@ -409,6 +411,7 @@ export interface CoreView {
   lat: number;
   zoom: number;
   bearing: number;
+  pitch?: number;
   width: number;
   height: number;
   pixelRatio: number;
@@ -462,7 +465,17 @@ export interface StyleCameraState {
   readonly weight: number;
 }
 
-export interface ScreenCamera {
+/** Direct conversions on the displayed frame, in CSS pixels from the top left.
+ * Both methods return null without an explicit snapshot CRS or for non-finite coordinates.
+ * They work offscreen and outside the area with a geographic inverse. */
+export interface CrsScreenTransform {
+  /** Output CRS units (easting, northing) to CSS pixels. */
+  crsToScreen(xy: readonly [x: number, y: number]): [x: number, y: number] | null;
+  /** CSS pixels to output CRS units (easting, northing). */
+  screenToCrs(point: readonly [x: number, y: number]): [x: number, y: number] | null;
+}
+
+export interface ScreenCamera extends Partial<CrsScreenTransform> {
   /** Conversion on the output plane, only for an explicit CRS. */
   readonly coordinates?: Pick<ProjectionMath, 'forward' | 'inverse'>;
   readonly state: CameraState;
@@ -653,12 +666,14 @@ export function prepareStyle(style: StyleSpecification, sourceFilters?: string, 
 
 export function coreView(view: ReadonlyView, tiled: boolean): CoreView {
   const [lng, lat] = view.center;
+  const { pitch = 0 } = view;
+  if (!Number.isFinite(pitch) || pitch < 0 || pitch > 85) throw new RangeError('pitch must be between 0 and 85');
   const bearing = view.bearing ?? 0;
   for (const [name, value] of Object.entries({ lng, lat, zoom: view.zoom, bearing })) {
     if (!Number.isFinite(value)) throw new RangeError(`${name} must be finite`);
   }
   const [width, height, pixelRatio] = sizeArgs(view);
-  return { lng, lat, zoom: view.zoom, bearing, width, height, pixelRatio, margin: marginArg(view.margin), tiled };
+  return { lng, lat, zoom: view.zoom, bearing, pitch, width, height, pixelRatio, margin: marginArg(view.margin), tiled };
 }
 
 /** A box turned around its center by `bearing` degrees (`renderView`), at `width` x `height` CSS pixels. */
@@ -692,7 +707,8 @@ export function projectedGrid(backend: CameraMath & ProjectionMath, crs: Crs) {
     if (![z, x, y].every(isUint32)) throw new RangeError('z, x and y must be non-negative integers');
     return backend.tileMatrix(projjson, grid, z, x, y);
   };
-  const cameraBox = ({ center: [lng, lat], zoom, bearing = 0, width, height, pixelRatio, margin }: View): SizedBox => {
+  const cameraBox = ({ center: [lng, lat], zoom, bearing = 0, pitch = 0, width, height, pixelRatio, margin }: View): SizedBox => {
+    if (pitch !== 0) throw new RangeError('projected views require pitch 0');
     if (![lng, lat, zoom, bearing].every(Number.isFinite)) throw new RangeError('center, zoom and bearing must be finite');
     const [x, y] = backend.forward(projjson, lng, lat);
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw new RangeError('center is outside the CRS');

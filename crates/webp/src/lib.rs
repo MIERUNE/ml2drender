@@ -7,7 +7,7 @@ pub use decode::{DecodedImage, decode_rgba8, decode_rgba8_with_limit};
 mod predict;
 mod prefix;
 mod vp8;
-pub use vp8::encode_lossy_rgba8;
+pub use vp8::{LossyRowEncoder, encode_lossy_rgba8};
 
 use bits::{Bits, Data, Writer};
 use prefix::tree;
@@ -18,6 +18,8 @@ use std::hint::select_unpredictable;
 pub enum Error {
     /// Invalid width, height or RGBA8 byte length.
     Dimensions,
+    /// An opaque row stream received a pixel with alpha below 255.
+    NotOpaque,
     /// Lossy quality outside 0..=100.
     Quality,
     /// An allocation failed or the image exceeds a codec limit.
@@ -28,6 +30,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Dimensions => "invalid WebP dimensions or RGBA8 length",
+            Self::NotOpaque => "nonopaque pixel in opaque WebP input",
             Self::Quality => "WebP quality must be between 0 and 100",
             Self::TooLarge => "WebP image exceeds a size or allocation limit",
         })

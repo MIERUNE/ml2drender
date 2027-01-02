@@ -496,3 +496,79 @@ mod tests {
         assert_eq!(actual_depth, expected_depth);
     }
 }
+
+#[cfg(all(test, simd, not(target_arch = "wasm32")))]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn looked_up_runs_match_single_pixels(
+            size in [1usize..7, 1usize..7],
+            texels in prop::collection::vec(any::<Pixel>(), 36),
+            // All opaque and all alike have their own paths.
+            (opaque, alike) in any::<(bool, bool)>(),
+            places in prop::collection::vec((prop_oneof![4 => 0.1f32..1., 1 => Just(0.)],
+                prop_oneof![8 => -0.5f32..7.5, 1 => Just(f32::NAN), 1 => Just(0.)], -0.5f32..7.5), 1..RUN),
+        ) {
+            let map: Vec<Pixel> = (0..size[0] * size[1])
+                .map(|i| {
+                    let [r, g, b, a] = texels[if alike { 0 } else { i }];
+                    [r, g, b, if opaque { 255 } else { a }]
+                })
+                .collect();
+            let (bare, mut out) = ([1, 2, 3, 4], vec![[9; 4]; places.len()]);
+            let mut at = [[0.; RUN]; 2];
+            for (i, &(_, x, y)) in places.iter().enumerate() {
+                (at[0][i], at[1][i]) = (x, y);
+            }
+            let near: Vec<f32> = places.iter().map(|p| p.0).collect();
+            let expected: Vec<Pixel> = places
+                .iter()
+                .map(|&(near, x, y)| if near > 0. { look_up(&map, size, [x, y]).unwrap_or(bare) } else { [9; 4] })
+                .collect();
+            paint_look_up_simd(&map, size, bare, &near, &at, &mut out);
+            prop_assert_eq!(out, expected);
+        }
+
+        #[test]
+        fn added_triangles_match_single_pixels(
+            faces in prop::collection::vec(prop::array::uniform3(
+                (-20f32..60., -10f32..20., 0.1f32..0.99, 0f32..2.)), 1..4),
+            lit in any::<bool>(),
+        ) {
+            let [w, h] = [37, 11];
+            let mut ground = Ground::new([w, h], lit);
+            let (mut nearest, mut light) = (ground.near.clone(), ground.light.clone());
+            for face in faces {
+                let v = face.map(|(x, y, z, l)| [x, y, z, l]);
+                ground.add(v.map(|v| v.map(f32::to_bits)));
+                let v = v.map(|v| v.map(f64::from));
+                let [[ax, ay], [bx, by]] = [1, 2].map(|k| [v[k][0] - v[0][0], v[k][1] - v[0][1]]);
+                let area = ax * by - ay * bx;
+                let plane = |c: [f64; 3]| {
+                    let (a, b) = (c[1] - c[0], c[2] - c[0]);
+                    [c[0], (a * by - b * ay) / area, (b * ax - a * bx) / area]
+                };
+                let near = v.map(|v| (1. - v[2]) / Camera::NEAR);
+                let planes = [plane(near), plane([0, 1, 2].map(|i| v[i][3] * near[i]))];
+                for_each_run(w, h, v.map(|v| [v[0], v[1]]), |y, x0, x1| {
+                    let (dx, dy) = (x0 as f64 + 0.5 - v[0][0], y as f64 + 0.5 - v[0][1]);
+                    for x in x0..x1 {
+                        let [n, l] =
+                            planes.map(|[c, a, b]| (c + a * dx + b * dy) as f32 + a as f32 * (x - x0) as f32);
+                        if n > nearest[y * w + x] {
+                            nearest[y * w + x] = n;
+                            if lit {
+                                light[y * w + x] = l;
+                            }
+                        }
+                    }
+                });
+            }
+            prop_assert_eq!(ground.near, nearest);
+            prop_assert_eq!(ground.light, light);
+        }
+    }
+}

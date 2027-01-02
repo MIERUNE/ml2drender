@@ -31,6 +31,15 @@ pub extern "C" fn lossy() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn lossy_parity() {
+    // Whole RGBA would take 16 MiB, twice the linear memory limit.
+    let mut stream = webp::LossyRowEncoder::start(2048, 2048, true, 80).unwrap();
+    let band = vec![255; 2048 * 4 * 32];
+    for _ in 0..64 {
+        stream.push_rows(&band).unwrap();
+    }
+    assert!(stream.finish().is_ok());
+    drop(band);
+
     // Exercise every eight-pixel tail, padded macroblocks, saturated
     // colors, and sharp changes across predictor boundaries.
     for w in 29u32..=36 {
@@ -46,6 +55,11 @@ pub extern "C" fn lossy_parity() {
         for q in 0..=100 {
             let expected = webp_reference::encode_lossy_rgba8(&rgba, w, h, q).unwrap();
             let actual = webp::encode_lossy_rgba8(&rgba, w, h, q).unwrap();
+            let mut stream = webp::LossyRowEncoder::start(w, h, true, q).unwrap();
+            for rows in rgba.chunks(w as usize * 4 * 7) {
+                stream.push_rows(rows).unwrap();
+            }
+            assert_eq!(stream.finish().unwrap(), expected);
             assert_eq!(actual, expected, "{w}x{h} at quality {q}");
         }
     }

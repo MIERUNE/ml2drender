@@ -709,11 +709,10 @@ name = "ml2drender-cli"
 version = "0.0.0"
 dependencies = [
  "ml2drender",
+ "ml2drender-term",
  "png",
  "serde",
  "serde_json",
- "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]
@@ -733,6 +732,16 @@ dependencies = [
  "ml2d-epsg",
  "ml2drender",
  "pyo3",
+]
+
+[[package]]
+name = "ml2drender-term"
+version = "0.0.0"
+dependencies = [
+ "ml2drender",
+ "serde_json",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

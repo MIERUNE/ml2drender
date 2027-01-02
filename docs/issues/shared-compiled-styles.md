@@ -16,12 +16,12 @@ A pool of GPU renderers has a different setup cost, especially where servers hav
 
 ## What happens today
 
-The following comes from reading `125439c0`.
+Since making [`CompiledStyle`](../../crates/core/src/compiled_style.rs) `Send + Sync`:
 
-- [`CompiledStyle`](../../crates/core/src/compiled_style.rs) is documented as reusable by multiple renderers on the same thread. It holds the style in an `Rc`.
-- The [Wasm binding](../../crates/wasm/src/lib.rs) keeps compiled styles behind handles. The [Node](../../crates/napi/src/lib.rs), [Python](../../crates/python/src/lib.rs) and [Swift](../../crates/apple/src/lib.rs) bindings only build renderers from JSON.
-- The Node and Python bindings move renderers between threads through [`IsolatedRenderer`](../../crates/core/src/isolated.rs). Its `unsafe impl Send` relies on each renderer owning a private graph of `Rc` and `RefCell` values. Passing it an `Rc`-based compiled style shared with another renderer would break that argument.
-- ml-style-vm [allows compiled expressions and filter plans to be shared across threads](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/usage.md). The known obstacles are in how the renderer wraps them.
+- [`CompiledStyle`](../../crates/core/src/compiled_style.rs) is `Send + Sync` (verified by a compile-time assertion) and can be shared across renderers and threads. Each renderer still owns its resource requests, tiles, buckets and per-renderer atmosphere ray cache.
+- [`IsolatedRenderer::from_style`](../../crates/core/src/isolated.rs) builds a standalone `Send` renderer from a shared `CompiledStyle` while keeping all renderer-private `Rc`/`RefCell` state isolated.
+- The [Wasm binding](../../crates/wasm/src/lib.rs) keeps compiled styles behind handles. Exposing shared compiled style handles in the [Node](../../crates/napi/src/lib.rs), [Python](../../crates/python/src/lib.rs) and [Swift](../../crates/apple/src/lib.rs) bindings is the next implementation step now that the native pool benchmark below meets the adoption criteria.
+- ml-style-vm [allows compiled expressions and filter plans to be shared across threads](https://github.com/MIERUNE/ml-style-vm/blob/main/docs/usage.md).
 
 Sharing a style does not make a render parallel. Each render still runs on one thread and the host still schedules the work, as [ADR 0001](../decisions/0001-pure-rust-sans-io-core.md) requires.
 
@@ -37,15 +37,11 @@ These measurements use one Wasm instance on one thread. They show what reusing a
 
 Four Americana variants kept 12.98 MiB of live Rust allocations. Copies in every worker would multiply that cost.
 
-## Known obstacles
+## Resolved and remaining obstacles
 
-This list comes from reading the types. A compiler check may find more.
+The compiler check on `CompiledStyle` (with `--all-features`) confirmed that the non-`Send`/`Sync` types were limited to `Rc`/`OnceCell` wrappers inside `Style`, `Layer`, `SourceFilters`, `CompiledSource`, `GeoJsonIndex`, `image::Texture::mips`, `LocalGlyphs`, and `Atmosphere::rays` (`RefCell<RayCache>`). Converting the shared style/source graph to `Arc`/`OnceLock` and moving `RayCache` onto `Renderer` resolved all style-sharing obstacles with `+1,751 B` raw (`+463 B` gzip) on the Wasm build and no measurable Wasm rendering regression across paired `bench.ts` runs.
 
-- **Lazy plans:** each layer in [`style/mod.rs`](../../crates/core/src/style/mod.rs) has seven `OnceCell<Rc<PropertyPlan>>` slots filled during drawing, and four more in builds with WebGPU. They need `OnceLock` or eager compilation.
-- **Shared style data:** filters, font faces, promoted IDs, projection, light, terrain and atmosphere use `Rc`, as do the maps in [`source_filters.rs`](../../crates/core/src/source_filters.rs).
-- **Sources:** [`CompiledSource`](../../crates/core/src/source.rs) holds attribution, layer requirements, TileJSON settings and inline GeoJSON through `Rc`. The [GeoJSON index](../../crates/core/src/geojson.rs) shares its features and bounds the same way.
-- **Edits:** a renderer that edits its style must copy what it changes and leave other renderers' snapshot intact.
-- **Decoded resources:** [sprites](../../crates/core/src/sprite.rs) use `Rc`, `OnceCell` and `Cell`. Sharing sprites and glyphs is a separate step because these caches grow while drawing and would need synchronization.
+- **Decoded resources:** [sprites](../../crates/core/src/sprite.rs) use `Rc`, `OnceCell` and `Cell`, and glyph caches remain per renderer. Sharing sprites and glyphs is a separate step because these caches grow while drawing and would need synchronization.
 
 ## Alternatives
 
@@ -62,8 +58,9 @@ Sharing works within a process. Separate processes, Workers isolates and Wasm in
 
 ## Next check
 
-1. Add a compile-time assertion that `CompiledStyle` is `Send + Sync` on an experimental branch and record every type the compiler rejects.
-2. Convert only the compiled style, leaving glyph and sprite caches per worker. Confirm that images match and compare Wasm speed and size with the baseline.
-3. Benchmark a native pool with 1, 2, 4 and 8 workers, many styles and skewed popularity. Compare one shared copy drawn by any idle worker, one copy per worker, and requests routed by style. Report tiles per second per core, p50 and p99 latency, total memory and time to the first image after startup.
+1. ~~Add a compile-time assertion that `CompiledStyle` is `Send + Sync` on an experimental branch and record every type the compiler rejects.~~ Done.
+2. ~~Convert only the compiled style, leaving glyph and sprite caches per worker. Confirm that images match and compare Wasm speed and size with the baseline.~~ Done: RGBA matched across all tested cases, Wasm size changed by `+1,751 B` raw (`+463 B` gzip), and paired Wasm benchmarks showed no regression.
+3. ~~Benchmark a native pool with 1, 2, 4 and 8 workers, many styles and skewed popularity using `IsolatedRenderer::from_style`. Compare one shared copy drawn by any idle worker, one copy per worker, and requests routed by style. Report tiles per second per core, p50 and p99 latency, total memory and time to the first image after startup.~~ Done in [Native worker-pool scaling with shared compiled styles](../measurements/shared-compiled-styles.md): at 8 workers across 32 Bright-v9 styles (40% hot style), sharing cut peak pool heap by 46.6% (`55.23 → 29.50 MiB`), retained style heap by 72.5% (`40.24 → 11.05 MiB`), and open-loop E2E p99 latency by 2.41× (`41.33 → 17.17 ms`) versus per-worker copies, while delivering 3.24× higher saturated throughput/core and 70.4× lower open-loop p99 (`1209.04 → 17.17 ms`) versus style routing, with identical RGBA across every run.
+4. Expose shared `CompiledStyle` handles in the [Node](../../crates/napi/src/lib.rs), [Python](../../crates/python/src/lib.rs) and [Swift](../../crates/apple/src/lib.rs) bindings so native hosts can compile a style once per process and draw from any worker thread.
 
-Adopt sharing if it improves p99 latency or total memory in the mixed-style pool without a measurable Wasm regression. Consider decoded glyphs and sprites next only if the benchmark shows that they dominate the remaining warm-up cost or memory. A new glyph can still make a draw wait for the host even when every style is shared.
+Sharing compiled styles meets the adoption criteria without a measurable Wasm regression. On Bright-v9 Berlin tiles, re-decoding sprites (0.35 ms) and glyphs (0.03 ms) accounts for 11.6% of a cold render, so keep decoded glyphs and sprites per renderer for now and revisit them only for CJK or heavy-sprite workloads if they become the next bottleneck. A new glyph can still make a draw wait for the host even when every style is shared.

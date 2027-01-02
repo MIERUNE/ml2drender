@@ -18,6 +18,7 @@ use crate::expression::{
 use crate::feature_state::FeatureStateKey;
 use crate::sprite::StyleImage;
 use crate::symbol::draw::gpu::Sheet;
+use std::sync::{Arc, OnceLock};
 
 /// What a shader reads for each slot or class from one channel.
 pub(crate) type Shade = [f32; 4];
@@ -104,7 +105,7 @@ pub(crate) const GRADIENT_PLAN: usize = 3;
 pub(crate) fn unedited_plans<'a>(
     layer: &mut Layer,
     changed: impl Iterator<Item = &'a str>,
-) -> [std::cell::OnceCell<Rc<PropertyPlan>>; 4] {
+) -> [OnceLock<Arc<PropertyPlan>>; 4] {
     let mut plans = std::mem::take(&mut layer.gpu_plans);
     // An unused channel would not notice the edits that concern it.
     let channels = channels(layer, None);
@@ -127,7 +128,7 @@ pub(crate) fn unedited_plans<'a>(
 pub(crate) enum PaintInputs {
     /// A paint edit replaces the plan. The rest is `None` where the plan does not read it.
     Plan {
-        plan: Rc<PropertyPlan>,
+        plan: Arc<PropertyPlan>,
         zoom: Option<u64>,
         feature_state: Option<Revision>,
         global_state: Option<Option<GlobalState>>,
@@ -141,7 +142,7 @@ pub(crate) enum PaintInputs {
 }
 
 impl PaintInputs {
-    fn new(plan: &Rc<PropertyPlan>, ctx: &Ctx, channel: Channel, shared: &Shared) -> Self {
+    fn new(plan: &Arc<PropertyPlan>, ctx: &Ctx, channel: Channel, shared: &Shared) -> Self {
         type D = Dependencies;
         let reads = plan.dependencies();
         let host = D::PITCH | D::BEARING | D::DISTANCE_FROM_CAMERA | D::SUPPORTED_SCRIPT;
@@ -168,7 +169,7 @@ impl PaintInputs {
                 Self::Plan { plan: p, zoom: z, global_state: g, pixel_ratio: r, images: i, .. },
                 Self::Plan { plan, zoom, global_state, pixel_ratio, images, .. },
             ) => {
-                Rc::ptr_eq(p, plan)
+                Arc::ptr_eq(p, plan)
                     && z == zoom
                     && r == pixel_ratio
                     && i == images
@@ -185,7 +186,7 @@ impl PaintInputs {
 /// What the rows of a gradient are made from. The plan is replaced when the gradient is edited.
 #[derive(Clone)]
 pub(crate) struct RampKey {
-    pub(crate) plan: Rc<PropertyPlan>,
+    pub(crate) plan: Arc<PropertyPlan>,
     pub(crate) state: Option<GlobalState>,
     pub(crate) width: usize,
     pub(crate) clips: Vec<(f64, f64)>,
@@ -193,7 +194,7 @@ pub(crate) struct RampKey {
 
 impl RampKey {
     pub(crate) fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.plan, &other.plan)
+        Arc::ptr_eq(&self.plan, &other.plan)
             && self.width == other.width
             && self.clips == other.clips
             && GlobalState::changed_keys(self.state.as_ref(), other.state.as_ref()).next().is_none()
@@ -415,7 +416,7 @@ pub(crate) struct Place {
 }
 
 /// Drawing a tile in more pieces than this costs more than sending it again.
-const MAX_MOVED: usize = 64;
+const MAX_PIECES: usize = 129;
 
 /// Where a tile's slots are in its buffers.
 #[derive(Clone)]
@@ -431,17 +432,20 @@ pub(crate) struct Layout {
 struct SlotLayout {
     /// Where each slot starts, and the end of the last one. Slots can have room to spare.
     starts: Rc<[[u32; 2]]>,
-    /// Slots that outgrew their place, and were appended to the buffers.
+    /// Slots that outgrew their place or were added later, and were appended to the buffers.
     moved: std::collections::BTreeMap<usize, Place>,
     used: [u32; 2],
 }
 
 impl SlotLayout {
     fn place(&self, slot: usize) -> Place {
-        self.moved.get(&slot).copied().unwrap_or_else(|| {
-            let (at, end) = (self.starts[slot], self.starts[slot + 1]);
-            Place { at, room: [end[0] - at[0], end[1] - at[1]] }
-        })
+        if let Some(place) = self.moved.get(&slot) {
+            return *place;
+        }
+        // One that was just added has no room yet.
+        let Some(&end) = self.starts.get(slot + 1) else { return Place { at: self.used, room: [0; 2] } };
+        let at = self.starts[slot];
+        Place { at, room: [end[0] - at[0], end[1] - at[1]] }
     }
 
     /// Move a slot to the end, with `room`. `None` if the tile needs new buffers.
@@ -452,7 +456,7 @@ impl SlotLayout {
         }
         let place = Place { at: std::mem::replace(&mut self.used, end), room };
         self.moved.insert(slot, place);
-        (self.moved.len() <= MAX_MOVED).then_some(place)
+        Some(place)
     }
 }
 
@@ -470,13 +474,20 @@ impl Layout {
         };
         let mut out = Vec::with_capacity(edits.moved.len() * 2 + 1);
         let mut next = 0;
-        for (&slot, place) in &edits.moved {
+        let first = edits.starts.len() - 1;
+        for (&slot, place) in edits.moved.range(..first) {
             out.push([next, edits.starts[slot][k] - next]);
             out.push([place.at[k], place.room[k]]);
             next = edits.starts[slot + 1][k];
         }
-        out.push([next, edits.starts.last().unwrap()[k] - next]);
+        out.push([next, edits.starts[first][k] - next]);
+        out.extend(edits.moved.range(first..).map(|(_, place)| [place.at[k], place.room[k]]));
         out.retain(|piece| piece[1] > 0);
+        out.dedup_by(|piece, last| {
+            let follows = last[0] + last[1] == piece[0];
+            last[1] += if follows { piece[1] } else { 0 };
+            follows
+        });
         out
     }
 }
@@ -648,7 +659,7 @@ fn replaced<S: Shapes>(
         let mut mesh = Mesh::default();
         shapes.add(slot, place.at[0], &mut mesh, scratch);
         let hash = mesh.hash([0, 0], place.at[0]);
-        if hash == held.hashes[slot] {
+        if held.hashes.get(slot) == Some(&hash) {
             continue;
         }
         let used = [mesh.vertices.len() / S::STRIDE, mesh.indices.len()].map(|n| n as u32);
@@ -663,7 +674,9 @@ fn replaced<S: Shapes>(
         }
         out.push(Replaced { slot, at: place.at, mesh, hash });
     }
-    Some(Geometry::Slots(out, layout))
+    layout.slots = shapes.slots();
+    let fits = layout.pieces(usize::from(S::INDEXED)).len() <= MAX_PIECES;
+    fits.then_some(Geometry::Slots(out, layout))
 }
 
 /// Every slot. Those that had room to spare, or outgrew it, get some again.
@@ -710,7 +723,7 @@ struct Painter<'a, 's> {
     /// Whether a value is on its way to another, which every frame evaluates again.
     moving: bool,
     /// `None` if all features share the values.
-    plan: Option<&'a Rc<PropertyPlan>>,
+    plan: Option<&'a Arc<PropertyPlan>>,
     palette: Option<(Rule, Vec<Shade>)>,
     /// For single features.
     scan: Option<PaintScan<'a>>,
@@ -727,7 +740,7 @@ impl<'a, 's> Painter<'a, 's> {
         layer: &'a Layer,
         ctx: &'a Ctx<'a>,
         env: &Environment<'a>,
-        slot: &'a std::cell::OnceCell<Rc<PropertyPlan>>,
+        slot: &'a OnceLock<Arc<PropertyPlan>>,
         shared: &'a Shared<'s>,
         (channel, keys): Keys,
     ) -> Self {
@@ -743,7 +756,7 @@ impl<'a, 's> Painter<'a, 's> {
         let same = keys.iter().all(|&key| {
             layer.paint(key).is_feature_constant() && !(moving && ctx.transitions_from_features(layer.index, key))
         });
-        let plan = (!same && !moving).then(|| slot.get_or_init(|| Rc::new(layer.property_plan(keys.iter().copied()))));
+        let plan = (!same && !moving).then(|| slot.get_or_init(|| Arc::new(layer.property_plan(keys.iter().copied()))));
         let constant = |key| {
             if moving {
                 return ctx.paint(layer, key, None, &dummy_tile());
@@ -984,7 +997,8 @@ fn moved_hits(held: &HeldShades, new: &Shades, reach: &[usize]) -> Option<Vec<us
     let differ = |a: &Shade, b: &Shade| reach.iter().any(|&k| a[k] != b[k]);
     match new {
         Shades::Slots(slots) => {
-            Some(slots.iter().filter(|(slot, new)| differ(&held.shades[*slot], new)).map(|(slot, _)| *slot).collect())
+            let moved = |(slot, new): &&(usize, Shade)| held.shades.get(*slot).is_none_or(|old| differ(old, new));
+            Some(slots.iter().filter(moved).map(|(slot, _)| *slot).collect())
         }
         Shades::All(new) if held.classes.is_none() && held.shades.len() == new.len() => {
             Some((0..new.len()).filter(|&slot| differ(&held.shades[slot], &new[slot])).collect())
@@ -1040,11 +1054,16 @@ impl<'h> Known<'h> {
             Some(Changes::Updated(slots)) => Some(slots),
             Some(Changes::Rebuilt) | None => None,
         };
-        // Slots mean the same place in the drawing order as long as there are as many of them.
+        // Slots mean the same place in the drawing order as long as there are as many of them, or if the
+        // changed ones include all that were added behind the others.
+        let added = |from: usize| {
+            let changed = changed.as_deref().unwrap_or_default();
+            changed.len() - changed.partition_point(|&slot| slot < from) == shapes.slots() - from
+        };
         let held = held.filter(|h| {
             h.kind == S::KIND
                 && h.grid == grid
-                && h.layout.slots == shapes.slots()
+                && (h.layout.slots == shapes.slots() || h.layout.slots < shapes.slots() && added(h.layout.slots))
                 && h.channels.len() == painters.len()
                 && h.channels.iter().zip(painters).all(|(held, new)| held.color == new.channel.is_color())
         });

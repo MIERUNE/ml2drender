@@ -1,8 +1,8 @@
 import { FrameBitmaps, readBitmap } from './frame-bitmaps.ts';
 import {
-  coreView, resourceBytes, type Attribution, type CameraState, type ScreenCamera, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+  coreView, resourceBytes, type Attribution, type CameraState, type CrsScreenTransform, type ScreenCamera, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
-import { projectedCamera, projectPoint, rememberPlane, unprojectPoint } from './camera.ts';
+import { projectedCamera, projectPoint, noCrs, rememberPlane, unprojectPoint } from './camera.ts';
 import { sharedWasm, wasmCoordinates } from './wasm-bridge.ts';
 import { wasmLimit } from './wasm-memory.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
@@ -36,11 +36,11 @@ export interface WorkerEndpoint {
 /**
  * Identity, view and coordinates of the displayed worker frame, with asynchronous feature queries.
  */
-export interface WorkerPresentedMap {
+export interface WorkerPresentedMap extends CrsScreenTransform {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. */
-  readonly view: Required<ReadonlyView>;
+  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
   /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
   readonly attributions: readonly Attribution[];
   /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
@@ -163,7 +163,7 @@ interface WireUpdate {
 interface WireFrame {
   readonly revision: number;
   readonly sequence: number;
-  readonly view: Required<ReadonlyView>;
+  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
   readonly width: number;
   readonly height: number;
   /** The pixels, unless there is a `bitmap`. */
@@ -676,6 +676,8 @@ export function createWorkerSession(
       isLoading,
       renderer,
       ...(fallback !== undefined && { fallback }),
+      crsToScreen: camera?.crsToScreen ?? noCrs,
+      screenToCrs: camera?.screenToCrs ?? noCrs,
       project: lngLat => knownCamera().project(...lngLat),
       unproject: point => knownCamera().unproject(...point),
       async queryRenderedFeatures(geometry, queryOptions) {

@@ -58,6 +58,7 @@ export interface HarnessState {
   still: boolean;
   /** Leave the session and its outcomes to the defaults. */
   plain: boolean;
+  webgpu?: 'main' | 'worker';
   retain: boolean;
   remote: boolean;
   markerLng: number;
@@ -113,6 +114,7 @@ function CameraMap({ state }: { state: HarnessState }) {
     <>
       <Bystander />
       <Map style={styles[state.base]} crs={state.crs === 'ortho' ? makeOrtho() : undefined} slots={{ belowLabel: 'label' }} view={view} createSession={state.plain ? undefined : createSession}
+        sessionOptions={state.webgpu ? { renderer: 'webgpu', execution: state.webgpu } : undefined}
         projection={state.base === 'globe' ? 'globe' : 'mercator'}
         onViewChange={state.still ? undefined : next => { if (!state.locked) setView(next); }}
         onSubmit={state.plain ? undefined : outcome => stats.outcomes.push(outcome)} canvasStyle={{ width: 400, height: 300 }}>

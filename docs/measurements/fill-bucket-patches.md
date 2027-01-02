@@ -29,7 +29,7 @@ The first draw did not change beyond noise. The default Wasm module grew from 5,
 
 These timings start inside the renderer. They leave out how the session [finds the change](edit-in-place.md) in a declared collection and the presentation of the frame. The browser was not measured.
 
-In this version, the first edit of a source still rebuilt the buckets it touched, because tiles recorded where their features come from only after that. It [patches them too](browser-map-webgpu.md#the-first-edit) now. Edits that make a feature enter or leave a tile still rebuild its buckets, and so do edits without queries or feature-dependent paint, since such buckets keep no features to find.
+In this version, the first edit of a source still rebuilt the buckets it touched, because tiles recorded where their features come from only after that. It [patches them too](browser-map-webgpu.md#the-first-edit) now. Edits that add or remove features, or move them in or out of a tile, [mostly patch them as well](browser-map-webgpu.md#other-edits). Edits without queries or feature-dependent paint still rebuild them, since such buckets keep no features to find.
 
 ## Reproduce
 

@@ -72,6 +72,22 @@ pub struct Feature {
     pub geometry: Geometry,
 }
 
+impl Feature {
+    /// What an edit leaves in place of a feature that is gone, so that the others keep their index.
+    pub(crate) fn vacant() -> Self {
+        Self {
+            id: None,
+            ty: GeomType::Unknown,
+            properties: Default::default(),
+            geometry: Geometry::Ready(Default::default()),
+        }
+    }
+
+    pub(crate) fn is_vacant(&self) -> bool {
+        self.ty == GeomType::Unknown && matches!(&self.geometry, Geometry::Ready(paths) if paths.points.is_empty())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub name: String,
@@ -588,7 +604,7 @@ fn decode_layer<'a>(
         entry.decode_into(&mut tags, |f, range| row(f.id, f.into_geometry(), range))?
     };
     let keys = layer.keys.into_iter().map(Arc::from).collect();
-    let values = layer
+    let mut values: Vec<_> = layer
         .values
         .into_iter()
         .map(|v| match v {
@@ -601,6 +617,9 @@ fn decode_layer<'a>(
             V::Null => TagValue::Null,
         })
         .collect();
+    // Their final sizes were unknown, and the tile cache keeps them.
+    values.shrink_to_fit();
+    tags.shrink_to_fit();
     let table = Arc::new(TagTable::from_tags(keys, values, tags));
     let data = if packed_count > 0 {
         let _ = u32::try_from(total_cmd_bytes).map_err(|_| tinymvt::codec::Error::Geometry)?;

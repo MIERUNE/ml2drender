@@ -1,5 +1,6 @@
 //! Replaces the labels of edited features in a `SymbolBucket` without laying out the others.
 
+use super::bucket::SymbolInstance;
 use super::bucket::{QuadArena, QuadSlice};
 use super::glyphs::prepare_labels;
 use super::{BucketBuilder, BucketSymbol, LayoutInputs, ShapingCache, SymbolBucket, SymbolFeature};
@@ -30,16 +31,16 @@ impl SymbolBucket {
         self.icons_need_linear |= before.1;
     }
 
-    /// Exchange the labels of the feature at `fi` for the only ones of `part`. `None` if the rest of
-    /// the bucket could depend on the difference.
-    fn replace(&mut self, fi: usize, feature: BucketSymbol, part: Self) -> Option<()> {
-        let (old, new) = (self.demands[fi], part.demands[0]);
+    /// Exchange the labels of the feature at `fi` for those of `part`, which has none for a feature that
+    /// is gone. `None` if the rest of the bucket could depend on the difference.
+    fn replace(&mut self, fi: usize, feature: Option<BucketSymbol>, mut part: Self) -> Option<()> {
+        let (old, new) = (self.demands[fi], part.demands.first().copied().unwrap_or(0));
         let key = |f: &BucketSymbol| f.sort_key().map(f64::to_bits);
         // The first icon decides how all of them are drawn.
         let first_icon = (old | new) & ICON != 0 && !self.demands[..fi].iter().any(|d| d & ICON != 0);
         if old & !new & !ICON != 0
             || (first_icon && (new & ICON == 0 || part.sdf_icons != self.sdf_icons))
-            || key(&self.features[fi]) != key(&feature)
+            || feature.as_ref().is_some_and(|f| key(&self.features[fi]) != key(f))
             || !part.line_vertices.is_empty()
         {
             return None;
@@ -47,38 +48,53 @@ impl SymbolBucket {
         let instances = range_of(&self.instances, fi, |s| s.feature);
         let text = range_of(&self.text, fi, |s| s.feature);
         let icon = range_of(&self.icon, fi, |s| s.feature);
-        if [instances.len(), text.len(), icon.len()] != [part.instances.len(), part.text.len(), part.icon.len()] {
-            return None;
-        }
         for (place, symbols, new) in
-            [(text.clone(), &mut self.text, part.text), (icon.clone(), &mut self.icon, part.icon)]
+            [(text.clone(), &mut self.text, &mut part.text), (icon.clone(), &mut self.icon, &mut part.icon)]
         {
-            for (old, mut new) in symbols[place].iter_mut().zip(new) {
-                let (quads, unused) = self.quads.replace(old.quads, &part.quads, new.quads);
+            let known: Vec<_> = symbols[place.clone()].iter().map(|s| s.quads).collect();
+            for (i, new) in new.iter_mut().enumerate() {
+                let old = known.get(i).copied().unwrap_or_default();
+                let (quads, unused) = self.quads.replace(old, &part.quads, new.quads);
                 self.edits.unused += unused;
                 new.quads = quads;
                 new.feature = fi;
-                *old = new;
             }
+            self.edits.unused += known.iter().skip(new.len()).map(|s| s.len()).sum::<usize>();
         }
-        let mut moved = false;
-        for (old, mut new) in self.instances[instances.clone()].iter_mut().zip(part.instances) {
-            let shift = |index: &mut Option<usize>, by: usize| *index = index.map(|i| i + by);
-            new.text.iter_mut().for_each(|i| shift(i, text.start));
-            shift(&mut new.vertical_text, text.start);
-            shift(&mut new.icon, icon.start);
-            shift(&mut new.vertical_icon, icon.start);
+        let shift = |inst: &mut SymbolInstance, text: isize, icon: isize| {
+            let by = |index: &mut Option<usize>, by: isize| *index = index.map(|i| i.strict_add_signed(by));
+            inst.text.iter_mut().for_each(|i| by(i, text));
+            by(&mut inst.vertical_text, text);
+            by(&mut inst.icon, icon);
+            by(&mut inst.vertical_icon, icon);
+        };
+        for new in &mut part.instances {
+            shift(new, text.start as isize, icon.start as isize);
             new.feature = fi;
-            moved |= old.anchor != new.anchor;
-            *old = new;
         }
-        if moved {
+        // Later labels refer to their text and icons by position.
+        let grown =
+            [(&text, part.text.len()), (&icon, part.icon.len())].map(|(old, n)| n as isize - old.len() as isize);
+        if grown != [0, 0] {
+            self.instances[instances.end..].iter_mut().for_each(|inst| shift(inst, grown[0], grown[1]));
+        }
+        let count = part.instances.len();
+        let anchors = |list: &[SymbolInstance]| list.iter().map(|inst| inst.anchor).collect::<Vec<_>>();
+        if anchors(&self.instances[instances.clone()]) != anchors(&part.instances) {
             self.viewport_order.take();
         }
         if let Some(spots) = self.spots.get_mut() {
-            spots.update(instances.start, &self.instances[instances]);
+            spots.replace(instances.clone(), &part.instances);
         }
-        self.features[fi] = feature;
+        self.text.splice(text, part.text);
+        self.icon.splice(icon, part.icon);
+        self.instances.splice(instances.clone(), part.instances);
+        if let Some(feature) = feature {
+            self.features[fi] = feature;
+        }
+        if count != instances.len() {
+            self.find_sort_key_ranges();
+        }
         self.demands[fi] = new;
         self.has_cursive_text |= part.has_cursive_text;
         self.icons_in_text |= part.icons_in_text;
@@ -87,9 +103,28 @@ impl SymbolBucket {
     }
 }
 
+impl SymbolBucket {
+    /// Add a feature without labels behind the others.
+    fn push_feature(&mut self, feature: &SymbolFeature, keeps_text: bool) {
+        self.features.push(BucketSymbol::from_feature(feature.clone(), keeps_text));
+        self.demands.push(0);
+    }
+
+    fn find_sort_key_ranges(&mut self) {
+        self.sort_key_ranges.clear();
+        for (i, inst) in self.instances.iter().enumerate() {
+            let Some(key) = self.features[inst.feature].sort_key() else { continue };
+            match self.sort_key_ranges.last_mut() {
+                Some(r) if r.0 == key => r.2 = i + 1,
+                _ => self.sort_key_ranges.push((key, i, i + 1)),
+            }
+        }
+    }
+}
+
 impl BucketBuilder<'_> {
-    /// Read the stale features again. `None` if the bucket must be built again: features joined or
-    /// left it, changed how many labels they have, or replaced quads take up too much of it.
+    /// Read the stale features again. `None` if the bucket must be built again: features came between
+    /// others, one changes how all are drawn, or replaced quads take up too much of it.
     pub(crate) fn patch(&mut self, mut bucket: SymbolBucket, tf: &TileFeatures) -> Option<SymbolBucket> {
         let builder = self.builder;
         let (layer, ctx, tile) = (builder.layer, builder.ctx, tf.tile);
@@ -114,8 +149,18 @@ impl BucketBuilder<'_> {
             let mut features = builder.populate(&mut part, tf, res, &layout.icons, labels);
             let (fi, feature) = match (position, features.pop()) {
                 (Some(fi), Some(feature)) => (fi, feature),
+                (Some(fi), None) => {
+                    bucket.replace(fi, None, part)?;
+                    continue;
+                }
                 (None, None) => continue,
-                _ => return None,
+                (None, Some(feature)) => {
+                    if res.sort_by_key || bucket.features.last().is_some_and(|last| last.f.index > index) {
+                        return None;
+                    }
+                    bucket.push_feature(&feature, builder.keeps_text());
+                    (bucket.features.len() - 1, feature)
+                }
             };
             let mut sdf_icons = None;
             part.note_demands(&feature, |part| {
@@ -138,7 +183,7 @@ impl BucketBuilder<'_> {
                 return None;
             }
             part.sdf_icons = sdf_icons.unwrap_or(false);
-            bucket.replace(fi, BucketSymbol::from_feature(feature, builder.keeps_text()), part)?;
+            bucket.replace(fi, Some(BucketSymbol::from_feature(feature, builder.keeps_text())), part)?;
         }
         bucket.id = SymbolBucket::next_id();
         (!bucket.edits.is_sparse(bucket.quads.len())).then_some(bucket)

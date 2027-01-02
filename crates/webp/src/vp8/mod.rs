@@ -9,7 +9,7 @@ mod tables;
 
 use crate::filled;
 pub(crate) use decode::decode;
-pub use encode::encode_lossy_rgba8;
+pub use encode::{LossyRowEncoder, encode_lossy_rgba8};
 
 type Block = [i32; 16];
 // Quantized coefficients. The largest is 16320 / 8, in Y2.

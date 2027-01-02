@@ -4,7 +4,7 @@ use super::{Bounds, BucketFeature, Error, FeatureIndex, LayerIndex, Record, Tile
 use crate::gpu::{
     Surface,
     bent::Bent,
-    camera::{Drape, GridView, HeightField, Tilt},
+    camera::{Drape, GridView, HeightField, TileCamera},
 };
 use crate::hash::HashMap;
 use std::{ops::Range, sync::Arc};
@@ -28,7 +28,7 @@ struct BuildingBase {
 pub(super) struct Placement {
     tile: Arc<BuildingTile>,
     surface: Surface,
-    tilt: Option<Tilt>,
+    tilt: Option<TileCamera>,
 }
 
 type Building<'a> = (&'a BucketFeature, Range<usize>, Extent);
@@ -231,7 +231,7 @@ impl FeatureIndex {
         })
     }
 
-    pub(crate) fn buildings(&mut self, surface: &Surface, tile: &Arc<BuildingTile>, tilt: Option<Tilt>) {
+    pub(crate) fn buildings(&mut self, surface: &Surface, tile: &Arc<BuildingTile>, tilt: Option<TileCamera>) {
         // A tile can be visible with all its buildings outside the viewport.
         // Preserve empty layers without retaining the entire tile in that frame.
         let placement = Placement { surface: surface.clone(), tile: tile.clone(), tilt };

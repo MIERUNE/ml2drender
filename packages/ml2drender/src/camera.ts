@@ -304,24 +304,35 @@ function coreMercatorY(lat: number): number {
 
 const finite = ([x, y]: [number, number]): [number, number] | null => Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
 
+// Style cameras have no explicit output CRS.
+export const noCrs = () => null;
+
 /** Match Warp::turned in output pixels. The symmetric margin cancels when cropped. */
 export function projectedCamera(box: CoreBox, math: Pick<ProjectionMath, 'forward' | 'inverse'>): ScreenCamera {
   const { width, height, bearing, pixelRatio, projjson, bbox: [west, south, east, north] } = box;
   const sx = screenScale(width, pixelRatio), sy = screenScale(height, pixelRatio);
   const dx = (east - west) / width, dy = (north - south) / height;
   const cx = width / 2, cy = height / 2;
+  function crsToScreen([x, y]: Point) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const [u, v] = rotateScreen((x - west) / dx - cx, (north - y) / dy - cy, -bearing, sx, sy);
+    return finite([cx + u, cy + v]);
+  }
+  function screenToCrs(x: number, y: number) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const [u, v] = rotateScreen(x - cx, y - cy, bearing, sx, sy);
+    return finite([west + (cx + u) * dx, north - (cy + v) * dy]);
+  }
   return {
     state: box, coordinates: math,
+    crsToScreen,
+    screenToCrs: ([x, y]) => screenToCrs(x, y),
     project(lng, lat) {
       if (!Number.isFinite(lng) || !(lat >= -90 && lat <= 90)) return null;
-      const [x, y] = math.forward(projjson, lng, lat);
-      const [u, v] = rotateScreen((x - west) / dx - cx, (north - y) / dy - cy, -bearing, sx, sy);
-      return finite([cx + u, cy + v]);
+      return crsToScreen(math.forward(projjson, lng, lat));
     },
     unproject(x, y) {
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-      const [u, v] = rotateScreen(x - cx, y - cy, bearing, sx, sy);
-      const xy = finite([west + (cx + u) * dx, north - (cy + v) * dy]);
+      const xy = screenToCrs(x, y);
       return xy && math.inverse(projjson, ...xy);
     },
   };

@@ -1,7 +1,7 @@
 //! Select the texture level and fade for each triangle of a raster quad.
 use super::*;
 use crate::render::gpu::picture::{Picture, Pixels, Under};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::render::{globe::GlobeCamera, gpu::placement};
 fn vertex(([x, y], [u, v, q]): (P, [f32; 3])) -> [f32; 5] {
@@ -21,7 +21,7 @@ impl RasterParams {
     pub(crate) fn projected_tiles(
         &self,
         warp: &crate::reproject::Warp,
-        tiles: &[(TileId, &Rc<Texture>)],
+        tiles: &[(TileId, &Arc<Texture>)],
         fades: &crate::hash::HashMap<TileId, ParentFade>,
         bytes: &mut Vec<u8>,
     ) -> (Vec<Picture>, Vec<[usize; 4]>) {
@@ -62,14 +62,14 @@ impl RasterParams {
                         let under = fade.zip(parent).and_then(|(f, (level, nearest))| {
                             let [scale, x, y] = f.part(&hit.id)?;
                             Some(Under {
-                                pixels: Pixels::Image(Rc::clone(&f.tex), level),
+                                pixels: Pixels::Image(Arc::clone(&f.tex), level),
                                 nearest,
                                 place: [scale as f32, x as f32, y as f32, f.t],
                             })
                         });
                         clips.push([w, h, 0, 0]);
                         pictures.push(Picture {
-                            pixels: Pixels::Image(Rc::clone(texture), child.0),
+                            pixels: Pixels::Image(Arc::clone(texture), child.0),
                             nearest: child.1,
                             under,
                             vertices: Vec::new(),
@@ -96,7 +96,7 @@ impl RasterParams {
         &self,
         warp: &crate::reproject::Warp,
         coordinates: &[P; 4],
-        texture: &Rc<Texture>,
+        texture: &Arc<Texture>,
         bytes: &mut Vec<u8>,
     ) -> (Vec<Picture>, Vec<[usize; 4]>) {
         let [w, h] = warp.size;
@@ -114,7 +114,7 @@ impl RasterParams {
                 .unwrap_or_else(|| {
                     clips.push([w, h, 0, 0]);
                     pictures.push(Picture {
-                        pixels: Pixels::Image(Rc::clone(texture), level),
+                        pixels: Pixels::Image(Arc::clone(texture), level),
                         nearest,
                         vertices: Vec::new(),
                         place: [0.; 2],
@@ -145,7 +145,7 @@ impl RasterParams {
     }
 
     /// An image on a globe, cut into a mesh that stays while the camera moves.
-    pub(crate) fn picture_on(&self, ctx: &Ctx, globe: &GlobeCamera, quad: &Quad, texture: &Rc<Texture>) -> Picture {
+    pub(crate) fn picture_on(&self, ctx: &Ctx, globe: &GlobeCamera, quad: &Quad, texture: &Arc<Texture>) -> Picture {
         let (low, high) = quad.corners.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(low, high), p| {
             ([low[0].min(p[0]), low[1].min(p[1])], [high[0].max(p[0]), high[1].max(p[1])])
         });
@@ -169,7 +169,7 @@ impl RasterParams {
         numbers[27] = 1.;
         globe.set_end(&mut numbers, &tile, [low[0], high[0]]);
         Picture {
-            pixels: Pixels::Image(Rc::clone(texture), level),
+            pixels: Pixels::Image(Arc::clone(texture), level),
             nearest,
             vertices,
             place: [0.; 2],
@@ -185,7 +185,7 @@ impl RasterParams {
         &self,
         ctx: &Ctx,
         quad: &Quad,
-        texture: &Rc<Texture>,
+        texture: &Arc<Texture>,
         fade: Option<&ParentFade>,
         owner: Option<RenderTile>,
     ) -> Vec<Picture> {
@@ -197,9 +197,9 @@ impl RasterParams {
                     let [scale, x, y] = fade.part(&quad.tile.canonical)?;
                     let (level, nearest) = self.level_on(ctx, &quad.tile, &fade.tex, scale);
                     let place = [scale as f32, x as f32, y as f32, fade.t];
-                    Some(Under { pixels: Pixels::Image(Rc::clone(&fade.tex), level), nearest, place })
+                    Some(Under { pixels: Pixels::Image(Arc::clone(&fade.tex), level), nearest, place })
                 }),
-                pixels: Pixels::Image(Rc::clone(texture), level),
+                pixels: Pixels::Image(Arc::clone(texture), level),
                 nearest,
                 vertices: Vec::new(),
                 place: [0.; 2],
@@ -234,12 +234,12 @@ impl RasterParams {
                             let lambda = mip_lambda(points, uvs, w as f64 * scale, h as f64 * scale);
                             let (level, filter) = fade.tex.level_index(self.mag, Filter::Linear, lambda);
                             Under {
-                                pixels: Pixels::Image(Rc::clone(&fade.tex), level),
+                                pixels: Pixels::Image(Arc::clone(&fade.tex), level),
                                 nearest: filter == Filter::Nearest,
                                 place: [scale as f32, x as f32, y as f32, fade.t],
                             }
                         }),
-                        pixels: Pixels::Image(Rc::clone(texture), level),
+                        pixels: Pixels::Image(Arc::clone(texture), level),
                         nearest,
                         vertices: rows.into(),
                         place: [0.; 2],

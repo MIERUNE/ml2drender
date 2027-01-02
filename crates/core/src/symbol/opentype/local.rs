@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Default)]
 struct Atlas {
-    stacks: HashMap<String, HashMap<String, Rc<Glyph>>>,
+    stacks: HashMap<String, HashMap<String, Arc<Glyph>>>,
     // is-supported-script has no font stack. Index whole clusters, not
     // individual marks that happen to be part of another cluster.
     // Shared with the style's is-supported-script check.
@@ -19,7 +19,7 @@ struct Atlas {
 /// A host's pre-rasterized glyphs keyed by font stack and grapheme.
 /// Clones share the data until the next insertion.
 #[derive(Clone, Default)]
-pub struct LocalGlyphs(Rc<Atlas>);
+pub struct LocalGlyphs(Arc<Atlas>);
 
 impl LocalGlyphs {
     /// Supply one horizontal glyph. Metrics are at 24 px per em, the SDF
@@ -50,11 +50,11 @@ impl LocalGlyphs {
     }
 
     fn put(&mut self, stack: &str, text: &str, glyph: Glyph) {
-        let atlas = Rc::make_mut(&mut self.0);
+        let atlas = Arc::make_mut(&mut self.0);
         if !unicode::is_supported_script(text) {
             Arc::make_mut(&mut atlas.clusters).insert(text.to_owned());
         }
-        atlas.stacks.entry(stack.to_owned()).or_default().insert(text.to_owned(), Rc::new(glyph));
+        atlas.stacks.entry(stack.to_owned()).or_default().insert(text.to_owned(), Arc::new(glyph));
     }
 
     pub(super) fn has_stack(&self, stack: &str) -> bool {
@@ -62,11 +62,19 @@ impl LocalGlyphs {
     }
 
     pub(super) fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub(super) fn lookup(&self, stack: &str, text: &str) -> Option<Rc<Glyph>> {
-        self.0.stacks.get(stack)?.get(text).cloned()
+        let g = self.0.stacks.get(stack)?.get(text)?;
+        Some(Rc::new(Glyph {
+            bitmap: g.bitmap.clone(),
+            bw: g.bw,
+            bh: g.bh,
+            metrics: g.metrics,
+            double: g.double,
+            reserved: g.reserved,
+        }))
     }
 }
 
@@ -140,7 +148,7 @@ impl FontFaces {
                 |s: &str| fallback.as_ref().map_or_else(|| unicode::is_supported_script(s), |check| check(s));
             supports(text) || shaping::clusters(text).into_iter().all(|s| supports(s) || clusters.contains(s))
         });
-        style.font_faces = Some(Rc::new(Self { declarations, supported_script, local: Some(glyphs.clone()) }));
+        style.font_faces = Some(Arc::new(Self { declarations, supported_script, local: Some(glyphs.clone()) }));
     }
 }
 

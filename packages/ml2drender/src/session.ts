@@ -1,10 +1,10 @@
 import { FrameBitmaps, readBitmap } from './frame-bitmaps.ts';
 import {
   type Attribution, type Backend, type CoreState, type CoreView, type CoreBox, type Crs, type FeatureState, type ImageEncoder,
-  type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type ScreenCamera, type StyleSpecification, type View,
+  type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type CrsScreenTransform, type ScreenCamera, type StyleSpecification, type View,
   coreBox, coreState, coreView, projectedGrid, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, prepareStyle, validateState,
 } from './api.ts';
-import { rememberPlane } from './camera.ts';
+import { noCrs, rememberPlane } from './camera.ts';
 import { capture, captureStyle, planEdits, sameValue } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import {
@@ -85,7 +85,7 @@ export interface DisplayFrame {
   /** Draw order within the session, including previews of the same revision. */
   readonly sequence: number;
   /** Requested camera with defaults filled in. Dimensions here are in CSS pixels. */
-  readonly view: Required<ReadonlyView>;
+  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
   /** Physical width in pixels. */
   readonly width: number;
   /** Physical height in pixels. */
@@ -113,11 +113,11 @@ export interface MapFrame extends DisplayFrame {
 }
 
 /** Coordinates and identity of the last frame the host displayed. */
-export interface PresentedMap {
+export interface PresentedMap extends CrsScreenTransform {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. Queries include the renderer's camera constraints. */
-  readonly view: Required<ReadonlyView>;
+  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
   /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
   readonly attributions: readonly Attribution[];
   /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
@@ -486,6 +486,8 @@ function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQu
   const { revision, sequence, view, attributions, isLoading, renderer, fallback } = frame;
   return Object.freeze<PresentedMap>({
     revision, sequence, view, attributions, isLoading, renderer, ...(fallback !== undefined && { fallback }),
+    crsToScreen: camera.crsToScreen ?? noCrs,
+    screenToCrs: camera.screenToCrs ?? noCrs,
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
     queryRenderedFeatures: query?.query ?? disabled,

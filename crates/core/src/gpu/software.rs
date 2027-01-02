@@ -3,7 +3,7 @@
 use super::terrain::Draped;
 use super::{
     bent::{Bent, Eye},
-    camera::{Camera, Drape, Tilt, project},
+    camera::{Camera, Drape, TileCamera, project},
     extrusion_triangles,
     relief::{Flat, Relief},
 };
@@ -921,15 +921,14 @@ fn shade(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], p: [Point; 
             if !d_chunks.is_empty() {
                 fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
                     use fearless_simd::{f32x4, i32x4, prelude::*, u32x4};
-                    let lanes = f32x4::from_slice(simd, &[0., 1., 2., 3.]);
-                    let step4 = f32x4::splat(simd, 4.);
-                    let mut idx = lanes;
-                    let z_base = f32x4::splat(simd, z as f32);
-                    let z_step = f32x4::splat(simd, zx as f32);
+                    // Like the pixels after the last whole lane: faces at nearly the same depth swap in `f32`.
+                    let depths = |i: usize| {
+                        f32x4::from_slice(simd, &[0, 1, 2, 3].map(|k| (z + zx * (i * 4 + k) as f64) as f32))
+                    };
                     if even {
                         let cv = u32x4::splat(simd, first_u32);
-                        for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter_mut()) {
-                            let zv = z_base + z_step * idx;
+                        for (i, (dc, sc)) in d_chunks.iter_mut().zip(s_chunks.iter_mut()).enumerate() {
+                            let zv = depths(i);
                             let cur_d = f32x4::from_slice(simd, dc);
                             let nearer = zv.simd_lt(cur_d);
                             if nearer.any_true() {
@@ -937,15 +936,16 @@ fn shade(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], p: [Point; 
                                 *dc = nearer.select(zv, cur_d).to_array();
                                 *sc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
                             }
-                            idx += step4;
                         }
                     } else {
+                        let step4 = f32x4::splat(simd, 4.);
+                        let mut idx = f32x4::from_slice(simd, &[0., 1., 2., 3.]);
                         let c_base = start.map(|c| f32x4::splat(simd, c));
                         let c_step = step.map(|c| f32x4::splat(simd, c));
                         let zero = f32x4::splat(simd, 0.);
                         let max255 = i32x4::splat(simd, 255);
-                        for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter_mut()) {
-                            let zv = z_base + z_step * idx;
+                        for (i, (dc, sc)) in d_chunks.iter_mut().zip(s_chunks.iter_mut()).enumerate() {
+                            let zv = depths(i);
                             let cur_d = f32x4::from_slice(simd, dc);
                             let nearer = zv.simd_lt(cur_d);
                             if nearer.any_true() {
@@ -1060,7 +1060,7 @@ fn ground_effects(
     [w, h]: [usize; 2],
     mask: &mut [u8],
     mesh: &render::ExtrusionMesh,
-    tilt: Tilt,
+    tilt: TileCamera,
     light: &render::ExtrusionLight,
     [strength, radius]: [f64; 2],
     plane: Option<Plane>,
@@ -1239,7 +1239,7 @@ fn paint_patterned(
     depth: &mut [f32],
     surface: &mut [Pixel],
     mesh: &render::ExtrusionMesh,
-    tilt: Tilt,
+    tilt: TileCamera,
     light: &render::ExtrusionLight,
     wall: [f64; 3],
     skin: Skin,
@@ -1368,7 +1368,7 @@ fn paint_building(
     depth: &mut [f32],
     surface: &mut [Pixel],
     mesh: &render::ExtrusionMesh,
-    tilt: Tilt,
+    tilt: TileCamera,
     light: &render::ExtrusionLight,
     wall: [f64; 3],
 ) {
@@ -1408,6 +1408,140 @@ fn paint_building(
                     n = 0;
                 }
             });
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const SIZE: [usize; 2] = [37, 11];
+
+    fn pixel() -> impl Strategy<Value = Pixel> {
+        (any::<[u8; 3]>(), prop_oneof![Just(0), Just(255), any::<u8>()])
+            .prop_map(|(rgb, a)| [rgb[0].min(a), rgb[1].min(a), rgb[2].min(a), a])
+    }
+
+    fn corner() -> impl Strategy<Value = Point> {
+        // Steep and nearly level faces, also beyond the picture.
+        (-20f32..60., -10f32..20., prop_oneof![0f32..1., 0.5f32..0.50001]).prop_map(|(x, y, z)| [x, y, z])
+    }
+
+    proptest! {
+        #[test]
+        fn surfaces_blend_like_single_pixels(
+            pixels in prop::collection::vec((pixel(), pixel()), 0..40), even in any::<bool>(),
+        ) {
+            // Runs of opaque pixels have their own path.
+            let (mut output, surface): (Vec<_>, Vec<_>) =
+                pixels.into_iter().map(|(d, s)| ([d[0], d[1], d[2], if even { 255 } else { d[3] }], s)).unzip();
+            let mut expected = output.clone();
+            for (d, &s) in expected.iter_mut().zip(&surface).filter(|(_, s)| s[3] > 0) {
+                over(d, s);
+            }
+            blend_surface(&mut output, &surface);
+            prop_assert_eq!(output, expected);
+        }
+
+        #[test]
+        fn shaded_triangles_match_single_pixels(
+            faces in prop::collection::vec((prop::array::uniform3(corner()),
+                prop::array::uniform3(prop::array::uniform4(0f64..=255.)), any::<bool>()), 1..5),
+        ) {
+            let [w, h] = SIZE;
+            let (mut depth, mut surface) = (vec![f32::INFINITY; w * h], vec![[0; 4]; w * h]);
+            let (mut nearest, mut expected) = (depth.clone(), surface.clone());
+            for (p, colors, even) in faces {
+                let colors = if even { [colors[0]; 3] } else { colors };
+                shade(SIZE, &mut depth, &mut surface, p, colors);
+                let v = p.map(|p| p.map(f64::from));
+                let [[ax, ay], [bx, by]] = [1, 2].map(|k| [v[k][0] - v[0][0], v[k][1] - v[0][1]]);
+                let area = ax * by - ay * bx;
+                let plane = |c: [f64; 3]| {
+                    let (a, b) = (c[1] - c[0], c[2] - c[0]);
+                    [c[0], (a * by - b * ay) / area, (b * ax - a * bx) / area]
+                };
+                let z = plane(v.map(|v| v[2]));
+                let color: [_; 4] = std::array::from_fn(|k| plane(colors.map(|c| c[k])));
+                for_each_run(w, h, v.map(|[x, y, _]| [x, y]), |y, x0, x1| {
+                    let (dx, dy) = (x0 as f64 + 0.5 - v[0][0], y as f64 + 0.5 - v[0][1]);
+                    for x in x0..x1 {
+                        let (i, k) = (y * w + x, (x - x0) as f64);
+                        let at = (z[0] + z[1] * dx + z[2] * dy + z[1] * k) as f32;
+                        if at < nearest[i] {
+                            nearest[i] = at;
+                            expected[i] = color.map(|[c, x, y]| {
+                                if even {
+                                    (c + 0.5) as u8
+                                } else {
+                                    ((c + x * dx + y * dy) as f32 + 0.5 + x as f32 * k as f32) as u8
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+            prop_assert_eq!(depth, nearest);
+            prop_assert_eq!(surface, expected);
+        }
+
+        #[test]
+        fn globe_faces_match_single_pixels(
+            faces in prop::collection::vec((prop::array::uniform3(corner()), prop::array::uniform3(0.2f64..3.),
+                any::<[[u8; 6]; 3]>(), prop::array::uniform3(prop::array::uniform3(-1f64..1.)),
+                any::<[u8; 4]>(), any::<[bool; 3]>()), 1..4),
+        ) {
+            let [w, h] = SIZE;
+            let renderer = Renderer::new(r#"{"version":8,"sources":{},"layers":[]}"#, View::tile(0, 0, 0, 256)).unwrap();
+            let light = render::ExtrusionLight::new(None, &renderer.ctx_for(&renderer.transform));
+            let (mut depth, mut surface) = (vec![f32::INFINITY; w * h], vec![[0; 4]; w * h]);
+            let (mut nearest, mut expected) = (depth.clone(), surface.clone());
+            for (p, per_w, mut bytes, mut sun, color, [level, parallel, plain]) in faces {
+                // Walls have one normal, and a small face has one sun and one shade too.
+                for k in 1..3 {
+                    if level {
+                        bytes[k] = [&bytes[0][..3], &bytes[k][3..]].concat().try_into().unwrap();
+                    }
+                    if plain {
+                        bytes[k] = [&bytes[k][..4], &bytes[0][4..]].concat().try_into().unwrap();
+                    }
+                    if parallel {
+                        sun[k] = sun[0];
+                    }
+                }
+                let color = [color[0].min(color[3]), color[1].min(color[3]), color[2].min(color[3]), color[3]];
+                let vertices = bytes.map(|b| {
+                    let normal = u32::from_le_bytes([b[0], b[1], b[2], 0]);
+                    [0, 0, 0, u32::from_le_bytes(color), normal, u32::from_le_bytes([b[4], b[5], 0, 0])]
+                });
+                let weights = [0, 1, 2].map(|i| std::array::from_fn(|k| if i == k { per_w[i] } else { 0. }));
+                GlobeRaster { size: SIZE, depth: &mut depth, surface: &mut surface, pick_rows: 0, light }
+                    .paint(p, weights, vertices, sun, None);
+                let rgb = [0, 1, 2].map(|k| f32::from(color[k]) / f32::from(color[3].max(1)));
+                rasterize(SIZE, &mut nearest, p, |i, _, b| {
+                    let w: [f64; 3] = std::array::from_fn(|k| b[k] * per_w[k]);
+                    let w = w.map(|v| v / w.iter().sum::<f64>());
+                    let mix = |v: [f64; 3]| dot(w, v);
+                    let n: [f64; 3] =
+                        std::array::from_fn(|k| mix(bytes.map(|b| f64::from(b[k] as i8) / 127.)));
+                    let length = dot(n, n).sqrt().max(1e-12);
+                    let light = light.with_direction(std::array::from_fn(|k| mix(sun.map(|v| v[k]))));
+                    let [grad, ao] = [4, 5].map(|k| mix(bytes.map(|b| f64::from(b[k]) / 255.)));
+                    let [r, g, b] = light
+                        .surface(rgb, n.map(|v| v / length), ao, grad)
+                        .map(|v| (v * f32::from(color[3])).round() as u8);
+                    expected[i] = [r, g, b, color[3]];
+                });
+            }
+            // The planes and the barycentric weights round differently in the last bits.
+            for (i, (a, b)) in surface.iter().zip(&expected).enumerate() {
+                prop_assert!((0..4).all(|k| a[k].abs_diff(b[k]) <= 1), "{} {:?} {:?}", i, a, b);
+            }
+            for (a, b) in depth.iter().zip(&nearest) {
+                prop_assert!(a == b || (a - b).abs() < 1e-4, "{} {}", a, b);
+            }
         }
     }
 }

@@ -45,6 +45,7 @@ class _CoreView(NamedTuple):
     pixel_ratio: float
     margin: int
     tiled: bool
+    pitch: float
 
 
 class _CoreBox(NamedTuple):

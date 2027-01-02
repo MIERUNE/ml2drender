@@ -4,7 +4,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::render::atmosphere::Atmosphere;
 use crate::style::{Layer, Style};
 use ex::style::Transition;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Whether a paint property supports linear interpolation across timed transitions.
 pub fn is_transitionable(key: Paint) -> bool {
@@ -312,7 +312,7 @@ pub(crate) struct PaintTransitions {
     layers: HashSet<usize>,
     atmosphere: [Option<ActiveTransition>; AtmosphereKey::COUNT],
     // The atmosphere of a replaced style without a successor, until it has faded out.
-    departing: Option<Rc<Atmosphere>>,
+    departing: Option<Arc<Atmosphere>>,
     now_ms: f64,
     // Whether the last frame followed a clock. Otherwise a changed style or state has no
     // animated frame to continue from.
@@ -375,7 +375,7 @@ impl PaintTransitions {
         }
     }
 
-    pub(crate) fn departing_atmosphere(&self) -> Option<&Rc<Atmosphere>> {
+    pub(crate) fn departing_atmosphere(&self) -> Option<&Arc<Atmosphere>> {
         self.departing.as_ref()
     }
 
@@ -394,8 +394,8 @@ impl PaintTransitions {
     /// `prior` holds the overrides `old` was drawn with, if they differ from now on.
     pub(crate) fn replace_atmosphere(
         &mut self,
-        old: Option<&Rc<Atmosphere>>,
-        new: Option<&Rc<Atmosphere>>,
+        old: Option<&Arc<Atmosphere>>,
+        new: Option<&Arc<Atmosphere>>,
         base: Transition,
         prior: Option<&GlobalState>,
         unchanged: impl Fn(&PropertyValue, &PropertyValue) -> bool,
@@ -406,7 +406,7 @@ impl PaintTransitions {
         for key in AtmosphereKey::ALL {
             // GL JS replaces a missing sky by one with a blend of zero. The sun and the colors of a missing
             // sky are not visible, so they take their new values at once.
-            let value = |sky: Option<&Rc<Atmosphere>>| match (sky, key) {
+            let value = |sky: Option<&Arc<Atmosphere>>| match (sky, key) {
                 (Some(sky), _) => Some(sky.property(key)),
                 (None, AtmosphereKey::Blend) => Some(Value::Number(0.0).into()),
                 (None, _) => None,

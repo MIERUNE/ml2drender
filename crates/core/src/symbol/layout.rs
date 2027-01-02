@@ -565,10 +565,13 @@ impl<'a> BucketBuilder<'a> {
         }
         let keep_text = builder.keeps_text();
         bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, keep_text)).collect();
+        // `collect` reuses the allocation of the larger input rows.
+        bucket.features.shrink_to_fit();
         bucket.instances.shrink_to_fit();
         bucket.text.shrink_to_fit();
         bucket.icon.shrink_to_fit();
         bucket.line_vertices.shrink_to_fit();
+        bucket.quads.shrink_to_fit();
         bucket.sdf_icons = sdf_icons.unwrap_or(false);
         bucket
     }
@@ -590,10 +593,9 @@ impl Builder<'_> {
         let names = self.ctx.images.names();
         let lookup = |name: &str| names.contains(name);
         let mut icon_scan = if matches!(icons, IconInput::Dynamic(_)) && res.sort_by_key {
-            let plan = self
-                .layer
-                .icon_sort_plan
-                .get_or_init(|| Rc::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey])));
+            let plan = self.layer.icon_sort_plan.get_or_init(|| {
+                std::sync::Arc::new(self.layer.property_plan([Layout::IconImage, Layout::SymbolSortKey]))
+            });
             let env = self.ctx.eval_environment(tile.overscaled_z as f64).with_image_lookup(&lookup);
             let scan = plan.scan(&env);
             Some(scan)
