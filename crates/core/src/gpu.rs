@@ -138,10 +138,17 @@ pub(crate) struct Meshes {
     bent: Option<Arc<bent::Bent>>,
     /// And its picture.
     picture: Option<(Arc<bent::Bent>, Rc<Warp>)>,
-    /// Whether the CPU drapes a picture of the flat map that is already tilted.
+    /// Whether the CPU drapes a picture of a flat map or a globe that is already tilted.
     pub(crate) drapes: bool,
     /// That picture, if the view has one.
     pub(crate) draped: Option<terrain::Draped>,
+    /// By how many output pixels that of a globe or of an explicit CRS is larger than the view on the left, at the top,
+    /// on the right and at the bottom.
+    pub(crate) larger: [f64; 4],
+    /// How far the ground that a camera shows goes beyond the view.
+    extent: std::cell::RefCell<Option<terrain::Extent>>,
+    /// The view itself, if that is smaller than the picture of an explicit CRS.
+    pub(crate) projected_view: Option<Rc<Warp>>,
     /// Where labels and circles stand on the ground that the CPU draws, as long as it does.
     pub(crate) software_lift: Option<Rc<Warp>>,
     /// And where the labels are then.
@@ -827,7 +834,8 @@ impl Renderer {
         }
         if let Some(ActiveProjection::Projected(view, warp)) = self.projection.active() {
             let supported = !view.tiled && view.margin == 0;
-            if supported && !warp.has_crs_pitch(pitch) {
+            let larger = self.has_old_picture();
+            if supported && (larger || !warp.has_crs_pitch(pitch)) {
                 self.set_projected_view(&view.clone()).expect("previously validated projected view");
             }
             return (pitch == 0. || supported)
@@ -840,7 +848,8 @@ impl Renderer {
                 Some(ActiveProjection::Globe { view, warp }) => (*view, warp.globeness() == 0.),
                 _ => (self.view, false),
             };
-            if self.tilts_flat_map(&view) != tilted {
+            let larger = self.has_old_picture();
+            if self.tilts_flat_map(&view) != tilted || larger {
                 self.refresh_style_projection();
             }
         }

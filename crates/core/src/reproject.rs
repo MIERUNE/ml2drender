@@ -275,6 +275,12 @@ impl Warp {
         self.perspective.map(|p| p.pitch) == Self::crs_pitch(pitch)
     }
 
+    /// Whether this shows more than the view.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn is_larger(&self) -> bool {
+        self.view_height.is_some()
+    }
+
     fn crs_pitch(pitch: f64) -> Option<[f64; 2]> {
         (pitch != 0.).then(|| pitch.to_radians().sin_cos().into())
     }
@@ -648,7 +654,7 @@ impl Warp {
         let zoom = view.zoom.max(tile::MIN_ZOOM);
         let (proj, radius_px, dist_px, planet_scale) = Self::globe_projection(view, globeness, pitch);
         let (hw, hh) = (view.width as f64 / 2.0, view.height as f64 / 2.0);
-        let mut bbox = [-hw, -hh, hw, hh];
+        let bbox = [-hw, -hh, hw, hh];
         let crs_key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
@@ -666,17 +672,6 @@ impl Warp {
             (view.width as f64 * view.pixel_ratio).round().max(1.0) as usize,
             (view.height as f64 * view.pixel_ratio).round().max(1.0) as usize,
         ];
-        let mut out = out;
-        if more != [0.; 4] {
-            let [l, t, r, b] = more;
-            out = [out[0] + (l + r) as usize, out[1] + (t + b) as usize];
-            // The output turns around its middle, which is no longer the center of the view.
-            let (sin, cos) = (-view.bearing.to_radians()).sin_cos();
-            let [x, y] = [(r - l) / 2. / view.pixel_ratio, (b - t) / 2. / view.pixel_ratio];
-            let middle = [x * cos + y * sin, x * sin - y * cos];
-            let half = out.map(|n| n as f64 / 2. / view.pixel_ratio);
-            bbox = [middle[0] - half[0], middle[1] - half[1], middle[0] + half[0], middle[1] + half[1]];
-        }
         let margin = (view.margin as f64 * view.pixel_ratio).round() as usize;
         let (mut warp, mercator) = Self::build(
             Rc::new(proj),
@@ -691,14 +686,25 @@ impl Warp {
             globeness,
             0.,
             roll,
+            more,
         );
-        #[cfg(feature = "gpu-prototype")]
-        if more != [0.; 4] {
-            warp.view_height = Some((view.height as f64 * view.pixel_ratio).round());
-        }
         warp.planet_scale = planet_scale;
         warp.find_poles(view);
         (warp, mercator)
+    }
+
+    /// The bounds and the size in pixels of an output with so many more pixels on the left, at the top, on the right and
+    /// at the bottom.
+    fn enlarged(b: [f64; 4], bearing: f64, out: [usize; 2], [l, t, r, d]: [f64; 4]) -> ([f64; 4], [usize; 2]) {
+        let unit = [0, 1].map(|i| (b[i + 2] - b[i]) / out[i] as f64);
+        // The output turns around its middle, which is no longer the center of the view.
+        let (sin, cos) = (-bearing.to_radians()).sin_cos();
+        let [x, y] = [(r - l) / 2., (d - t) / 2.];
+        let move_by = [x * cos + y * sin, x * sin - y * cos];
+        let out = [out[0] + (l + r) as usize, out[1] + (t + d) as usize];
+        let middle = [0, 1].map(|i| (b[i] + b[i + 2]) / 2. + move_by[i] * unit[i]);
+        let half = [0, 1].map(|i| out[i] as f64 / 2. * unit[i]);
+        ([middle[0] - half[0], middle[1] - half[1], middle[0] + half[0], middle[1] + half[1]], out)
     }
 
     fn find_poles(&mut self, view: &View) {
@@ -751,14 +757,16 @@ impl Warp {
     /// units per pixel, covering the whole output. No Mercator view when nothing
     /// of `view` is in the projection's domain (the output is then transparent).
     pub fn new(view: &ProjectedView) -> Result<(Warp, Option<View>), Error> {
-        Self::for_camera(view, None, 0.)
+        Self::for_camera(view, None, 0., [0.; 4])
     }
 
     // The caller compares the full PROJJSON before sharing CRS-dependent data.
+    /// `more` is how many more output pixels there are on the left, at the top, on the right and at the bottom.
     pub(crate) fn for_camera(
         view: &ProjectedView,
         previous: Option<&Warp>,
         pitch: f64,
+        more: [f64; 4],
     ) -> Result<(Warp, Option<View>), Error> {
         let proj = match previous {
             Some(warp) => Rc::clone(&warp.proj),
@@ -785,8 +793,21 @@ impl Warp {
             view.projjson.hash(&mut h);
             h.finish()
         };
-        let (mut warp, camera) =
-            Self::build(proj, crs_key, b, view.bearing, out, margin, view.pixel_ratio, None, false, 0.0, pitch, 0.);
+        let (mut warp, camera) = Self::build(
+            proj,
+            crs_key,
+            b,
+            view.bearing,
+            out,
+            margin,
+            view.pixel_ratio,
+            None,
+            false,
+            0.0,
+            pitch,
+            0.,
+            more,
+        );
         if let Some(previous) = previous {
             warp.rows = Rc::clone(&previous.rows);
             warp.grids = Rc::clone(&previous.grids);
@@ -818,9 +839,16 @@ impl Warp {
         globeness: f64,
         pitch: f64,
         roll: f64,
+        more: [f64; 4],
     ) -> (Warp, Option<View>) {
-        let mut warp =
-            Self::frame(proj, crs_key, [x0, y0, x1, y1], bearing, out, margin, pixel_ratio, globe, globeness);
+        let larger = more != [0.; 4];
+        let (bounds, size) =
+            if larger { Self::enlarged([x0, y0, x1, y1], bearing, out, more) } else { ([x0, y0, x1, y1], out) };
+        let mut warp = Self::frame(proj, crs_key, bounds, bearing, size, margin, pixel_ratio, globe, globeness);
+        #[cfg(feature = "gpu-prototype")]
+        if larger {
+            warp.view_height = Some(out[1] as f64);
+        }
         warp.roll = roll;
         warp.flat = fixed_zoom.and_then(|zoom| Flat::new(&warp, zoom, bearing));
         // The Mercator camera's rotation (`Transform::new`), and the Mercator view below has it too.
@@ -831,7 +859,11 @@ impl Warp {
             warp.caps = [1.0, -1.0].map(|side| warp.proj.reaches_pole(side));
         }
         // The inverse mesh and source cover must see the tilted footprint too.
-        warp.perspective = Self::crs_pitch(pitch).map(|p| crate::query::Plane::new(warp.full_size, p, 0.));
+        warp.perspective = Self::crs_pitch(pitch).map(|p| {
+            let plane = crate::query::Plane::new([0, 1].map(|i| out[i] + 2 * margin), p, 0.);
+            let [x, y] = plane.center;
+            crate::query::Plane { center: [x + more[0], y + more[1]], ..plane }
+        });
         let Some([reference_lng, _]) = warp.reference_point(rows) else {
             return (warp, None);
         };
