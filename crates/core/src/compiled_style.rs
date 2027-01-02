@@ -124,10 +124,10 @@ impl CompiledStyle {
         // Otherwise release the source JSON before allocating the layer plans.
         #[cfg(feature = "font-faces")]
         let mut style = parse(json, source_filters)?;
-        #[cfg(feature = "font-faces")]
-        let script_check = style.script_check();
-        #[cfg(not(feature = "font-faces"))]
-        let script_check = &symbol::is_supported_script;
+        let script_check = cfg_select! {
+            feature = "font-faces" => style.script_check(),
+            _ => &symbol::is_supported_script,
+        };
         for (id, mut src) in sources_json {
             // Full styles are lenient. Keep valid entries of a mixed promoteId
             // map here, while standalone source edits reject invalid entries.

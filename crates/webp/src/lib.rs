@@ -160,26 +160,19 @@ fn diff_mask_64_scalar(block: &[Pixel; 64], before: &[Pixel; 64]) -> u64 {
 /// Compare original pixels since the subtract-green transform is reversible.
 #[inline]
 fn runs(pixels: &[Pixel], mut emit: impl FnMut(Pixel, usize)) {
-    #[cfg(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    ))]
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-        runs_with(pixels, |block, before| diff_mask_64_simd(simd, block, before), &mut emit);
-    });
-    #[cfg(not(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    )))]
-    runs_with(pixels, diff_mask_64_scalar, &mut emit);
+    cfg_select! {
+        all(
+            feature = "simd",
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            runs_with(pixels, |block, before| diff_mask_64_simd(simd, block, before), &mut emit);
+        }),
+        _ => runs_with(pixels, diff_mask_64_scalar, &mut emit),
+    }
 }
 
 #[inline(always)]

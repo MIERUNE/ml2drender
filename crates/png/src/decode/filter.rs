@@ -20,33 +20,22 @@ fn load<const N: usize>(p: &[u8; N]) -> u32 {
 
 #[inline(always)]
 pub(super) fn is_zero(bytes: &[u8]) -> bool {
-    #[cfg(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    ))]
-    {
-        #[cfg(target_arch = "aarch64")]
-        return simd::is_zero(fearless_simd::Level::baseline().as_neon().unwrap(), bytes);
-        #[cfg(target_arch = "wasm32")]
-        return simd::is_zero(fearless_simd::WasmSimd128::assume_supported(), bytes);
-        #[cfg(target_arch = "x86_64")]
-        return fearless_simd::dispatch!(fearless_simd::Level::new(), simd => simd::is_zero(simd, bytes));
-    }
-    #[cfg(not(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    )))]
-    {
-        let (words, tail) = bytes.as_chunks::<8>();
-        words.iter().fold(0, |v, b| v | u64::from_le_bytes(*b)) == 0 && tail.iter().all(|&b| b == 0)
+    cfg_select! {
+        all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon") => {
+            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+            simd::is_zero(simd, bytes)
+        }
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128") => {
+            let simd = fearless_simd::WasmSimd128::assume_supported();
+            simd::is_zero(simd, bytes)
+        }
+        all(feature = "simd", target_arch = "x86_64") => fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+            simd::is_zero(simd, bytes)
+        }),
+        _ => {
+            let (words, tail) = bytes.as_chunks::<8>();
+            words.iter().fold(0, |v, b| v | u64::from_le_bytes(*b)) == 0 && tail.iter().all(|&b| b == 0)
+        }
     }
 }
 
@@ -117,14 +106,19 @@ pub(super) fn row<const N: usize>(filter: u8, src: &[u8], above: &[u8], out: &mu
         )
     ))]
     if matches!(filter, 1 | 2 | 4) || (N == 3 && filter == 0) {
-        #[cfg(target_arch = "aarch64")]
-        simd::row::<_, N>(fearless_simd::Level::baseline().as_neon().unwrap(), filter, src, above, out);
-        #[cfg(target_arch = "wasm32")]
-        simd::row::<_, N>(fearless_simd::WasmSimd128::assume_supported(), filter, src, above, out);
-        #[cfg(target_arch = "x86_64")]
-        fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
-            simd::row::<_, N>(simd, filter, src, above, out)
-        });
+        cfg_select! {
+            target_arch = "aarch64" => {
+                let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+                simd::row::<_, N>(simd, filter, src, above, out)
+            }
+            target_arch = "wasm32" => {
+                let simd = fearless_simd::WasmSimd128::assume_supported();
+                simd::row::<_, N>(simd, filter, src, above, out)
+            }
+            target_arch = "x86_64" => fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+                simd::row::<_, N>(simd, filter, src, above, out)
+            }),
+        }
         return Some(());
     }
     let pixels = src.as_chunks::<N>().0;
@@ -267,10 +261,10 @@ mod simd {
             for c in chunks {
                 acc |= u8x16::from_slice(simd, c);
             }
-            #[cfg(target_arch = "wasm32")]
-            let nonzero = core::arch::wasm32::v128_any_true(acc.into());
-            #[cfg(not(target_arch = "wasm32"))]
-            let nonzero = acc.reduce_max() != 0;
+            let nonzero = cfg_select! {
+                target_arch = "wasm32" => core::arch::wasm32::v128_any_true(acc.into()),
+                _ => acc.reduce_max() != 0,
+            };
             if nonzero {
                 return false;
             }

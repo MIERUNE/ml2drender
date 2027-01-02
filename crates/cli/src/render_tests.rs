@@ -688,13 +688,9 @@ fn projected_one(
 }
 
 fn compile_style(style: &Value) -> Result<ml2drender::CompiledStyle, String> {
-    #[cfg(feature = "font-faces")]
-    {
-        local::compile(style)
-    }
-    #[cfg(not(feature = "font-faces"))]
-    {
-        ml2drender::CompiledStyle::compile(&style.to_string()).map_err(|e| e.to_string())
+    cfg_select! {
+        feature = "font-faces" => local::compile(style),
+        _ => ml2drender::CompiledStyle::compile(&style.to_string()).map_err(|e| e.to_string()),
     }
 }
 

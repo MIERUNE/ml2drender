@@ -19,10 +19,10 @@ use hillshade::HillshadeParams;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 // GPU frames can share the immutable, backfilled elevations across threads.
-#[cfg(not(feature = "gpu-prototype"))]
-use std::rc::Rc as DemRef;
-#[cfg(feature = "gpu-prototype")]
-use std::sync::Arc as DemRef;
+cfg_select! {
+    feature = "gpu-prototype" => { use std::sync::Arc as DemRef; }
+    _ => { use std::rc::Rc as DemRef; }
+}
 
 /// Skip disabled hillshading before resolving tiles. Color stops require the
 /// source encoding, which becomes available with the first tile.

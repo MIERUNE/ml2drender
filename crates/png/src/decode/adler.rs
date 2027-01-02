@@ -29,27 +29,34 @@ impl Adler {
 
 // The sum of all bytes, and the same with each byte weighted by its distance
 // from the end.
-#[cfg(all(
-    feature = "simd",
-    any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
-        target_arch = "x86_64"
-    )
-))]
 #[inline]
 fn sums(blocks: &[[u8; 16]]) -> (u32, u32) {
-    #[cfg(target_arch = "aarch64")]
-    {
-        sums_with(fearless_simd::Level::baseline().as_neon().unwrap(), blocks)
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        sums_with(fearless_simd::WasmSimd128::assume_supported(), blocks)
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        fearless_simd::dispatch!(fearless_simd::Level::new(), simd => sums_with(simd, blocks))
+    cfg_select! {
+        all(feature = "simd", target_arch = "aarch64", target_endian = "little", target_feature = "neon") => {
+            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
+            sums_with(simd, blocks)
+        }
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128") => {
+            let simd = fearless_simd::WasmSimd128::assume_supported();
+            sums_with(simd, blocks)
+        }
+        all(feature = "simd", target_arch = "x86_64") => fearless_simd::dispatch!(fearless_simd::Level::new(), simd => {
+            sums_with(simd, blocks)
+        }),
+        _ => {
+            let mut columns = [0u32; 16];
+            let mut prefix = 0;
+            let mut total = 0;
+            for block in blocks {
+                prefix += total;
+                total += block.iter().map(|&b| b as u32).sum::<u32>();
+                for i in 0..16 {
+                    columns[i] += block[i] as u32;
+                }
+            }
+            let weighted = (0..16).map(|i| columns[i] * (16 - i as u32)).sum::<u32>();
+            (total, prefix * 16 + weighted)
+        }
     }
 }
 
@@ -99,30 +106,6 @@ fn sums_with<S: fearless_simd::Simd>(simd: S, blocks: &[[u8; 16]]) -> (u32, u32)
         b += a;
     }
     (a, b)
-}
-
-#[cfg(not(all(
-    feature = "simd",
-    any(
-        all(target_arch = "wasm32", target_feature = "simd128"),
-        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
-        target_arch = "x86_64"
-    )
-)))]
-#[inline]
-fn sums(blocks: &[[u8; 16]]) -> (u32, u32) {
-    let mut columns = [0u32; 16];
-    let mut prefix = 0;
-    let mut total = 0;
-    for block in blocks {
-        prefix += total;
-        total += block.iter().map(|&b| b as u32).sum::<u32>();
-        for i in 0..16 {
-            columns[i] += block[i] as u32;
-        }
-    }
-    let weighted = (0..16).map(|i| columns[i] * (16 - i as u32)).sum::<u32>();
-    (total, prefix * 16 + weighted)
 }
 
 #[cfg(test)]
