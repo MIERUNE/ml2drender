@@ -350,12 +350,12 @@ impl Shapes for BatchFill<'_> {
     }
 
     fn mesh_size(&self) -> [usize; 2] {
-        let points = self.0.rows().flat_map(|row| &row.paths).map(Vec::len).sum();
+        let points = self.0.rows().flat_map(|row| row.paths()).map(<[_]>::len).sum();
         [points, points * 3]
     }
 
     fn feature(&self, slot: usize) -> &BucketFeature {
-        &self.0.row(slot).feature
+        self.0.row(slot).feature()
     }
 
     fn log(&self) -> &ChangeLog<usize> {
@@ -373,7 +373,7 @@ impl Shapes for BatchFill<'_> {
         for paths in row.areas() {
             points.clear();
             rings.clear();
-            for ring in paths.iter().filter(|ring| !ring.is_empty()) {
+            for ring in paths.filter(|ring| !ring.is_empty()) {
                 let start = points.len();
                 points.extend(ring);
                 // The outline follows the points, so that the last one has to be the first one.

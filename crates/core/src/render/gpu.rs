@@ -1234,7 +1234,7 @@ pub(crate) fn batch_shapes<'h, S: Shapes>(
     let mut painters = painters(layer, ctx, &envs, shared);
     let grid = Grid { cells: 1, ..Grid::default() };
     let mut scratch = S::Scratch::default();
-    let [sx, sy, x, y] = place.to_screen;
+    let [sx, sy, x, y] = place.screen.to_screen;
     let prepare = |(i, shapes): (usize, S)| {
         let tile = crate::gpu::batch::chunk_tile(i);
         let known = Known::new(&shapes, held(tile).filter(|h| h.layout.editable()), grid, &painters);
@@ -1249,7 +1249,7 @@ pub(crate) fn batch_shapes<'h, S: Shapes>(
             tile,
             clip,
             owned: false,
-            turn: place.turn,
+            turn: place.screen.turn,
             to_screen: [sx * place.unit, sy * place.unit, x, y],
             anchor: Some(place.anchor),
             projected: false,

@@ -2,13 +2,14 @@
 
 use super::{Bounds, FeatureIndex};
 use crate::{
-    Renderer, View,
+    Renderer, ScreenCamera, ScreenProjection, View,
     projection::test_crs,
     proptests::cases,
     reproject::{ProjectedView, TileMatrixSet},
 };
 use proptest::prelude::*;
 use serde_json::{Value as J, json};
+use std::ops::RangeInclusive;
 
 const SIZE: u32 = 256;
 
@@ -47,7 +48,7 @@ pub(crate) fn spaces() -> impl Strategy<Value = Space> {
     prop::sample::select(vec![Mercator, Globe, Identity, Geographic, EqualEarth])
 }
 
-fn draw(geometries: &[J], space: Space, view: View, layers: J) -> (Vec<u8>, FeatureIndex) {
+fn draw(geometries: &[J], space: Space, view: View, tilt: [f64; 2], layers: J) -> (Vec<u8>, FeatureIndex) {
     let features: Vec<J> = geometries
         .iter()
         .enumerate()
@@ -63,6 +64,7 @@ fn draw(geometries: &[J], space: Space, view: View, layers: J) -> (Vec<u8>, Feat
         "layers": layers
     });
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    assert!(r.set_pitch(tilt[0]) && r.set_roll(tilt[1]));
     r.enable_feature_queries();
     let crs = match space {
         Space::Geographic => Some((test_crs::geographic(), 180.0)),
@@ -82,13 +84,23 @@ pub(crate) fn views() -> impl Strategy<Value = View> {
     // A host that pans on and on passes longitudes of other worlds.
     let world = prop_oneof![6 => Just(0.0), 1 => Just(-360.0), 1 => Just(360.0)];
     let center = (-180.0f64..180.0, world).prop_map(|(lng, world)| lng + world);
-    (center, -60.0f64..60.0, 0.0f64..5.0, -180.0f64..180.0).prop_map(|(lng, lat, zoom, bearing)| View {
+    // From 11 to 12, a globe turns into a flat map.
+    let zoom = prop_oneof![9 => 0.0f64..5.0, 1 => 11.0f64..12.0];
+    (center, -60.0f64..60.0, zoom, -180.0f64..180.0).prop_map(|(lng, lat, zoom, bearing)| View {
         center: [lng, lat],
         zoom,
         bearing,
         tiled: false,
         ..View::tile(0, 0, 0, SIZE)
     })
+}
+
+/// A pitch and a roll. Steep ones show the horizon.
+fn tilts() -> impl Strategy<Value = [f64; 2]> {
+    let pitch =
+        prop_oneof![2 => Just(0.0), 2 => 0.0f64..60.0, 2 => 60.0f64..crate::MAX_PITCH, 1 => Just(crate::MAX_PITCH)];
+    let roll = prop_oneof![2 => Just(0.0), 1 => -180.0f64..180.0];
+    (pitch, roll).prop_map(Into::into)
 }
 
 fn query(index: &FeatureIndex, bounds: Bounds) -> String {
@@ -103,9 +115,10 @@ proptest! {
         geometries in prop::collection::vec(geometry(), 1..12),
         space in spaces(),
         view in views(),
+        tilt in tilts(),
         boxes in prop::collection::vec((-20.0f64..276.0, -20.0f64..276.0, 0.0f64..90.0, 0.0f64..90.0), 1..12),
     ) {
-        let (_, mut index) = draw(&geometries, space, view, json!([
+        let (_, mut index) = draw(&geometries, space, view, tilt, json!([
             {"id": "fill", "type": "fill", "source": "s"},
             {"id": "line", "type": "line", "source": "s", "paint": {"line-width": 9, "line-offset": 5}},
             {"id": "circle", "type": "circle", "source": "s", "paint": {"circle-radius": 40}}
@@ -124,17 +137,22 @@ proptest! {
     }
 
     #[test]
-    fn point_hits_match_the_drawn_pixels(
+    fn hits_match_the_drawn_pixels(
         geometries in prop::collection::vec(geometry(), 1..5),
         space in spaces(),
         view in views(),
+        tilt in tilts(),
         kind in prop::sample::select(vec!["fill", "line", "circle"]),
         translate in prop_oneof![Just([0, 0]), [-30i32..=30, -30i32..=30]],
         offset in prop_oneof![Just(0), -20i32..=20],
-        points in prop::collection::vec((1usize..255, 1usize..255), 1024),
+        // The first pixel, and how many more are to its right and below.
+        boxes in prop::collection::vec(
+            (1usize..255, 1usize..255, prop_oneof![Just([0, 0]), [0usize..16, 0usize..16]]), 1024
+        ),
     ) {
-        // Strokes that reach over the curved edge of the map are not always hit there, nor are shifted ones near the
-        // edge of a globe.
+        let tilt = if matches!(space, Space::Mercator | Space::Globe) { tilt } else { [0.0; 2] };
+        // Strokes that reach over the curved edge of the map are not always hit there. On a globe, nor are shifted ones
+        // whose middle is beyond the edge.
         prop_assume!(kind != "line" || space != Space::EqualEarth);
         let (translate, offset) = if space == Space::Globe { ([0, 0], 0) } else { (translate, offset) };
         let mut geometries = geometries;
@@ -169,25 +187,76 @@ proptest! {
         let filter = if kind == "fill" { json!(["==", ["geometry-type"], "Polygon"]) } else { json!(true) };
         // Line hits ignore cap and join styles. Round ones draw the same area.
         let layout = if kind == "line" { json!({"line-cap": "round", "line-join": "round"}) } else { json!({}) };
-        let (pixels, index) = draw(&geometries, space, view, json!([{
+        let (pixels, index) = draw(&geometries, space, view, tilt, json!([{
             "id": "l", "type": kind, "source": "s", "filter": filter, "layout": layout, "paint": paint
         }]));
         let alpha = |x: usize, y: usize| pixels[(y * SIZE as usize + x) * 4 + 3];
         // Long lines bend in degrees, and hits follow the bend a little less closely than strokes.
         let reach = if kind == "line" && space == Space::Geographic { 2 } else { 1 };
-        for (x, y) in points {
+        // At the edge of a globe, a pixel covers so much ground that a thin stroke can miss it.
+        let camera = ScreenCamera { view, projection: ScreenProjection::Globe(1.0), pitch: tilt[0], roll: tilt[1] };
+        let at_edge = |[x, y]: [f64; 2]| {
+            let around = [[0., 1.], [1., 0.], [0.7, 0.7], [0.7, -0.7]].map(|d| d.map(|v: f64| v * 10.));
+            let on = |u: f64, v: f64| camera.unproject([x + u, y + v]).is_some();
+            space == Space::Globe && !around.into_iter().all(|[u, v]| on(u, v) && on(-u, -v))
+        };
+        // Far away on a tilted map, a stroke can be so flat that it passes between the middles of the pixels.
+        let projection = if space == Space::Globe { ScreenProjection::Globe(1.0) } else { ScreenProjection::Mercator };
+        let camera = ScreenCamera { projection, ..camera };
+        let on_map = |x: f64, y: f64| {
+            let [lng, lat] = camera.unproject([x, y])?;
+            Some([crate::tile::mercator_x(lng), crate::tile::mercator_y(lat)])
+        };
+        let flat = |[x, y]: [f64; 2]| {
+            let width = 12. / (512. * view.zoom.exp2());
+            tilt[0] > 0. && [[0.5, 0.], [0., 0.5]].into_iter().any(|[u, v]| {
+                match (on_map(x - u, y - v), on_map(x + u, y + v)) {
+                    (Some(a), Some(b)) => ((a[0] - b[0]) - (a[0] - b[0]).round()).hypot(a[1] - b[1]) > width,
+                    _ => true,
+                }
+            })
+        };
+        for (x, y, [w, h]) in boxes {
+            let [right, bottom] = [x + w, y + h].map(|v| v.min(254));
+            let all = |xs: RangeInclusive<usize>, ys: RangeInclusive<usize>, value: u8| {
+                ys.into_iter().all(|y| xs.clone().all(|x| alpha(x, y) == value))
+            };
             // Only pixels whose neighbors agree are clearly inside or outside.
-            let near = |v: usize| v.saturating_sub(reach)..=(v + reach).min(SIZE as usize - 1);
-            let around: Vec<u8> = near(y).flat_map(|y| near(x).map(move |x| (x, y))).map(|(x, y)| alpha(x, y)).collect();
-            let [px, py] = [x as f64 + 0.5, y as f64 + 0.5];
-            let hit = query(&index, [px, py, px, py]) != "[]";
-            if around.iter().all(|&a| a == 255) {
-                prop_assert!(hit, "no hit on a drawn {} at {},{}", kind, x, y);
-            } else if around.iter().all(|&a| a == 0) && !(space == Space::Globe && kind == "line") {
-                // A globe narrows the drawn line toward its edge, but not the hit area.
-                prop_assert!(!hit, "a hit on nothing for {} at {},{}", kind, x, y);
+            let near = |from: usize, to: usize| from.saturating_sub(reach)..=(to + reach).min(SIZE as usize - 1);
+            let bounds = [x, y, right, bottom].map(|v| v as f64 + 0.5);
+            let hit = query(&index, bounds) != "[]";
+            let [l, t, r, b] = bounds;
+            if (y..=bottom).any(|y| (x..=right).any(|x| all(near(x, x), near(y, y), 255))) {
+                prop_assert!(hit, "no hit on a drawn {} in {:?}", kind, bounds);
+            } else if all(near(x, right), near(y, bottom), 0)
+                // Boxes also find the thin parts of areas that show between the middles of the pixels.
+                && !(kind == "fill" && [w, h] != [0, 0])
+                && !(kind == "line"
+                    && [[l, t], [r, t], [l, b], [r, b]].into_iter().any(|p| at_edge(p) || [w, h] != [0, 0] && flat(p)))
+            {
+                prop_assert!(!hit, "a hit on nothing for {} in {:?}", kind, bounds);
             }
         }
+    }
+}
+
+#[test]
+fn strokes_close_to_a_steep_camera_are_hit_at_their_edge() {
+    let line = json!({"type": "LineString", "coordinates": [[-115.675, 45.522], [-179.057, 25.396]]});
+    let (center, zoom, bearing) = ([121.3765, 52.3155], 0.94509, -90.1388);
+    let view = View { center, zoom, bearing, tiled: false, ..View::tile(0, 0, 0, SIZE) };
+    let layers = json!([{"id": "l", "type": "line", "source": "s", "paint": {
+        "line-width": 12, "line-offset": 17, "line-translate": [0, -13]
+    }}]);
+    let (pixels, index) = draw(&[line], Space::Mercator, view, [84.2431, -50.6927], layers);
+    for y in 150..210 {
+        let (mut drawn, mut hit) = (0.0, 0.0);
+        for x in 0..60 {
+            let at = [x as f64 + 0.5, y as f64 + 0.5];
+            drawn += f64::from(pixels[(y * SIZE as usize + x) * 4 + 3]) / 255.0;
+            hit += f64::from(u8::from(query(&index, [at[0], at[1], at[0], at[1]]) != "[]"));
+        }
+        assert!(drawn > 1.0 && (drawn - hit).abs() <= 1.5, "row {y}: {drawn} drawn, {hit} hit");
     }
 }
 
@@ -248,7 +317,7 @@ fn globe_line_hits_cross_the_antimeridian_with_the_stroke() {
     let layers = json!([{
         "id": "l", "type": "line", "source": "s", "layout": {"line-cap": "round"}, "paint": {"line-width": 12}
     }]);
-    let (pixels, index) = draw(&[line], Space::Globe, view, layers);
+    let (pixels, index) = draw(&[line], Space::Globe, view, [0.0; 2], layers);
     let mut west = 0;
     for x in 110..150 {
         let hit = query(&index, [x as f64 + 0.5, 128.5, x as f64 + 0.5, 128.5]) != "[]";
@@ -262,4 +331,24 @@ fn globe_line_hits_cross_the_antimeridian_with_the_stroke() {
         }
     }
     assert!(west > 0);
+}
+
+#[test]
+fn globe_line_hits_are_as_wide_as_the_stroke() {
+    // Wide close to a tilted camera, and narrow towards the edge of the globe.
+    let meridian = json!({"type": "LineString", "coordinates": [[0.0, -40.0], [0.0, 80.0]]});
+    let layers = json!([{"id": "l", "type": "line", "source": "s", "paint": {"line-width": 12}}]);
+    for (center, zoom, pitch, rows) in [([0.0, 0.0], 3.0, 80.0, [140, 250]), ([-70.0, 0.0], 0.0, 0.0, [125, 130])] {
+        let view = View { center, zoom, tiled: false, ..View::tile(0, 0, 0, SIZE) };
+        let (pixels, index) = draw(std::slice::from_ref(&meridian), Space::Globe, view, [pitch, 0.0], layers.clone());
+        for y in rows {
+            let row = (0..SIZE as usize).map(|x| {
+                let [px, py] = [x as f64 + 0.5, y as f64 + 0.5];
+                (pixels[(y * SIZE as usize + x) * 4 + 3], query(&index, [px, py, px, py]) != "[]")
+            });
+            let (drawn, hit) =
+                row.fold((0.0, 0.0), |(d, h), (a, hit)| (d + f64::from(a) / 255.0, h + f64::from(u8::from(hit))));
+            assert!(drawn > 1.0 && (drawn - hit).abs() <= 1.5, "pitch {pitch}, row {y}: {drawn} drawn, {hit} hit");
+        }
+    }
 }
