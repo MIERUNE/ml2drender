@@ -119,10 +119,11 @@ fn open(features: &[J], view: View) -> Renderer {
 }
 
 /// The pixels, and everything a query of the whole output finds.
-fn draw(r: &mut Renderer) -> (Vec<u8>, String) {
+fn draw(r: &mut Renderer) -> (Vec<u8>, Vec<J>) {
     assert!(r.needs().is_empty());
     let pixels = r.render().unwrap();
-    (pixels, r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,64,64]}"#).unwrap())
+    let hits = r.take_feature_index().unwrap().query_json(r#"{"bounds":[0,0,64,64]}"#).unwrap();
+    (pixels, crate::query::hits_without_index(&hits))
 }
 
 /// What `update_geojson` documents: remove first, then replace in place or append.
@@ -181,7 +182,12 @@ proptest! {
     fn edits_of_large_tiles_match_a_new_source(
         first in view(),
         steps in prop::collection::vec(
-            (prop::collection::vec(parcel(), 1..4), prop::option::weighted(0.3, view()), any::<bool>()),
+            (
+                prop::collection::vec(parcel(), 1..4),
+                prop::collection::vec((0..300).prop_map(J::from), 0..3),
+                prop::option::weighted(0.3, view()),
+                any::<bool>(),
+            ),
             3..8,
         ),
     ) {
@@ -200,18 +206,18 @@ proptest! {
         edited.update_geojson("s", &model[..1], &[]).unwrap();
         draw(&mut edited);
         let last = steps.len() - 1;
-        for (i, (mut upsert, next_view, check)) in steps.into_iter().enumerate() {
+        for (i, (mut upsert, remove, next_view, check)) in steps.into_iter().enumerate() {
             let mut seen = std::collections::BTreeSet::new();
             upsert.retain(|f| seen.insert(key(&f["id"])));
-            edited.update_geojson("s", &upsert, &[]).unwrap();
-            apply(&mut model, &upsert, &[]);
+            edited.update_geojson("s", &upsert, &remove).unwrap();
+            apply(&mut model, &upsert, &remove);
             if let Some(next) = next_view {
                 view = wide(next);
                 edited.set_view(view);
             }
             if check || i == last {
                 let (actual, expected) = (draw(&mut edited), draw(&mut open(&model, view)));
-                prop_assert!(actual.0 == expected.0, "pixels differ from a new source: {}", json!(upsert));
+                prop_assert!(actual.0 == expected.0, "pixels differ from a new source: {} {remove:?}", json!(upsert));
                 prop_assert_eq!(actual.1, expected.1);
             }
         }

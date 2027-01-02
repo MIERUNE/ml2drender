@@ -218,7 +218,7 @@ Keep a record of unsupported operations such as patterned fills, dashed strokes 
 
 ## Candidate: a GPU backend on WebGPU
 
-The browser part exists as a [prototype](../../examples/webgpu-prototype/README.md) with its own measurements and limits. Its frame format is private, and a public backend is still undecided. No native host has been built. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
+The browser part exists as a [prototype](../../examples/webgpu-prototype/README.md) with its own measurements and limits. Its frame format is private, and a public backend is still undecided. A [native replay](../measurements/wgpu-replay/README.md) draws solid fills and lines on Metal, including incremental paint changes and an update without presentation. Changes to geometry and other layer types still need verification. The proposal is to target WebGPU first and reach Metal through it. A backend written directly against Metal would serve only Apple platforms.
 
 - **In browsers**, WebGPU already runs on Metal on Apple platforms.
 - **In native apps**, [`wgpu`](https://github.com/gfx-rs/wgpu) offers an API based on WebGPU on Metal, Vulkan and D3D12, and accepts the same WGSL shaders. The Swift package could draw to a `CAMetalLayer` through it.
@@ -249,7 +249,7 @@ Pursue fast editing on this backend. Retained buffers let an edit upload only wh
 
 ### First prototype
 
-Draw solid fills and plain lines in a flat view with WebGPU in the browser. Use the [fill experiment](#follow-up-experiment-on-fills-without-a-framebuffer) to decide where core hands over geometry. Then run the same buffers, commands and WGSL on Metal through `wgpu`.
+Draw solid fills and plain lines in a flat view with WebGPU in the browser. Use the [fill experiment](#follow-up-experiment-on-fills-without-a-framebuffer) to decide where core hands over geometry. The first Metal replay uses the same buffers, commands and WGSL through `wgpu`. Paint edits reuse the mesh even after a skipped presentation. Next verify changes to geometry and clipping across tiles.
 
 1. Keep unchanged vertex buffers on the GPU. A pan or zoom that needs no new tiles or layout should upload only the camera and other small uniforms.
 2. Compare with the CPU renderer on the same recorded pan and zoom. Report main-thread time for the Wasm core, command execution and uploads separately, along with GPU time and peak memory.

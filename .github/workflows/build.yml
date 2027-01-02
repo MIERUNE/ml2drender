@@ -153,6 +153,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:wasm
+      - run: node scripts/check-standard-wasm.mjs
       # The hillshade's four-lane libm against std's on wasm32 (a toolchain update may change them).
       - run: pnpm test:libm4
       - run: pnpm typecheck

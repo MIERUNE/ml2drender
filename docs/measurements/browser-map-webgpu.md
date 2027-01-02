@@ -49,6 +49,32 @@ Milliseconds until the page has issued the drawing, for the same canvas and for 
 
 On the CPU, drawing the whole view takes most of the first edit, and the runs at 50,000 parcels are too far apart to show a difference.
 
+## Other edits
+
+Edits that changed which features a tile has, or more than 24 rows, made the tiles they touched again. Now the tile keeps an empty slot for a removed feature and puts an added one behind the others. The fills, lines, points and labels made from it are patched, and the GPU gets only the changed parts, for up to 1,024 rows.
+
+Milliseconds until the page has issued the drawing with WebGPU, as medians of 25 edits in two runs each, on the same canvas. Before is the version of `8b77bf11`, and the runs alternate (before, after, after, before). Every parcel has an edge and a highlight fill that depends on feature state, and with labels also its ID as text. All parcels are declared again for every edit.
+
+| Parcels | Edit | Before | After | With labels, before | After |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 50,000 | Move 1 | 1.8–2.1 | 1.7–1.8 | 4.2–4.4 | 4.1–4.2 |
+| | Move 10 | 3.8–3.9 | 4.7–4.9 | 6.6–6.9 | 7.0–7.3 |
+| | Move 100 | 44.4–45.8 | 5.3–5.6 | 65.6–65.7 | 8.3–8.4 |
+| | Move 1,000 | 61.1–62.8 | 17.8–18.1 | 88.7–89.0 | 23.2–23.3 |
+| | Add 1 | 55.0–55.5 | 2.4–3.1 | 82.4–83.7 | 4.9–5.7 |
+| | Remove 1 | 34.4–38.4 | 1.8–2.4 | 50.6–51.3 | 4.6–4.7 |
+| | Change a property of 1 | 1.7–2.2 | 2.1 | 4.0–4.8 | 3.9–4.5 |
+| | Highlight 1 | 0.8–1.4 | 1.0–1.5 | 2.8–3.1 | 2.7–3.3 |
+| | Highlight 100 | 1.1 | 1.0–1.6 | 2.3–2.5 | 2.3–3.2 |
+| 2,000 | Move 100 | 5.8–6.6 | 3.7–4.2 | 14.5–14.9 | 6.2–6.6 |
+| | Move 1,000 | 10.4–10.7 | 8.4–8.6 | 21.2–21.5 | 13.4–13.5 |
+| | Add 1 | 4.3 | 1.8–2.7 | 11.0–11.6 | 2.3 |
+| | Remove 1 | 2.8–3.8 | 1.8–2.9 | 5.9–7.1 | 1.3–2.1 |
+
+The other edits of 2,000 parcels took 0.8–2.4 ms in both versions. Differences of about 1 ms are within the variation between runs: moving 10 of 50,000 parcels looked slower in this table, but three more runs of 60 edits each gave 4.2–4.4 ms before and 4.2–4.8 ms after.
+
+Some frames still take longer. When 100 of 50,000 parcels moved, the 95th percentile fell from 47.4–48.2 to 19.5–23.9 ms, and for 1,000 from 72.6–81.8 to 31.7–32.4 ms. A parcel that enters a tile between others makes that tile again, because features are drawn in source order.
+
 ## Reading pictures back
 
 Up to `125439c0`, the worker read every WebGPU picture back from the GPU before sending it. It only needed to know whether the frame was still fading, but asked the `image` of the frame, which waits for the GPU and copies all pixels. The [full record of that version](https://github.com/MIERUNE/ml2drender/blob/125439c0/docs/measurements/browser-map-webgpu.md) has 10.9–11.7 ms for an edit of 2,000 parcels, slower than the CPU, and 13.9–14.0 ms for a pan of 50,000.
@@ -81,6 +107,7 @@ Phones, integrated GPUs on other systems, and browsers other than Chrome.
 pnpm build:wasm && pnpm --filter demo-webgpu-prototype build:wasm
 cd examples/webgpu-prototype
 node measure-browser-map.mjs
+node measure-edits.mjs
 node measure-browser-map.mjs https://tiles.openfreemap.org/styles/liberty
 node --test tests/browser-map.test.ts
 ```

@@ -416,7 +416,7 @@ pub(crate) struct Place {
 }
 
 /// Drawing a tile in more pieces than this costs more than sending it again.
-const MAX_MOVED: usize = 64;
+const MAX_PIECES: usize = 129;
 
 /// Where a tile's slots are in its buffers.
 #[derive(Clone)]
@@ -432,17 +432,20 @@ pub(crate) struct Layout {
 struct SlotLayout {
     /// Where each slot starts, and the end of the last one. Slots can have room to spare.
     starts: Rc<[[u32; 2]]>,
-    /// Slots that outgrew their place, and were appended to the buffers.
+    /// Slots that outgrew their place or were added later, and were appended to the buffers.
     moved: std::collections::BTreeMap<usize, Place>,
     used: [u32; 2],
 }
 
 impl SlotLayout {
     fn place(&self, slot: usize) -> Place {
-        self.moved.get(&slot).copied().unwrap_or_else(|| {
-            let (at, end) = (self.starts[slot], self.starts[slot + 1]);
-            Place { at, room: [end[0] - at[0], end[1] - at[1]] }
-        })
+        if let Some(place) = self.moved.get(&slot) {
+            return *place;
+        }
+        // One that was just added has no room yet.
+        let Some(&end) = self.starts.get(slot + 1) else { return Place { at: self.used, room: [0; 2] } };
+        let at = self.starts[slot];
+        Place { at, room: [end[0] - at[0], end[1] - at[1]] }
     }
 
     /// Move a slot to the end, with `room`. `None` if the tile needs new buffers.
@@ -453,7 +456,7 @@ impl SlotLayout {
         }
         let place = Place { at: std::mem::replace(&mut self.used, end), room };
         self.moved.insert(slot, place);
-        (self.moved.len() <= MAX_MOVED).then_some(place)
+        Some(place)
     }
 }
 
@@ -471,13 +474,20 @@ impl Layout {
         };
         let mut out = Vec::with_capacity(edits.moved.len() * 2 + 1);
         let mut next = 0;
-        for (&slot, place) in &edits.moved {
+        let first = edits.starts.len() - 1;
+        for (&slot, place) in edits.moved.range(..first) {
             out.push([next, edits.starts[slot][k] - next]);
             out.push([place.at[k], place.room[k]]);
             next = edits.starts[slot + 1][k];
         }
-        out.push([next, edits.starts.last().unwrap()[k] - next]);
+        out.push([next, edits.starts[first][k] - next]);
+        out.extend(edits.moved.range(first..).map(|(_, place)| [place.at[k], place.room[k]]));
         out.retain(|piece| piece[1] > 0);
+        out.dedup_by(|piece, last| {
+            let follows = last[0] + last[1] == piece[0];
+            last[1] += if follows { piece[1] } else { 0 };
+            follows
+        });
         out
     }
 }
@@ -649,7 +659,7 @@ fn replaced<S: Shapes>(
         let mut mesh = Mesh::default();
         shapes.add(slot, place.at[0], &mut mesh, scratch);
         let hash = mesh.hash([0, 0], place.at[0]);
-        if hash == held.hashes[slot] {
+        if held.hashes.get(slot) == Some(&hash) {
             continue;
         }
         let used = [mesh.vertices.len() / S::STRIDE, mesh.indices.len()].map(|n| n as u32);
@@ -664,7 +674,9 @@ fn replaced<S: Shapes>(
         }
         out.push(Replaced { slot, at: place.at, mesh, hash });
     }
-    Some(Geometry::Slots(out, layout))
+    layout.slots = shapes.slots();
+    let fits = layout.pieces(usize::from(S::INDEXED)).len() <= MAX_PIECES;
+    fits.then_some(Geometry::Slots(out, layout))
 }
 
 /// Every slot. Those that had room to spare, or outgrew it, get some again.
@@ -985,7 +997,8 @@ fn moved_hits(held: &HeldShades, new: &Shades, reach: &[usize]) -> Option<Vec<us
     let differ = |a: &Shade, b: &Shade| reach.iter().any(|&k| a[k] != b[k]);
     match new {
         Shades::Slots(slots) => {
-            Some(slots.iter().filter(|(slot, new)| differ(&held.shades[*slot], new)).map(|(slot, _)| *slot).collect())
+            let moved = |(slot, new): &&(usize, Shade)| held.shades.get(*slot).is_none_or(|old| differ(old, new));
+            Some(slots.iter().filter(moved).map(|(slot, _)| *slot).collect())
         }
         Shades::All(new) if held.classes.is_none() && held.shades.len() == new.len() => {
             Some((0..new.len()).filter(|&slot| differ(&held.shades[slot], &new[slot])).collect())
@@ -1041,11 +1054,16 @@ impl<'h> Known<'h> {
             Some(Changes::Updated(slots)) => Some(slots),
             Some(Changes::Rebuilt) | None => None,
         };
-        // Slots mean the same place in the drawing order as long as there are as many of them.
+        // Slots mean the same place in the drawing order as long as there are as many of them, or if the
+        // changed ones include all that were added behind the others.
+        let added = |from: usize| {
+            let changed = changed.as_deref().unwrap_or_default();
+            changed.len() - changed.partition_point(|&slot| slot < from) == shapes.slots() - from
+        };
         let held = held.filter(|h| {
             h.kind == S::KIND
                 && h.grid == grid
-                && h.layout.slots == shapes.slots()
+                && (h.layout.slots == shapes.slots() || h.layout.slots < shapes.slots() && added(h.layout.slots))
                 && h.channels.len() == painters.len()
                 && h.channels.iter().zip(painters).all(|(held, new)| held.color == new.channel.is_color())
         });
