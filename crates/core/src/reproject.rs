@@ -270,6 +270,18 @@ impl Warp {
         (pitch != 0.).then(|| pitch.to_radians().sin_cos().into())
     }
 
+    /// Whether every pixel of the output is in the tile that its place on a level, untilted map has.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn shows_plain_tiles(&self) -> bool {
+        // A place past the latitudes of Mercator has exactly the last one here.
+        let inside = |p: &[f64; 2]| 0. < p[1] && p[1] < 1.;
+        self.all_valid
+            && !self.globe
+            && self.perspective.is_none()
+            && self.relief.is_none()
+            && self.nodes.iter().all(inside)
+    }
+
     /// Whether this warp renders MapLibre's globe / vertical-perspective projection.
     pub fn is_globe(&self) -> bool {
         self.globe
