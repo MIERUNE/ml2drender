@@ -718,6 +718,8 @@ pub struct Renderer {
     collision_debug: bool,
     text_quality: render::TextQuality,
     line_breaking: render::LineBreaking,
+    /// Match MapLibre GL JS more closely where ml2d-render intentionally departs from it (see `set_gl_js_compat`).
+    gl_js_compat: bool,
     /// Active non-Mercator projection, recent CRS history, and optional suspended sibling views.
     projection: ProjectionState,
     /// Whether fill and line buckets are kept for later renders (see `set_keep_buckets`).
@@ -914,6 +916,7 @@ impl Renderer {
             collision_debug: false,
             text_quality: render::TextQuality::GlJs,
             line_breaking: render::LineBreaking::default(),
+            gl_js_compat: false,
             projection: ProjectionState::default(),
             keep_buckets: true,
             output_space: OutputSpace::default(),
@@ -1705,6 +1708,22 @@ impl Renderer {
         self.line_breaking = mode;
         for source in self.sources.values_mut() {
             source.clear_symbol_buckets();
+        }
+    }
+
+    /// Match MapLibre GL JS rendering more closely where ml2d-render intentionally departs from it
+    /// (GL JS line breaking and GL JS variable tile zooms past 60 degrees pitch). Turning it on
+    /// also sets `LineBreaking::GlJs` and `TextQuality::GlJs`; turning it off restores
+    /// `LineBreaking::Unicode`.
+    pub fn set_gl_js_compat(&mut self, enabled: bool) {
+        if self.gl_js_compat != enabled {
+            self.invalidate_frame();
+            self.gl_js_compat = enabled;
+            self.recheck_draw_zooms();
+        }
+        self.set_line_breaking(if enabled { LineBreaking::GlJs } else { LineBreaking::Unicode });
+        if enabled {
+            self.set_text_quality(TextQuality::GlJs);
         }
     }
 

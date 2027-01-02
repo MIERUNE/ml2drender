@@ -13,7 +13,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 - **Made for serverless.** The core does no network or file I/O; the host fetches everything.
 
 > [!NOTE]
-> For still images, pass `pitch` (0–85 degrees, default 0) to `MapRenderer.renderView` in JavaScript, Node.js or Swift, or `render_view` in Python. Tiles stay level and projected views require zero pitch. The Rust CPU renderer can tilt Mercator and globe views from 0 to 85 degrees. Call `Renderer::set_pitch` before `needs` so the renderer requests the visible tiles. `Renderer::set_roll` also turns the screen after the tilt. Where the horizon is in view, `sky` paints the sky above it and the fog over distant ground. Standard builds skip `fill-extrusion`. Enable the experimental Cargo feature `cpu-extrusion` for buildings in Mercator views and orthographic roofs on tiles. With this feature enabled, point queries pick the nearest building surface and box queries return intersecting features. On the CPU, `fill-extrusion-pattern` repeats a sprite across roofs and wraps it around walls. A missing sprite hides the building. Each building can set its own `fill-extrusion-opacity`. At zero opacity it leaves no shadow or query hit. CPU globes skip this layer. The experimental [software perspective pass](docs/issues/software-perspective.md) supports Mercator terrain and elevated lines. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
+> For still images, pass `pitch` (0–85 degrees, default 0) to `MapRenderer.renderView` in JavaScript, Node.js or Swift, or `render_view` in Python. Tiles stay level and projected views require zero pitch. The Rust CPU renderer can tilt Mercator and globe views from 0 to 85 degrees. Call `Renderer::set_pitch` before `needs` so the renderer requests the visible tiles. `Renderer::set_roll` also turns the screen after the tilt. Where the horizon is in view, `sky` paints the sky above it and the fog over distant ground. Buildings (`fill-extrusion`) are drawn in perspective in views of flat maps and as roofs seen from above on tiles. Point queries pick the nearest building surface and box queries return intersecting features. On the CPU, `fill-extrusion-pattern` repeats a sprite across roofs and wraps it around walls. A missing sprite hides the building. Each building can set its own `fill-extrusion-opacity`. At zero opacity it leaves no shadow or query hit. CPU globes skip this layer. The experimental [software perspective pass](docs/issues/software-perspective.md) supports Mercator terrain and elevated lines. The [WebGPU prototype](examples/webgpu-prototype/README.md#buildings-and-terrain) adds terrain and buildings with eleven roof profiles, shadows and ambient occlusion. The Rust renderer supports [layer edits](#editing-layers-in-rust) and [style replacement](#replacing-a-style-in-rust).
 
 ## Quick start
 
@@ -394,7 +394,7 @@ With `createBrowserSession`, the first projected frame also loads
 Wasm on the host for synchronous coordinate conversion. With a custom `createWorkerSession`,
 pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
-#### Draw untiled polygons and lines in the view CRS
+#### Draw untiled points, lines and polygons in the view CRS
 
 Pass `projectedBatches` by base GeoJSON source ID to `session.submit` or an independent
 projected render. The style still declares a GeoJSON source. Use an empty FeatureCollection
@@ -419,8 +419,9 @@ the new `data` or an earlier value for undo. `submitView` keeps the batch. Omitt
 from a full submission or the next independent render restores the source's style data.
 The WebGPU and CPU paths use the same coordinates, including on CPU fallback.
 
-Only solid fill and line layers are supported. Keep point labels in separate geographic
-sources. PROJJSON must match the view, including datum metadata. A mismatch is an
+Use solid fills and lines for paths. `Point` and `MultiPoint` support circles and
+point-placed symbols. Labels compete for space with tiled labels. Supply explicit
+point anchors for polygon labels. PROJJSON must match the view, including datum metadata. A mismatch is an
 error. To use another CRS, convert coordinates in the host or explicitly supply the
 geographic source alone. See [the parcel example](examples/parcels) and
 [the rendering limits](docs/measurements/untiled-batches.md#cpu-replay).
@@ -513,7 +514,7 @@ map.session.presented.subscribe(frame => console.log(frame?.renderer, frame?.fal
 
 Edits, feature queries, `crs` and the other options work as on the CPU. The pictures agree except for small rounding differences at edges. Pans, zooms and edits of detailed maps on large screens [take less time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/browser-map-webgpu.md), while a map can use more memory and its first frame comes about 0.1 seconds later. The browser downloads `@ml2d/render/webgpu.wasm` (about 2.0 MB compressed), which omits the CPU rasterizer. Maps on the CPU do not load any of it.
 
-When WebGPU cannot draw a frame — in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, for a style with `terrain`, or for an unsupported layer — the standard CPU module (`@ml2d/render/renderer.wasm`) is loaded on demand to draw it, and `fallback` of the presented map gives the reason. Buildings (`fill-extrusion`) appear only with WebGPU, as the standard CPU module skips them.
+When WebGPU cannot draw a frame — in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, for a style with `terrain`, or for an unsupported layer — the standard CPU module (`@ml2d/render/renderer.wasm`) is loaded on demand to draw it, and `fallback` of the presented map gives the reason. Both modules draw buildings (`fill-extrusion`) on flat maps. Those on a globe appear only with WebGPU.
 
 A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draws it. Reading `image` or calling `readImage()` copies the picture back from the GPU, which is slow, and works until a newer frame is presented. To supply the module yourself, pass `@ml2d/render/webgpu.wasm` as `wasm`.
 
@@ -1285,8 +1286,6 @@ copy the input.
 
 ## Conformance
 
-The render-test CLI enables `cpu-extrusion` on native and Wasm targets so that the same building fixtures stay covered. Standard library and binding builds skip that layer.
-
 The [MapLibre GL JS render tests](https://github.com/maplibre/maplibre-gl-js/tree/main/test/integration/render) are run with GL JS's own comparison: pixelmatch, with each test's tolerances.
 
 | Suite | Result |
@@ -1378,9 +1377,6 @@ The default WASM benchmark includes the six GL JS real-world maps. Run just
 these cases with `pnpm bench base=../base head=. --filter real-world --paired --thread-cpu`.
 The default view benchmark retains styles, sprites and glyphs and reloads tiles.
 It uses the same glyph substitutions as the other street benchmarks.
-The default build draws no buildings, so their cases are skipped unless every
-variant also names a module built with `--features cpu-extrusion`:
-`<name>=<dir>:<wasm>:<extrusion wasm>` (an empty `<wasm>` means the default path).
 
 `node scripts/compare-wasm.ts before.wasm after.wasm` compares RGBA between
 two builds. It replays untimed camera and state updates on one renderer per

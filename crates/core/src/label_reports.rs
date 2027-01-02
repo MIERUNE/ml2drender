@@ -242,7 +242,7 @@ impl Placed<'_> {
         tf: &render::TileFeatures,
     ) -> Vec<(Option<[f64; 2]>, LabelOutcome)> {
         let bucket = &self.placed[slot].1[bi];
-        let proj = TileProjection::new(self.ctx, &bucket.tile, 0.0);
+        let proj = TileProjection::for_bucket(self.ctx, bucket, 0.0);
         let mut out = Vec::new();
         let mut found = false;
         for (i, inst) in bucket.instances.iter().enumerate() {

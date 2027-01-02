@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["cpu"]
+default = ["cpu", "cpu-extrusion"]
 # Software RGBA rasterizer, pixel-reuse caches, and raster/DEM tile export.
 cpu = []
 # Test harness access to a fixed GeoJSON tile cover.
@@ -16,7 +16,8 @@ render-tests = ["cpu"]
 scene-capture = ["cpu"]
 # WebGPU commands and software perspective. Add cpu-extrusion for ordinary CPU building draws.
 gpu-prototype = []
-# Experimental CPU building rendering. Standard 2D builds skip this layer.
+# Buildings (`fill-extrusion`) on the CPU. Turn off the default features and turn on `cpu` for a smaller build that
+# skips them.
 cpu-extrusion = ["cpu"]
 # Experimental export of styled buildings before the camera (CLI `gltf`).
 geometry-export = ["cpu-extrusion"]

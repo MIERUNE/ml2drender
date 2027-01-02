@@ -563,6 +563,8 @@ pub struct SymbolBucket {
     pub(crate) id: u64,
     /// Layer whose glyphs were resolved before this bucket was built.
     pub(crate) glyph_layer: Option<usize>,
+    /// Anchors already in viewport CSS pixels, including the drawing margin.
+    pub(crate) screen_points: bool,
     pub tile: RenderTile,
     pub features: Vec<BucketSymbol>,
     pub instances: Vec<SymbolInstance>,

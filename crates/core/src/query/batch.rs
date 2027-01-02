@@ -59,8 +59,7 @@ impl BatchHits {
     }
 
     fn touches(&self, row: &Row, slot: usize, bounds: Bounds) -> bool {
-        let [x, y] = self.place.origin;
-        let screen = |p: &Point| self.place.place([p[0] - x, y - p[1]]);
+        let screen = |p: &Point| self.place.screen(*p);
         match &self.reach {
             Some(reach) => {
                 let (chunk, slot) = place_in_chunk(slot);
@@ -68,6 +67,13 @@ impl BatchHits {
                     Reach::Same(reach) => *reach,
                     Reach::Each { of, .. } => of[slot],
                 };
+                if row.feature().ty == GeomType::Point {
+                    return reach > 0.
+                        && row
+                            .points()
+                            .iter()
+                            .any(|p| crate::render::circle::Hit::flat(screen(p), reach.into()).intersects(bounds));
+                }
                 reach > 0.
                     && row.paths().any(|path| {
                         let points: Vec<_> = path.iter().map(screen).collect();
@@ -85,9 +91,11 @@ impl BatchHits {
     }
 }
 
-fn geometry(row: &Row) -> Geometry {
+pub(super) fn geometry(row: &Row) -> Geometry {
     let all = || row.paths().map(<[_]>::to_vec).collect();
     match (row.feature().ty, row.multi()) {
+        (GeomType::Point, false) => Geometry::Point(row.points()[0]),
+        (GeomType::Point, true) => Geometry::MultiPoint(row.points().to_vec()),
         (GeomType::Polygon, false) => Geometry::Polygon(all()),
         (GeomType::Polygon, true) => {
             Geometry::MultiPolygon(row.areas().map(|rings| rings.map(<[_]>::to_vec).collect()).collect())

@@ -1313,6 +1313,11 @@ impl Renderer {
                 if let Some(what) = refused.get(&i) {
                     return unsupported(what);
                 }
+                if *layer.layer_type() == LayerType::Symbol
+                    && let Some(batch) = layer.source().and_then(|s| self.sources.get(s)).and_then(|s| s.batch())
+                {
+                    batch.label_placement(&self.projection, layer, &ctx, index.is_some())?;
+                }
                 let Some(input) = self.layer_input(layer, placed.as_ref()) else { return Ok(()) };
                 match input {
                     LayerInput::Background => {
@@ -1335,6 +1340,18 @@ impl Renderer {
                             }
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
+                    }
+                    LayerInput::Batch(batch) if *layer.layer_type() == LayerType::Circle => {
+                        let warp = batch.warp(&self.projection)?;
+                        crate::batch::style::validate_layer(layer, &ctx, index.is_some())?;
+                        let place = crate::batch::Placement::new(warp, warp.middle())?;
+                        let (rows, hits) = render::circle::gpu::batch(batch, layer, &ctx, place, clip, index.is_some());
+                        if let (Some(index), Some(hits)) = (&mut index, hits) {
+                            index.batch_layer(layer, clip, hits);
+                        }
+                        if !rows.is_empty() {
+                            tiles.push(((layer.index, render::dummy_tile()), Part::Circles(rows, false)));
+                        }
                     }
                     LayerInput::Batch(batch) => {
                         let held = |chunk| meshes.live.get(&(layer.index, chunk)).map(|(_, held)| held);

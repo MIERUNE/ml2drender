@@ -44,7 +44,7 @@ impl QueryBox {
 
 struct Hit<'a> {
     tile: RenderTile,
-    layer: &'a mvt::Layer,
+    layer: Option<&'a mvt::Layer>,
     feature: &'a BucketSymbol,
     rank: usize,
     shape: QueryBox,
@@ -70,6 +70,7 @@ impl FeatureIndex {
         (width, height): (usize, usize),
         buckets: &[Rc<SymbolBucket>],
         boxes: &[QueryBoxes],
+        batch: Option<&crate::batch::Batch>,
         source: &dyn Fn(usize) -> Option<&'a mvt::Layer>,
     ) {
         let [sx, sy] = screen_scale(ctx.transform, width, height);
@@ -82,7 +83,10 @@ impl FeatureIndex {
         let mut by_key = false;
         for bi in order {
             let bucket = &buckets[bi];
-            let Some(layer) = source(bi) else { continue };
+            let layer = source(bi);
+            if layer.is_none() && batch.is_none() {
+                continue;
+            }
             let mut rank = Vec::new();
             if bucket.sort_features_by_y {
                 rank.resize(bucket.instances.len(), 0);
@@ -129,7 +133,6 @@ impl FeatureIndex {
         let mask = Mask::empty();
         for group in hits.chunk_by(|a, b| a.tile == b.tile && a.feature.f.index == b.feature.f.index) {
             let Hit { tile, layer, feature, .. } = group[0];
-            let tf = TileFeatures { tile, layer, mask: &mask, buckets: None };
             for hit in group {
                 self.active().shapes.push(Shape::Symbol(hit.shape));
                 #[cfg(feature = "gpu-prototype")]
@@ -138,7 +141,20 @@ impl FeatureIndex {
                     self.stand(hit.stands.0);
                 }
             }
-            self.finish_feature(&tf, &feature.f);
+            if let Some(batch) = batch {
+                let f = &feature.f;
+                self.finish_record(|shapes| super::Record {
+                    tile,
+                    index: f.index,
+                    id: f.id.clone(),
+                    feature: f.feature.clone(),
+                    shape: super::RecordShape::Projected(batch.rows.get(f.index).clone()),
+                    shapes,
+                });
+            } else if let Some(layer) = layer {
+                let tf = TileFeatures { tile, layer, mask: &mask, buckets: None };
+                self.finish_feature(&tf, &feature.f);
+            }
         }
     }
 }

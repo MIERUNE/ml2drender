@@ -119,13 +119,10 @@ function reuse<T>(next: Record<string, T>, old?: Record<string, T>) {
   return old && keys.length === Object.keys(old).length && keys.every(key => next[key] === old[key]) ? old : next;
 }
 
-const SUPPORTED_LAYERS = new Set([
-  'background', 'fill', 'line', 'circle', 'symbol', 'raster', 'heatmap', 'hillshade', 'color-relief',
-]);
 const SUPPORTED_SOURCES = new Set(['vector', 'raster', 'raster-dem', 'geojson', 'image']);
 
 function unsupportedDiagnostics(
-  style: Pick<StyleSpecification, 'sources' | 'layers'> & { terrain?: unknown },
+  style: Pick<StyleSpecification, 'sources'> & { terrain?: unknown },
   prefix: string,
   diagnostics: SessionDiagnostic[],
 ): void {
@@ -142,28 +139,6 @@ function unsupportedDiagnostics(
         diagnostics.push(Object.freeze({
           path: `${prefix}.sources.${id}.type`,
           message: `Unsupported source type "${source.type}"`,
-          code: 'unsupported' as const,
-        }));
-      }
-    }
-  }
-  if (Array.isArray(style.layers)) {
-    let byId: Map<string, Layer> | undefined;
-    for (const [i, layer] of style.layers.entries()) {
-      if (!layer || typeof layer !== 'object') continue;
-      let type = (layer as { type?: unknown }).type;
-      let field = 'type';
-      if (typeof type !== 'string' && 'ref' in layer && typeof layer.ref === 'string') {
-        byId ??= new Map(
-          style.layers.filter((l): l is Layer => !!l && typeof l.id === 'string').map(l => [l.id, l]),
-        );
-        type = (byId.get(layer.ref) as { type?: unknown } | undefined)?.type;
-        field = 'ref';
-      }
-      if (typeof type === 'string' && !SUPPORTED_LAYERS.has(type)) {
-        diagnostics.push(Object.freeze({
-          path: `${prefix}.layers[${i}].${field}`,
-          message: `Unsupported layer type "${type}"`,
           code: 'unsupported' as const,
         }));
       }

@@ -178,7 +178,7 @@ impl BatchMesh {
             let row = batch.rows.get(slot);
             let accepts =
                 |f: &Arc<ex::Expression>| f.evaluate(&env.context().with_feature(&row.feature().feature)).is_truthy();
-            row.feature().ty != GeomType::Unknown && layer.filter().is_none_or(accepts)
+            matches!(row.feature().ty, GeomType::Polygon | GeomType::LineString) && layer.filter().is_none_or(accepts)
         };
         let len = batch.rows.len();
         let built = old.as_ref().map_or(0, |old| old.built.get());

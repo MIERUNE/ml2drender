@@ -4,7 +4,7 @@ End-to-end verification of the ADR 0010 editing boundary and screen-to-print par
 
 ## What it exercises
 
-- `projectedBatches` carries parcel polygons directly in metres through editing and print. Label anchors and drag handles remain GeoJSON points in longitude and latitude.
+- `projectedBatches` carries parcel polygons and lot-number anchors directly in metres through editing and print. Drag handles in the overlay use longitude and latitude.
 - **Japanese Plane Rectangular CS IX (EPSG:6677)** parcels (`101-1`, `102-1`, `103-1`) with lot-number labels (`symbol` layer) and deterministic offline SDF glyphs (`loadGlyphs`).
 - **Shared-vertex drag workflow**: grab corner shared by `parcel-101` and `parcel-102`, drag preview with overlay handles, pan mid-drag (`submitView`), snap to `parcel-103`, cancel, drag & snap again, commit as a single undo step, reject an invalid style edit, reject a stale-revision edit, undo, and redo.
 - **ADR 0010 invariants after every step**:

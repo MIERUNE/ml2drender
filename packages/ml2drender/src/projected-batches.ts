@@ -5,7 +5,7 @@ import { indexedCollections, indexedDiff, sameValue, type StyleEdit } from './sn
  * declared CRS. Use FeatureSet.data for incremental updates and undo. */
 export interface ProjectedBatch {
   readonly projjson: object;
-  /** Lines and polygons with unique string or safe integer IDs. */
+  /** Points, lines and polygons (including multi geometries) with unique string or safe integer IDs. */
   readonly data: FeatureSet['data'];
 }
 
