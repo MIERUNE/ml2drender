@@ -35,6 +35,15 @@ pub(in crate::render) fn query(
             continue;
         }
         index.begin_tile(tf.mask);
+        let projected = ctx.transform.is_projected() && globe.is_none();
+        #[cfg(feature = "gpu-prototype")]
+        if projected
+            && subset.is_none()
+            && !(ctx.transform.warp().is_some_and(|w| w.shows_plain_tiles()) && ctx.bend(&tf.tile, false).is_some())
+        {
+            super::gpu::query_triangles(&bucket, layer, ctx, tf, clip, index);
+            continue;
+        }
         let (y, last) = (tf.tile.canonical.y, (1u32 << tf.tile.canonical.z) - 1);
         type Beyond = fn(f64) -> bool;
         let poles: [(bool, f64, Beyond); 2] = [(y == 0, 1.0, |y| y <= 0.), (y == last, -1.0, |y| y >= EXTENT)];
@@ -50,7 +59,7 @@ pub(in crate::render) fn query(
         };
         let to_screen = |p: [f64; 2]| ctx.transform.world_to_screen(to_world(p));
         // Only of a flat map is the view a parallelogram in the tile.
-        let flat = TileClipInv::new(&to_screen, clip).filter(|_| globe.is_none());
+        let flat = TileClipInv::new(&to_screen, clip).filter(|_| globe.is_none() && !projected);
         let tile_clip = flat.and_then(|inv| inv.padded(PAD_PX));
         let mut add_feature = |(i, polygons): &(usize, std::ops::Range<usize>)| {
             if let Some(tc) = tile_clip

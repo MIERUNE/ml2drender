@@ -42,9 +42,9 @@ The render tests skip 287 cases for their pitch. At least 189 of these use flat 
 
 **Every standard layer on the CPU.** Since 2027-01-01, no layer or camera property of the style specification is out of scope for the CPU renderer. What is missing is work not done yet, not a boundary, and it is skipped or reported by name until then. Experiments that draw correctly join the standard build, within the [size rule](#alternatives-and-consequences) below.
 
-**What follows, one at a time.** After `roll`: angles above 60 degrees, sky and fog, the render tests for buildings on a globe, and terrain on the CPU. B has earlier versions of several of these, and of `centerAltitude`.
+**What follows, one at a time.** After `roll`, angles up to 85 degrees, the sky and the fog: the render tests for buildings on a globe, and terrain on the CPU. B has earlier versions of several of these, and of `centerAltitude`.
 
-**The map ends below the horizon.** With a roll, a wide view can reach the horizon within 60 degrees. The map then ends where that of GL JS does, at 85% of the height of the horizon or 89.25 degrees from straight down, so that tiles and the picture of rasters stay bounded. Angles above 60 degrees need the same limit.
+**The map ends below the horizon.** With a roll, a wide view can reach the horizon within 60 degrees. The map then ends where that of GL JS does: at 85% of the height of the horizon or 89.25 degrees from straight down, and farther when the camera is less than 100 meters above the ground, so that tiles and the picture of rasters stay bounded.
 
 ### Terrain beyond the first version
 
@@ -54,6 +54,35 @@ Extend terrain in stages, on the same camera.
 2. **Other planar projections, where the scale varies little across the view.** One factor from meters to pixels, taken at the center, then fits the whole view. Decide by that variation and not by the name of the projection, because the scale of Web Mercator varies with latitude too. Report wider views as unsupported. Choose elevation tiles by their resolution on the ground, so that high latitudes do not load needless detail.
 3. **Ground past 85.0511 degrees.** Mercator elevation tiles end there. Extend the elevation at their edge instead of falling to 0 m, which would put a cliff around the high ice of Antarctica. This only avoids the cliff and does not show the real terrain.
 4. **Real polar elevation** needs a source that is not in Mercator tiles. That belongs to [ADR 0008](0008-source-access.md).
+
+## Steep views
+
+The CPU renderer tilts up to 85 degrees. WebGPU, terrain and elevated lines stop at 60 and report more as unsupported.
+
+Above 60 degrees, or less when a roll brings the horizon closer, vector tiles get coarser in the distance. The zoom that a distance calls for is that of GL JS, which applies it to all tiles at once. Even the middle of its view loses detail as soon as the pitch passes 60 degrees: about half a zoom level at 61 degrees and 1.7 at 85. We put quality first and follow mln-rs here. A tile keeps its zoom until the distance calls for one more than 2.5 levels away, and then changes only by the excess. Images and elevations already change their zoom at any tilt.
+
+Central Tokyo in OpenFreeMap Liberty at zoom 15 and 1024 × 768 pixels, with buildings, on macOS arm64. Each time is a single first draw on a busy machine, so compare only the large differences.
+
+| Pitch | GL JS rule | 2.5 levels of tolerance (used) | One zoom |
+| ---: | ---: | ---: | ---: |
+| 60 | 10 tiles, 162 ms | 10 tiles, 169 ms | 10 tiles, 180 ms |
+| 61 | 9 tiles, 205 ms | 11 tiles, 208 ms | 11 tiles, 199 ms |
+| 70 | 11 tiles, 207 ms | 25 tiles, 430 ms | 41 tiles, 626 ms |
+| 85 | 11 tiles, 180 ms | 14 tiles, 215 ms | 40 tiles, 554 ms |
+
+All three rules pass the same number of render tests, except that one zoom fails one more.
+
+A building can show while the ground that it stands on is below the view. GL JS assumes that features are at most 500 meters high. We load the tiles of sources with buildings up to the place below the camera, which needs no assumption. Buildings taller than the camera are still cut off there.
+
+GL JS accepts a pitch of up to 180 degrees. Beyond 85 degrees the camera looks along the ground or up, which needs a camera that is not defined by the place it looks at. This is left for later.
+
+## Sky and fog
+
+The sky is painted last, under what the map leaves empty, which gives the same colors as painting it first and costs nothing where the map is opaque. The fog is painted after the last layer that lies on the ground, as in GL JS, so that labels, circles and later buildings stay clear. Buildings of earlier layers hide the fog behind them. On a globe the sky follows the limb and fades out between 100 and 1,000 kilometers above the ground, where the atmosphere takes over.
+
+In OpenFreeMap Liberty at 1024 × 768 pixels, they add about 4 to 6 ms to frames of 66 to 221 ms on macOS arm64.
+
+WebGPU frames name `sky` in `skipped` when it would show. Views with terrain do not draw it yet.
 
 ## Order of work
 

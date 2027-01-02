@@ -34,6 +34,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
+pub(crate) mod batch;
 pub(crate) mod bent;
 pub(crate) mod camera;
 mod header;
@@ -145,6 +146,8 @@ pub(crate) struct Meshes {
     sent_grid: [Option<Arc<camera::HeightField>>; 2],
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
+    /// Features that are drawn without tiles.
+    batches: batch::Batches,
     sheet: Sheet,
     /// The executor's name of the sheet, and the words that its quads and texels have room for.
     sheet_room: Option<(u32, [usize; 2])>,
@@ -193,8 +196,8 @@ type GridShape = ([usize; 2], [bool; 2]);
 
 /// What the host has set, without anything that the executor holds.
 fn gpu_settings(old: Meshes) -> Meshes {
-    let Meshes { ground_pitch, ground_lighting, host_grid, globe_relief, hides_marks, .. } = old;
-    Meshes { ground_pitch, ground_lighting, host_grid, globe_relief, hides_marks, ..Default::default() }
+    let Meshes { ground_pitch, ground_lighting, host_grid, globe_relief, hides_marks, batches, .. } = old;
+    Meshes { ground_pitch, ground_lighting, host_grid, globe_relief, hides_marks, batches, ..Default::default() }
 }
 
 impl Meshes {
@@ -306,6 +309,7 @@ impl Run {
 /// the vectors that it was made in, as a second copy could take as much memory as all tiles.
 pub struct GpuFrame {
     head: Vec<u8>,
+    payload_len: usize,
     payload: Vec<u8>,
     /// What to insert at which places of `payload`.
     runs: Vec<(usize, Run)>,
@@ -330,7 +334,9 @@ impl GpuFrame {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        // The writer already counted the detached runs. Allocate once so a
+        // contiguous export never needs two large buffers during growth.
+        let mut out = Vec::with_capacity(self.head.len() + self.payload_len);
         for part in self.parts() {
             match part {
                 GpuFramePart::Bytes(bytes) => out.extend_from_slice(bytes),
@@ -383,7 +389,7 @@ impl Writer {
         head.resize(head.len().next_multiple_of(4), b' ');
         let size = (head.len() - 4) as u32;
         head[..4].copy_from_slice(&size.to_le_bytes());
-        GpuFrame { head, payload: self.payload, runs: self.runs }
+        GpuFrame { head, payload_len: self.len(), payload: self.payload, runs: self.runs }
     }
 
     /// Write to `offset` of a buffer. `offset` and the length are multiples of four.
@@ -762,7 +768,7 @@ impl Renderer {
     }
 
     /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more.
-    /// False means the CPU needs the separate software perspective pass.
+    /// False means the CPU needs the separate software perspective pass, or that the pitch is out of range.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
         self.gpu.drapes = false;
         self.tilt(pitch)
@@ -771,7 +777,8 @@ impl Renderer {
     fn tilt(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
         let previous = self.pitch;
-        if !self.set_pitch(pitch) {
+        // The CPU can tilt further.
+        if pitch > 60. || !self.set_pitch(pitch) {
             return false;
         }
         if let Some(ActiveProjection::Projected(view, warp)) = self.projection.active() {
@@ -1007,8 +1014,7 @@ impl Renderer {
             index.ground_margin = transform.ground_margin();
             // Only a layer that would be indexed whole is left out, so unlike on the CPU an edit
             // at rest still patches the last hits.
-            index.defer =
-                projected.is_none() && self.defer_hits && self.keep_buckets && self.paint_transitions.is_empty();
+            index.defer = self.defer_hits && self.keep_buckets && self.paint_transitions.is_empty();
         }
         // Something has to stand there.
         let hides_marks = meshes.hides_marks
@@ -1187,6 +1193,12 @@ impl Renderer {
                 json!({"layer":"terrain","reason":"terrain on a globe seen from so far away or so close to a pole"}),
             );
         }
+        if let Some(warp) = self.active_warp()
+            && let Some((sky, view)) = self.sky(transform.zoom)
+            && sky.shows(warp.size, &view, warp)
+        {
+            skipped.push(json!({"layer":"sky","reason":"the sky above the horizon"}));
+        }
         // The layers that are drawn apart and then put on the others.
         let mut composites = HashMap::default();
         let shared = Shared::new(&self.feature_state.log, &mut meshes.sheet);
@@ -1246,6 +1258,16 @@ impl Renderer {
                             }
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
+                    }
+                    LayerInput::Features { name, .. } if meshes.batches.has(name) => {
+                        let held = |chunk| meshes.live.get(&(layer.index, chunk)).map(|(_, held)| held);
+                        let (view, query) = (self.projection.active(), index.is_some());
+                        let (shapes, hits) =
+                            meshes.batches.prepare(name, layer, &ctx, view, clip, &shared, held, query)?;
+                        if let (Some(index), Some(hits)) = (&mut index, hits) {
+                            index.batch_layer(layer, clip, hits);
+                        }
+                        tiles.extend(shapes.into_iter().map(|s| ((layer.index, s.tile), Part::Shapes(None, s.into()))));
                     }
                     LayerInput::Features { name, src } => {
                         let resolved = frame.get(self, name, src);
@@ -1407,15 +1429,7 @@ impl Renderer {
                             let all = tiles;
                             let tiles = once.as_deref().unwrap_or(tiles);
                             let shapes = match layer.layer_type() {
-                                LayerType::Fill => render::fill::gpu::prepare(
-                                    layer,
-                                    &ctx,
-                                    tiles,
-                                    clip,
-                                    &shared,
-                                    held,
-                                    index.as_deref_mut().filter(|_| projected.is_some()),
-                                )?,
+                                LayerType::Fill => render::fill::gpu::prepare(layer, &ctx, tiles, clip, &shared, held)?,
                                 LayerType::Circle => {
                                     use render::circle::gpu::{Prepared, on_ground, prepare};
                                     let flat = flat_ctx.as_ref().filter(|_| shrinks.is_some());
@@ -1451,9 +1465,6 @@ impl Renderer {
                                 }
                                 _ => return unsupported("this feature layer type"),
                             };
-                            if projected.is_some() && *layer.layer_type() == LayerType::Fill {
-                                return Ok(shapes);
-                            }
                             if let Some(index) = &mut index {
                                 let old = meshes.hits.get(&layer.index);
                                 let cover = &resolved.tiles;
@@ -1657,7 +1668,8 @@ impl Renderer {
         let mut inputs = index.as_mut().and_then(|index| {
             index.finish();
             index.set_clip(clip);
-            self.defer_hits(index, (on_globe.as_ref().unwrap_or(&self.transform), (w, h), false), frame, false)
+            let transform = on_globe.as_ref().or(projected.as_ref()).unwrap_or(&self.transform);
+            self.defer_hits(index, (transform, (w, h), false), frame, false)
         });
         if let (Some(inputs), Some(camera)) = (&mut inputs, &lifted) {
             inputs.lift(lifted_hits, camera.clone(), (view_w, view_h));
@@ -2155,7 +2167,7 @@ impl Renderer {
                     (
                         id,
                         HeldTile {
-                            projected: ctx.transform.is_projected(),
+                            projected: shapes.projected,
                             kind: shapes.kind,
                             grid: shapes.grid,
                             revision: shapes.revision,
@@ -2192,6 +2204,7 @@ impl Renderer {
                 pieces,
                 clip: shapes.clip,
                 to_screen: shapes.to_screen,
+                anchor: shapes.anchor,
                 mark,
                 turn: shapes.turn,
                 owner,
@@ -2270,7 +2283,10 @@ impl Renderer {
         };
         let mut covers: Vec<_> = covers
             .iter()
-            .map(|tiles| if projected.is_some() { output::owners(&mut out, &ctx, tiles, w, h) } else { quads(tiles) })
+            .map(|tiles| match projected {
+                Some(_) => output::outlines(&ctx, tiles).unwrap_or_else(|| output::owners(&mut out, &ctx, tiles, w, h)),
+                None => quads(tiles),
+            })
             .collect();
         covers.extend(samples);
         let boundary = projected.as_ref().and_then(|t| t.warp()).filter(|w| !w.all_valid).and_then(|warp| {

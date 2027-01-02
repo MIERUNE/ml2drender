@@ -1,4 +1,5 @@
-import { createWasmMemory, gpuFrameOutput, type MemoryExports, wasmLimit, withBytes, withOutput, withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
+import { parseParts, type Header, type Payload } from '../../../packages/ml2drender/src/webgpu/frame.ts';
+import { brokenInstances, createWasmMemory, gpuFrameOutput, type MemoryExports, wasmLimit, withBytes, withOutput, withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
 import { markWordStarts } from '../../../packages/ml2drender/src/words.ts';
 
 interface Exports extends MemoryExports {
@@ -11,6 +12,11 @@ interface Exports extends MemoryExports {
     right: number, top: number, bearing: number, width: number, height: number, ratio: number, margin: number, tiled: number): number;
   renderer_set_view(handle: number, lng: number, lat: number, zoom: number, bearing: number,
     width: number, height: number, pixelRatio: number, margin: number, tiled: number): void;
+  projection_new(ptr: number, len: number): number;
+  projection_forward(handle: number, lng: number, lat: number): number;
+  projection_free(handle: number): void;
+  xy_ptr(): number;
+  renderer_gpu_batch(handle: number, ptr: number, len: number): number;
   renderer_enable_feature_queries(handle: number): void;
   renderer_apply_layer_edits(handle: number, ptr: number, len: number): number;
   renderer_glyph_needs(handle: number): number;
@@ -182,6 +188,43 @@ export class Core {
     if (!(grid ? withBytes(this.#w, bytes, send) : send(0, 0))) throw new Error(text(output(this.#w)));
     this.#terrain = !!grid;
   }
+  #importing = false;
+  /** Replace projected features atomically. Iterables need only one page of JS objects at a time. */
+  batch(input: { source: string; crs: string; features: Iterable<object> } | { source: string; base: number; upsert?: object[]; remove?: (number | string)[] }) {
+    if (this.#importing) throw new Error('A batch import is already in progress');
+    const pageSize = 256;
+    if (!('features' in input) || (Array.isArray(input.features) && input.features.length <= pageSize)) {
+      return this.#sendBatch(input);
+    }
+    if ('base' in input || 'upsert' in input || 'remove' in input) throw new Error('Cannot mix a snapshot with edits');
+    const { source, crs, features } = input;
+    this.#importing = true;
+    try {
+      this.#sendBatch({ source, crs, part: 'begin' });
+      const page: object[] = [];
+      const send = () => {
+        this.#sendBatch({ source, features: page, part: 'append' });
+        page.length = 0;
+      };
+      for (const feature of features) {
+        page.push(feature);
+        if (page.length === pageSize) send();
+      }
+      if (page.length) send();
+      return this.#sendBatch({ source, part: 'commit' });
+    } catch (error) {
+      // Iteration and JSON.stringify can fail before the next Wasm call.
+      if (!brokenInstances.has(this.#w)) this.#sendBatch({ source, part: 'abort' });
+      throw error;
+    } finally {
+      this.#importing = false;
+    }
+  }
+  #sendBatch(input: object) {
+    const [ok, out] = call(this.#w, JSON.stringify(input), (p, n) => this.#w.renderer_gpu_batch(this.#handle, p, n));
+    if (!ok) throw new Error(text(out));
+    return new DataView(out.buffer, out.byteOffset, out.length).getUint32(0, true);
+  }
   /** Apply every edit or none. */
   edit(edits: object[]) {
     const [ok, out] = call(this.#w, JSON.stringify(edits),
@@ -201,9 +244,22 @@ export class Core {
       (p, n) => this.#w.renderer_set_feature_states(this.#handle, p, n));
     if (!ok) throw new Error(text(out));
   }
+  #drawGpu() {
+    return this.#pitch === 0 ? this.#w.renderer_gpu_frame(this.#handle)
+      : this.#w.renderer_gpu_frame_pitched(this.#handle, this.#pitch);
+  }
   gpuFrame(): Frame {
-    return this.#frame(this.#pitch === 0 ? this.#w.renderer_gpu_frame(this.#handle)
-      : this.#w.renderer_gpu_frame_pitched(this.#handle, this.#pitch), gpuFrameOutput);
+    return this.#frame(this.#drawGpu(), gpuFrameOutput);
+  }
+  /** Upload synchronously. The callback must not retain a payload view or re-enter Wasm. */
+  uploadGpuFrame(upload: (header: Header, payload: Payload) => void) {
+    if (!this.#drawGpu()) throw new Error(text(output(this.#w)));
+    const header = withOutput(this.#w, list => {
+      const [header, payload] = parseParts(list);
+      upload(header, payload);
+      return header;
+    });
+    return { header, hits: new Hits(this.#w, this.#w.renderer_take_feature_index(this.#handle)) };
   }
   /** Like `gpuFrame`, with fades and paint transitions at a time in milliseconds. It shows what is there while resources are missing. */
   gpuFrameAt(now: number, symbolFade = 300): Frame {

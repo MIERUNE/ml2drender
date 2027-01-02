@@ -70,3 +70,7 @@ libc = "0.2"
 proptest = { version = "1", default-features = false, features = ["std"] }
 # Re-encodes fixture fonts with untransformed WOFF2 tables in tests.
 brotli = { version = "7", default-features = false, features = ["std"] }
+
+[[example]]
+name = "measure_batch"
+required-features = ["gpu-prototype"]

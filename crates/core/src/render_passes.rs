@@ -91,6 +91,43 @@ impl Renderer {
         });
     }
 
+    /// The sky and the fog of the style, for a camera that can see them, and the view that it sees them in.
+    pub(crate) fn sky(&self, zoom: f64) -> Option<(render::sky::Sky, crate::View)> {
+        // The ground of a terrain is drawn as a flat picture first.
+        #[cfg(feature = "gpu-prototype")]
+        let flat = self.gpu.ground_pitch.is_some();
+        #[cfg(not(feature = "gpu-prototype"))]
+        let flat = false;
+        if flat || self.pitch == 0. && self.roll == 0. {
+            return None;
+        }
+        self.with_atmosphere(zoom, |sky, view, env, departing| {
+            (!departing && !view.tiled).then(|| (sky.sky(env, &self.paint_transitions), *view))
+        })?
+    }
+
+    /// The layer before which fog covers the ground: the one after the last that lies on it. And how much fog.
+    pub(crate) fn fog(&self, visible: &[bool], zoom: f64) -> Option<(usize, render::sky::Sky, crate::View, f64)> {
+        if self.pitch <= 60. {
+            return None;
+        }
+        let (sky, view) = self.sky(zoom)?;
+        let opacity = sky.fog_opacity(&view, self.active_warp()?);
+        let on_ground = |layer: &style::Layer| {
+            matches!(
+                layer.layer_type(),
+                LayerType::Background
+                    | LayerType::Fill
+                    | LayerType::Line
+                    | LayerType::Raster
+                    | LayerType::Hillshade
+                    | LayerType::ColorRelief
+            )
+        };
+        let last = self.style.layers.iter().zip(visible).rposition(|(layer, &show)| show && on_ground(layer))?;
+        (opacity > 0.).then_some((last + 1, sky, view, opacity))
+    }
+
     /// The same for a GPU.
     #[cfg(feature = "gpu-prototype")]
     pub(crate) fn air(&self, warp: &reproject::Warp, zoom: f64) -> Option<render::atmosphere::Air> {
@@ -279,10 +316,10 @@ impl Renderer {
         let inputs = symbol::placement::Inputs::new(ctx, &placement_input, self.tiled());
         let last = self.last_placement.take();
         // Reports, the overlay and character cells need more than the result.
-        #[cfg(feature = "label-reports")]
-        let plain = !self.label_reports;
-        #[cfg(not(feature = "label-reports"))]
-        let plain = true;
+        let plain = cfg_select! {
+            feature = "label-reports" => !self.label_reports,
+            _ => true,
+        };
         #[cfg(feature = "scene-capture")]
         let plain = plain && ctx.cells.is_none();
         let plain = plain && !self.collision_debug;

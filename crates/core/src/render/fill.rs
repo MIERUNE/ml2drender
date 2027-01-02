@@ -29,7 +29,7 @@ mod tile;
 
 use crate::hash::HashMap;
 #[cfg(feature = "cpu-extrusion")]
-pub(super) use buildings::{Building, Buildings, RoofShape, clip_wall, on_boundary};
+pub(super) use buildings::{Building, Buildings, Footprint, RoofShape, clip_wall, on_boundary};
 pub(crate) use cpu::draw;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use extrusion::{

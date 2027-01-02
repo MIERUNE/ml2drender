@@ -107,13 +107,9 @@ impl Target {
 
     #[inline]
     pub(super) fn counting_fragments(&self) -> bool {
-        #[cfg(feature = "render-tests")]
-        {
-            self.overdraw
-        }
-        #[cfg(not(feature = "render-tests"))]
-        {
-            false
+        cfg_select! {
+            feature = "render-tests" => self.overdraw,
+            _ => false,
         }
     }
 

@@ -141,10 +141,10 @@ pub(crate) struct Level {
 }
 
 // A GPU frame can outlive the texture. Share only the mip it uploads.
-#[cfg(feature = "gpu-prototype")]
-type StoredLevel = std::sync::Arc<Level>;
-#[cfg(not(feature = "gpu-prototype"))]
-type StoredLevel = Level;
+cfg_select! {
+    feature = "gpu-prototype" => { type StoredLevel = std::sync::Arc<Level>; }
+    _ => { type StoredLevel = Level; }
+}
 
 pub struct Texture {
     base: StoredLevel,

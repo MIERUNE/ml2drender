@@ -38,6 +38,8 @@ enum Op {
     Move(f64, f64),
     Zoom(f64),
     Bearing(f64),
+    /// The pitch and the roll. Steep ones show the sky and the fog.
+    Tilt(f64, f64),
     Resize(u32),
     /// Color and visibility read this state.
     Global(usize, bool),
@@ -101,6 +103,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (-2.0f64..2.0, -2.0f64..2.0).prop_map(|(x, y)| Op::Move(x, y)),
         1 => select(vec![-0.5, 0.5, 1.0]).prop_map(Op::Zoom),
         1 => select(vec![0.0, 30.0]).prop_map(Op::Bearing),
+        1 => select(vec![(0.0, 0.0), (0.0, 0.0), (0.0, 20.0), (50.0, 0.0), (72.0, 0.0), (80.0, -30.0)])
+            .prop_map(|(pitch, roll)| Op::Tilt(pitch, roll)),
         1 => select(vec![72, 96]).prop_map(Op::Resize),
         3 => (color.clone(), prop::bool::weighted(0.8)).prop_map(|(c, show)| Op::Global(c, show)),
         3 => (0..6usize, color.clone()).prop_map(|(layer, c)| Op::Color(layer, c)),
@@ -173,6 +177,7 @@ fn style(scene: &Scene, color: Option<usize>) -> String {
     json!({
         "version": 8, "sprite": "/sprite", "glyphs": "/glyphs/{fontstack}/{range}",
         "transition": {"duration": scene.transition, "delay": 0},
+        "sky": {"sky-color": ["global-state", "c"], "fog-ground-blend": 0.1, "fog-color": "#fff"},
         "state": {"c": {"default": "#0a0"}, "show": {"default": true}},
         "sources": {
             "tiles": {"type": "vector", "tiles": ["/tiles/{z}/{x}/{y}"], "maxzoom": 5},
@@ -312,6 +317,10 @@ fn run(scene: &Scene, steps: &[Step], reuse: &mut Reuse) -> Result<(), TestCaseE
                 Op::Move(x, y) => camera.jump(&mut pair, |v| v.center = [v.center[0] + x, v.center[1] + y]),
                 Op::Zoom(by) => camera.jump(&mut pair, |v| v.zoom = (v.zoom + by).clamp(2.0, 5.0)),
                 Op::Bearing(bearing) => camera.jump(&mut pair, |v| v.bearing = bearing),
+                Op::Tilt(pitch, roll) => {
+                    camera.jump(&mut pair, |_| ());
+                    pair.iter_mut().for_each(|r| assert!(r.set_pitch(pitch) && r.set_roll(roll)));
+                }
                 Op::Resize(width) => camera.jump(&mut pair, |v| v.width = width),
                 Op::Global(c, show) => {
                     let state = json!({"c": COLORS[c], "show": show}).to_string();

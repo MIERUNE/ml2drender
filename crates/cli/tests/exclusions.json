@@ -12,7 +12,6 @@
   },
   "style_properties": {
     "terrain": "terrain outside static views with zero exaggeration or below the DEM zoom range",
-    "sky": "sky",
     "font-faces": "requires the font-faces feature"
   },
   "test_options": {

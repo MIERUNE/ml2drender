@@ -100,6 +100,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Wasm function sizes and symbol sorting](wasm-functions.md)
 - [Cache replay](cache-replay.md)
 - [Tile cache accounting and memory during overlapping renders](tile-cache-budget.md)
+- [Memory with many tiles in progress](concurrent-draws.md)
 - [Reading inline GeoJSON collections](inline-geojson.md)
 - [GeoJSON tiling and clustering](geojson-tiling.md)
 - [Output-sized Mercator framebuffers](mercator-margin.md)

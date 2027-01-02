@@ -787,11 +787,10 @@ fn changed(bytes: &[u8], masks: &mut [u64]) {
 
 // Other targets have CRC or carry-less multiply instructions.
 fn crc32(bytes: &[u8]) -> u32 {
-    #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
-    let crc = crc::crc32(bytes);
-    #[cfg(not(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")))]
-    let crc = crc32fast::hash(bytes);
-    crc
+    cfg_select! {
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128") => crc::crc32(bytes),
+        _ => crc32fast::hash(bytes),
+    }
 }
 
 fn finish_chunk(bytes: &mut Vec<u8>, start: usize) {

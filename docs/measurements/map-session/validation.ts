@@ -51,7 +51,10 @@ for (const [name, fragment] of Object.entries(cases)) {
 
 // Time only the two synchronous exports. The preloaded input and each style handle
 // stay live through their call. Free the handle before starting another sample.
-const w = (await WebAssembly.instantiate(wasm, { env: { memory: createWasmMemory(wasm) } })).exports as unknown as {
+const w = (await WebAssembly.instantiate(wasm, {
+  env: { memory: createWasmMemory(wasm) },
+  ml2drender: { word_starts: () => 0, interrupted: () => 0 },
+})).exports as unknown as {
   memory: WebAssembly.Memory;
   alloc(n: number): number;
   dealloc(p: number, n: number): void;

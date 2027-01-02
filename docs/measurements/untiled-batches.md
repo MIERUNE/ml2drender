@@ -6,9 +6,68 @@ status: stable
 
 # Untiled fills and lines on WebGPU
 
-A prototype drew polygons and lines in the coordinates of a projected CRS without cutting them into tiles. With 100,000 polygons in view, a pan prepared no new vertices and moving one polygon sent 740 bytes. The same view took 213–217 ms per pan through tiles. This answers the first check of [source abstraction](../issues/source-abstraction.md#prototypes). The code is local and was not merged, so the commands cannot be replayed from this repository.
+A prototype drew polygons and lines in the coordinates of a projected CRS without cutting them into tiles. With 100,000 polygons in view, a pan prepared no new vertices and moving one polygon sent 740 bytes. The same view took 213–217 ms per pan through tiles. This answers the first check of [source abstraction](../issues/source-abstraction.md#prototypes). The original results below describe an earlier experiment. The current example and tests exercise the follow-up implementation.
 
-## Method
+## Replay the projected batch experiment
+
+The current path is opt-in under `gpu-prototype`. It uses ordered chunks of 4,096 slots, a grid for picking and camera-relative integer coordinates in the shader. A snapshot returns a revision. A patch names that revision, replaces features in place, appends new IDs and removes old ones. A stale or malformed patch fails before any changes take effect. The host can resynchronize with a full snapshot. Frame preparation still visits chunks. Moving far enough to change the origin, growing a buffer or compacting deleted slots can require larger writes.
+
+Run these commands from the repository root. The browser test uses Chrome with WebGPU.
+
+```sh
+cargo run --locked -p ml2drender --profile native --features gpu-prototype --example measure_batch -- batch 40000
+target/native/examples/measure_batch tiled 40000
+cargo test -p ml2drender --features gpu-prototype --lib gpu::tests::batches
+pnpm --filter demo-webgpu-prototype build:wasm
+node docs/measurements/untiled-memory.mjs 40000 128
+pnpm --filter demo-webgpu-prototype test:batch
+```
+
+### Memory during import and the first frame
+
+The [Node probe](untiled-memory.mjs) takes a feature count, a Wasm memory limit in MiB, an optional path to a WebGPU Wasm module and an optional number of additional edits (default 1,000). It uses the same JSON bridge as the browser prototype. The test prepares frames with queries enabled and checks the transfer sizes for a pan and repeated single-feature edits across chunks. It needs no GPU. CI exercises the 40,000 polygon case.
+
+On 2027-01-02 with Node 26.13.0, the first version of the experimental batch bridge reached 205.19 MiB of Wasm memory importing 40,000 polygons. It trapped with a 128 MiB limit. Decoding one feature at a time reduced that to 47.94 MiB at import and 84.75 MiB through presentation preparation. That version still built the entire feature array, a JSON string and a contiguous copy of each GPU frame in JavaScript.
+
+The current probe generates one parcel at a time. The bridge sends pages of 256 features. Only a successful commit replaces the active snapshot. The host reads each upload directly from Wasm before releasing the frame. For the 40,000 polygon case all 1,003 command frames matched the previous bridge byte for byte. Wasm memory stayed constant after the first frame in all three runs. Each edit changes one radius while preserving the number of vertices.
+
+| Polygons | After import, MiB | Through 1,001 edits, MiB | Pan payload | Largest edit payload |
+| ---: | ---: | ---: | ---: | ---: |
+| 40,000 | 31.50 | 84.31 | 0 B | 740 B |
+| 50,000 | 38.31 | 104.31 | 0 B | 740 B |
+| 60,000 | 47.31 | 126.31 | 0 B | 740 B |
+
+These are sizes of the imported WebAssembly memory with a maximum of 128 MiB. The 60,000 polygon run leaves little room even within Wasm. Changing polygon complexity, retaining an older selection index or replacing a live snapshot can raise the peak.
+
+### Host memory and direct upload
+
+Samples from `process.memoryUsage()` for 40,000 polygons are in MiB. The earlier run retained an array of all features during import and joined the frame in JS. The current probe uses an iterable and inspects borrowed byte ranges during the upload callback. Measurements vary with garbage collection. Each row is one observation, not a process peak.
+
+| Phase | Earlier JS heap | Current JS heap | Earlier ArrayBuffers | Current ArrayBuffers |
+| --- | ---: | ---: | ---: | ---: |
+| Snapshot accepted | 66.16 | 11.36 | 16.45 | 0.79 |
+| First frame available | 66.28 | 11.84 | 44.85 | 0.79 |
+
+In a separate run with 20,000 additional edits, Wasm remained at 84.31 MiB. Node resident memory measured 191.86 MiB at the first frame, 257.11 MiB after 1,000 edits and 211.61 MiB after 20,000 edits. Resident memory includes Node and its runtime. The probe does not allocate a GPU device. These measurements cannot establish a safe feature count for a Cloudflare Worker.
+
+### Native memory
+
+The native example starts with parsed input. At 40,000 polygons, peak allocations reached 33.6 MiB through setup and 86.9 MiB through frame preparation. The native export now reserves the exact byte count before joining frame parts. This reduced its overall peak from 133.2 to 115.4 MiB for batches and from 446.0 to 399.6 MiB for projected tiles. The Wasm bridge already hands the parts to JavaScript separately.
+
+### Native timings before the memory changes
+
+Two runs on 2027-01-02 used the same 40,000 polygons with the changes through `125439c0` and the local prototype. Projected tiles used the main branch implementation. Timing ranges show the two medians over 15 samples. Other builds were running, so use the payloads for comparison.
+
+| Path | Pan ms | Edit one ms | Next frame ms | Payload after one edit | Payload after 400 edits | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Untiled | 0.02–0.03 | 0.005–0.010 | 0.03–0.06 | 740 B | 1,339,980 B | 133.2 |
+| Projected tiles | 257–358 | 0.410–0.413 | 195–415 | 40,720,296 B | 41,177,864 B | 446.0 |
+
+The native peak measures additional allocations from renderer construction through serialization of the first frame. The caller already holds the input. Copying that array inside the measurement previously inflated the untiled peak to 181.6 MiB. At 30,000 polygons the same test measured 112.1 MiB and sent 740 bytes after one edit. These figures exclude host and GPU memory and cannot establish a safe feature count for a 128 MiB worker.
+
+The browser fixture sandwiches the batch between two ordinary tiled layers. With a 300-feature batch the edited frame sent 2,106,668 bytes across all layers. The 1024 × 1024 image matched a fresh batch byte for byte. Against the tiled CPU image, 270 pixels differed by more than 32 levels in at least one RGB channel. All six frames drew every layer.
+
+## Original method
 
 The base was [`179252bf`](https://github.com/MIERUNE/ml2drender/commit/179252bf), measured on 2027-01-01 on an Apple silicon Mac. The native release build had LTO turned off and the `gpu-prototype` feature on.
 
@@ -18,7 +77,7 @@ The two tiled columns give the core the same polygons as inline GeoJSON in longi
 
 Times cover the preparation of a frame on the CPU. They leave out the upload, drawing on the GPU and presentation, so they are not input latency.
 
-## Results
+## Original results
 
 | 100,000 polygons | Untiled | Tiles, projected view | Tiles, Web Mercator |
 | --- | ---: | ---: | ---: |
@@ -57,7 +116,7 @@ Edits through tiles in Web Mercator are already small. The gain is largest in a 
 
 The CPU render tests were not run, since the drawing code of the CPU renderer did not change.
 
-## Limits
+## Limits of the original prototype
 
 | Distance from the origin | Largest error at 66 px per meter |
 | ---: | ---: |

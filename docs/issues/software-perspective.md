@@ -6,7 +6,7 @@ status: draft
 
 # Experimental software perspective
 
-For ordinary Mercator and globe views, call `Renderer::set_pitch(degrees)` before `needs()` and draw with `render()`. This path projects geometry directly. It accepts 0 through 60 degrees and keeps tiles level. Mercator buildings are part of the standard build. See [camera measurements](../measurements/tilted-camera.md).
+For ordinary Mercator and globe views, call `Renderer::set_pitch(degrees)` before `needs()` and draw with `render()`. This path projects geometry directly. It accepts 0 through 85 degrees and keeps tiles level. Mercator buildings are part of the standard build. See [camera measurements](../measurements/tilted-camera.md).
 
 The core crate's `gpu-prototype` feature enables an experimental software perspective pass for terrain, elevated lines and globe buildings. It consumes the WebGPU prototype's meshes in Rust and needs no GPU device, matching the goal that the CPU renderer does not give up on MapLibre Style Spec visual features without a GPU. When a view has neither terrain nor elevated geometry, `render_at_pitch` uses the ordinary renderer and restores the previous pitch after drawing. For external tile sources set the intended pitch before resource discovery so distant tiles are available.
 

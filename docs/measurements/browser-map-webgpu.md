@@ -31,7 +31,23 @@ With one change for each display refresh, as during a drag, this many frames sho
 | 50,000 parcels | 26–27 | 61 |
 | 2,000 parcels | 60–61 | 60–61 |
 
-Some edits of 50,000 parcels take longer: the 95th percentile is 18.5–19.0 ms with WebGPU, where the median is 2.2 ms. The cause is not known yet.
+## The first edit
+
+The first edits of a large source took longer than later ones, which shows as a hitch when a drag starts. Two costs came together:
+
+- The tiles did not record which feature each part came from, so the first edit made the tiles it touched again, with their geometry. The renderer now finds those rows in the original collection and [patches the tile](fill-bucket-patches.md) from the first edit on.
+- Drawing leaves out the hits for feature queries, and an edit has to build those of the frame on screen first. The worker now builds them once a frame has stayed for 0.2 seconds. This also saves the first query the wait. An edit within that time still pays for them. So does a map with `execution: 'main'`, where the work would block the page.
+
+Milliseconds until the page has issued the drawing, for the same canvas and for 40 edits after a pause, in two runs each. The first edit also includes finding the change in the declared collection for the first time.
+
+| Scene | Renderer | First edit, before | After | 95th percentile, before | After |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 50,000 parcels | WebGPU | 69.3–71.2 | 12.3–14.1 | 17.5–18.4 | 3.3–3.6 |
+| | CPU | 133.3–146.4 | 105.7–150.2 | 39.1–45.9 | 35.0–44.6 |
+| 2,000 parcels | WebGPU | 8.8–10.8 | 4.7–5.1 | 3.3 | 1.5–3.4 |
+| | CPU | 25.8–29.6 | 20.7–22.2 | 10.1–14.9 | 8.6–10.9 |
+
+On the CPU, drawing the whole view takes most of the first edit, and the runs at 50,000 parcels are too far apart to show a difference.
 
 ## Reading pictures back
 
