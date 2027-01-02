@@ -435,7 +435,6 @@ impl VectorCache {
 /// combinations are unrepresentable and non-vector sources do not carry unused hash maps or DEM
 /// parameters.
 pub(crate) enum SourceStorage {
-    #[cfg(feature = "gpu-prototype")]
     Batch(Box<crate::batch::Batch>),
     Vector {
         tiled: TileCache,
@@ -514,12 +513,10 @@ impl Source {
         }
     }
 
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn batch(&self) -> Option<&crate::batch::Batch> {
         if let SourceStorage::Batch(batch) = &self.storage { Some(batch) } else { None }
     }
 
-    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn remove_batch(&mut self) {
         if self.batch().is_some() {
             self.storage = Self::geojson_storage();
@@ -567,7 +564,6 @@ impl Source {
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
             SourceStorage::GeoJson { .. } | SourceStorage::None => None,
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => None,
         }
     }
@@ -579,7 +575,6 @@ impl Source {
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
             SourceStorage::GeoJson { .. } | SourceStorage::None => None,
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => None,
         }
     }
@@ -607,7 +602,6 @@ impl Source {
         match &self.storage {
             SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
             SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => None,
         }
     }
@@ -617,7 +611,6 @@ impl Source {
         match &mut self.storage {
             SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
             SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => None,
         }
     }
@@ -688,7 +681,6 @@ impl Source {
             | SourceStorage::RasterDem { tiled, .. } => Some(&tiled.last_used),
             SourceStorage::GeoJson { last_used, .. } => Some(last_used),
             SourceStorage::None => None,
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => None,
         }
     }
@@ -816,7 +808,6 @@ impl Source {
         }
         // A compatible style keeps the committed rows and replaces the base
         // definition used when the host detaches the batch.
-        #[cfg(feature = "gpu-prototype")]
         if matches!(old.storage, SourceStorage::Batch(_)) {
             return Self { storage: old.storage, ..Self::from_compiled(def) };
         }
@@ -908,7 +899,6 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::None => {}
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => {}
         }
     }
@@ -926,7 +916,6 @@ impl Source {
             }
             SourceStorage::RasterDem { dem_tiles, .. } => dem_tiles.get_mut().clear(),
             SourceStorage::Raster { .. } | SourceStorage::None => {}
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => {}
         }
     }
@@ -968,7 +957,6 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::Raster { .. } | SourceStorage::None => {}
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => {}
         }
     }
@@ -1045,7 +1033,6 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::None => {}
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => {}
         }
     }
@@ -1113,7 +1100,6 @@ impl Source {
                 }
             }
             SourceStorage::None => {}
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => {}
         }
     }
@@ -1229,7 +1215,6 @@ impl Source {
                 tiles + slopes
             }
             SourceStorage::None => 0,
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => 0,
         }
     }
@@ -1264,7 +1249,6 @@ impl Source {
                 }
             }
             SourceStorage::None => {}
-            #[cfg(feature = "gpu-prototype")]
             SourceStorage::Batch(_) => {}
         }
     }

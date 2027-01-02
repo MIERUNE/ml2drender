@@ -27,7 +27,8 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 | Terminal map | [Experimental example](../examples/terminal/README.md) |
 | Interactive WebGPU maps | [Experimental option](../README.md#draw-with-webgpu) of `createBrowserMap` for globes and flat maps in Web Mercator and explicit CRSs. Tilt and terrain are in the [prototype](../examples/webgpu-prototype/README.md) only. |
 | Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates and feature queries. Browser controls follow the projected grid. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
-| SVG export | [Design proposal](issues/rendering-backends.md#candidate-svg-export) |
+| Browser tests without WebGL | Private [`@ml2d/testing`](../packages/testing/README.md) package for Playwright and Vitest browser mode. See [open gaps](issues/testing-package.md). |
+| SVG export | [Design proposal](issues/svg-export.md) |
 
 ## What should agree across outputs
 

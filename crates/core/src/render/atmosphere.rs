@@ -34,7 +34,7 @@ pub(crate) struct Air {
     /// and `camera` are relative to the latter.
     pub(crate) tilt: Option<[f32; 2]>,
     /// The sine and cosine of the roll, which comes before the tilt on the way from the screen.
-    roll: [f32; 2],
+    pub(crate) roll: [f32; 2],
 }
 
 /// Undo the roll of a direction from the screen, whose y goes up.

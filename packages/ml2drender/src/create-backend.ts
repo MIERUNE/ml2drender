@@ -12,7 +12,7 @@ import { encoder, wasmLimit } from './wasm-memory.ts';
 
 /** What independent images do without. `onArrival` marks a session. */
 export type FrameSettings = Partial<Pick<BackendSettings,
-  'queryable' | 'reusePixelBuffer' | 'retryPolicy' | 'onArrival' | 'onInvalidate' | 'onError' | 'painter'>> & { symbolFadeDuration?: number };
+  'queryable' | 'reusePixelBuffer' | 'retryPolicy' | 'onArrival' | 'onInvalidate' | 'onError' | 'painter' | 'cpuFallback'>> & { symbolFadeDuration?: number };
 
 /** `frames` draws a changing view: a session's, or that of the demo's renderer (`internal/continuous.ts`).
  * Without it the backend draws independent images and its layers cannot be edited. */
@@ -22,7 +22,7 @@ export async function createBackend(
 ): Promise<WasmBackend> {
   const {
     queryable = false, reusePixelBuffer = false, retryPolicy = 'backoff', onArrival, onInvalidate, onError, symbolFadeDuration = 0,
-    painter,
+    painter, cpuFallback,
   } = frames ?? {};
   const shared = options.cache?.shared;
   if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
@@ -54,6 +54,7 @@ export async function createBackend(
   let sourceFilters: string | undefined;
   let snapshot: StyleSnapshot;
   let input: StyleInput;
+  let styleJson: string | undefined;
   const reuseStyle = shared ? shared.reuseStyle && options.cache?.reuseStyle !== false : !!options.cache?.reuseStyle;
   if (style instanceof CompiledStyle) {
     if (options.sourceFilters !== undefined) {
@@ -81,6 +82,7 @@ export async function createBackend(
     sourceFilters = sourceFiltersJson(options);
     const [prepared, preparedSnapshot] = prepareStyle(style, sourceFilters, onArrival ? 'session' : undefined);
     snapshot = preparedSnapshot;
+    styleJson = prepared;
     input = options.localGlyphs?.length
       ? { json: prepared, glyphs: packGlyphs(options.localGlyphs), key: Symbol() }
       : reuseStyle ? prepared : encoder.encode(prepared);
@@ -130,6 +132,7 @@ export async function createBackend(
     retryPolicy,
     onArrival,
     painter,
+    cpuFallback,
     fixed: !frames,
-  }, wasm, input, snapshot, sourceFilters);
+  }, wasm, input, snapshot, sourceFilters, styleJson);
 }

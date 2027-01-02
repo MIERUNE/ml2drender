@@ -7,12 +7,14 @@ use super::{
     line_segment, mvt, num, outside_clip, outside_clip_padded, pattern, raster, signed_area, subset_in_tile,
 };
 
+mod batch;
 mod build;
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod building_paint;
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod buildings;
 mod cap;
+pub(crate) use batch::draw_batch;
 mod cpu;
 #[cfg(all(test, any(feature = "cpu-extrusion", feature = "gpu-prototype")))]
 pub(super) use buildings::ROOF_HEIGHTS;
@@ -35,9 +37,11 @@ pub(super) use buildings::RoofShape;
 #[cfg(feature = "cpu-extrusion")]
 pub(super) use buildings::{Building, Buildings, Footprint, clip_wall, on_boundary};
 pub(crate) use cpu::draw;
+#[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
+pub(crate) use extrusion::ImageList;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use extrusion::{
-    ExtrusionLight, ExtrusionMesh, GlobeBuildings, ImageList, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
+    ExtrusionLight, ExtrusionMesh, GlobeBuildings, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
 };
 use interior::{BucketCaches, FillPainter, draw_polygon};
 use paint::{FillLayerPaint, FillPaint};

@@ -11,10 +11,7 @@ use crate::{
     ActiveProjection, Error, FeatureIndex, LayerType, Renderer, View,
     layer_draw::{FullDraw, LayerPass},
     query::Plane,
-    render::{
-        self,
-        raster::{for_each_pixel, for_each_run},
-    },
+    render::{self, raster::for_each_run},
     reproject::Warp,
     sprite::StyleImage,
     style::Layer,
@@ -202,6 +199,7 @@ impl Renderer {
                 let eval = self.eval_context(self.transform.zoom);
                 let mut ctx = self.ctx_for(&globe.flat);
                 ctx.globe = Some(&globe);
+                let light = render::ExtrusionLight::new(self.style.light.as_deref(), &ctx);
                 let mut raster = GlobeRaster {
                     size: [width, height],
                     depth: &mut depth,
@@ -242,6 +240,7 @@ impl Renderer {
                             &tiles,
                             clip,
                             &camera,
+                            &light,
                             None,
                             index.as_deref_mut(),
                             Some(&mut raster),
@@ -979,12 +978,8 @@ fn shade(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], p: [Point; 
     });
 }
 
-pub(super) fn rasterize(
-    size: [usize; 2],
-    depth: &mut [f32],
-    p: [Point; 3],
-    mut paint: impl FnMut(usize, f64, [f64; 3]),
-) {
+#[cfg(test)]
+fn rasterize(size: [usize; 2], depth: &mut [f32], p: [Point; 3], mut paint: impl FnMut(usize, f64, [f64; 3])) {
     rasterize_with_discard(size, depth, p, |i, z, b| {
         paint(i, z, b);
         true
@@ -992,13 +987,14 @@ pub(super) fn rasterize(
 }
 
 // A discarded sample must leave both the color and the previous depth intact.
+#[cfg(test)]
 fn rasterize_with_discard(
     [w, h]: [usize; 2],
     depth: &mut [f32],
     p: [Point; 3],
     mut paint: impl FnMut(usize, f64, [f64; 3]) -> bool,
 ) {
-    for_each_pixel(w, h, p.map(|[x, y, _]| [x as f64, y as f64]), |x, y, b| {
+    crate::render::raster::for_each_pixel(w, h, p.map(|[x, y, _]| [x as f64, y as f64]), |x, y, b| {
         let i = y * w + x;
         let z = dot(b, p.map(|v| v[2] as f64));
         if (z as f32) < depth[i] && paint(i, z, b) {
@@ -1219,9 +1215,15 @@ fn wall_normal([a, b, _]: &[[u32; 4]; 3]) -> [f64; 3] {
 }
 
 /// The vertical gradient and the occlusion of a wall at a height above its foot.
-fn wall_shade(above: f64, height: f64, [ao, radius, gradient]: [f64; 3]) -> [f64; 2] {
+fn wall_shade(
+    light: &render::ExtrusionLight,
+    above: f64,
+    face: &[[u32; 4]; 3],
+    [ao, radius, gradient]: [f64; 3],
+) -> [f64; 2] {
     let above = above.max(0.);
-    let grad = if gradient > 0. && height > 0. { 0.72 + 0.28 * (above / height).min(1.) } else { 1. };
+    let [height, foot] = [face[1][3], face[2][3]].map(|v| f64::from(f32::from_bits(v)));
+    let grad = if gradient > 0. && height > 0. { light.gradient(above, foot, foot + height) } else { 1. };
     [grad, if radius > 0. { ao * (1. - above / radius).max(0.) } else { 0. }]
 }
 
@@ -1250,7 +1252,6 @@ fn paint_patterned(
         let shown = render::pattern::display_size(image);
         let is_wall = face[2][0] == super::WALL_TAG;
         let bottom = f64::from(point(face[0])[2]);
-        let height = f64::from(f32::from_bits(face[1][3]));
         let alpha = face[0][3].to_le_bytes()[3];
         for tri in extrusion_triangles(face) {
             // The normal, the height above the foot of a wall, and the place in the repeats.
@@ -1329,7 +1330,7 @@ fn paint_patterned(
                             let shade = if let Some(shade) = fixed_light {
                                 shade
                             } else if let Some(n) = fixed_wall_normal {
-                                let [grad, ao] = wall_shade(ab.unwrap_or(0.) * inv_q, height, wall);
+                                let [grad, ao] = wall_shade(light, ab.unwrap_or(0.) * inv_q, face, wall);
                                 light.pattern(n, ao, grad)
                             } else {
                                 let n = np.unwrap().map(|c| c * inv_q);
@@ -1374,7 +1375,7 @@ fn paint_building(
 ) {
     let rows = mesh.rows.packed();
     for face in rows.as_chunks::<3>().0 {
-        let [a, b, c] = *face;
+        let [a, _, c] = *face;
         let base = a[3].to_le_bytes();
         let color = [0, 1, 2].map(|k| f32::from(base[k]) / 255.);
         // A wall has the same normal everywhere.
@@ -1383,7 +1384,7 @@ fn paint_building(
             let rgb: [Pixel; 3] = std::array::from_fn(|i| {
                 let (normal, shade, grad) = if let Some((normal, z)) = upright {
                     let above = f64::from(point(tri[i])[2]) - z;
-                    let [grad, shade] = wall_shade(above, f64::from(f32::from_bits(b[3])), wall);
+                    let [grad, shade] = wall_shade(light, above, face, wall);
                     (normal, shade, grad)
                 } else {
                     (roof_normal(face, i), 0., 1.)

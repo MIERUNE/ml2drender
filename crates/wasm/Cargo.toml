@@ -12,15 +12,16 @@ name = "ml2drender_wasm"
 crate-type = ["cdylib"]
 
 [features]
-cpu-extrusion = ["ml2d-render/cpu-extrusion"]
+cpu = ["ml2d-render/cpu"]
+cpu-extrusion = ["cpu", "ml2d-render/cpu-extrusion"]
 gpu-prototype = ["ml2d-render/gpu-prototype"]
-interruptible = []
+interruptible = ["cpu"]
 font-faces = ["ml2d-render/font-faces"]
-default = ["extra-encoders"]
+default = ["cpu", "extra-encoders"]
 extra-encoders = []
 
 [dependencies]
-ml2d-render = { path = "../core" }
+ml2d-render = { path = "../core", default-features = false }
 
 [lints]
 workspace = true

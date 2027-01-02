@@ -27,17 +27,22 @@ import { type Core, type GlyphRequests, released, type Requests, WasmResourceLoa
 
 function encodePixels(w: WasmExports, ptr: number, len: number, width: number, height: number, format: ImageFormat) {
   if (format === 'png') return w.encode_png(ptr, len, width, height);
-  if (format === 'webp') return w.encode_webp(ptr, len, width, height);
+  if (format === 'webp') {
+    if (!w.encode_webp) throw new Error('This WASM build does not support WebP encoding');
+    return w.encode_webp(ptr, len, width, height);
+  }
   if ('webp' in format) {
     if (!w.encode_webp_lossy) throw new Error('This WASM build does not support lossy WebP encoding');
     return w.encode_webp_lossy(ptr, len, width, height, format.webp);
   }
+  if (!w.encode_jpeg) throw new Error('This WASM build does not support JPEG encoding');
   return w.encode_jpeg(ptr, len, width, height, format.jpeg);
 }
 
-/** Returns the status of a draw, or `painted` if its picture is not in the output. */
-type Finish = (handle: number, oldest: number, core: object) => number | typeof painted;
+/** Returns the status of a draw, or `painted` / `needsCpu` if its picture is not in the output. */
+type Finish = (handle: number, oldest: number, core: object) => number | typeof painted | typeof needsCpu;
 const painted = Symbol('painted');
+const needsCpu = Symbol('needs CPU');
 
 /** What a backend is created with. None of it changes afterwards. */
 export interface BackendSettings {
@@ -69,6 +74,8 @@ export interface BackendSettings {
   painter?: GpuPainter | string;
   /** Independent images never edit layers. Their styles skip what only edits need. */
   fixed: boolean;
+  /** Lazily created CPU fallback backend when this Wasm module has no CPU rasterizer. */
+  cpuFallback?: () => Promise<WasmBackend>;
 }
 
 /** The core in WASM, with resources fetched once for overlapping renders. */
@@ -93,8 +100,15 @@ export class WasmBackend implements Backend {
   private readonly resources: WasmResourceLoader;
   /** JSON, its bytes, an isolated snapshot including host glyphs, or a caller-owned compiled style. */
   private style: StyleInput;
+  /** Latest full style JSON for syncing a lazily loaded CPU fallback backend. */
+  private styleJson?: string;
   private glyphPattern?: RegExp;
   private images?: ImageSet;
+  /** Lazily initialized CPU backend for GPU-only Wasm builds. */
+  private cpuPromise?: Promise<WasmBackend>;
+  private cpuBackend?: WasmBackend;
+  private cpuStyleSync = false;
+  private cpuImagesSync = false;
   snapshot: StyleSnapshot;
   readonly sourceFilters?: string;
 
@@ -104,11 +118,13 @@ export class WasmBackend implements Backend {
     style: StyleInput,
     snapshot: StyleSnapshot,
     sourceFilters?: string,
+    styleJson?: string,
   ) {
     this.settings = settings;
     this.wasm = wasm;
     this.coordinates = wasmCoordinates(wasm);
     this.style = style;
+    this.styleJson = styleJson;
     this.snapshot = snapshot;
     this.sourceFilters = sourceFilters;
     if (!settings.loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
@@ -120,6 +136,56 @@ export class WasmBackend implements Backend {
       url => this.snapshot.isTileDocument(url),
       error => this.noteCrash(error),
     );
+  }
+
+  private get hasCpu(): boolean {
+    return !!this.wasm.renderer_render;
+  }
+
+  /** Replace the style and replay any recorded snapshot edits onto a lazily created or resynced backend. */
+  syncFromSnapshot(json: string, snapshot: StyleSnapshot): void {
+    this.setStyle(json, snapshot);
+    const replay = snapshot.replay;
+    if (replay) {
+      this.guardWasm(() => {
+        const w = this.wasm;
+        const live = this.idleCore();
+        if (live) check(w, withText(w, replay, (ptr, len) => w.renderer_apply_layer_edits(live.handle, ptr, len)));
+      });
+    }
+  }
+
+  private async ensureCpu(): Promise<WasmBackend> {
+    if (!this.settings.cpuFallback) {
+      throw new Error('This WASM build has no CPU renderer');
+    }
+    this.cpuPromise ??= this.settings.cpuFallback().then(backend => {
+      if (this.disposed) {
+        backend.dispose();
+        throw new Error('Renderer has been disposed');
+      }
+      this.cpuBackend = backend;
+      this.cpuStyleSync = false;
+      this.cpuImagesSync = !this.images;
+      return backend;
+    }, error => {
+      this.cpuPromise = undefined;
+      throw error;
+    });
+    const cpu = await this.cpuPromise;
+    if (this.disposed) throw new Error('Renderer has been disposed');
+    if (!this.cpuStyleSync) {
+      // Compiled styles keep their prepared input as bytes. Decode only if the CPU fallback is used.
+      const input = isCompiledStyleRef(this.style) ? this.style.input : this.style;
+      this.styleJson ??= typeof input === 'string' ? input : isLocalStyle(input) ? input.json : new TextDecoder().decode(input);
+      cpu.syncFromSnapshot(this.styleJson, this.snapshot);
+      this.cpuStyleSync = true;
+    }
+    if (!this.cpuImagesSync) {
+      cpu.setImages(this.images);
+      this.cpuImagesSync = true;
+    }
+    return cpu;
   }
 
   /** Use the same tile, sprite and glyph pipeline for the browser demo's GPU command stream. */
@@ -146,6 +212,14 @@ export class WasmBackend implements Backend {
     const { painter } = this.settings;
     const gpu = !format && !view.tiled && typeof painter === 'object' ? painter : undefined;
     let fallback = typeof painter === 'string' ? painter : painter && frame?.software;
+    // When this Wasm module has no CPU rasterizer, delegate straight to the lazily loaded CPU module.
+    if (!this.hasCpu && (!gpu || fallback)) {
+      const cpu = await this.ensureCpu();
+      const result = await cpu.render(view, state, signal, frame, format);
+      this.isLoading = cpu.isLoading;
+      this.isFading = cpu.isFading;
+      return fallback !== undefined ? { ...result, fallback } : result;
+    }
     let bitmap: ImageBitmap | undefined;
     // A GPU draws the exact center as fast as a center on whole pixels.
     if ((!gpu || fallback) && frame?.panOrigin && this.wasm.renderer_screen_center && this.wasm.renderer_set_pixel_pan && !('projjson' in view)) {
@@ -157,6 +231,7 @@ export class WasmBackend implements Backend {
     const { wasm, coordinates, settings: { queryable } } = this;
     let fading = false;
     let loading = false;
+    let deferredToCpu = false;
     const bytes = await this.run(
       view,
       new Uint8Array(),
@@ -188,6 +263,10 @@ export class WasmBackend implements Backend {
           }
           fallback = picture.refused;
         }
+        if (!this.wasm.renderer_render) {
+          deferredToCpu = true;
+          return needsCpu;
+        }
         if (view.tiled || (!onInvalidate && !fadeDuration && nowMs === undefined)) {
           result = this.wasm.renderer_render(handle, oldest);
         } else if (frame?.interrupt && onInvalidate && this.wasm.renderInterruptible) {
@@ -195,7 +274,7 @@ export class WasmBackend implements Backend {
           if (result === 3) throw interruptedFrame;
         } else {
           result = this.wasm.renderer_render_frame_ms?.(handle, oldest, nowMs ?? performance.now(), fadeDuration)
-            ?? this.wasm.renderer_render_frame(handle, oldest, fadeDuration ? (nowMs ?? performance.now()) / fadeDuration : NaN);
+            ?? this.wasm.renderer_render_frame!(handle, oldest, fadeDuration ? (nowMs ?? performance.now()) / fadeDuration : NaN);
         }
         fading = result === 2;
         this.isFading = fading;
@@ -209,15 +288,26 @@ export class WasmBackend implements Backend {
       },
       format,
     );
+    if (deferredToCpu) {
+      const cpu = await this.ensureCpu();
+      const result = await cpu.render(view, state, signal, frame, format);
+      this.isLoading = cpu.isLoading;
+      this.isFading = cpu.isFading;
+      return fallback !== undefined ? { ...result, fallback } : result;
+    }
     return { bytes, isLoading: loading, isFading: fading, camera, index, attributions, bitmap, fallback };
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+    if (!this.wasm.renderer_export_tile) throw new Error('This WASM build does not support tile export');
     return this.run(box, encoder.encode(source), undefined, signal, undefined, this.wasm.renderer_export_tile);
   }
 
   // Encoding needs no renderer. A frame can outlive the one that drew it.
   async encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>> {
+    if (format !== 'png' && !this.wasm.encode_webp && this.settings.cpuFallback) {
+      return (await this.ensureCpu()).encode(rgba, width, height, format);
+    }
     return this.guardInstance(() => {
       const w = this.wasm;
       const run = (ptr: number, len: number) => encodePixels(w, ptr, len, width, height, format);
@@ -337,7 +427,9 @@ export class WasmBackend implements Backend {
       }
       this.releaseGlyphStyle();
       this.style = this.settings.reuseStyle && next instanceof Uint8Array ? json : next;
+      this.styleJson = json;
       this.snapshot = snapshot;
+      this.cpuStyleSync = false;
       if (!this.settings.loadGlyphs) this.glyphPattern = glyphPattern(snapshot.glyphs);
     });
   }
@@ -367,6 +459,7 @@ export class WasmBackend implements Backend {
         }
       }
       this.snapshot.record(captured);
+      this.cpuStyleSync = false;
       if (live) {
         // A deleted generation loses its selection even if the next draw
         // presents exactly the same snapshot of feature state.
@@ -400,6 +493,8 @@ export class WasmBackend implements Backend {
       try {
         this.writeImages(core, images);
         this.images = images;
+        if (this.cpuBackend) this.cpuBackend.setImages(images);
+        else this.cpuImagesSync = false;
         this.resources.refreshNotifications(core);
       } finally {
         if (!brokenInstances.has(this.wasm)) this.release(core);
@@ -419,11 +514,16 @@ export class WasmBackend implements Backend {
 
   pauseDiscovery(): void {
     this.resources.pauseDiscovery();
+    this.cpuBackend?.pauseDiscovery();
   }
 
   retryFailed(): boolean {
-    if (this.disposed || !this.core || this.core.retired) return false;
-    return this.resources.retryFailed(this.core);
+    let retried = false;
+    if (!this.disposed && this.core && !this.core.retired) {
+      retried = this.resources.retryFailed(this.core);
+    }
+    if (this.cpuBackend?.retryFailed()) retried = true;
+    return retried;
   }
 
   // Local handles are unique to this snapshot. No other renderer can hit
@@ -443,6 +543,9 @@ export class WasmBackend implements Backend {
     if (this.disposed) return;
     this.pauseDiscovery();
     this.disposed = true;
+    this.cpuBackend?.dispose();
+    this.cpuBackend = undefined;
+    this.cpuPromise = undefined;
     const projection = projections.get(this.wasm);
     if (projection) {
       projections.delete(this.wasm);
@@ -487,12 +590,12 @@ export class WasmBackend implements Backend {
   }
 
   get crashed(): boolean {
-    return !!this.broken || brokenInstances.has(this.wasm);
+    return !!this.broken || brokenInstances.has(this.wasm) || !!this.cpuBackend?.crashed;
   }
 
   private assertInstance() {
     if (this.crashed) {
-      throw new Error('The renderer crashed earlier; create a new one', { cause: this.broken });
+      throw new Error('The renderer crashed earlier; create a new one', { cause: this.broken ?? this.cpuBackend?.broken });
     }
   }
 
@@ -596,7 +699,8 @@ export class WasmBackend implements Backend {
         this.setView(core.handle, view, projjsonBytes);
         if (state !== undefined) this.setState(core, state);
         if (source.length > 0 || core.hasExportSource) {
-          check(w, withBytes(w, source, (ptr, len) => w.renderer_set_export_source(core.handle, ptr, len)));
+          if (!w.renderer_set_export_source) throw new Error('This WASM build does not support tile export');
+          check(w, withBytes(w, source, (ptr, len) => w.renderer_set_export_source!(core.handle, ptr, len)));
           core.hasExportSource = source.length > 0;
         }
         w.renderer_set_ticket(core.handle, ticket);
@@ -677,6 +781,7 @@ export class WasmBackend implements Backend {
       const previous = core.previousOutput;
       core.previousOutput = undefined;
       const status = finish(core.handle, oldest, core);
+      if (status === needsCpu) return new Uint8Array();
       check(w, status);
       if (notify) {
         this.resources.markDrawn(core, ticket, this.isLoading);
