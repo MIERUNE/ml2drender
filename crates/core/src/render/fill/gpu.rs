@@ -335,11 +335,7 @@ pub(crate) fn prepare<'a>(
     clip: [usize; 4],
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
-    mut index: Option<&mut crate::FeatureIndex>,
 ) -> Result<Vec<TileShapes>, Error> {
-    if let Some(idx) = &mut index {
-        idx.begin_layer(layer, clip);
-    }
     let Some(lp) = FillLayerPaint::new(layer, ctx, tiles, Pass::All) else { return Ok(Vec::new()) };
     let outline = match (lp.antialias, lp.outline_hidden) {
         (false, _) => Outline::None,
@@ -355,46 +351,29 @@ pub(crate) fn prepare<'a>(
             let pattern = pattern::TilePattern::new(ctx, &shapes.tile);
             Repeat::Fill { offset: pattern.corner(), along: pattern.tile_ratio, outlined: lp.has_outline_color }
         });
-        if let Some(idx) = &mut index {
-            // Hit-test the clipped output triangles, including holes and the projection rim.
-            let tf = tiles.iter().find(|tf| tf.tile == shapes.tile).unwrap();
-            let bucket = fill_bucket_for_tile(layer, ctx, tf, lp.rounding);
-            idx.begin_tile(tf.mask);
-            if !shapes.projected {
-                let bend = ctx.bend(&tf.tile, false).expect("the same as in the shapes");
-                let (mut mesh, mut shaper) = (Mesh::default(), Shaper::default());
-                for slot in 0..bucket.slots() {
-                    mesh.vertices.clear();
-                    mesh.indices.clear();
-                    bucket.add(slot, 0, &mut mesh, &mut shaper);
-                    for tri in mesh.indices.as_chunks::<3>().0 {
-                        idx.fill_triangle(tri.map(|v| {
-                            let at = v as usize * shapes.stride;
-                            bend.eval([0, 1].map(|i| f32::from_bits(mesh.vertices[at + i]) as f64))
-                        }));
-                    }
-                    idx.finish_feature(tf, bucket.feature(slot));
-                }
-                continue;
-            }
-            let super::super::gpu::Geometry::All(mesh, _, _) = &shapes.geometry else { unreachable!() };
-            let mut previous = None;
-            for tri in mesh.indices.as_chunks::<3>().0 {
-                let slot = mesh.vertices[tri[0] as usize * shapes.stride + 2] as usize;
-                if let Some(last) = previous.replace(slot)
-                    && slot != last
-                {
-                    idx.finish_feature(tf, bucket.feature(last));
-                }
-                idx.fill_triangle(tri.map(|v| {
-                    let at = v as usize * shapes.stride;
-                    [0, 1].map(|i| f32::from_bits(mesh.vertices[at + i]) as f64)
-                }));
-            }
-            if let Some(slot) = previous {
-                idx.finish_feature(tf, bucket.feature(slot));
-            }
-        }
     }
     Ok(shapes)
+}
+
+/// The hits of a tile in a projected view from the triangles that it draws, which are cut where the map ends.
+pub(super) fn query_triangles(
+    bucket: &Rc<FillBucket>,
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    clip: [usize; 4],
+    index: &mut crate::FeatureIndex,
+) {
+    let stride = if layer.paint_properties().is_set(ex::style::Paint::FillPattern) { 5 } else { FillBucket::STRIDE };
+    let mesh = crate::render::gpu::Projected::mesh(stride, |out| bucket.project(layer, ctx, tf, clip, out));
+    let slot = |tri: &[u32; 3]| (mesh.vertices[tri[0] as usize * stride + 2] & !EDGE) as usize;
+    for of_slot in mesh.indices.as_chunks::<3>().0.chunk_by(|a, b| slot(a) == slot(b)) {
+        for tri in of_slot {
+            index.fill_triangle(tri.map(|v| {
+                let at = v as usize * stride;
+                [0, 1].map(|i| f32::from_bits(mesh.vertices[at + i]) as f64)
+            }));
+        }
+        index.finish_feature(tf, bucket.feature(slot(&of_slot[0])));
+    }
 }
