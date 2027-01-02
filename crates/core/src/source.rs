@@ -713,8 +713,10 @@ impl Source {
                 let start = patched.len();
                 // A tile that is made again, such as one with few features, does not affect the others.
                 if patchable
-                    && let Some(ordinals) = tile_rows.get(&t)
                     && let VectorLayers::Ready(arc) = layers
+                    && arc.first().is_some_and(|layer| layer.features.len() > geojson::PATCHED_TILE)
+                    // Tiles from before the first edit have no rows yet.
+                    && let ordinals = tile_rows.entry(t).or_insert_with(|| index.original_rows(t))
                     && let Some(layer) = Arc::make_mut(arc).first_mut()
                     && index.try_patch_tile(t, layer, ordinals, dirty.changed_rows(), &mut patched)
                 {

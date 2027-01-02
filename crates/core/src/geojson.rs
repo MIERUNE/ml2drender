@@ -502,15 +502,8 @@ impl GeoJsonIndex {
 
     /// Visit the features whose bounds may touch the tile, in drawing order.
     fn visit(&self, clip: &TileClip, mut f: impl FnMut(usize, &GFeature)) {
-        let limit = [-clip.x1, -clip.y1, clip.x0, clip.y0].map(|v| -round_down(v));
-        let Some(rows) = &self.edits else {
-            for (world, run) in self.features.iter().enumerate() {
-                if !run.is_empty() {
-                    self.visit_unchanged(world, 0, run, limit, &mut f);
-                }
-            }
-            return;
-        };
+        let Some(rows) = &self.edits else { return self.visit_original(clip, f) };
+        let limit = clip.limit();
         for (world, start, run) in rows.runs(&self.features) {
             match start {
                 Some(start) => self.visit_unchanged(world, start, run, limit, &mut f),
@@ -519,10 +512,31 @@ impl GeoJsonIndex {
         }
     }
 
+    /// Like `visit`, but without the edits.
+    fn visit_original(&self, clip: &TileClip, mut f: impl FnMut(usize, &GFeature)) {
+        for (world, run) in self.features.iter().enumerate() {
+            if !run.is_empty() {
+                self.visit_unchanged(world, 0, run, clip.limit(), &mut f);
+            }
+        }
+    }
+
+    /// The `(world, row)` ordinals of a tile that was made before the first edit, and that no edit has touched
+    /// until now. Only features that an edit has touched can differ from the original ones in such a tile.
+    pub(crate) fn original_rows(&self, tile: crate::tile::TileId) -> Vec<(u8, usize)> {
+        let clip = TileClip::new(tile.z, tile.x, tile.y, &self.options);
+        let mut scratch = ClipScratch::default();
+        let mut ordinals = Vec::new();
+        self.visit_original(&clip, |world, source| {
+            clip.emit(source, &mut scratch, |_| ordinals.push((world as u8, source.row)));
+        });
+        ordinals
+    }
+
     /// The tile `z/x/y` as a single vector tile layer with extent 8192, plus an optional
     /// per-feature `(world, row)` ordinal table when edits are active on a large non-clustered tile
     /// (enabling O(log N) in-place tile patching on subsequent `update_geojson` calls without
-    /// adding any allocation to cold or small renders).
+    /// adding any allocation to cold or small renders). An edit gets those of older tiles from `original_rows`.
     pub(crate) fn tile_with_rows(&self, z: u8, x: u32, y: u32) -> (Layer, Option<Vec<(u8, usize)>>) {
         if self.cluster.is_none() && !self.options.line_metrics && self.edits.is_some() {
             let clip = TileClip::new(z, x, y, &self.options);
@@ -536,7 +550,7 @@ impl GeoJsonIndex {
                 });
             });
             let layer = Layer { name: String::new(), extent: EXTENT as u32, features };
-            let ordinals = (layer.features.len() > 256).then_some(ordinals);
+            let ordinals = (layer.features.len() > PATCHED_TILE).then_some(ordinals);
             return (layer, ordinals);
         }
         (self.tile(z, x, y), None)
@@ -589,6 +603,9 @@ impl GeoJsonIndex {
     }
 }
 
+/// Tiles with more features are patched by an edit, instead of made again.
+pub(crate) const PATCHED_TILE: usize = 256;
+
 #[derive(Default)]
 struct ClipScratch {
     pts: Vec<[i32; 2]>,
@@ -616,6 +633,11 @@ impl TileClip {
         let (y0, y1) = ((y as f64 - b) / z2, (y as f64 + 1.0 + b) / z2);
         let tolerance = if z == options.maxzoom { 0.0 } else { options.tolerance / (z2 * EXTENT) };
         Self { x, y, z2, x0, x1, y0, y1, tolerance, sq: tolerance * tolerance, line_metrics: options.line_metrics }
+    }
+
+    /// What the bounds of a feature in the tile have to touch.
+    fn limit(&self) -> [f32; 4] {
+        [-self.x1, -self.y1, self.x0, self.y0].map(|v| -round_down(v))
     }
 
     // Only measured lines emit more than one feature per clipped geometry.
@@ -1172,6 +1194,43 @@ mod tests {
         assert!(!index.try_patch_tile(tile, &mut layer, &[(1, 0), (1, 1)], &[0, 1], &mut patched));
         assert_eq!(patched, [(tile, 42)]);
         assert!(matches!(layer.features[0].geometry, Geometry::Point([4096, _])));
+    }
+
+    #[test]
+    fn rows_of_a_tile_from_before_the_first_edit_match_its_features() {
+        // Some parts lie outside a tile, across its edge, in two worlds or in several rows of it.
+        let features: Vec<J> = (0..400)
+            .map(|i| {
+                let (x, y) = (f64::from(i % 40) * 9.0 - 178.0, f64::from(i / 40) * 12.0 - 55.0);
+                let geometry = match i % 4 {
+                    0 => json!({"type":"Point","coordinates":[x,y]}),
+                    1 => json!({"type":"MultiPoint","coordinates":[[x,y],[-x,-y]]}),
+                    2 => json!({"type":"Polygon","coordinates":[[[x,y],[x+20.,y],[x+20.,y+9.],[x,y]]]}),
+                    _ => json!({"type":"GeometryCollection","geometries":[
+                        {"type":"LineString","coordinates":[[x,y],[x+15.,y+30.]]}, {"type":"Point","coordinates":[x,y]}]}),
+                };
+                json!({"type":"Feature","id":i,"properties":{},"geometry":geometry})
+            })
+            .collect();
+        let data = json!({"type":"FeatureCollection","features":features});
+        let mut index = geojson_index(&data, &json!({}));
+        index.enable_updates(&data);
+        let before: Vec<_> = [(0, 0, 0), (1, 0, 0), (1, 1, 1), (2, 3, 1)]
+            .map(|(z, x, y)| (crate::tile::TileId { z, x, y }, index.tile(z, x, y)))
+            .into();
+        // The edit replaces a feature, which the rows of an older tile have to ignore.
+        index.commit_update(index.prepare_update(&[], &[]).unwrap());
+        let (layer, rows) = index.tile_with_rows(0, 0, 0);
+        assert!(layer.features.len() > PATCHED_TILE);
+        assert_eq!(rows.unwrap(), index.original_rows(before[0].0));
+        let moved = json!({"type":"Feature","id":1,"properties":{},"geometry":null});
+        index.commit_update(index.prepare_update(&[moved], &[]).unwrap());
+        for (tile, layer) in &before {
+            let rows = index.original_rows(*tile);
+            assert!(rows.is_sorted());
+            let ids = layer.features.iter().map(|f| f.id.as_ref().unwrap().wire_id().unwrap() as usize);
+            assert!(ids.eq(rows.iter().map(|&(_, row)| row)), "{tile:?}");
+        }
     }
 
     #[test]
