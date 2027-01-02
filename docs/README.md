@@ -38,3 +38,4 @@ Each record has YAML frontmatter with `type`, `title` matching the first heading
 2. Record an experiment as a `Measurement` with `status: stable` under `measurements/` or `measurements/integration/`. Include the revision, inputs, reproduction steps and results. Link it from the issue.
 3. When a choice affects the architecture, write a numbered `ADR` in `decisions/`. Start with `draft`. On acceptance, record the date, set `status: stable` and link the decision from the issue and both ADR indexes.
 4. Close a resolved issue with `status: deprecated` and a link to the outcome. Move its index entry to a closed section. When a new record replaces an old one, keep the old file and set `superseded_by` to the relative path of its replacement.
+
