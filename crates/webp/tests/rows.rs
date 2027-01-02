@@ -57,3 +57,19 @@ fn invalid_input() {
     assert_eq!(encoder.push_rows(&[0; 4]), Err(Error::NotOpaque));
     assert_eq!(encoder.finish(), Err(Error::Dimensions));
 }
+
+#[test]
+fn replay_across_multiple_coefficient_chunks() {
+    let (w, h) = (321, 193);
+    let mut seed = 1u32;
+    let pixels: Vec<_> = (0..w * h)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [r, g, b, _] = seed.to_le_bytes();
+            [r, g, b, 255]
+        })
+        .collect();
+    for quality in [80, 100] {
+        check(pixels.as_flattened(), w, h, true, quality, &[1, 37, 16, 9]);
+    }
+}
