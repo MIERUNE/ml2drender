@@ -127,10 +127,27 @@ fn draw_tessellated(
         match dash {
             None => {
                 if let Some(layout) = tile.feature_layout(style, f)
+                    && tile.keeps_width(values, dpr)
                     && let Some(painter) = style.thin_painter(values, layout, true, &tf.tile, tile.clip)
                 {
-                    tile.draw_thin(&painter, target, geom, i, scratch);
-                    continue;
+                    let Some(globe) = &tile.globe else {
+                        tile.draw_thin(&painter, target, geom, i, scratch);
+                        continue;
+                    };
+                    let (paths, LineScratch { segments, vertices, .. }) =
+                        (tess.slice(fl).source_paths(), &mut *scratch);
+                    if tile.draw_quad_paths(
+                        &painter,
+                        target,
+                        |p| globe.to_screen(p),
+                        paths,
+                        fl.is_polygon(),
+                        None,
+                        segments,
+                        vertices,
+                    ) {
+                        continue;
+                    }
                 }
             }
             Some(texture) => {
@@ -158,7 +175,7 @@ fn draw_tessellated(
                     if tile.draw_quad_paths(
                         &painter,
                         target,
-                        quad,
+                        |p| quad.eval(p),
                         tess.slice(fl).source_paths(),
                         fl.is_polygon(),
                         dash,
