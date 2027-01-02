@@ -30,7 +30,7 @@ This is the workflow that needs everything ml2drender has: the original coordina
 
 - Answer [which vertices are near a point](issues/editing-candidates.md) from the presented frame, then edges.
 - Move single vertices of a feature without sending the whole feature again.
-- Settle on [one columnar input](issues/source-abstraction.md) for large collections. Two formats for the same rows would double the work in every binding.
+- Complete the [columnar input](issues/source-abstraction.md) for large collections that [#1041](https://github.com/MIERUNE/ml2drender/pull/1041) starts behind a Cargo feature. Points, multipolygons and the bindings are still missing. Keep to this one format, since a second would double the work in every binding.
 - Draw [orthophotos as raster windows](issues/source-abstraction.md#what-a-raster-window-needs), also on WebGPU.
 
 It is done when the example passes the checks in [ADR 0010](decisions/0010-interactive-editing.md#before-adoption) and [ADR 0008](decisions/0008-source-access.md) can be accepted, with a drag measured in a browser from input to the presented frame.
