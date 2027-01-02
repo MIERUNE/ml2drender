@@ -23,6 +23,8 @@ pub struct Layer {
     pub filter_id: usize,
     pub blend: Option<LayerBlend>,
     pub promote_id: Option<String>,
+    /// Property key when `layout["text-field"]` is `["get", key]` or `["to-string", ["get", key]]`.
+    pub(crate) text_field_get: Option<std::sync::Arc<str>>,
     // Compile after filtering finds drawable features. Layers sharing layout can have different paint.
     pub line_plan: PlanSlot,
     pub fill_plan: PlanSlot,
@@ -70,6 +72,7 @@ impl Layer {
             filter_id: filter_batch.as_ref().map_or(index, |group| group.index()),
             blend,
             promote_id: None,
+            text_field_get: None,
             line_plan: Default::default(),
             fill_plan: Default::default(),
             circle_plan: Default::default(),
@@ -196,6 +199,7 @@ impl Style {
             "/sky/sky-horizon-blend-transition",
         ]
         .map(|path| json.pointer(path).map(crate::render::atmosphere::parse_timing).unwrap_or_default());
+        let mut text_field_gets = extract_text_field_gets(&json);
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let (parsed, editor) = if editable {
             ex::style::Style::parse_lenient_with_editor(json)
@@ -209,7 +213,7 @@ impl Style {
         let atmosphere = parts
             .sky
             .map(|sky| Arc::new(crate::render::atmosphere::Atmosphere::new(sky, parts.light, atmosphere_timing)));
-        let (layers, symbols) = Self::prepare_layers(&parts.layers, &source_filters);
+        let (layers, symbols) = Self::prepare_layers(&parts.layers, &source_filters, &mut text_field_gets);
         let transition = parts.transition.unwrap_or_default();
         let state_readers = layers.iter().enumerate().filter_map(|(i, layer)| state_reader(i, layer)).collect();
         let sprites = parts
@@ -323,6 +327,7 @@ impl Style {
     fn prepare_layers(
         compiled: &ex::style::CompiledLayers,
         filters: &SourceFilters,
+        text_field_gets: &mut HashMap<String, std::sync::Arc<str>>,
     ) -> (Vec<Layer>, Vec<(usize, usize)>) {
         let mut layers: Vec<Layer> = Vec::with_capacity(compiled.len());
         let filter_groups = compiled.filter_groups();
@@ -331,7 +336,11 @@ impl Style {
             if spec.layer_type() == &ex::style::LayerType::Symbol {
                 symbols.push((index, spec.layout_zoom_group_index()));
             }
-            layers.push(Layer::prepare(index, spec, filter_batch.map(Arc::new), filters));
+            let mut layer = Layer::prepare(index, spec, filter_batch.map(Arc::new), filters);
+            if !text_field_gets.is_empty() {
+                layer.text_field_get = text_field_gets.remove(layer.id());
+            }
+            layers.push(layer);
         }
         (layers, symbols)
     }
@@ -362,6 +371,44 @@ impl Style {
         }
         projection.globeness(&env)
     }
+}
+
+/// Extract `<key>` when `layout["text-field"]` is `["get", "<key>"]` or `["to-string", ["get", "<key>"]]`.
+pub(crate) fn extract_direct_text_field_get(value: &J) -> Option<std::sync::Arc<str>> {
+    let arr = value.as_array()?;
+    match arr.as_slice() {
+        [op, key] if op.as_str() == Some("get") => key.as_str().map(std::sync::Arc::from),
+        [op, inner] if op.as_str() == Some("to-string") => {
+            let [op2, key] = inner.as_array()?.as_slice() else { return None };
+            (op2.as_str() == Some("get")).then(|| key.as_str()).flatten().map(std::sync::Arc::from)
+        }
+        _ => None,
+    }
+}
+
+fn extract_text_field_gets(json: &J) -> HashMap<String, std::sync::Arc<str>> {
+    let mut map = HashMap::default();
+    let Some(layers) = json.get("layers").and_then(J::as_array) else { return map };
+    for layer in layers {
+        if let Some(id) = layer.get("id").and_then(J::as_str)
+            && let Some(tf) = layer.pointer("/layout/text-field")
+            && let Some(key) = extract_direct_text_field_get(tf)
+        {
+            map.insert(id.to_owned(), key);
+        }
+    }
+    if !map.is_empty() {
+        for layer in layers {
+            if layer.get("layout").is_none()
+                && let Some(id) = layer.get("id").and_then(J::as_str)
+                && let Some(target) = layer.get("ref").and_then(J::as_str)
+                && let Some(key) = map.get(target).cloned()
+            {
+                map.entry(id.to_owned()).or_insert(key);
+            }
+        }
+    }
+    map
 }
 
 #[cfg(test)]
