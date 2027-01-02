@@ -569,6 +569,15 @@ impl Warp {
         self.proj.globe_rotate_clip_limits(lng, lat, 0.0, 0.0)
     }
 
+    /// Whether this is a flat map under a tilted camera, for which `globe_clip_at` is affine.
+    pub(crate) fn is_flat_ground(&self) -> bool {
+        #[cfg(feature = "gpu-prototype")]
+        if self.relief.is_some() {
+            return false;
+        }
+        self.globe && self.globeness == 0.0 && self.tilt().is_some()
+    }
+
     /// The same for Mercator `p` (world = 1).
     pub(crate) fn globe_clip_at(&self, p: [f64; 2]) -> Option<([f64; 3], [f64; 2])> {
         self.proj.flat_clip(p).or_else(|| self.globe_clip([p[0] * 360.0 - 180.0, tile::mercator_lat(p[1])]))

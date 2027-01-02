@@ -1,6 +1,9 @@
 //! Moving a line must move both the stroke and its local query hits.
 
-use super::{LineBucket, LineGeom, strip::KEEP_HIDDEN};
+use super::{
+    LineBucket, LineGeom,
+    strip::{KEEP_HIDDEN, TRIANGLES_ONLY},
+};
 use crate::{
     Renderer, View, frame_bench::FramePath, projection::test_crs, proptests::cases, reproject::ProjectedView, tile,
 };
@@ -155,7 +158,7 @@ fn tilted(view: &View, [pitch, roll]: [f64; 2], globe: bool, paint: &J, cap: &st
         "sources":{"s":{"type":"geojson","data":{
             "type":"Feature","properties":{},"geometry":{"type":"MultiLineString","coordinates":lines}
         }}},
-        "layers":[{"id":"l","type":"line","source":"s","layout":{"line-cap":cap,"line-join":cap},"paint":paint}]
+        "layers":[{"id":"l","type":"line","source":"s","layout":{"line-cap":cap,"line-join":if cap == "butt" { "miter" } else { "round" }},"paint":paint}]
     });
     let mut r = Renderer::new(&style.to_string(), *view).unwrap();
     assert!(r.set_pitch(pitch));
@@ -308,4 +311,78 @@ fn a_globe_draws_thin_lines_without_triangles() {
     assert!(!raw(10., 20., false));
     // The globe bends too much here.
     assert!(!raw(2., 2., false));
+}
+
+/// Draw with `draw` as it is, and from triangles alone.
+fn with_triangles(draw: impl Fn() -> Vec<u8>) -> [Vec<u8>; 2] {
+    let actual = draw();
+    TRIANGLES_ONLY.set(true);
+    let expected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&draw));
+    TRIANGLES_ONLY.set(false);
+    [actual, expected.unwrap()]
+}
+
+/// How many pixels differ by more than `limit` in alpha.
+fn differing([a, b]: &[Vec<u8>; 2], limit: u8) -> usize {
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| a[3].abs_diff(b[3]) > limit).count()
+}
+
+proptest! {
+    #![proptest_config(cases(96))]
+    /// Strokes on the ground under a tilted camera look like their triangles. A flat end may take in one more pixel.
+    #[test]
+    fn thin_tilted_lines_match_their_triangles(
+        center in (-170.0..170.0f64, -75.0..75.0f64),
+        zoom in 4.0..18.0f64,
+        bearing in -180.0..180.0f64,
+        tilt in (1.0..85.0f64, prop_oneof![Just(0.), -180.0..180.0f64]),
+        (width, blur) in (0.3..8.0f64, prop_oneof![Just(0.), 0.0..2.0f64]),
+        translate in prop_oneof![Just([0., 0.]), Just([9., -7.])],
+        round in any::<bool>(),
+        ratio in prop::sample::select(vec![1., 2.]),
+        // Joins differ by design, as on a flat map.
+        line in (prop::array::uniform2(-0.2..0.2f64), prop::array::uniform2(-0.2..0.2f64)),
+    ) {
+        let view = View {
+            center: [center.0, center.1], zoom, bearing, pixel_ratio: ratio, width: 256, height: 192, tiled: false, margin: 0,
+        };
+        let paint = json!({"line-width":width, "line-blur":blur, "line-translate":translate, "line-color":"#000"});
+        let cap = if round { "round" } else { "butt" };
+        let lines = [vec![line.0, line.1]];
+        let both = with_triangles(|| tilted(&view, [tilt.0, tilt.1], false, &paint, cap, &lines));
+        let [near, far] = [16, 48].map(|limit| differing(&both, limit));
+        prop_assert!(near <= 4 && far <= if round { 0 } else { 2 }, "{near} and {far} pixels differ");
+    }
+}
+
+#[test]
+fn a_tilted_map_draws_thin_lines_without_triangles() {
+    let view = View {
+        center: [139.7, 35.7],
+        zoom: 12.3,
+        bearing: 20.,
+        pixel_ratio: 1.,
+        width: 256,
+        height: 192,
+        tiled: false,
+        margin: 0,
+    };
+    // Turns of many sizes, and a part far from the camera.
+    let lines = [
+        vec![[-0.1, 0.05], [-0.05, 0.], [0., 0.03], [0.01, -0.02], [0.012, 0.02], [0.1, 0.01]],
+        vec![[-0.1, 0.15], [0., 0.2], [0.1, 0.15]],
+    ];
+    for cap in ["round", "butt"] {
+        let draw = |width: f64| {
+            let paint = json!({"line-width":width, "line-color":"rgba(0, 0, 0, 0.5)"});
+            with_triangles(|| tilted(&view, [60., 0.], false, &paint, cap, &lines))
+        };
+        let both = draw(3.);
+        let drawn = both[1].as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        assert!(both[0] != both[1], "{cap}: drawn from triangles");
+        let far = differing(&both, 24);
+        assert!(far * 50 < drawn, "{cap}: {far} of {drawn} pixels differ");
+        let wide = draw(20.);
+        assert!(wide[0] == wide[1], "{cap}: a wide stroke changed");
+    }
 }
