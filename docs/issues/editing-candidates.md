@@ -32,6 +32,8 @@ presented.nearestVertices(point, { radius: 8, sources: ['parcels'], exclude: [dr
 
 `point`, `radius` and `distance` are in CSS pixels and `xy` is in CRS units. `path` and `vertex` locate the vertex in the original geometry. Order the results by distance and break ties by a fixed rule, so that equal inputs give equal answers. Vertices of different features at the same coordinates all appear, which lets an editor find a shared corner. The editor decides whether to move them together.
 
+The [thin editing libraries](../decisions/0010-interactive-editing.md#proposed-decision) of all platforms build on this query, so it lives in the renderer. Browsers need it first. Node.js and Python do not expose it as public API.
+
 Add edges after vertices. Each needs the index of the segment and the closest point on it. An editor can derive intersections, extensions and right angles from these.
 
 Limit the query to batches. Tiled sources hold clipped and rounded paths and cannot give the original vertex, so report them as unsupported instead of returning an approximation.
@@ -42,6 +44,7 @@ The query is optional and covers the visible features of the presented frame. Fo
 
 - **Without a GPU.** Can the batch data leave `gpu-prototype` so that CPU sessions accept the same edits and answer the same queries, even while they [draw the source through tiles](../decisions/0008-source-access.md#coordinate-spaces)?
 - **Moving single vertices.** How much does a drag gain when it sends the moved vertices instead of whole features? Measure it from JavaScript to the presented frame.
+- **The Worker.** A query to a map in a Worker is asynchronous. Does a snap that arrives one frame late disturb a drag?
 - **Features not loaded.** How does an editor tell that there is no candidate from data that is missing?
 - **Features with many vertices.** Measure a long coastline before choosing an index.
 - **The dragged feature.** Replacing one feature in place keeps its position in the layer order. Compare this with hiding it and drawing a preview from a small source, including translucent fills that overlap.
@@ -51,7 +54,7 @@ The query is optional and covers the visible features of the presented frame. Fo
 1. Accept batches in `MapSession`, with the fallback for views and layers that cannot draw them.
 2. Add the vertex query.
 3. Build the [shared vertex example](../decisions/0010-interactive-editing.md#before-adoption) under `examples/`.
-4. Add only what the example shows to be missing. Edge candidates and moving single vertices are the likely next steps.
+4. Add only what the example shows to be missing. Edge candidates and moving, adding and removing single vertices through `MapSession` are the likely next steps.
 
 ## Checks
 
