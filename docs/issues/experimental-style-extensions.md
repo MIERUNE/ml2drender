@@ -42,7 +42,7 @@ Four adjacent topics already have dedicated design issues and are cross-linked r
 
 ## Prioritization against core constraints
 
-Every candidate is evaluated against the same rules: pure Rust with no C dependencies, Sans-IO core, CPU/WebGPU output parity, default Wasm under 2.5 MB gzip (splitting to a Cargo feature or optional module if one feature adds more than 10% gzip), no regression on 2D render benchmarks, and staying within the Cloudflare Workers 128 MB isolate budget.
+Every candidate is evaluated against the same rules: pure Rust with no C dependencies, Sans-IO core, CPU/WebGPU output parity, splitting to a Cargo feature or optional module if one feature adds more than 10% to the gzipped default Wasm, no regression on 2D render benchmarks, and staying within the Cloudflare Workers 128 MB isolate budget.
 
 ### Higher synergy for near-term exploration
 

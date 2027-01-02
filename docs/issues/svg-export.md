@@ -65,7 +65,7 @@ Not every MapLibre layer maps cleanly to SVG primitives. Keep vector layers edit
 
 ### 5. Binary size and packaging
 
-Under [ADR 0009](../decisions/0009-pitched-views.md#alternatives-and-consequences), the standard Wasm module must stay within the 2.5 MB gzip budget and must not regress flat 2D rendering time. Gate SVG export behind an opt-in Cargo feature (`svg-export`) during prototyping. Measure its raw and `gzip -9` Wasm delta before deciding whether it belongs in the standard build, behind a feature flag, or in an on-demand module under [Optional Wasm modules](wasm-modules.md).
+Under [ADR 0009](../decisions/0009-pitched-views.md#alternatives-and-consequences), a feature that adds more than 10% to the gzipped standard Wasm module should be considered for a separate one, and flat 2D rendering must not get slower. Gate SVG export behind an opt-in Cargo feature (`svg-export`) during prototyping. Measure its raw and `gzip -9` Wasm delta before deciding whether it belongs in the standard build, behind a feature flag, or in an on-demand module under [Optional Wasm modules](wasm-modules.md).
 
 ## Order of work
 
