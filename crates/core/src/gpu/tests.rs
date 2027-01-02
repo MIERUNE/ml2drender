@@ -4283,7 +4283,11 @@ fn software_globe_buildings_follow_zoom_and_visibility() {
             r.set_view(View { width: 256, height: 256, zoom, bearing: 31., ..view() });
             let visible = !hidden && zoom >= min;
             let label = (projection, min, hidden, zoom);
-            assert_eq!(r.set_gpu_pitch(45.), !visible || (projection == "globe" && zoom >= 12.), "{label:?}");
+            assert_eq!(
+                r.set_gpu_pitch(45.),
+                !visible || (cfg!(feature = "cpu-extrusion") && projection == "globe" && zoom >= 12.),
+                "{label:?}"
+            );
             let pixels = r.render_at_pitch(45.).unwrap();
             let center = (128 * 256 + 128) * 4;
             let pixel = &pixels[center..center + 4];
@@ -4347,7 +4351,7 @@ fn software_projected_buildings_use_the_output_extent() {
     crs.bearing = 19.;
     r.set_projected_view(&crs).unwrap();
     r.enable_feature_queries();
-    assert!(r.set_gpu_pitch(0.));
+    assert_eq!(r.set_gpu_pitch(0.), cfg!(feature = "cpu-extrusion"));
     assert!(!r.set_gpu_pitch(40.));
     for terrain in [false, true] {
         if terrain {
@@ -4382,9 +4386,11 @@ fn software_perspective_uses_shared_patterned_buildings_and_restores_pitch() {
     assert_ne!(hits, "[]");
     assert_eq!(r.screen_camera().unwrap().pitch, 20.);
     assert!(r.render().unwrap() == original);
-    assert!(r.set_pitch(55.));
-    assert!(r.render().unwrap() == pixels);
-    assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), hits);
+    if cfg!(feature = "cpu-extrusion") {
+        assert!(r.set_pitch(55.));
+        assert!(r.render().unwrap() == pixels);
+        assert_eq!(r.take_feature_index().unwrap().query_json(query).unwrap(), hits);
+    }
     // Prepare the same tile cover that render_at_pitch will draw.
     r.set_pitch(0.);
     r.prepare_perspective_at_pitch(55.).unwrap();
@@ -4693,9 +4699,12 @@ fn projected_style_dem_and_buildings_follow_the_output_camera() {
         assert_eq!(gpu.header["projectedDrape"], true);
         let draws = gpu.header["draws"].as_array().unwrap();
         for kind in ["terrain", "extrusion", "line", "fill"] {
-            assert!(draws.iter().any(|d| d["kind"] == kind && d["rotation"].is_null()), "{kind}");
+            // Only an untilted view leaves buildings in units of their tile, with a place of their own.
+            let held = kind == "extrusion" && pitch == 0.;
+            let placed = |d: &J| d["rotation"].is_null() != held && d["bend"].is_null() != held;
+            assert!(draws.iter().any(|d| d["kind"] == kind && placed(d)), "{kind}");
         }
-        assert!(r.gpu.extrusions.is_empty());
+        assert_eq!(r.gpu.extrusions.is_empty(), pitch != 0.);
         let idx = r.take_feature_index().unwrap();
         let hits = idx.query_json(r#"{"bounds":[128,128,128,128]}"#).unwrap();
         assert_ne!(hits, "[]");

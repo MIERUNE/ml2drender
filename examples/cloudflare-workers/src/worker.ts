@@ -1,5 +1,5 @@
-import { createCache, MapRenderer, type SharedCache, type StyleSpecification } from '@ml2drender/wasm';
-import wasm from '@ml2drender/wasm/renderer.wasm';
+import { createCache, MapRenderer, type SharedCache, type StyleSpecification } from '@ml2d/render';
+import wasm from '@ml2d/render/renderer.wasm';
 import { type Documents, expiry, remember } from './documents.ts';
 import { HttpError, parse } from './request.ts';
 

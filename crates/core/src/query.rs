@@ -9,7 +9,7 @@ pub(crate) use extrusion::BuildingTile;
 mod fill;
 mod line;
 mod source;
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod surface;
 mod symbol;
 mod tile;
@@ -305,7 +305,7 @@ impl LayerIndex {
             info: LayerInfo {
                 id: layer.id().to_owned(),
                 kind: match layer.layer_type() {
-                    #[cfg(feature = "cpu-extrusion")]
+                    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
                     crate::LayerType::FillExtrusion => "fill-extrusion",
                     crate::LayerType::Fill => "fill",
                     crate::LayerType::Line => "line",

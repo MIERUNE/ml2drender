@@ -215,7 +215,7 @@ export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer' | 'm
    * and globes with the GPU and downloads a larger Wasm module. Where it cannot, such as in a browser without WebGPU,
    * after the device is lost, or for a style with terrain or an unsupported layer, the CPU draws the frame. Read `renderer`
    * and `fallback` of the presented map to see which one did and why. With `'webgpu'`, `wasm` must be the module
-   * `@ml2drender/wasm/webgpu.wasm`. Buildings (`fill-extrusion`) show only with that module.
+   * `@ml2d/render/webgpu.wasm`. Buildings (`fill-extrusion`) show only with that module.
    * @experimental
    */
   renderer?: 'cpu' | 'webgpu';

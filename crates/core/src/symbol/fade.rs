@@ -227,6 +227,14 @@ impl Fades {
             .any(|labels| labels.iter().any(|l| l.placement.fade != Some(l.target.map(|v| u8::from(v) as f32))));
     }
 
+    /// A retained repaint skips placement. Like a full draw at the same zoom,
+    /// it ends the moving placement interval even if the clock hasn't advanced.
+    pub(crate) fn reuse_settled_placement(&mut self, time: f64, zoom: f64) {
+        debug_assert!(!self.pending);
+        self.last = Some((time, zoom));
+        self.zoom_commit = None;
+    }
+
     pub fn update(
         &mut self,
         time: f64,

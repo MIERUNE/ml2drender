@@ -2659,3 +2659,63 @@ fn a_tall_building_shows_from_a_tile_whose_ground_does_not() {
     assert_eq!(red(10.), 0);
     assert!(red(80.) > 300, "{}", red(80.));
 }
+
+proptest::proptest! {
+    #![proptest_config(crate::proptests::cases(96))]
+
+    /// A renderer that keeps nothing leaves out the footprints that its picture does not need.
+    #[test]
+    fn one_shot_pictures_match_those_from_whole_tiles(
+        x in -0.006f64..0.006,
+        y in -0.006f64..0.006,
+        zoom in 14.2f64..18.5,
+        bearing in proptest::sample::select(vec![0., 0., 31., 200.]),
+        pitch in proptest::sample::select(vec![0., 0., 0., 45.]),
+        tiled in proptest::bool::ANY,
+        opacity in proptest::sample::select(vec![json!(1), json!(0.6), json!(["case", [">", ["get", "h"], 50], 0.5, 1])]),
+        // Without shadows and ground occlusion, buildings out of view cannot matter.
+        plain in proptest::bool::weighted(0.7),
+        flat in proptest::bool::ANY,
+        rounded in proptest::bool::weighted(0.2),
+        translate in proptest::array::uniform2(-90.0f64..90.),
+        // Shares the bucket of the first layer, but is moved elsewhere.
+        two in proptest::bool::ANY,
+    ) {
+        let mut style = town(40.);
+        if plain {
+            style["light"]["shadow-intensity"] = json!(0);
+            style["layers"][1]["paint"]["fill-extrusion-ambient-occlusion-ground-intensity"] = json!(0);
+        }
+        if flat {
+            style["layers"][1]["layout"] = json!({});
+        }
+        if rounded {
+            style["layers"][1]["layout"]["fill-extrusion-rounded-corner-distance"] = json!(4);
+        }
+        style["layers"][1]["paint"]["fill-extrusion-opacity"] = opacity;
+        style["layers"][1]["paint"]["fill-extrusion-translate"] = json!(translate);
+        if two {
+            let layers = style["layers"].as_array_mut().unwrap();
+            let mut other = layers[1].clone();
+            other["id"] = json!("c");
+            other["paint"]["fill-extrusion-color"] = json!("#08f");
+            other["paint"]["fill-extrusion-translate"] = json!([-translate[1], translate[0]]);
+            layers.push(other);
+        }
+        let view = if tiled {
+            let n = 2f64.powi(zoom as i32);
+            let at = |v: f64| ((0.5 + v / 360.) * n) as u32;
+            View::tile(zoom as u8, at(x), at(y), 256)
+        } else {
+            View { zoom, width: 171, height: 123, ..camera_view([x, y], bearing) }
+        };
+        let draw = |keep: bool| {
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            r.set_keep_buckets(keep);
+            assert!(tiled || r.set_pitch(pitch));
+            assert!(r.needs().is_empty());
+            r.render().unwrap()
+        };
+        proptest::prop_assert!(draw(false) == draw(true));
+    }
+}

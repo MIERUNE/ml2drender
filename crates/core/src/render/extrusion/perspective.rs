@@ -215,8 +215,7 @@ pub(super) struct Roof {
     pub(super) m_per_px: f64,
 }
 
-/// The strips of a curved profile from its ridge to the eaves.
-const STRIPS: usize = 8;
+use crate::render::roof::STRIPS;
 
 /// Zero where `a * x + b * y + c` is.
 type Line = [f64; 3];
@@ -367,34 +366,6 @@ impl Roof {
     pub(super) fn facets(&self, triangle: [Point; 3], creases: &Creases, emit: &mut impl FnMut(&[Point])) {
         let Some(radial) = &self.radial else { return creases.split(&triangle, emit) };
         radial.facets(triangle, self.shape, emit);
-    }
-}
-
-impl RadialFootprint {
-    pub(in crate::render) fn facets(&self, triangle: [Point; 3], shape: RoofShape, emit: &mut impl FnMut(&[Point])) {
-        let c = self.center;
-        for wedge in &self.wedges {
-            // Zero on the two sides and positive between them.
-            let through = |[x, y]: Point, s: f64| [-y * s, x * s, (y * c[0] - x * c[1]) * s];
-            let sides = [through(wedge.e0, 1.), through(wedge.e1, -1.)];
-            if sides.iter().any(|&s| triangle.iter().all(|&p| side(s, p) <= 0.)) {
-                continue;
-            }
-            let mut lines = Vec::new();
-            if shape == RoofShape::Dome {
-                let [x, y] = wedge.grad_t;
-                lines.extend((1..STRIPS).map(|i| {
-                    let t = (std::f64::consts::FRAC_PI_2 * i as f64 / STRIPS as f64).sin();
-                    [x, y, -x * c[0] - y * c[1] - t]
-                }));
-            }
-            Space::Screen.split(&triangle, &sides, &mut |part| {
-                let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
-                if sides.iter().all(|&s| side(s, middle) > 0.) {
-                    Space::Screen.split(part, &lines, emit);
-                }
-            });
-        }
     }
 }
 

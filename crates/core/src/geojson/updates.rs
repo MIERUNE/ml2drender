@@ -1,5 +1,5 @@
 //! Per-renderer changes to an inline collection. Static draws do not build a row table.
-use super::{EXTENT, GFeature, GeoJsonIndex, J, Options, Parts, convert_feature, wrap};
+use super::{EXTENT, GFeature, GeoJsonIndex, J, Names, Options, Parts, convert_feature, wrap};
 use crate::{
     Error,
     hash::{HashMap, HashSet},
@@ -236,6 +236,7 @@ impl GeoJsonIndex {
         let tolerance = (o.tolerance / ((1u64 << o.maxzoom) as f64 * EXTENT)).powi(2);
         let mut seen = HashSet::default();
         let mut converted = Vec::with_capacity(upsert.len());
+        let mut names = Names::default();
         for f in upsert {
             let id =
                 feature_key(f, o).ok_or_else(|| Error::Style("Expected a GeoJSON Feature with a stable ID".into()))?;
@@ -256,7 +257,7 @@ impl GeoJsonIndex {
                 return Err(Error::Style("Expected a GeoJSON geometry or null".into()));
             }
             let mut features = Vec::new();
-            convert_feature(&mut features, f, &f["geometry"], 0, tolerance, o);
+            convert_feature(&mut features, &mut names, f, &f["geometry"], 0, tolerance, o);
             converted.push((id, wrap(features, o)));
         }
         Ok(Update { initial, remove, upsert: converted })

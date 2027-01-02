@@ -1,5 +1,5 @@
-import { Map, Marker, Overlay, useMap, usePresentedMap, type Camera, type MapHandle, type MapProps } from '@ml2drender/react';
-import type { MapPointerEvent, StyleSpecification, SubmitOutcome } from '@ml2drender/wasm';
+import { Map, Marker, Overlay, useMap, usePresentedMap, type Camera, type MapHandle, type MapProps } from '@ml2d/react';
+import type { MapPointerEvent, StyleSpecification, SubmitOutcome } from '@ml2d/render';
 import { memo, StrictMode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {

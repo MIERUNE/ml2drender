@@ -1,4 +1,4 @@
-import { getFrameUpdate, type RenderedImage } from '@ml2drender/wasm';
+import { getFrameUpdate, type RenderedImage } from '@ml2d/render';
 
 /** Use as the draw callback of session.present on a dedicated 2D canvas. */
 export function canvasPresenter(ctx: CanvasRenderingContext2D) {

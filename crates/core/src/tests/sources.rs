@@ -516,7 +516,8 @@ fn extrusion_only_attribution_follows_supported_views() {
     });
     let view = View::tile(2, 1, 1, 512);
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
-    if cfg!(feature = "cpu-extrusion") {
+    // Resource discovery runs before the host chooses a CPU render or a GPU frame.
+    if cfg!(any(feature = "cpu-extrusion", feature = "gpu-prototype")) {
         assert_eq!(r.attributions(), [Attribution { source: "s", html: "Survey" }]);
         assert!(!r.needs().is_empty());
     } else {

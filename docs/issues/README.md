@@ -21,12 +21,12 @@ title: Open design issues
 | [Source abstraction](source-abstraction.md) | How can the core accept untiled sources, other tile grids and raster windows without slowing MVT? | Share change detection between tiles and the [untiled prototype](../measurements/untiled-batches.md), then measure a drag in a browser. |
 | [Editing candidates](editing-candidates.md) | What must the public API add so that an editor outside the renderer can grab and snap vertices? | Expose conversion between the screen and CRS units on the presented frame. |
 | [Core cleanup and hotspots](core-cleanup-and-hotspots.md) | Which checks remain from the audits of the core and its bindings? | Compare packed and plain line coordinates in drawing and picking after edits. |
-| [Line breaks without spaces](word-breaks.md) | How should Thai, Lao, Khmer and Burmese labels wrap without a large dictionary in the Wasm module? | `@ml2drender/wasm` asks `Intl.Segmenter`. Try a system word segmenter for the Swift package. |
+| [Line breaks without spaces](word-breaks.md) | How should Thai, Lao, Khmer and Burmese labels wrap without a large dictionary in the Wasm module? | `@ml2d/render` asks `Intl.Segmenter`. Try a system word segmenter for the Swift package. |
 | [2D and WebGPU sharing](webgpu-2d-sharing.md) | Which rendering rules are duplicated between the 2D CPU renderer and the WebGPU prototype, and what should stay separate? | Unify `fill-extrusion` building/roof/light parsing and extract shared paint, dash, and circle parameter helpers. |
 | [CPU and GPU speed and memory](cpu-gpu-speed-and-memory.md) | Which optimization should come next? | Separate bucket construction from [drawing during zoom](../measurements/zoom-response.md#where-zoom-out-spent-time). |
 | [Tile cache budget](tile-cache-budget.md) | How much memory do the draws in progress protect? | [Measure them](tile-cache-budget.md#next-checks), snapshot lifetime and refetch costs before changing the 48 MiB budget. |
 | [Layer grouping](layer-grouping.md) | Can adjacent layers share one opacity and keep correct overlap, picking and editing? | Fade a road casing and its inner stroke together with full redraws, and compare with an independent reference image. |
-| [Shared compiled styles](shared-compiled-styles.md) | Should native hosts share one compiled style across worker threads? | Assert that `CompiledStyle` is `Send + Sync` on a branch and list what the compiler rejects. |
+| [Shared compiled styles](shared-compiled-styles.md) | Should native hosts share one compiled style across worker threads? | Expose shared `CompiledStyle` handles in the Node, Python and Swift bindings (core `Send + Sync` and [native pool benchmark](../measurements/shared-compiled-styles.md) complete). |
 
 ## Closed
 

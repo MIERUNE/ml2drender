@@ -6,7 +6,7 @@ import {
   type FeatureState, type InitOptions, type MapImage, type OverlayCollector, type OverlayRegistration,
   type RevisionToken, type SessionDiagnosticCode, type SourceQueryResult, type View, type WorkerMapSession,
 } from '../src/index';
-import wasm from '@ml2drender/wasm/renderer.wasm';
+import wasm from '@ml2d/render/renderer.wasm';
 
 async function display(session: DisplaySession = createMapSession({ wasm, memoryLimit: 96 << 20 })) {
   const frame = await session.render();

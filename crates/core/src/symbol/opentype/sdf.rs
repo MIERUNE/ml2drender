@@ -5,7 +5,27 @@ const PAD: usize = 6;
 /// at a time so that the inner loops vectorize.
 fn edt(grid: &mut [f32], w: usize, radius: usize) {
     fn lower(out: &mut [f32], from: &[f32], d2: f32) {
-        for (o, &v) in out.iter_mut().zip(from) {
+        let n = out.len().min(from.len());
+        let tail = cfg_select! {
+            simd => {{
+                let (o_chunks, _) = out[..n].as_chunks_mut::<4>();
+                let (f_chunks, _) = from[..n].as_chunks::<4>();
+                if !o_chunks.is_empty() {
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        use fearless_simd::{f32x4, prelude::*};
+                        let d2v = f32x4::splat(simd, d2);
+                        for (oc, fc) in o_chunks.iter_mut().zip(f_chunks) {
+                            let ov = f32x4::from_slice(simd, oc);
+                            let cand = f32x4::from_slice(simd, fc) + d2v;
+                            *oc = cand.simd_lt(ov).select(cand, ov).to_array();
+                        }
+                    });
+                }
+                o_chunks.len() * 4
+            }}
+            _ => 0,
+        };
+        for (o, &v) in out[tail..n].iter_mut().zip(&from[tail..n]) {
             let v = v + d2;
             *o = if v < *o { v } else { *o };
         }
@@ -13,15 +33,19 @@ fn edt(grid: &mut [f32], w: usize, radius: usize) {
     let mut source = grid.to_vec();
     for d in 1..=radius {
         let (d2, offset) = ((d * d) as f32, d * w);
-        lower(grid, &source[offset..], d2);
-        lower(&mut grid[offset..], &source, d2);
+        if offset < grid.len() {
+            lower(grid, &source[offset..], d2);
+            lower(&mut grid[offset..], &source, d2);
+        }
     }
     source.copy_from_slice(grid);
     for (out, from) in grid.chunks_exact_mut(w).zip(source.chunks_exact(w)) {
         for d in 1..=radius {
-            let d2 = (d * d) as f32;
-            lower(out, &from[d..], d2);
-            lower(&mut out[d..], from, d2);
+            if d < w {
+                let d2 = (d * d) as f32;
+                lower(out, &from[d..], d2);
+                lower(&mut out[d..], from, d2);
+            }
         }
     }
 }
@@ -57,11 +81,37 @@ pub fn encode(coverage: &[u8], w: usize, h: usize, linear: bool) -> Vec<u8> {
     }
     edt(&mut outer, width, 12);
     edt(&mut inner, width, 4);
-    outer
-        .iter()
-        .zip(&inner)
-        .map(|(a, b)| (255. * (0.75 - (a.sqrt() - b.sqrt()) / 16.)).round_ties_even() as u8)
-        .collect()
+    let len = outer.len();
+    let mut out = vec![0u8; len];
+    let tail = cfg_select! {
+        simd => {{
+            let (a_chunks, _) = outer.as_chunks::<4>();
+            let (b_chunks, _) = inner.as_chunks::<4>();
+            let (o_chunks, _) = out.as_chunks_mut::<4>();
+            if !o_chunks.is_empty() {
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    use fearless_simd::{f32x4, prelude::*};
+                    let f255 = f32x4::splat(simd, 255.);
+                    let c075 = f32x4::splat(simd, 0.75);
+                    let inv16 = f32x4::splat(simd, 1. / 16.);
+                    for ((ac, bc), oc) in a_chunks.iter().zip(b_chunks).zip(o_chunks.iter_mut()) {
+                        let a = f32x4::from_slice(simd, ac).sqrt();
+                        let b = f32x4::from_slice(simd, bc).sqrt();
+                        let vals = (f255 * (c075 - (a - b) * inv16)).to_array();
+                        for i in 0..4 {
+                            oc[i] = vals[i].round_ties_even() as u8;
+                        }
+                    }
+                });
+            }
+            o_chunks.len() * 4
+        }}
+        _ => 0,
+    };
+    for ((a, b), dst) in outer[tail..].iter().zip(&inner[tail..]).zip(&mut out[tail..]) {
+        *dst = (255. * (0.75 - (a.sqrt() - b.sqrt()) / 16.)).round_ties_even() as u8;
+    }
+    out
 }
 
 #[cfg(test)]

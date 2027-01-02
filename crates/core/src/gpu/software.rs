@@ -65,8 +65,7 @@ impl Renderer {
                 "perspective requires a map viewport without margins and pitch in 0..=60".into(),
             ));
         }
-        let direct =
-            !projected && !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some());
+        let direct = !projected && !self.lifts_ground() && !self.needs_software_surface(false);
         if !direct && self.turns_screen() {
             return Err(Error::Unsupported("roll with terrain, elevated lines or the perspective of a globe".into()));
         }
@@ -332,7 +331,7 @@ impl Renderer {
                     index.as_deref_mut(),
                 )
             })?;
-            for render::TileMesh { tile, tilt, mesh, pattern, .. } in scenes {
+            for render::TileMesh { tile, tilt, pixels, mesh, pattern, .. } in scenes {
                 if !mesh.effects.is_empty() {
                     mask.resize(map.len(), 0u8);
                     let plane = draped.map(|d| {
@@ -343,7 +342,7 @@ impl Renderer {
                     ground_effects(picture, &mut mask, &mesh, tilt, &light, ao, plane);
                 }
                 let skin = pattern.map(|view| (render::pattern::TilePattern::new(&ctx, &tile), view.rise));
-                buildings.push((tilt, mesh, wall, skin));
+                buildings.push((tilt, pixels, mesh, wall, skin));
             }
         }
         let clear = self
@@ -432,11 +431,11 @@ impl Renderer {
                 paint_lines([w, h], &mut depth, &mut surface, &rows);
             }
             let images = images.0.into_inner();
-            for (tilt, mesh, wall, skin) in buildings {
+            for (tilt, pixels, mesh, wall, skin) in buildings {
                 if let Some((repeats, rise)) = skin {
                     let skin = Skin { repeats, rise, images: &images };
                     paint_patterned([w, h], &mut depth, &mut surface, &mesh, tilt, &light, wall, skin);
-                } else if camera.screen_space() {
+                } else if pixels {
                     for tri in mesh.rows.packed().as_chunks::<3>().0 {
                         let colors = tri.map(|row| row[3].to_le_bytes());
                         shade([w, h], &mut depth, &mut surface, tri.map(point), colors.map(|c| c.map(f64::from)));

@@ -727,9 +727,10 @@ export class Executor {
           data.set(light.direct, at + 36);
           data[at + 40] = +light.explicitAmbient;
           data[at + 41] = light.gradient;
-          data[at + 42] = 1;
+          data[at + 42] = d.bend ? 2 : 1;
           data[at + 43] = +shadowsTilt;
         }
+        if (d.bend) data.set(d.bend, at + 48);
       }
       if (kind === 'heatmap') {
         data[at + 26] = 1 / region.scale;
