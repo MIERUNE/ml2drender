@@ -311,9 +311,9 @@ impl TileRoof {
 fn ground_and_tilt<'a>(
     ctx: &'a Ctx<'_>,
     level: Option<&'a (crate::tile::Transform, [f64; 2])>,
-) -> (Option<Ctx<'a>>, Option<perspective::Tilt>) {
+) -> (Option<Ctx<'a>>, Option<perspective::BuildingCamera>) {
     match level {
-        Some((t, pitch)) => (Some(ctx.seen_by(t)), Some(perspective::Tilt::new(t, *pitch, t.roll_deg))),
+        Some((t, pitch)) => (Some(ctx.seen_by(t)), Some(perspective::BuildingCamera::new(t, *pitch, t.roll_deg))),
         None => (None, None),
     }
 }
@@ -550,7 +550,7 @@ impl Extrusions<'_> {
     fn draw_perspective(
         &self,
         target: &mut Target,
-        tilt: Option<&perspective::Tilt>,
+        tilt: Option<&perspective::BuildingCamera>,
         partial: bool,
         mut index: Option<&mut crate::FeatureIndex>,
     ) {
@@ -801,7 +801,7 @@ fn shade_ground(
     field: &field::Field,
     grid: &field::Grid,
     light: &LightParams,
-    tilt: Option<&perspective::Tilt>,
+    tilt: Option<&perspective::BuildingCamera>,
     opaque: bool,
 ) {
     let [x0, y0, x1, y1] = target.clip;

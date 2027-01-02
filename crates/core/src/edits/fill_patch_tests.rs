@@ -46,13 +46,14 @@ fn open(features: &[J], doc: &J, view: View) -> Renderer {
 }
 
 /// The pixels, and every feature that a grid of points hits, in order.
-fn draw(r: &mut Renderer) -> (Vec<u8>, Vec<String>) {
+fn draw(r: &mut Renderer) -> (Vec<u8>, Vec<Vec<J>>) {
     let pixels = r.render().unwrap();
     let index = r.take_feature_index().unwrap();
     let hits = (0..256)
         .step_by(16)
         .flat_map(|x| (0..256).step_by(16).map(move |y| [x, y]))
         .map(|[x, y]| index.query_json(&json!({"bounds":[x, y, x + 1, y + 1]}).to_string()).unwrap())
+        .map(|hits| crate::query::hits_without_index(&hits))
         .collect();
     (pixels, hits)
 }
@@ -84,8 +85,19 @@ impl Editor {
     fn update(&mut self, edited: &[J]) {
         self.r.update_geojson("s", edited, &[]).unwrap();
         for f in edited {
-            self.features[f["id"].as_u64().unwrap() as usize] = f.clone();
+            match self.features.iter_mut().find(|old| old["id"] == f["id"]) {
+                Some(old) => *old = f.clone(),
+                None => self.features.push(f.clone()),
+            }
         }
+    }
+
+    #[track_caller]
+    fn remove(&mut self, ids: &[usize]) -> (usize, usize) {
+        let gone: Vec<J> = ids.iter().map(|&id| json!(id)).collect();
+        self.r.update_geojson("s", &[], &gone).unwrap();
+        self.features.retain(|f| !gone.contains(&f["id"]));
+        self.check()
     }
 
     #[track_caller]
@@ -135,22 +147,68 @@ fn edits_between_two_frames_are_replaced_together() {
 }
 
 #[test]
-fn changed_membership_and_parts_rebuild_the_bucket() {
+fn changed_membership_and_fewer_parts_keep_the_bucket() {
     let mut e = Editor::new(doc(), view());
     let mut hidden = e.features[8].clone();
     hidden["properties"]["keep"] = json!(false);
-    assert_eq!(e.edit(&[hidden.clone()]), (1, 0));
+    assert_eq!(e.edit(&[hidden.clone()]), (0, 1));
     // It stays out, whatever its shape.
     hidden["geometry"]["coordinates"] = json!([square(0., 0., 30.)]);
     assert_eq!(e.edit(&[hidden.clone()]), (0, 1));
     hidden["properties"]["keep"] = json!(true);
-    assert_eq!(e.edit(&[hidden]), (1, 0));
+    assert_eq!(e.edit(&[hidden]), (0, 1));
     let mut parts = e.features[8].clone();
     parts["geometry"] = json!({"type":"MultiPolygon","coordinates":[[square(-60., 0., 9.)], [square(50., 0., 9.)]]});
+    // Its second polygon has to come before those of the next feature.
     assert_eq!(e.edit(&[parts.clone()]), (1, 0));
     parts["geometry"]["coordinates"][0] = json!([square(-70., 10., 15.)]);
+    assert_eq!(e.edit(&[parts.clone()]), (0, 1));
+    assert_eq!(e.edit(&[feature(8, json!([square(0., 0., 9.)]))]), (0, 1));
     assert_eq!(e.edit(&[parts]), (0, 1));
-    assert_eq!(e.edit(&[feature(8, json!([square(0., 0., 9.)]))]), (1, 0));
+}
+
+#[test]
+fn added_and_removed_features_keep_the_buckets() {
+    let [thin, wide, dashed] = line_docs();
+    let mut fills = doc();
+    fills["layers"].as_array_mut().unwrap().push(thin["layers"][0].clone());
+    let mut constant = doc();
+    constant["layers"][0]["paint"]["fill-color"] = json!("red");
+    for (doc, buckets) in [(fills, 2), (constant, 1), (wide, 1), (dashed, 1)] {
+        let mut e = Editor::new(doc, view());
+        let original = e.features.clone();
+        let first = draw(&mut e.r).0;
+        // On top of the others, also with several polygons.
+        let mut parts = feature(501, json!([]));
+        parts["geometry"] =
+            json!({"type":"MultiPolygon","coordinates":[[square(-30., 5., 9.)], [square(20., -9., 12.)]]});
+        assert_eq!(e.edit(&[feature(500, json!([square(-9., -9., 30.)])), parts.clone()]), (0, buckets));
+        assert!(draw(&mut e.r).0 != first);
+        // The last one can still get more.
+        parts["geometry"]["coordinates"].as_array_mut().unwrap().push(json!([square(0., 20., 15.)]));
+        assert_eq!(e.edit(&[parts]), (0, buckets));
+        assert_eq!(e.remove(&[8, 500, 17]), (0, buckets));
+        // One that comes and goes between two frames.
+        e.update(&[feature(502, json!([square(-9., -9., 30.)]))]);
+        assert_eq!(e.remove(&[502]), (0, buckets));
+        // Put back, they come last.
+        assert_eq!(e.edit(&[original[8].clone(), original[17].clone()]), (0, buckets));
+        assert_eq!(e.remove(&[501, 8, 17]), (0, buckets));
+        // Too many gaps are closed.
+        let many: Vec<usize> = (40..320).collect();
+        assert_eq!(e.remove(&many), (buckets, 0));
+        e.edit(&original[40..320]);
+    }
+}
+
+#[test]
+fn many_moved_parcels_keep_the_bucket() {
+    let mut e = Editor::new(doc(), view());
+    for d in [1., 2., 3.] {
+        let moved: Vec<J> =
+            (30..230).map(|i| feature(i, json!([square((i % 20) as f64 + d, (i / 20) as f64, 2.)]))).collect();
+        assert_eq!(e.edit(&moved), (0, 1));
+    }
 }
 
 #[test]
@@ -303,8 +361,10 @@ fn an_edited_line_is_replaced_in_its_bucket() {
         assert_eq!(e.check(), (0, 1));
         let mut hidden = e.features[8].clone();
         hidden["properties"]["keep"] = json!(false);
-        assert_eq!(e.edit(&[hidden]), (1, 0));
-        assert_eq!(e.edit(&[shape("Point", json!([1, 1]))]).1, 0);
+        assert_eq!(e.edit(&[hidden.clone()]), (0, 1));
+        assert_eq!(e.edit(&[shape("Point", json!([1, 1]))]), (0, 1));
+        hidden["properties"]["keep"] = json!(true);
+        assert_eq!(e.edit(&[hidden]), (0, 1));
     }
 }
 

@@ -2,7 +2,7 @@
 
 mod inline;
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use serde_json::Value as J;
 
@@ -14,10 +14,10 @@ use crate::source::{CompiledSource, LayerRequirements, SourceKind, promoted_key}
 use crate::symbol::opentype::LocalGlyphs;
 use crate::{Error, edits, expression, query, source_filters, style, symbol};
 
-/// A parsed style and its inline GeoJSON indexes, reusable by multiple renderers
-/// on the same thread. Each renderer owns its resource requests, tiles and buckets.
+/// A parsed style and its inline GeoJSON indexes, safely shareable across renderers
+/// and threads. Each renderer owns its resource requests, tiles and buckets.
 pub struct CompiledStyle {
-    pub(crate) style: Rc<style::Style>,
+    pub(crate) style: Arc<style::Style>,
     pub(crate) sources: HashMap<String, CompiledSource>,
 }
 
@@ -182,12 +182,17 @@ impl CompiledStyle {
                 if let (PropertyKeys::Known(keys), Some(id)) = (&mut keys, promote) {
                     keys.extend([id.to_owned(), "cluster".into(), "cluster_id".into()]);
                 }
-                Rc::make_mut(&mut src.requirements)
+                Arc::make_mut(&mut src.requirements)
                     .insert(name.to_owned(), LayerRequirements { max_zoom, keys, queryable });
             }
         }
-        style.promote_ids = Rc::new(promote_ids);
+        style.promote_ids = Arc::new(promote_ids);
         style.identity_proj = identity_proj;
-        Ok(Self { style: Rc::new(style), sources })
+        Ok(Self { style: Arc::new(style), sources })
     }
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CompiledStyle>();
+};

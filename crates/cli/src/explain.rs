@@ -1,6 +1,6 @@
 //! `ml2drender explain`: why a label does or does not show in a view.
-use crate::term::tty::{ResourceLoader, load_style_source};
 use ml2drender::{LabelOutcome, LabelReport, LocalGlyph, Renderer, View};
+use ml2drender_term::{ResourceLoader, load_style_source};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 

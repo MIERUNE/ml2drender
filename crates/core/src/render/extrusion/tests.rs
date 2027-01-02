@@ -1927,7 +1927,7 @@ fn tilted(style: &serde_json::Value, view: View, pitch: f64) -> Vec<u8> {
 fn a_tilt_finds_the_places_that_it_shows() {
     let level = crate::tile::Transform::new([10., 50.], 15., 20., 300., 200., 1.5);
     let pitch = 52f64.to_radians();
-    let tilt = perspective::Tilt::new(&level, [pitch.sin(), pitch.cos()], 0.);
+    let tilt = perspective::BuildingCamera::new(&level, [pitch.sin(), pitch.cos()], 0.);
     tilt.check();
 }
 

@@ -6,6 +6,7 @@ use super::{
     meters_per_pixel, raster,
 };
 use crate::expression::style::Paint;
+use crate::projection::Tilt;
 use crate::render::fill::{Building, Buildings, Footprint, on_boundary};
 use crate::render::light::Occlusion;
 use crate::render::roof::{Space, crossings, mix, side};
@@ -28,9 +29,8 @@ pub(super) fn hidden_margin(ctx: &Ctx, clip: [usize; 4], height_px: f64) -> [usi
 
 /// A camera that is tilted around the center of the view. Places on the ground are those of the level map, in
 /// output pixels, and so are heights.
-pub(super) struct Tilt {
-    sin: f64,
-    cos: f64,
+pub(super) struct BuildingCamera {
+    pitch: Tilt,
     /// The sine and cosine of the roll.
     roll: [f64; 2],
     center: Point,
@@ -41,7 +41,7 @@ pub(super) struct Tilt {
     end: f64,
 }
 
-impl Tilt {
+impl BuildingCamera {
     pub(super) fn new(level: &crate::tile::Transform, [sin, cos]: [f64; 2], roll_deg: f64) -> Self {
         let height = level.viewport_height_px();
         let center = level.pixel_size().map(|v| v as f64 * 0.5);
@@ -54,7 +54,7 @@ impl Tilt {
             level.center[1] / level.world_size,
         );
         let end = crate::projection::map_end([sin, cos], altitude);
-        Self { sin, cos, roll, center, focal, near: height / 50., end }
+        Self { pitch: Tilt { sin, cos }, roll, center, focal, near: height / 50., end }
     }
 
     /// A position on the screen from its middle, to the right of the camera and towards its feet.
@@ -76,33 +76,33 @@ impl Tilt {
 
     /// The place on the ground below the camera.
     fn foot(&self) -> Point {
-        self.around_middle([0., self.focal * self.sin])
+        self.around_middle([0., self.focal * self.pitch.sin])
     }
 
     /// To the right and down from the middle of the output, and away from the camera.
     fn turn(&self, p: Point, z: f64) -> [f64; 3] {
         let [x, y] = self.aside(p);
-        let w = self.focal - y * self.sin - z * self.cos;
-        let [x, y] = self.on_screen([x, y * self.cos - z * self.sin]);
+        let [y, w] = self.pitch.turn(y, z, self.focal);
+        let [x, y] = self.on_screen([x, y]);
         [x, y, w]
     }
 
     /// The place at a distance `w` that shows at an output position, and its height.
     fn place(&self, p: Point, w: f64) -> (Point, f64) {
         let ([x, y], z) = (self.aside(p).map(|v| v * w / self.focal), self.focal - w);
-        (self.around_middle([x, y * self.cos + z * self.sin]), z * self.cos - y * self.sin)
+        (self.around_middle([x, y * self.pitch.cos + z * self.pitch.sin]), z * self.pitch.cos - y * self.pitch.sin)
     }
 
     /// The place on the ground that shows at an output position, and how far the next pixel is from there.
     pub(super) fn ground(&self, p: Point) -> (Point, f64) {
         let [x, y] = self.aside(p);
-        let s = self.focal * self.cos / (self.focal * self.cos + y * self.sin);
-        (self.around_middle([x * s, y * s / self.cos]), s)
+        let s = self.focal * self.pitch.cos / (self.focal * self.pitch.cos + y * self.pitch.sin);
+        (self.around_middle([x * s, y * s / self.pitch.cos]), s)
     }
 
     /// How steeply the camera looks down at an output position, as for `map_end`.
     fn steepness(&self, p: Point) -> f64 {
-        self.cos + self.aside(p)[1] * self.sin / self.focal
+        self.pitch.cos + self.aside(p)[1] * self.pitch.sin / self.focal
     }
 
     /// Whether an output position is below the end of the map.
@@ -175,7 +175,7 @@ impl Tilt {
 }
 
 #[cfg(test)]
-impl Tilt {
+impl BuildingCamera {
     pub(super) fn check(&self) {
         let near = |a: Point, b: Point| assert!((0..2).all(|k| (a[k] - b[k]).abs() < 1e-6), "{a:?} {b:?}");
         for (p, z) in [([10., 20.], 0.), ([200., 290.], 35.), (self.center, 0.), ([440., 5.], 120.)] {
@@ -660,7 +660,7 @@ pub(super) fn draw(
     light: &LightParams,
     opacity: Option<f32>,
     shadows: Option<(&Field, &Grid)>,
-    tilt: Option<&Tilt>,
+    tilt: Option<&BuildingCamera>,
 ) {
     let (clip, target, index) = match output {
         Output::Frame(t, i) => (t.clip, Some(t), i),
@@ -738,7 +738,7 @@ struct Scene<'a> {
     /// None if it differs between the buildings.
     opacity: Option<f32>,
     shadows: Option<(&'a Field, &'a Grid)>,
-    tilt: Option<&'a Tilt>,
+    tilt: Option<&'a BuildingCamera>,
     patterned: bool,
     gradient: bool,
     wall_ao: f32,
@@ -762,7 +762,7 @@ impl<'a> Scene<'a> {
         light: &'a LightParams,
         opacity: Option<f32>,
         shadows: Option<(&'a Field, &'a Grid)>,
-        tilt: Option<&'a Tilt>,
+        tilt: Option<&'a BuildingCamera>,
     ) -> Self {
         let center = ctx.transform.pixel_size().map(|v| v as f64 * 0.5);
         let height_px = ctx.transform.viewport_height_px();
@@ -788,7 +788,7 @@ impl<'a> Scene<'a> {
             // GL JS measures heights on the mean sphere.
             px_per_m: super::EARTH_CIRCUMFERENCE_M / (std::f64::consts::TAU * 6_371_008.8) / m_per_px,
             m_per_px,
-            eye: tilt.map_or(center, Tilt::foot),
+            eye: tilt.map_or(center, BuildingCamera::foot),
         }
     }
 
@@ -939,7 +939,7 @@ impl<'a> Block<'a> {
             return;
         }
         if let Some(tilt) = scene.tilt {
-            if building.height < scene.focal * tilt.cos / scene.px_per_m {
+            if building.height < scene.focal * tilt.pitch.cos / scene.px_per_m {
                 self.draw_tilted_roof(sink, tilt, outer, &outline.ground, triangles);
             }
             return;
@@ -1022,7 +1022,7 @@ impl<'a> Block<'a> {
     fn draw_tilted_roof(
         &self,
         sink: &mut Sink,
-        tilt: &Tilt,
+        tilt: &BuildingCamera,
         outer: &[Point],
         ground: &[Point],
         triangles: &[[u32; 3]],

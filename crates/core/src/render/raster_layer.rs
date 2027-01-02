@@ -26,7 +26,7 @@ type P = [f64; 2];
 
 /// Parent fallback texture blended underneath a newly loaded child tile during `raster-fade-duration`.
 pub struct ParentFade {
-    pub tex: std::rc::Rc<Texture>,
+    pub tex: std::sync::Arc<Texture>,
     /// Ancestor tile ID (`parent_id.z < child.z`).
     pub parent_id: TileId,
     /// Crossfade progress in `[0.0, 1.0)`: `0.0` shows parent, `1.0` shows child.

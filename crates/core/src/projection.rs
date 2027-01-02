@@ -83,10 +83,11 @@ impl Projection {
         if g.globeness != 0.0 {
             return None;
         }
-        let tilt = g.tilt.unwrap_or(Tilt { sin: 0.0, cos: 1.0, up: [0.0, 1.0], near: 0.0, far: 1.0 });
+        let tilt =
+            g.tilt.unwrap_or(GlobeCamera { pitch: Tilt { sin: 0., cos: 1. }, up: [0.0, 1.0], near: 0.0, far: 1.0 });
         // Where the ray meets the flat map.
         let [dx, dy, dz] = tilt.ray(xy, g.dist);
-        let (t, back, w) = (g.dist * tilt.cos, g.dist * tilt.sin, -dz);
+        let (t, back, w) = (g.dist * tilt.pitch.cos, g.dist * tilt.pitch.sin, -dz);
         let east = (t * dx - tilt.up[0] * back * w) / g.world_size;
         let north = (t * dy - tilt.up[1] * back * w) / g.world_size;
         Some([crate::tile::mercator_x(g.lon_0) * w + east, g.center_my * w - north, w])
@@ -104,7 +105,7 @@ impl Projection {
     /// axis and the center of the globe, and its distance from there in radii.
     pub(crate) fn tilt(&self) -> Option<([f64; 2], [f64; 2], f64)> {
         let Method::Globe(Globe { tilt: Some(t), .. }) = &self.0 else { return None };
-        Some(([t.sin, t.cos], [t.sin / t.far, (t.near + t.cos) / t.far], t.far))
+        Some(([t.pitch.sin, t.pitch.cos], [t.pitch.sin / t.far, (t.near + t.pitch.cos) / t.far], t.far))
     }
 
     /// Degrees → CRS units.
@@ -759,8 +760,8 @@ struct Globe {
     world_size: f64,
     center_my: f64,
     globeness: f64,
-    /// `horizon_z` is then compared with `Tilt::facing`.
-    tilt: Option<Tilt>,
+    /// `horizon_z` is then compared with `GlobeCamera::facing`.
+    tilt: Option<GlobeCamera>,
 }
 
 /// The radius that GL JS measures altitudes with, in meters.
@@ -838,11 +839,26 @@ pub(crate) fn with_foot(corners: &[[f64; 2]], foot: [f64; 2]) -> Vec<[f64; 2]> {
     out
 }
 
+/// Rotation about the camera's horizontal axis. Each projection supplies
+/// its own scale and origin, and applies bearing and roll separately.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Tilt {
+    pub(crate) sin: f64,
+    pub(crate) cos: f64,
+}
+
+impl Tilt {
+    /// Screen-down displacement and distance before perspective division.
+    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
+    pub(crate) fn turn(self, down: f64, height: f64, focal: f64) -> [f64; 2] {
+        [down * self.cos - height * self.sin, focal - down * self.sin - height * self.cos]
+    }
+}
+
 /// The camera turned around the center of the view, away from straight down.
 #[derive(Clone, Copy, Debug)]
-struct Tilt {
-    sin: f64,
-    cos: f64,
+struct GlobeCamera {
+    pitch: Tilt,
     /// The direction to the top of the output, as [east, north]: the output is turned after the projection.
     up: [f64; 2],
     /// The camera's distances from the center of the view and of the globe, in radii of the globe.
@@ -850,18 +866,18 @@ struct Tilt {
     far: f64,
 }
 
-impl Tilt {
+impl GlobeCamera {
     /// `(xy, w)` of a point `below` the plane that touches the globe at the center of the view.
     fn apply(&self, [x, y]: [f64; 2], below: f64, dist: f64) -> ([f64; 2], f64) {
         let along = x * self.up[0] + y * self.up[1];
-        let shift = along * (self.cos - 1.0) - below * self.sin;
-        ([x + self.up[0] * shift, y + self.up[1] * shift], dist + below * self.cos + along * self.sin)
+        let shift = along * (self.pitch.cos - 1.0) - below * self.pitch.sin;
+        ([x + self.up[0] * shift, y + self.up[1] * shift], dist + below * self.pitch.cos + along * self.pitch.sin)
     }
 
     /// How far a point of the unit sphere faces the camera, which takes the place of its z.
     fn facing(&self, [x, y]: [f64; 2], one_minus_z: f64) -> f64 {
         let along = x * self.up[0] + y * self.up[1];
-        ((1.0 - one_minus_z) * (1.0 + self.near * self.cos) - along * self.near * self.sin) / self.far
+        ((1.0 - one_minus_z) * (1.0 + self.near * self.pitch.cos) - along * self.near * self.pitch.sin) / self.far
     }
 
     /// `Projection::tilted_globe_span`. The rays that meet the globe are a convex cone, and `inverse_vp` has the
@@ -872,9 +888,9 @@ impl Tilt {
         let end = self.ray([from[0] + step[0], from[1] + step[1]], dist);
         let along: [f64; 3] = std::array::from_fn(|k| end[k] - start[k]);
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        let camera =
-            [-self.up[0] * self.sin * self.near, -self.up[1] * self.sin * self.near, 1.0 + self.near * self.cos];
-        let outside = self.near * (self.near + 2.0 * self.cos);
+        let Tilt { sin, cos } = self.pitch;
+        let camera = [-self.up[0] * sin * self.near, -self.up[1] * sin * self.near, 1.0 + self.near * cos];
+        let outside = self.near * (self.near + 2.0 * cos);
         let (b0, b1) = (-dot(camera, start), -dot(camera, along));
         // `a * t * t + 2 * b * t + c >= 0`.
         let a = b1 * b1 - outside * dot(along, along);
@@ -900,8 +916,8 @@ impl Tilt {
     /// The direction from the camera through a point of the output, as [east, north, towards the camera].
     fn ray(&self, [x, y]: [f64; 2], dist: f64) -> [f64; 3] {
         let along = x * self.up[0] + y * self.up[1];
-        let shift = along * (self.cos - 1.0) + dist * self.sin;
-        [x + self.up[0] * shift, y + self.up[1] * shift, along * self.sin - dist * self.cos]
+        let shift = along * (self.pitch.cos - 1.0) + dist * self.pitch.sin;
+        [x + self.up[0] * shift, y + self.up[1] * shift, along * self.pitch.sin - dist * self.pitch.cos]
     }
 }
 
@@ -912,20 +928,20 @@ impl Globe {
             let ((sin, cos), (east, north)) = (pitch.sin_cos(), bearing.sin_cos());
             let near = self.h_over_r;
             let far = (1.0 + near * (near + 2.0 * cos)).sqrt();
-            self.tilt = Some(Tilt { sin, cos, up: [east, north], near, far });
+            self.tilt = Some(GlobeCamera { pitch: Tilt { sin, cos }, up: [east, north], near, far });
             self.horizon_z = 1.0 / far;
         }
         self
     }
 
-    fn map_end(&self, tilt: &Tilt) -> f64 {
-        map_end([tilt.sin, tilt.cos], tilt.cos * self.dist * EARTH_RADIUS_M / self.radius)
+    fn map_end(&self, tilt: &GlobeCamera) -> f64 {
+        map_end([tilt.pitch.sin, tilt.pitch.cos], tilt.pitch.cos * self.dist * EARTH_RADIUS_M / self.radius)
     }
 
     /// How far a point must be in front of the camera. No ground in view is closer, whatever the pitch and the roll,
     /// unless the view is 14 times as wide as it is high.
     fn least_w(&self) -> f64 {
-        self.tilt.map_or(1e-12, |tilt| (0.2 * tilt.cos).min(0.1) * self.dist)
+        self.tilt.map_or(1e-12, |tilt| (0.2 * tilt.pitch.cos).min(0.1) * self.dist)
     }
 
     /// `(xy, w, z)` in front of the division by w, from a point relative to the center of the view.
@@ -1216,10 +1232,10 @@ impl Globe {
         if let Some(tilt) = &self.tilt {
             // Where the ray meets the sphere first. The camera is `far` from its center.
             let [dx, dy, dz] = tilt.ray([x, y], self.dist);
-            let camera = [-tilt.up[0] * tilt.sin * tilt.near, -tilt.up[1] * tilt.sin * tilt.near];
-            let z = 1.0 + tilt.near * tilt.cos;
+            let camera = [-tilt.up[0] * tilt.pitch.sin * tilt.near, -tilt.up[1] * tilt.pitch.sin * tilt.near];
+            let z = 1.0 + tilt.near * tilt.pitch.cos;
             let b = -(camera[0] * dx + camera[1] * dy + z * dz);
-            let outside = tilt.near * (tilt.near + 2.0 * tilt.cos);
+            let outside = tilt.near * (tilt.near + 2.0 * tilt.pitch.cos);
             let disc = b * b - (dx * dx + dy * dy + dz * dz) * outside;
             if disc < 0.0 || b <= 0.0 {
                 return [f64::NAN; 2];
@@ -1259,7 +1275,7 @@ impl Globe {
                 if -dz <= self.dist * self.map_end(tilt) {
                     return [f64::NAN; 2];
                 }
-                let (t, back) = (self.dist * tilt.cos / -dz, self.dist * tilt.sin);
+                let (t, back) = (self.dist * tilt.pitch.cos / -dz, self.dist * tilt.pitch.sin);
                 flat = [t * dx - tilt.up[0] * back, t * dy - tilt.up[1] * back];
             }
             let lam = (flat[0] / self.world_size) * 2.0 * PI;

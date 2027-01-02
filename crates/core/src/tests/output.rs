@@ -42,10 +42,14 @@ fn cached_tiles_reserve_one_output_across_requests() {
 
     r.set_view(tile(3));
     assert!(r.needs().is_empty());
+    // The last picture left room for one of its size, whatever the camera is.
+    let reserved = |r: &Renderer| r.output_space.cell().and_then(|v| v.get()).map(|v| v.pixels.capacity());
     r.set_view(View { tiled: false, ..tile(3) });
-    assert!(r.output_space.cell().is_none());
+    assert_eq!(reserved(&r), Some(256 * 256));
+    r.set_view(View { tiled: false, width: 64, ..tile(3) });
+    assert_eq!(reserved(&r), None);
     r.set_view(tile(4));
-    assert!(r.output_space.cell().is_none());
+    assert_eq!(reserved(&r), Some(256 * 256));
     r.set_view(tile(5));
     // A cache miss needs a new source tile. Protect the color block even
     // before the host allocates the input bytes for that response.
@@ -170,6 +174,44 @@ fn trimmed_projected_view_reserves_the_output_without_its_margin() {
     let result = r.render().unwrap();
     assert_eq!(result.as_ptr(), ptr.cast::<u8>());
     assert_eq!(result, reference);
+}
+
+#[test]
+fn a_projected_view_claims_the_last_output_before_its_warp() {
+    // Over the limit for an output that no picture has made room for.
+    let (width, height) = (2100, 2000);
+    let view = |x: f64| reproject::ProjectedView {
+        projjson: test_crs::projected("Popular Visualisation Pseudo Mercator", test_crs::WGS84, &[]),
+        bbox: [x - 1e7, -1e7, x + 1e7, 1e7],
+        bearing: 0.0,
+        width,
+        height,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let style = r#"{"version":8,"sources":{},"layers":[]}"#;
+    let mut r = Renderer::new(style, View { width, height, ..View::tile(0, 0, 0, 64) }).unwrap();
+    let claimed = |r: &Renderer| {
+        let space = r.output_space.cell().and_then(|v| v.get())?;
+        (space.pixels.capacity() > 0).then(|| space.pixels.as_ptr().cast::<u8>())
+    };
+    r.set_projected_view(&view(0.)).unwrap();
+    assert!(claimed(&r).is_none());
+    drop(r.render().unwrap());
+    for x in [1e5, 2e5] {
+        r.set_projected_view(&view(x)).unwrap();
+        let ptr = claimed(&r).unwrap();
+        assert!(r.needs().is_empty());
+        let pixels = r.render().unwrap();
+        assert_eq!(pixels.as_ptr(), ptr);
+        assert!(claimed(&r).is_none());
+    }
+    // A picture of another size gives it back.
+    r.set_projected_view(&view(3e5)).unwrap();
+    r.set_projected_view(&reproject::ProjectedView { width: 64, ..view(3e5) }).unwrap();
+    assert!(claimed(&r).is_none());
+    assert_eq!(r.render().unwrap().len(), 64 * height as usize * 4);
 }
 
 #[test]

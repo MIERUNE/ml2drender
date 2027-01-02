@@ -47,7 +47,7 @@ mod simd;
 mod tile_warp;
 mod tilted;
 #[cfg(simd)]
-pub(crate) mod v128;
+pub(crate) use simd::lanes as v128;
 #[cfg(simd)]
 pub(crate) mod x4;
 
@@ -514,7 +514,7 @@ impl<'a> Ctx<'a> {
         index: usize,
         filtered: bool,
     ) -> Option<BucketFeature> {
-        let f = tf.layer.features.get(index)?;
+        let f = tf.layer.features.get(index).filter(|f| !f.is_vacant())?;
         let zoom = tf.tile.overscaled_z as f64;
         let canonical = Self::canonical(&tf.tile);
         let scale = EXTENT / tf.layer.extent as f64;
@@ -596,6 +596,9 @@ impl<'a> Ctx<'a> {
             None
         };
         let mut prepare = |index: usize, accepted: bool| {
+            if tf.layer.features[index].is_vacant() {
+                return;
+            }
             let pending = match &mut source_cache {
                 Some((filter, source_env, rows)) => match rows[index] {
                     Some(false) => return,

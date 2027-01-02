@@ -132,6 +132,15 @@ pub unsafe extern "C" fn ml2d_renderer_free(r: *mut Renderer) {
     drop(unsafe { Box::from_raw(r) });
 }
 
+/// Set the camera tilt before resolving the resources of a view.
+///
+/// # Safety
+/// `r` must be a live renderer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_set_pitch(r: *mut Renderer, pitch: f64) -> bool {
+    unsafe { &mut *r }.set_pitch(pitch)
+}
+
 /// A Web Mercator camera (`ml2drender::View`), keeping the resources the renderer has; `tiled`
 /// for a tile of the grid.
 ///

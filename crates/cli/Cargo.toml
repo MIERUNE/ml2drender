@@ -17,14 +17,13 @@ word-breaks = ["ml2drender/word-breaks"]
 scalar = []
 
 [dependencies]
-ml2drender = { path = "../core", features = ["label-reports", "render-tests", "scene-capture", "cpu-extrusion"] }
+ml2drender = { path = "../core", features = ["label-reports", "render-tests", "cpu-extrusion"] }
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
-unicode-segmentation = "1.13"
-unicode-width = "0.2"
+ml2drender-term = { path = "../term" }
 
 [lints]
 workspace = true

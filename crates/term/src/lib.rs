@@ -3,12 +3,16 @@
 //! Host owns terminal I/O, input coalescing, resource loading, and progressive redraws via
 //! `Renderer::render_frame_ms`. Vector paths and labels come from scene capture.
 
+#![cfg(not(target_os = "wasi"))]
+
 mod braille;
 mod camera;
 mod color;
 mod input;
 mod scene_render;
-pub(crate) mod tty;
+mod tty;
+
+pub use tty::{ResourceLoader, load_style_source};
 
 use braille::{CellGrid, RenderMode, render_rgba_into_grid, write_diff_with_scratch, write_snapshot};
 use camera::{Camera, Viewport};

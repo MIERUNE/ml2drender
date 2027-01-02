@@ -11,7 +11,7 @@ use super::{
     style,
     transition::{self, PaintChange, PaintTransitions, is_transitionable},
 };
-use std::rc::Rc;
+use std::sync::Arc;
 
 fn resolve_property<'a, K: Key>(name: impl PropertyName<'a, K>) -> &'a str {
     match name.resolve() {
@@ -47,7 +47,7 @@ impl Source {
         if !more_keys && !more_zoom && (!queryable || old.is_some_and(|r| r.queryable)) {
             return false;
         }
-        let req = Rc::make_mut(requirements).entry(name.to_owned()).or_insert_with(|| crate::LayerRequirements {
+        let req = Arc::make_mut(requirements).entry(name.to_owned()).or_insert_with(|| crate::LayerRequirements {
             keys: PropertyKeys::Known(Default::default()),
             max_zoom: f64::NEG_INFINITY,
             queryable,
@@ -138,7 +138,7 @@ struct PaintTransitionTargets {
 struct StagedPatch<'a> {
     revision: Option<u64>,
     edits: Vec<LayerEdit<'a>>,
-    updates: HashMap<&'a str, Rc<crate::geojson::GeoJsonIndex>>,
+    updates: HashMap<&'a str, Arc<crate::geojson::GeoJsonIndex>>,
     feature_updates: HashMap<&'a str, super::geojson::Update>,
     sources: HashMap<&'a str, Option<Source>>,
     promotions: HashMap<&'a str, crate::PromoteId>,
@@ -190,7 +190,7 @@ fn apply_order_changes(
     }
 }
 
-fn rebind_state_defaults(style: &mut style::Style, changes: &LayerChanges) -> (Option<Rc<Atmosphere>>, bool) {
+fn rebind_state_defaults(style: &mut style::Style, changes: &LayerChanges) -> (Option<Arc<Atmosphere>>, bool) {
     let old_atmosphere = style.atmosphere.clone();
     let mut update_projection = false;
     if !changes.changed_defaults().is_empty() {
@@ -199,11 +199,11 @@ fn rebind_state_defaults(style: &mut style::Style, changes: &LayerChanges) -> (O
         let defaults = style.editor.as_ref().unwrap().state_defaults();
         style.source_filters.defaults = defaults.clone();
         if let Some(projection) = style.projection.as_ref().and_then(|p| p.rebind_state_defaults(defaults)) {
-            style.projection = Some(Rc::new(projection));
+            style.projection = Some(Arc::new(projection));
             update_projection = true;
         }
         if let Some(sky) = style.atmosphere.as_ref().and_then(|a| a.rebind_state_defaults(defaults)) {
-            style.atmosphere = Some(Rc::new(sky));
+            style.atmosphere = Some(Arc::new(sky));
         }
     }
     (old_atmosphere, update_projection)
@@ -215,7 +215,7 @@ fn collect_paint_transition_targets(
     changes: &LayerChanges,
     global_state: Option<&GlobalState>,
     paint_transitions: &mut PaintTransitions,
-    old_atmosphere: Option<&Rc<Atmosphere>>,
+    old_atmosphere: Option<&Arc<Atmosphere>>,
 ) -> PaintTransitionTargets {
     let editor = style.editor.as_ref().unwrap();
     // The VM stores timing overrides on the edited layer. Only edits to
@@ -388,7 +388,7 @@ fn sync_affected_layers(
             if let Some(g) = &group {
                 style.layers[i].filter_id = style.layers[g.index()].index;
             }
-            style.layers[i].filter_batch = group.map(Rc::new);
+            style.layers[i].filter_batch = group.map(Arc::new);
         }
     }
     for &i in changes.edited() {
@@ -486,14 +486,14 @@ impl Renderer {
         Ok((edit, Source::from_compiled(def), promote))
     }
 
-    fn stage_source_data(&self, id: &str, data: J) -> Result<Rc<crate::geojson::GeoJsonIndex>, Error> {
+    fn stage_source_data(&self, id: &str, data: J) -> Result<Arc<crate::geojson::GeoJsonIndex>, Error> {
         let Some(crate::Data::GeoJson { inline: Some(config), .. }) = self.sources.get(id).map(|s| &s.data) else {
             return Err(Error::Style(format!("expected an existing inline GeoJSON source {id:?}")));
         };
         if !crate::geojson::valid_update(&data) {
             return Err(Error::Style(format!("invalid GeoJSON data for source {id:?}")));
         }
-        Ok(Rc::new(config.build(data, self.style.script_check(), true)))
+        Ok(Arc::new(config.build(data, self.style.script_check(), true)))
     }
 
     /// Whether a symbol layer, hidden or not, reads one of these sources.
@@ -503,7 +503,7 @@ impl Renderer {
 
     // Validation and indexing have already succeeded. Membership edits and data
     // swaps for the same ID cannot coexist in this patch.
-    fn publish_source_data(&mut self, updates: HashMap<&str, Rc<crate::geojson::GeoJsonIndex>>) {
+    fn publish_source_data(&mut self, updates: HashMap<&str, Arc<crate::geojson::GeoJsonIndex>>) {
         if updates.is_empty() {
             return;
         }
@@ -549,8 +549,8 @@ impl Renderer {
         }
         self.settle_hits();
         // A failed or empty batch must leave the shared style attached.
-        let mut detached = (Rc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
-        let style = detached.as_mut().unwrap_or_else(|| Rc::get_mut(&mut self.style).unwrap());
+        let mut detached = (Arc::strong_count(&self.style) > 1).then(|| (*self.style).clone());
+        let style = detached.as_mut().unwrap_or_else(|| Arc::get_mut(&mut self.style).unwrap());
         // Reserve enough ID space for every possible insertion and new group
         // before publishing the VM revision. usize is 32-bit in Wasm.
         if style.next_layer.checked_add(edits.len()).is_none()
@@ -641,7 +641,7 @@ impl Renderer {
             self.invalidate_frame();
         }
         if let Some(style) = detached {
-            self.style = Rc::new(style);
+            self.style = Arc::new(style);
         }
         if let Some(layers) = recolored
             && !reset_symbols
@@ -714,7 +714,7 @@ impl Renderer {
         // The hits would stay correct, but this releases the tiles, which are then patched without a copy.
         self.settle_hits();
         let source = self.sources.get_mut(id).unwrap();
-        let (dirty, patched, all_dirty) = source.apply_geojson_update(update, super::MAX_DIRTY_CHANGES);
+        let (dirty, patched, all_dirty) = source.apply_geojson_update(update);
         if self.has_labels_from(|source| source == id) {
             self.glyphs.clear_requests();
         }
@@ -896,14 +896,14 @@ impl Renderer {
         }
         // The editor validated the final graph. Bind promoted IDs and decoder
         // inputs to the new generation, including layers added in this batch.
-        let style = Rc::make_mut(&mut self.style);
+        let style = Arc::make_mut(&mut self.style);
         for id in &retired {
             if style.promote_ids.contains_key(*id) {
-                Rc::make_mut(&mut style.promote_ids).remove(*id);
+                Arc::make_mut(&mut style.promote_ids).remove(*id);
             }
         }
         for (id, promote) in promotions {
-            Rc::make_mut(&mut style.promote_ids).insert(id.to_owned(), promote);
+            Arc::make_mut(&mut style.promote_ids).insert(id.to_owned(), promote);
         }
         if sources.values().flatten().any(|s| s.kind == SourceKind::Vector) {
             for layer in &mut style.layers {
@@ -976,6 +976,7 @@ mod tests {
     use super::*;
     use crate::{CompiledStyle, View};
     use serde_json::json;
+    use std::rc::Rc;
 
     fn patch_style(features: Vec<J>) -> J {
         json!({"version":8,"sources":{"s":{"type":"geojson","data":{"type":"FeatureCollection","features":features}}},
@@ -1013,7 +1014,7 @@ mod tests {
         doc["sources"]["s"]["data"]["features"][0] = replacement;
         assert_eq!(rev, r.feature_state.revision());
         assert!(r.feature_state.states().contains_key("s"));
-        assert!(Rc::ptr_eq(&r.style, &compiled.style));
+        assert!(Arc::ptr_eq(&r.style, &compiled.style));
         let src = &r.sources["s"];
         for x in [1, 3] {
             assert!(!src.vector_layers().unwrap().borrow().contains_key(&(id(x), id(x), crate::PointBuffer::Geometry)));
@@ -1382,11 +1383,17 @@ mod tests {
             for (tile, buckets) in cache.iter() {
                 for bucket in buckets.borrow().values().filter_map(|b| b.downcast_ref::<SymbolBucket>()) {
                     let flags = [bucket.has_cursive_text, bucket.icons_in_text, bucket.icons_need_linear];
+                    // Features without labels can stay.
+                    let mut shown: Vec<usize> = bucket.instances.iter().map(|i| i.feature).collect();
+                    shown.dedup();
+                    let demands: Vec<u8> = shown.iter().map(|&f| bucket.demands[f]).collect();
+                    let rank = |feature: usize| shown.binary_search(&feature).unwrap();
+                    assert!([&bucket.text, &bucket.icon].iter().all(|list| list.is_sorted_by_key(|s| s.feature)));
                     let instances: Vec<_> =
-                        bucket.instances.iter().map(|i| (i.anchor, i.feature, i.text, i.icon)).collect();
+                        bucket.instances.iter().map(|i| (i.anchor, rank(i.feature), i.text, i.icon)).collect();
                     out.push(format!(
-                        "{tile:?} {flags:?} {} {:?} {:?} {instances:?}",
-                        bucket.sdf_icons, bucket.demands, bucket.sort_key_ranges
+                        "{tile:?} {flags:?} {} {demands:?} {:?} {instances:?}",
+                        bucket.sdf_icons, bucket.sort_key_ranges
                     ));
                 }
             }
@@ -1439,8 +1446,16 @@ mod tests {
                         *["mark", "fine", "", "missing"].get(random(24)).unwrap_or(&["dot", "dot", "mark"][id % 3]);
                     let key = *[9, 0, 1, 2, 3].get(random(40)).unwrap_or(&(id % 4));
                     let new = feature(id, names[random(8)], icon, key, geometry);
-                    r.update_geojson("s", std::slice::from_ref(&new), &[]).unwrap();
-                    features[id] = new;
+                    let at = features.iter().position(|f| f["id"] == id).unwrap();
+                    // One that is put back comes last.
+                    let gone = if random(5) == 0 { vec![json!(id)] } else { Vec::new() };
+                    r.update_geojson("s", std::slice::from_ref(&new), &gone).unwrap();
+                    if gone.is_empty() {
+                        features[at] = new;
+                    } else {
+                        features.remove(at);
+                        features.push(new);
+                    }
                 }
                 supply(&mut r);
                 crate::cache_profile::WORK.take();
@@ -1620,8 +1635,8 @@ mod tests {
         assert!(actual != original);
         assert!(actual == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
         assert!(Rc::ptr_eq(&mesh, &fill(&r)));
-        assert!(Rc::ptr_eq(&fills, &batch(&r, 1)));
-        assert!(!Rc::ptr_eq(&lines, &batch(&r, 2)));
+        assert!(Arc::ptr_eq(&fills, &batch(&r, 1)));
+        assert!(!Arc::ptr_eq(&lines, &batch(&r, 2)));
         assert!(r.bucket_inputs == crate::render::bucket_inputs(&r.style.layers));
     }
 
@@ -1851,7 +1866,7 @@ mod tests {
             LayerEdit::Layout { id: "border", property: "visibility", value: json!("invalid") },
         ]);
         assert!(failed.is_err());
-        assert!(Rc::ptr_eq(&r.style, &compiled.style));
+        assert!(Arc::ptr_eq(&r.style, &compiled.style));
         assert!(initial == r.render().unwrap());
         let mut other = Renderer::from_style(&compiled, view);
         r.apply_layer_edits([
@@ -1922,10 +1937,10 @@ mod tests {
 
         let color = json!(["get", "other"]);
         r.set_paint_property("b", "fill-color", color.clone()).unwrap();
-        assert!(Rc::ptr_eq(unchanged, r.style.layers[0].fill_plan.get().unwrap()));
+        assert!(Arc::ptr_eq(unchanged, r.style.layers[0].fill_plan.get().unwrap()));
         assert!(r.style.layers[1].fill_plan.get().is_none());
         let updated = r.render().unwrap();
-        assert!(!Rc::ptr_eq(edited, r.style.layers[1].fill_plan.get().unwrap()));
+        assert!(!Arc::ptr_eq(edited, r.style.layers[1].fill_plan.get().unwrap()));
         doc["layers"][1]["paint"]["fill-color"] = color;
         assert!(updated != original);
         assert!(updated == Renderer::new(&doc.to_string(), view).unwrap().render().unwrap());
@@ -1940,10 +1955,10 @@ mod tests {
         let mut b = Renderer::from_style(&compiled, view);
         let original = b.render().unwrap();
         assert!(a.set_filter("b", json!(["=="])).is_err());
-        assert!(Rc::ptr_eq(&a.style, &compiled.style));
+        assert!(Arc::ptr_eq(&a.style, &compiled.style));
         a.set_filter("b", json!(false)).unwrap();
-        assert!(!Rc::ptr_eq(&a.style, &compiled.style));
-        assert!(Rc::ptr_eq(&b.style, &compiled.style));
+        assert!(!Arc::ptr_eq(&a.style, &compiled.style));
+        assert!(Arc::ptr_eq(&b.style, &compiled.style));
         assert!(a.render().unwrap() != original);
         assert!(b.render().unwrap() == original);
         assert!(Renderer::from_style(&compiled, view).render().unwrap() == original);

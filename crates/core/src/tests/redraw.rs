@@ -1246,7 +1246,7 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
             assert_eq!(i4.query_json(&full_req).unwrap(), fi4.query_json(&full_req).unwrap());
         }
 
-        // Step 5: removal falls back cleanly and matches fresh render + query.
+        // Step 5: removal matches fresh render + query.
         cur_pts.remove(102);
         r.update_geojson("pts", &[], &[serde_json::json!(103)]).unwrap();
         let px5 = r.render().unwrap();
@@ -1257,7 +1257,9 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         }
         assert_eq!(px5, fresh5.render().unwrap(), "step 5 rgba queryable={queryable}");
         if let (Some(i5), Some(fi5)) = (idx5, fresh5.take_feature_index()) {
-            assert_eq!(i5.query_json(&full_req).unwrap(), fi5.query_json(&full_req).unwrap());
+            let hits =
+                |index: Box<FeatureIndex>| crate::query::hits_without_index(&index.query_json(&full_req).unwrap());
+            assert_eq!(hits(i5), hits(fi5));
         }
         drop((held_idx, held_idx2));
     }
@@ -3320,12 +3322,17 @@ fn first_edits_patch_tiles_and_match_fresh_renders() {
         features[id] = square(id, x, 0.5);
         r.update_geojson("s", &[features[id].clone()], &[]).unwrap();
         let tiles = r.sources["s"].geojson_tile_rows().unwrap().borrow().len();
-        assert_eq!(tiles, [1, 0, 2, 0][step], "only a feature that changes tiles makes them again, step {step}");
+        assert_eq!(
+            tiles,
+            [1, 1, 2, 2][step],
+            "only a tile where a feature comes between others is made again, step {step}"
+        );
         let pixels = r.render().unwrap();
         let mut fresh = Renderer::new(&style(&features), view).unwrap();
         fresh.enable_feature_queries();
         assert_eq!(pixels, fresh.render().unwrap(), "step {step}");
         let (a, b) = (r.take_feature_index().unwrap(), fresh.take_feature_index().unwrap());
-        assert_eq!(a.query_json(&all).unwrap(), b.query_json(&all).unwrap(), "step {step}");
+        let hits = |index: Box<FeatureIndex>| crate::query::hits_without_index(&index.query_json(&all).unwrap());
+        assert_eq!(hits(a), hits(b), "step {step}");
     }
 }

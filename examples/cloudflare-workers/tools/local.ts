@@ -26,9 +26,10 @@ async function run() {
   const mock = await upstream();
   const listen = mode === 'dev' ? Number(process.env.PORT ?? 8787) : await port();
   const url = 'http://127.0.0.1:' + listen;
+  const inspector = await port();
   const worker = spawn(process.execPath, [
     'node_modules/wrangler/bin/wrangler.js', 'dev', '--local', '-c', 'wrangler.local.jsonc',
-    '--ip', '127.0.0.1', '--port', String(listen), '--inspector-port', String(await port()),
+    '--ip', '127.0.0.1', '--port', String(listen), '--inspector-port', String(inspector),
     '--var', 'MOCK_PORT:' + mock.port, '--log-level', 'error', '--no-show-interactive-dev-session',
   ], { stdio: ['ignore','inherit','inherit'], env: {
     ...process.env, WRANGLER_SEND_METRICS: 'false',
@@ -49,6 +50,7 @@ async function run() {
     console.error('Local workerd', url, mock.state.lag);
     if (mode === 'test') await (await import('./test.ts')).test(url, mock.state);
     else if (mode === 'bench') await (await import('./bench.ts')).bench(url);
+    else if (mode === 'memory') await (await import('./memory.ts')).memory(url, inspector);
     else await exited;
   } finally {
     stop();

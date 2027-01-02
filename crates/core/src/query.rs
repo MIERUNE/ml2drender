@@ -42,11 +42,11 @@ pub(super) fn needs_properties(ty: &crate::LayerType) -> bool {
 }
 
 // Opt in before decoding. A query can read attributes unused by any style expression.
-pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>>) -> bool {
+pub(super) fn retain_properties(reqs: &mut Arc<HashMap<String, LayerRequirements>>) -> bool {
     if !reqs.values().any(|r| r.keys != PropertyKeys::All) {
         return false;
     }
-    for req in Rc::make_mut(reqs).values_mut() {
+    for req in Arc::make_mut(reqs).values_mut() {
         req.keys = PropertyKeys::All;
     }
     true
@@ -810,6 +810,19 @@ fn geometry_from_paths(
         }
         _ => return None,
     })
+}
+
+/// Hits without the index of each feature in its tile, which an edit of other features leaves alone.
+/// It must still tell the hits of a layer apart.
+#[cfg(test)]
+pub(crate) fn hits_without_index(hits: &str) -> Vec<serde_json::Value> {
+    let mut hits: Vec<serde_json::Value> = serde_json::from_str(hits).unwrap();
+    let mut seen = crate::hash::HashSet::default();
+    for hit in &mut hits {
+        assert!(seen.insert(format!("{} {}", hit["layer"], hit["occurrence"])), "the same hit twice");
+        hit["occurrence"].as_array_mut().unwrap().pop();
+    }
+    hits
 }
 
 #[cfg(test)]

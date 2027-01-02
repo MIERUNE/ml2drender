@@ -1,7 +1,7 @@
 //! Image decoding and GL-like textures (premultiplied on upload, optional mipmaps,
 //! LINEAR / NEAREST filtering with clamp-to-edge).
 
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 
 /// Non-premultiplied RGBA8.
 #[derive(Debug, Clone)]
@@ -152,7 +152,7 @@ pub struct Texture {
     opaque: bool,
     // Allocate the slots on first minification. Their addresses stay fixed while
     // a sampler holds a reference to one level and requests another.
-    mips: OnceCell<Box<[OnceCell<StoredLevel>]>>,
+    mips: OnceLock<Box<[OnceLock<StoredLevel>]>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,7 +164,7 @@ pub enum Filter {
 impl Texture {
     pub(crate) fn bytes(&self) -> usize {
         let extra =
-            self.mips.get().map_or(0, |mips| mips.iter().map_while(OnceCell::get).map(|l| l.px.len()).sum::<usize>());
+            self.mips.get().map_or(0, |mips| mips.iter().map_while(OnceLock::get).map(|l| l.px.len()).sum::<usize>());
         (self.base.px.len() + extra) * 4
     }
 
@@ -236,7 +236,7 @@ impl Texture {
         let max_mip = if mipmaps { base.w.max(base.h).max(1).ilog2() } else { 0 };
         #[cfg(feature = "gpu-prototype")]
         let base = StoredLevel::new(base);
-        Texture { base, max_mip, opaque, mips: OnceCell::new() }
+        Texture { base, max_mip, opaque, mips: OnceLock::new() }
     }
 
     #[cfg(test)]
@@ -247,7 +247,7 @@ impl Texture {
 
     #[inline(never)]
     fn build_mips(&self, count: usize) -> &StoredLevel {
-        let mips = self.mips.get_or_init(|| (0..self.max_mip).map(|_| OnceCell::new()).collect());
+        let mips = self.mips.get_or_init(|| (0..self.max_mip).map(|_| OnceLock::new()).collect());
         let mut prev = &self.base;
         for slot in &mips[..count] {
             prev = slot.get_or_init(|| Self::downsample(prev));

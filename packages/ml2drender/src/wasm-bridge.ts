@@ -21,6 +21,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_from_style(style: number, ...view: ViewArgs): number;
   renderer_new(stylePtr: number, styleLen: number, ...args: [...ViewArgs, fixed?: number]): number;
   renderer_new_checked?: WasmExports['renderer_new'];
+  renderer_set_pitch?(handle: number, pitch: number): number;
   renderer_set_view(handle: number, ...view: ViewArgs): number | void;
   renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
     pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): number | void;
@@ -32,6 +33,8 @@ export interface WasmExports extends CacheExports, MemoryExports {
   feature_index_free(index: number): void;
   screen_point(lng: number, lat: number, zoom: number, bearing: number, width: number, height: number,
     pixelRatio: number, weight: number, inverse: number, x: number, y: number): number;
+  /** Missing in older modules. */
+  renderer_claim_output?(handle: number, width: number, height: number, pixelRatio: number): void;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_reuse_projected_views?(handle: number, enabled: number): void;
   renderer_set_ticket(handle: number, ticket: number): void;
