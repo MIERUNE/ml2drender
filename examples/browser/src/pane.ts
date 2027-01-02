@@ -21,6 +21,8 @@ export interface Report {
 }
 
 const TILE_SIZE = matchMedia('(pointer: coarse)').matches ? 256 : 512;
+/** The steepest camera of ml2drender, and of GL JS. */
+export const MAX_PITCH = 85;
 const PIXEL_RATIO = Math.min(devicePixelRatio, 2);
 /** What both sides share. */
 export interface SharedView {
@@ -73,11 +75,10 @@ export class Pane {
     };
     wasm.then(module => this.worker.setModule(module), () => {});
     this.map = new MapLibreMap({
-      container, style: empty(), minZoom: 0, maxZoom: 22, maxPitch: 0, dragRotate: false, pitchWithRotate: false,
+      container, style: empty(), minZoom: 0, maxZoom: 22, maxPitch: 0, rollEnabled: true,
       attributionControl: false, fadeDuration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 180,
     });
-    this.map.touchZoomRotate.disableRotation();
-    this.map.keyboard.disableRotation();
+    this.allowTurns(false);
     this.map.on('error', ({ error }) => { if (!(error instanceof Error && error.name === 'AbortError')) this.fail(error); });
     this.map.on('render', () => { if (!this.stop) this.onPicture?.(this.map.getCanvas()); });
     this.map.on('idle', () => { if (this.started && !this.stop) this.done(); });
@@ -97,6 +98,16 @@ export class Pane {
         { source: decodeURIComponent(source), z: Number(z), x: Number(x), y: Number(y) }, this.rendererCrs()!, signal);
       return { data };
     });
+  }
+
+  /** ml2drender draws maps in a CRS only from above and with the grid upright, so GL JS must not turn them. */
+  private allowTurns(allowed: boolean) {
+    const { map } = this;
+    map.setMaxPitch(allowed ? MAX_PITCH : 0);
+    map.dragRotate[allowed ? 'enable' : 'disable']();
+    map.touchPitch[allowed ? 'enable' : 'disable']();
+    for (const gesture of [map.touchZoomRotate, map.keyboard]) gesture[allowed ? 'enableRotation' : 'disableRotation']();
+    if (!allowed) map.jumpTo({ bearing: 0, pitch: 0, roll: 0 });
   }
 
   /** Reports the current picture again. */
@@ -121,13 +132,14 @@ export class Pane {
       const { revision } = this;
       this.projection = undefined;
       const { lng, lat } = camera();
+      this.allowTurns(!this.crs);
       // GL JS cannot take a camera to a CRS that has no point for its center. Go there in Web Mercator first.
       if (this.map.style?._loaded) this.map.setProjection({ type: 'mercator' });
       this.map.jumpTo({ center: [lng, lat] });
       this.map.once('style.load', () => {
         if (revision !== this.revision) return;
-        const { zoom, lng, lat } = camera();
-        this.map.jumpTo({ center: [lng, lat], zoom });
+        const { zoom, lng, lat, bearing = 0, pitch = 0, roll = 0 } = camera();
+        this.map.jumpTo({ center: [lng, lat], zoom, bearing, pitch, roll });
         this.projection = type;
         this.override = undefined;
         this.worker.onInvalidate?.();

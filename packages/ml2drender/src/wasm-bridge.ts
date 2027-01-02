@@ -22,6 +22,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_new(stylePtr: number, styleLen: number, ...args: [...ViewArgs, fixed?: number]): number;
   renderer_new_checked?: WasmExports['renderer_new'];
   renderer_set_pitch?(handle: number, pitch: number): number;
+  renderer_set_roll?(handle: number, roll: number): number;
   renderer_set_view(handle: number, ...view: ViewArgs): number | void;
   renderer_set_pixel_pan?(handle: number, lng: number, lat: number, zoom: number, width: number, height: number,
     pixelRatio: number, originLng: number, originLat: number, dx: number, dy: number): number | void;

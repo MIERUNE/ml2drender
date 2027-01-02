@@ -73,12 +73,12 @@ export function continuousView(
     if (!width || !height) return;
     const { crs, center = map.getCenter().toArray(), zoom = map.getZoom() } = current();
     const view: ContinuousView = {
-      center, zoom, bearing: map.getBearing(), width, height, pixelRatio,
+      center, zoom, bearing: map.getBearing(), pitch: map.getPitch(), roll: map.getRoll(), width, height, pixelRatio,
     };
     const previous = displayed;
     const sameViewport = previous && displayedCrs === crs?.name && previous.zoom === zoom &&
-      previous.bearing === view.bearing && previous.width === width && previous.height === height;
-    if (snapPan && sameViewport && moving() && !crs && view.bearing === 0 && map.getProjection()?.type === 'mercator') {
+      previous.bearing === view.bearing && previous.pitch === view.pitch && previous.roll === view.roll && previous.width === width && previous.height === height;
+    if (snapPan && sameViewport && moving() && !crs && !view.bearing && !view.pitch && !view.roll && map.getProjection()?.type === 'mercator') {
       panOrigin ??= previous.center;
       view.pan = pixelPan(panOrigin, view);
     } else {

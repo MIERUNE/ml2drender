@@ -17,6 +17,18 @@ test('links restore a projection, the graticule, the guides and the distortion',
   assert.deepEqual(fromHash(toHash(moved), ['demotiles'], ['EPSG:8857']), moved);
 });
 
+test('links restore a turned camera, except in a CRS', () => {
+  const state = { ...defaults(), camera: { zoom: 14, lat: 35.68, lng: 139.76, bearing: -30, pitch: 72.5, roll: 15 } };
+  const hash = toHash(state);
+  assert.match(hash, /^#map=14\/35\.68\/139\.76\/-30\/72\.5\/15&/);
+  assert.deepEqual(fromHash(hash, ['demotiles']), state);
+  assert.match(toHash({ ...state, camera: { ...state.camera, pitch: 0, roll: 0 } }), /139\.76\/-30&/);
+  assert.match(toHash({ ...state, camera: { ...state.camera, bearing: 0, pitch: 0, roll: 0 } }), /139\.76&/);
+  assert.equal(fromHash('#map=2/0/0/0/120', []).camera.pitch, 85);
+  assert.equal(fromHash('#map=2/0/0/30/40&view=EPSG:8857', [], ['EPSG:8857']).camera.pitch, undefined);
+  assert.deepEqual(fromHash('#map=2/0/0/x/40', []).camera, { zoom: 2, lat: 0, lng: 0 });
+});
+
 test('invalid links fall back to the defaults', () => {
   for (const hash of ['', '#3/35/139', '#map=x/1/2&layout=grid&divider=9&style=none&a=invalid', '#map=2/100/0']) {
     assert.deepEqual(fromHash(hash, ['demotiles']), defaults());

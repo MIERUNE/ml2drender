@@ -2,7 +2,7 @@ import { setWorkerUrl, type StyleSpecification } from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import { createCatalog } from './catalog.ts';
-import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, hasMarks, loadCrs, marksOf, maxLatitude, presetFor, projectionOf, recenter, turnsAround, within } from './crs.ts';
+import { adjustable, type Camera, type Center, centerOf, convertCamera, covers, crsPresets, hasMarks, loadCrs, marksOf, maxLatitude, presetFor, projectionOf, recenter, type Turn, turnsAround, within } from './crs.ts';
 import { Difference } from './difference.ts';
 import { distortionSvg, indicatrices, webMercator } from './distortion.ts';
 import { guide, guideSvg, type Marks } from './guide.ts';
@@ -77,6 +77,9 @@ function showReport(side: Side, { message, error, skipped, missing, loadedMs, fr
 const panes = Object.fromEntries(sides.map(side =>
   [side, new Pane(side, $('.map', $(`#pane-${side}`)), wasm, report => showReport(side, report))])) as Record<Side, Pane>;
 
+const turnOf = (map: Pane['map']): Required<Turn> => ({ bearing: map.getBearing(), pitch: map.getPitch(), roll: map.getRoll() });
+const isTurned = () => Object.values(turnOf(panes.b.map)).some(angle => Math.abs(angle) >= 0.05);
+
 // Either map can be moved. The other follows without reporting back.
 let following = false;
 for (const side of sides) {
@@ -88,13 +91,13 @@ for (const side of sides) {
     const other = panes[side === 'a' ? 'b' : 'a'];
     if (following || !settled(panes[side]) || !settled(other)) return;
     following = true;
-    other.map.jumpTo({ center: map.getCenter(), zoom: map.getZoom(), bearing: map.getBearing() });
+    other.map.jumpTo({ center: map.getCenter(), zoom: map.getZoom(), ...turnOf(map) });
     following = false;
   });
   map.on('moveend', () => {
     if (following || !settled(panes[side])) return;
     const { lat, lng } = map.getCenter();
-    state.camera = { zoom: map.getZoom(), lat, lng };
+    state.camera = { zoom: map.getZoom(), lat, lng, ...turnOf(map) };
     save();
   });
 }
@@ -103,6 +106,30 @@ for (const side of sides) {
 const showZoom = () => { $('#zoom').textContent = `Zoom ${panes.b.map.getZoom().toFixed(2)}`; };
 panes.b.map.on('move', showZoom);
 showZoom();
+
+const turnPanel = $<HTMLDetailsElement>('#turn');
+const turnInputs = [...turnPanel.querySelectorAll('input')];
+function showTurn() {
+  const turn = turnOf(panes.b.map);
+  const parts: string[] = [];
+  for (const input of turnInputs) {
+    const angle = `${Math.round(turn[input.name as keyof Turn])}°`.replace('-0°', '0°');
+    input.value = angle.slice(0, -1);
+    input.nextElementSibling!.textContent = angle;
+    if (angle !== '0°') parts.push(`${input.previousElementSibling!.textContent} ${angle}`);
+  }
+  $('summary', turnPanel).textContent = parts.join(' · ') || 'Turn';
+  showDistortion();
+}
+turnPanel.oninput = () => panes.b.map.jumpTo(Object.fromEntries(turnInputs.map(input => [input.name, input.valueAsNumber])));
+$('button', turnPanel).onclick = () => panes.b.map.easeTo({ bearing: 0, pitch: 0, roll: 0 });
+/** The circles are drawn on the page, which knows only maps seen from above with north up. */
+function showDistortion() {
+  const button = $<HTMLButtonElement>('#distortion');
+  button.disabled = state.globe || isTurned();
+  button.ariaPressed = String(state.distortion && !button.disabled);
+}
+panes.b.map.on('move', showTurn);
 
 const save = () => history.replaceState(null, '', toHash(state));
 const visible = (side: Side) => side === 'b' || state.layout !== 'single';
@@ -239,9 +266,8 @@ function sync() {
   guides.disabled = !hasGuides || !!active;
   guides.ariaPressed = String(hasGuides && (state.guides || !!active));
   guides.title = active ? 'Guides: always shown while the projection is adjusted' : hasGuides ? 'Guides: standard lines and distances of the projection' : 'Guides: none for this projection';
-  const distortion = $<HTMLButtonElement>('#distortion');
-  distortion.disabled = state.globe;
-  distortion.ariaPressed = String(state.distortion && !state.globe);
+  turnPanel.hidden = !state.globe && !!state.crs;
+  showTurn();
   $('#edit').ariaPressed = String(!editor.hidden);
   for (const side of sides) {
     const bar = $(`#top-${side}`);
@@ -344,7 +370,7 @@ function view(plane: Crs) {
 
 /** Marks what the parameters refer to, and the distances from a center that keeps them. A drag of the parameters needs them. */
 function showGuide() {
-  const distorted = state.distortion && !state.globe;
+  const distorted = state.distortion && !state.globe && !isTurned();
   const plane = crs ?? webMercator;
   const { middle, unit } = view(plane);
   const shown = drag?.next ?? plane;

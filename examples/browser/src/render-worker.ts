@@ -1,7 +1,7 @@
 /// <reference lib="webworker" />
 import { createCache, type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SharedCache, type SourceTile, type Tile, type View } from '@ml2d/render';
 import type { StyleSpecification } from 'maplibre-gl';
-import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
+import { ContinuousRenderer, type RolledView } from '../../../packages/ml2drender/internal/continuous.ts';
 import { frameBitmap, releaseSurface } from './bitmap.ts';
 import { resourceLoader } from './resource-cache.ts';
 import { traceResources } from './resource-timing.ts';
@@ -11,7 +11,7 @@ export type WorkerModule = { kind: 'module'; wasm: WebAssembly.Module; trace?: b
 /** How a pane obtains its glyphs. */
 export interface GlyphOptions { local: boolean; overlap: boolean }
 
-export type ContinuousView = View & { pan?: { origin: View['center']; dx: number; dy: number } };
+export type ContinuousView = RolledView & { pan?: { origin: View['center']; dx: number; dy: number } };
 
 export type WorkerRequest =
   | { kind: 'init'; gpu?: boolean; continuous?: boolean; glyphs?: GlyphOptions; symbolFadeDuration?: number; generation: number; style: StyleSpecification; cache: NonNullable<InitOptions['cache']> }
