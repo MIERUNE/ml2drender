@@ -52,6 +52,9 @@ pub(super) struct Image {
     pub start: usize,
     pub width: usize,
     pub height: usize,
+    /// Whether the executor makes the smaller levels.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mips: bool,
 }
 
 #[derive(Serialize)]
@@ -167,6 +170,9 @@ pub(super) struct Label {
     pub linear: bool,
     pub halo: bool,
     pub fill: bool,
+    /// Where the x and y axes of the labels go on the ground, if not only turned by their records.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub axes: Option<[[f64; 2]; 2]>,
 }
 
 #[derive(Clone, Serialize)]
