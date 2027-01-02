@@ -116,6 +116,11 @@ impl Policy {
         accepts(case, self.limits(id))
     }
 
+    #[cfg(feature = "gpu")]
+    pub fn is_known(&self, id: &str) -> bool {
+        self.known_failures.contains_key(id)
+    }
+
     fn expected_ids(&self) -> impl Iterator<Item = &str> {
         let common = include_str!("../tests/render-coverage.txt").lines();
         // A default build skips the comparisons supplied by font-faces.json.
