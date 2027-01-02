@@ -40,7 +40,7 @@ fn around(i: usize) -> impl Iterator<Item = usize> {
 }
 
 /// A CRS, the middle of a place where it is used, and its units for each meter.
-fn crs(which: usize) -> (String, [f64; 2], f64) {
+pub(super) fn crs(which: usize) -> (String, [f64; 2], f64) {
     let japan = [
         ("Latitude of natural origin", 36.),
         ("Longitude of natural origin", 139. + 50. / 60.),
@@ -143,7 +143,7 @@ fn compare(which: usize, from: [f64; 2], unit: f64, bearing: f64, deeper: u32) -
     })
 }
 
-fn views() -> impl Strategy<Value = (usize, [f64; 2], f64, f64, u32)> {
+pub(super) fn views() -> impl Strategy<Value = (usize, [f64; 2], f64, f64, u32)> {
     let from = [-3.0..3.0f64, -3.0..3.0];
     let bearing = prop_oneof![Just(0.), -180.0..180.0];
     let deeper = prop_oneof![Just(0), any::<u32>()];

@@ -2155,7 +2155,7 @@ impl Renderer {
                     (
                         id,
                         HeldTile {
-                            projected: ctx.transform.is_projected(),
+                            projected: shapes.projected,
                             kind: shapes.kind,
                             grid: shapes.grid,
                             revision: shapes.revision,
