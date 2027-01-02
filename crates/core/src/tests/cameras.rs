@@ -530,40 +530,45 @@ fn a_tilted_map_fills_a_shape_in_the_second_copy_of_the_world() {
     assert!(filled > 250, "{filled}");
 }
 
-/// The background has the same pattern, but finds the place on the ground for every pixel.
-#[test]
-fn a_tilted_map_shows_the_same_pattern_in_shapes_as_in_the_background() {
+/// A view of a red and blue pattern in a polygon that reaches `[west, south, east, north]` degrees from the center.
+fn draw_stripes(
+    layer: &serde_json::Value,
+    [west, south, east, north]: [f64; 4],
+    (zoom, pitch, [x, y], pixel_ratio): (f64, f64, [f64; 2], f64),
+) -> Vec<u8> {
     let row: Vec<u8> = (0..32).flat_map(|x| if x < 16 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
     // Another color in a corner tells up from down.
     let png = [row.repeat(20), [0, 0, 255, 255].repeat(32 * 12)].concat();
     let png = encode_png(&png, 32, 32).unwrap();
-    let draw = |layer: serde_json::Value, zoom: f64, pitch: f64, center: [f64; 2], pixel_ratio: f64| {
-        let (x, y) = (center[0], center[1]);
-        // Some corners are behind the camera.
-        let ring = [[x - 90., y - 30.], [x + 90., y - 30.], [x + 90., y + 40.], [x - 90., y + 40.], [x - 90., y - 30.]];
-        let style = serde_json::json!({
-            "version": 8, "sprite": "/sprite",
-            "sources": {"s": {"type": "geojson", "data": {"type": "Polygon", "coordinates": [ring]}}},
-            "layers": [layer]
-        });
-        let view = View {
-            center,
-            zoom,
-            bearing: 20.,
-            width: 256,
-            height: 256,
-            pixel_ratio,
-            tiled: false,
-            ..View::tile(0, 0, 0, 256)
-        };
-        let mut r = Renderer::new(&style.to_string(), view).unwrap();
-        assert!(r.set_pitch(pitch));
-        for need in r.needs() {
-            let json = br#"{"stripe":{"x":0,"y":0,"width":32,"height":32,"pixelRatio":1}}"#;
-            r.provide(&need.url, Some(if need.url.ends_with(".json") { json } else { &png }));
-        }
-        r.render().unwrap()
+    let (w, s, e, n) = (x - west, y - south, x + east, y + north);
+    let style = serde_json::json!({
+        "version": 8, "sprite": "/sprite",
+        "sources": {"s": {"type": "geojson", "data": {"type": "Polygon",
+            "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]]}}},
+        "layers": [layer]
+    });
+    let view = View {
+        center: [x, y],
+        zoom,
+        bearing: 20.,
+        width: 256,
+        height: 256,
+        pixel_ratio,
+        tiled: false,
+        ..View::tile(0, 0, 0, 256)
     };
+    let mut r = Renderer::new(&style.to_string(), view).unwrap();
+    assert!(r.set_pitch(pitch));
+    for need in r.needs() {
+        let json = br#"{"stripe":{"x":0,"y":0,"width":32,"height":32,"pixelRatio":1}}"#;
+        r.provide(&need.url, Some(if need.url.ends_with(".json") { json } else { &png }));
+    }
+    r.render().unwrap()
+}
+
+/// The background has the same pattern, but finds the place on the ground for every pixel.
+#[test]
+fn a_tilted_map_shows_the_same_pattern_in_shapes_as_in_the_background() {
     let fill = serde_json::json!({"id": "f", "type": "fill", "source": "s",
         "paint": {"fill-pattern": "stripe", "fill-antialias": false}});
     let background = serde_json::json!({"id": "b", "type": "background", "paint": {"background-pattern": "stripe"}});
@@ -573,11 +578,40 @@ fn a_tilted_map_shows_the_same_pattern_in_shapes_as_in_the_background() {
         (4.4, 60., [-175., -10.], 1.),
         (6.8, 60., [100., 30.], 1.),
         (4., 0.5, [12., 40.], 1.),
+        (16.3, 50., [139.7, 35.6], 1.),
+        (20.6, 60., [-122.4, 37.8], 1.),
     ] {
-        let [a, b] = [&fill, &background].map(|layer| draw(layer.clone(), zoom, pitch, center, ratio));
+        // Some corners are behind the camera.
+        let [a, b] = [&fill, &background].map(|l| draw_stripes(l, [90., 30., 90., 40.], (zoom, pitch, center, ratio)));
         let pixels = || a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, _)| a[3] == 255);
         let other = pixels().filter(|(a, b)| (a[0] > a[2]) != (b[0] > b[2])).count();
         assert!(pixels().count() > a.len() / 4 * 9 / 10);
         assert!(other < 20, "{other} pixels differ at zoom {zoom}");
+    }
+}
+
+#[test]
+fn outlines_of_a_tilted_map_continue_the_pattern_of_the_background() {
+    let fill = |antialias: bool| {
+        serde_json::json!({"id": "f", "type": "fill", "source": "s",
+            "paint": {"fill-pattern": "stripe", "fill-antialias": antialias}})
+    };
+    let background = serde_json::json!({"id": "b", "type": "background", "paint": {"background-pattern": "stripe"}});
+    for (zoom, pitch, center, ratio) in [
+        (3.4, 45., [0., 0.], 1.),
+        (4.4, 60., [-170., -10.], 1.),
+        (6.8, 60., [100., 30.], 1.),
+        (5.2, 50., [20., 12.], 2.),
+    ] {
+        // The far edge is in view.
+        let d = 360. / 2f64.powf(zoom);
+        let [with, without, below] = [fill(true), fill(false), background.clone()]
+            .map(|layer| draw_stripes(&layer, [d, d * 0.3, d, d * 0.4], (zoom, pitch, center, ratio)));
+        let [with, without, below] = [&with, &without, &below].map(|picture| picture.as_chunks::<4>().0);
+        let red = |c: &[u8; 4]| c[0] > c[2];
+        let outline = || with.iter().zip(without).zip(below).filter(|((a, b), _)| a != b && a[3] > 100);
+        let other = outline().filter(|((a, _), c)| red(a) != red(c)).count();
+        assert!(outline().count() > 100);
+        assert!(other <= 12, "{other} of {} pixels differ at zoom {zoom}", outline().count());
     }
 }
