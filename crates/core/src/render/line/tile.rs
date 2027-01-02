@@ -7,12 +7,13 @@ use super::tessellate::{MAX_OFFSET_MITER_LENGTH, P, walk_distances};
 use super::warped::{WarpedTile, edge_anchored_into};
 use super::{FeatureLines, LineBucket, LineGeom, TessellatedLines, bounds_i16_overlap};
 use crate::expression::{Value, style::Layout};
-use crate::render::line_segment::{self, DashPaint, PathPainter, ThinLayout, TileAffine};
+use crate::render::line_segment::{self, DashPaint, Ground, PathPainter, ThinLayout, TileAffine};
 use crate::render::raster::{Mask, Target};
 use crate::render::{
     BEND_PX, BucketFeature, EXTENT, GlobeTile, PaintPadHint, PaintScan, SMOOTH_BUFFER, TileClipInv, TileFeatures,
     TileScreenQuad, color, num,
 };
+use crate::tile::RenderTile;
 
 #[inline]
 fn bounds_i16_in_smooth(b: [i16; 4]) -> bool {
@@ -46,6 +47,8 @@ pub(super) struct LineTile<'a> {
     pub(super) quad: Option<TileScreenQuad>,
     /// A tile of a globe whose thin strokes are drawn from their centre lines.
     pub(super) globe: Option<GlobeTile>,
+    /// The same for a tile of a flat map under a tilted camera.
+    pub(super) ground: Option<Ground>,
     pub(super) warped: Option<WarpedTile<'a>>,
     /// Flat Mercator only.
     clip_inv: Option<TileClipInv>,
@@ -78,17 +81,19 @@ impl<'a> LineTile<'a> {
         // A tilted join can turn sharply even when the source angle is mild.
         // Keep the tessellated join shared with the GPU in that case.
         let globe = if projected.is_none() && style.can_thin && tr == [0.0, 0.0] { ctx.globe_tile(tile) } else { None };
-        let thin_warp =
-            globe.is_some() || style.can_thin && projected.is_some_and(|w| w.has_crs_pitch(0.)) && tr == [0.0, 0.0];
+        let to_world = ctx.tile_to_world(tile);
+        let ground = if style.can_thin { Self::ground(style, tile, clip, tr, &to_world) } else { None };
+        let thin_warp = globe.is_some()
+            || ground.is_some()
+            || style.can_thin && projected.is_some_and(|w| w.has_crs_pitch(0.)) && tr == [0.0, 0.0];
         let thin_layout =
             ((style.can_thin_flat || thin_warp) && style.shared_layout).then(|| style.thin_layout(None, tile));
         // A feature of a globe may reach past the tile's buffer. `draw_raw` then goes on with triangles.
         let painter = shared
             .zip(thin_layout)
-            .filter(|_| globe.is_none())
+            .filter(|_| globe.is_none() && ground.is_none())
             .filter(|_| dash == Some(None))
             .and_then(|(values, layout)| style.thin_painter(values, layout, true, tile, clip));
-        let to_world = ctx.tile_to_world(tile);
         let to_screen = |p| {
             let w = to_world(p);
             ctx.transform.world_to_screen([w[0] + tr[0], w[1] + tr[1]])
@@ -113,6 +118,7 @@ impl<'a> LineTile<'a> {
             smooth,
             quad,
             globe,
+            ground,
             warped: projected.map(|warp| WarpedTile::new(warp, tile)),
             clip_inv,
             affine: style.can_thin_flat.then(|| {
@@ -127,11 +133,43 @@ impl<'a> LineTile<'a> {
         }
     }
 
+    fn ground(
+        style: &LineStyle,
+        tile: &RenderTile,
+        clip: [usize; 4],
+        tr: P,
+        to_world: impl Fn(P) -> P,
+    ) -> Option<Ground> {
+        #[cfg(test)]
+        if super::strip::TRIANGLES_ONLY.get() {
+            return None;
+        }
+        let transform = &style.ctx.transform;
+        let warp = transform.warp().filter(|w| w.is_flat_ground() && w.world_range(tile).is_none())?;
+        // The map goes on past the ends of Mercator in another way.
+        if tile.canonical.y == 0 || tile.canonical.y + 1 >= 1 << tile.canonical.z {
+            return None;
+        }
+        let at = |p: P| {
+            let w = to_world(p);
+            let p = [(w[0] + tr[0]) / transform.world_size, (w[1] + tr[1]) / transform.world_size];
+            warp.globe_clip_at(p).map_or(([f64::NAN; 3], f64::NAN), |(clip, [_, ahead])| (clip, ahead))
+        };
+        let scale = style.ctx.tile_px(tile) * style.dpr / EXTENT;
+        Ground::new(scale, style.dpr, clip, at, |p| warp.globe_clip_to_screen(p))
+    }
+
     /// Whether a new bucket is likely to be drawn without tessellating it.
     pub(super) fn prefers_raw(&self, style: &LineStyle) -> bool {
         if self.dash == Some(None) {
             return self.thin_layout.is_some_and(|l| l.is_eligible())
-                && (self.shared.is_none() || self.painter.is_some() || self.globe.is_some())
+                && self.shared.is_none_or(|v| {
+                    self.painter.is_some()
+                        || (self.globe.is_some() || self.ground.is_some())
+                            && style
+                                .thin_painter(v, self.thin_layout.unwrap(), true, &self.tf.tile, self.clip)
+                                .is_some()
+                })
                 && self.shared.is_none_or(|v| self.keeps_width(v, style.dpr));
         }
         (self.affine.is_some() || (self.thin_warp && self.quad.is_some()))
@@ -242,6 +280,16 @@ impl<'a> LineTile<'a> {
                     let Some(painter) = painter.filter(|_| self.keeps_width(values, style.dpr)) else {
                         return Some(i);
                     };
+                    if let Some(ground) = &self.ground {
+                        if ground.hides(fl.bounds, painter.reach()) {
+                            continue;
+                        }
+                        let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
+                        if !self.draw_ground_paths(&painter, target, ground, paths, fl, &mut scratch.segments) {
+                            return Some(i);
+                        }
+                        continue;
+                    }
                     if let Some(globe) = &self.globe {
                         let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
                         let LineScratch { segments, vertices, .. } = scratch;
@@ -398,6 +446,34 @@ impl<'a> LineTile<'a> {
                 }
             }
             painter.draw_path(target, self.mask, is_polygon, segments, Some(dash));
+        }
+        true
+    }
+
+    /// Draw a thin solid feature under a tilted camera. `false` without drawing anything if it reaches behind the
+    /// camera.
+    pub(super) fn draw_ground_paths(
+        &self,
+        painter: &PathPainter,
+        target: &mut Target,
+        ground: &Ground,
+        paths: impl Iterator<Item = impl Iterator<Item = P>> + Clone,
+        fl: FeatureLines,
+        segments: &mut line_segment::Scratch,
+    ) -> bool {
+        let reach = painter.reach();
+        // The blur of a square cap twists between its corners.
+        if painter.has_square_caps() && !fl.is_polygon()
+            || !paths.clone().flatten().all(|p| ground.is_ahead(ground.at(p), reach))
+        {
+            return false;
+        }
+        for path in paths {
+            segments.clear_pts();
+            for p in path {
+                segments.push_pt(ground.at(p));
+            }
+            painter.draw_ground_path(target, self.mask, ground, fl.is_polygon(), segments);
         }
         true
     }
