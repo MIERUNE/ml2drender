@@ -7,11 +7,14 @@ use crate::{
 /// Access is exclusive, including for operations using interior mutability.
 pub struct IsolatedRenderer(Renderer);
 
-// SAFETY: Construction from JSON gives this owner a private graph of Rc and
-// RefCell values. No operation below imports a shared cache or compiled style,
-// or exports any of those references. Detached query layers use Arc. Never
-// expose the inner Renderer, even via a callback or Deref. Native builds have
-// no thread-affine output reservation (the unit-test core simulates Wasm).
+// SAFETY: Every renderer-owned Rc and RefCell (tile buckets, sprites, glyphs,
+// placement, atmosphere rays, etc.) is created privately inside Renderer::build
+// and never shared with any other renderer. The compiled style and its sources
+// are Send + Sync (Arc + OnceLock). No operation below imports a non-Sync
+// cache or exports any private Rc/RefCell reference. Detached query layers use
+// Arc. Never expose the inner Renderer, even via a callback or Deref. Native
+// builds have no thread-affine output reservation (the unit-test core simulates
+// Wasm).
 #[cfg(not(test))]
 unsafe impl Send for IsolatedRenderer {}
 
@@ -39,6 +42,11 @@ impl IsolatedRenderer {
     /// See [`Renderer::new_fixed`].
     pub fn new_fixed(style: &str) -> Result<Self, Error> {
         Renderer::new_fixed(style, View::tile(0, 0, 0, 256)).map(Self)
+    }
+
+    /// Start a standalone renderer from a compiled style that may be shared across threads.
+    pub fn from_style(compiled: &crate::CompiledStyle) -> Self {
+        Self(Renderer::from_style(compiled, View::tile(0, 0, 0, 256)))
     }
 
     forward! {

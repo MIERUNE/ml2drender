@@ -502,8 +502,8 @@ pub(crate) fn prepare<'a>(
     let mut ramps = ramps.into_inner();
     for shapes in &mut shapes {
         let gradient = ramps.remove(&shapes.tile).map(|(clips, width)| {
-            let plan =
-                layer.gpu_plans[GRADIENT_PLAN].get_or_init(|| Rc::new(layer.property_plan([Paint::LineGradient])));
+            let plan = layer.gpu_plans[GRADIENT_PLAN]
+                .get_or_init(|| std::sync::Arc::new(layer.property_plan([Paint::LineGradient])));
             let key = RampKey { plan: plan.clone(), state: ctx.global_state.cloned(), width, clips };
             let rows = |clips: &[_]| Gradient::new(layer, ctx, clips, width).rows.concat();
             let clips = key.clips.clone();

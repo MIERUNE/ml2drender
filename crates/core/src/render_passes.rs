@@ -23,16 +23,16 @@ pub(crate) struct RasterLayer<'a> {
 
 impl RasterLayer<'_> {
     // Preserve the cover index for masks even when an earlier texture is missing.
-    fn tiles(&self) -> impl Iterator<Item = (usize, &RenderTile, &TileId, &Rc<Texture>)> {
+    fn tiles(&self) -> impl Iterator<Item = (usize, &RenderTile, &TileId, &std::sync::Arc<Texture>)> {
         self.resolved.iter().enumerate().filter_map(|(i, (tile, id))| Some((i, tile, id, self.src.raster_texture(id)?)))
     }
 
     /// Direct sampling uses the data tile even when several world copies show it.
-    pub(crate) fn textures(&self) -> impl Iterator<Item = (TileId, &Rc<Texture>)> {
+    pub(crate) fn textures(&self) -> impl Iterator<Item = (TileId, &std::sync::Arc<Texture>)> {
         self.tiles().map(|(_, _, id, tex)| (*id, tex))
     }
 
-    fn quads(&self) -> impl Iterator<Item = (usize, Quad, &Rc<Texture>, Option<&ParentFade>)> {
+    fn quads(&self) -> impl Iterator<Item = (usize, Quad, &std::sync::Arc<Texture>, Option<&ParentFade>)> {
         self.tiles().map(|(i, tile, id, tex)| (i, Quad::tile(*tile), tex, self.fades.get(id)))
     }
 }
@@ -87,7 +87,16 @@ impl Renderer {
     /// The sky and glow around a globe, including while a removed one fades out.
     pub(crate) fn draw_atmosphere(&self, target: &mut render::raster::Target, warp: &reproject::Warp, zoom: f64) {
         self.with_atmosphere(zoom, |atmosphere, view, env, departing| {
-            atmosphere.draw(target, view, warp, env, &self.paint_transitions, departing, self.keep_buckets);
+            atmosphere.draw(
+                &self.atmosphere_rays,
+                target,
+                view,
+                warp,
+                env,
+                &self.paint_transitions,
+                departing,
+                self.keep_buckets,
+            );
         });
     }
 
