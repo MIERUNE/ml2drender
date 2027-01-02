@@ -72,13 +72,13 @@ impl FillPainter<'_, '_> {
         }
         if let FillPaint::Color(c) = self.fill.paint {
             let mut solid = |_: &[f32; 0]| Some(c);
-            #[cfg(simd)]
-            {
-                let c4 = x4::Constant::new(c);
-                x4::triangle(self.target, Some(self.mask), p, [[]; 3], &mut solid, &mut |_, _| c4.shade());
+            cfg_select! {
+                simd => {
+                    let c4 = x4::Constant::new(c);
+                    x4::triangle(self.target, Some(self.mask), p, [[]; 3], &mut solid, &mut |_, _| c4.shade());
+                }
+                _ => raster::triangle(self.target, Some(self.mask), p, [[]; 3], &mut solid),
             }
-            #[cfg(not(simd))]
-            raster::triangle(self.target, Some(self.mask), p, [[]; 3], &mut solid);
             return;
         }
         if let FillPaint::Pattern { img, opacity, .. } = self.fill.paint
@@ -86,13 +86,13 @@ impl FillPainter<'_, '_> {
         {
             let sampler = pattern::FillSampler::new(img, opacity);
             let mut shade = |v: &[f32; 2]| Some(sampler.shade(*v));
-            #[cfg(simd)]
-            {
-                let simd = pattern::SimdFillSampler::new(&sampler);
-                x4::triangle(self.target, Some(self.mask), p, v, &mut shade, &mut |v, k| simd.shade4(v, k));
+            cfg_select! {
+                simd => {
+                    let simd = pattern::SimdFillSampler::new(&sampler);
+                    x4::triangle(self.target, Some(self.mask), p, v, &mut shade, &mut |v, k| simd.shade4(v, k));
+                }
+                _ => raster::triangle(self.target, Some(self.mask), p, v, &mut shade),
             }
-            #[cfg(not(simd))]
-            raster::triangle(self.target, Some(self.mask), p, v, &mut shade);
             return;
         }
         let g = raster::varying_gradients(p, v);

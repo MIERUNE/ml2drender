@@ -356,10 +356,10 @@ impl Builder<'_> {
 
     /// Whether buckets keep the text of their labels.
     fn keeps_text(&self) -> bool {
-        #[cfg(feature = "scene-capture")]
-        let keep = self.tiled || self.retain_text;
-        #[cfg(not(feature = "scene-capture"))]
-        let keep = self.tiled;
+        let keep = cfg_select! {
+            feature = "scene-capture" => self.tiled || self.retain_text,
+            _ => self.tiled,
+        };
         #[cfg(feature = "label-reports")]
         let keep = keep || self.ctx.keep_label_text;
         keep
@@ -702,10 +702,10 @@ impl Builder<'_> {
         let tile = bucket.tile;
         let f = &feature.f;
         let inline_pt = Self::inline_point(tf, feature, res);
-        #[cfg(not(feature = "scene-capture"))]
-        let cells_off = true;
-        #[cfg(feature = "scene-capture")]
-        let cells_off = self.ctx.cells.is_none();
+        let cells_off = cfg_select! {
+            feature = "scene-capture" => self.ctx.cells.is_none(),
+            _ => true,
+        };
         // Avoid a second hash lookup for every miss while probing a large tile
         // for unique labels. The first repeat goes through ordinary shaping.
         let repeat = cells_off && shaping_cache.repeat_points && inline_pt.is_some();

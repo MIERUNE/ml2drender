@@ -15,10 +15,10 @@ pub(super) fn crc32(bytes: &[u8]) -> u32 {
     if bytes.len() < MIN {
         return crc32fast::hash(bytes);
     }
-    #[cfg(target_arch = "aarch64")]
-    let simd = fearless_simd::Level::baseline().as_neon().unwrap();
-    #[cfg(target_arch = "wasm32")]
-    let simd = fearless_simd::WasmSimd128::assume_supported();
+    let simd = cfg_select! {
+        target_arch = "aarch64" => fearless_simd::Level::baseline().as_neon().unwrap(),
+        target_arch = "wasm32" => fearless_simd::WasmSimd128::assume_supported(),
+    };
     let (blocks, _) = bytes[..bytes.len() - SPAN].as_chunks::<BLOCK>();
     let rest = &bytes[blocks.len() * BLOCK..];
     // Cleared bytes, after the last SPAN of them from the previous part.

@@ -17,13 +17,9 @@ pub(crate) fn f32x4_clamp01(v: v128, zero: v128, one: v128) -> v128 {
 /// Prevent V8 from rematerializing `v128.const` inside inner loops on wasm32; no-op on native.
 #[inline(always)]
 pub(crate) fn hoist<T>(x: T) -> T {
-    #[cfg(target_arch = "wasm32")]
-    {
-        core::hint::black_box(x)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        x
+    cfg_select! {
+        target_arch = "wasm32" => core::hint::black_box(x),
+        _ => x,
     }
 }
 
@@ -652,18 +648,18 @@ mod imp {
     #[cfg(any(test, feature = "cpu-extrusion"))]
     #[inline(always)]
     pub(crate) fn u8x16_swizzle(a: v128, idx: v128) -> v128 {
-        #[cfg(target_feature = "ssse3")]
-        unsafe {
-            // Map indices in 16..=127 to 0xFF (bit 7 set) so pshufb zeros them; >= 128 already have bit 7 set.
-            let mask = _mm_or_si128(idx.0, _mm_cmpgt_epi8(idx.0, _mm_set1_epi8(15)));
-            v128(_mm_shuffle_epi8(a.0, mask))
-        }
-        #[cfg(not(target_feature = "ssse3"))]
-        unsafe {
-            let src: [u8; 16] = core::mem::transmute(a.0);
-            let i: [u8; 16] = core::mem::transmute(idx.0);
-            let out: [u8; 16] = core::array::from_fn(|k| if i[k] < 16 { src[i[k] as usize] } else { 0 });
-            v128(core::mem::transmute::<[u8; 16], __m128i>(out))
+        cfg_select! {
+            target_feature = "ssse3" => unsafe {
+                // Map indices in 16..=127 to 0xFF (bit 7 set) so pshufb zeros them; >= 128 already have bit 7 set.
+                let mask = _mm_or_si128(idx.0, _mm_cmpgt_epi8(idx.0, _mm_set1_epi8(15)));
+                v128(_mm_shuffle_epi8(a.0, mask))
+            },
+            _ => unsafe {
+                let src: [u8; 16] = core::mem::transmute(a.0);
+                let i: [u8; 16] = core::mem::transmute(idx.0);
+                let out: [u8; 16] = core::array::from_fn(|k| if i[k] < 16 { src[i[k] as usize] } else { 0 });
+                v128(core::mem::transmute::<[u8; 16], __m128i>(out))
+            },
         }
     }
     #[inline(always)]
@@ -715,21 +711,19 @@ mod imp {
     }
     #[inline(always)]
     pub(crate) fn f32x4_floor(a: v128) -> v128 {
-        #[cfg(target_feature = "sse4.1")]
-        unsafe {
-            from_f32(_mm_floor_ps(as_f32(a)))
-        }
-        #[cfg(not(target_feature = "sse4.1"))]
-        unsafe {
-            let af = as_f32(a);
-            let abs = _mm_and_ps(af, _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff)));
-            let small = _mm_cmplt_ps(abs, _mm_set1_ps(8_388_608.0));
-            let trunc = _mm_cvtepi32_ps(_mm_cvttps_epi32(af));
-            let dec = _mm_and_ps(_mm_cmpgt_ps(trunc, af), _mm_set1_ps(1.0));
-            let floored = _mm_sub_ps(trunc, dec);
-            // Preserve sign of -0.0 when floored == 0.0 and input was negative.
-            let floored = _mm_or_ps(floored, _mm_and_ps(af, _mm_set1_ps(-0.0)));
-            v128_bitselect(from_f32(floored), a, from_f32(small))
+        cfg_select! {
+            target_feature = "sse4.1" => unsafe { from_f32(_mm_floor_ps(as_f32(a))) },
+            _ => unsafe {
+                let af = as_f32(a);
+                let abs = _mm_and_ps(af, _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff)));
+                let small = _mm_cmplt_ps(abs, _mm_set1_ps(8_388_608.0));
+                let trunc = _mm_cvtepi32_ps(_mm_cvttps_epi32(af));
+                let dec = _mm_and_ps(_mm_cmpgt_ps(trunc, af), _mm_set1_ps(1.0));
+                let floored = _mm_sub_ps(trunc, dec);
+                // Preserve sign of -0.0 when floored == 0.0 and input was negative.
+                let floored = _mm_or_ps(floored, _mm_and_ps(af, _mm_set1_ps(-0.0)));
+                v128_bitselect(from_f32(floored), a, from_f32(small))
+            },
         }
     }
     #[inline(always)]
@@ -870,48 +864,37 @@ mod imp {
     }
     #[inline(always)]
     pub(crate) fn i32x4_mul(a: v128, b: v128) -> v128 {
-        #[cfg(target_feature = "sse4.1")]
-        unsafe {
-            v128(_mm_mullo_epi32(a.0, b.0))
-        }
-        #[cfg(not(target_feature = "sse4.1"))]
-        unsafe {
-            let p02 = _mm_mul_epu32(a.0, b.0);
-            let p13 = _mm_mul_epu32(_mm_srli_si128::<4>(a.0), _mm_srli_si128::<4>(b.0));
-            v128(_mm_unpacklo_epi32(_mm_shuffle_epi32::<0b00_00_10_00>(p02), _mm_shuffle_epi32::<0b00_00_10_00>(p13)))
+        cfg_select! {
+            target_feature = "sse4.1" => unsafe { v128(_mm_mullo_epi32(a.0, b.0)) },
+            _ => unsafe {
+                let p02 = _mm_mul_epu32(a.0, b.0);
+                let p13 = _mm_mul_epu32(_mm_srli_si128::<4>(a.0), _mm_srli_si128::<4>(b.0));
+                v128(_mm_unpacklo_epi32(
+                    _mm_shuffle_epi32::<0b00_00_10_00>(p02),
+                    _mm_shuffle_epi32::<0b00_00_10_00>(p13),
+                ))
+            },
         }
     }
     #[inline(always)]
     pub(crate) fn i32x4_min(a: v128, b: v128) -> v128 {
-        #[cfg(target_feature = "sse4.1")]
-        unsafe {
-            v128(_mm_min_epi32(a.0, b.0))
-        }
-        #[cfg(not(target_feature = "sse4.1"))]
-        {
-            v128_bitselect(a, b, i32x4_lt(a, b))
+        cfg_select! {
+            target_feature = "sse4.1" => unsafe { v128(_mm_min_epi32(a.0, b.0)) },
+            _ => v128_bitselect(a, b, i32x4_lt(a, b)),
         }
     }
     #[inline(always)]
     pub(crate) fn i32x4_max(a: v128, b: v128) -> v128 {
-        #[cfg(target_feature = "sse4.1")]
-        unsafe {
-            v128(_mm_max_epi32(a.0, b.0))
-        }
-        #[cfg(not(target_feature = "sse4.1"))]
-        {
-            v128_bitselect(b, a, i32x4_lt(a, b))
+        cfg_select! {
+            target_feature = "sse4.1" => unsafe { v128(_mm_max_epi32(a.0, b.0)) },
+            _ => v128_bitselect(b, a, i32x4_lt(a, b)),
         }
     }
     #[inline(always)]
     pub(crate) fn u32x4_min(a: v128, b: v128) -> v128 {
-        #[cfg(target_feature = "sse4.1")]
-        unsafe {
-            v128(_mm_min_epu32(a.0, b.0))
-        }
-        #[cfg(not(target_feature = "sse4.1"))]
-        {
-            v128_bitselect(a, b, u32x4_lt(a, b))
+        cfg_select! {
+            target_feature = "sse4.1" => unsafe { v128(_mm_min_epu32(a.0, b.0)) },
+            _ => v128_bitselect(a, b, u32x4_lt(a, b)),
         }
     }
     #[inline(always)]
@@ -966,18 +949,16 @@ mod imp {
     }
     #[inline(always)]
     pub(crate) fn u16x8_narrow_i32x4(a: v128, b: v128) -> v128 {
-        #[cfg(target_feature = "sse4.1")]
-        unsafe {
-            v128(_mm_packus_epi32(a.0, b.0))
-        }
-        #[cfg(not(target_feature = "sse4.1"))]
-        unsafe {
-            let zero = i32x4_splat(0);
-            let max = i32x4_splat(0xFFFF);
-            let bias = _mm_set1_epi32(0x8000);
-            let ca = _mm_sub_epi32(i32x4_min(i32x4_max(a, zero), max).0, bias);
-            let cb = _mm_sub_epi32(i32x4_min(i32x4_max(b, zero), max).0, bias);
-            v128(_mm_xor_si128(_mm_packs_epi32(ca, cb), _mm_set1_epi16(i16::MIN)))
+        cfg_select! {
+            target_feature = "sse4.1" => unsafe { v128(_mm_packus_epi32(a.0, b.0)) },
+            _ => unsafe {
+                let zero = i32x4_splat(0);
+                let max = i32x4_splat(0xFFFF);
+                let bias = _mm_set1_epi32(0x8000);
+                let ca = _mm_sub_epi32(i32x4_min(i32x4_max(a, zero), max).0, bias);
+                let cb = _mm_sub_epi32(i32x4_min(i32x4_max(b, zero), max).0, bias);
+                v128(_mm_xor_si128(_mm_packs_epi32(ca, cb), _mm_set1_epi16(i16::MIN)))
+            },
         }
     }
     #[inline(always)]

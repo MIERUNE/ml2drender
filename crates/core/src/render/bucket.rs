@@ -237,10 +237,10 @@ impl BucketPaths {
             (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[0])
                 && (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[1])
         };
-        #[cfg(feature = "gpu-prototype")]
-        let cut = loader.cell.is_some();
-        #[cfg(not(feature = "gpu-prototype"))]
-        let cut = false;
+        let cut = cfg_select! {
+            feature = "gpu-prototype" => loader.cell.is_some(),
+            _ => false,
+        };
         if rounding.is_none()
             && !cut
             && (loader.projection.is_none() || (loader.flat_ok && !loader.keep_crs))

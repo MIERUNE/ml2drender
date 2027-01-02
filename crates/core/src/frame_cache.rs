@@ -237,13 +237,9 @@ impl Renderer {
     }
 
     fn can_use_fade_pixels(&self) -> bool {
-        #[cfg(feature = "scene-capture")]
-        {
-            !self.scene_capture
-        }
-        #[cfg(not(feature = "scene-capture"))]
-        {
-            true
+        cfg_select! {
+            feature = "scene-capture" => !self.scene_capture,
+            _ => true,
         }
     }
 

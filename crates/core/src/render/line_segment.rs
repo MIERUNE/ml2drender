@@ -407,41 +407,38 @@ impl Blender {
     #[inline]
     pub(super) fn new(c: Rgba) -> Self {
         let c255 = c.map(|v| v * 255.0);
-        #[cfg(simd)]
-        {
-            use super::v128::*;
-            let bias = f32x4_splat(hoist(0.5_f32.next_down()));
-            let c255 = f32x4(hoist(c255[0]), c255[1], c255[2], c255[3]);
-            Self { c255, bias, ca: c[3] }
-        }
-        #[cfg(not(simd))]
-        {
-            Self { c255, ca: c[3] }
+        cfg_select! {
+            simd => {{
+                use super::v128::*;
+                let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+                let c255 = f32x4(hoist(c255[0]), c255[1], c255[2], c255[3]);
+                Self { c255, bias, ca: c[3] }
+            }}
+            _ => Self { c255, ca: c[3] },
         }
     }
 
     #[inline(always)]
     pub(super) fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
-        #[cfg(simd)]
-        {
-            use super::v128::*;
-            let px = u32x4_splat(u32::from_ne_bytes(dest));
-            let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
-            let inv = 1.0 - self.ca * alpha;
-            let val = f32x4_add(f32x4_mul(self.c255, f32x4_splat(alpha)), f32x4_mul(dst, f32x4_splat(inv)));
-            let biased = f32x4_add(val, self.bias);
-            let i32s = i32x4_trunc_sat_f32x4(biased);
-            let u16s = u16x8_narrow_i32x4(i32s, i32s);
-            let u8s = u8x16_narrow_i16x8(u16s, u16s);
-            u32x4_extract_lane::<0>(u8s).to_ne_bytes()
-        }
-        #[cfg(not(simd))]
-        {
-            let inv = 1.0 - self.ca * alpha;
-            std::array::from_fn(|k| {
-                let v = self.c255[k] * alpha + dest[k] as f32 * inv;
-                raster::round(v).clamp(0.0, 255.0) as u8
-            })
+        let inv = 1.0 - self.ca * alpha;
+        cfg_select! {
+            simd => {{
+                use super::v128::*;
+                let px = u32x4_splat(u32::from_ne_bytes(dest));
+                let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
+                let val = f32x4_add(f32x4_mul(self.c255, f32x4_splat(alpha)), f32x4_mul(dst, f32x4_splat(inv)));
+                let biased = f32x4_add(val, self.bias);
+                let i32s = i32x4_trunc_sat_f32x4(biased);
+                let u16s = u16x8_narrow_i32x4(i32s, i32s);
+                let u8s = u8x16_narrow_i16x8(u16s, u16s);
+                u32x4_extract_lane::<0>(u8s).to_ne_bytes()
+            }}
+            _ => {{
+                std::array::from_fn(|k| {
+                    let v = self.c255[k] * alpha + dest[k] as f32 * inv;
+                    raster::round(v).clamp(0.0, 255.0) as u8
+                })
+            }}
         }
     }
 
@@ -449,14 +446,12 @@ impl Blender {
     #[inline(always)]
     pub(super) fn prepare(&self, alpha: f32) -> ConstBlender {
         let inv = 1.0 - self.ca * alpha;
-        #[cfg(simd)]
-        {
-            use super::v128::*;
-            ConstBlender { src: f32x4_mul(self.c255, f32x4_splat(alpha)), inv: f32x4_splat(inv), bias: self.bias }
-        }
-        #[cfg(not(simd))]
-        {
-            ConstBlender { src: self.c255.map(|c| c * alpha), inv }
+        cfg_select! {
+            simd => {{
+                use super::v128::*;
+                ConstBlender { src: f32x4_mul(self.c255, f32x4_splat(alpha)), inv: f32x4_splat(inv), bias: self.bias }
+            }}
+            _ => ConstBlender { src: self.c255.map(|c| c * alpha), inv },
         }
     }
 }
@@ -478,24 +473,24 @@ pub(super) struct ConstBlender {
 impl ConstBlender {
     #[inline(always)]
     pub(super) fn blend(&self, dest: [u8; 4]) -> [u8; 4] {
-        #[cfg(simd)]
-        {
-            use super::v128::*;
-            let px = u32x4_splat(u32::from_ne_bytes(dest));
-            let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
-            let val = f32x4_add(self.src, f32x4_mul(dst, self.inv));
-            let biased = f32x4_add(val, self.bias);
-            let i32s = i32x4_trunc_sat_f32x4(biased);
-            let u16s = u16x8_narrow_i32x4(i32s, i32s);
-            let u8s = u8x16_narrow_i16x8(u16s, u16s);
-            u32x4_extract_lane::<0>(u8s).to_ne_bytes()
-        }
-        #[cfg(not(simd))]
-        {
-            std::array::from_fn(|k| {
-                let v = self.src[k] + dest[k] as f32 * self.inv;
-                raster::round(v).clamp(0.0, 255.0) as u8
-            })
+        cfg_select! {
+            simd => {{
+                use super::v128::*;
+                let px = u32x4_splat(u32::from_ne_bytes(dest));
+                let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
+                let val = f32x4_add(self.src, f32x4_mul(dst, self.inv));
+                let biased = f32x4_add(val, self.bias);
+                let i32s = i32x4_trunc_sat_f32x4(biased);
+                let u16s = u16x8_narrow_i32x4(i32s, i32s);
+                let u8s = u8x16_narrow_i16x8(u16s, u16s);
+                u32x4_extract_lane::<0>(u8s).to_ne_bytes()
+            }}
+            _ => {{
+                std::array::from_fn(|k| {
+                    let v = self.src[k] + dest[k] as f32 * self.inv;
+                    raster::round(v).clamp(0.0, 255.0) as u8
+                })
+            }}
         }
     }
 }

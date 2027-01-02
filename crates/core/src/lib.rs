@@ -1068,10 +1068,10 @@ impl Renderer {
     /// Whether the view is that of a tilted flat map without terrain. That is a globe before it bends.
     fn tilts_flat_map(&self, view: &View) -> bool {
         let zoom = view.zoom.clamp(tile::MIN_ZOOM, self.max_zoom);
-        #[cfg(feature = "gpu-prototype")]
-        let level = self.gpu.drapes || !self.lifts_ground();
-        #[cfg(not(feature = "gpu-prototype"))]
-        let level = true;
+        let level = cfg_select! {
+            feature = "gpu-prototype" => self.gpu.drapes || !self.lifts_ground(),
+            _ => true,
+        };
         self.pitch != 0.
             && level
             && self.style.globeness_with_state(zoom, self.global_state.as_ref()) == 0.
@@ -1092,10 +1092,10 @@ impl Renderer {
                 }
             }
             let clamped = View { zoom, ..view };
-            #[cfg(feature = "gpu-prototype")]
-            let more = self.drape_picture(&clamped, globeness);
-            #[cfg(not(feature = "gpu-prototype"))]
-            let more = [0.; 4];
+            let more = cfg_select! {
+                feature = "gpu-prototype" => self.drape_picture(&clamped, globeness),
+                _ => [0.; 4],
+            };
             let [pitch, roll] = if view.tiled { [0.; 2] } else { [self.pitch, self.roll] };
             let (warp, mercator) = reproject::Warp::new_rolled_globe(&clamped, globeness, pitch, roll, more);
             #[cfg(feature = "gpu-prototype")]
@@ -2378,10 +2378,10 @@ impl Renderer {
         let lifted = self.gpu.lifted_camera(t);
         #[cfg(feature = "gpu-prototype")]
         let lift_ctx = lifted.as_ref().map(|t| self.ctx_for(t));
-        #[cfg(feature = "gpu-prototype")]
-        let place_ctx = lift_ctx.as_ref().unwrap_or(out_ctx);
-        #[cfg(not(feature = "gpu-prototype"))]
-        let place_ctx = out_ctx;
+        let place_ctx = cfg_select! {
+            feature = "gpu-prototype" => lift_ctx.as_ref().unwrap_or(out_ctx),
+            _ => out_ctx,
+        };
         let placed = self.prepare_frame_symbols(
             &view,
             place_ctx,

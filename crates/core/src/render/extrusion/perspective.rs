@@ -504,31 +504,28 @@ impl Canvas<'_> {
         let depths = &mut self.target.depth[row + from..row + to];
         if self.colors.is_empty() {
             let pixels = &mut self.target.px[row + from..row + to];
-            #[cfg(simd)]
-            {
-                let (px_chunks, px_tail) = pixels.as_chunks_mut::<4>();
-                let (d_chunks, d_tail) = depths.as_chunks_mut::<4>();
-                if !px_chunks.is_empty() {
-                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-                        use fearless_simd::{f32x4, prelude::*, u32x4};
-                        let dv = f32x4::splat(simd, depth);
-                        let cv = u32x4::splat(simd, color);
-                        for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
-                            let nearest = f32x4::from_slice(simd, dc);
-                            let nearer = dv.simd_ge(nearest);
-                            let old = u32x4::from_slice(simd, &pc.map(u32::from_ne_bytes));
-                            *pc = nearer.select(cv, old).to_array().map(u32::to_ne_bytes);
-                            *dc = nearer.select(dv, nearest).to_array();
-                        }
-                    });
-                }
-                for (px, nearest) in px_tail.iter_mut().zip(d_tail) {
-                    let nearer = depth >= *nearest;
-                    *px = (if nearer { color } else { u32::from_ne_bytes(*px) }).to_ne_bytes();
-                    *nearest = if nearer { depth } else { *nearest };
-                }
-            }
-            #[cfg(not(simd))]
+            let (pixels, depths) = cfg_select! {
+                simd => {{
+                    let (px_chunks, px_tail) = pixels.as_chunks_mut::<4>();
+                    let (d_chunks, d_tail) = depths.as_chunks_mut::<4>();
+                    if !px_chunks.is_empty() {
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*, u32x4};
+                            let dv = f32x4::splat(simd, depth);
+                            let cv = u32x4::splat(simd, color);
+                            for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
+                                let nearest = f32x4::from_slice(simd, dc);
+                                let nearer = dv.simd_ge(nearest);
+                                let old = u32x4::from_slice(simd, &pc.map(u32::from_ne_bytes));
+                                *pc = nearer.select(cv, old).to_array().map(u32::to_ne_bytes);
+                                *dc = nearer.select(dv, nearest).to_array();
+                            }
+                        });
+                    }
+                    (px_tail, d_tail)
+                }}
+                _ => (pixels, depths),
+            };
             for (px, nearest) in pixels.iter_mut().zip(depths) {
                 let nearer = depth >= *nearest;
                 *px = (if nearer { color } else { u32::from_ne_bytes(*px) }).to_ne_bytes();
@@ -538,33 +535,29 @@ impl Canvas<'_> {
             let [x0, y0, x1, _] = self.target.clip;
             let crow = (y - y0) * (x1 - x0);
             let pixels = &mut self.colors[crow + from - x0..crow + to - x0];
-            #[cfg(simd)]
-            {
-                let (px_chunks, px_tail) = pixels.as_chunks_mut::<4>();
-                let (d_chunks, d_tail) = depths.as_chunks_mut::<4>();
-                if !px_chunks.is_empty() {
-                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-                        use fearless_simd::{f32x4, prelude::*, u32x4};
-                        let dv = f32x4::splat(simd, depth);
-                        let cv = u32x4::splat(simd, color);
-                        let zero = u32x4::splat(simd, 0);
-                        for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
-                            let nearest = f32x4::from_slice(simd, dc);
-                            let old = u32x4::from_slice(simd, &pc.map(u32::from_ne_bytes));
-                            let nearer = dv.simd_gt(nearest) | (dv.simd_eq(nearest) & old.simd_eq(zero));
-                            *pc = nearer.select(cv, old).to_array().map(u32::to_ne_bytes);
-                            *dc = nearer.select(dv, nearest).to_array();
-                        }
-                    });
-                }
-                for (px, nearest) in px_tail.iter_mut().zip(d_tail) {
-                    let old = u32::from_ne_bytes(*px);
-                    let nearer = (depth > *nearest) | ((depth == *nearest) & (old == 0));
-                    *px = (if nearer { color } else { old }).to_ne_bytes();
-                    *nearest = if nearer { depth } else { *nearest };
-                }
-            }
-            #[cfg(not(simd))]
+            let (pixels, depths) = cfg_select! {
+                simd => {{
+                    let (px_chunks, px_tail) = pixels.as_chunks_mut::<4>();
+                    let (d_chunks, d_tail) = depths.as_chunks_mut::<4>();
+                    if !px_chunks.is_empty() {
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*, u32x4};
+                            let dv = f32x4::splat(simd, depth);
+                            let cv = u32x4::splat(simd, color);
+                            let zero = u32x4::splat(simd, 0);
+                            for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
+                                let nearest = f32x4::from_slice(simd, dc);
+                                let old = u32x4::from_slice(simd, &pc.map(u32::from_ne_bytes));
+                                let nearer = dv.simd_gt(nearest) | (dv.simd_eq(nearest) & old.simd_eq(zero));
+                                *pc = nearer.select(cv, old).to_array().map(u32::to_ne_bytes);
+                                *dc = nearer.select(dv, nearest).to_array();
+                            }
+                        });
+                    }
+                    (px_tail, d_tail)
+                }}
+                _ => (pixels, depths),
+            };
             for (px, nearest) in pixels.iter_mut().zip(depths) {
                 let old = u32::from_ne_bytes(*px);
                 let nearer = (depth > *nearest) | ((depth == *nearest) & (old == 0));

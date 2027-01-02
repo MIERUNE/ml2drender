@@ -473,10 +473,10 @@ impl Glyphs {
     }
 
     pub(super) fn word_breaker(&self) -> Option<crate::WordBreaker> {
-        #[cfg(feature = "word-breaks")]
-        let default = Some(super::shaping::dictionary_words as crate::WordBreaker);
-        #[cfg(not(feature = "word-breaks"))]
-        let default = None;
+        let default = cfg_select! {
+            feature = "word-breaks" => Some(super::shaping::dictionary_words as crate::WordBreaker),
+            _ => None,
+        };
         self.word_breaker.or(default)
     }
 
@@ -486,13 +486,9 @@ impl Glyphs {
     }
 
     pub(crate) fn has_faces(&self) -> bool {
-        #[cfg(feature = "font-faces")]
-        {
-            self.faces.is_some()
-        }
-        #[cfg(not(feature = "font-faces"))]
-        {
-            false
+        cfg_select! {
+            feature = "font-faces" => self.faces.is_some(),
+            _ => false,
         }
     }
 

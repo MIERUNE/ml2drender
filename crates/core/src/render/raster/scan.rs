@@ -863,19 +863,22 @@ mod narrow {
         #[inline(never)]
         pub(super) fn narrow_masks(&self, y: i64, masks: &mut [u8; ROWS]) -> usize {
             let n = ((self.y1 - y + 1) as usize).min(ROWS);
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            let simd = fearless_simd::WasmSimd128::assume_supported();
-            #[cfg(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"))]
-            let simd = fearless_simd::Level::baseline().as_neon().unwrap();
-            #[cfg(target_arch = "x86_64")]
-            return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => match self.x1 - self.x0 {
-                0..4 => self.pair_masks::<_, 2>(simd, y, &mut masks[..n]),
-                _ => self.pair_masks::<_, 4>(simd, y, &mut masks[..n]),
-            });
-            #[cfg(not(target_arch = "x86_64"))]
+            let masks = &mut masks[..n];
+            cfg_select! {
+                target_arch = "wasm32" => self.narrow_rows(fearless_simd::WasmSimd128::assume_supported(), y, masks),
+                target_arch = "aarch64" => {
+                    self.narrow_rows(fearless_simd::Level::baseline().as_neon().unwrap(), y, masks)
+                }
+                target_arch = "x86_64" => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd =>
+                    self.narrow_rows(simd, y, masks)),
+            }
+        }
+
+        #[inline(always)]
+        fn narrow_rows(&self, simd: impl fearless_simd::Simd, y: i64, masks: &mut [u8]) -> usize {
             match self.x1 - self.x0 {
-                0..4 => self.pair_masks::<_, 2>(simd, y, &mut masks[..n]),
-                _ => self.pair_masks::<_, 4>(simd, y, &mut masks[..n]),
+                0..4 => self.pair_masks::<_, 2>(simd, y, masks),
+                _ => self.pair_masks::<_, 4>(simd, y, masks),
             }
         }
 

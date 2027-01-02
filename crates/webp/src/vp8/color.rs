@@ -302,18 +302,15 @@ fn downsample(rows: [&[Pixel; 8]; 2], luma: [&mut [u8; 8]; 2], u: &mut [u8; 4], 
 }
 
 pub(super) fn yuv(pixels: &[Pixel], w: usize, h: usize, planes: &mut [Plane; 3]) {
-    #[cfg(all(
-        feature = "simd",
-        any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-    ))]
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-        yuv_with(pixels, w, h, planes, |input, luma, u, v| downsample_simd(simd, input, luma, u, v));
-    });
-    #[cfg(not(all(
-        feature = "simd",
-        any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
-    )))]
-    yuv_with(pixels, w, h, planes, downsample);
+    cfg_select! {
+        all(
+            feature = "simd",
+            any(all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"), target_arch = "x86_64")
+        ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            yuv_with(pixels, w, h, planes, |input, luma, u, v| downsample_simd(simd, input, luma, u, v));
+        }),
+        _ => yuv_with(pixels, w, h, planes, downsample),
+    }
 }
 
 #[inline(always)]

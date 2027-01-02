@@ -277,13 +277,15 @@ pub fn draw_symbol_layer(
     let Some(first) = buckets.first() else { return };
     let has_icon = buckets.iter().zip(placements).any(|(b, ps)| !b.icon.is_empty() && ps.iter().any(|p| p.icon));
     let has_text = buckets.iter().zip(placements).any(|(b, ps)| !b.text.is_empty() && ps.iter().any(|p| p.text));
-    #[cfg(feature = "scene-capture")]
-    let has_cells =
-        ctx.cells.is_some() && scene.is_some() && buckets.iter().any(|b| !b.text.is_empty() && !b.instances.is_empty());
-    #[cfg(feature = "scene-capture")]
-    let has_fallback = scene.is_some() && buckets.iter().any(|b| !b.fallback_labels.is_empty());
-    #[cfg(not(feature = "scene-capture"))]
-    let (has_cells, has_fallback) = (false, false);
+    let (has_cells, has_fallback) = cfg_select! {
+        feature = "scene-capture" => (
+            ctx.cells.is_some()
+                && scene.is_some()
+                && buckets.iter().any(|b| !b.text.is_empty() && !b.instances.is_empty()),
+            scene.is_some() && buckets.iter().any(|b| !b.fallback_labels.is_empty()),
+        ),
+        _ => (false, false),
+    };
     if !has_icon && !has_text && !has_cells && !has_fallback {
         return;
     }
