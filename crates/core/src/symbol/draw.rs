@@ -205,7 +205,6 @@ fn pass_shows(layer: &Layer, ctx: &Ctx, tile: &RenderTile, is_text: bool) -> boo
         || num(&ctx.paint(layer, name, None, tile)) != 0.0
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Collect physical-pixel screen bounding boxes `[x0, y0, x1, y1]` for placed symbol instances
 /// in `buckets` matching `include(bucket_idx, instance_idx)`. Uses the exact quad projection of
 /// `draw_pass` / `draw_symbol` on a flat Mercator view, padded by 2 px for AA/rounding.
@@ -404,7 +403,7 @@ enum Which<'a> {
     Listed(&'a [Vec<u32>]),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn collect_pass_items(
     layer: &Layer,
     ctx: &Ctx,
@@ -731,7 +730,7 @@ fn collect_pass_items(
 }
 
 #[cfg(feature = "scene-capture")]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn capture_scene_labels(
     target: &Target,
     layer: &Layer,
@@ -853,7 +852,7 @@ fn capture_scene_labels(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_pass(
     target: &mut Target,
     layer: &Layer,
@@ -1019,7 +1018,7 @@ fn rotate(v: P, a: f64) -> P {
 /// Color, halo color, opacity, halo width and halo blur for one icon or text pass.
 /// All buckets use the same display zoom. Keep feature-dependent values local
 /// to each symbol and apply formatted text overrides per section.
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant)]
 enum PassPaintKind<'a, 'env> {
     Fixed(Paint),
     Direct { layer: &'a Layer, keys: [crate::expression::style::Paint; 5] },
@@ -1153,7 +1152,7 @@ fn on_ground(ctx: &Ctx, bucket: &SymbolBucket, item: &Item, (at, angle): (P, f64
     (at.map(|x| x * to_tile), angle)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_symbol(
     target: &mut Target,
     mut fades: Option<&mut SymbolFades>,

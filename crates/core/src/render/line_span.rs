@@ -8,7 +8,7 @@ use fearless_simd::{Level, dispatch, f32x4, f64x2, mask32x4, u32x4};
 
 // A run can end within the last four-pixel group. Mask those lanes, and
 // preserve their original pixels when writing back.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn run(
     t: &mut raster::Target,
     start: usize,
@@ -22,7 +22,7 @@ pub(super) fn run(
     dispatch!(Level::baseline(), simd => run_span(simd, t, start, len, x0, row, gx, p0x, lp));
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 fn run_span<S: Simd>(
     simd: S,
@@ -72,7 +72,7 @@ fn run_span<S: Simd>(
 }
 
 /// `run` with the varyings of `l` left of `cut` and of `r` from it on.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn run2(
     t: &mut raster::Target,
     start: usize,
@@ -86,7 +86,7 @@ pub(super) fn run2(
     dispatch!(Level::baseline(), simd => run_span2(simd, t, start, len, x0, cut, l, r, lp));
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 fn run_span2<S: Simd>(
     simd: S,

@@ -938,7 +938,7 @@ impl Renderer {
         Ok(bytes)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     fn build_gpu_frame(
         &self,
         meshes: &mut Meshes,
@@ -2287,7 +2287,10 @@ impl Renderer {
         };
         let mut covers: Vec<_> = covers
             .iter()
-            .map(|tiles| if projected.is_some() { output::owners(&mut out, &ctx, tiles, w, h) } else { quads(tiles) })
+            .map(|tiles| match projected {
+                Some(_) => output::outlines(&ctx, tiles).unwrap_or_else(|| output::owners(&mut out, &ctx, tiles, w, h)),
+                None => quads(tiles),
+            })
             .collect();
         covers.extend(samples);
         let boundary = projected.as_ref().and_then(|t| t.warp()).filter(|w| !w.all_valid).and_then(|warp| {

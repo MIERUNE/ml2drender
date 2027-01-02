@@ -634,7 +634,7 @@ impl PathPainter {
         self.draw_projected_path(target, mask, is_polygon, cut, [min_x, min_y, max_x, max_y], scratch, dash);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_projected_path(
         &self,
         target: &mut Target,
@@ -698,7 +698,7 @@ impl PathPainter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_segments<const CULL: bool>(
         &self,
         target: &mut Target,
@@ -1094,7 +1094,7 @@ fn fill_core_span<const CULL: bool>(row_px: &mut [[u8; 4]], row_occ: &[u8], laye
 /// Shade a clipped/pan-stable body span where `perp(k) = (perp_base + k * nx) as f32` is
 /// evaluated from `f64` so coverage is independent of where the clip starts, while still
 /// splitting out the constant-alpha interior core (`|perp| <= inner_r`).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn shade_stable_body_span<const CULL: bool>(
     row_px: &mut [[u8; 4]],
@@ -1157,7 +1157,7 @@ fn shade_stable_body_span<const CULL: bool>(
     shade_range(row_px, row_occ, 0);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 fn shade_body_span_masked(
@@ -1231,7 +1231,7 @@ fn advance_perp(mut value: f32, step: f32, mut count: usize) -> f32 {
     value
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 fn shade_body_span<const CULL: bool>(
     row_px: &mut [[u8; 4]],
@@ -1372,7 +1372,7 @@ fn shade_body_fringe<const CULL: bool>(
     perp
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rasterize_segment<const CULL: bool>(
     target: &mut Target,
     mask: Option<&Mask>,

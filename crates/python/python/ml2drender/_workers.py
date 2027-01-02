@@ -167,6 +167,8 @@ class RenderPool:
         urls = native.needs()
         if urls:
             return urls
+        while slot.ended:
+            native.end_ticket(slot.ended.pop())
         if source is not None:
             return native.export_tile(oldest), []
         return native.render(oldest), native.attributions()
@@ -197,6 +199,9 @@ class RenderPool:
             raise RuntimeError("resource requests did not settle")
         finally:
             del slot.tickets[ticket]
+            # A worker thread may be using the core now, so the next draw passes it on.
+            if slot.tickets:
+                slot.ended.append(ticket)
             await worker.release(slot, self._ttl, self._tiles)
 
 
@@ -419,6 +424,8 @@ class _Slot:
         self.created_at = created_at
         # Ordered tickets belong to this core and keep increasing across handoffs.
         self.tickets: dict[int, None] = {}
+        # Tickets of finished draws that the core has not been told about.
+        self.ended: list[int] = []
         self.uses = 0
         self.pending: dict[str, _Request[None]] = {}
         self.global_state: str | None = None

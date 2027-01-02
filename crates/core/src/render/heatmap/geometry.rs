@@ -265,9 +265,8 @@ pub(super) fn visit<const DEFER_EDGES: bool>(
     if area {
         strips(&paths, sigma, weight, emit);
     } else {
-        for pair in paths.iter().flat_map(|p| p.windows(2)) {
-            let [x, y] = pair[0];
-            let [dx, dy] = [pair[1][0] - x, pair[1][1] - y];
+        for &[[x, y], to] in paths.iter().flat_map(|p| p.array_windows()) {
+            let [dx, dy] = [to[0] - x, to[1] - y];
             let length = dx.hypot(dy);
             if length > 0. {
                 emit(Kernel {
@@ -289,9 +288,8 @@ pub(super) fn visit<const DEFER_EDGES: bool>(
 fn strips(paths: &[Vec<Point>], sigma: f32, weight: f32, mut emit: impl FnMut(Kernel)) {
     let mut edges: Vec<_> = paths
         .iter()
-        .flat_map(|ring| ring.windows(2))
-        .filter_map(|pair| {
-            let (a, b) = (pair[0], pair[1]);
+        .flat_map(|ring| ring.array_windows())
+        .filter_map(|&[a, b]| {
             if a[1] == b[1] || !a.into_iter().chain(b).all(f64::is_finite) {
                 None
             } else if a[1] < b[1] {

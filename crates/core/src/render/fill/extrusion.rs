@@ -383,7 +383,7 @@ fn style_of(
     Some(Style { group, height, base, opacity, wall, roof, shape, direction, rise, image })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn gpu_extrusions(
     layer: &Layer,
     ctx: &Ctx,

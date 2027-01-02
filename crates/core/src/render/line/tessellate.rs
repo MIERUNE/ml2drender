@@ -207,7 +207,7 @@ impl Builder {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn add_half_vertex(&mut self, p: P, ex: f64, ey: f64, ox: f64, oy: f64, round: bool, up: bool) {
         let packed = self.pack_distance::<1>() | if round { FLAG_ROUND } else { 0 } | if up { FLAG_UP } else { 0 };
@@ -261,7 +261,7 @@ impl Builder {
         if self.clip.is_some() { self.scaled_distance * self.whole_length() } else { self.scaled_distance }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn add_current_vertex(
         &mut self,
         p: P,
@@ -317,7 +317,7 @@ impl Builder {
         self.update_scaled_distance();
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn add_line(
         &mut self,
         vertices: &[P],
@@ -342,7 +342,7 @@ impl Builder {
             if self.clips.last() != Some(&c) {
                 self.clips.push(c);
             }
-            self.total_distance = vertices.windows(2).map(|w| dist(w[0], w[1])).sum();
+            self.total_distance = vertices.array_windows().map(|&[a, b]| dist(a, b)).sum();
             self.update_scaled_distance();
             self.max_line_length = self.max_line_length.max(self.total_distance);
         }

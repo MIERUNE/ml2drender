@@ -66,7 +66,7 @@ impl RoofPaint {
 }
 
 #[cfg(simd)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn composite_rows<S: fearless_simd::Simd>(
     simd: S,
     target: &mut Target,
@@ -199,7 +199,7 @@ pub(super) fn composite_rows<S: fearless_simd::Simd>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn composite_rows_scalar(
     target: &mut Target,
     light: &LightParams,
@@ -243,7 +243,7 @@ pub(super) fn composite_rows_scalar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn composite_one(
     target: &mut Target,
     t_idx: usize,

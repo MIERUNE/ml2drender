@@ -11,7 +11,7 @@ use super::unicode;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Joining {
     R,
-    #[allow(dead_code, reason = "no character of the Arabic blocks is left-joining as of Unicode 17")]
+    #[expect(dead_code, reason = "no character of the Arabic blocks is left-joining as of Unicode 17")]
     L,
     D,
     C,
@@ -203,7 +203,7 @@ mod tests {
     // Cases from maplibre-gl-js test/unit/symbol/arabic_shaping.test.ts.
     #[test]
     fn leaves_other_text_alone() {
-        assert!(matches!(shape("Hello, world"), std::borrow::Cow::Borrowed(_)));
+        std::assert_matches!(shape("Hello, world"), std::borrow::Cow::Borrowed(_));
     }
 
     #[test]

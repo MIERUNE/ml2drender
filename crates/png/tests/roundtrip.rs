@@ -197,7 +197,7 @@ fn sparse_random_changes() {
 #[test]
 fn invalid_dimensions() {
     for (w, h) in [(0, 0), (0, 1), (1, 0), (1, 1), (u32::MAX, u32::MAX), (1 << 31, 1 << 31)] {
-        assert!(matches!(encode_rgba8(&[], w, h), Err(Error::Dimensions)));
+        std::assert_matches!(encode_rgba8(&[], w, h), Err(Error::Dimensions));
     }
     assert!(encode_rgba8(&[0; 5], 1, 1).is_err());
 }
@@ -206,7 +206,7 @@ fn invalid_dimensions() {
 #[test]
 fn limits_and_malformed_input() {
     let mut data = encode_rgba8(&[7; 128 * 4], 128, 1).unwrap();
-    assert!(matches!(decode_rgba8(&data, 127), Err(Error::TooLarge)));
+    std::assert_matches!(decode_rgba8(&data, 127), Err(Error::TooLarge));
     assert!(decode_rgba8(&data[..data.len() - 12], 128).is_err());
     let crc = data.len() - 13;
     data[crc] ^= 1;
@@ -245,5 +245,5 @@ fn rejects_animation() {
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_animated(1, 0).unwrap();
     encoder.write_header().unwrap().write_image_data(&[1, 2, 3, 4]).unwrap();
-    assert!(matches!(decode_rgba8(&bytes, 1), Err(Error::Animated)));
+    std::assert_matches!(decode_rgba8(&bytes, 1), Err(Error::Animated));
 }

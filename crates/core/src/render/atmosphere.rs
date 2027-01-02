@@ -149,7 +149,7 @@ impl Atmosphere {
         Some(Air { camera, focal, sun, blend, tilt, roll })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         target: &mut Target,

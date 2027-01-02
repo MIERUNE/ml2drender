@@ -149,7 +149,7 @@ fn rotate_quad(corners: &mut [P; 4], radians: f64) {
 
 /// Direct `glyph_quads` for a single horizontal LTR point line from a caller-owned scratch
 /// buffer and [`shaping::DirectMetrics`], bit-identical to `single_line` + `glyph_quads`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn direct_point_glyph_quads(
     arena: &mut QuadArena,
     buf: &[MaybeUninit<&Rc<Glyph>>],

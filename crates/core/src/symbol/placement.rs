@@ -372,7 +372,7 @@ impl CollisionIndex {
         b[2] >= 0.0 && b[0] < self.grid_right && b[3] >= 0.0 && b[1] < self.grid_bottom
     }
 
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     fn offscreen(&self, b: [f64; 4]) -> bool {
         b[2] < self.padding || b[0] >= self.screen_right || b[3] < self.padding || b[1] > self.screen_bottom
     }
@@ -1080,7 +1080,7 @@ struct Settings {
 }
 
 impl Settings {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         ctx: &Ctx,
         lb: &LayerBuckets,
@@ -1814,7 +1814,7 @@ pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Rc<[usize]> {
 
 /// `placeCollisionCircles` at pitch 0: circles along the label's path on screen. Returns the
 /// circles (x, y, r in grid px) and whether one collided.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn place_circles(
     ctx: &Ctx,
     bucket: &SymbolBucket,

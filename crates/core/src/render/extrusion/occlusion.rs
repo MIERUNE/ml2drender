@@ -500,7 +500,7 @@ impl AoKernel {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compute_ground_ao_indexed(
     emitters: Vec<u8>,
     palette: &[f32],

@@ -581,7 +581,7 @@ impl Macroblock {
             target_arch = "x86_64"
         )
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     #[inline(always)]
     fn encode_plane_blocks_simd<S: fearless_simd::Simd>(
         &mut self,

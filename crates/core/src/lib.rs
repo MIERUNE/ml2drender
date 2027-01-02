@@ -653,6 +653,8 @@ pub struct Renderer {
     requested: std::cell::RefCell<HashMap<String, Vec<(String, TileId, bool)>>>,
     /// Advances with every view change, or set by `set_ticket`; orders tiles for eviction.
     clock: u64,
+    /// Tickets given to `end_ticket`, until every older one is over as well.
+    ended_tickets: hash::HashSet<u64>,
     kept: KeptPixels,
     retained_policy: frame_cache::RetainedPolicy,
     // Anchor and absolute offset for a demo pan.
@@ -851,6 +853,7 @@ impl Renderer {
             probe: Default::default(),
             requested: Default::default(),
             clock: 0,
+            ended_tickets: Default::default(),
             kept: KeptPixels::default(),
             retained_policy: frame_cache::RetainedPolicy::default(),
             pixel_pan: None,
@@ -1462,6 +1465,14 @@ impl Renderer {
         self.clock = ticket;
     }
 
+    /// The render of `ticket` finished, failed or was cancelled: tiles only it needed may go, even
+    /// while an older render is still in progress. Without this call they stay until the oldest
+    /// ticket passed to `render_retaining` is a later one, so one slow render keeps the tiles of
+    /// all that start after it.
+    pub fn end_ticket(&mut self, ticket: u64) {
+        self.ended_tickets.insert(ticket);
+    }
+
     /// Temporarily reuse small meshes while multiple requests share this renderer.
     /// Disable when the last request finishes to release all inactive cameras.
     #[doc(hidden)]
@@ -1535,12 +1546,15 @@ impl Renderer {
 
     /// Drops the least recently needed tiles of each source beyond `MAX_CACHED_TILES`, and then
     /// evicts globally oldest tiles across all sources whenever retained tile + bucket memory
-    /// exceeds `MAX_CACHED_BYTES`. Tiles needed by ticket `oldest` or later stay; 0 (no tickets)
-    /// keeps only those of the current view.
+    /// exceeds `MAX_CACHED_BYTES`. Tiles needed by a ticket from `oldest` on that has not ended
+    /// stay; 0 (no tickets) keeps only those of the current view.
     fn evict(&mut self, oldest: u64) {
         let keep_since = if oldest == 0 { self.clock } else { oldest.min(self.clock) };
+        // Older tickets are over in any case.
+        self.ended_tickets.retain(|&t| t >= keep_since);
+        let live = source::LiveTickets { since: keep_since, ended: &self.ended_tickets };
         for src in self.sources.values_mut() {
-            src.evict(keep_since);
+            src.evict(live);
         }
         self.evict_over_budget(keep_since, source::MAX_CACHED_BYTES);
     }
@@ -1553,9 +1567,10 @@ impl Renderer {
         let mut names: Vec<String> = self.sources.keys().cloned().collect();
         names.sort_unstable();
         let mut candidates = Vec::new();
+        let live = source::LiveTickets { since: keep_since, ended: &self.ended_tickets };
         for (src_idx, name) in names.iter().enumerate() {
             if let Some(src) = self.sources.get(name) {
-                src.evictable_entries(keep_since, src_idx, &mut candidates);
+                src.evictable_entries(live, src_idx, &mut candidates);
             }
         }
         crate::sort_cold_by(&mut candidates, |a, b| (a.clock, a.src_idx, a.entry).cmp(&(b.clock, b.src_idx, b.entry)));
@@ -2114,7 +2129,7 @@ impl Renderer {
         FrameOutput::Owned(vec![0; len])
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn apply_scroll_base<'a>(
         &'a self,
         base: &mut retained::PanBackground,

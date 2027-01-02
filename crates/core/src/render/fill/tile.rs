@@ -381,7 +381,7 @@ fn padded_world_range(ctx: &Ctx, tile: &RenderTile) -> Option<[f64; 2]> {
 
 /// An `edge` polygon's rings projected along the edge of the map, in output device pixels, and their
 /// triangles.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn edge_triangles(
     ctx: &Ctx,
     to_world: impl Fn([f64; 2]) -> [f64; 2],

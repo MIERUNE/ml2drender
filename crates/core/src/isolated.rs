@@ -52,6 +52,7 @@ impl IsolatedRenderer {
         set_style(style: &str) -> Result<(), Error>;
         apply_layer_edits_json(json: &str) -> Result<(), Error>;
         set_ticket(ticket: u64);
+        end_ticket(ticket: u64);
         set_keep_buckets(keep: bool);
         set_line_breaking(mode: crate::LineBreaking);
         set_word_breaker(breaker: Option<crate::WordBreaker>);

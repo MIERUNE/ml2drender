@@ -990,7 +990,7 @@ struct Skin<'a> {
 }
 
 /// Like the shader, this lights each pixel, as an image has no light at its corners.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn paint_patterned(
     size: [usize; 2],
     depth: &mut [f32],

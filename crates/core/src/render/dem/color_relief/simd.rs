@@ -171,7 +171,7 @@ impl ColorRamp {
     /// Fast path for a north-up unmasked scanline (`gx[1] == 0`, `Filter::Linear`): hoists
     /// vertical texel lookup and pre-unpacked elevation rows once per source row and stores
     /// opaque colors inline.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     #[inline(never)]
     pub(super) fn draw_const_row(
         &self,

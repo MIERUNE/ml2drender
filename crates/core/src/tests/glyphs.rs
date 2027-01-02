@@ -57,7 +57,7 @@ fn glyph_preview_reuses_geometry_but_does_not_cache_partial_labels() {
         let buckets = cache.values().next().unwrap().borrow();
         assert_eq!(buckets.len(), 1);
         let (key, bucket) = buckets.iter().next().unwrap();
-        assert!(matches!(key, render::BucketKey::Geometry { .. }));
+        std::assert_matches!(key, render::BucketKey::Geometry { .. });
         Rc::clone(bucket)
     };
     let (first, _) = r.render_frame(0, None).unwrap();
@@ -749,7 +749,7 @@ fn external_glyphs_match_range_rendering_at_1x_and_2x() {
         let glyph_needs = ext_r.glyph_needs();
         if i == 0 {
             assert_eq!(glyph_needs, vec![("font".to_string(), vec!['A' as u32, 'あ' as u32])]);
-            assert!(matches!(ext_r.render(), Err(Error::NotReady)));
+            std::assert_matches!(ext_r.render(), Err(Error::NotReady));
             ext_r.provide_glyphs("font", &['A' as u32, 'あ' as u32], Some(&combined));
             assert!(ext_r.glyph_needs().is_empty());
         } else {
@@ -794,7 +794,7 @@ fn host_draws_ideographs_and_other_text_is_downloaded() {
             r.provide("font/0-255.pbf", None);
         }
         assert_eq!(r.local_glyph_needs(), [("font".to_string(), vec!['\u{3042}' as u32, '\u{6f22}' as u32])]);
-        assert!(matches!(r.render(), Err(Error::NotReady)));
+        std::assert_matches!(r.render(), Err(Error::NotReady));
         // A bitmap of the wrong size leaves the character out, without asking again.
         r.provide_local_glyphs("font", &[glyph('\u{3042}', &sdf), glyph('\u{6f22}', &sdf[1..])]);
         assert!(r.local_glyph_needs().is_empty() && r.needs().is_empty() && r.glyph_needs().is_empty());

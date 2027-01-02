@@ -136,7 +136,7 @@ impl RingCheck {
             let count = edges.len();
             edges[count - 1].next = first as u32;
             // An edge must not go back over the one before.
-            back |= edges.windows(2).fold(false, |a, e| a | overlap(e[0].q, e[0].p, e[1].q));
+            back |= edges.array_windows().fold(false, |any, [a, b]| any | overlap(a.q, a.p, b.q));
             back |= overlap(edges[0].p, edges[count - 1].p, edges[0].q);
             start += len;
         }
