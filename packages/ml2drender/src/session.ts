@@ -11,7 +11,8 @@ import {
   disabled, FrameQuery, type ClusterFeature, type ClusterLeavesOptions, type FeatureQueryOptions,
   type FeatureQueryResult, type QueryGeometry, type SourceQueryOptions, type SourceQueryResult, type SourceTarget,
 } from './query.ts';
-import { type FailedOverlay, type MapOverlay, OverlayError, localName, composeState, composeStyle, recoverOverlays, validateBase, validateOverlays } from './overlays.ts';
+import { checkBatches, type ProjectedBatches } from './projected-batches.ts';
+import { name, type FailedOverlay, type MapOverlay, OverlayError, localName, composeState, composeStyle, recoverOverlays, validateBase, validateOverlays } from './overlays.ts';
 
 /** Caller-managed token identifying one version of a source declaration. */
 export type RevisionToken = string | number | symbol;
@@ -38,6 +39,8 @@ export interface MapSnapshot {
    * The center is longitude/latitude and the zoom belongs to the grid.
    * submitView keeps this CRS. Omit it in a full submission to restore the style projection. */
   crs?: Crs;
+  /** Untiled data by base GeoJSON source ID. Omit to restore the style data. */
+  projectedBatches?: ProjectedBatches;
   globalState?: Record<string, unknown>;
   featureState?: readonly FeatureState[];
 }
@@ -249,15 +252,16 @@ function readView(next: View): { view: View; pitchUnsupported: boolean } {
 
 /** Build a snapshot from captured parts, or return `base` if every part is the same. */
 function ownSnapshot(base: MapSnapshot | undefined, parts: MapSnapshot): MapSnapshot {
-  const { style, slots, overlays, view, crs, globalState, featureState } = parts;
+  const { style, slots, overlays, view, crs, projectedBatches, globalState, featureState } = parts;
   if (base && style === base.style && slots === base.slots && overlays === base.overlays && view === base.view && crs === base.crs
-    && globalState === base.globalState && featureState === base.featureState) return base;
+    && projectedBatches === base.projectedBatches && globalState === base.globalState && featureState === base.featureState) return base;
   return Object.assign(Object.create(null), {
     style,
     ...(slots !== undefined ? { slots } : {}),
     ...(overlays !== undefined ? { overlays } : {}),
     view,
     ...(crs !== undefined ? { crs } : {}),
+    ...(projectedBatches !== undefined ? { projectedBatches } : {}),
     ...(globalState !== undefined ? { globalState } : {}),
     ...(featureState !== undefined ? { featureState } : {}),
   });
@@ -349,6 +353,13 @@ function compose(input: MapSnapshot, pitchUnsupported: boolean, previous?: Compo
     };
   } else {
     state = coreState(composeState(input), 'captured');
+  }
+  const batches = input.projectedBatches;
+  if (batches || state.projectedBatches) {
+    const projectedBatches = batches && overlays.length
+      ? Object.fromEntries(Object.entries(batches).map(([id, b]) => [name('', id), b]))
+      : batches;
+    if (projectedBatches !== state.projectedBatches) state = { ...state, projectedBatches };
   }
   return { input, style, state, styleDiagnostics, diagnostics, pitchUnsupported };
 }
@@ -643,11 +654,19 @@ export function createSession(
       if (crs !== undefined && !crs?.tileMatrixSet) throw new TypeError('crs.tileMatrixSet is required for cameras');
       path = 'view';
       const capturedView = capture(view, base?.input.view, immutable) as View;
+      path = 'projectedBatches';
+      const projectedBatches = capture(next.projectedBatches, base?.input.projectedBatches, immutable) as ProjectedBatches | undefined;
+      if (projectedBatches !== undefined) {
+        checkBatches(projectedBatches, crs?.projjson);
+        for (const id of Object.keys(projectedBatches)) {
+          if (capturedStyle.sources?.[id]?.type !== 'geojson') throw new TypeError(`Expected a GeoJSON source for ${id}`);
+        }
+      }
       path = 'state';
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
       const capturedFeatureState = capture(featureState, base?.input.featureState, immutable) as readonly FeatureState[] | undefined;
       const input = ownSnapshot(base?.input, {
-        style: capturedStyle, slots: capturedSlots, overlays: capturedOverlays, view: capturedView, crs,
+        style: capturedStyle, slots: capturedSlots, overlays: capturedOverlays, view: capturedView, crs, projectedBatches,
         globalState: capturedGlobalState, featureState: capturedFeatureState,
       });
       const versions: SourceVersions = { base: baseVersions, overlays: overlayVersions };
@@ -686,6 +705,7 @@ export function createSession(
       const sameImages = equalImages(images, pending?.images);
       if (pending && sameImages && sameStyle && pending.pitchUnsupported === pitchUnsupported
         && sameValue(input.view, queued.view) && sameValue(input.crs, queued.crs)
+        && sameValue(input.projectedBatches, queued.projectedBatches)
         && sameValue(input.globalState, queued.globalState)
         && sameValue(input.featureState, queued.featureState)) {
         pending.versions = versions;
@@ -820,6 +840,7 @@ export function createSession(
       if (!request.composed && previous && input.overlays === previous.input.overlays && input.style === previous.input.style
         && input.slots === previous.input.slots
         && input.view === previous.input.view && input.crs === previous.input.crs
+        && input.projectedBatches === previous.input.projectedBatches
         && input.globalState === previous.input.globalState
         && input.featureState === previous.input.featureState && images === previous.images
         && pitchUnsupported === previous.pitchUnsupported) {

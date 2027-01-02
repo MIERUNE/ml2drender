@@ -7,19 +7,25 @@ import { diffRows, joinRows, type Rows } from './row-runs.ts';
 import { indexedCollections, sameValue } from './snapshot.ts';
 
 type Fields = Record<string, unknown>;
+// Overlay names are strings. The base style and its projected overrides can
+// share a source ID, but have independent transfer histories.
+type SourceScope = string | null | false;
+const PROJECTED = -2;
+const scopeOf = (index: number, fragment: Fragment): SourceScope =>
+  index === PROJECTED ? false : index < 0 ? null : fragment.scope!;
 export type SourceBatches = Map<number, Iterable<unknown[]>>;
 
-/** A source taken out of a snapshot. `overlay` is its index there, or -1 for the base style. */
+/** A source taken out of a snapshot. `overlay` is its index there, -1 for the base style or -2 for projected batches. */
 export interface DetachedSource {
   readonly overlay: number;
-  readonly scope: string | null;
+  readonly scope: SourceScope;
   readonly id: string;
   readonly source: Fields;
 }
 
 export interface SentSource {
   readonly overlay: number;
-  readonly scope: string | null;
+  readonly scope: SourceScope;
   readonly id: string;
   /** Omitted if the source is the one sent before. With `rows`, its feature array is left out. */
   readonly source?: Fields;
@@ -29,15 +35,16 @@ export interface SentSource {
 }
 
 /** The sources last sent, by scope (`null` for the base style) and ID. */
-export type KnownSources = Map<string | null, Map<string, Fields>>;
+export type KnownSources = Map<SourceScope, Map<string, Fields>>;
 
 type Fragment = { scope?: string; style?: { sources?: unknown } };
-type Snapshot = { style?: unknown; overlays?: unknown };
+type Snapshot = { style?: unknown; overlays?: unknown; projectedBatches?: unknown };
 
 const isRecord = (value: unknown): value is Fields => !!value && typeof value === 'object' && !Array.isArray(value);
 
 function* fragments(snapshot: Snapshot): Generator<[number, Fragment]> {
   if (isRecord(snapshot.style)) yield [-1, snapshot as Fragment];
+  if (isRecord(snapshot.projectedBatches)) yield [PROJECTED, { style: { sources: snapshot.projectedBatches } }];
   if (Array.isArray(snapshot.overlays)) {
     for (const [i, overlay] of snapshot.overlays.entries()) {
       if (isRecord(overlay) && typeof overlay.scope === 'string') yield [i, overlay as Fragment];
@@ -58,7 +65,7 @@ export function detachSources<T extends Snapshot>(snapshot: T, copy?: (fields: F
       if (!isRecord(value)) continue;
       let source = value;
       if (copy) {
-        if (source.type !== 'geojson') continue;
+        if (overlay !== PROJECTED && source.type !== 'geojson') continue;
         // Read each field once, as a getter can return something else next time.
         const owned: Fields = { ...source };
         if (!indexedSource(owned)) {
@@ -68,7 +75,7 @@ export function detachSources<T extends Snapshot>(snapshot: T, copy?: (fields: F
         const { data, ...fields } = owned;
         source = { ...copy(fields), data };
       }
-      detached.push({ overlay, scope: overlay < 0 ? null : fragment.scope!, id, source });
+      detached.push({ overlay, scope: scopeOf(overlay, fragment), id, source });
       (rest ??= { ...sources })[id] = null;
     }
     return rest ? { ...fragment, style: { ...fragment.style, sources: rest } } : fragment;
@@ -77,7 +84,8 @@ export function detachSources<T extends Snapshot>(snapshot: T, copy?: (fields: F
   for (const [i, fragment] of fragments(snapshot)) {
     const stripped = strip(fragment, i);
     if (stripped === fragment) continue;
-    if (i < 0) out = { ...out, style: stripped.style };
+    if (i === PROJECTED) out = { ...out, projectedBatches: stripped.style!.sources };
+    else if (i < 0) out = { ...out, style: stripped.style };
     else {
       const overlays = out.overlays === snapshot.overlays ? (snapshot.overlays as unknown[]).slice() : out.overlays as unknown[];
       overlays[i] = stripped;
@@ -94,11 +102,11 @@ export function sameSources(a: readonly DetachedSource[] = [], b: readonly Detac
 }
 
 function indexedSource(source?: Fields): FeatureSet | undefined {
-  if (source?.type === 'geojson' && isRecord(source.data)) return indexedCollections.get(source.data);
+  if (source && isRecord(source.data)) return indexedCollections.get(source.data);
 }
 
 function features(source: Fields): unknown[] | undefined {
-  const data = source.type === 'geojson' ? source.data : undefined;
+  const data = source.type === 'geojson' || 'projjson' in source ? source.data : undefined;
   return isRecord(data) && Array.isArray(data.features) ? data.features : undefined;
 }
 
@@ -107,20 +115,20 @@ const withFeatures = (source: Fields, rows: unknown[]): Fields =>
 
 /** Drop what the snapshot no longer has or holds itself. Both ends do this for each message, so they stay alike. */
 function forget(known: KnownSources, snapshot: Snapshot, reuse: readonly string[] = []) {
-  const live = new Map<string | null, Fields>();
+  const live = new Map<SourceScope, Fields>();
   for (const [i, fragment] of fragments(snapshot)) {
     const sources = fragment.style?.sources;
-    if (isRecord(sources)) live.set(i < 0 ? null : fragment.scope!, sources);
+    if (isRecord(sources)) live.set(scopeOf(i, fragment), sources);
   }
   for (const [scope, sources] of known) {
-    if (reuse.includes(scope === null ? 'style' : 'overlays')) continue;
+    if (scope !== false && reuse.includes(scope === null ? 'style' : 'overlays')) continue;
     const left = live.get(scope);
     for (const id of sources.keys()) if (!left || !Object.hasOwn(left, id) || isRecord(left[id])) sources.delete(id);
     if (!sources.size) known.delete(scope);
   }
 }
 
-function remember(known: KnownSources, scope: string | null, id: string, source: Fields) {
+function remember(known: KnownSources, scope: SourceScope, id: string, source: Fields) {
   let sources = known.get(scope);
   if (!sources) known.set(scope, sources = new Map());
   sources.set(id, source);
@@ -200,6 +208,10 @@ export function attachSources(
   // As on the sending side, while `null` still marks the detached sources.
   forget(known, snapshot, reuse);
   for (const { overlay, id, next } of restored) {
+    if (overlay === PROJECTED) {
+      (snapshot.projectedBatches as Fields)[id] = next;
+      continue;
+    }
     const fragment = overlay < 0 ? snapshot : (snapshot.overlays as unknown[])[overlay];
     ((fragment as Fragment).style!.sources as Fields)[id] = next;
   }
