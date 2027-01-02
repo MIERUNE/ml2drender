@@ -145,8 +145,8 @@ impl GeoJsonConfig {
         check: &(dyn Fn(&str) -> bool + Sync),
     ) -> Option<(geojson::GeoJsonIndex, bool)> {
         let mut keep = self.filter(check);
-        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut |f| {
-            self.filter.is_none() || keep(&f["id"], &f["properties"])
+        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut |id, properties| {
+            self.filter.is_none() || keep(id, properties)
         })
     }
 

@@ -338,6 +338,10 @@ impl ClusterIndex {
             idx.zoom_tree[remaining..=z].fill(cur);
         }
         idx.trees = trees;
+        // The source keeps the index.
+        idx.points.shrink_to_fit();
+        idx.items.clusters.shrink_to_fit();
+        idx.cluster_props.shrink_to_fit();
         idx
     }
 

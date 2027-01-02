@@ -604,7 +604,7 @@ fn decode_layer<'a>(
         entry.decode_into(&mut tags, |f, range| row(f.id, f.into_geometry(), range))?
     };
     let keys = layer.keys.into_iter().map(Arc::from).collect();
-    let values = layer
+    let mut values: Vec<_> = layer
         .values
         .into_iter()
         .map(|v| match v {
@@ -617,6 +617,9 @@ fn decode_layer<'a>(
             V::Null => TagValue::Null,
         })
         .collect();
+    // Their final sizes were unknown, and the tile cache keeps them.
+    values.shrink_to_fit();
+    tags.shrink_to_fit();
     let table = Arc::new(TagTable::from_tags(keys, values, tags));
     let data = if packed_count > 0 {
         let _ = u32::try_from(total_cmd_bytes).map_err(|_| tinymvt::codec::Error::Geometry)?;

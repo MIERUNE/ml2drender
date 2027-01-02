@@ -121,25 +121,18 @@ impl<'de> Visitor<'de> for Object<'_, '_> {
                         counts.insert(id.to_owned(), map.next_value_seed(geojson::Count)?);
                     }
                     Pass::Features { counts, sources, script_check, checked, invalid } => {
-                        let mut valid = true;
-                        if let Some(Data::GeoJson { index, inline: Some(config) }) =
+                        let valid = if let Some(Data::GeoJson { index, inline: Some(config) }) =
                             sources.as_mut().and_then(|s| s.get_mut(id)).map(|s| &mut s.data)
                         {
                             let mut builder = config.builder(counts[id]);
                             let mut keep = config.filter(script_check);
-                            valid = map.next_value_seed(geojson::Rows {
-                                builder: &mut builder,
-                                keep: &mut keep,
-                                checked: *checked,
-                            })?;
+                            let rows = geojson::Rows { builder: Some((&mut builder, &mut keep)), checked: *checked };
+                            let valid = map.next_value_seed(rows)?;
                             *index = Arc::new(builder.finish());
+                            valid
                         } else {
-                            map.next_value_seed(geojson::Features(&mut |f| {
-                                if *checked && (f["type"] != "Feature" || !geojson::valid_update(f)) {
-                                    valid = false;
-                                }
-                            }))?;
-                        }
+                            map.next_value_seed(geojson::Rows { builder: None, checked: *checked })?
+                        };
                         if !valid && invalid.as_ref().is_none_or(|prev| id < prev.as_str()) {
                             **invalid = Some(id.to_owned());
                         }
