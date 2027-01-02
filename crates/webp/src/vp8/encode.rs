@@ -23,7 +23,7 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     let (cols, rows) = (w.div_ceil(16), h.div_ceil(16));
     let mut frame = planes(cols, rows).ok_or(Error::TooLarge)?;
     color::yuv(pixels, w, h, &mut frame, 0);
-    let mut coding = Coding::new(cols, rows, quality)?;
+    let mut coding = Coding::new(cols, rows, quality, false)?;
     coding.quantize(&mut frame, rows, 0)?;
     drop(frame);
     let (control, residual) = coding.finish()?;
@@ -48,7 +48,7 @@ struct Coding {
 }
 
 impl Coding {
-    fn new(cols: usize, rows: usize, quality: u8) -> Result<Self, Error> {
+    fn new(cols: usize, rows: usize, quality: u8, pack: bool) -> Result<Self, Error> {
         let index = quantizer_index(quality);
         let q = quantizer(index as i32, [0; 5]).map(|pair| pair.map(|step| Divisor::new(step, BIAS)));
         Ok(Self {
@@ -56,7 +56,7 @@ impl Coding {
             q,
             counts: Counts::new(),
             modes: reserved(cols * rows).ok_or(Error::TooLarge)?,
-            store: Store::default(),
+            store: Store { pack, ..Store::default() },
             above: filled(cols, Context::default()).ok_or(Error::TooLarge)?,
             coded: 0,
         })
@@ -99,7 +99,7 @@ impl Coding {
         header.number(8, unskipped.into())?;
 
         let mut tokens = TokenWriter { out: Writer::new(), probs };
-        let mut reader = self.store.cursor();
+        let mut reader = std::mem::take(&mut self.store).cursor()?;
         self.above.fill(Context::default());
         for row in self.modes.chunks_exact(self.above.len()) {
             let mut left = Context::default();
@@ -766,8 +766,15 @@ impl Macroblock {
 // nonzero one, in fixed chunks so that growing never copies what is already there.
 #[derive(Default)]
 struct Store {
-    chunks: Vec<Vec<i16>>,
-    len: usize, // used in the last chunk
+    chunks: Vec<Chunk>,
+    active: Vec<i16>,
+    len: usize,
+    pack: bool,
+}
+
+enum Chunk {
+    Raw(Vec<i16>),
+    Packed(Vec<u8>),
 }
 
 const CHUNK: usize = 1 << 15;
@@ -811,12 +818,14 @@ impl Store {
         top: &mut Context,
         left: &mut Context,
     ) -> Result<(), Error> {
-        if self.chunks.is_empty() || CHUNK - self.len < MAX_MACROBLOCK {
-            self.chunks.try_reserve(1).map_err(|_| Error::TooLarge)?;
-            self.chunks.push(filled(CHUNK, 0).ok_or(Error::TooLarge)?);
+        if CHUNK - self.len < MAX_MACROBLOCK {
+            self.save_chunk(self.pack)?;
             self.len = 0;
         }
-        let chunk = self.chunks.last_mut().unwrap();
+        if self.active.is_empty() {
+            self.active = filled(CHUNK, 0).ok_or(Error::TooLarge)?;
+        }
+        let chunk = &mut self.active;
         let mut len = self.len;
         for (i, block) in levels.iter().enumerate() {
             let (plane, base, n, j) = match i {
@@ -851,27 +860,85 @@ impl Store {
         Ok(())
     }
 
-    fn cursor(&self) -> StoreCursor<'_> {
-        StoreCursor { chunks: &self.chunks, chunk: 0, at: 0 }
+    // Only row input pays for packing. Reuse the working buffer whenever
+    // a completed chunk can be stored more cheaply in packed form.
+    fn save_chunk(&mut self, pack: bool) -> Result<(), Error> {
+        self.chunks.try_reserve(1).map_err(|_| Error::TooLarge)?;
+        let chunk = if pack && let Some(bytes) = pack_levels(&self.active)? {
+            Chunk::Packed(bytes)
+        } else {
+            Chunk::Raw(std::mem::take(&mut self.active))
+        };
+        self.chunks.push(chunk);
+        Ok(())
+    }
+
+    fn cursor(mut self) -> Result<StoreCursor, Error> {
+        // The final chunk is about to be consumed. Leave it unpacked.
+        if !self.active.is_empty() {
+            self.save_chunk(false)?;
+        }
+        Ok(StoreCursor { chunks: self.chunks.into_iter(), data: Vec::new(), at: CHUNK })
     }
 }
 
-struct StoreCursor<'a> {
-    chunks: &'a [Vec<i16>],
-    chunk: usize,
+// Most quantized levels are close to zero. Pack two per byte. The nibble
+// 15 escapes to a full i16 in a separate tail, including large block lengths.
+fn pack_levels(chunk: &[i16]) -> Result<Option<Vec<u8>>, Error> {
+    let large = chunk.iter().filter(|&&v| !(-7..=7).contains(&v)).count();
+    let size = CHUNK / 2 + large * 2;
+    if size >= size_of_val(chunk) {
+        return Ok(None);
+    }
+    let mut out = reserved(size).ok_or(Error::TooLarge)?;
+    out.resize(CHUNK / 2, 0);
+    for (i, &[a, b]) in chunk.as_chunks::<2>().0.iter().enumerate() {
+        let mut code = |v: i16| {
+            if (-7..=7).contains(&v) {
+                (v + 7) as u8
+            } else {
+                out.extend_from_slice(&v.to_le_bytes());
+                15
+            }
+        };
+        out[i] = code(a) | code(b) << 4;
+    }
+    Ok(Some(out))
+}
+
+fn unpack_levels(bytes: &[u8], dst: &mut [i16]) {
+    let (pairs, large) = bytes.split_at(CHUNK / 2);
+    let mut extra = large.as_chunks::<2>().0.iter();
+    let mut decode = |v: u8| if v == 15 { i16::from_le_bytes(*extra.next().unwrap()) } else { i16::from(v) - 7 };
+    for (&pair, values) in pairs.iter().zip(dst.as_chunks_mut::<2>().0) {
+        *values = [decode(pair & 15), decode(pair >> 4)];
+    }
+}
+
+struct StoreCursor {
+    chunks: std::vec::IntoIter<Chunk>,
+    data: Vec<i16>,
     at: usize,
 }
 
-impl StoreCursor<'_> {
+impl StoreCursor {
     fn write_mb(&mut self, tokens: &mut TokenWriter, top: &mut Context, left: &mut Context) -> Result<(), Error> {
         if CHUNK - self.at < MAX_MACROBLOCK {
-            self.chunk += 1;
+            match self.chunks.next().unwrap() {
+                Chunk::Raw(values) => self.data = values,
+                Chunk::Packed(bytes) => {
+                    if self.data.is_empty() {
+                        self.data = filled(CHUNK, 0).ok_or(Error::TooLarge)?;
+                    }
+                    unpack_levels(&bytes, &mut self.data);
+                }
+            }
             self.at = 0;
         }
         // Worst-case 25 blocks * 268 bytes < 7200 bytes.
         tokens.out.reserve(25 * 288)?;
         let mut state = tokens.state();
-        let data = &self.chunks[self.chunk];
+        let data = &self.data;
         for i in 0..25 {
             let (plane, base, n, j) = match i {
                 0 => (1, 0, 1, 0),
@@ -982,4 +1049,25 @@ fn container(
     let riff = (out.len() - 8) as u32;
     out[4..8].copy_from_slice(&riff.to_le_bytes());
     Ok(out)
+}
+
+#[test]
+fn packed_levels_preserve_every_value() {
+    let mut decoded = vec![0; CHUNK];
+    let mut values: Vec<_> = (0..CHUNK).map(|i| (i % 15) as i16 - 7).collect();
+    assert_eq!(pack_levels(&values).unwrap().unwrap().len(), CHUNK / 2);
+    // Exercise every escape value in either half of a byte.
+    for half in 0..2 {
+        for offset in (0..=u16::MAX as usize).step_by(CHUNK / 2) {
+            for (i, pair) in values.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                pair[half] = (i + offset) as i16;
+                pair[1 - half] = (i % 15) as i16 - 7;
+            }
+            let packed = pack_levels(&values).unwrap().unwrap();
+            unpack_levels(&packed, &mut decoded);
+            assert_eq!(values, decoded);
+        }
+    }
+    values.fill(i16::MAX);
+    assert!(pack_levels(&values).unwrap().is_none());
 }
