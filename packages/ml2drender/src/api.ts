@@ -1145,6 +1145,12 @@ export abstract class BaseMapRenderer {
   }
 }
 
+/** The quality of formats that can be written while the map is drawn. PNG has none, which the core takes as above 100. */
+export function stillQuality(format: ImageFormat): number | undefined {
+  if (format === 'png') return 101;
+  return typeof format === 'object' && 'webp' in format ? format.webp : undefined;
+}
+
 export function pixelSize(view: CoreView | CoreBox) {
   return { width: Math.round(view.width * view.pixelRatio), height: Math.round(view.height * view.pixelRatio) };
 }

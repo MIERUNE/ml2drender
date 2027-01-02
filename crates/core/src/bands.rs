@@ -22,12 +22,31 @@ pub enum RowFormat {
     Webp(u8),
 }
 
+impl RowFormat {
+    /// For bindings: lossy WebP of a quality of up to 100, or PNG above.
+    #[doc(hidden)]
+    pub fn from_quality(quality: u32) -> Self {
+        u8::try_from(quality).ok().filter(|q| *q <= 100).map_or(Self::Png, Self::Webp)
+    }
+}
+
 /// A picture from [`Renderer::render_still`].
 pub enum Still {
     /// The pieces of the finished file, in order.
     Encoded(Vec<Vec<u8>>),
     /// RGBA8 pixels that are left to encode.
     Pixels(FrameOutput),
+}
+
+impl Still {
+    /// For bindings: the finished file with `true`, or the pixels with `false`.
+    #[doc(hidden)]
+    pub fn into_bytes(self) -> (Vec<u8>, bool) {
+        match self {
+            Self::Encoded(pieces) => (pieces.concat(), true),
+            Self::Pixels(pixels) => (pixels.into_bytes(), false),
+        }
+    }
 }
 
 enum Encoder {

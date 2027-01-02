@@ -1,6 +1,7 @@
 //! Ownership boundary for native bindings that hand a standalone core to another thread.
 use crate::{
-    Attribution, Error, FeatureIndex, Renderer, Resource, ResourceFailure, ScreenCamera, View, reproject::ProjectedView,
+    Attribution, Error, FeatureIndex, Renderer, Resource, ResourceFailure, RowFormat, ScreenCamera, Still, View,
+    reproject::ProjectedView,
 };
 
 /// A renderer built from JSON without externally shared style or cache handles.
@@ -47,6 +48,12 @@ impl IsolatedRenderer {
     /// Start a standalone renderer from a compiled style that may be shared across threads.
     pub fn from_style(compiled: &crate::CompiledStyle) -> Self {
         Self(Renderer::from_style(compiled, View::tile(0, 0, 0, 256)))
+    }
+
+    /// The finished file with `true`, or RGBA8 pixels that are left to encode with `false`. Large pictures are encoded
+    /// while they are drawn, to never hold all of their pixels.
+    pub fn render_still(&mut self, oldest: u64, format: RowFormat) -> Result<(Vec<u8>, bool), Error> {
+        transferable(self.0.render_still(oldest, format).map(Still::into_bytes))
     }
 
     forward! {

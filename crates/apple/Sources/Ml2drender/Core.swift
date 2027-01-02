@@ -119,6 +119,13 @@ final class Core {
     /// Keeps the tiles of renders with tickets from `oldest` on.
     func render(retaining oldest: UInt64) throws -> Data { try take(ml2d_renderer_render(handle, oldest)) }
 
+    /// A finished file if `encoded`, or pixels (see `ml2d_renderer_render_still`).
+    func renderStill(retaining oldest: UInt64, quality: UInt32) throws -> (data: Data, encoded: Bool) {
+        var encoded = false
+        let data = try take(ml2d_renderer_render_still(handle, oldest, quality, &encoded))
+        return (data, encoded)
+    }
+
     func exportTile(retaining oldest: UInt64) throws -> Data { try take(ml2d_renderer_export_tile(handle, oldest)) }
 }
 

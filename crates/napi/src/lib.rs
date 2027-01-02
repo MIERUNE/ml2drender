@@ -441,6 +441,14 @@ impl Renderer {
         Ok(AsyncTask::new(Render { inner: self.shared()?.clone(), oldest: oldest as u64, export: false }))
     }
 
+    /// Like `render`, for a PNG, or a lossy WebP if `quality` is at most 100. A large picture is encoded while it is
+    /// drawn, to never hold all of its pixels. The others are left to encode.
+    #[napi(ts_return_type = "Promise<Still>")]
+    pub fn render_still(&self, oldest: f64, quality: u32) -> Result<AsyncTask<RenderStill>> {
+        let format = ml2d_render::RowFormat::from_quality(quality);
+        Ok(AsyncTask::new(RenderStill { inner: self.shared()?.clone(), oldest: oldest as u64, format }))
+    }
+
     /// The export source's tile (see `ml2d_render::Renderer::export_tile`), keeping the tiles of renders with
     /// tickets from `oldest` on.
     #[napi(ts_return_type = "Promise<Uint8Array>")]
@@ -504,6 +512,34 @@ impl Task for Render {
 
     fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
         Ok(output.into())
+    }
+}
+
+/// A picture from `render_still`.
+#[napi(object)]
+pub struct Still {
+    pub bytes: Uint8Array,
+    /// Whether `bytes` is the finished file instead of RGBA8 pixels.
+    pub encoded: bool,
+}
+
+pub struct RenderStill {
+    inner: Shared,
+    oldest: u64,
+    format: ml2d_render::RowFormat,
+}
+
+impl Task for RenderStill {
+    type Output = (Vec<u8>, bool);
+    type JsValue = Still;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        let (oldest, format) = (self.oldest, self.format);
+        with(&self.inner, |r| r.render_still(oldest, format))?.map_err(error)
+    }
+
+    fn resolve(&mut self, _: Env, (bytes, encoded): Self::Output) -> Result<Self::JsValue> {
+        Ok(Still { bytes: bytes.into(), encoded })
     }
 }
 

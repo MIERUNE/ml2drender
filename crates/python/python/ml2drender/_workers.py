@@ -77,6 +77,12 @@ _HANDOFF_URLS = 128
 _T = TypeVar("_T")
 
 
+class _Drawn(NamedTuple):
+    data: bytes
+    attributions: list[tuple[str, str]]
+    encoded: bool = False  # ``data`` is a finished image file instead of pixels.
+
+
 class RenderPool:
     """Only idle cores can move between loops. Tasks, locks and clients stay on their loop."""
 
@@ -112,7 +118,9 @@ class RenderPool:
         view: _CoreView | _CoreBox,
         source: str | None,
         state: _CoreState | None = None,
-    ) -> tuple[bytes, list[tuple[str, str]]]:
+        still: int | None = None,
+    ) -> _Drawn:
+        """``still`` asks for a file, see ``_native.Renderer.render_still``."""
         loop = asyncio.get_running_loop()
         with self._lock:
             if self._closed:
@@ -123,7 +131,7 @@ class RenderPool:
                 self._idle = []
         worker = batch.acquire()
         try:
-            return await self._run_in_loop(batch, worker, view, source, state)
+            return await self._run_in_loop(batch, worker, view, source, state, still)
         finally:
             if batch.release(worker):
                 idle = batch.idle(self._ttl)
@@ -140,9 +148,10 @@ class RenderPool:
         view: _CoreView | _CoreBox,
         source: str | None,
         state: _CoreState | None,
+        still: int | None,
         ticket: int,
         oldest: int,
-    ) -> list[str] | tuple[bytes, list[tuple[str, str]]]:
+    ) -> list[str] | _Drawn:
         """One exclusive core operation from restoring the view through needs or the final draw."""
         if slot.native is None:
             slot.native = _native.Renderer(self._style)
@@ -171,8 +180,11 @@ class RenderPool:
         while slot.ended:
             native.end_ticket(slot.ended.pop())
         if source is not None:
-            return native.export_tile(oldest), []
-        return native.render(oldest), native.attributions()
+            return _Drawn(native.export_tile(oldest), [])
+        if still is not None:
+            data, encoded = native.render_still(oldest, still)
+            return _Drawn(data, [], encoded)
+        return _Drawn(native.render(oldest), native.attributions())
 
     async def _run_in_loop(
         self,
@@ -181,7 +193,8 @@ class RenderPool:
         view: _CoreView | _CoreBox,
         source: str | None,
         state: _CoreState | None,
-    ) -> tuple[bytes, list[tuple[str, str]]]:
+        still: int | None,
+    ) -> _Drawn:
         slot = worker.acquire(self._ttl)
         slot.uses += 1
         ticket = slot.uses
@@ -190,9 +203,9 @@ class RenderPool:
             for round in range(33):
                 # The oldest live ticket keeps data for other views during their resource waits.
                 oldest = next(iter(slot.tickets))
-                step = functools.partial(self._step, slot, view, source, state, ticket, oldest)
+                step = functools.partial(self._step, slot, view, source, state, still, ticket, oldest)
                 result = await worker.call(slot, step)
-                if isinstance(result, tuple):
+                if isinstance(result, _Drawn):
                     return result
                 if round == 32:
                     break

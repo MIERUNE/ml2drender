@@ -1,7 +1,7 @@
 import type { GpuPainter } from './gpu-painter.ts';
 import {
   type Backend, type CameraMath, type CoreBox, type CoreState, type CoreView,
-  type FeatureIndex, type FrameOptions, type ImageFormat, pixelSize, type RenderResult, type ScreenCamera, interruptedFrame,
+  type FeatureIndex, type FrameOptions, type ImageFormat, pixelSize, stillQuality, type RenderResult, type ScreenCamera, interruptedFrame,
   type StyleSnapshot, throwIfAborted, type TileRetention,
 } from './api.ts';
 import { projectedCamera } from './camera.ts';
@@ -33,12 +33,6 @@ function encodePixels(w: WasmExports, ptr: number, len: number, width: number, h
     return w.encode_webp_lossy(ptr, len, width, height, format.webp);
   }
   return w.encode_jpeg(ptr, len, width, height, format.jpeg);
-}
-
-/** The quality of formats that can be written while the map is drawn. PNG has none, which the core takes as above 100. */
-function stillQuality(format: ImageFormat): number | undefined {
-  if (format === 'png') return 101;
-  return typeof format === 'object' && 'webp' in format ? format.webp : undefined;
 }
 
 /** Returns the status of a draw, `painted` if its picture is not in the output, or `encoded` if that is a file. */

@@ -177,6 +177,19 @@ impl Renderer {
         Ok(PyBytes::new(py, &data))
     }
 
+    /// Like `render`, for a PNG, or a lossy WebP if `quality` is at most 100. A large picture is encoded while it is
+    /// drawn and comes as the finished file with True. The others are pixels, with False.
+    fn render_still<'py>(
+        &mut self,
+        py: Python<'py>,
+        oldest: u64,
+        quality: u32,
+    ) -> PyResult<(Bound<'py, PyBytes>, bool)> {
+        let format = ml2d_render::RowFormat::from_quality(quality);
+        let (data, encoded) = py.detach(|| self.core().render_still(oldest, format)).map_err(error)?;
+        Ok((PyBytes::new(py, &data), encoded))
+    }
+
     /// The export source's tile (see `ml2d_render::Renderer::export_tile`), keeping tiles like
     /// `render`.
     fn export_tile<'py>(&mut self, py: Python<'py>, oldest: u64) -> PyResult<Bound<'py, PyBytes>> {

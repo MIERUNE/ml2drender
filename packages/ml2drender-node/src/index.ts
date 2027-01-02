@@ -15,7 +15,7 @@ import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/featu
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
   type Backend, BaseMapRenderer, type CameraMath, type CoreBox, type CoreState, type CoreView, cacheClock, cacheTiles, cacheTtl,
-  fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, prepareStyle, type StyleSnapshot, throwIfAborted, glJsLineBreaks,
+  fetchResource, type InitOptions, type RenderResult, resourceBytes, type ResourceFailure, sourceFiltersJson, prepareStyle, pixelSize, stillQuality, type StyleSnapshot, throwIfAborted, glJsLineBreaks,
   type FeatureIndex, type FrameOptions, type ImageFormat, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
 import { projectedCamera } from '../../ml2drender/src/camera.ts';
@@ -88,6 +88,8 @@ interface NativeRenderer {
   provide(url: string, bytes: Uint8Array | null): Promise<string | null>;
   /** `oldest` is the oldest ticket of renders in progress; 0 without tickets. */
   render(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
+  /** For a PNG, or a lossy WebP if `quality` is at most 100. Large pictures come `encoded`, the others as pixels. */
+  renderStill(oldest: number, quality: number): Promise<{ bytes: Uint8Array<ArrayBuffer>; encoded: boolean }>;
   exportTile(oldest: number): Promise<Uint8Array<ArrayBuffer>>;
   /** Free the native memory now, not on garbage collection. Later calls throw. */
   dispose(): void;
@@ -211,6 +213,15 @@ class NativeBackend implements Backend {
       },
     );
     return { bytes, isLoading: false, isFading: false, camera, index, attributions };
+  }
+
+  async renderEncoded(view: CoreView | CoreBox, format: ImageFormat, state: CoreState, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+    const quality = stillQuality(format);
+    const { bytes, encoded } = await this.#run(view, null, state, signal, async (native, oldest) =>
+      quality === undefined ? { bytes: await native.render(oldest), encoded: false } : native.renderStill(oldest, quality));
+    if (encoded) return bytes;
+    const { width, height } = pixelSize(view);
+    return this.encode(bytes, width, height, format);
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
@@ -385,13 +396,13 @@ class NativeBackend implements Backend {
     return waitFor(entry, downloads);
   }
 
-  async #run(
+  async #run<T>(
     view: CoreView | CoreBox,
     source: string | null,
     state: CoreState | undefined,
     signal: AbortSignal | undefined,
-    finish: (native: NativeRenderer, oldest: number) => Promise<Uint8Array<ArrayBuffer>>,
-  ): Promise<Uint8Array<ArrayBuffer>> {
+    finish: (native: NativeRenderer, oldest: number) => Promise<T>,
+  ): Promise<T> {
     this.#assertUsable();
     throwIfAborted(signal);
     const core = this.#acquireForRender();
@@ -428,13 +439,13 @@ class NativeBackend implements Backend {
           let oldest = ticket;
           for (const t of core.tickets) if (t < oldest) oldest = t;
           for (const t of core.ended.splice(0)) core.native.endTicket(t);
-          return { kind: 'done' as const, bytes: await finish(core.native, oldest) };
+          return { kind: 'done' as const, result: await finish(core.native, oldest) };
         });
         throwIfAborted(signal);
         this.#assertUsable();
         if (step.kind === 'done') {
           releaseHeld();
-          return step.bytes;
+          return step.result;
         }
         if (step.kind === 'cancelled') {
           releaseHeld();

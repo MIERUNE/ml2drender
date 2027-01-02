@@ -83,6 +83,9 @@ class Renderer:
         """Non-premultiplied RGBA8 pixels of the view, row by row, keeping the tiles of renders with tickets from
         ``oldest`` on (the oldest in progress; 0 for none). Raises ``RuntimeError`` while resources are still
         needed."""
+    def render_still(self, oldest: int, quality: int) -> tuple[bytes, bool]:
+        """Like :meth:`render`, for a PNG, or a lossy WebP if ``quality`` is at most 100. A large picture is encoded
+        while it is drawn and comes as the finished file with True. The others are pixels, with False."""
     def export_tile(self, oldest: int) -> bytes:
         """The export source's data in the view's box (an MVT or a PNG), keeping tiles like :meth:`render`."""
 

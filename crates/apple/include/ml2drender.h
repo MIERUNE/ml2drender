@@ -69,6 +69,9 @@ Ml2dBytes ml2d_renderer_take_failures(Ml2dRenderer *r);
 // RGBA8 (straight alpha), row by row, keeping the tiles of renders with tickets from oldest on (the oldest in
 // progress; 0: none). Call when needs is empty.
 Ml2dBytes ml2d_renderer_render(Ml2dRenderer *r, uint64_t oldest);
+// Like ml2d_renderer_render, for a PNG, or a lossy WebP if quality is at most 100. A large picture is encoded while it is
+// drawn: encoded tells whether the result is the finished file instead of pixels.
+Ml2dBytes ml2d_renderer_render_still(Ml2dRenderer *r, uint64_t oldest, uint32_t quality, bool *encoded);
 // The export source's tile, keeping tiles like ml2d_renderer_render. Call when needs is empty.
 Ml2dBytes ml2d_renderer_export_tile(Ml2dRenderer *r, uint64_t oldest);
 

@@ -279,6 +279,16 @@ public enum ImageFormat: Sendable {
         case .jpeg(let quality): return try await image.jpegData(quality: quality)
         }
     }
+
+    /// The quality of formats that can be written while the map is drawn. PNG has none, which the core takes as above
+    /// 100.
+    fileprivate func stillQuality() throws -> UInt32? {
+        switch self {
+        case .png: return 101
+        case .lossyWebp(let quality): return UInt32(try webpQuality(quality))
+        case .webp, .jpeg: return nil
+        }
+    }
 }
 
 /// A rendered image: `width` x `height` pixels (CSS pixels times `pixelRatio`) of non-premultiplied RGBA8 `data`,
@@ -302,8 +312,7 @@ public struct RenderedImage: Sendable, Hashable {
 
     /// Lossy WebP at `quality` (0–100, rounded and clamped) with lossless alpha.
     public func webpData(quality: Double) async throws -> Data {
-        guard quality.isFinite else { throw Ml2drenderError.invalidArgument("quality must be finite") }
-        let q = UInt8(min(100, max(0, jsRound(quality))))
+        let q = try webpQuality(quality)
         return try encode { ml2d_encode_webp_lossy($0, $1, $2, $3, q) }
     }
 
@@ -325,6 +334,11 @@ private let uint32Max = Int(UInt32.max)
 
 /// JavaScript's `Math.round` (halves up, as the core rounds sizes), not Swift's (halves away from zero).
 func jsRound(_ value: Double) -> Double { (value + 0.5).rounded(.down) }
+
+private func webpQuality(_ quality: Double) throws -> UInt8 {
+    guard quality.isFinite else { throw invalid("quality must be finite") }
+    return UInt8(min(100, max(0, jsRound(quality))))
+}
 
 private func invalid(_ message: String) -> Ml2drenderError { .invalidArgument(message) }
 
@@ -490,17 +504,17 @@ public actor MapRenderer {
 
     /// Draw a tile and return the encoded file.
     public func renderEncoded(_ tile: Tile, format: ImageFormat, globalState: Data? = nil, featureState: Data? = nil) async throws -> Data {
-        try await format.encode(renderTile(tile, globalState: globalState, featureState: featureState))
+        try await encode(coreView(tileView(tile), tiled: true), format: format, globalState: globalState, featureState: featureState)
     }
 
     /// Draw a camera view and return the encoded file.
     public func renderEncoded(_ view: View, format: ImageFormat, globalState: Data? = nil, featureState: Data? = nil) async throws -> Data {
-        try await format.encode(renderView(view, globalState: globalState, featureState: featureState))
+        try await encode(coreView(view, tiled: false), format: format, globalState: globalState, featureState: featureState)
     }
 
     /// Draw a bounding box and return the encoded file.
     public func renderEncoded(_ box: LngLatBox, format: ImageFormat, globalState: Data? = nil, featureState: Data? = nil) async throws -> Data {
-        try await format.encode(render(box, globalState: globalState, featureState: featureState))
+        try await encode(coreView(fitLngLat(box), tiled: false), format: format, globalState: globalState, featureState: featureState)
     }
 
     /// Fetch required resources and return a new RGBA image of a Web Mercator camera.
@@ -534,12 +548,27 @@ public actor MapRenderer {
     }
 
     func draw(_ view: CoreView, globalState: Data?, featureState: Data?) async throws -> RenderedImage {
-        let (data, attributions) = try await run(view, exportSource: nil, globalState: globalState, featureState: featureState)
-        let (width, height) = (jsRound(Double(view.width) * view.pixelRatio), jsRound(Double(view.height) * view.pixelRatio))
-        return RenderedImage(width: Int(width), height: Int(height), data: data, attributions: attributions)
+        try await image(view, run(view, exportSource: nil, globalState: globalState, featureState: featureState))
     }
 
-    func run(_ view: CoreView, exportSource: String?, globalState: Data? = nil, featureState: Data? = nil) async throws -> (Data, [Attribution]) {
+    /// Large pictures are encoded while they are drawn, to never hold all of their pixels.
+    func encode(_ view: CoreView, format: ImageFormat, globalState: Data?, featureState: Data?) async throws -> Data {
+        let drawn = try await run(
+            view, exportSource: nil, stillQuality: format.stillQuality(), globalState: globalState, featureState: featureState)
+        return drawn.encoded ? drawn.data : try await format.encode(image(view, drawn))
+    }
+
+    /// `data` is a finished file if `encoded`.
+    typealias Drawn = (data: Data, attributions: [Attribution], encoded: Bool)
+
+    private func image(_ view: CoreView, _ drawn: Drawn) -> RenderedImage {
+        let (width, height) = (jsRound(Double(view.width) * view.pixelRatio), jsRound(Double(view.height) * view.pixelRatio))
+        return RenderedImage(width: Int(width), height: Int(height), data: drawn.data, attributions: drawn.attributions)
+    }
+
+    func run(
+        _ view: CoreView, exportSource: String?, stillQuality: UInt32? = nil, globalState: Data? = nil, featureState: Data? = nil
+    ) async throws -> Drawn {
         try Task.checkCancellation()
         guard !disposed else { throw Ml2drenderError.renderFailed("renderer is disposed") }
         guard globalState?.isEmpty != true, featureState?.isEmpty != true else {
@@ -603,8 +632,12 @@ public actor MapRenderer {
             // Keep the tiles of every render in progress (the first ticket is the oldest).
             let oldest = slot.tickets[0]
             coreFailed = true
-            if exportSource != nil { return (try core.exportTile(retaining: oldest), []) }
-            return try (core.render(retaining: oldest), core.attributions())
+            if exportSource != nil { return (try core.exportTile(retaining: oldest), [], false) }
+            if let stillQuality {
+                let (data, encoded) = try core.renderStill(retaining: oldest, quality: stillQuality)
+                return (data, [], encoded)
+            }
+            return try (core.render(retaining: oldest), core.attributions(), false)
         } catch {
             // Only discard the core if a native call itself failed and may have left it inconsistent.
             if coreFailed, current === slot { current = nil }
@@ -788,22 +821,26 @@ public struct ProjectedRenderer: Sendable {
 
     /// Draw a tile and return the encoded file.
     public func renderEncoded(_ tile: Tile, format: ImageFormat, globalState: Data? = nil, featureState: Data? = nil) async throws -> Data {
-        try await format.encode(renderTile(tile, globalState: globalState, featureState: featureState))
+        try await renderer.encode(tileBox(tile), format: format, globalState: globalState, featureState: featureState)
     }
 
     /// Draw a camera view and return the encoded file.
     public func renderEncoded(_ view: View, format: ImageFormat, globalState: Data? = nil, featureState: Data? = nil) async throws -> Data {
-        try await format.encode(renderView(view, globalState: globalState, featureState: featureState))
+        try await renderer.encode(viewBox(view), format: format, globalState: globalState, featureState: featureState)
     }
 
     /// Draw a bounding box and return the encoded file.
     public func renderEncoded(_ box: ProjectedBox, format: ImageFormat, globalState: Data? = nil, featureState: Data? = nil) async throws -> Data {
-        try await format.encode(render(box, globalState: globalState, featureState: featureState))
+        try await renderer.encode(mapBox(box), format: format, globalState: globalState, featureState: featureState)
     }
 
     /// Fetch required resources and return a new RGBA image of `box` (CRS units). Throws
     /// ``Ml2drenderError/renderFailed(_:)`` for a CRS the renderer does not support.
     public func render(_ box: ProjectedBox, globalState: Data? = nil, featureState: Data? = nil) async throws -> RenderedImage {
+        try await renderer.draw(mapBox(box), globalState: globalState, featureState: featureState)
+    }
+
+    private func mapBox(_ box: ProjectedBox) throws -> CoreView {
         let (width, height): (Int, Int)
         switch box.imageSize {
         case .longSide(let size):
@@ -817,10 +854,7 @@ public struct ProjectedRenderer: Sendable {
         case .exact(let w, let h): (width, height) = (w, h)
         }
         let bbox = [box.minX, box.minY, box.maxX, box.maxY]
-        return try await renderer.draw(
-            coreBox(projjson: projjson, bbox: bbox, width: width, height: height, pixelRatio: box.pixelRatio, margin: box.margin),
-            globalState: globalState, featureState: featureState
-        )
+        return try coreBox(projjson: projjson, bbox: bbox, width: width, height: height, pixelRatio: box.pixelRatio, margin: box.margin)
     }
 
     /// ``render(_:globalState:featureState:)`` of tile `z/x/y` of the CRS's grid, `tileSize` CSS pixels wide and as high as the grid's tiles
@@ -829,15 +863,16 @@ public struct ProjectedRenderer: Sendable {
     /// ``MapRenderer/renderTile(_:globalState:featureState:)``. Throws ``Ml2drenderError/invalidArgument(_:)`` without a `tileMatrixSet` and
     /// for a tile not of the grid.
     public func renderTile(_ tile: Tile, globalState: Data? = nil, featureState: Data? = nil) async throws -> RenderedImage {
+        try await renderer.draw(tileBox(tile), globalState: globalState, featureState: featureState)
+    }
+
+    private func tileBox(_ tile: Tile) throws -> CoreView {
         guard tile.tileSize >= 1 else { throw invalid("tileSize must be a positive integer") }
         let (bbox, aspect, _) = try self.tile(tile.z, tile.x, tile.y)
         let height = try roundedSide(Double(tile.tileSize) * aspect, "height")
-        return try await renderer.draw(
-            coreBox(
-                projjson: projjson, bbox: bbox, width: tile.tileSize, height: height, pixelRatio: tile.pixelRatio,
-                margin: tile.margin, tiled: true
-            ),
-            globalState: globalState, featureState: featureState
+        return try coreBox(
+            projjson: projjson, bbox: bbox, width: tile.tileSize, height: height, pixelRatio: tile.pixelRatio,
+            margin: tile.margin, tiled: true
         )
     }
 
@@ -846,6 +881,10 @@ public struct ProjectedRenderer: Sendable {
     /// `center` by `bearing`. Throws ``Ml2drenderError/invalidArgument(_:)`` without a `tileMatrixSet` and for a
     /// center outside the CRS.
     public func renderView(_ view: View, globalState: Data? = nil, featureState: Data? = nil) async throws -> RenderedImage {
+        try await renderer.draw(viewBox(view), globalState: globalState, featureState: featureState)
+    }
+
+    private func viewBox(_ view: View) throws -> CoreView {
         guard view.pitch == 0 else { throw invalid("projected views require pitch 0") }
         guard [view.center.lng, view.center.lat, view.zoom, view.bearing].allSatisfy(\.isFinite) else {
             throw invalid("center, zoom and bearing must be finite")
@@ -855,12 +894,9 @@ public struct ProjectedRenderer: Sendable {
         try checkSize(view.width, view.height, view.pixelRatio)
         var bbox = [Double](repeating: 0, count: 4)
         ml2d_camera_bbox(x, y, view.zoom, unit, UInt32(view.width), UInt32(view.height), &bbox)
-        return try await renderer.draw(
-            coreBox(
-                projjson: projjson, bbox: bbox, width: view.width, height: view.height,
-                pixelRatio: view.pixelRatio, margin: view.margin, bearing: view.bearing
-            ),
-            globalState: globalState, featureState: featureState
+        return try coreBox(
+            projjson: projjson, bbox: bbox, width: view.width, height: view.height,
+            pixelRatio: view.pixelRatio, margin: view.margin, bearing: view.bearing
         )
     }
 

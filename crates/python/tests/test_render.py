@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import unittest
+import zlib
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,6 +49,17 @@ def tile(z, x, y, tile_size=256):
 
 async def render_tile(style, tile, load=None):
     return (await ml2drender.MapRenderer(style, load).render_tile(tile)).data
+
+
+def png_rows(png):
+    """The color type and the filtered rows, whatever the chunks."""
+    data, at = b"", 8
+    while at < len(png):
+        size = int.from_bytes(png[at : at + 4])
+        if png[at + 4 : at + 8] == b"IDAT":
+            data += png[at + 8 : at + 8 + size]
+        at += size + 12
+    return png[25], zlib.decompress(data)
 
 
 def two_sources(first, second):
@@ -228,6 +240,19 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await crs.render_encoded(box, "webp"), await (await crs.render(box)).to_webp())
         with self.assertRaises(ValueError):
             await renderer.render_encoded(tile, {"jpeg": math.nan})
+
+    async def test_large_pictures_are_encoded_while_drawn(self):
+        for ttl in (0, 300):
+            renderer = ml2drender.MapRenderer(STYLE, load, cache_ttl=ttl)
+            view = ml2drender.View((140, 37), 5, 1500, 2000)
+            image = await renderer.render_view(view)
+            png = await renderer.render_encoded(view, "png")
+            # Only the chunks differ.
+            self.assertEqual(png_rows(png), png_rows(await image.to_png()))
+            self.assertGreater(png.count(b"IDAT"), 1)
+            self.assertEqual(await renderer.render_encoded(view, {"webp": 79.5}), await image.to_webp(80))
+            self.assertEqual(await renderer.render_encoded(view, "webp"), await image.to_webp())
+            self.assertEqual((await renderer.render_view(view)).data, image.data)
 
     async def test_render_tile(self):
         renderer = ml2drender.MapRenderer(STYLE, load)
