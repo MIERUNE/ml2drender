@@ -419,6 +419,8 @@ struct RayKey {
 }
 
 const SPAN: usize = u16::BITS as usize;
+/// The change along a chord from which its middle alone does not show that it fits.
+const STEEP: f32 = 4. / 255.;
 // One MiB per sky, at most a quarter for the index. The independent
 // density table can use another MiB shared across active skies.
 const CACHE_BYTES: usize = 1024 * 1024;
@@ -813,7 +815,12 @@ fn draw_span(
         && pixels.iter().all(|p| p[3] == 255)
     {
         let step: [f32; 4] = std::array::from_fn(|c| (b[c] - a[c]) / pixels.len() as f32);
-        if (0..4).all(|c| (a[c] + step[c] * mid as f32 - m[c]).abs() <= 0.25 / 255.) {
+        let fits = |at: usize, s: [f32; 4]| (0..4).all(|c| (a[c] + step[c] * at as f32 - s[c]).abs() <= 0.25 / 255.);
+        // The color bends both ways at the edge of the night, where a chord can cross it at the middle alone.
+        // Check a steep chord once more, between the middle and the right end.
+        let other = (mid + pixels.len()) / 2;
+        let steep = other != mid && (0..4).any(|c| (b[c] - a[c]).abs() > STEEP);
+        if fits(mid, m) && (!steep || sample(x + other).is_some_and(|(rgba, ground)| ground && fits(other, rgba))) {
             if a[3] == 0. && b[3] == 0. {
                 // Premultiplied endpoints give zero RGB throughout this chord.
                 return true;
@@ -1560,7 +1567,7 @@ mod tests {
     }
 
     #[test]
-    fn smooth_opaque_spans_need_only_three_samples_but_low_alpha_is_exact() {
+    fn smooth_opaque_spans_need_few_samples_but_low_alpha_is_exact() {
         use std::cell::Cell;
         let calls = Cell::new(0);
         let mut sample = |x: usize| {
@@ -1569,10 +1576,15 @@ mod tests {
         };
         let mut row = [[0, 0, 0, 255]; 16];
         draw_span(&mut row, 0, sample(0), sample(16), &mut sample);
-        assert_eq!(calls.get(), 3);
+        // Both ends, the middle and, as this chord is steep, one more.
+        assert_eq!(calls.get(), 4);
         for (i, pixel) in row.into_iter().enumerate() {
             assert_eq!(pixel, [(i * 8) as u8, (i * 8) as u8, (i * 8) as u8, 255]);
         }
+        calls.set(0);
+        let mut gentle = |x: usize| sample(x).map(|(rgba, ground)| (rgba.map(|v| v / 64.), ground));
+        draw_span(&mut [[0, 0, 0, 255]; 16], 0, gentle(0), gentle(16), &mut gentle);
+        assert_eq!(calls.get(), 3);
         let mut translucent = [[0, 0, 0, 1]; 16];
         calls.set(0);
         draw_span(&mut translucent, 0, sample(0), sample(16), &mut sample);
@@ -1693,11 +1705,35 @@ mod tests {
         #![proptest_config(crate::proptests::cases(256))]
 
         /// A chord may be a quarter of a code away at its middle, which can round to the next one. Elsewhere
-        /// it can be a little further off: 3 of 150,000 random views had a pixel two codes away, and none more.
+        /// it can be a little further off: 3 of 48,000 views with the edge of the night in sight had a pixel two
+        /// codes away, and none more.
         #[test]
         fn tilted_spans_match_single_pixels(view in tilted()) {
             let (worst, _) = view.compare();
             prop_assert!(worst <= 2, "{worst}");
+        }
+    }
+
+    /// Chords across the edge of the night that fit at their middle and were up to eight codes away elsewhere.
+    #[test]
+    fn steep_chords_are_checked_beside_their_middle() {
+        let view = |size, far, axis, focal, sun, blend| Tilted {
+            size,
+            clip: [0., 1., 0., 1.],
+            far,
+            axis,
+            roll: 90.,
+            focal,
+            sun,
+            blend,
+            alpha: 255,
+        };
+        for view in [
+            view([110, 43], 2.510139, 9.599122, 0.99587953, [-2.3864698, 0.9245828], 0.3603228),
+            view([115, 41], 3.1110175, 4.8177075, 0.9641985, [-0.6238197, 0.9264543], 0.34910065),
+        ] {
+            let (worst, _) = view.compare();
+            assert!(worst <= 2, "{worst} {view:?}");
         }
     }
 
