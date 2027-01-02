@@ -45,7 +45,8 @@ export interface BackendSettings {
   instance: Promise<WasmExports>;
   loadResource: NonNullable<InitOptions['loadResource']>;
   loadGlyphs?: GlyphLoader;
-  overlapGlyphs: boolean;
+  /** Unset: see `overlapsByDefault`. */
+  overlapGlyphs: boolean | undefined;
   ideographs?: { font: IdeographFont; glyphs: Ideographs };
   glJsBreaks: boolean;
   hostImages?: HostImages;
@@ -69,6 +70,10 @@ export interface BackendSettings {
   /** Independent images never edit layers. Their styles skip what only edits need. */
   fixed: boolean;
 }
+
+/** A Mercator tile without a margin needs one tile of each vector source. Other pictures need several, and every
+ * arrival scans the labels again: 40% more CPU time in views (docs/measurements/overlap-default.md). */
+const overlapsByDefault = (view: CoreView | CoreBox) => view.tiled && !view.margin && !('projjson' in view);
 
 /** The core in WASM, with resources fetched once for overlapping renders. */
 export class WasmBackend implements Backend {
@@ -582,7 +587,7 @@ export class WasmBackend implements Backend {
         core.backgroundErrors.clear();
         throw error;
       }
-      const overlap = !notify && !source.length && this.settings.overlapGlyphs && (this.settings.loadGlyphs || this.glyphPattern);
+      const overlap = !notify && !source.length && (this.settings.overlapGlyphs ?? overlapsByDefault(view)) && (this.settings.loadGlyphs || this.glyphPattern);
       if ('projjson' in view && core.active > 1 && !core.sharingViews && w.renderer_reuse_projected_views) {
         w.renderer_reuse_projected_views(core.handle, 1);
         core.sharingViews = true;

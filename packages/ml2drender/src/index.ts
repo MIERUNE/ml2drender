@@ -117,7 +117,10 @@ export interface InitOptions extends CommonInitOptions {
   /**
    * In blocking draws, discover glyphs as sources arrive, overlapping font I/O with slower tiles.
    * A custom `loadGlyphs` runs once no more tiles with labels are missing. With range URLs, each draw can
-   * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization. Default false.
+   * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization.
+   * By default, only Web Mercator tiles without a `margin` do this. Pictures that need several vector tiles
+   * spend more CPU time with it, as each arrival scans the labels again. `true` applies it to every blocking draw,
+   * `false` to none.
    * A tile with exclusive use of its renderer can paint up to 4 MiB of its final pixels during a slow glyph
    * request. One Wasm instance can hold one such output, including across renderers.
    * Other draws continue loading and paint normally when ready.
