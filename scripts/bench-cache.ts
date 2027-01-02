@@ -16,9 +16,11 @@ function prepare(source: string, dir: string) {
   for (const file of ['Cargo.toml', 'Cargo.lock', 'crates/core/Cargo.toml']) {
     copyFileSync(join(source, file), join(dir, file));
   }
-  // Sets cfg(simd). A base from before it exists has none.
-  const script = 'crates/core/build.rs';
-  if (existsSync(join(source, script))) copyFileSync(join(source, script), join(dir, script));
+  // Cargo validates explicitly declared examples even when building only cache_replay.
+  // Older revisions may lack the SIMD build script or the feature-gated example.
+  for (const file of ['crates/core/build.rs', 'crates/core/examples/measure_batch.rs']) {
+    if (existsSync(join(source, file))) copyFileSync(join(source, file), join(dir, file));
+  }
   for (const crate of readdirSync(join(source, 'crates'))) {
     if (crate !== 'core') symlinkSync(join(source, 'crates', crate), join(dir, 'crates', crate), 'dir');
   }
