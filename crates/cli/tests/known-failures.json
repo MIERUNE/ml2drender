@@ -20,7 +20,6 @@
     "projection/globe/sky": {"max_diff_pixels": 38, "max_hyab_rmse": 0.009664, "reason": "Pixels at the edge of the ground."},
     "projection/globe/fog": {"max_diff_pixels": 1, "reason": "Pixels at the edge of the ground."},
     "projection/globe/atmosphere/pitched": {"max_diff_pixels": 4, "reason": "Pixels at the edge of the ground."},
-    "line-overlap": {"max_diff_pixels": 1, "reason": "Antialiasing of a thin line near the far edge of a 2500 pixel wide view, where GL JS takes coarser tiles."},
     "debug/collision-horizon-cutoff": {"max_diff_pixels": 664, "max_hyab_rmse": 0.019185, "reason": "Corners and single lines of debug boxes are a pixel off. The labels match."},
     "projection/globe/terrain/circle-pitch-alignment/map-scale-map": {"max_diff_pixels": 2, "max_hyab_rmse": 0.004816},
     "projection/globe/terrain/circle-pitch-alignment/map-scale-viewport": {"max_diff_pixels": 2, "max_hyab_rmse": 0.005862},
