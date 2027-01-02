@@ -1,10 +1,12 @@
 ---
 type: Issue
 title: Line breaks in Thai, Lao, Khmer and Burmese
-status: draft
+status: deprecated
 ---
 
 # Line breaks in Thai, Lao, Khmer and Burmese
+
+This issue is closed. `Renderer::set_word_breaker`, `Intl.Segmenter` integration in `@ml2d/render`, the `word-breaks` Cargo feature for Node and Python, and syllable-split filtering (including silent consonants with vowels such as `"ธิ์"`) are implemented and tested. Trying a system word segmenter in the Swift package remains optional future work.
 
 These scripts put no spaces between words, so a label can only wrap where a dictionary or a model finds a word boundary. `@ml2d/render` asks the host's `Intl.Segmenter`, and `@ml2d/render-node` and the Python package have a dictionary. The Swift package has neither by default and draws a long name on one line. It then collides with more neighbors, and a different set of labels can appear. In Bangkok on Americana, MapLibre GL JS 6.23.1 breaks "โรงพยาบาลรามาธิบดี" into two lines and the Swift package does not.
 

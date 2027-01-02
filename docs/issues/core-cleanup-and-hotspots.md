@@ -1,10 +1,12 @@
 ---
 type: Issue
 title: Core cleanup, hotspots and binding drift
-status: draft
+status: deprecated
 ---
 
 # Core cleanup, hotspots and binding drift
+
+This issue is closed. The Swift and Python binding gaps (`globalState`, `featureState`, `project`/`unproject` and explicit disposal) landed in [#909](https://github.com/MIERUNE/ml2drender/pull/909), plain and packed edited `RawLines` are now covered for drawing and picking in both Mercator and projected views (`edited_raw_lines_match_fresh_render_in_plain_and_packed_forms`), and Node RSS stayed flat across 300 renders with `ttlMs: 0` (132.70 MiB steady state) and 50 short-TTL cache expiries (132.92 MiB).
 
 Which checks remain from the audits of the renderer core and its bindings?
 

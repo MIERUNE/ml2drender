@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: Call-scoped spatial evaluation in ml2drender
-status: draft
+status: stable
 ---
 
 # Call-scoped spatial evaluation in ml2drender

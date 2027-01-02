@@ -379,9 +379,17 @@ mod tests {
             assert!(splits_syllable(parts[0], &parts[1..].concat()), "{text}");
             assert!(!splits_syllable(&parts[..2].concat(), parts[2]), "{text}");
         }
-        for (a, b) in
-            [("ก", "ดิ์"), ("ກ", "ລິ໌"), ("ក", "ខ៍"), ("ក", "ខ\u{17d1}"), ("ក", "ៗ"), ("ก", "ฯ"), ("ក្", "ខ"), ("က္", "က")]
-        {
+        for (a, b) in [
+            ("ก", "ดิ์"),
+            ("ก", "ธิ์"),
+            ("ກ", "ລິ໌"),
+            ("ក", "ខ៍"),
+            ("ក", "ខ\u{17d1}"),
+            ("ក", "ៗ"),
+            ("ก", "ฯ"),
+            ("ក្", "ខ"),
+            ("က္", "က"),
+        ] {
             assert!(splits_syllable(a, b), "{a}|{b}");
         }
         assert!(!splits_syllable("ก", ""));
