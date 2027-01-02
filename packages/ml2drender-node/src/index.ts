@@ -11,6 +11,7 @@
 import { createRequire } from 'node:module';
 import { Arrivals, glyphPattern, overlapsByDefault } from '../../ml2drender/src/arrivals.ts';
 import { RenderDownloads, type SharedDownload, waitFor } from '../../ml2drender/src/downloads.ts';
+import { invalidateBatches, syncBatches } from '../../ml2drender/src/projected-batches.ts';
 import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
 import {
@@ -23,6 +24,7 @@ import { createSession, type MapSession, type SnapshotOptions } from '../../ml2d
 import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
 import { syncImages, type ImageSet } from '../../ml2drender/src/images.ts';
 
+export type { ProjectedBatch, ProjectedBatches } from '../../ml2drender/src/projected-batches.ts';
 export { FeatureSet } from '../../ml2drender/src/feature-set.ts';
 export { getFrameUpdate, type FrameUpdate } from '../../ml2drender/src/frame-update.ts';
 export type { MapImage } from '../../ml2drender/src/images.ts';
@@ -72,6 +74,7 @@ interface NativeRenderer {
   setStyle(style: string): void;
   syncImages(base: number, json: string, data: Uint8Array): number;
   applyLayerEdits(json: string): void;
+  applyBatch(json: string): number;
   setTicket(ticket: number): void;
   /** The render of `ticket` is over: tiles only it needed may go. */
   endTicket(ticket: number): void;
@@ -269,6 +272,7 @@ class NativeBackend implements Backend {
       this.#core.native.setStyle(json);
       this.#core.lastGlobalState = undefined;
       forgetFeatureState(this.#core.native);
+      invalidateBatches(this.#core.native);
     } else {
       const core = this.#makeCore(this.#createNative(json), now);
       this.#replaceCore(core);
@@ -286,6 +290,7 @@ class NativeBackend implements Backend {
       this.#releaseCore(core);
     }
     this.snapshot.record(captured);
+    invalidateBatches(core.native, captured);
     if (captured.some(e => e.type === 'remove-source')) forgetFeatureState(core.native);
   }
 
@@ -344,6 +349,7 @@ class NativeBackend implements Backend {
     const { native } = core;
     if ('projjson' in view) native.setProjectedView(view);
     else native.setView(view);
+    syncBatches(native, state?.projectedBatches, json => native.applyBatch(json));
     if (state !== undefined) {
       if (core.lastGlobalState !== state.globalState) {
         native.setGlobalState(state.globalState);

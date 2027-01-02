@@ -394,6 +394,37 @@ With `createBrowserSession`, the first projected frame also loads
 Wasm on the host for synchronous coordinate conversion. With a custom `createWorkerSession`,
 pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
+#### Draw untiled polygons and lines in the view CRS
+
+Pass `projectedBatches` by base GeoJSON source ID to `session.submit` or an independent
+projected render. The style still declares a GeoJSON source. Use an empty FeatureCollection
+if you have no geographic version to restore.
+
+```ts
+import { FeatureSet } from '@ml2d/render';
+
+// Each parcel has a unique string or safe integer ID and coordinates
+// in crs.projjson, ordered east, north.
+const parcels = FeatureSet.from(projectedParcels);
+const projectedBatches = { parcels: { projjson: crs.projjson, data: parcels.data } };
+await session.submit({ style, crs, view, projectedBatches });
+const paper = await renderer.projected(crs).renderView(
+  { ...view, pixelRatio: 600 / 96 }, { projectedBatches },
+);
+```
+
+The renderer subtracts a local origin in double precision before drawing. A plain
+FeatureCollection also works. Use `FeatureSet.update` for sparse edits and submit
+the new `data` or an earlier value for undo. `submitView` keeps the batch. Omitting it
+from a full submission or the next independent render restores the source's style data.
+The WebGPU and CPU paths use the same coordinates, including on CPU fallback.
+
+Only solid fill and line layers are supported. Keep point labels in separate geographic
+sources. PROJJSON must match the view, including datum metadata. A mismatch is an
+error. To use another CRS, convert coordinates in the host or explicitly supply the
+geographic source alone. See [the parcel example](examples/parcels) and
+[the rendering limits](docs/measurements/untiled-batches.md#cpu-replay).
+
 #### Draw on a canvas in the browser
 
 `attachMapCanvas` from `@ml2d/render/browser` replaces the drawing loop above. It also adds pan, zoom and rotation

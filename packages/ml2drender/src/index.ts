@@ -12,6 +12,7 @@ import { packCodepoints, sharedWasm } from './wasm-bridge.ts';
 import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
 
 export { CompiledStyle, type CompileStyleOptions };
+export type { ProjectedBatch, ProjectedBatches } from './projected-batches.ts';
 export { FeatureSet } from './feature-set.ts';
 export { isIndexedCollection } from './snapshot.ts';
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
