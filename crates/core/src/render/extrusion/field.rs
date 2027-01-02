@@ -241,7 +241,7 @@ pub(super) fn field(
     // The scale of the map changes with the latitude. Small steps keep the cells while a view moves.
     let m_per_cell = ((m_per_px * grid.scale).log2() * 1024.).round() / 1024.;
     let m_per_cell = m_per_cell.exp2();
-    let casts = light.shadow_intensity > 0. && light.tan_polar > 1e-4;
+    let casts = light.casts_shadows();
     let mut shapes = collect(layer, ctx, tiles, buildings, &grid, m_per_cell);
     let max_height = shapes.shapes.iter().fold(0f32, |v, s| v.max(s.height));
     if max_height <= 0. {
@@ -523,7 +523,7 @@ fn build(
     left: i64,
     [y0, y1]: [i64; 2],
 ) -> Strip {
-    let casts = light.shadow_intensity > 0. && light.tan_polar > 1e-4;
+    let casts = light.casts_shadows();
     let elevated = indices.iter().any(|&i| shapes[i].base > 0.01 && shapes[i].height > shapes[i].base);
     let width = (1usize << field.shift) + 1;
     // One more cell on each side continues the ground below buildings.

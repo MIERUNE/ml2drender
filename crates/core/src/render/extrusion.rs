@@ -162,6 +162,10 @@ impl LightParams {
         (n[0] * self.dir[0] + n[1] * self.dir[1] + n[2] * self.dir[2]).clamp(0.0, 1.0)
     }
 
+    fn casts_shadows(&self) -> bool {
+        self.shadow_intensity > 0.0 && self.tan_polar > 1e-4
+    }
+
     fn up(&self) -> f32 {
         self.facing([0.0, 0.0, 1.0])
     }
@@ -449,7 +453,6 @@ pub fn draw_fill_extrusion(
     let level = ctx.transform.before_tilt();
     let (above, tilt) = ground_and_tilt(ctx, level.as_ref());
     let ctx = above.as_ref().unwrap_or(ctx);
-    let tilt = tilt.as_ref();
     if ctx.transform.warp().is_some_and(|w| w.is_globe()) || tiles.is_empty() {
         return;
     }
@@ -465,8 +468,6 @@ pub fn draw_fill_extrusion(
         return;
     }
     let ground = Occlusion::ground(layer, ctx);
-    let ao_intensity = ground.intensity as f32;
-    let ao_radius_m = ground.radius;
 
     let mut light = LightParams::eval(ctx.light, ctx);
     // A uniform opacity scales the light once. Otherwise each ray tracks its casters' weights.
@@ -475,241 +476,263 @@ pub fn draw_fill_extrusion(
     if !m_per_px.is_finite() {
         return;
     }
+    let (ao_intensity, ao_radius_m) = (ground.intensity as f32, ground.radius);
     let ao_radius_px = if ao_intensity > 0.0 && ao_radius_m > 0.0 { (ao_radius_m / m_per_px) as f32 } else { 0.0 };
+    let ao = field::Ao { intensity: if ao_radius_px > 0.0 { ao_intensity } else { 0.0 }, radius_m: ao_radius_m };
 
-    let [cx0, cy0, cx1, cy1] = target.clip;
-    if cx0 >= cx1 || cy0 >= cy1 {
+    let [x0, y0, x1, y1] = target.clip;
+    if x0 >= x1 || y0 >= y1 {
         return;
     }
+    let extrusions =
+        Extrusions { layer, ctx, tiles, buildings: &buildings, light: &light, opacity, m_per_px, ao, ao_radius_px };
     if perspective {
-        let casts_shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4;
-        let field = (ao_radius_px > 0.0 || casts_shadows).then(|| {
-            let ao =
-                field::Ao { intensity: if ao_radius_px > 0.0 { ao_intensity } else { 0.0 }, radius_m: ao_radius_m };
+        extrusions.draw_perspective(target, tilt.as_ref(), partial, index);
+    } else {
+        extrusions.draw_tile(target, index);
+    }
+}
+
+/// A layer with its light, for both ways to draw it.
+struct Extrusions<'a> {
+    layer: &'a Layer,
+    ctx: &'a Ctx<'a>,
+    tiles: &'a [TileFeatures<'a>],
+    buildings: &'a Buildings,
+    light: &'a LightParams,
+    /// None if it differs between the buildings.
+    opacity: Option<f32>,
+    m_per_px: f64,
+    /// Of the ground.
+    ao: field::Ao,
+    /// Zero without it.
+    ao_radius_px: f32,
+}
+
+impl Extrusions<'_> {
+    fn draw_perspective(
+        &self,
+        target: &mut Target,
+        tilt: Option<&perspective::Tilt>,
+        partial: bool,
+        mut index: Option<&mut crate::FeatureIndex>,
+    ) {
+        let &Self { layer, ctx, tiles, buildings, light, opacity, m_per_px, .. } = self;
+        let [x0, y0, x1, y1] = target.clip;
+        let casts_shadows = light.casts_shadows();
+        let field = (self.ao_radius_px > 0.0 || casts_shadows).then(|| {
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
-            field::field(layer, ctx, tiles, &buildings, &light, &ao, m_per_px, partial, |height| {
+            field::field(layer, ctx, tiles, buildings, light, &self.ao, m_per_px, partial, |height| {
                 if let Some(tilt) = tilt {
                     return tilt.receivers([target.w, target.h].map(|v| v as f64));
                 }
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
-                let (x, y) = ([cx0 as f64 - l, cx1 as f64 + r], [cy0 as f64 - t, cy1 as f64 + b]);
+                let (x, y) = ([x0 as f64 - l, x1 as f64 + r], [y0 as f64 - t, y1 as f64 + b]);
                 vec![[x[0], y[0]], [x[1], y[0]], [x[1], y[1]], [x[0], y[1]]]
             })
         });
         let field = field.flatten();
         // Without a shadow, only the ground needs the field.
         let seen = field.as_ref().filter(|_| casts_shadows).map(|(f, g)| (f, g));
+        let mut surfaces = |target: &mut Target| {
+            let output = perspective::Output::Frame(target, index.take());
+            perspective::draw(output, layer, ctx, tiles, buildings, light, opacity, seen, tilt);
+        };
         // Opaque buildings leave less ground to darken.
         let opaque = opacity == Some(1.) && !layer.paint_properties().is_set(Paint::FillExtrusionPattern);
         if opaque {
-            perspective::draw(
-                perspective::Output::Frame(target, index.take()),
-                layer,
-                ctx,
-                tiles,
-                &buildings,
-                &light,
-                opacity,
-                seen,
-                tilt,
-            );
+            surfaces(target);
         }
         if let Some((field, grid)) = &field {
-            let shades = field::Shades::new(&light);
-            let step = field::Field::row_step(grid);
-            let shade = |x: usize, y: usize, px: &mut [[u8; 4]]| {
-                let Some(tilt) = tilt else { return field.shade_row(grid, step, &shades, x, y, px) };
-                if !tilt.keeps_rows() {
-                    for (i, px) in px.iter_mut().enumerate() {
-                        let p = [(x + i) as f64 + 0.5, y as f64 + 0.5];
-                        if tilt.sees_ground(p) {
-                            field.shade_line(grid, tilt.ground(p).0, [0; 2], &shades, std::slice::from_mut(px));
-                        }
-                    }
-                    return;
-                }
-                // A row of the output is one of the ground, farther away.
-                let (from, scale) = tilt.ground([x as f64 + 0.5, y as f64 + 0.5]);
-                let step = [grid.x[0], grid.y[0]].map(|v| (v * scale * 65536.).round() as i64);
-                field.shade_line(grid, from, step, &shades, px);
-            };
-            if !target.cull && opaque {
-                for y in cy0..cy1 {
-                    let row = y * target.w;
-                    let depths = &target.depth[row + cx0..row + cx1];
-                    let mut i = 0;
-                    while i < depths.len() {
-                        while i < depths.len() && depths[i] > 0.0 {
-                            i += 1;
-                        }
-                        let from = i;
-                        while i < depths.len() && depths[i] <= 0.0 {
-                            i += 1;
-                        }
-                        if from < i {
-                            shade(cx0 + from, y, &mut target.px[row + cx0 + from..row + cx0 + i]);
-                        }
-                    }
-                }
-            } else {
-                for y in cy0..cy1 {
-                    let row = y * target.w;
-                    let mut x = cx0;
-                    while x < cx1 {
-                        let shown = |x: usize| target.visible(row + x) && !(opaque && target.depth[row + x] > 0.0);
-                        let from = x;
-                        let show = shown(x);
-                        while x < cx1 && shown(x) == show {
-                            x += 1;
-                        }
-                        if show {
-                            shade(from, y, &mut target.px[row + from..row + x]);
-                        }
-                    }
-                }
-            }
+            shade_ground(target, field, grid, light, tilt, opaque);
         }
         if !opaque {
-            perspective::draw(
-                perspective::Output::Frame(target, index.take()),
-                layer,
-                ctx,
-                tiles,
-                &buildings,
-                &light,
-                opacity,
-                seen,
-                tilt,
-            );
+            surfaces(target);
         }
-        return;
     }
 
-    let cw = cx1 - cx0;
-    let ch = cy1 - cy0;
-    let ao_pad = (ao_radius_px.ceil() as usize).min(MAX_PAD_PX);
-    let maybe_shadows = light.shadow_intensity > 0.0 && light.tan_polar > 1e-4;
-    let cull_pad = if maybe_shadows { MAX_PAD_PX } else { ao_pad.max(1) };
-    let cull_min_x = cx0 as f64 - cull_pad as f64;
-    let cull_max_x = cx1 as f64 + cull_pad as f64;
-    let cull_min_y = cy0 as f64 - cull_pad as f64;
-    let cull_max_y = cy1 as f64 + cull_pad as f64;
+    fn draw_tile(&self, target: &mut Target, index: Option<&mut crate::FeatureIndex>) {
+        let &Self { light, opacity, m_per_px, ao_radius_px, .. } = self;
+        let [_, y0, _, y1] = target.clip;
+        let ao_pad = (ao_radius_px.ceil() as usize).min(MAX_PAD_PX);
+        let roofs = self.tile_roofs(target.clip, ao_pad, index);
+        let TileRoofs { shapes, patterns, .. } = &roofs;
+        if shapes.is_empty() {
+            return;
+        }
 
-    // Each visible shape in a patterned layer has an image. Missing images
-    // were filtered out by Buildings before any roof got an owner ID.
-    let mut patterns = Vec::new();
-    let mut shapes: Vec<FeatureShape> = Vec::new();
-    let mut max_height_m: f32 = 0.0;
-    let mut any_elevated = false;
-    let mut faces = Vec::new();
-    visit_roofs(
-        layer,
-        ctx,
-        tiles,
-        &buildings,
-        [cull_min_x, cull_min_y, cull_max_x, cull_max_y],
-        m_per_px,
-        index,
-        |mut shape, screen, triangles, texture| {
-            any_elevated |= shape.base > 0.01 && shape.height > shape.base;
-            max_height_m = max_height_m.max(shape.height);
-            let start = faces.len();
-            append_faces(&mut faces, screen, triangles);
-            shape.faces = start..faces.len();
-            if let Some(texture) = texture {
-                patterns.push(texture);
-            }
-            shapes.push(shape);
-        },
-    );
+        let shadows = light.casts_shadows() && roofs.max_height_m > 0.0;
+        let shadow_reach =
+            if shadows { ((f64::from(roofs.max_height_m) / m_per_px) * light.tan_polar).ceil() as usize } else { 0 };
+        // The silhouette may sample one pixel outside the clip. Its 3x3
+        // shadow filter needs one more, including on the side away from the sun.
+        let min_pad = ao_pad.max(if shadows { 2 } else { 0 });
+        let area = TileArea::new(target.clip, ao_pad, min_pad, light.shadow_xy, shadow_reach);
+        let window = area.window;
+        let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
+        let same_paint = shapes.iter().all(|s| s.color == shapes[0].color && s.opacity == shapes[0].opacity);
+        let unlit = patterns.is_empty() && flat && !shadows && ao_radius_px <= 0.0;
+        if unlit && same_paint {
+            return draw_plain_roofs(target, &roofs, &area, light);
+        }
 
-    if shapes.is_empty() {
-        return;
-    }
+        let (strengths, shape_ao, emitter) = self.ground_emitters(shapes, &area);
+        let sweep =
+            shadows.then(|| ShadowSweep::new(area.w, area.h, light.shadow_xy, (m_per_px / light.tan_polar) as f32));
+        let visible = window.width() * (window.y1 - window.y0);
+        let mut buffers = RoofBuffers {
+            heights: vec![-1.0; area.w * area.h],
+            columns: sweep.as_ref().and_then(|s| s.columns(shapes, roofs.any_elevated, opacity.is_none())),
+            emitter,
+            ids: vec![0; visible],
+            coverage: vec![0; visible],
+        };
+        // Without shadows and patterns, the color of a sloped roof only depends on its normal.
+        let colored = !flat && !shadows && patterns.is_empty() && same_paint;
+        let mut normal_buf = if flat || colored { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
+        // Transparent where no roof covers the center of the pixel.
+        let mut color_buf = if colored { vec![[0u8; 4]; visible] } else { Vec::new() };
+        let paints: Vec<RoofPaint> = if same_paint {
+            vec![RoofPaint::new(light, shapes[0].color, shapes[0].opacity)]
+        } else {
+            shapes.iter().map(|s| RoofPaint::new(light, s.color, s.opacity)).collect()
+        };
+        let mut slopes = if colored {
+            Slopes::Colors { buf: &mut color_buf, light, paint: &paints[0], last: ([f32::NAN; 3], [0; 4]) }
+        } else {
+            Slopes::Normals(&mut normal_buf)
+        };
 
-    // Pad the height/AO buffer so buildings just outside the tile/clip cast AO and shadows seamlessly in.
-    // Cap the border before adding it to window coordinates. The radius
-    // itself still controls the falloff, even when it exceeds usize::MAX.
-    let shadows = maybe_shadows && max_height_m > 0.0;
-    let shadow_reach =
-        if shadows { ((f64::from(max_height_m) / m_per_px) * light.tan_polar).ceil() as usize } else { 0 };
-    let sun_x = -light.shadow_xy[0];
-    let sun_y = -light.shadow_xy[1];
-    // The silhouette may sample one pixel outside the clip. Its 3x3
-    // shadow filter needs one more, including on the side away from the sun.
-    let min_pad = ao_pad.max(if shadows { 2 } else { 0 });
-    let pad = |sun: f64| min_pad.max((sun.max(0.) * shadow_reach as f64).ceil() as usize).min(MAX_PAD_PX);
-    let (pad_l, pad_r) = (pad(-sun_x), pad(sun_x));
-    let (pad_t, pad_b) = (pad(-sun_y), pad(sun_y));
-
-    let bw = cw + pad_l + pad_r;
-    let bh = ch + pad_t + pad_b;
-    let origin_x = cx0 as f64 - pad_l as f64;
-    let origin_y = cy0 as f64 - pad_t as f64;
-
-    // Heights outside the view can cast shadows in. AO emitters only matter
-    // within `ao_pad` of `window`, while materials, normals and subpixel masks
-    // only need the one-pixel silhouette border around the clip.
-    let window = RoofWindow {
-        x0: pad_l.saturating_sub(1),
-        y0: pad_t.saturating_sub(1),
-        x1: (pad_l + cw + 1).min(bw),
-        y1: (pad_t + ch + 1).min(bh),
-    };
-    let ao_win = RoofWindow {
-        x0: window.x0.saturating_sub(ao_pad),
-        y0: window.y0.saturating_sub(ao_pad),
-        x1: (window.x1 + ao_pad).min(bw),
-        y1: (window.y1 + ao_pad).min(bh),
-    };
-    let visible = window.width() * (window.y1 - window.y0);
-    let ao_n = ao_win.width() * (ao_win.y1 - ao_win.y0);
-    let n = bw * bh;
-    let flat = shapes.iter().all(|s| s.height <= s.eaves + 1e-4);
-    let same_paint = shapes.iter().all(|s| s.color == shapes[0].color && s.opacity == shapes[0].opacity);
-    let unlit = patterns.is_empty() && flat && !shadows && ao_radius_px <= 0.0;
-    if unlit && same_paint {
-        // It does not matter which roof a pixel shows, only how much of it they cover.
-        // Without shadows and occlusion there is no padding either.
-        let mut coverage = vec![0u16; n];
+        // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
         #[cfg(simd)]
         fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            for face in &faces {
-                face.pixel_rows((origin_x, origin_y, bw, bh), |y, sub| {
-                    mark_pixel_row_simd(simd, sub, &mut coverage[y * bw..(y + 1) * bw]);
-                });
-            }
+            rasterize_roofs(simd, &roofs, &area, m_per_px, &shape_ao, &mut buffers, &mut slopes);
         });
         #[cfg(not(simd))]
-        for face in &faces {
-            face.pixel_rows((origin_x, origin_y, bw, bh), |y, sub| {
-                mark_pixel_row_scalar(sub, &mut coverage[y * bw..(y + 1) * bw]);
-            });
+        rasterize_roofs(&roofs, &area, m_per_px, &shape_ao, &mut buffers, &mut slopes);
+
+        // 2. Release the roof geometry before computing ground ambient occlusion.
+        // Solve AO directly into `window` (relative to `ao_window`) before allocating shadow buffers.
+        let TileRoofs { shapes, faces, patterns, .. } = roofs;
+        drop((shapes, faces, shape_ao));
+        let RoofBuffers { heights, columns, emitter, ids, coverage } = buffers;
+        let ao_buf = if strengths.peak > 0.0 {
+            let around = area.ao_window;
+            let local = RoofWindow {
+                x0: window.x0 - around.x0,
+                y0: window.y0 - around.y0,
+                x1: window.x1 - around.x0,
+                y1: window.y1 - around.y0,
+            };
+            compute_ground_ao_emitter(emitter, around.width(), around.y1 - around.y0, ao_radius_px, local, strengths)
+        } else {
+            drop(emitter);
+            Vec::new()
+        };
+
+        // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.
+        let shadow_buf = if let Some(sweep) = sweep {
+            let raw = sweep.shadows(&heights, columns.as_ref());
+            drop(columns);
+            // A partially covered pixel can sample a direct neighbor. The
+            // smoothing kernel can still read the original shadow beyond it.
+            smooth_shadows_depth_aware(raw, &heights, area.w, area.h, [window.x0, window.y0, window.x1, window.y1])
+        } else {
+            Vec::new()
+        };
+        // Stage 4 only checks whether a pixel center hit a roof (`coverage & 0x10 != 0`).
+        drop(heights);
+
+        // 4. Composite ground shadows/AO and shaded roofs once onto target.px inside `target.clip`.
+        if unlit {
+            for (y, (masks, ids)) in (y0..y1).zip(coverage.chunks_exact(area.w).zip(ids.chunks_exact(area.w))) {
+                blend_roofs(target, y, masks, (!same_paint).then_some(ids), &paints);
+            }
+            return;
         }
-        let paint = [RoofPaint::new(&light, shapes[0].color, shapes[0].opacity)];
-        for (y, masks) in (cy0..cy1).zip(coverage.chunks_exact(bw)) {
-            blend_roofs(target, y, masks, None, &paint);
+        #[cfg(simd)]
+        if patterns.is_empty() {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => composite_rows(
+                simd,
+                target,
+                light,
+                &paints,
+                same_paint,
+                &coverage,
+                &ids,
+                &normal_buf,
+                &color_buf,
+                &shadow_buf,
+                &ao_buf,
+                area.w,
+                area.pad_l,
+                area.pad_t,
+                window,
+                flat,
+            ));
+            return;
         }
-        return;
+        composite_rows_scalar(
+            target,
+            light,
+            &paints,
+            same_paint,
+            &coverage,
+            &ids,
+            &normal_buf,
+            &color_buf,
+            &shadow_buf,
+            &ao_buf,
+            area.w,
+            area.pad_l,
+            area.pad_t,
+            window,
+            flat,
+            &patterns,
+        );
     }
 
-    // Precompute per-shape AO strengths so we can pack `ao_emitter` into a 1-byte sorted palette
-    // (4x smaller memory & cache footprint) whenever <= 255 distinct positive strengths occur.
-    let mut strengths = AoStrengths::default();
-    let mut shape_ao: Vec<f32> = Vec::new();
-    let mut palette: Vec<f32> = Vec::new();
-    if ao_radius_px > 0.0 && ao_radius_m > 0.0 {
-        let r = ao_radius_m as f32;
-        shape_ao.reserve(shapes.len());
-        for shape in &shapes {
-            let in_bounds = shape.bbox[2] > origin_x
-                && shape.bbox[0] < origin_x + bw as f64
-                && shape.bbox[3] > origin_y
-                && shape.bbox[1] < origin_y + bh as f64;
-            let s = if in_bounds {
+    fn tile_roofs(&self, clip: [usize; 4], ao_pad: usize, index: Option<&mut crate::FeatureIndex>) -> TileRoofs<'_> {
+        let pad = if self.light.casts_shadows() { MAX_PAD_PX } else { ao_pad.max(1) } as f64;
+        let [x0, y0, x1, y1] = clip.map(|v| v as f64);
+        let mut roofs = TileRoofs::default();
+        visit_roofs(
+            self.layer,
+            self.ctx,
+            self.tiles,
+            self.buildings,
+            [x0 - pad, y0 - pad, x1 + pad, y1 + pad],
+            self.m_per_px,
+            index,
+            |mut shape, screen, triangles, texture| {
+                roofs.any_elevated |= shape.base > 0.01 && shape.height > shape.base;
+                roofs.max_height_m = roofs.max_height_m.max(shape.height);
+                let start = roofs.faces.len();
+                append_faces(&mut roofs.faces, screen, triangles);
+                shape.faces = start..roofs.faces.len();
+                roofs.patterns.extend(texture);
+                roofs.shapes.push(shape);
+            },
+        );
+        roofs
+    }
+
+    /// How strongly the shapes darken the ground around them, all together and each, and the buffer for that.
+    /// It packs the strengths into a 1-byte sorted palette (4x smaller memory & cache footprint)
+    /// whenever <= 255 distinct positive strengths occur.
+    fn ground_emitters(&self, shapes: &[FeatureShape], area: &TileArea) -> (AoStrengths, Vec<f32>, AoEmitter) {
+        let mut strengths = AoStrengths::default();
+        if self.ao_radius_px <= 0.0 {
+            return (strengths, Vec::new(), AoEmitter::Empty);
+        }
+        let mut shape_ao = Vec::with_capacity(shapes.len());
+        let mut palette: Vec<f32> = Vec::new();
+        let r = self.ao.radius_m as f32;
+        for shape in shapes {
+            let s = if area.meets(shape.bbox) {
                 let lifted = 1.0 - (shape.base / r).clamp(0.0, 1.0);
                 let wall_ratio = ((shape.height - shape.base) / r).clamp(0.0, 1.0);
-                ao_intensity * shape.opacity * lifted * lifted.sqrt() * wall_ratio
+                self.ao.intensity * shape.opacity * lifted * lifted.sqrt() * wall_ratio
             } else {
                 0.0
             };
@@ -721,184 +744,222 @@ pub fn draw_fill_extrusion(
                 }
             }
         }
-        if palette.len() <= 255 {
+        let (w, h) = (area.ao_window.width(), area.ao_window.y1 - area.ao_window.y0);
+        let emitter = if strengths.peak <= 0.0 {
+            AoEmitter::Empty
+        } else if palette.len() <= 255 {
             palette.sort_by(f32::total_cmp);
+            let weak_rows = if strengths.mixed { vec![(usize::MAX, 0); h] } else { Vec::new() };
+            AoEmitter::Indexed { buf: vec![0; w * h], palette, weak_rows }
+        } else {
+            AoEmitter::F32(vec![0.0; w * h])
+        };
+        (strengths, shape_ao, emitter)
+    }
+}
+
+/// Darken the ground in perspective by shadows and ambient occlusion. Opaque buildings are already there.
+fn shade_ground(
+    target: &mut Target,
+    field: &field::Field,
+    grid: &field::Grid,
+    light: &LightParams,
+    tilt: Option<&perspective::Tilt>,
+    opaque: bool,
+) {
+    let [x0, y0, x1, y1] = target.clip;
+    let shades = field::Shades::new(light);
+    let step = field::Field::row_step(grid);
+    let shade = |x: usize, y: usize, px: &mut [[u8; 4]]| {
+        let Some(tilt) = tilt else { return field.shade_row(grid, step, &shades, x, y, px) };
+        if !tilt.keeps_rows() {
+            for (i, px) in px.iter_mut().enumerate() {
+                let p = [(x + i) as f64 + 0.5, y as f64 + 0.5];
+                if tilt.sees_ground(p) {
+                    field.shade_line(grid, tilt.ground(p).0, [0; 2], &shades, std::slice::from_mut(px));
+                }
+            }
+            return;
+        }
+        // A row of the output is one of the ground, farther away.
+        let (from, scale) = tilt.ground([x as f64 + 0.5, y as f64 + 0.5]);
+        let step = [grid.x[0], grid.y[0]].map(|v| (v * scale * 65536.).round() as i64);
+        field.shade_line(grid, from, step, &shades, px);
+    };
+    if !target.cull && opaque {
+        for y in y0..y1 {
+            let row = y * target.w;
+            let depths = &target.depth[row + x0..row + x1];
+            let mut i = 0;
+            while i < depths.len() {
+                while i < depths.len() && depths[i] > 0.0 {
+                    i += 1;
+                }
+                let from = i;
+                while i < depths.len() && depths[i] <= 0.0 {
+                    i += 1;
+                }
+                if from < i {
+                    shade(x0 + from, y, &mut target.px[row + x0 + from..row + x0 + i]);
+                }
+            }
+        }
+        return;
+    }
+    for y in y0..y1 {
+        let row = y * target.w;
+        let mut x = x0;
+        while x < x1 {
+            let shown = |x: usize| target.visible(row + x) && !(opaque && target.depth[row + x] > 0.0);
+            let from = x;
+            let show = shown(x);
+            while x < x1 && shown(x) == show {
+                x += 1;
+            }
+            if show {
+                shade(from, y, &mut target.px[row + from..row + x]);
+            }
         }
     }
+}
 
-    let mut height_buf = vec![-1.0f32; n];
-    let sweep = shadows.then(|| ShadowSweep::new(bw, bh, light.shadow_xy, (m_per_px / light.tan_polar) as f32));
-    let mut columns = sweep.as_ref().and_then(|s| s.columns(&shapes, any_elevated, opacity.is_none()));
-    let mut ao_emitter = if strengths.peak <= 0.0 {
-        AoEmitter::Empty
-    } else if palette.len() <= 255 {
-        let ao_h = ao_win.y1 - ao_win.y0;
-        AoEmitter::Indexed {
-            buf: vec![0u8; ao_n],
-            palette,
-            weak_rows: if strengths.mixed { vec![(usize::MAX, 0); ao_h] } else { Vec::new() },
-        }
-    } else {
-        AoEmitter::F32(vec![0.0f32; ao_n])
-    };
-    // Without shadows and patterns, the color of a sloped roof only depends on its normal.
-    let colored = !flat && !shadows && patterns.is_empty() && same_paint;
-    let mut normal_buf = if flat || colored { Vec::new() } else { vec![[0.0f32, 0.0, 1.0]; visible] };
-    // Transparent where no roof covers the center of the pixel.
-    let mut color_buf = if colored { vec![[0u8; 4]; visible] } else { Vec::new() };
-    let mut roof_ids = vec![0u32; visible];
-    let mut coverage = vec![0u16; visible];
-    let paints: Vec<RoofPaint> = if same_paint {
-        vec![RoofPaint::new(&light, shapes[0].color, shapes[0].opacity)]
-    } else {
-        shapes.iter().map(|s| RoofPaint::new(&light, s.color, s.opacity)).collect()
-    };
+/// The roofs on a tile, and those around it that can darken it.
+#[derive(Default)]
+struct TileRoofs<'a> {
+    shapes: Vec<FeatureShape>,
+    faces: Vec<RoofFace>,
+    /// Each visible shape in a patterned layer has an image. Missing images
+    /// were filtered out by Buildings before any roof got an owner ID.
+    patterns: Vec<Pattern<'a>>,
+    max_height_m: f32,
+    any_elevated: bool,
+}
 
-    let mut slopes = if colored {
-        Slopes::Colors { buf: &mut color_buf, light: &light, paint: &paints[0], last: ([f32::NAN; 3], [0; 4]) }
-    } else {
-        Slopes::Normals(&mut normal_buf)
-    };
+/// The height/AO buffer of a tile. It is padded so buildings just outside the tile/clip cast AO and shadows
+/// seamlessly in.
+struct TileArea {
+    origin: (f64, f64),
+    w: usize,
+    h: usize,
+    pad_l: usize,
+    pad_t: usize,
+    /// Heights outside the view can cast shadows in, while materials, normals and subpixel masks
+    /// only need the one-pixel silhouette border around the clip.
+    window: RoofWindow,
+    /// AO emitters only matter within the radius of `window`.
+    ao_window: RoofWindow,
+}
 
-    // 1. Rasterize roofs into the 2.5D height buffer (higher elevation wins; ties follow style order).
+impl TileArea {
+    fn new(
+        [x0, y0, x1, y1]: [usize; 4],
+        ao_pad: usize,
+        min_pad: usize,
+        shadow_xy: [f64; 2],
+        shadow_reach: usize,
+    ) -> Self {
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        let [sun_x, sun_y] = shadow_xy.map(|v| -v);
+        // Cap the border before adding it to window coordinates. The radius
+        // itself still controls the falloff, even when it exceeds usize::MAX.
+        let pad = |sun: f64| min_pad.max((sun.max(0.) * shadow_reach as f64).ceil() as usize).min(MAX_PAD_PX);
+        let (pad_l, pad_r) = (pad(-sun_x), pad(sun_x));
+        let (pad_t, pad_b) = (pad(-sun_y), pad(sun_y));
+        let (w, h) = (cw + pad_l + pad_r, ch + pad_t + pad_b);
+        let window = RoofWindow {
+            x0: pad_l.saturating_sub(1),
+            y0: pad_t.saturating_sub(1),
+            x1: (pad_l + cw + 1).min(w),
+            y1: (pad_t + ch + 1).min(h),
+        };
+        let ao_window = RoofWindow {
+            x0: window.x0.saturating_sub(ao_pad),
+            y0: window.y0.saturating_sub(ao_pad),
+            x1: (window.x1 + ao_pad).min(w),
+            y1: (window.y1 + ao_pad).min(h),
+        };
+        Self { origin: (x0 as f64 - pad_l as f64, y0 as f64 - pad_t as f64), w, h, pad_l, pad_t, window, ao_window }
+    }
+
+    /// The origin and the size.
+    fn bounds(&self) -> (f64, f64, usize, usize) {
+        (self.origin.0, self.origin.1, self.w, self.h)
+    }
+
+    fn meets(&self, bbox: [f64; 4]) -> bool {
+        let (x, y) = self.origin;
+        bbox[2] > x && bbox[0] < x + self.w as f64 && bbox[3] > y && bbox[1] < y + self.h as f64
+    }
+}
+
+/// Flat roofs of one color, without shadows and occlusion. There is no padding either.
+/// It does not matter which roof a pixel shows, only how much of it they cover.
+fn draw_plain_roofs(target: &mut Target, roofs: &TileRoofs, area: &TileArea, light: &LightParams) {
+    let w = area.w;
+    let mut coverage = vec![0u16; w * area.h];
     #[cfg(simd)]
     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-        for (id, shape) in shapes.iter().enumerate() {
-            if shape.bbox[2] <= origin_x
-                || shape.bbox[0] >= origin_x + bw as f64
-                || shape.bbox[3] <= origin_y
-                || shape.bbox[1] >= origin_y + bh as f64
-            {
-                continue;
-            }
-            let ao_strength = shape_ao.get(id).copied().unwrap_or(0.0);
-            let ao_code = ao_emitter.code_for(ao_strength, shape.bbox, (origin_x, origin_y), ao_win);
-            rasterize_roof(
-                simd,
-                &shapes,
-                &faces[shape.faces.clone()],
-                window,
-                ao_win,
-                ao_strength,
-                ao_code,
-                m_per_px,
-                (origin_x, origin_y, bw, bh),
-                &mut height_buf,
-                columns.as_mut(),
-                &mut ao_emitter,
-                &mut slopes,
-                &mut roof_ids,
-                &mut coverage,
-                id as u32,
-            );
+        for face in &roofs.faces {
+            face.pixel_rows(area.bounds(), |y, sub| {
+                mark_pixel_row_simd(simd, sub, &mut coverage[y * w..(y + 1) * w]);
+            });
         }
     });
     #[cfg(not(simd))]
-    for (id, shape) in shapes.iter().enumerate() {
-        if shape.bbox[2] <= origin_x
-            || shape.bbox[0] >= origin_x + bw as f64
-            || shape.bbox[3] <= origin_y
-            || shape.bbox[1] >= origin_y + bh as f64
-        {
-            continue;
-        }
+    for face in &roofs.faces {
+        face.pixel_rows(area.bounds(), |y, sub| {
+            mark_pixel_row_scalar(sub, &mut coverage[y * w..(y + 1) * w]);
+        });
+    }
+    let paint = [RoofPaint::new(light, roofs.shapes[0].color, roofs.shapes[0].opacity)];
+    for (y, masks) in (target.clip[1]..target.clip[3]).zip(coverage.chunks_exact(w)) {
+        blend_roofs(target, y, masks, None, &paint);
+    }
+}
+
+/// What the roofs of a tile leave in each pixel, besides their `Slopes`.
+struct RoofBuffers {
+    /// In metres, and below zero on the ground.
+    heights: Vec<f32>,
+    columns: Option<ShadowColumns>,
+    /// Over the `ao_window`.
+    emitter: AoEmitter,
+    /// Over the `window`, as is the coverage.
+    ids: Vec<u32>,
+    coverage: Vec<u16>,
+}
+
+#[cfg_attr(simd, inline(always))]
+fn rasterize_roofs<#[cfg(simd)] S: fearless_simd::Simd>(
+    #[cfg(simd)] simd: S,
+    roofs: &TileRoofs,
+    area: &TileArea,
+    m_per_px: f64,
+    shape_ao: &[f32],
+    buffers: &mut RoofBuffers,
+    slopes: &mut Slopes,
+) {
+    for (id, shape) in roofs.shapes.iter().enumerate().filter(|(_, shape)| area.meets(shape.bbox)) {
         let ao_strength = shape_ao.get(id).copied().unwrap_or(0.0);
-        let ao_code = ao_emitter.code_for(ao_strength, shape.bbox, (origin_x, origin_y), ao_win);
+        let ao_code = buffers.emitter.code_for(ao_strength, shape.bbox, area.origin, area.ao_window);
         rasterize_roof(
-            &shapes,
-            &faces[shape.faces.clone()],
-            window,
-            ao_win,
+            #[cfg(simd)]
+            simd,
+            &roofs.shapes,
+            &roofs.faces[shape.faces.clone()],
+            area.window,
+            area.ao_window,
             ao_strength,
             ao_code,
             m_per_px,
-            (origin_x, origin_y, bw, bh),
-            &mut height_buf,
-            columns.as_mut(),
-            &mut ao_emitter,
-            &mut slopes,
-            &mut roof_ids,
-            &mut coverage,
+            area.bounds(),
+            &mut buffers.heights,
+            buffers.columns.as_mut(),
+            &mut buffers.emitter,
+            slopes,
+            &mut buffers.ids,
+            &mut buffers.coverage,
             id as u32,
         );
     }
-
-    // 2. Release the roof geometry before computing ground ambient occlusion.
-    // Solve AO directly into `window` (relative to `ao_win`) before allocating shadow buffers.
-    drop(shapes);
-    drop(faces);
-    drop(shape_ao);
-    let ao_buf = if strengths.peak > 0.0 {
-        let local = RoofWindow {
-            x0: window.x0 - ao_win.x0,
-            y0: window.y0 - ao_win.y0,
-            x1: window.x1 - ao_win.x0,
-            y1: window.y1 - ao_win.y0,
-        };
-        compute_ground_ao_emitter(ao_emitter, ao_win.width(), ao_win.y1 - ao_win.y0, ao_radius_px, local, strengths)
-    } else {
-        drop(ao_emitter);
-        Vec::new()
-    };
-
-    // 3. Grounded geometry needs only a running horizon. Elevated geometry can leave gaps.
-    let shadow_buf = if let Some(sweep) = sweep {
-        let raw = sweep.shadows(&height_buf, columns.as_ref());
-        drop(columns);
-        // A partially covered pixel can sample a direct neighbor. The
-        // smoothing kernel can still read the original shadow beyond it.
-        smooth_shadows_depth_aware(raw, &height_buf, bw, bh, [window.x0, window.y0, window.x1, window.y1])
-    } else {
-        Vec::new()
-    };
-    // Stage 4 only checks whether a pixel center hit a roof (`coverage & 0x10 != 0`).
-    drop(height_buf);
-
-    // 4. Composite ground shadows/AO and shaded roofs once onto target.px inside `target.clip`.
-    if unlit {
-        for (y, (masks, ids)) in (cy0..cy1).zip(coverage.chunks_exact(bw).zip(roof_ids.chunks_exact(bw))) {
-            blend_roofs(target, y, masks, (!same_paint).then_some(ids), &paints);
-        }
-        return;
-    }
-    #[cfg(simd)]
-    if patterns.is_empty() {
-        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => composite_rows(
-            simd,
-            target,
-            &light,
-            &paints,
-            same_paint,
-            &coverage,
-            &roof_ids,
-            &normal_buf,
-            &color_buf,
-            &shadow_buf,
-            &ao_buf,
-            bw,
-            pad_l,
-            pad_t,
-            window,
-            flat,
-        ));
-        return;
-    }
-    composite_rows_scalar(
-        target,
-        &light,
-        &paints,
-        same_paint,
-        &coverage,
-        &roof_ids,
-        &normal_buf,
-        &color_buf,
-        &shadow_buf,
-        &ao_buf,
-        bw,
-        pad_l,
-        pad_t,
-        window,
-        flat,
-        &patterns,
-    );
 }
