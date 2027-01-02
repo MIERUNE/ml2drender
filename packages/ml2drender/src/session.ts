@@ -85,7 +85,7 @@ export interface DisplayFrame {
   /** Draw order within the session, including previews of the same revision. */
   readonly sequence: number;
   /** Requested camera with defaults filled in. Dimensions here are in CSS pixels. */
-  readonly view: Required<ReadonlyView>;
+  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
   /** Physical width in pixels. */
   readonly width: number;
   /** Physical height in pixels. */
@@ -117,7 +117,7 @@ export interface PresentedMap {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. Queries include the renderer's camera constraints. */
-  readonly view: Required<ReadonlyView>;
+  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
   /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
   readonly attributions: readonly Attribution[];
   /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
