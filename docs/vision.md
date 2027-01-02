@@ -35,7 +35,9 @@ The [MapLibre GL JS render tests](../README.md#conformance) provide a reference 
 
 In principle, the CPU renderer does not give up on MapLibre Style Spec visual features. Tilted cameras, buildings, terrain, sky and lighting should remain renderable without a GPU so that headless servers, tests and projected exports can render the same styles as interactive GPU maps. Whether a feature ships in the standard Wasm build is decided by binary size and its cost on flat 2D maps, not by drawing a permanent boundary between 2D and 3D (see [ADR 0009](decisions/0009-pitched-views.md#alternatives-and-consequences)).
 
-For example, a GPU can keep a road mesh between frames and evaluate a color expression in a shader. It should compute the same color, widen the road in the same direction and draw it above the same features as the CPU. Both backends should use the same label placement and agree on which feature a click selects. Small differences at antialiased edges are acceptable.
+What limits the scope is what sets ml2drender apart: a pure Rust core that leaves I/O to the host, drawing without a GPU, a Wasm module small enough for serverless workers, and drawing vectors directly in a projected CRS. A feature that keeps these intact is welcome even when MapLibre GL JS or a native GPU renderer already has it.
+
+For example, a GPU can keep a road mesh between frames and evaluate a color expression in a shader. It should compute the same color, widen the road in the same direction and draw it above the same features as the CPU. Both backends should use the same label placement and agree on which feature a click selects. Small differences at antialiased edges are acceptable. The backends share the rules and [not a common drawing format](decisions/0008-source-access.md#proposed-decision).
 
 For a fixed extent and CSS viewport, increasing pixel density should sharpen the map without moving labels. Changing the page shape or map extent can change which labels fit.
 
@@ -45,7 +47,7 @@ For a fixed extent and CSS viewport, increasing pixel density should sharpen the
 - **A long-lived worker.** Reuse resources across compatible requests while bounding the memory held by overlapping draws. Measure [waiting for resources](measurements/glyph-waterfall.md) as well as CPU time.
 - **An interactive map.** Keep [edits](issues/spatial-invalidation.md) proportional to the affected features and screen area. Measure input latency and check that [picking stays in sync](measurements/map-session/README.md).
 
-The [draft on source access](decisions/0008-source-access.md) examines how to keep these costs independent. Buildings, terrain and tilted views should help users read the map without adding work to ordinary 2D rendering.
+The [draft on source access](decisions/0008-source-access.md) examines how to keep these costs independent. Buildings, terrain and tilted views should help users read the map without adding noticeable work to ordinary 2D rendering. [AGENTS.md](../AGENTS.md) sets the limits and says when a small slowdown is worth a simpler design.
 
 ## Where the application takes over
 
