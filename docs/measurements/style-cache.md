@@ -1,7 +1,7 @@
 ---
 type: Measurement
 title: Memory budgets for compiled Wasm styles
-status: draft
+status: stable
 ---
 
 # Memory budgets for compiled Wasm styles
