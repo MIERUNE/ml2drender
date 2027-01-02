@@ -129,6 +129,21 @@ impl Row {
             }
             _ => return Err(Error::Unsupported(format!("untiled features: {kind}"))),
         };
+        let properties = match ex::Value::from_json(&f["properties"]) {
+            ex::Value::Object(o) => ex::Properties::Object(o),
+            _ => ex::Properties::default(),
+        };
+        Self::from_parts(feature_id(&f["id"])?, properties, ty, paths, polygons, kind.starts_with("Multi"))
+    }
+
+    fn from_parts(
+        id: FeatureId,
+        properties: ex::Properties,
+        ty: GeomType,
+        paths: Vec<Vec<P>>,
+        polygons: Vec<usize>,
+        multi: bool,
+    ) -> Result<Self, Error> {
         if paths.is_empty()
             || paths.iter().any(|p| match ty {
                 GeomType::Point => p.is_empty(),
@@ -136,13 +151,9 @@ impl Row {
                 _ => p.len() < 2,
             })
         {
-            return Err(invalid("expected points, a line or a closed polygon ring"));
+            return Err(Error::Style("untiled features: expected points, a line or a closed polygon ring".into()));
         }
-        let properties = match ex::Value::from_json(&f["properties"]) {
-            ex::Value::Object(o) => ex::Properties::Object(o),
-            _ => ex::Properties::default(),
-        };
-        let id = Some(feature_id(&f["id"])?);
+        let id = Some(id);
         let mut feature = ex::Feature::new(properties);
         feature.id = id.as_ref().map(FeatureId::to_value);
         feature.geometry_type = Some(match ty {
@@ -152,7 +163,7 @@ impl Row {
         });
         let bounds = paths.iter().flatten().fold(NOWHERE, |b, p| union(b, [p[0], p[1], p[0], p[1]]));
         let feature = BucketFeature { spatial: None, feature, id, ty, sort_key: 0., index: 0 };
-        Ok(Self { feature, paths, polygons, multi: kind.starts_with("Multi"), bounds })
+        Ok(Self { feature, paths, polygons, multi, bounds })
     }
 }
 

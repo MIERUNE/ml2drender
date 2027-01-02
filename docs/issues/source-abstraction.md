@@ -144,9 +144,11 @@ A [CPU prototype](../measurements/raster-windows.md) drew windows of a raster st
 
 Before proposing an API, draw windows on WebGPU and in tilted views, pass elevation through the same contract, and mix overview levels while a view loads.
 
-Columnar input and drawing between MVT layers in a full style remain to be tested. Compare the GeoJSON path separately with its own tiled reference.
+### Columnar input
 
-Then feed the same ordered batch to Wasm and to a native host. Try contiguous coordinates with offsets for parts and features, stable IDs, and attribute columns that distinguish missing values from nulls. Validate lengths and offsets once per batch. Compare an edit of one feature, keyed by ID and base revision, with replacing the whole batch. A patch against the wrong revision should trigger resynchronization. Connections, byte ranges, cancellation and scheduling stay in the host.
+The [column page experiment](../measurements/columnar-batches.md) feeds ordered pages of projected lines and polygons to Wasm and Rust. It validates offsets at import, preserves IDs and distinguishes absent properties from nulls. One edit still uses the usual ID and base revision. The host must resynchronize after a stale revision. Connections, byte ranges, cancellation and scheduling stay in the host.
+
+The next measurement is the cost of keeping coordinates and attributes in columns after import, including the effect on edits and retained frames. Drawing between MVT layers in a full style also remains to be tested. Compare the GeoJSON path separately with its own tiled reference.
 
 ## Acceptance criteria
 

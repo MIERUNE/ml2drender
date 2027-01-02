@@ -12,6 +12,7 @@ name = "ml2drender_wasm"
 crate-type = ["cdylib"]
 
 [features]
+batch-columns = ["ml2d-render/batch-columns"]
 cpu = ["ml2d-render/cpu"]
 cpu-extrusion = ["cpu", "ml2d-render/cpu-extrusion"]
 gpu-prototype = ["ml2d-render/gpu-prototype"]

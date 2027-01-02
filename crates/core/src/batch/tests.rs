@@ -1,3 +1,5 @@
+mod columns;
+
 use crate::{Error, FeatureIndex, Renderer, View, reproject::ProjectedView};
 use serde_json::{Value as J, json};
 
