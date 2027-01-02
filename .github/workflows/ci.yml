@@ -93,7 +93,7 @@ jobs:
       - run: test -d fixtures/render || sh scripts/fetch-fixtures.sh
       - run: pnpm install --frozen-lockfile --ignore-scripts --filter ml2drender-workspace
       - run: node scripts/prepare-mlt.mjs
-      - run: cargo build --locked -p ml2drender-cli --profile wasm --target wasm32-wasip1
+      - run: cargo build --locked -p ml2d-cli --profile wasm --target wasm32-wasip1
       - id: render
         run: node scripts/render-wasm.ts
       - if: ${{ !cancelled() && steps.render.conclusion != 'skipped' }}
@@ -107,7 +107,7 @@ jobs:
       # Few changes break only the other code, so main alone pays for this.
       - name: Build without SIMD
         if: github.event_name == 'push'
-        run: RUSTFLAGS="" cargo build --locked -p ml2drender-cli --features scalar --profile wasm --target wasm32-wasip1
+        run: RUSTFLAGS="" cargo build --locked -p ml2d-cli --features scalar --profile wasm --target wasm32-wasip1
       - id: scalar
         name: Render without SIMD
         if: github.event_name == 'push'

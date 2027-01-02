@@ -449,6 +449,32 @@ pub(super) fn cut_segment(a: P, b: P, cell: f64, out: &mut Vec<P>) {
     out.truncate(kept);
 }
 
+/// Like `cut_segment`, for a segment that gets a width. Next to a corner, a piece shorter than the inside of the
+/// join overlaps the next one, which shows in a translucent line. So no cut is so close to an end, and a piece
+/// can be that much longer than a cell: `moved` in map-shaders.ts allows for it.
+#[cfg(feature = "gpu-prototype")]
+pub(super) fn cut_line(a: P, b: P, grid: Grid, out: &mut Vec<P>) {
+    let start = out.len();
+    let cell = grid.cell();
+    cut_segment(a, b, cell, out);
+    let near = (cell / 8.).min(MAX_JOIN);
+    let mut kept = start;
+    for i in start..out.len() {
+        let p = out[i];
+        // Nothing shows beyond the sides of a tile that is the whole world.
+        let side = grid.whole && (p[0] == 0. || p[0] == EXTENT);
+        if side || [a, b].iter().all(|end| (p[0] - end[0]).hypot(p[1] - end[1]) > near) {
+            out[kept] = p;
+            kept += 1;
+        }
+    }
+    out.truncate(kept);
+}
+
+/// 16 CSS pixels at the zoom of the tile.
+#[cfg(feature = "gpu-prototype")]
+const MAX_JOIN: f64 = EXTENT / 32.;
+
 /// The part of a convex polygon on one side of a line of the grid.
 fn clip(input: &[P], axis: usize, at: f64, above: bool, out: &mut Vec<P>) {
     out.clear();
@@ -564,6 +590,26 @@ mod tests {
         assert_eq!([0, 2, 4, 6, 8, 10, 12, 16].map(cells), [64, 32, 16, 8, 4, 2, 1, 1]);
         // An old tile below a much larger scale needs more.
         assert_eq!(Grid::of(&RenderTile { overscaled_z: 8, ..tile(2, 1, 1) }).cells, 128);
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    #[test]
+    fn lines_are_not_cut_next_to_their_corners() {
+        let cut = |a, b, grid| {
+            let mut out = Vec::new();
+            cut_line(a, b, grid, &mut out);
+            out
+        };
+        let grid = Grid { cells: 2, ..Grid::default() };
+        assert_eq!(
+            cut([100., 50.], [8200., 50.], grid),
+            [[4096., 50.]],
+            "the edge of the tile is 8 units from the end"
+        );
+        assert_eq!(cut([100., 50.], [8700., 50.], grid), [[4096., 50.], [8192., 50.]]);
+        assert_eq!(cut([4090., 50.], [4100., 50.], grid), [[0.; 2]; 0]);
+        let whole = Grid { cells: 64, whole: true, ..Grid::default() };
+        assert_eq!(cut([8150., 50.], [8200., 50.], whole), [[8192., 50.]], "the world ends there");
     }
 
     #[test]

@@ -400,8 +400,29 @@ const fn paths<const N: usize>(tree: &[[i8; 2]]) -> [u16; N] {
     paths
 }
 
+// The chunks are allocation units only. VP8 still sees one continuous
+// partition, including carries across chunk boundaries.
+#[derive(Default)]
+pub(super) struct Partition {
+    chunks: Vec<Vec<u8>>,
+    tail: Vec<u8>,
+}
+
+impl Partition {
+    pub fn len(&self) -> usize {
+        self.chunks.iter().map(Vec::len).sum::<usize>() + self.tail.len()
+    }
+
+    pub fn append_to(&self, out: &mut Vec<u8>) {
+        for chunk in &self.chunks {
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(&self.tail);
+    }
+}
+
 pub(super) struct Writer {
-    data: Vec<u8>,
+    data: Partition,
     range: u32,
     low: u64,
     bits: u32,
@@ -413,7 +434,7 @@ const BATCH_BYTES: usize = 6;
 
 impl Writer {
     pub fn new() -> Self {
-        Self { data: Vec::new(), range: 255, low: 0, bits: 0 }
+        Self { data: Partition::default(), range: 255, low: 0, bits: 0 }
     }
 
     #[inline(always)]
@@ -498,21 +519,32 @@ impl Writer {
         let chunk = low >> shift;
         low &= (1 << shift) - 1;
         if chunk >> (bytes * 8) != 0 {
-            for v in self.data.iter_mut().rev() {
+            for v in self.data.tail.iter_mut().rev().chain(self.data.chunks.iter_mut().flatten().rev()) {
                 *v = v.wrapping_add(1);
                 if *v != 0 {
                     break;
                 }
             }
         }
-        self.data.extend_from_slice(&chunk.to_be_bytes()[8 - bytes..]);
+        self.data.tail.extend_from_slice(&chunk.to_be_bytes()[8 - bytes..]);
         (low, bits)
     }
 
     #[inline]
-    pub fn reserve(&mut self, additional: usize) -> Result<(), Error> {
-        if self.data.capacity() - self.data.len() < additional {
-            self.data.try_reserve(additional).map_err(|_| Error::TooLarge)?;
+    pub fn reserve(&mut self, additional: usize, chunked: bool) -> Result<(), Error> {
+        let tail = &mut self.data.tail;
+        if tail.capacity() - tail.len() < additional {
+            // Row input releases coefficient chunks as the partition grows.
+            // Small allocations can reuse those holes without moving earlier bytes.
+            if chunked {
+                if !tail.is_empty() {
+                    self.data.chunks.try_reserve(1).map_err(|_| Error::TooLarge)?;
+                    self.data.chunks.push(std::mem::take(tail));
+                }
+                tail.try_reserve_exact(additional.max(32 * 1024)).map_err(|_| Error::TooLarge)?;
+            } else {
+                tail.try_reserve(additional).map_err(|_| Error::TooLarge)?;
+            }
         }
         Ok(())
     }
@@ -527,22 +559,9 @@ impl Writer {
 
     #[cold]
     #[inline(never)]
-    fn emit_val(&mut self, mut low: u64, mut bits: u32, bytes: usize) -> Result<(u64, u32), Error> {
-        bits -= bytes as u32 * 8;
-        let shift = bits + 8;
-        let chunk = low >> shift;
-        low &= (1 << shift) - 1;
-        if chunk >> (bytes * 8) != 0 {
-            for v in self.data.iter_mut().rev() {
-                *v = v.wrapping_add(1);
-                if *v != 0 {
-                    break;
-                }
-            }
-        }
-        self.data.try_reserve(bytes).map_err(|_| Error::TooLarge)?;
-        self.data.extend_from_slice(&chunk.to_be_bytes()[8 - bytes..]);
-        Ok((low, bits))
+    fn emit_val(&mut self, low: u64, bits: u32, bytes: usize) -> Result<(u64, u32), Error> {
+        self.data.tail.try_reserve(bytes).map_err(|_| Error::TooLarge)?;
+        Ok(self.emit_val_reserved(low, bits, bytes))
     }
 
     #[cfg(test)]
@@ -570,7 +589,7 @@ impl Writer {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<Vec<u8>, Error> {
+    pub fn finish(mut self) -> Result<Partition, Error> {
         // Flush through bit() and emit any remaining complete bytes, including a possible carry.
         self.number(32, 0)?;
         let bytes = self.bits as usize / 8;
@@ -707,7 +726,7 @@ impl TokenWriter {
 
     #[cfg(test)]
     fn block(&mut self, plane: usize, ctx: usize, coeff: &Levels) -> Result<u8, Error> {
-        self.out.reserve(288)?;
+        self.out.reserve(288, false)?;
         let mut state = self.state();
         let start = usize::from(plane == 0);
         let mut end = 0;
@@ -916,7 +935,7 @@ mod tests {
                     single.emit(1).unwrap();
                 }
             }
-            assert_eq!(batched.finish().unwrap(), single.data, "length {len}");
+            assert_eq!(batched.finish().unwrap().tail, single.data.tail, "length {len}");
         }
     }
 
@@ -924,14 +943,28 @@ mod tests {
     fn carry_propagates_across_full_bytes() {
         for bytes in 1..=BATCH_BYTES {
             let mut writer = Writer::new();
-            writer.data.extend_from_slice(&[42, 255, 255]);
+            writer.data.tail.extend_from_slice(&[42, 255, 255]);
             writer.bits = bytes as u32 * 8 + 3;
             writer.low = (1 << (writer.bits + 8)) | (19 << 11) | 7;
             writer.emit(bytes).unwrap();
-            assert_eq!(&writer.data[..3], &[43, 0, 0]);
-            assert_eq!(&writer.data[3..], &19u64.to_be_bytes()[8 - bytes..]);
+            assert_eq!(&writer.data.tail[..3], &[43, 0, 0]);
+            assert_eq!(&writer.data.tail[3..], &19u64.to_be_bytes()[8 - bytes..]);
             assert_eq!((writer.low, writer.bits), (7, 3));
         }
+    }
+
+    #[test]
+    fn carry_crosses_output_chunks() {
+        let mut writer = Writer::new();
+        writer.data.chunks = vec![vec![1, 42, 255], vec![255; 4]];
+        writer.data.tail = vec![255];
+        writer.low = (1 << 16) | (19 << 8);
+        writer.bits = 8;
+        writer.emit(1).unwrap();
+        let mut bytes = Vec::new();
+        writer.data.append_to(&mut bytes);
+        assert_eq!(writer.data.len(), bytes.len());
+        assert_eq!(bytes, [1, 43, 0, 0, 0, 0, 0, 0, 19]);
     }
 
     // Follow the decisions of a block one by one, as TokenWriter does.
@@ -1059,7 +1092,7 @@ mod tests {
             let nz = tw.block(plane, ctx, &b).unwrap();
             blocks.push((plane, ctx, b.map(i32::from), nz));
         }
-        let bytes = tw.out.finish().unwrap();
+        let bytes = tw.out.finish().unwrap().tail;
         assert!(bytes.len() > 288, "stream should exercise both block_fast and block_checked");
 
         let mut fast = Reader::new(&bytes);

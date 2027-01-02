@@ -7,7 +7,7 @@ unsafe extern "C" {
     fn word_starts(text: *mut u16, len: usize) -> u32;
 }
 
-/// The core's [`WordBreaker`](ml2drender::WordBreaker).
+/// The core's [`WordBreaker`](ml2d_render::WordBreaker).
 pub fn breaker(text: &str) -> Vec<usize> {
     let mut units: Vec<u16> = text.encode_utf16().collect();
     // SAFETY: the host only writes to these units, during the call.

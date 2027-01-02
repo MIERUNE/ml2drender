@@ -1,6 +1,6 @@
 //! Moving a line must move both the stroke and its local query hits.
 
-use super::{LineBucket, LineGeom};
+use super::{LineBucket, LineGeom, strip::KEEP_HIDDEN};
 use crate::{
     Renderer, View, frame_bench::FramePath, projection::test_crs, proptests::cases, reproject::ProjectedView, tile,
 };
@@ -139,4 +139,173 @@ proptest! {
             compare(Scene { bearing, ratio, width, projected }, &moves)?;
         }
     }
+}
+
+/// The pixels of a tilted view of `lines`, in longitude and latitude steps of `reach` degrees around the center.
+fn tilted(view: &View, [pitch, roll]: [f64; 2], globe: bool, paint: &J, cap: &str, lines: &[Vec<[f64; 2]>]) -> Vec<u8> {
+    // Much of the line lies outside the view, which shows about 360 / 2^zoom degrees.
+    let reach = 1500. / view.zoom.exp2();
+    let at = |[x, y]: [f64; 2]| {
+        [view.center[0] + x * reach.min(170.), (view.center[1] + y * reach.min(80.)).clamp(-84., 84.)]
+    };
+    let lines: Vec<Vec<_>> = lines.iter().map(|l| l.iter().map(|&p| at(p)).collect()).collect();
+    let style = json!({
+        "version":8,
+        "projection":{"type": if globe { "globe" } else { "mercator" }},
+        "sources":{"s":{"type":"geojson","data":{
+            "type":"Feature","properties":{},"geometry":{"type":"MultiLineString","coordinates":lines}
+        }}},
+        "layers":[{"id":"l","type":"line","source":"s","layout":{"line-cap":cap,"line-join":cap},"paint":paint}]
+    });
+    let mut r = Renderer::new(&style.to_string(), *view).unwrap();
+    assert!(r.set_pitch(pitch));
+    r.set_roll(roll);
+    r.set_view(*view);
+    r.render().unwrap()
+}
+
+proptest! {
+    #![proptest_config(cases(48))]
+    /// Leaving out what the picture does not show, and what a solid stroke does not need, changes no pixel.
+    #[test]
+    fn tilted_lines_match_the_plain_way(
+        center in (prop_oneof![-180.0..180.0f64, Just(180.), Just(-179.99)], -80.0..80.0f64),
+        zoom in 0.0..16.0f64,
+        bearing in -180.0..180.0f64,
+        tilt in (1.0..85.0f64, prop_oneof![Just(0.), -180.0..180.0f64]),
+        globe in any::<bool>(),
+        (width, blur, offset) in (0.3..40.0f64, prop_oneof![Just(0.), 0.0..8.0f64], prop_oneof![Just(0.), -20.0..20.0f64]),
+        (gap, translate) in (prop_oneof![Just(0.), 0.0..10.0f64], prop_oneof![Just([0., 0.]), Just([90., -70.])]),
+        dashed in prop::bool::weighted(0.25),
+        round in any::<bool>(),
+        ratio in prop::sample::select(vec![1., 2.]),
+        lines in prop::collection::vec(prop::collection::vec([-1.0..1.0f64, -1.0..1.0f64], 2..6), 1..5),
+    ) {
+        let view = View {
+            center: [center.0, center.1], zoom, bearing, pixel_ratio: ratio, width: 96, height: 80, tiled: false, margin: 0,
+        };
+        let mut paint = json!({
+            "line-width":width, "line-blur":blur, "line-offset":offset, "line-gap-width":gap,
+            "line-translate":translate, "line-color":"rgba(200, 40, 90, 0.7)"
+        });
+        if dashed {
+            paint["line-dasharray"] = json!([2, 1]);
+        }
+        let cap = if round { "round" } else { "butt" };
+        let draw = || tilted(&view, tilt.into(), globe, &paint, cap, &lines);
+        let actual = draw();
+        KEEP_HIDDEN.set(true);
+        let expected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(draw));
+        KEEP_HIDDEN.set(false);
+        let expected = expected.unwrap();
+        prop_assert!(actual == expected, "{} bytes differ", actual.iter().zip(&expected).filter(|(a, b)| a != b).count());
+    }
+}
+
+#[test]
+fn tilted_lines_show_in_part() {
+    // A cross through the center reaches far past all sides, and behind the camera.
+    let view = View {
+        center: [139.7, 35.7],
+        zoom: 12.,
+        bearing: 20.,
+        pixel_ratio: 1.,
+        width: 96,
+        height: 80,
+        tiled: false,
+        margin: 0,
+    };
+    let cross = [vec![[-1., 0.], [1., 0.]], vec![[0., -1.], [0., 1.]]];
+    for globe in [false, true] {
+        let pixels = tilted(&view, [60., 0.], globe, &json!({"line-width":6}), "butt", &cross);
+        let drawn = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
+        assert!((200..96 * 80 / 2).contains(&drawn), "{drawn}");
+    }
+}
+
+/// A drawn level globe with `lines` in steps of half the view from its center. `plain` draws triangles.
+fn globe(view: &View, paint: &J, cap: &str, plain: bool, lines: &[Vec<[f64; 2]>]) -> (Renderer, Vec<u8>) {
+    let reach = 360. / 512. / view.zoom.exp2() * f64::from(view.width) / 2.;
+    let at = |[x, y]: [f64; 2]| {
+        [view.center[0] + x * reach, (view.center[1] + y * reach * view.center[1].to_radians().cos()).clamp(-85., 85.)]
+    };
+    let lines: Vec<Vec<_>> = lines.iter().map(|l| l.iter().map(|&p| at(p)).collect()).collect();
+    let mut paint = paint.clone();
+    if plain {
+        // Only strokes that are not translated take the short way.
+        paint["line-translate"] = json!([0, 1e-9]);
+    }
+    let style = json!({
+        "version":8,
+        "projection":{"type":"vertical-perspective"},
+        "sources":{"s":{"type":"geojson","data":{
+            "type":"Feature","properties":{},"geometry":{"type":"MultiLineString","coordinates":lines}
+        }}},
+        "layers":[{"id":"l","type":"line","source":"s","layout":{"line-cap":cap,"line-join":"round"},"paint":paint}]
+    });
+    let mut r = Renderer::new(&style.to_string(), *view).unwrap();
+    let pixels = r.render().unwrap();
+    (r, pixels)
+}
+
+proptest! {
+    #![proptest_config(cases(64))]
+    /// Strokes drawn from their centre lines look like their triangles. A flat end may take in one more pixel.
+    #[test]
+    fn thin_lines_of_a_globe_match_their_triangles(
+        center in (-180.0..180.0f64, -80.0..80.0f64),
+        zoom in 3.0..18.0f64,
+        bearing in -180.0..180.0f64,
+        (width, blur) in (0.3..6.0f64, prop_oneof![Just(0.), 0.0..2.0f64]),
+        round in any::<bool>(),
+        ratio in prop::sample::select(vec![1., 2.]),
+        // Joins differ by design, as on a flat map.
+        line in (prop::array::uniform2(-1.5..1.5f64), prop::array::uniform2(-1.5..1.5f64)),
+    ) {
+        let view = View {
+            center: [center.0, center.1], zoom, bearing, pixel_ratio: ratio, width: 256, height: 192, tiled: false, margin: 0,
+        };
+        let paint = json!({"line-width":width, "line-blur":blur, "line-color":"#000"});
+        let cap = if round { "round" } else { "butt" };
+        let lines = [vec![line.0, line.1]];
+        let [thin, plain] = [false, true].map(|plain| globe(&view, &paint, cap, plain, &lines).1);
+        let far = thin.as_chunks::<4>().0.iter().zip(plain.as_chunks::<4>().0).filter(|(a, b)| a[3].abs_diff(b[3]) > 16);
+        let ends = if round { 0 } else { 2 };
+        let far = far.count();
+        prop_assert!(far <= ends, "{far} pixels differ");
+    }
+}
+
+#[test]
+fn a_globe_draws_thin_lines_without_triangles() {
+    let raw = |zoom: f64, width: f64, plain: bool| {
+        let view = View {
+            center: [139.7, 35.7],
+            zoom,
+            bearing: 20.,
+            pixel_ratio: 1.,
+            width: 256,
+            height: 192,
+            tiled: false,
+            margin: 0,
+        };
+        let (r, pixels) = globe(&view, &json!({"line-width":width}), "butt", plain, &[vec![[-0.5, 0.], [0.5, 0.2]]]);
+        assert!(pixels.iter().any(|&v| v > 0));
+        let buckets = r.sources["s"].buckets().unwrap().borrow();
+        buckets
+            .values()
+            .flat_map(|tile| {
+                let raw = |b: &std::rc::Rc<dyn std::any::Any>| {
+                    b.downcast_ref::<LineBucket>()
+                        .map(|b| matches!(&*b.geom.borrow(), LineGeom::Raw(raw) if !raw.lines.is_empty()))
+                };
+                tile.borrow().values().filter_map(raw).collect::<Vec<_>>()
+            })
+            .any(|raw| raw)
+    };
+    assert!(raw(10., 2., false));
+    assert!(!raw(10., 2., true));
+    assert!(!raw(10., 20., false));
+    // The globe bends too much here.
+    assert!(!raw(2., 2., false));
 }

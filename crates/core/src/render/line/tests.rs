@@ -544,7 +544,7 @@ fn projected_thin_dashes_fall_back_before_blending_any_path() {
         line.draw_quad_paths(
             &painter,
             target,
-            line.quad.unwrap(),
+            |p| line.quad.unwrap().eval(p),
             paths.iter().map(|p| p.iter().copied()),
             false,
             dash,

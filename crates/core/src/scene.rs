@@ -1,6 +1,6 @@
 //! Pre-rasterization 2D scene capture for experimental output backends (e.g. CLI terminal map).
 //!
-//! Gated behind the opt-in `scene-capture` feature so default `ml2drender` and `ml2drender-wasm`
+//! Gated behind the opt-in `scene-capture` feature so default `ml2d-render` and `ml2d-wasm`
 //! builds pay zero code-size or runtime overhead.
 
 /// Ordered vector and label primitives captured in screen pixel coordinates during a frame render.

@@ -10,9 +10,9 @@ mod structure;
 mod video;
 
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
-use ml2drender::expression;
-use ml2drender::reproject::ProjectedView;
-use ml2drender::{LayerEdit, Projection, Renderer, View};
+use ml2d_render::expression;
+use ml2d_render::reproject::ProjectedView;
+use ml2d_render::{LayerEdit, Projection, Renderer, View};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -696,10 +696,10 @@ fn projected_one(
     Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
 }
 
-fn compile_style(style: &Value) -> Result<ml2drender::CompiledStyle, String> {
+fn compile_style(style: &Value) -> Result<ml2d_render::CompiledStyle, String> {
     cfg_select! {
         feature = "font-faces" => local::compile(style),
-        _ => ml2drender::CompiledStyle::compile(&style.to_string()).map_err(|e| e.to_string()),
+        _ => ml2d_render::CompiledStyle::compile(&style.to_string()).map_err(|e| e.to_string()),
     }
 }
 
@@ -714,10 +714,10 @@ fn new_renderer(
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
         // Our own views have no GL JS reference.
-        r.set_text_quality(ml2drender::TextQuality::Sharp);
+        r.set_text_quality(ml2d_render::TextQuality::Sharp);
     } else {
         let t = &style["metadata"]["test"];
-        r.set_line_breaking(ml2drender::LineBreaking::GlJs);
+        r.set_line_breaking(ml2d_render::LineBreaking::GlJs);
         r.set_cross_source_collisions(t["crossSourceCollisions"].as_bool().unwrap_or(true));
         r.set_collision_debug(t["collisionDebug"].as_bool().unwrap_or(false));
         if let Some(z) = t["maxZoom"].as_f64() {
@@ -1140,7 +1140,7 @@ fn percent_decode(s: &str) -> String {
 
 fn style_exclusion(ex: &Value, style: &Value, is_static: bool) -> Option<String> {
     let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
-    if !(0.0..=ml2drender::MAX_PITCH).contains(&pitch(style)) {
+    if !(0.0..=ml2d_render::MAX_PITCH).contains(&pitch(style)) {
         return Some("pitch beyond 85 (3D)".into());
     }
     if style.get("projection").is_some_and(|p| match p.get("type") {

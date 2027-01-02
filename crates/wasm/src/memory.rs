@@ -126,7 +126,7 @@ pub(super) fn with_inputs<const N: usize, T: Failure>(
 pub(super) fn encode_input(
     ptr: *const u8,
     len: usize,
-    encode: impl Fn(&[u8]) -> Result<Vec<u8>, ml2drender::Error>,
+    encode: impl Fn(&[u8]) -> Result<Vec<u8>, ml2d_render::Error>,
 ) -> u32 {
     let previous = OUT.with_borrow(|out| region(out.as_bytes(), ptr, len).map(&encode));
     if let Some(result) = previous {

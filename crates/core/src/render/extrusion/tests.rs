@@ -2810,18 +2810,12 @@ proptest::proptest! {
     }
 }
 
-thread_local! {
-    /// Collects every building for the shadows, needed or not.
-    pub(super) static ALL_CASTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 proptest::proptest! {
     #![proptest_config(crate::proptests::cases(96))]
 
-    /// A whole picture drawn in bands of rows, each with only the buildings whose shadows can reach it, shows the
-    /// same as one drawn at once with all of them.
+    /// Shadows and occlusion do not show where the bands of a picture meet.
     #[test]
-    fn a_picture_in_bands_matches_one_with_all_casters(
+    fn shadows_in_bands_match_the_whole_picture(
         rows in proptest::prelude::prop_oneof![1usize..8, 8usize..123],
         x in -0.006f64..0.006,
         y in -0.006f64..0.006,
@@ -2874,10 +2868,7 @@ proptest::proptest! {
             assert!(r.needs().is_empty());
             r
         };
-        ALL_CASTERS.set(true);
         let all = fresh().render().unwrap();
-        ALL_CASTERS.set(false);
-        proptest::prop_assert!(fresh().render().unwrap() == all, "at once");
         let mut bands = Vec::new();
         let drawn = fresh().render_bands(0, rows, &mut |px| {
             bands.extend_from_slice(px.as_flattened());

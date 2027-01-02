@@ -650,10 +650,26 @@ fn fill_bucket_for_tile(
 
 /// The bucket without rounded corners, with the edits since it was last used.
 fn fill_geometry(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, step: f64, smooth: bool) -> Rc<FillBucket> {
+    fill_geometry_of(None, layer, ctx, tf, step, smooth)
+}
+
+/// That of the whole tile if it is cached, and otherwise of the features in `subset`. Edits drop what is bent for a
+/// camera, and a few features need not bring back the others.
+fn fill_geometry_of(
+    subset: super::Subset,
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    step: f64,
+    smooth: bool,
+) -> Rc<FillBucket> {
     if let Some(bucket) = tf.cached_geometry(layer, ctx, step, smooth)
         && let Some(bucket) = updated_bucket(bucket, BucketKey::geometry(layer, ctx, &tf.tile), layer, ctx, tf, 0.)
     {
         return bucket;
+    }
+    if let Some(subset) = subset {
+        return Rc::new(FillBucket::of(ctx.subset_selection(layer, tf, subset), layer, ctx, tf, 0., None));
     }
     tf.store_geometry(layer, ctx, step, smooth, FillBucket::new(layer, ctx, tf, 0.0))
 }
