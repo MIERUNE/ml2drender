@@ -120,22 +120,35 @@ impl Straight {
                 }
             }
         };
-        if mask.is_some() {
-            shade_fringe(target, xs);
-            return;
-        }
+        let fill_core = |target: &mut Target, range: Range<usize>| {
+            if range.is_empty() {
+                return;
+            }
+            if let Some(m) = mask {
+                if let Some(px) = opaque {
+                    for x in range {
+                        let i = row_base + x;
+                        if target.visible(i) && m.get(x, y) {
+                            target.px[i] = px;
+                        }
+                    }
+                } else {
+                    target.blend_run(Some(m), y, range, c, 1);
+                }
+            } else if let Some(px) = opaque {
+                target.replace_run(row_base + range.start..row_base + range.end, px);
+            } else {
+                target.blend_run(None, y, range, c, 1);
+            }
+        };
         if gx.abs() <= 1e-12 {
             if row.abs() <= core {
-                if let Some(px) = opaque {
-                    target.replace_run(row_base + xs.start..row_base + xs.end, px);
-                } else {
-                    target.blend_run(None, y, xs, c, 1);
-                }
+                fill_core(target, xs);
             } else {
                 let d = (row as f32).abs() * outset;
                 let alpha = ((outset - d) * inv_blur).clamp(0.0, 1.0);
                 if alpha > 0.0 {
-                    target.blend_run(None, y, xs, c.map(|k| k * alpha), 1);
+                    target.blend_run(mask, y, xs, c.map(|k| k * alpha), 1);
                 }
             }
             return;
@@ -146,13 +159,7 @@ impl Straight {
         let core_x0 = (lo_f.ceil() as i64).clamp(xs.start as i64, xs.end as i64) as usize;
         let core_x1 = (hi_f.floor() as i64 + 1).clamp(core_x0 as i64, xs.end as i64) as usize;
         shade_fringe(target, xs.start..core_x0);
-        if core_x0 < core_x1 {
-            if let Some(px) = opaque {
-                target.replace_run(row_base + core_x0..row_base + core_x1, px);
-            } else {
-                target.blend_run(None, y, core_x0..core_x1, c, 1);
-            }
-        }
+        fill_core(target, core_x0..core_x1);
         shade_fringe(target, core_x1..xs.end);
     }
 }
