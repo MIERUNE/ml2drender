@@ -419,6 +419,20 @@ the new `data` or an earlier value for undo. `submitView` keeps the batch. Omitt
 from a full submission or the next independent render restores the source's style data.
 The WebGPU and CPU paths use the same coordinates, including on CPU fallback.
 
+To grab or snap to a vertex, ask the displayed frame of a session with `queryable`.
+In a worker session the answer is a promise. This function is experimental.
+
+```ts
+const map = session.presented.getSnapshot();
+const near = await map?.nearestVertices([x, y], { radius: 8, sources: ['parcels'] });
+// [{ source, id, path, vertex, xy, distance }, …], nearest first
+```
+
+`xy` holds the coordinates you submitted, and every feature that shares a corner is listed.
+Points count as vertices too.
+Only features drawn near the point are found. Search your own coordinates to snap to
+hidden ones. Your application decides which candidate wins.
+
 Use solid fills and lines for paths. `Point` and `MultiPoint` support circles and
 point-placed symbols. Labels compete for space with tiled labels. Supply explicit
 point anchors for polygon labels. PROJJSON must match the view, including datum metadata. A mismatch is an

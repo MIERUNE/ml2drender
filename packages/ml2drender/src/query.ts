@@ -1,6 +1,7 @@
 import type { FilterSpecification } from '@maplibre/maplibre-gl-style-spec';
 import type { CoreView, FeatureIndex } from './api.ts';
 import { localName, name } from './overlays.ts';
+import type { vertexSearch } from './nearest-vertices.ts';
 import type { DisplayFrame, PresentedMap } from './session.ts';
 
 /** CSS pixels from the top left of the displayed map. */
@@ -204,8 +205,11 @@ export class FrameQuery {
   readonly clusterExpansionZoom: PresentedMap['getClusterExpansionZoom'];
   readonly clusterChildren: PresentedMap['getClusterChildren'];
   readonly clusterLeaves: PresentedMap['getClusterLeaves'];
+  readonly nearest: PresentedMap['nearestVertices'];
+  #search?: ReturnType<typeof vertexSearch>;
 
-  constructor(index: FeatureIndex, { revision, sequence }: DisplayFrame, { width, height }: CoreView, composed: boolean, pending: Pending) {
+  constructor(index: FeatureIndex, { revision, sequence }: DisplayFrame, { width, height }: CoreView, composed: boolean, pending: Pending,
+    search: (hits: Parameters<typeof vertexSearch>[4]) => ReturnType<typeof vertexSearch>) {
     this.#index = index;
     pending.set(sequence, new WeakRef(this));
     abandoned ??= new FinalizationRegistry(({ index, sequence, pending }) => {
@@ -228,6 +232,11 @@ export class FrameQuery {
       const request = JSON.stringify({ bounds: bounds(geometry, width, height), layers, filter: options.filter });
       const hits: Hit[] = JSON.parse(liveIndex().query(request));
       return { revision, sequence, features: hits.map(hit => resolve(hit, composed)) };
+    };
+    this.#search = search((bounds, layers) => JSON.parse(liveIndex().query(JSON.stringify({ bounds, layers }))) as Hit[]);
+    this.nearest = (point, options) => {
+      liveIndex();
+      return this.#search!(point, options);
     };
     this.querySource = (source, options = {}) => {
       const target = resolveSourceTarget(source, composed);
@@ -273,5 +282,7 @@ export class FrameQuery {
     abandoned?.unregister(this);
     this.#index?.dispose();
     this.#index = undefined;
+    // A held snapshot must not retain the features.
+    this.#search = undefined;
   }
 }
