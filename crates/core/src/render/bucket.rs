@@ -498,6 +498,8 @@ pub(crate) enum BucketKey {
     Geometry {
         layout: usize,
         crs: Option<u64>,
+        /// `Transform::world_copy`.
+        copy: i32,
     },
     /// Geometry every pure globe camera builds alike while it is well inside the horizon
     /// (`Ctx::globe_bucket_fits`). Smooth tiles subdivide fills less.
@@ -508,6 +510,7 @@ pub(crate) enum BucketKey {
     RoundedFill {
         layout: usize,
         crs: Option<u64>,
+        copy: i32,
         meters: u64,
     },
     Symbol {
@@ -537,21 +540,22 @@ pub(super) fn point_bounds<'a>(points: impl Iterator<Item = &'a [f64; 2]>) -> [f
 
 impl BucketKey {
     /// The key of the layer's geometry in one tile.
-    pub(crate) fn in_tile(layer: &Layer, ctx: &Ctx, _tile: &RenderTile) -> Self {
+    pub(crate) fn in_tile(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
         // A GPU cuts lines for a globe before they get their width, at the same places for any camera.
         #[cfg(feature = "gpu-prototype")]
         if let Some(globe) = ctx.globe.filter(|globe| globe.globeness > 0.)
             && super::globe::cuts_paths(layer)
         {
             const CUT: u64 = 0x676c_6f62_6500_0000;
-            let cells = globe.grid(_tile).cells;
-            return Self::Geometry { layout: layer.bucket_id, crs: Some(CUT | u64::from(cells)) };
+            let cells = globe.grid(tile).cells;
+            return Self::Geometry { layout: layer.bucket_id, crs: Some(CUT | u64::from(cells)), copy: 0 };
         }
-        Self::geometry(layer, ctx)
+        Self::geometry(layer, ctx, tile)
     }
 
-    pub(crate) fn geometry(layer: &Layer, ctx: &Ctx) -> Self {
-        Self::Geometry { layout: layer.bucket_id, crs: ctx.transform.crs_key() }
+    pub(crate) fn geometry(layer: &Layer, ctx: &Ctx, tile: &RenderTile) -> Self {
+        let t = ctx.transform;
+        Self::Geometry { layout: layer.bucket_id, crs: t.crs_key(), copy: t.world_copy(tile) }
     }
 
     pub(crate) fn layout_group(&self) -> usize {

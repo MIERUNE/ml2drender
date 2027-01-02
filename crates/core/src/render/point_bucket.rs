@@ -89,7 +89,7 @@ impl PointBucket {
 
     /// The points of a tile, with the edits since they were last used.
     pub(super) fn of(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, sort_key: Option<&'static str>) -> Rc<Self> {
-        let key = BucketKey::geometry(layer, ctx);
+        let key = BucketKey::geometry(layer, ctx, &tf.tile);
         if let Some(bucket) = tf.cached_bucket::<Self>(key) {
             if !bucket.edits.is_stale() {
                 return bucket;
