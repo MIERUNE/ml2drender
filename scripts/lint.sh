@@ -20,16 +20,17 @@ cargo clippy --all-targets --locked --workspace
 cargo clippy --all-targets --locked -p ml2d-render -p ml2d-cli --features font-faces
 cargo clippy --locked -p ml2d-render --features word-breaks
 cargo clippy --locked -p ml2d-render --lib --tests --features gpu-prototype
-cargo clippy --locked -p ml2d-render --lib --tests --features cpu-extrusion
+cargo clippy --locked -p ml2d-render --lib --tests --no-default-features --features cpu
 
-# The Wasm module and each of its features. pages.yml deploys the CPU-only build without extra encoders,
+# The Wasm module and each of its features. pages.yml deploys the one with buildings but without the extra encoders,
 # and @ml2d/render/webgpu.wasm omits the CPU rasterizer.
 wasm="cargo clippy --target wasm32-unknown-unknown -p ml2d-wasm --locked"
 $wasm
 $wasm --no-default-features --features cpu
+$wasm --no-default-features --features cpu-extrusion
 $wasm --no-default-features --features gpu-prototype
 cargo clippy --target wasm32-unknown-unknown -p ml2d-render --no-default-features --features gpu-prototype --locked
-for feature in font-faces gpu-prototype cpu-extrusion interruptible; do
+for feature in font-faces gpu-prototype interruptible; do
   $wasm --features "$feature"
 done
 # The scalar paths. An empty RUSTFLAGS overrides .cargo/config.toml, which turns on simd128.

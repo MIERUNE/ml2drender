@@ -19,7 +19,7 @@ gpu = ["ml2d-render/gpu-prototype"]
 scalar = []
 
 [dependencies]
-ml2d-render = { path = "../core", features = ["label-reports", "render-tests", "cpu-extrusion"] }
+ml2d-render = { path = "../core", features = ["label-reports", "render-tests"] }
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
