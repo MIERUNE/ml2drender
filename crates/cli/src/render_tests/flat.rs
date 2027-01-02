@@ -1,6 +1,6 @@
 //! Test host equivalents for a small subset of the GL JS harness's WebGL draws.
 
-use ml2drender::{LayerEdit, Renderer};
+use ml2d_render::{LayerEdit, Renderer};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -289,7 +289,7 @@ pub(super) fn can_multisample(style: &Value) -> bool {
 /// The four rotated-grid sample offsets in eighths of a device pixel. Move the
 /// fill geometry only, leaving raster texture samples at pixel centers. Edits
 /// are absolute so a second render on the same renderer starts at sample one.
-pub(super) fn multisample(r: &mut Renderer, style: &Value, ratio: f64) -> Result<Vec<u8>, ml2drender::Error> {
+pub(super) fn multisample(r: &mut Renderer, style: &Value, ratio: f64) -> Result<Vec<u8>, ml2d_render::Error> {
     let mut sums = Vec::<u16>::new();
     for (x, y) in [(1, 3), (-3, 1), (3, -1), (-1, -3)] {
         let unit = 1. / (8. * ratio);

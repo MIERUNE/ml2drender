@@ -1,5 +1,5 @@
 //! Prototype: bytes, time and memory of features without tiles, next to those of tiles.
-use ml2drender::{GpuFrame, Renderer, View, reproject::ProjectedView};
+use ml2d_render::{GpuFrame, Renderer, View, reproject::ProjectedView};
 use serde_json::{Value as J, json};
 use std::{
     alloc::{GlobalAlloc, Layout, System},

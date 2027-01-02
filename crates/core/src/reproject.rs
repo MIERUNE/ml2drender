@@ -431,6 +431,15 @@ impl Warp {
         self.proj.globe_shows(tile, [right, left, bottom, top])
     }
 
+    /// The inverse of a globe's projection, if the globe has no relief.
+    pub(crate) fn globe_inverse(&self) -> Option<crate::projection::GlobeInverse> {
+        #[cfg(feature = "gpu-prototype")]
+        if self.relief.is_some() {
+            return None;
+        }
+        self.proj.globe_inverse()
+    }
+
     /// `planetScaleAtLatitude(center.lat)` for a globe warp, or `1.0` otherwise.
     pub fn planet_scale(&self) -> f64 {
         self.planet_scale
@@ -1201,7 +1210,6 @@ impl Warp {
     }
 
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
-    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
@@ -1293,9 +1301,14 @@ impl Warp {
         }
     }
 
+    /// Whether this is a flat Mercator map under a tilted camera.
+    pub(crate) fn is_tilted_plane(&self) -> bool {
+        self.globe && self.globeness == 0.
+    }
+
     /// The world copy of a tile that is on the map, whatever `tile.wrap` is. A tilted flat map has them all.
     pub(crate) fn tile_wrap(&self, tile: &crate::tile::RenderTile) -> f64 {
-        if self.globe && self.globeness == 0. {
+        if self.is_tilted_plane() {
             return tile.wrap.into();
         }
         let n = (1u64 << tile.canonical.z) as f64;

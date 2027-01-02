@@ -6,11 +6,11 @@
 use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
-use ml2drender::IsolatedRenderer;
+use ml2d_render::IsolatedRenderer;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-/// A Web Mercator camera (see `ml2drender::View`); `tiled` for a tile of the grid, whose labels are
+/// A Web Mercator camera (see `ml2d_render::View`); `tiled` for a tile of the grid, whose labels are
 /// placed so that the tiles join.
 #[napi(object)]
 pub struct View {
@@ -26,9 +26,9 @@ pub struct View {
     pub tiled: bool,
 }
 
-impl From<View> for ml2drender::View {
+impl From<View> for ml2d_render::View {
     fn from(v: View) -> Self {
-        ml2drender::View {
+        ml2d_render::View {
             center: [v.lng, v.lat],
             zoom: v.zoom,
             bearing: v.bearing,
@@ -42,7 +42,7 @@ impl From<View> for ml2drender::View {
 }
 
 /// A box of a CRS, given as PROJJSON text, turned around its center by `bearing` (see
-/// `ml2drender::reproject::ProjectedView`).
+/// `ml2d_render::reproject::ProjectedView`).
 #[napi(object)]
 pub struct ProjectedView {
     pub projjson: String,
@@ -57,43 +57,43 @@ pub struct ProjectedView {
 }
 
 thread_local! {
-    static LAST_TILE_MATRIX: RefCell<Option<(String, String, ml2drender::reproject::TileMatrixSet)>> =
+    static LAST_TILE_MATRIX: RefCell<Option<(String, String, ml2d_render::reproject::TileMatrixSet)>> =
         const { RefCell::new(None) };
-    static LAST_PROJECTION: RefCell<Option<(String, ml2drender::Projection)>> = const { RefCell::new(None) };
+    static LAST_PROJECTION: RefCell<Option<(String, ml2d_render::Projection)>> = const { RefCell::new(None) };
 }
 
-fn camera(v: ml2drender::MercatorCamera) -> Vec<f64> {
+fn camera(v: ml2d_render::MercatorCamera) -> Vec<f64> {
     vec![v.lng, v.y, v.zoom, v.width.into(), v.height.into()]
 }
 
 #[napi]
 pub fn tile_camera(z: u32, x: u32, y: u32, size: u32) -> Option<Vec<f64>> {
-    ml2drender::MercatorCamera::checked_tile(z, x, y, size).map(camera)
+    ml2d_render::MercatorCamera::checked_tile(z, x, y, size).map(camera)
 }
 
 #[napi]
 pub fn fit_lng_lat(west: f64, south: f64, east: f64, north: f64, size: u32) -> Option<Vec<f64>> {
-    ml2drender::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera)
+    ml2d_render::MercatorCamera::fit_lng_lat([west, south, east, north], size).map(camera)
 }
 
 #[napi]
 pub fn fit_size(dx: f64, dy: f64, size: u32) -> Vec<u32> {
-    ml2drender::reproject::ProjectedView::fit_size(dx, dy, size).into()
+    ml2d_render::reproject::ProjectedView::fit_size(dx, dy, size).into()
 }
 
 #[napi]
 pub fn camera_bbox(x: f64, y: f64, zoom: f64, unit: f64, width: u32, height: u32) -> Vec<f64> {
-    ml2drender::reproject::ProjectedView::camera_bbox([x, y], zoom, unit, width, height).into()
+    ml2d_render::reproject::ProjectedView::camera_bbox([x, y], zoom, unit, width, height).into()
 }
 
-/// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2drender::reproject::TileMatrixSet::parse`) of the CRS
+/// Tile `z/x/y` of the grid `grid` (JSON text, see `ml2d_render::reproject::TileMatrixSet::parse`) of the CRS
 /// `projjson` (PROJJSON text): its box (min x, min y, max x, max y), its height over its width, and the grid's CRS
 /// units per CSS pixel of a camera at zoom 0. Throws for a grid it does not read or a tile not of it.
 #[napi]
 pub fn tile_matrix(projjson: String, grid: String, z: u32, x: u32, y: u32) -> Result<Vec<f64>> {
     LAST_TILE_MATRIX.with_borrow_mut(|last| {
         if last.as_ref().is_none_or(|(p, g, _)| *p != projjson || *g != grid) {
-            let parsed = ml2drender::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
+            let parsed = ml2d_render::reproject::TileMatrixSet::parse(&grid, &projjson).map_err(error)?;
             *last = Some((projjson, grid, parsed));
         }
         let parsed = &last.as_ref().unwrap().2;
@@ -103,10 +103,10 @@ pub fn tile_matrix(projjson: String, grid: String, z: u32, x: u32, y: u32) -> Re
 }
 
 /// Hosts convert many points of one CRS in a row. Parse its definition once.
-fn with_projection<T>(projjson: String, convert: impl FnOnce(&ml2drender::Projection) -> T) -> Result<T> {
+fn with_projection<T>(projjson: String, convert: impl FnOnce(&ml2d_render::Projection) -> T) -> Result<T> {
     LAST_PROJECTION.with_borrow_mut(|last| {
         if last.as_ref().is_none_or(|(key, _)| *key != projjson) {
-            let projection = ml2drender::Projection::parse(&projjson).map_err(error)?;
+            let projection = ml2d_render::Projection::parse(&projjson).map_err(error)?;
             *last = Some((projjson, projection));
         }
         Ok(convert(&last.as_ref().unwrap().1))
@@ -130,22 +130,22 @@ pub fn unproject(projjson: String, x: f64, y: f64) -> Result<Option<Vec<f64>>> {
 /// Check an overlay against its own layer, source and state declarations.
 #[napi]
 pub fn validate_overlay(style: String) -> Result<()> {
-    ml2drender::CompiledStyle::validate_overlay(&style).map_err(error)
+    ml2d_render::CompiledStyle::validate_overlay(&style).map_err(error)
 }
 
 /// Check a session's base style. Rendering alone tolerates invalid declarations.
 #[napi]
 pub fn validate_style(style: String) -> Result<()> {
-    ml2drender::CompiledStyle::validate(&style).map_err(error)
+    ml2d_render::CompiledStyle::validate(&style).map_err(error)
 }
 
-fn error(e: impl Into<ml2drender::Error>) -> Error {
+fn error(e: impl Into<ml2d_render::Error>) -> Error {
     Error::from_reason(e.into().to_string())
 }
 
 /// Small value copy. Point queries never need to wait for a render on the thread pool.
 #[napi]
-pub struct ScreenCamera(ml2drender::ScreenCamera);
+pub struct ScreenCamera(ml2d_render::ScreenCamera);
 
 #[napi]
 impl ScreenCamera {
@@ -162,7 +162,7 @@ impl ScreenCamera {
 
 /// Independent of the renderer's mutex, including while the next frame draws.
 #[napi]
-pub struct FeatureIndex(Option<Box<ml2drender::FeatureIndex>>);
+pub struct FeatureIndex(Option<Box<ml2d_render::FeatureIndex>>);
 
 #[napi]
 impl FeatureIndex {
@@ -183,9 +183,13 @@ fn panic_error(label: &str, panic: Box<dyn std::any::Any + Send>) -> Error {
     Error::from_reason(format!("{label} panicked: {}", message.unwrap_or_default()))
 }
 
-fn compile_style_core(style: &str, fixed: bool) -> Result<ml2drender::CompiledStyle> {
+fn compile_style_core(style: &str, fixed: bool) -> Result<ml2d_render::CompiledStyle> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if fixed { ml2drender::CompiledStyle::compile_fixed(style) } else { ml2drender::CompiledStyle::compile(style) }
+        if fixed {
+            ml2d_render::CompiledStyle::compile_fixed(style)
+        } else {
+            ml2d_render::CompiledStyle::compile(style)
+        }
     }))
     .map_err(|p| panic_error("style compiler", p))?
     .map_err(error)
@@ -195,11 +199,11 @@ fn compile_style_core(style: &str, fixed: bool) -> Result<ml2drender::CompiledSt
 #[napi]
 pub struct CompiledStyle {
     /// `None` once disposed. Live renderers keep their own `Arc` clones of the compiled style.
-    inner: Option<Arc<ml2drender::CompiledStyle>>,
+    inner: Option<Arc<ml2d_render::CompiledStyle>>,
 }
 
 impl CompiledStyle {
-    fn shared(&self) -> Result<&Arc<ml2drender::CompiledStyle>> {
+    fn shared(&self) -> Result<&Arc<ml2d_render::CompiledStyle>> {
         self.inner.as_ref().ok_or_else(|| Error::from_reason("CompiledStyle has been disposed"))
     }
 }
@@ -228,7 +232,7 @@ pub struct CompileStyleTask {
 }
 
 impl Task for CompileStyleTask {
-    type Output = ml2drender::CompiledStyle;
+    type Output = ml2d_render::CompiledStyle;
     type JsValue = CompiledStyle;
 
     fn compute(&mut self) -> Result<Self::Output> {
@@ -335,12 +339,20 @@ impl Renderer {
         let bbox =
             <[f64; 4]>::try_from(view.bbox).map_err(|_| Error::from_reason("bbox must be [minX, minY, maxX, maxY]"))?;
         let ProjectedView { projjson, bearing, width, height, pixel_ratio, margin, tiled, .. } = view;
-        let view =
-            ml2drender::reproject::ProjectedView { projjson, bbox, bearing, width, height, pixel_ratio, margin, tiled };
+        let view = ml2d_render::reproject::ProjectedView {
+            projjson,
+            bbox,
+            bearing,
+            width,
+            height,
+            pixel_ratio,
+            margin,
+            tiled,
+        };
         with(self.shared()?, |r| r.set_projected_view(&view))?.map_err(error)
     }
 
-    /// The source `export_tile` returns (see `ml2drender::Renderer::set_export_source`); null for none.
+    /// The source `export_tile` returns (see `ml2d_render::Renderer::set_export_source`); null for none.
     #[napi]
     pub fn set_export_source(&self, source: Option<String>) -> Result<()> {
         with(self.shared()?, |r| r.set_export_source(source.as_deref()))?.map_err(error)
@@ -376,7 +388,7 @@ impl Renderer {
         with(self.shared()?, |r| r.set_style(&style))?.map_err(error)
     }
 
-    /// Apply a JSON array of layer edits atomically (see `ml2drender::Renderer::apply_layer_edits_json`).
+    /// Apply a JSON array of layer edits atomically (see `ml2d_render::Renderer::apply_layer_edits_json`).
     #[napi]
     pub fn apply_layer_edits(&self, json: String) -> Result<()> {
         with(self.shared()?, |r| r.apply_layer_edits_json(&json))?.map_err(error)
@@ -387,7 +399,7 @@ impl Renderer {
         with(self.shared()?, |r| r.set_ticket(ticket as u64))
     }
 
-    /// The render of `ticket` is over (see `ml2drender::Renderer::end_ticket`).
+    /// The render of `ticket` is over (see `ml2d_render::Renderer::end_ticket`).
     #[napi]
     pub fn end_ticket(&self, ticket: f64) -> Result<()> {
         with(self.shared()?, |r| r.end_ticket(ticket as u64))
@@ -401,7 +413,7 @@ impl Renderer {
     /// Break labels into lines like GL JS instead of by UAX #14.
     #[napi]
     pub fn set_gl_js_line_breaks(&self, enabled: bool) -> Result<()> {
-        let mode = if enabled { ml2drender::LineBreaking::GlJs } else { ml2drender::LineBreaking::Unicode };
+        let mode = if enabled { ml2d_render::LineBreaking::GlJs } else { ml2d_render::LineBreaking::Unicode };
         with(self.shared()?, |r| r.set_line_breaking(mode))
     }
 
@@ -429,7 +441,7 @@ impl Renderer {
         Ok(AsyncTask::new(Render { inner: self.shared()?.clone(), oldest: oldest as u64, export: false }))
     }
 
-    /// The export source's tile (see `ml2drender::Renderer::export_tile`), keeping the tiles of renders with
+    /// The export source's tile (see `ml2d_render::Renderer::export_tile`), keeping the tiles of renders with
     /// tickets from `oldest` on.
     #[napi(ts_return_type = "Promise<Uint8Array>")]
     pub fn export_tile(&self, oldest: f64) -> Result<AsyncTask<Render>> {
@@ -518,10 +530,10 @@ impl Task for Encode {
         let (rgba, w, h) = (self.rgba.as_slice(), self.width, self.height);
         let format = self.format;
         std::panic::catch_unwind(|| match format {
-            Format::Png => ml2drender::encode_png(rgba, w, h),
-            Format::Webp(None) => ml2drender::encode_webp(rgba, w, h),
-            Format::Webp(Some(q)) => ml2drender::encode_webp_lossy(rgba, w, h, q),
-            Format::Jpeg(q) => ml2drender::encode_jpeg(rgba, w, h, q),
+            Format::Png => ml2d_render::encode_png(rgba, w, h),
+            Format::Webp(None) => ml2d_render::encode_webp(rgba, w, h),
+            Format::Webp(Some(q)) => ml2d_render::encode_webp_lossy(rgba, w, h, q),
+            Format::Jpeg(q) => ml2d_render::encode_jpeg(rgba, w, h, q),
         })
         .map_err(|_| Error::from_reason("encoder panicked"))?
         .map_err(error)

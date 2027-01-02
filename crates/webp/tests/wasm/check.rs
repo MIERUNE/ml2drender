@@ -40,6 +40,26 @@ pub extern "C" fn lossy_parity() {
     assert!(stream.finish().is_ok());
     drop(band);
 
+    // A noisy image exercises multiple output chunks and wide coefficients
+    // under the same memory limit. Compare against a contiguous scalar encode.
+    {
+        let (w, h) = (513, 385);
+        let mut seed = 1u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [r, g, b, _] = seed.to_le_bytes();
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        let expected = webp_reference::encode_lossy_rgba8(&rgba, w, h, 100).unwrap();
+        assert!(expected.len() > 128 * 1024);
+        let mut stream = webp::LossyRowEncoder::start(w, h, true, 100).unwrap();
+        for band in rgba.chunks(37 * w as usize * 4) {
+            stream.push_rows(band).unwrap();
+        }
+        assert_eq!(stream.finish().unwrap(), expected);
+    }
+
     // Exercise every eight-pixel tail, padded macroblocks, saturated
     // colors, and sharp changes across predictor boundaries.
     for w in 29u32..=36 {

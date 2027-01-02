@@ -375,3 +375,87 @@ fn wide_inline_images_on_lines_collide_up_to_their_edges() {
         assert_eq!(icons_drawn("right", east_to_west), [-230, 20, 90, 190, 230]);
     }
 }
+
+#[test]
+fn direct_text_field_get_matches_vm_evaluation_across_types_and_edits() {
+    use serde_json::json;
+    let range = synthetic_glyph_range(
+        &[
+            '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '-', 'a', 'b', 'c', 'e', 'f', 'l', 'r', 's', 't',
+            'u', 'A', 'B', 'C', 'E', 'F', 'L', 'R', 'S', 'T', 'U', '[', ']', ',', '"', '{', '}', ':', 'n',
+        ],
+        8,
+        10,
+        -8,
+        10,
+    );
+    let data = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "properties": {"v": "abc"}, "geometry": {"type": "Point", "coordinates": [-120.0, 40.0]}},
+            {"type": "Feature", "properties": {"v": 42}, "geometry": {"type": "Point", "coordinates": [-60.0, 40.0]}},
+            {"type": "Feature", "properties": {"v": true}, "geometry": {"type": "Point", "coordinates": [0.0, 40.0]}},
+            {"type": "Feature", "properties": {"v": null}, "geometry": {"type": "Point", "coordinates": [60.0, 40.0]}},
+            {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [120.0, 40.0]}},
+            {"type": "Feature", "properties": {"v": [1, 2], "alt": "BC"}, "geometry": {"type": "Point", "coordinates": [-60.0, -40.0]}},
+            {"type": "Feature", "properties": {"v": {"a": 1}, "alt": "DE"}, "geometry": {"type": "Point", "coordinates": [60.0, -40.0]}}
+        ]
+    });
+    let make_style = |text_field: J, transform: &str| {
+        json!({
+            "version": 8,
+            "glyphs": "/glyphs/{fontstack}/{range}",
+            "sources": {"pts": {"type": "geojson", "data": data}},
+            "layers": [{
+                "id": "lbl",
+                "type": "symbol",
+                "source": "pts",
+                "layout": {
+                    "text-field": text_field,
+                    "text-font": ["Test Font"],
+                    "text-transform": transform,
+                    "text-allow-overlap": true
+                },
+                "paint": {"text-color": "#111111"}
+            }]
+        })
+        .to_string()
+    };
+    let render = |r: &mut Renderer| {
+        for need in r.needs() {
+            r.provide(&need.url, Some(&range));
+        }
+        assert!(r.needs().is_empty());
+        r.render().unwrap()
+    };
+    let view = View::tile(0, 0, 0, 256);
+
+    for transform in ["none", "uppercase"] {
+        // `["concat", ["to-string", ["get", "v"]]]` bypasses the `DirectGet` extractor and goes through the VM.
+        let mut reference =
+            Renderer::new(&make_style(json!(["concat", ["to-string", ["get", "v"]]]), transform), view).unwrap();
+        assert!(reference.style.layers[0].text_field_get.is_none());
+        let expected = render(&mut reference);
+        assert!(expected.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+
+        for expr in [json!(["get", "v"]), json!(["to-string", ["get", "v"]])] {
+            let mut r = Renderer::new(&make_style(expr, transform), view).unwrap();
+            assert_eq!(r.style.layers[0].text_field_get.as_deref(), Some("v"));
+            assert_eq!(render(&mut r), expected);
+            // Editing `text-field` must keep `text_field_get` synchronized with the new expression.
+            r.set_layout_property("lbl", "text-field", json!(["get", "alt"])).unwrap();
+            assert_eq!(r.style.layers[0].text_field_get.as_deref(), Some("alt"));
+            let edited = render(&mut r);
+            let mut fresh =
+                Renderer::new(&make_style(json!(["concat", ["to-string", ["get", "alt"]]]), transform), view).unwrap();
+            assert_eq!(edited, render(&mut fresh));
+
+            r.set_layout_property("lbl", "text-field", json!(["concat", "a", ["get", "alt"]])).unwrap();
+            assert!(r.style.layers[0].text_field_get.is_none());
+            let edited_concat = render(&mut r);
+            let mut fresh_concat =
+                Renderer::new(&make_style(json!(["concat", "a", ["get", "alt"]]), transform), view).unwrap();
+            assert_eq!(edited_concat, render(&mut fresh_concat));
+        }
+    }
+}

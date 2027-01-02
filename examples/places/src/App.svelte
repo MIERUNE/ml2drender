@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Map, Marker, Overlay, type Camera } from '@ml2d/svelte';
-  import type { MapPointerEvent, StyleSpecification, SubmitOutcome } from '@ml2d/render';
+  import type { StyleSpecification, SubmitOutcome } from '@ml2d/render';
+  import type { MapPointerEvent } from '@ml2d/render/browser';
   import {
     basemaps, buildingLayers, buildingSources, categories, defaultColor, loadBasemap, pickLayers, placeLayers, places, placeSources, slots,
     type Basemap, type Category, type Place,

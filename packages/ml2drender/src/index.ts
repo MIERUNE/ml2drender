@@ -32,23 +32,10 @@ export {
   createGlobeMotion, createMercatorMotion,
   type MercatorMotion, type MercatorMotionOptions, type MercatorAnimation, type MercatorSample,
 } from './motion.ts';
-export {
-  attachMapCanvas, createCanvasPresenter,
-  type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection, type MapCanvasSession,
-  type CanvasPresenter, type DisplayPresenter, type ViewportSize,
-} from './browser.ts';
-export {
-  attachMapPicking, type MapPickingFrame, type MapPickingOptions, type MapPickingSession, type MapPointerEvent,
-} from './picking.ts';
 export type { MapOverlay } from './overlays.ts';
 export {
   createOverlayCollector, type OverlayCollector, type OverlayOrderOptions, type OverlayRegistration,
 } from './collector.ts';
-export {
-  createWorkerSession, serveWorkerSession,
-  type WorkerEndpoint, type WorkerMapSession, type WorkerPresentedMap, type WorkerPresentedMapStore,
-  type WorkerServerContext, type WorkerServerOptions, type WorkerSessionFactory, type WorkerSessionOptions,
-} from './worker-session.ts';
 export type {
   ClusterFeature, ClusterLeavesOptions, FeatureGeometry, FeatureQueryOptions, FeatureQueryResult,
   QueryGeometry, QueryPoint, RenderedFeature, SourceFeature, SourceQueryOptions, SourceQueryResult, SourceTarget,
@@ -90,9 +77,18 @@ export type GlyphLoader = (
 /** Options of `MapRenderer.init`. */
 export interface InitOptions extends CommonInitOptions {
   cache?: CommonInitOptions['cache'] & {
-    /** Share compiled base styles, decoded glyphs and sprite sheets within an explicit scope. Requires
-     * `ttlMs: 0`. Use separate caches when the same URL can return different bytes. See `createCache`. */
+    /** Share compiled base styles, decoded glyphs and sprite sheets within an explicit scope. Defaults
+     * `ttlMs` to `0`; a positive `ttlMs` is rejected. Use separate caches when the same URL can return
+     * different bytes. See `createCache`. */
     shared?: SharedCache;
+    /**
+     * Reuse compiled styles across resource expiration. Defaults to false unless an explicit Wasm cache enables it.
+     * Each Wasm instance retains up to four styles within an estimated 32 MiB
+     * budget for JSON keys, compiled data and inline GeoJSON indexes. Larger
+     * styles still render without reuse. With zero TTL, renderers of the same
+     * Wasm module share the cache. Downloaded resources still follow ttlMs.
+     */
+    reuseStyle?: boolean;
     /** Set it to `false` to keep this renderer's sprite sheets out of `shared`, such as when its loader
      * serves images of the request under a fixed URL. Defaults to `true`. */
     reuseSprites?: boolean;
@@ -119,7 +115,10 @@ export interface InitOptions extends CommonInitOptions {
   /**
    * In blocking draws, discover glyphs as sources arrive, overlapping font I/O with slower tiles.
    * A custom `loadGlyphs` runs once no more tiles with labels are missing. With range URLs, each draw can
-   * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization. Default false.
+   * retain up to 32 MiB of early responses (1 MiB with zero TTL) until rasterization.
+   * By default, only Web Mercator tiles without a `margin` do this. Pictures that need several vector tiles
+   * spend more CPU time with it, as each arrival scans the labels again. `true` applies it to every blocking draw,
+   * `false` to none.
    * A tile with exclusive use of its renderer can paint up to 4 MiB of its final pixels during a slow glyph
    * request. One Wasm instance can hold one such output, including across renderers.
    * Other draws continue loading and paint normally when ready.
@@ -246,7 +245,8 @@ export function createMapSession(options: SessionOptions = {}): MapSession {
       error => error instanceof Error ? error.message : String(error),
     );
     const gpu = await opening;
-    const progressive = options.progressive ?? (cacheTtl(options) > 0 && cacheTiles(options) === 'lru');
+    const ttlMs = cacheTtl(options, options.cache?.shared ? 0 : undefined);
+    const progressive = options.progressive ?? (ttlMs > 0 && cacheTiles(options) === 'lru');
     return createBackend(
       style,
       { ...options, ...(typeof gpu === 'object' && { wasm: gpu.module }), localIdeographFontFamily, onResourceError },

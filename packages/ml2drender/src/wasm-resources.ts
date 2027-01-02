@@ -112,7 +112,7 @@ export class WasmResourceLoader {
     onCrash: (error: unknown) => void,
   ) {
     this.wasm = wasm;
-    this.discoverBetweenDraws = !!settings.onInvalidate && (!!settings.onArrival || settings.overlapGlyphs);
+    this.discoverBetweenDraws = !!settings.onInvalidate && (!!settings.onArrival || !!settings.overlapGlyphs);
     this.settings = this.discoverBetweenDraws ? {
       ...settings,
       loadResource: backgroundLoader(settings.loadResource),

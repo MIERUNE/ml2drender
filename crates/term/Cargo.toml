@@ -1,5 +1,5 @@
 [package]
-name = "ml2drender-term"
+name = "ml2d-term"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -7,7 +7,7 @@ license.workspace = true
 publish = false
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
-ml2drender = { path = "../core", features = ["scene-capture"] }
+ml2d-render = { path = "../core", features = ["scene-capture"] }
 serde_json.workspace = true
 unicode-segmentation = "1.13"
 unicode-width = "0.2"

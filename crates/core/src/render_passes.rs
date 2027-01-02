@@ -186,12 +186,13 @@ impl Renderer {
         use render::BucketKey;
         ctx.release_clipped_fills(layer.bucket_id);
         let Some(buckets_map) = src.buckets() else { return };
-        let key = BucketKey::geometry(layer, ctx);
+        let crs_key = ctx.transform.crs_key();
         for buckets in buckets_map.borrow().values() {
             buckets.borrow_mut().retain(|k, _| match k {
                 BucketKey::Globe { layout, .. } => *layout != layer.bucket_id,
                 BucketKey::RoundedFill { layout, .. } if rounded => *layout != layer.bucket_id,
-                _ => *k != key,
+                BucketKey::Geometry { layout, crs, .. } => *layout != layer.bucket_id || *crs != crs_key,
+                _ => true,
             });
         }
     }

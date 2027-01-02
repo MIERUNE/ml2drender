@@ -4,9 +4,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  attachMapCanvas, createGlobeMotion, createMapSession, transformGlobeView, transformMercatorView,
-  type GlobeProjection, type MapCanvasProjection, type MapSession, type PresentedMap, type StyleSpecification, type View,
+  createGlobeMotion, createMapSession, transformGlobeView, transformMercatorView,
+  type GlobeProjection, type MapSession, type PresentedMap, type StyleSpecification, type View,
 } from '../src/index.ts';
+import { attachMapCanvas, type MapCanvasProjection } from '../src/browser-entry.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 

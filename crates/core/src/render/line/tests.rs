@@ -375,7 +375,7 @@ fn projected_raw_line_preserves_curvature() {
         #[cfg(feature = "scene-capture")]
         None,
     );
-    let key = crate::render::BucketKey::geometry(&style.layers[0], &ctx);
+    let key = crate::render::BucketKey::geometry(&style.layers[0], &ctx, &tf.tile);
     let bucket = tf.cached_bucket::<LineBucket>(key).unwrap();
     let geom = bucket.geom.borrow();
     let LineGeom::Raw(raw) = &*geom else { panic!("expected fast path") };
@@ -544,7 +544,7 @@ fn projected_thin_dashes_fall_back_before_blending_any_path() {
         line.draw_quad_paths(
             &painter,
             target,
-            line.quad.unwrap(),
+            |p| line.quad.unwrap().eval(p),
             paths.iter().map(|p| p.iter().copied()),
             false,
             dash,

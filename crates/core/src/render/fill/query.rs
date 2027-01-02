@@ -30,7 +30,7 @@ pub(in crate::render) fn query(
         if subset.is_some_and(<[_]>::is_empty) {
             continue;
         }
-        let bucket = fill_geometry(layer, ctx, tf, 0.0, false);
+        let bucket = fill_geometry_of(subset, layer, ctx, tf, 0.0, false);
         if bucket.groups.is_empty() {
             continue;
         }

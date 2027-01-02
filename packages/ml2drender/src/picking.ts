@@ -1,7 +1,7 @@
 import { canvasPoint } from './browser.ts';
 import type { FeatureQueryOptions, FeatureQueryResult, QueryGeometry, RenderedFeature } from './query.ts';
 
-/** What {@link attachMapPicking} reads from a {@link MapSession} or {@link WorkerMapSession}. */
+/** What {@link attachMapPicking} reads from a {@link index.MapSession | MapSession} or {@link WorkerMapSession}. */
 export interface MapPickingSession {
   readonly presented: {
     getSnapshot(): MapPickingFrame | undefined;

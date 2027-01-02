@@ -359,6 +359,12 @@ impl Transform {
         self.warp.as_ref().map(|w| w.crs_key)
     }
 
+    /// The copy of the world that a mesh of `tile` is for. A tilted flat map shows each in its own perspective, so they
+    /// cannot share meshes. Elsewhere they can.
+    pub(crate) fn world_copy(&self, tile: &RenderTile) -> i32 {
+        if self.warp.as_ref().is_some_and(|w| w.is_tilted_plane()) { tile.wrap } else { 0 }
+    }
+
     /// See `Warp::pixel_grid`.
     pub fn pixel_grid(&self) -> Option<crate::reproject::PixelGrid> {
         self.warp.as_ref().map(|w| w.pixel_grid())

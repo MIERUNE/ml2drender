@@ -44,8 +44,16 @@ pub(super) enum LayerInput<'a, 'p> {
     Background,
     Raster,
     Dem,
-    Symbols { placed: &'p symbol::fade::Placed, group: usize },
-    Features { name: &'a str, src: &'a Source },
+    Symbols {
+        placed: &'p symbol::fade::Placed,
+        group: usize,
+    },
+    #[cfg(feature = "gpu-prototype")]
+    Batch(&'a crate::batch::Batch),
+    Features {
+        name: &'a str,
+        src: &'a Source,
+    },
     Unsupported,
 }
 
@@ -66,6 +74,10 @@ impl Renderer {
             }
             LayerType::Fill | LayerType::FillExtrusion | LayerType::Line | LayerType::Circle | LayerType::Heatmap => {
                 let (name, src) = self.sources.get_key_value(layer.source()?)?;
+                #[cfg(feature = "gpu-prototype")]
+                if let Some(batch) = src.batch() {
+                    return Some(LayerInput::Batch(batch));
+                }
                 LayerInput::Features { name, src }
             }
             // CPU skips these layers. WebGPU reports them to the host.
@@ -156,6 +168,9 @@ impl Renderer {
                     self.draw_raster(main, &params, lctx, src, i, raster_animation);
                 }
             }
+            // Only WebGPU consumes the projected batch in this prototype.
+            #[cfg(feature = "gpu-prototype")]
+            LayerInput::Batch(_) => {}
             LayerInput::Features { name, src } => {
                 // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
                 let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);

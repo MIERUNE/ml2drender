@@ -417,8 +417,10 @@ for (const [name, call] of cases) {
       { id: 'child', type: 'circle', source: 'g', filter: false, paint: { 'circle-color': 'lime' } },
     ],
   } as unknown as StyleSpecification;
-  const cache = { ttlMs: 0, reuseStyle: true };
-  for (const session of [createWasmSession({ wasm, cache }), createNodeSession({ cache })]) {
+  for (const session of [
+    createWasmSession({ wasm, cache: { ttlMs: 0, reuseStyle: true } }),
+    createNodeSession({ cache: { ttlMs: 0 } }),
+  ]) {
     const pixel = async (parent: unknown, child: unknown) => {
       const filters = [parent, child];
       const layers = original.layers.map((layer, i) => ({ ...layer, filter: filters[i] }) as typeof layer);

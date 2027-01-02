@@ -181,10 +181,10 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2d/render`; `@ml2d/render-node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
 | `cache.clock` | `performance.now` | Current time in milliseconds, for resource ages and retry delays. It is separate from the `nowMs` of a render. Inject one to test expiration. |
 | `cache.reuseStyle` | `false` without an explicit cache | Wasm only. Reuse up to four compiled styles per instance within an estimated 32 MiB, including exact JSON keys and inline GeoJSON indexes. An explicit cache enables this within its own budget. Set `false` to opt out for a particular renderer. |
-| `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
+| `cache.shared` | none | Wasm only. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. Defaults `cache.ttlMs` to `0`; a positive `ttlMs` is rejected. |
 | `shared.preloadGlyphs(glyphs, { font, codepoints }, pbf, wasm?, memoryLimit?)` | | Add characters to a cache from `createCache()` before text needs them. Pass the same module and memory limit as the renderer. For a browser map on the main thread, that is `512 * 1024 * 1024` unless you set another. Characters absent from the PBF count as missing from the font. |
 | `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
-| `overlapGlyphs` | `false` | Wasm only. In blocking draws, start glyph requests while slower sources are loading. The browser demo enables this. Progressive `MapSession` views do this automatically. |
+| `overlapGlyphs` | Web Mercator `renderTile` without `margin` | Wasm only. In blocking draws, start glyph requests while slower sources are loading. `true` applies it to every blocking draw, `false` to none. Progressive `MapSession` views do this automatically. |
 | `localIdeographFontFamily` | `false` (sessions: `'sans-serif'`) | Wasm only. A CSS font family to draw Chinese, Japanese and Korean characters with the device's fonts, as GL JS does by default. Sessions with `loadGlyphs` default to `false`. Pass `false` to always use the style's glyphs. It avoids most glyph requests on such maps, but the picture depends on the device. Hosts without `OffscreenCanvas` keep downloading. |
 | `localIdeographLang` | page or browser language | Language tag for regional shapes of those characters, such as `'ja'`. |
 | `loadGlyphs` | none | Wasm only. `(requests, signal)` receives the missing characters of a draw as `{ font, codepoints }[]` and returns one glyph PBF (or `null`) for each, in the same order. Without it, glyphs come from `loadResource` in ranges of 256 characters. |
@@ -204,7 +204,7 @@ import { createCache, MapRenderer } from '@ml2d/render';
 const shared = createCache({ styleBytes: 32 << 20, glyphBytes: 8 << 20, spriteBytes: 8 << 20, maxAgeMs: 300_000 });
 
 async function render(tile: Parameters<MapRenderer['renderTile']>[0]) {
-  const renderer = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0, shared } });
+  const renderer = await MapRenderer.init(style, { wasm, cache: { shared } });
   try {
     return await renderer.renderTile(tile);
   } finally {
@@ -229,9 +229,9 @@ For vector sources with `promoteId`, filters, sort keys and symbol text and icon
 
 Concurrent requests for the same URL on one renderer share a download. Pass the request's `AbortSignal` to `renderTile(tile, { signal })` or `renderView(view, { signal })`. Forward the signal that the renderer supplies to `loadResource` and `loadGlyphs` to your own I/O. Cancelling one draw leaves shared downloads running for other callers.
 
-Try `overlapGlyphs: true` if a vector tile often arrives before a slower source such as hillshade. A custom `loadGlyphs` runs once all tiles with labels have arrived. While that batch is in flight, a TileJSON response can [start dependent tile requests](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#tilejson-arriving-during-a-custom-glyph-batch). It has no effect when the host returns all tiles in one response. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
+A Web Mercator tile without `margin` requests its glyphs as soon as its vector tile arrives, even while a slower source such as hillshade is loading. Other draws wait for all sources first. `overlapGlyphs: true` makes them overlap too, which [shortened single views by up to 24% but took about 40% more CPU time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/overlap-default.md). `overlapGlyphs: false` turns it off everywhere. A custom `loadGlyphs` runs once all tiles with labels have arrived. While that batch is in flight, a TileJSON response can [start dependent tile requests](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#tilejson-arriving-during-a-custom-glyph-batch). It has no effect when the host returns all tiles in one response. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
 
-Renderers with `cache.ttlMs: 0` share one WASM instance per module and effective memory limit. WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory grows with the number of distinct tiles in flight, by up to [about 1 MiB for each dense 512 px tile](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/concurrent-draws.md). If it reaches `memoryLimit`, the instance stops and every draw on it fails. A host that can receive bursts should limit that number itself. In that measurement, a limit of 32 kept Wasm memory below 40 MiB without slowing the whole set. Choose a lower one where memory is tight:
+Renderers with `cache.ttlMs: 0` share one WASM instance per module and effective memory limit. WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. Unless `overlapGlyphs` is `false`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory grows with the number of distinct tiles in flight, by up to [about 1 MiB for each dense 512 px tile](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/concurrent-draws.md). If it reaches `memoryLimit`, the instance stops and every draw on it fails. A host that can receive bursts should limit that number itself. In that measurement, a limit of 32 kept Wasm memory below 40 MiB without slowing the whole set. Choose a lower one where memory is tight:
 
 ```ts
 import pLimit from 'p-limit';
@@ -358,6 +358,19 @@ await session.submitView({ ...view, bearing: 30 }); // Keeps the grid.
 
 Use the drawing loop above. On the presented map, `project` and `unproject` convert between
 longitude/latitude and CSS pixels, and `queryRenderedFeatures` takes those same pixels.
+`screenToCrs` and `crsToScreen` convert between CSS pixels and the units of `crs` directly, such as
+meters, so that coordinates edited in that CRS need no detour through degrees. GeoJSON sources
+still take longitude and latitude.
+
+```ts
+const map = session.presented.getSnapshot();
+const xy = map?.screenToCrs([event.offsetX, event.offsetY]); // [x, y] in EPSG:32654
+```
+
+Here x points to the right and y up on a map without bearing, whatever axis order the CRS
+defines. In the Japanese plane rectangular CRS, x is thus the easting, which surveyors call Y.
+Both functions return `null` for a frame without an explicit `crs`.
+
 A center outside the CRS is rejected. To restore the style projection, submit a complete
 snapshot without `crs`.
 
@@ -383,7 +396,7 @@ pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
 #### Draw on a canvas in the browser
 
-`attachMapCanvas` from `@ml2d/render` replaces the drawing loop above. It also adds pan, zoom and rotation
+`attachMapCanvas` from `@ml2d/render/browser` replaces the drawing loop above. It also adds pan, zoom and rotation
 by pointer, touch, wheel and keyboard. Your application still owns the view and submits every change.
 The canvas batches nearby resource arrivals during loading. A new camera or style bypasses
 that delay so the next draw can start its downloads promptly. If you implement your own
@@ -392,7 +405,8 @@ for resource updates and retries.
 Give the canvas a size in CSS.
 
 ```ts
-import { attachMapCanvas, createMapSession, type View } from '@ml2d/render';
+import { createMapSession, type View } from '@ml2d/render';
+import { attachMapCanvas } from '@ml2d/render/browser';
 
 const session = createMapSession();
 let view: View = { center: [139.7, 35.7], zoom: 9, width: 1, height: 1 };
@@ -459,7 +473,7 @@ If your framework owns the camera, use `createBrowserSession` with `attachMapCan
 
 #### Draw with WebGPU
 
-Pass `renderer: 'webgpu'` to draw a flat map with the GPU. The option is experimental, and `'cpu'` stays the default.
+Pass `renderer: 'webgpu'` to draw a flat map or a globe with the GPU. The option is experimental, and `'cpu'` stays the default.
 
 ```ts
 const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12, renderer: 'webgpu' });
@@ -468,7 +482,7 @@ map.session.presented.subscribe(frame => console.log(frame?.renderer, frame?.fal
 
 Edits, feature queries, `crs` and the other options work as on the CPU. The pictures agree except for small rounding differences at edges. Pans, zooms and edits of detailed maps on large screens [take less time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/browser-map-webgpu.md), while a map can use more memory and its first frame comes about 0.1 seconds later. The browser downloads a larger Wasm module (2.4 MB instead of 1.9 MB compressed) and no other module. Maps on the CPU do not load any of it.
 
-The CPU draws a frame that WebGPU cannot: in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, for a globe, and for a style with `terrain`. `fallback` of the presented map then gives the reason. Buildings (`fill-extrusion`) appear with this module, although the standard one skips them.
+The CPU draws a frame that WebGPU cannot: in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, and for a style with `terrain`. `fallback` of the presented map then gives the reason. Buildings (`fill-extrusion`) appear with this module, although the standard one skips them.
 
 A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draws it. Reading `image` or calling `readImage()` copies the picture back from the GPU, which is slow, and works until a newer frame is presented. To supply the module yourself, pass `@ml2d/render/webgpu.wasm` as `wasm`.
 
@@ -478,7 +492,7 @@ A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draw
 the same canvas. The session needs `queryable: true` to find features.
 
 ```ts
-import { attachMapPicking } from '@ml2d/render';
+import { attachMapPicking, createBrowserMap } from '@ml2d/render/browser';
 
 const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12, queryable: true });
 const detach = attachMapPicking(map.session, canvas, {
@@ -608,7 +622,8 @@ package keeps its standalone Wasm module with no host imports.
 
 ```ts
 // In the worker module
-import { createMapSession, serveWorkerSession } from '@ml2d/render';
+import { createMapSession } from '@ml2d/render';
+import { serveWorkerSession } from '@ml2d/render/browser';
 
 const wasm = await WebAssembly.compileStreaming(fetch('/ml2drender-interruptible.wasm'));
 serveWorkerSession(self, host => createMapSession({ ...host, wasm, progressive: true }));
@@ -617,7 +632,7 @@ self.postMessage('ready');
 
 ```ts
 // In the application
-import { createWorkerSession } from '@ml2d/render';
+import { createWorkerSession } from '@ml2d/render/browser';
 
 const worker = new Worker(new URL('./map.worker.ts', import.meta.url), { type: 'module' });
 await new Promise<void>((resolve, reject) => {
@@ -837,7 +852,8 @@ Coordinates are CSS pixels from the top left of the displayed image. Size the im
 to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped margin, bearing,
 zoom limits and the active projection. Mercator preserves explicit longitude wraps.
 An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
-return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
+return `null`. For a frame with an explicit CRS, `screenToCrs` and `crsToScreen` use CRS units
+instead, like `project` and `unproject` of `ProjectedRenderer`.
 
 The displayed map also has the `attributions` and `isLoading` of its frame. Use them for a credit line
 that matches the picture and for a loading indicator. See [source attribution](#source-attribution) before
@@ -1087,7 +1103,7 @@ CRSs are given as PROJJSON (`GeographicCRS` or `ProjectedCRS`, or a `BoundCRS` o
   - Exact Cassini-Soldner (as PROJ 9) in place of EPSG's series.
 - **No datum transformations.** Style coordinates (WGS84) are projected as if they were lng/lat on the CRS's ellipsoid.
 - **Axis order:** always easting first, then northing (longitude, latitude), whatever the CRS's declared axis order.
-- **How layers are drawn:** background, fill, line, circle, heatmap and symbol layers are drawn from projected vertices directly into the output. Pixel lengths such as line widths, circle radii and text sizes stay constant on screen. raster, hillshade and color-relief layers are drawn in Web Mercator and warped onto a mesh. Areas outside the projection's domain are transparent.
+- **How layers are drawn:** background, fill, line, circle, heatmap and symbol layers are drawn from projected vertices directly into the output. Pixel lengths such as line widths, circle radii and text sizes stay constant on screen. raster, hillshade and color-relief layers read their Web Mercator tiles at the position of each output pixel. Areas outside the projection's domain are transparent.
 
 ## Other bindings
 
@@ -1097,7 +1113,7 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 - **Node.js (Node-API):** [`@ml2d/render-node`](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
-- **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
+- **Rust:** the `ml2d-render` crate in [`crates/core`](https://github.com/MIERUNE/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
 ### Editing layers in Rust
 
@@ -1106,7 +1122,7 @@ renderer, even when other renderers share the same `CompiledStyle`. The renderer
 camera, feature state and unrelated buckets.
 
 ```rust
-use ml2drender::LayerEdit;
+use ml2d_render::LayerEdit;
 use serde_json::json;
 
 renderer.apply_layer_edits([
@@ -1209,8 +1225,8 @@ if a file fails or lacks a character, then the style's `glyphs` PBF endpoint if 
 The default build uses PBF glyphs only. To opt in, build from source.
 
 ```sh
-cargo build --release --locked -p ml2drender-cli --features font-faces
-cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
+cargo build --release --locked -p ml2d-cli --features font-faces
+cargo build --locked -p ml2d-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
 ```
 
 The `word-breaks` feature adds a dictionary that wraps long labels in Thai, Lao, Khmer and Burmese between words. The
@@ -1267,7 +1283,7 @@ the pinned fonts once after fetching fixtures. The download uses `curl` and `ar`
 
 ```sh
 uv run scripts/prepare-ideograph-fonts.py --download
-ML2D_IDEOGRAPHS=1 ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
+ML2D_IDEOGRAPHS=1 ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2d-cli --features font-faces -- render-tests
 ```
 
 Known gaps include the following.
@@ -1357,7 +1373,7 @@ microseconds spent inside `render()`, excluding fixture loading and image
 comparison. Use these single samples to find expensive cases and confirm
 performance changes with repeated benchmarks.
 
-The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, [`ml2d-png`](crates/png/README.md) and [`ml2d-webp`](crates/webp/README.md), use `ml2d-*`.
+All crates are named `ml2d-*`. The renderer is `ml2d-render`, in `crates/core`, and its Rust path is `ml2d_render`. The product keeps the name ml2drender, as do the CLI binary, the Python and Swift packages and the Wasm file `ml2drender_wasm.wasm`.
 
 All npm packages use the `@ml2d` scope. The two renderer packages keep the directories `packages/ml2drender` and `packages/ml2drender-node`, because benchmarks compare checkouts by these paths and the upstream repository shares them.
 
@@ -1394,11 +1410,11 @@ ml2drender was written largely with AI coding agents, using the MapLibre GL JS i
 Use a release build. The first command isolates tile lookups. The next three run the same test executable against an offline snapshot in the format used by `scripts/bench.ts --omt`. Set `ML2D_OMT` to the directory containing `styles/americana.json` and `cache/`. The final command compares two WASM builds and needs the full snapshot, including the Liberty, Bright and Positron styles and the Tokyo and Berlin resources.
 
 ```sh
-cargo test --release -p ml2drender frame_tile_lookup_cost -- --ignored --nocapture
+cargo test --release -p ml2d-render frame_tile_lookup_cost -- --ignored --nocapture
 export ML2D_OMT=/path/to/snapshot
-ML2D_AA=1 cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
-cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
-ML2D_LABELS=1 cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
+ML2D_AA=1 cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
+cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
+ML2D_LABELS=1 cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
 pnpm bench base=../base head=. --omt "$ML2D_OMT" --tiles 1 --filter americana --paired --thread-cpu --pixels
 ```
 

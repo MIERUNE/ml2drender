@@ -25,13 +25,17 @@ function prepare(source: string, dir: string) {
     if (crate !== 'core') symlinkSync(join(source, 'crates', crate), join(dir, 'crates', crate), 'dir');
   }
   symlinkSync(join(source, 'crates/core/src'), join(dir, 'crates/core/src'), 'dir');
-  for (const file of [example, camera]) copyFileSync(join(root, file), join(dir, file));
+  copyFileSync(join(root, camera), join(dir, camera));
+  // The base can have another crate name, such as ml2drender.
+  const manifest = readFileSync(join(dir, 'crates/core/Cargo.toml'), 'utf8');
+  const crate = manifest.match(/^name = "(.+)"$/m)![1].replaceAll('-', '_');
+  writeFileSync(join(dir, example), readFileSync(join(root, example), 'utf8').replaceAll('ml2d_render::', crate + '::'));
   return dir;
 }
 
 function build(dir: string, wasm: boolean): string {
   const output = execFileSync('cargo', [
-    'build', '--locked', '-p', 'ml2drender', '--manifest-path', join(dir, 'Cargo.toml'),
+    'build', '--locked', '--manifest-path', join(dir, 'crates/core/Cargo.toml'),
     '--target-dir', join(dir, 'target'), '--message-format=json', '--example', 'cache_replay',
     ...(wasm ? ['--target', 'wasm32-unknown-unknown', '--profile', 'wasm'] : ['--release']),
   ], {cwd: root, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 16 * 1024 * 1024});
@@ -129,7 +133,7 @@ if (import.meta.main) {
   const base = resolve(process.argv[2]);
   const baseSha = revision(base);
   const headSha = revision(root);
-  const output = execFileSync('cargo', ['test', '--locked', '-p', 'ml2drender', '--lib',
+  const output = execFileSync('cargo', ['test', '--locked', '-p', 'ml2d-render', '--lib',
     'cache_replay_matches', '--', '--nocapture'], {
     cwd: root, encoding: 'utf8', env: {...process.env, ML2D_CACHE_TRACE: '1'},
     stdio: ['ignore', 'pipe', 'inherit'],

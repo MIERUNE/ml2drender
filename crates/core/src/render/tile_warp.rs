@@ -37,6 +37,26 @@ pub(crate) struct TileScreenQuad {
 }
 
 impl TileScreenQuad {
+    /// Through the corners, the middles of the sides and the center of a `smooth_grid`. It may be far off elsewhere.
+    fn through(warp: &crate::reproject::Warp, grid: &[[f64; 2]]) -> Self {
+        let n = SMOOTH_GRID;
+        let half = n / 2;
+        let s = |i: usize, j: usize| warp.crs_to_screen(grid[j * (n + 1) + i]);
+        let (smm, s0m, spm) = (s(0, 0), s(half, 0), s(n, 0));
+        let (sm0, s00, sp0) = (s(0, half), s(half, half), s(n, half));
+        let (smp, s0p, spp) = (s(0, n), s(half, n), s(n, n));
+        Self {
+            c0: s00,
+            cu: [0.5 * (sp0[0] - sm0[0]), 0.5 * (sp0[1] - sm0[1])],
+            cv: [0.5 * (s0p[0] - s0m[0]), 0.5 * (s0p[1] - s0m[1])],
+            cuu: [0.5 * (sp0[0] + sm0[0]) - s00[0], 0.5 * (sp0[1] + sm0[1]) - s00[1]],
+            cvv: [0.5 * (s0p[0] + s0m[0]) - s00[0], 0.5 * (s0p[1] + s0m[1]) - s00[1]],
+            cuv: [0.25 * (spp[0] - smp[0] - spm[0] + smm[0]), 0.25 * (spp[1] - smp[1] - spm[1] + smm[1])],
+            linear: None,
+            conformal: None,
+        }
+    }
+
     /// The one that gives at `p` what this gives at `p` + `d` (tile units).
     pub(super) fn shifted(&self, d: [f64; 2]) -> Self {
         let [a, b] = d.map(|d| d / (EXTENT * 0.5 + SMOOTH_BUFFER));
@@ -362,7 +382,81 @@ impl TileScreenQuad {
     }
 }
 
+/// Where a level globe shows a tile.
+#[derive(Clone)]
+pub(super) struct GlobeTile {
+    cubic: Rc<Cubic>,
+    /// Close to `to_screen`, and how far off at most.
+    pub(super) quad: (TileScreenQuad, f64),
+    /// How far the width of a stroke is off by its share at most, in the picture. Away from the middle of a globe strokes get
+    /// narrower, and differently in each direction.
+    narrowing: f64,
+}
+
+impl GlobeTile {
+    /// Tile units to output pixels, over the tile and its buffer.
+    #[inline]
+    pub(super) fn to_screen(&self, p: [f64; 2]) -> [f64; 2] {
+        self.cubic.at(p.map(|v| (v - EXTENT / 2.0) / CUBIC_HALF))
+    }
+
+    /// Whether a stroke that reaches `reach` pixels from its centre line looks the same with its width kept.
+    pub(super) fn keeps_width(&self, reach: f64) -> bool {
+        reach * self.narrowing <= 0.02
+    }
+}
+
 impl<'a> Ctx<'a> {
+    /// `None` if the tile bends too much, or for another camera than a globe's without a tilt.
+    pub(super) fn globe_tile(&self, tile: &RenderTile) -> Option<GlobeTile> {
+        self.globe_tiles.borrow_mut().entry(*tile).or_insert_with(|| self.fit_globe_tile(tile)).clone()
+    }
+
+    fn fit_globe_tile(&self, tile: &RenderTile) -> Option<GlobeTile> {
+        const ERROR_PX: f64 = 0.005;
+        let warp = self.transform.warp().filter(|w| w.is_globe() && w.tilt().is_none())?;
+        if tile.canonical.z == 0 || warp.world_range(tile).is_some() {
+            return None;
+        }
+        let grid = &Self::smooth_grid(warp, tile)?.0;
+        let quad = TileScreenQuad::through(warp, grid);
+        let grid: Vec<_> = grid.iter().map(|&p| warp.crs_to_screen(p)).collect();
+        let cubic = Rc::new(Cubic::fit(&grid));
+        if cubic.error > ERROR_PX {
+            return None;
+        }
+        let n = SMOOTH_GRID;
+        let screen = |i: usize, j: usize| grid[j * (n + 1) + i];
+        let at = |i: usize| EXTENT / 2.0 + CUBIC_HALF * (i as f64 / (n / 2) as f64 - 1.0);
+        let to_world = self.tile_to_world(tile);
+        let per_pixel = EXTENT / (self.tile_px(tile) * (at(2) - at(0)) * self.transform.pixel_ratio);
+        let size = warp.output_size().map(|v| v as f64);
+        let (mut off, mut narrowing) = (0.0f64, 0.0f64);
+        for j in 0..=n {
+            let world_y = (to_world([0.0, at(j)])[1] / self.transform.world_size).clamp(0.0, 1.0);
+            let k = per_pixel * warp.globe_pitched_correction([0.5, world_y]);
+            for i in 0..=n {
+                let (p, q) = (screen(i, j), quad.eval([at(i), at(j)]));
+                off = off.max((p[0] - q[0]).hypot(p[1] - q[1]));
+                if !(1..n).contains(&i) || !(1..n).contains(&j) {
+                    continue;
+                }
+                // Only the part of the tile that shows matters, up to the next node.
+                let next = [screen(i + 1, j), screen(i, j + 1)];
+                let near = next.iter().map(|q| (p[0] - q[0]).hypot(p[1] - q[1])).fold(0.0, f64::max);
+                if (0..2).all(|a| p[a] >= -near && p[a] <= size[a] + near) {
+                    // What one pixel to the east and to the south becomes.
+                    let side = |a: [f64; 2], b: [f64; 2]| [(b[0] - a[0]) * k, (b[1] - a[1]) * k];
+                    let (e, s) = (side(screen(i - 1, j), screen(i + 1, j)), side(screen(i, j - 1), screen(i, j + 1)));
+                    for v in [e[0].hypot(e[1]) - 1.0, s[0].hypot(s[1]) - 1.0, e[0] * s[0] + e[1] * s[1]] {
+                        narrowing = narrowing.max(v.abs());
+                    }
+                }
+            }
+        }
+        (narrowing < 0.1).then_some(GlobeTile { cubic, quad: (quad, off), narrowing })
+    }
+
     pub(super) fn tile_smooth_entry(&self, tile: &RenderTile) -> (TileSmooth, Option<TileScreenQuad>) {
         *self.smooth_tiles.borrow_mut().entry(*tile).or_insert_with(|| {
             self.transform.warp().map_or((TileSmooth::Rough, None), |warp| Self::grid_smoothness(warp, tile))
@@ -491,20 +585,7 @@ impl<'a> Ctx<'a> {
         let shift = warp.central_x().map_or(0.0, |c| (c - (id.x as f64 + 0.5) / ntiles).round());
         let quad = if tile.wrap as f64 == shift {
             let half = n / 2;
-            let s = |i: usize, j: usize| warp.crs_to_screen(grid[j * (n + 1) + i]);
-            let (smm, s0m, spm) = (s(0, 0), s(half, 0), s(n, 0));
-            let (sm0, s00, sp0) = (s(0, half), s(half, half), s(n, half));
-            let (smp, s0p, spp) = (s(0, n), s(half, n), s(n, n));
-            let mut q = TileScreenQuad {
-                c0: s00,
-                cu: [0.5 * (sp0[0] - sm0[0]), 0.5 * (sp0[1] - sm0[1])],
-                cv: [0.5 * (s0p[0] - s0m[0]), 0.5 * (s0p[1] - s0m[1])],
-                cuu: [0.5 * (sp0[0] + sm0[0]) - s00[0], 0.5 * (sp0[1] + sm0[1]) - s00[1]],
-                cvv: [0.5 * (s0p[0] + s0m[0]) - s00[0], 0.5 * (s0p[1] + s0m[1]) - s00[1]],
-                cuv: [0.25 * (spp[0] - smp[0] - spm[0] + smm[0]), 0.25 * (spp[1] - smp[1] - spm[1] + smm[1])],
-                linear: None,
-                conformal: None,
-            };
+            let mut q = TileScreenQuad::through(warp, grid);
             const ERR2_MAX: f64 = 0.005 * 0.005;
             let mut lin_ok = q.cuu[0].abs() + q.cvv[0].abs() + q.cuv[0].abs() <= 0.005
                 && q.cuu[1].abs() + q.cvv[1].abs() + q.cuv[1].abs() <= 0.005;
@@ -597,11 +678,20 @@ impl<'a> Ctx<'a> {
         };
         // A globe is split as MapLibre GL JS splits it, to draw the same chords.
         if warp.is_globe() {
-            let cell = granularity.cell(tile.canonical.z);
+            let cell = self.globe_cell(granularity, tile.canonical.z);
             return Some((project, f64::INFINITY, Split::Grid { cell, unit: 1.0 }));
         }
         let step = self.adaptive_step(tile);
         Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX, Split::Even(step)))
+    }
+
+    /// `Granularity::cell` for the map that is drawn. A tilted flat map does not bend, and rounding the ends of short
+    /// pieces would turn them, and with them the offset of a line.
+    pub(super) fn globe_cell(&self, granularity: Granularity, z: u8) -> f64 {
+        match self.transform.warp() {
+            Some(warp) if warp.globeness() == 0. => f64::INFINITY,
+            _ => granularity.cell(z),
+        }
     }
 
     /// The bicubic that stands in for the projection over a tile and its buffer, if one is close enough.

@@ -9,6 +9,7 @@
  * @module
  */
 import { createRequire } from 'node:module';
+import { Arrivals, glyphPattern, overlapsByDefault } from '../../ml2drender/src/arrivals.ts';
 import { RenderDownloads, type SharedDownload, waitFor } from '../../ml2drender/src/downloads.ts';
 import { forgetFeatureState, syncFeatureState } from '../../ml2drender/src/feature-state.ts';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
@@ -136,6 +137,8 @@ const binding = load();
 
 interface PendingFetch extends SharedDownload {
   maxTicket: number;
+  /** Draws that keep the response, as a later tile may need more letters of the same range. */
+  glyphWaiters?: Set<Arrivals>;
 }
 
 interface Core {
@@ -357,7 +360,7 @@ class NativeBackend implements Backend {
     native.setTicket(ticket);
   }
 
-  #fetch(core: Core, url: string, ticket: number, downloads?: RenderDownloads): Promise<void> {
+  #fetch(core: Core, url: string, ticket: number, downloads?: RenderDownloads, glyphs?: Arrivals): Promise<void> {
     throwIfAborted(downloads?.signal);
     let entry = core.pending.get(url);
     if (entry) {
@@ -369,10 +372,11 @@ class NativeBackend implements Backend {
         forget: () => core.pending.get(url) === created && core.pending.delete(url),
       };
       created.request = Promise.resolve()
-        .then(() => this.#loadResource(url, controller.signal))
+        .then(() => glyphs?.lookup(url) ?? this.#loadResource(url, controller.signal))
         .then(async (loaded) => {
           if (controller.signal.aborted || this.#disposed || core.inFlight === 0) return;
           const bytes = resourceBytes(loaded, url);
+          if (created.glyphWaiters) for (const draw of created.glyphWaiters) draw.remember(url, bytes);
           const failures = await this.#withNative(core, async () => {
             if (controller.signal.aborted || this.#disposed || core.inFlight === 0) return null;
             core.native.setTicket(created.maxTicket);
@@ -386,6 +390,7 @@ class NativeBackend implements Backend {
       core.pending.set(url, created);
       entry = created;
     }
+    if (glyphs) (entry.glyphWaiters ??= new Set()).add(glyphs);
     return waitFor(entry, downloads);
   }
 
@@ -417,6 +422,8 @@ class NativeBackend implements Backend {
       }
     };
     let downloads: RenderDownloads | undefined;
+    const pattern = source === null && overlapsByDefault(view) ? glyphPattern(this.snapshot.glyphs) : undefined;
+    let arrivals: Arrivals | undefined;
     try {
       for (let round = 0; ; round++) {
         throwIfAborted(signal);
@@ -442,8 +449,16 @@ class NativeBackend implements Backend {
           releaseHeld();
           continue;
         }
-        if (round >= 32) throw new Error('Resource requests did not settle');
         if (signal || step.urls.length > 1) downloads ??= new RenderDownloads(signal);
+        if (pattern && (arrivals || step.urls.length > 1)) {
+          // Resumes as soon as a source arrives, to request what it needs next. It limits the rounds itself.
+          arrivals ??= new Arrivals((this.#ttlMs === 0 ? 1 : 32) * 1024 * 1024);
+          const waiting = arrivals.wait(step.urls, pattern, (url, glyphs) => this.#fetch(core, url, ticket, downloads, glyphs));
+          releaseHeld();
+          await waiting;
+          continue;
+        }
+        if (round >= 32) throw new Error('Resource requests did not settle');
         const fetching = step.urls.map(url => this.#fetch(core, url, ticket, downloads));
         releaseHeld();
         await Promise.all(fetching);
@@ -453,6 +468,7 @@ class NativeBackend implements Backend {
       throw error;
     } finally {
       releaseHeld();
+      arrivals?.close();
       downloads?.close();
       core.tickets.delete(ticket);
       // Another render may be using the addon now, so the next one to draw passes it on.

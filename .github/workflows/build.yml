@@ -41,10 +41,10 @@ jobs:
       matrix:
         include:
           - { name: workspace, args: "" }
-          - { name: font-faces, args: "-p ml2drender -p ml2drender-cli --features font-faces" }
-          - { name: gpu-prototype, args: "-p ml2drender --lib --no-default-features --features gpu-prototype" }
-          - { name: gpu-with-cpu-buildings, args: "-p ml2drender --lib --features gpu-prototype,cpu-extrusion" }
-          - { name: default, args: "-p ml2drender --lib" }
+          - { name: font-faces, args: "-p ml2d-render -p ml2d-cli --features font-faces" }
+          - { name: gpu-prototype, args: "-p ml2d-render --lib --no-default-features --features gpu-prototype" }
+          - { name: gpu-with-cpu-buildings, args: "-p ml2d-render --lib --features gpu-prototype,cpu-extrusion" }
+          - { name: default, args: "-p ml2d-render --lib" }
     name: rust (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -84,7 +84,7 @@ jobs:
           key: hyab-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}-${{ github.event.pull_request.base.sha }}
       # Keep checking the PBF-only build that ships by default, including repeated draws.
       - if: matrix.name == 'default'
-        run: cargo run --release --locked -p ml2drender-cli -- render-tests
+        run: cargo run --release --locked -p ml2d-cli -- render-tests
         env:
           ML2D_VERIFY_REUSE: "1"
       # Check upstream failures and per-fixture quality limits in crates/cli/tests/known-failures.json.
@@ -93,7 +93,7 @@ jobs:
         env:
           ML2D_VERIFY_REUSE: "1"
           ML2D_IDEOGRAPHS: "1"
-        run: cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
+        run: cargo run --release --locked -p ml2d-cli --features font-faces -- render-tests
       - name: Report pixel distances
         if: ${{ !cancelled() && steps.render.conclusion != 'skipped' && hashFiles('target/test-report/render/hyab.json') != '' }}
         run: |
@@ -306,6 +306,15 @@ jobs:
         with:
           name: napi-${{ matrix.platform }}-${{ matrix.arch }}
           path: packages/ml2drender-node/native/*.node
+      - name: Download the manylinux image
+        # maturin-action pulls it only once, and a broken download fails the job. What is pulled here is not downloaded again.
+        if: runner.os == 'Linux'
+        run: |
+          for wait in 10 30 60 0; do
+            docker pull --quiet "quay.io/pypa/manylinux2014_$(uname -m):latest" && exit 0
+            sleep "$wait"
+          done
+          exit 1
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build

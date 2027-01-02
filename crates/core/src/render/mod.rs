@@ -79,6 +79,7 @@ pub(crate) use patch::Edits;
 use raster::{Mask, Rgba, Target};
 use std::cell::RefCell;
 use std::rc::Rc;
+use tile_warp::GlobeTile;
 pub(crate) use tile_warp::TileScreenQuad;
 pub use tile_warp::{BENT_MIN, RotationGrid};
 use tile_warp::{TileClipInv, TileSmooth, bent, bounds_overlap, outside_clip, outside_clip_padded};
@@ -247,6 +248,7 @@ pub struct Ctx<'a> {
     smooth_tiles: RefCell<HashMap<RenderTile, (TileSmooth, Option<TileScreenQuad>)>>,
     /// `tile_cubic` of each tile (it does not depend on the overscaled zoom).
     cubics: RefCell<HashMap<crate::tile::TileId, Option<Rc<Cubic>>>>,
+    globe_tiles: RefCell<HashMap<RenderTile, Option<GlobeTile>>>,
     /// Partial Mercator meshes reused by the opaque and outline passes of one frame.
     clipped_fills: RefCell<fill::ClippedFills>,
     /// Inputs required by all layers sharing each layout group's buckets.
@@ -299,6 +301,7 @@ impl<'a> Ctx<'a> {
             filter_matches: RefCell::default(),
             smooth_tiles: RefCell::default(),
             cubics: RefCell::default(),
+            globe_tiles: RefCell::default(),
             clipped_fills: RefCell::default(),
             bucket_inputs: None,
             queryable: false,

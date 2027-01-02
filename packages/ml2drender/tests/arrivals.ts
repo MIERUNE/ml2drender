@@ -59,6 +59,48 @@ test('early glyph delivery and late code points share bytes only within a draw',
   r.dispose();
 });
 
+test('only Mercator tiles without a margin overlap glyphs by default', {timeout: 5000}, async () => {
+  const tile = { z: 0, x: 0, y: 0, tileSize: 128 };
+  const size = 2 * Math.PI * 6378137;
+  const crs = {
+    projjson: {
+      type: 'ProjectedCRS', name: 'WGS 84 / Pseudo-Mercator',
+      base_crs: { name: 'WGS 84', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } },
+      conversion: { method: { name: 'Popular Visualisation Pseudo Mercator' }, parameters: [] },
+      coordinate_system: { axis: [{ name: 'X', direction: 'east', unit: 'metre' }, { name: 'Y', direction: 'north', unit: 'metre' }] },
+    },
+    tileMatrixSet: { origin: [-size / 2, size / 2] as [number, number], extentAtZoom0: size },
+  };
+  // Whether the glyphs of `a` are requested while `b` is still loading.
+  for (const [overlapGlyphs, kind, early] of [
+    [undefined, 'tile', true], [undefined, 'view', false], [undefined, 'margin', false], [undefined, 'projected', false],
+    [true, 'tile', true], [true, 'view', true], [true, 'margin', true], [true, 'projected', true],
+    [false, 'tile', false], [false, 'view', false],
+  ] as const) for (const ttlMs of [0, Infinity]) {
+    const late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
+    const calls: string[] = [];
+    const r = await MapRenderer.init(style, { wasm, overlapGlyphs, cache: { ttlMs }, loadResource: async url => {
+      calls.push(url);
+      return url === 'b' ? late.promise : load(url);
+    }});
+    const draw = (r: MapRenderer) => kind === 'view' ? r.renderView(view)
+      : kind === 'projected' ? r.projected(crs).renderTile(tile)
+      : r.renderTile(kind === 'margin' ? { ...tile, margin: 16 } : tile);
+    const drawing = draw(r);
+    await sleep(30);
+    const label = `${overlapGlyphs} ${kind} ${ttlMs}`;
+    assert.equal(calls.includes(glyph), early, label);
+    late.resolve(b);
+    const image = await drawing;
+    assert.equal(calls.filter(url => url === glyph).length, 1, label);
+    // Every resource is at hand for this one, so nothing can arrive early.
+    const plain = await MapRenderer.init(style, { wasm, overlapGlyphs: false, loadResource: async url => load(url) });
+    assert.deepEqual(image.data, (await draw(plain)).data, label);
+    plain.dispose();
+    r.dispose();
+  }
+});
+
 test('aborting one overlapping draw leaves its sibling and shared downloads alive', {timeout: 3000}, async () => {
   const started = Promise.withResolvers<void>(), late = Promise.withResolvers<Uint8Array<ArrayBuffer>>();
   const signals: AbortSignal[] = [];

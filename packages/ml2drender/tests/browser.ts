@@ -5,12 +5,14 @@ import { readFileSync } from 'node:fs';
 import { mock } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import {
-  attachMapCanvas, createCanvasPresenter, createMapSession,
-  type DisplayFrame, type DisplayPresenter, type DisplaySession, type MapCanvasOptions,
-  type MapFrame, type MapSession, type PresentedMap, type RenderedImage, type View,
-  type WorkerMapSession, type WorkerPresentedMap,
+  createMapSession,
+  type DisplayFrame, type DisplaySession, type MapFrame, type MapSession, type PresentedMap,
+  type RenderedImage, type View,
 } from '../src/index.ts';
-import { createBrowserMap } from '../src/browser-entry.ts';
+import {
+  attachMapCanvas, createBrowserMap, createCanvasPresenter,
+  type DisplayPresenter, type MapCanvasOptions, type WorkerMapSession, type WorkerPresentedMap,
+} from '../src/browser-entry.ts';
 import { recordUpdate } from '../src/frame-update.ts';
 
 type Listener = (event: any) => void;

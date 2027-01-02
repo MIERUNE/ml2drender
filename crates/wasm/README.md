@@ -1,4 +1,4 @@
-# ml2drender-wasm
+# ml2d-wasm
 
 ## Memory limits
 
@@ -43,7 +43,7 @@ The snippet uses a compiled module and the standard build. Use `initial: 32` for
 Run from the repository root.
 
 ```sh
-cargo test --locked -p ml2drender-wasm
+cargo test --locked -p ml2d-wasm
 pnpm build:wasm
 node crates/wasm/tests/limits.ts
 ```

@@ -17,6 +17,17 @@ enum Method {
     Globe(Globe),
 }
 
+/// The inverse of a globe's projection, apart from the projection itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GlobeInverse(Globe);
+
+impl GlobeInverse {
+    /// See [`Projection::inverse`].
+    pub(crate) fn lnglat(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
+        self.0.lnglat(xy)
+    }
+}
+
 pub(crate) struct PatternGrid<'a> {
     g: &'a Globe,
     lon: Vec<(f64, f64)>,
@@ -135,15 +146,13 @@ impl Projection {
     pub fn inverse(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
         match &self.0 {
             Method::Crs(p) => p.inverse(xy),
-            Method::Globe(g) => {
-                let [lam, phi] = g.inverse(xy);
-                let lng = g.lon_0 + lam.to_degrees();
-                // Only a flat map has copies of the world.
-                let lng = if g.globeness == 0. { lng } else { (lng + 540.0).rem_euclid(360.0) - 180.0 };
-                let lat = phi.to_degrees();
-                (lng.is_finite() && lat.is_finite()).then_some([lng, lat])
-            }
+            Method::Globe(g) => g.lnglat(xy),
         }
+    }
+
+    pub(crate) fn globe_inverse(&self) -> Option<GlobeInverse> {
+        let Method::Globe(g) = &self.0 else { return None };
+        Some(GlobeInverse(*g))
     }
 
     /// `inverse` for drawing, which may be off by a few millimetres on the ground.
@@ -737,7 +746,7 @@ pub(crate) struct GlobeMeshParams {
 /// MapLibre GL JS's vertical-perspective globe (`pitch = 0`) and its linear clip-space transition
 /// to Web Mercator (`globeness` in `(0, 1]`). Coordinates are CSS pixels centered on the camera's
 /// center (+x east, +y north).
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Globe {
     lon_0: f64,
     lat_0: f64,
@@ -922,6 +931,15 @@ impl GlobeCamera {
 }
 
 impl Globe {
+    fn lnglat(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
+        let [lam, phi] = self.inverse(xy);
+        let lng = self.lon_0 + lam.to_degrees();
+        // Only a flat map has copies of the world.
+        let lng = if self.globeness == 0. { lng } else { (lng + 540.0).rem_euclid(360.0) - 180.0 };
+        let lat = phi.to_degrees();
+        (lng.is_finite() && lat.is_finite()).then_some([lng, lat])
+    }
+
     /// Tilt the camera by a pitch in radians towards what a bearing in radians puts at the top.
     fn tilted(mut self, pitch: f64, bearing: f64) -> Self {
         if pitch != 0.0 {

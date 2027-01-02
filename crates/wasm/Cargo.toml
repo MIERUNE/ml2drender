@@ -1,5 +1,5 @@
 [package]
-name = "ml2drender-wasm"
+name = "ml2d-wasm"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -7,18 +7,20 @@ license.workspace = true
 publish = false
 
 [lib]
+# The file name of the module, which benchmarks of older checkouts, releases and hosts read.
+name = "ml2drender_wasm"
 crate-type = ["cdylib"]
 
 [features]
-cpu-extrusion = ["ml2drender/cpu-extrusion"]
-gpu-prototype = ["ml2drender/gpu-prototype"]
+cpu-extrusion = ["ml2d-render/cpu-extrusion"]
+gpu-prototype = ["ml2d-render/gpu-prototype"]
 interruptible = []
-font-faces = ["ml2drender/font-faces"]
+font-faces = ["ml2d-render/font-faces"]
 default = ["extra-encoders"]
 extra-encoders = []
 
 [dependencies]
-ml2drender = { path = "../core" }
+ml2d-render = { path = "../core" }
 
 [lints]
 workspace = true
