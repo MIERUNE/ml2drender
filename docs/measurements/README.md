@@ -51,6 +51,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Static map CPU time through PNG encoding](static-request.md)
 - [First static render and optimizations that did not pay off](first-static-render.md)
 - [Memory budgets for compiled Wasm styles](style-cache.md)
+- [Native worker-pool scaling with shared compiled styles](shared-compiled-styles.md)
 - [Overlapping glyph requests with slow tiles](glyph-waterfall.md)
 - [Caches for short-lived renderers on random city tiles](short-lived-caches.md)
 - [Timed paint replay in the GL JS render tests](timed-paint.md)
