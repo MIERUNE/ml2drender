@@ -342,6 +342,14 @@ impl TileScreenQuad {
         out
     }
 
+    /// For `gpu::camera::Tilt`: the terms over a tile from -1 to 1, with positions relative to `middle`.
+    pub(crate) fn terms(&self, middle: [f64; 2]) -> [[f64; 2]; 6] {
+        const A: f64 = EXTENT * 0.5 / (EXTENT * 0.5 + SMOOTH_BUFFER);
+        let [linear, square] = [A, A * A].map(|k| move |v: [f64; 2]| v.map(|v| v * k));
+        let c0 = [self.c0[0] - middle[0], self.c0[1] - middle[1]];
+        [c0, linear(self.cu), linear(self.cv), square(self.cuu), square(self.cvv), square(self.cuv)]
+    }
+
     /// Whether the projection turns every direction at a point of the tile by nearly the same angle.
     /// Web Mercator, which takes the ellipsoid for a sphere, is itself off by up to 0.7%. Within 1%, a direction is
     /// turned by at most 0.005 too much, which moves the edge of a stroke of 20 pixels by 0.05.

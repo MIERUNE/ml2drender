@@ -47,6 +47,8 @@ interface Header {
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
     /** From units of a tile to pixels from the middle of the screen: a turn that also scales, and a shift. */
     rotation?: [number, number, number, number];
+    /** Instead of `rotation`, for buildings of a projected tile: Tilt::bend in crates/core/src/gpu/camera.rs. */
+    bend?: number[];
     /** The elevation of the view's center in meters, and pixels per meter. */
     heights?: [number, number];
     /** The shift of a shadow in units of a tile, for each meter of height. */
@@ -523,7 +525,7 @@ struct SurfaceView {
   lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
   /** The color of the ground where nothing is painted. */
   base: vec4f,
-  /** Of each picture of the ground: its corner from that of the view, its scale, and whether it is there. */
+  /** Of buildings of a projected tile, the terms of its place. Of each picture of the ground: its corner from that of the view, its scale, and whether it is there. */
   maps: array<vec4f, 3>,
   shadowRay: vec4f,
 }
@@ -549,7 +551,12 @@ fn surfacePosition(p: vec3f, word: u32) -> vec4f {
   }
   if (view.terrain == 0.0 && view.camera.z > 0.0) {
     let r = view.rotation;
-    let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+    var xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+    if (view.wallParams.z == 2.0) {
+      let m = view.maps;
+      let q = p.xy / 4096.0 - 1.0;
+      xy = m[0].xy + q.x * (m[0].zw + q.x * m[1].zw + q.y * m[2].zw) + q.y * (m[1].xy + q.y * m[2].xy);
+    }
     return perspective(xy, (p.z - view.focus) * view.scale);
   }
   return vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
@@ -1956,9 +1963,10 @@ export class Executor {
           data.set(light.direct, at + 36);
           data[at + 40] = +light.explicitAmbient;
           data[at + 41] = light.gradient;
-          data[at + 42] = 1;
+          data[at + 42] = d.bend ? 2 : 1;
           data[at + 43] = +shadowsTilt;
         }
+        if (d.bend) data.set(d.bend, at + 48);
       }
       if (kind === 'heatmap') {
         data[at + 26] = 1 / region.scale;

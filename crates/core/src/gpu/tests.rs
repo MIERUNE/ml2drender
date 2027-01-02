@@ -4582,9 +4582,12 @@ fn projected_style_dem_and_buildings_follow_the_output_camera() {
         assert_eq!(gpu.header["projectedDrape"], true);
         let draws = gpu.header["draws"].as_array().unwrap();
         for kind in ["terrain", "extrusion", "line", "fill"] {
-            assert!(draws.iter().any(|d| d["kind"] == kind && d["rotation"].is_null()), "{kind}");
+            // Only an untilted view leaves buildings in units of their tile, with a place of their own.
+            let held = kind == "extrusion" && pitch == 0.;
+            let placed = |d: &J| d["rotation"].is_null() != held && d["bend"].is_null() != held;
+            assert!(draws.iter().any(|d| d["kind"] == kind && placed(d)), "{kind}");
         }
-        assert!(r.gpu.extrusions.is_empty());
+        assert_eq!(r.gpu.extrusions.is_empty(), pitch != 0.);
         let idx = r.take_feature_index().unwrap();
         let hits = idx.query_json(r#"{"bounds":[128,128,128,128]}"#).unwrap();
         assert_ne!(hits, "[]");
