@@ -46,7 +46,12 @@ fn debug_box(target: &mut Target, b: [f64; 4], scale: [f64; 2], c: Rgba) {
     if x0 > x1 || y0 > y1 || x1 < 0 || y1 < 0 || x0 >= w || y0 >= h || (x0 == x1 && y0 == y1) {
         return;
     }
-    let mut plot = |x: i64, y: i64| target.blend((y * w + x) as usize, c);
+    let rows = target.clip[1] as i64..target.clip[3] as i64;
+    let mut plot = |x: i64, y: i64| {
+        if rows.contains(&y) {
+            target.blend((y * w + x) as usize, c);
+        }
+    };
     if x0 == x1 {
         for y in y0.max(0)..=y1.min(h - 1) {
             plot(x0, y);
@@ -88,9 +93,10 @@ fn debug_circle(target: &mut Target, c: [f64; 3], scale: [f64; 2], collided: boo
         return;
     }
     let ext = r * 1.2;
-    let (w, h) = (target.w as i64, target.h as i64);
+    let w = target.w as i64;
     let xs = (((cx - ext) * scale[0]).floor() as i64).max(0)..(((cx + ext) * scale[0]).ceil() as i64).min(w);
-    let ys = (((cy - ext) * scale[1]).floor() as i64).max(0)..(((cy + ext) * scale[1]).ceil() as i64).min(h);
+    let ys = (((cy - ext) * scale[1]).floor() as i64).max(target.clip[1] as i64)
+        ..(((cy + ext) * scale[1]).ceil() as i64).min(target.clip[3] as i64);
     let base: [f32; 4] = if collided { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 1.0, 0.5] };
     for y in ys {
         let dy = (y as f64 + 0.5) / scale[1] - cy;

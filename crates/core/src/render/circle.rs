@@ -36,7 +36,6 @@ struct OnGlobe<'a> {
 
 /// The values of `circle-pitch-alignment` and `circle-pitch-scale` that follow the map.
 fn follows_map(layer: &Layer, ctx: &Ctx) -> [bool; 2] {
-    use ex::style::Paint;
     let is = |key, value| ctx.paint(layer, key, None, &dummy_tile()).as_str() == Some(value);
     [is(Paint::CirclePitchAlignment, "map"), !is(Paint::CirclePitchScale, "viewport")]
 }
@@ -226,6 +225,26 @@ fn visit_in_order<P: Copy>(
     }
 }
 
+use ex::style::Paint;
+pub(crate) const KEYS: [Paint; 7] = [
+    Paint::CircleRadius,
+    Paint::CircleBlur,
+    Paint::CircleStrokeWidth,
+    Paint::CircleColor,
+    Paint::CircleOpacity,
+    Paint::CircleStrokeColor,
+    Paint::CircleStrokeOpacity,
+];
+fn paint_from(row: &[Value]) -> CirclePaint {
+    CirclePaint {
+        radius: num(&row[0]) as f32,
+        blur: num(&row[1]) as f32,
+        stroke_width: num(&row[2]) as f32,
+        fill: color(&row[3], num(&row[4])),
+        stroke: color(&row[5], num(&row[6])),
+    }
+}
+
 // Keep paint evaluation, culling and the cross-tile sort identical for both renderers.
 fn visit_circles(
     layer: &Layer,
@@ -236,23 +255,6 @@ fn visit_circles(
     #[cfg(feature = "scene-capture")] capturing: bool,
     draw_feature: impl FnMut(&TileFeatures, &dyn Fn([f64; 2]) -> [f64; 2], [f64; 2], &BucketFeature, CirclePaint),
 ) {
-    use ex::style::Paint;
-    const KEYS: [Paint; 7] = [
-        Paint::CircleRadius,
-        Paint::CircleBlur,
-        Paint::CircleStrokeWidth,
-        Paint::CircleColor,
-        Paint::CircleOpacity,
-        Paint::CircleStrokeColor,
-        Paint::CircleStrokeOpacity,
-    ];
-    let paint_from = |row: &[Value]| CirclePaint {
-        radius: num(&row[0]) as f32,
-        blur: num(&row[1]) as f32,
-        stroke_width: num(&row[2]) as f32,
-        fill: color(&row[3], num(&row[4])),
-        stroke: color(&row[5], num(&row[6])),
-    };
     let dpr = ctx.transform.pixel_ratio;
     let transitioning = ctx.has_paint_transition(layer.index);
     let shared_paint = !transitioning && KEYS.iter().all(|&k| layer.paint(k).is_feature_constant());
@@ -321,4 +323,73 @@ fn visit_circles(
         p
     };
     visit_in_order(layer, ctx, tiles, read, eval_paint, draw_feature);
+}
+
+// Visit each projected point once in feature order. Only a queryable frame
+// retains visibility and per-feature radii. The grid stays lazy.
+fn visit_batch(
+    batch: &crate::batch::Batch,
+    layer: &Layer,
+    ctx: &Ctx,
+    place: crate::batch::Placement,
+    query: bool,
+    mut visit: impl FnMut(CirclePaint, &[crate::batch::P]),
+) -> Option<crate::batch::BatchHits> {
+    use crate::batch::{BatchHits, CHUNK, Parts, Reach, place_in_chunk};
+    let env = ctx.eval_environment(ctx.transform.zoom.floor());
+    let visible = |row: &crate::batch::Row| {
+        !row.points().is_empty()
+            && layer
+                .filter()
+                .is_none_or(|filter| filter.evaluate(&env.context().with_feature(&row.feature().feature)).is_truthy())
+    };
+    let shown = query.then(|| Parts::new(batch.rows.iter().map(|r| visible(r))));
+    let mut widths = query.then(|| vec![Reach::Same(0.); batch.rows.len().div_ceil(CHUNK)]);
+    let tile = dummy_tile();
+    let paint = |feature| paint_from(&KEYS.map(|key| ctx.paint(layer, key, feature, &tile)));
+    let shared = (!ctx.has_paint_transition(layer.index) && KEYS.iter().all(|&k| layer.paint(k).is_feature_constant()))
+        .then(|| paint(None));
+    for (slot, row) in batch.rows.iter().enumerate() {
+        if !shown.as_ref().map_or_else(|| visible(row), |s| *s.get(slot)) {
+            continue;
+        }
+        let p = shared.unwrap_or_else(|| paint(Some(row.feature())));
+        if let Some(widths) = &mut widths {
+            let (chunk, i) = place_in_chunk(slot);
+            widths[chunk].record(i, ((p.radius + p.stroke_width) as f64 * ctx.transform.pixel_ratio) as f32);
+        }
+        visit(p, row.points());
+    }
+    shown.map(|shown| BatchHits {
+        rows: batch.rows.clone(),
+        shown,
+        grid: batch.grid.clone(),
+        place,
+        reach: widths,
+        zoom: ctx.transform.zoom,
+    })
+}
+
+pub(crate) fn draw_batch(
+    target: &mut crate::render::Target,
+    batch: &crate::batch::Batch,
+    layer: &Layer,
+    ctx: &Ctx,
+    place: crate::batch::Placement,
+    query: bool,
+) -> Option<crate::batch::BatchHits> {
+    visit_batch(batch, layer, ctx, place, query, |paint, points| {
+        let centers =
+            points.iter().map(|&p| place.screen(p)).filter(|c| c.iter().all(|v| v.is_finite())).map(|c| (c, c));
+        cpu::disks(
+            target,
+            paint,
+            ctx.transform.pixel_ratio,
+            &None,
+            centers,
+            None,
+            #[cfg(feature = "scene-capture")]
+            None,
+        );
+    })
 }

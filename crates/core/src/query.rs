@@ -110,12 +110,17 @@ struct LayerInfo {
     source_layer: Option<String>,
 }
 
+enum RecordShape {
+    Tile(crate::render::StoredShape),
+    Projected(std::sync::Arc<crate::batch::Row>),
+}
+
 struct Record {
     tile: RenderTile,
     index: usize,
     id: Option<FeatureId>,
     feature: ex::Feature,
-    shape: crate::render::StoredShape,
+    shape: RecordShape,
     // Indices in LayerIndex.shapes, or rows in a building surface.
     shapes: std::ops::Range<usize>,
 }
@@ -137,7 +142,7 @@ impl Record {
         if wire_id {
             feature.id = tf.layer.features[f.index].id.as_ref().map(FeatureId::to_value);
         }
-        Self { tile: tf.tile, index: f.index, id: f.id.clone(), feature, shape, shapes }
+        Self { tile: tf.tile, index: f.index, id: f.id.clone(), feature, shape: RecordShape::Tile(shape), shapes }
     }
 }
 
@@ -534,6 +539,11 @@ impl FeatureIndex {
     }
 
     pub(crate) fn finish_feature(&mut self, tf: &TileFeatures, f: &BucketFeature) {
+        let wire = self.active().info.source_layer.is_some();
+        self.finish_record(|shapes| Record::new(tf, f, wire, shapes));
+    }
+
+    fn finish_record(&mut self, record: impl FnOnce(std::ops::Range<usize>) -> Record) {
         let layer = self.active();
         let start = layer.records.last().map_or(0, |r| r.shapes.end);
         let shapes = start..layer.shapes.len();
@@ -557,11 +567,15 @@ impl FeatureIndex {
                 }
             }
         }
-        layer.records.push(Record::new(tf, f, layer.info.source_layer.is_some(), shapes));
+        layer.records.push(record(shapes));
     }
 
     fn geometry(&self, record: &Record) -> Option<Geometry> {
-        let paths: Vec<Vec<Point>> = record.shape.input().paths().map(|p| p.collect()).collect();
+        let shape = match &record.shape {
+            RecordShape::Tile(shape) => shape,
+            RecordShape::Projected(row) => return Some(batch::geometry(row)),
+        };
+        let paths: Vec<Vec<Point>> = shape.input().paths().map(|p| p.collect()).collect();
         geometry_from_paths(record.feature.geometry_type?, &paths, record.tile.canonical, self.identity)
     }
 
@@ -664,10 +678,22 @@ impl FeatureIndex {
                     return Ok(());
                 }
                 if let Some(filter) = &filter {
-                    let host = record.shape.input();
-                    let row = ex::spatial::SpatialRow::new(record.index, &host);
                     let ctx = ex::EvalContext::at_zoom(tile.overscaled_z as f64).with_feature(&record.feature);
-                    if !filter.evaluate_spatial(&ctx, &row).is_truthy() {
+                    let accepted = match &record.shape {
+                        RecordShape::Tile(shape) => {
+                            let host = shape.input();
+                            filter.evaluate_spatial(&ctx, &ex::spatial::SpatialRow::new(record.index, &host))
+                        }
+                        RecordShape::Projected(_) => {
+                            if filter.dependencies().contains(D::GEOMETRY) {
+                                return Err(Error::Unsupported(
+                                    "a query filter that reads the geometry of untiled features".into(),
+                                ));
+                            }
+                            filter.evaluate(&ctx)
+                        }
+                    };
+                    if !accepted.is_truthy() {
                         return Ok(());
                     }
                 }
@@ -823,7 +849,7 @@ pub(crate) fn hits_without_index(hits: &str) -> Vec<serde_json::Value> {
 }
 
 #[cfg(test)]
-mod proptests;
+pub(crate) mod proptests;
 
 #[cfg(test)]
 mod spatial_tests {

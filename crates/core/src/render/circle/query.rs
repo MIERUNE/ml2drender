@@ -72,7 +72,7 @@ pub(crate) struct Hit {
 }
 
 impl Hit {
-    pub(super) fn flat(center: [f64; 2], radius: f64) -> Self {
+    pub(crate) fn flat(center: [f64; 2], radius: f64) -> Self {
         Self { center, radius, grid: None }
     }
 

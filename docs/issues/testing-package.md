@@ -18,9 +18,9 @@ Checked at `6ccf335b8` in [`packages/testing/src/install.ts`](../../packages/tes
 
 | Feature | State in standard Wasm (`ml2d-wasm`) | State in `@ml2d/testing` | Next step |
 | --- | --- | --- | --- |
-| **Pitched maps (`0..=85°`) and `sky` / fog** | Supported in standard Wasm (`renderer_set_view` accepts `pitch`, `#927` / `#946`) | Rejected in `unsupported()` (`map.getPitch()`) and `pitch` is not forwarded | Pass `map.getPitch()` to `renderer_set_view`, check `map.getVerticalFieldOfView()` when pitched, and add SwiftShader comparison tests |
 | **Runtime sprite mutations (`updateImage` / `removeImage`)** | Supported via `renderer_sync_images` | Rejected in `unsupported()` when `'spriteData' in image && image.version` | Sync updated/removed sprite images through `renderer_sync_images` in `synchronize()` |
 | **Rolled maps (`map.getRoll()`)** | Supported in Rust core (`Renderer::set_roll`), not yet exported in `ml2d-wasm` | Rejected in `unsupported()` | Decide whether to export `roll` in `ml2d-wasm` alongside `pitch`, then forward it |
+| **Pitched maps with asymmetric padding or custom FOV** | Standard Wasm supports `0..=85°` pitch with default padding and FOV (`renderer_set_pitch` + `renderer_set_gl_js_compat`) | `0..=85°` pitch and `sky` / fog work; pitched asymmetric padding and pitched custom FOV stay rejected in `unsupported()` | Add padding / FOV support in core + Wasm if tests need them |
 
 ### Remaining integration gaps
 
@@ -31,7 +31,7 @@ Checked at `6ccf335b8` in [`packages/testing/src/install.ts`](../../packages/tes
 
 ## Order of work
 
-1. **Enable pitched maps (`0..=85°`) and `sky` / fog in `settled` mode.** Forward `pitch` in `install.ts`, add pitched screenshot comparison tests against SwiftShader in `packages/testing/tests/`, and update `packages/testing/README.md`.
+1. ~~**Enable pitched maps (`0..=85°`) and `sky` / fog in `settled` mode.**~~ Done (`renderer_set_pitch` and `renderer_set_gl_js_compat`, with SwiftShader comparison tests covering both moderate and steep `sky` / fog views).
 2. **Sync runtime image updates.** Wire `updateImage` / `removeImage` to `renderer_sync_images` so apps that dynamically mutate icons or sprites do not fail `settled` mode.
 3. **Eliminate duplicate fetches in `settled` mode.** Prototype how to reuse resources fetched by GL JS (including tiles fetched in GL JS's worker) in `install.ts`, and add Playwright tests that count requests and use one-shot `page.route` handlers.
 4. **Real-app trial and publish readiness check.** Exercise `@ml2d/testing` on a real MapLibre GL JS application, and audit package exports (`@ml2d/testing`, `./playwright`, `./vitest`), TypeScript declarations, tarball install test (matching `packages/ml2drender/tests/installed.ts`), CSP/route-mock ergonomics, and GL JS compatibility error messages before removing `private: true`.

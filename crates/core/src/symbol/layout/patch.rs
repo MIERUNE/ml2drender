@@ -146,7 +146,7 @@ impl BucketBuilder<'_> {
             let selected = ctx.prepare_bucket_feature(layer, tf, index).into_iter().collect();
             let labels = prepare_labels(layer, ctx, tf, style, selected);
             let mut part = layout.bucket(tile);
-            let mut features = builder.populate(&mut part, tf, res, &layout.icons, labels);
+            let mut features = builder.populate(&mut part, Some(tf), res, &layout.icons, labels);
             let (fi, feature) = match (position, features.pop()) {
                 (Some(fi), Some(feature)) => (fi, feature),
                 (Some(fi), None) => {
@@ -166,7 +166,7 @@ impl BucketBuilder<'_> {
             part.note_demands(&feature, |part| {
                 builder.layout_feature(
                     part,
-                    tf,
+                    Some(tf),
                     &feature,
                     0,
                     res,

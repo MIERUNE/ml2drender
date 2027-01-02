@@ -344,23 +344,36 @@ pub(super) struct Places {
 #[cfg(feature = "cpu")]
 impl super::software::Places for Places {
     fn places<const N: usize>(&self, x: usize, near: &[f32], [xs, ys]: &mut [[f32; N]; 2]) {
-        let Self { center, from, way, radius, distance, pitch: [sin, cos], .. } = *self;
         let first = x as f64 + 0.5 - self.middle;
-        let (per_radius, least) = (1. / radius, distance * 0.01);
         for (i, ((near, to_x), to_y)) in near.iter().zip(xs).zip(ys).enumerate() {
-            let far = 1. / f64::from(*near);
-            let p = [(first + i as f64) * far, from[0] + way[0] * far, from[1] + way[1] * far];
-            // Scale the place to the radius of the globe. Near the center of the view, that is the difference of two
-            // large numbers, so only compute how far the scale is from 1.
-            let t = (2. * p[2] + dot(p, p) * per_radius) * per_radius;
-            let s = (1. + t).sqrt();
-            let e = -t / (s * (1. + s));
-            let [px, py, pz] = [p[0] + p[0] * e, p[1] + p[1] * e, p[2] + (p[2] + radius) * e];
-            let w = distance + py * sin - pz * cos;
-            let scale = if w > least { distance / w } else { f64::NAN };
-            *to_x = (center[0] + px * scale) as f32;
-            *to_y = (center[1] - (py * cos + pz * sin) * scale) as f32;
+            [*to_x, *to_y] = self.place(first + i as f64, f64::from(*near)).map(|v| v as f32);
         }
+    }
+}
+
+#[cfg(feature = "cpu")]
+impl Places {
+    /// That of a point `side` pixels to the right of the middle.
+    #[inline(always)]
+    fn place(&self, side: f64, near: f64) -> [f64; 2] {
+        let Self { center, from, way, radius, distance, pitch: [sin, cos], .. } = *self;
+        let (per_radius, least) = (1. / radius, distance * 0.01);
+        let far = 1. / near;
+        let p = [side * far, from[0] + way[0] * far, from[1] + way[1] * far];
+        // Scale the place to the radius of the globe. Near the center of the view, that is the difference of two
+        // large numbers, so only compute how far the scale is from 1.
+        let t = (2. * p[2] + dot(p, p) * per_radius) * per_radius;
+        let s = (1. + t).sqrt();
+        let e = -t / (s * (1. + s));
+        let [px, py, pz] = [p[0] + p[0] * e, p[1] + p[1] * e, p[2] + (p[2] + radius) * e];
+        let w = distance + py * sin - pz * cos;
+        let scale = if w > least { distance / w } else { f64::NAN };
+        [center[0] + px * scale, center[1] - (py * cos + pz * sin) * scale]
+    }
+
+    /// The row in the picture of a point `x` pixels from the left.
+    pub(super) fn row(&self, x: f64, near: f64) -> f64 {
+        self.place(x - self.middle, near)[1]
     }
 }
 

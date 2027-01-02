@@ -63,9 +63,9 @@ pub(crate) fn draw(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) ->
         if let Some(world) = t.warp().filter(|p| p.size == [target.w, target.h]) {
             if world.all_valid {
                 match raster::opaque_pixel(c) {
-                    Some(px) => target.cover_run(0..target.w * target.h, px),
+                    Some(px) => target.cover_run(target.within(0..target.w * target.h), px),
                     None => {
-                        for y in 0..target.h {
+                        for y in target.clip[1]..target.clip[3] {
                             target.blend_run(None, y, 0..target.w, c, 1);
                         }
                     }
@@ -75,6 +75,10 @@ pub(crate) fn draw(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) ->
             // Solid backgrounds only need coverage. Patterns below also need coordinates.
             let opaque = raster::opaque_pixel(c);
             let draw = |run: std::ops::Range<usize>| {
+                let run = target.within(run);
+                if run.is_empty() {
+                    return;
+                }
                 if let Some(px) = opaque {
                     target.cover_run(run, px);
                 } else {
@@ -182,7 +186,7 @@ pub(crate) fn draw(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) ->
             if pattern::globe_background(target, world, img, world_px, opacity as f32) {
                 return true;
             }
-            for (i, m) in world.pixel_world().enumerate() {
+            for (i, m) in world.pixel_world_rows(target.clip[1]..target.clip[3]) {
                 if m[0].is_finite() && target.visible(i) {
                     let v = [(m[0] * world_px) as f32 / size[0], (m[1] * world_px) as f32 / size[1]];
                     target.blend(i, sampler.shade(v));
@@ -196,8 +200,9 @@ pub(crate) fn draw(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) ->
         {
             #[cfg(simd)]
             let (simd, k) = (pattern::SimdFillSampler::new(&sampler), crate::render::x4::K::new());
-            let (w, h) = (target.w, target.h);
+            let (w, [_, top, _, bottom]) = (target.w, target.clip);
             let mut draw_run = |run: std::ops::Range<usize>| {
+                let run = target.within(run);
                 let mut pos = run.start;
                 while pos < run.end {
                     let y = pos / w;
@@ -224,7 +229,7 @@ pub(crate) fn draw(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) ->
                 }
             };
             if world.all_valid {
-                for y in 0..h {
+                for y in top..bottom {
                     let row = y * w;
                     draw_run(row..row + w);
                 }
@@ -233,7 +238,7 @@ pub(crate) fn draw(target: &mut Target, layer: &Layer, ctx: &Ctx, pass: Pass) ->
             }
             return true;
         }
-        for (i, m) in world.pixel_world().enumerate() {
+        for (i, m) in world.pixel_world_rows(target.clip[1]..target.clip[3]) {
             if m[0].is_finite() && target.visible(i) {
                 let screen = [(i % target.w) as f64 + 0.5, (i / target.w) as f64 + 0.5];
                 let v = tp.pos(size, [0.0; 2], screen);
