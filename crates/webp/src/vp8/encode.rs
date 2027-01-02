@@ -6,7 +6,7 @@ use super::{
     predict::Border,
     quantizer, transpose4x4,
 };
-use crate::{Error, Pixel, filled, reserved};
+use crate::{Error, filled, reserved};
 
 /// Encode straight, row-major RGBA8 as lossy WebP at quality 0..=100.
 /// The color planes use 4:2:0 subsampling even at 100. Alpha is lossless.
@@ -22,68 +22,105 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     let pixels = rgba.as_chunks::<4>().0;
     let (cols, rows) = (w.div_ceil(16), h.div_ceil(16));
     let mut frame = planes(cols, rows).ok_or(Error::TooLarge)?;
-    color::yuv(pixels, w, h, &mut frame);
-
-    let index = quantizer_index(quality);
-    let q = quantizer(index as i32, [0; 5]).map(|pair| pair.map(|step| Divisor::new(step, BIAS)));
-
-    // Quantize the whole frame first. The probabilities precede the tokens they describe.
-    let mut counts = Counts::new();
-    let mut modes = reserved(cols * rows).ok_or(Error::TooLarge)?;
-    let mut store = Store::default();
-    let mut above = filled(cols, Context::default()).ok_or(Error::TooLarge)?;
-    let coded = cfg_select! {
-        all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            store.encode_frame(rows, &mut above, &mut modes, &mut counts, |mb, x, y| {
-                mb.encode_simd(simd, &mut frame, x, y, &q)
-            })
-        }),
-        _ => store.encode_frame(rows, &mut above, &mut modes, &mut counts, |mb, x, y| {
-            mb.encode(&mut frame, x, y, &q)
-        }),
-    }?;
+    color::yuv(pixels, w, h, &mut frame, 0);
+    let mut coding = Coding::new(cols, rows, quality)?;
+    coding.quantize(&mut frame, rows, 0)?;
     drop(frame);
+    let (control, residual) = coding.finish()?;
+    drop(coding);
+    let alpha = pixels.iter().any(|p| p[3] != 255).then(|| pixels.iter().map(|p| p[3]));
+    container(alpha, width, height, &control, &residual)
+}
 
-    let mut header = Writer::new();
-    header.number(4, 0)?; // YUV, clamp hint, no segmentation, normal filter
-    header.number(6, index / 5)?;
-    header.number(6, 0)?; // sharpness, no adjustments and one token partition
-    header.number(7, index)?;
-    header.number(6, 0)?; // no quantizer deltas or entropy refresh
-    let probs = counts.write_probs(&mut header)?;
-    let unskipped = probability([coded, modes.len() as u32 - coded]);
-    header.bit(128, true)?;
-    header.number(8, unskipped.into())?;
+mod rows;
+pub use rows::LossyRowEncoder;
 
-    let mut tokens = TokenWriter { out: Writer::new(), probs };
-    let mut reader = store.cursor();
-    above.fill(Context::default());
-    for row in modes.chunks_exact(cols) {
-        let mut left = Context::default();
-        for (&(y, uv, skip), top) in row.iter().zip(&mut above) {
-            header.bit(unskipped, skip)?;
-            header.modes(y.into(), uv.into())?;
-            if skip {
-                left.nonzero.fill(0);
-                top.nonzero.fill(0);
-            } else {
-                reader.write_mb(&mut tokens, top, &mut left)?;
+// The probabilities precede the tokens they describe. Both entry points keep
+// the same quantized coefficients, modes and entropy contexts until finish.
+struct Coding {
+    index: usize,
+    q: [[Divisor; 2]; 3],
+    counts: Counts,
+    modes: Vec<(u8, u8, bool)>,
+    store: Store,
+    above: Vec<Context>,
+    coded: u32,
+}
+
+impl Coding {
+    fn new(cols: usize, rows: usize, quality: u8) -> Result<Self, Error> {
+        let index = quantizer_index(quality);
+        let q = quantizer(index as i32, [0; 5]).map(|pair| pair.map(|step| Divisor::new(step, BIAS)));
+        Ok(Self {
+            index,
+            q,
+            counts: Counts::new(),
+            modes: reserved(cols * rows).ok_or(Error::TooLarge)?,
+            store: Store::default(),
+            above: filled(cols, Context::default()).ok_or(Error::TooLarge)?,
+            coded: 0,
+        })
+    }
+
+    #[inline]
+    fn quantize(&mut self, frame: &mut [Plane; 3], rows: usize, border: usize) -> Result<(), Error> {
+        let positions = |y: usize| [border + 16 * y, border + 8 * y, border + 8 * y];
+        self.coded += cfg_select! {
+            all(
+                feature = "simd",
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                    target_arch = "x86_64"
+                )
+            ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                self.store.encode_frame(rows, &mut self.above, &mut self.modes, &mut self.counts, |mb, x, y| {
+                    mb.encode_simd(simd, frame, x, positions(y), &self.q)
+                })
+            }),
+            _ => self.store.encode_frame(rows, &mut self.above, &mut self.modes, &mut self.counts, |mb, x, y| {
+                mb.encode(frame, x, positions(y), &self.q)
+            }),
+        }?;
+
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(Vec<u8>, Vec<u8>), Error> {
+        let mut header = Writer::new();
+        header.number(4, 0)?; // YUV, clamp hint, no segmentation, normal filter
+        header.number(6, self.index / 5)?;
+        header.number(6, 0)?; // sharpness, no adjustments and one token partition
+        header.number(7, self.index)?;
+        header.number(6, 0)?; // no quantizer deltas or entropy refresh
+        let probs = self.counts.write_probs(&mut header)?;
+        let unskipped = probability([self.coded, self.modes.len() as u32 - self.coded]);
+        header.bit(128, true)?;
+        header.number(8, unskipped.into())?;
+
+        let mut tokens = TokenWriter { out: Writer::new(), probs };
+        let mut reader = self.store.cursor();
+        self.above.fill(Context::default());
+        for row in self.modes.chunks_exact(self.above.len()) {
+            let mut left = Context::default();
+            for (&(y, uv, skip), top) in row.iter().zip(&mut self.above) {
+                header.bit(unskipped, skip)?;
+                header.modes(y.into(), uv.into())?;
+                if skip {
+                    left.nonzero.fill(0);
+                    top.nonzero.fill(0);
+                } else {
+                    reader.write_mb(&mut tokens, top, &mut left)?;
+                }
             }
         }
+        let control = header.finish()?;
+        let residual = tokens.out.finish()?;
+        if control.len() >= 1 << 19 {
+            return Err(Error::TooLarge);
+        }
+        Ok((control, residual))
     }
-    let control = header.finish()?;
-    let residual = tokens.out.finish()?;
-    if control.len() >= 1 << 19 {
-        return Err(Error::TooLarge);
-    }
-    container(pixels, width, height, &control, &residual)
 }
 
 // The VP8 quantization index increases with coarseness. This is libwebp's
@@ -401,12 +438,12 @@ impl Macroblock {
         simd: S,
         frame: &mut [Plane; 3],
         x: usize,
-        y: usize,
+        y: [usize; 3],
         q: &[[Divisor; 2]; 3],
     ) {
         let sizes = [16, 8, 8];
-        let edges: [Border; 3] = std::array::from_fn(|i| Border::new(&frame[i], x * sizes[i], y * sizes[i], sizes[i]));
-        let cost = |i: usize| edges[i].costs_simd(simd, &frame[i], x * sizes[i], y * sizes[i], sizes[i]);
+        let edges: [Border; 3] = std::array::from_fn(|i| Border::new(&frame[i], x * sizes[i], y[i], sizes[i]));
+        let cost = |i: usize| edges[i].costs_simd(simd, &frame[i], x * sizes[i], y[i], sizes[i]);
         let (yc, uc, vc) = (cost(0), cost(1), cost(2));
         let ymode = (0..4).min_by_key(|&i| yc[i]).unwrap();
         let uv = (0..4).min_by_key(|&i| uc[i] + vc[i]).unwrap();
@@ -422,7 +459,7 @@ impl Macroblock {
             }
             let n = sizes[i];
             let side = n / 4;
-            let (px, py) = (x * n, y * n);
+            let (px, py) = (x * n, y[i]);
             let base = [1, 17, 21][i];
             let mode = if i == 0 { ymode } else { uv };
             edges[i].fill_large_simd(simd, mode, n, &mut pred);
@@ -475,10 +512,10 @@ impl Macroblock {
             target_arch = "x86_64"
         )
     )))]
-    fn encode(&mut self, frame: &mut [Plane; 3], x: usize, y: usize, q: &[[Divisor; 2]; 3]) {
+    fn encode(&mut self, frame: &mut [Plane; 3], x: usize, y: [usize; 3], q: &[[Divisor; 2]; 3]) {
         let sizes = [16, 8, 8];
-        let edges: [Border; 3] = std::array::from_fn(|i| Border::new(&frame[i], x * sizes[i], y * sizes[i], sizes[i]));
-        let cost = |i: usize| edges[i].costs(&frame[i], x * sizes[i], y * sizes[i], sizes[i]);
+        let edges: [Border; 3] = std::array::from_fn(|i| Border::new(&frame[i], x * sizes[i], y[i], sizes[i]));
+        let cost = |i: usize| edges[i].costs(&frame[i], x * sizes[i], y[i], sizes[i]);
         let (yc, uc, vc) = (cost(0), cost(1), cost(2));
         let ymode = (0..4).min_by_key(|&i| yc[i]).unwrap();
         let uv = (0..4).min_by_key(|&i| uc[i] + vc[i]).unwrap();
@@ -494,7 +531,7 @@ impl Macroblock {
             }
             let n = sizes[i];
             let side = n / 4;
-            let (px, py) = (x * n, y * n);
+            let (px, py) = (x * n, y[i]);
             let base = [1, 17, 21][i];
             let mode = if i == 0 { ymode } else { uv };
             edges[i].fill_large(mode, n, &mut pred);
@@ -867,21 +904,26 @@ impl StoreCursor<'_> {
 
 // ALPH stores the green channel of a headerless VP8L stream. Horizontal
 // differences turn flat coverage and gradients into long constant runs.
-fn compress_alpha(pixels: &[Pixel], width: u32, height: u32) -> Option<Vec<u8>> {
-    let mut samples = reserved(pixels.len())?;
+fn compress_alpha(alpha: impl ExactSizeIterator<Item = u8>, width: u32, height: u32) -> Option<Vec<u8>> {
+    let len = alpha.len();
+    let mut samples = reserved(len)?;
     let mut above = 0;
-    for row in pixels.chunks_exact(width as usize) {
+    let mut alpha = alpha;
+    for _ in 0..height {
         let mut previous = above;
-        above = row[0][3];
-        for p in row {
-            let a = p[3].wrapping_sub(previous);
+        for x in 0..width {
+            let value = alpha.next()?;
+            if x == 0 {
+                above = value;
+            }
+            let a = value.wrapping_sub(previous);
             samples.push([a, a, a, 255]);
-            previous = p[3];
+            previous = value;
         }
     }
     let mut encoded = crate::encode_rgba8(samples.as_flattened(), width, height).ok()?;
     let size = u32::from_le_bytes(encoded[16..20].try_into().ok()?) as usize;
-    if size - 5 >= pixels.len() {
+    if size - 5 >= len {
         return None;
     }
     // Exclude RIFF padding. The caller borrows the stream after the VP8L header.
@@ -889,21 +931,27 @@ fn compress_alpha(pixels: &[Pixel], width: u32, height: u32) -> Option<Vec<u8>> 
     Some(encoded)
 }
 
-fn container(pixels: &[Pixel], width: u32, height: u32, control: &[u8], residual: &[u8]) -> Result<Vec<u8>, Error> {
-    let alpha = pixels.iter().any(|p| p[3] != 255);
-    let compressed = if alpha && pixels.len() >= 32 { compress_alpha(pixels, width, height) } else { None };
+fn container(
+    alpha: Option<impl ExactSizeIterator<Item = u8> + Clone>,
+    width: u32,
+    height: u32,
+    control: &[u8],
+    residual: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let len = (width * height) as usize;
+    let compressed = alpha.as_ref().filter(|_| len >= 32).and_then(|a| compress_alpha(a.clone(), width, height));
     let alpha_body = compressed.as_deref().map(|bytes| &bytes[25..]);
-    let alpha_len = 1 + alpha_body.map_or(pixels.len(), <[u8]>::len);
+    let alpha_len = 1 + alpha_body.map_or(len, <[u8]>::len);
     let mut out = Vec::new();
     let payload = 10 + control.len() + residual.len();
-    let extra = if alpha { 18 + 8 + alpha_len + alpha_len % 2 } else { 0 };
+    let extra = if alpha.is_some() { 18 + 8 + alpha_len + alpha_len % 2 } else { 0 };
     let size = 20 + payload + payload % 2 + extra;
     if size > u32::MAX as usize - 1 {
         return Err(Error::TooLarge);
     }
     out.try_reserve_exact(size).map_err(|_| Error::TooLarge)?;
     out.extend_from_slice(b"RIFF\0\0\0\0WEBP");
-    if alpha {
+    if let Some(alpha) = alpha {
         out.extend_from_slice(b"VP8X\x0a\0\0\0\x10\0\0\0");
         out.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
         out.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
@@ -914,7 +962,7 @@ fn container(pixels: &[Pixel], width: u32, height: u32, control: &[u8], residual
             out.extend_from_slice(data);
         } else {
             out.push(0);
-            out.extend(pixels.iter().map(|p| p[3]));
+            out.extend(alpha);
         }
         if !out.len().is_multiple_of(2) {
             out.push(0);

@@ -38,4 +38,26 @@ pub extern "C" fn encode() {
     }
     std::assert_matches!(png::encode_rgba8(&rgba, 1024, 1024), Err(png::Error::TooLarge));
     assert!(png::encode_rgba8(&rgba[..4], 1, 1).is_ok());
+    drop(rgba);
+    // Whole RGBA would take 16 MiB, twice the linear memory limit.
+    let mut stream = png::RowEncoder::start(2048, 2048, true).unwrap();
+    let band = vec![255; 2048 * 4 * 32];
+    for _ in 0..64 {
+        stream.push_rows(&band).unwrap();
+    }
+    assert!(stream.finish().is_ok());
+
+    // The compressed noise would not fit either, so hand it out after every band.
+    let mut noise = vec![255; 2048 * 4 * 32];
+    let (mut stream, mut x, mut total) = (png::RowEncoder::start(2048, 2048, true).unwrap(), 1u32, 0);
+    for _ in 0..64 {
+        for v in noise.as_chunks_mut::<4>().0 {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            v[..3].copy_from_slice(&x.to_le_bytes()[1..]);
+        }
+        stream.push_rows(&noise).unwrap();
+        total += stream.take().unwrap().len();
+    }
+    total += stream.finish().unwrap().len();
+    assert!(total > 12 << 20);
 }
