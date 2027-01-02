@@ -330,6 +330,30 @@ pub(super) fn bent(
     16.0 * (d[0] * d[0] + d[1] * d[1]) > len2
 }
 
+#[cfg(feature = "gpu-prototype")]
+impl TileScreenQuad {
+    /// What the shader needs to do the same as `eval`.
+    pub(crate) fn numbers(&self) -> [f32; super::globe::NUMBERS] {
+        let mut out = [0.; super::globe::NUMBERS];
+        let terms = [self.c0, self.cu, self.cv, self.cuu, self.cvv, self.cuv];
+        out[..12].iter_mut().zip(terms.as_flattened()).for_each(|(to, v)| *to = *v as f32);
+        [out[12], out[13]] = [(EXTENT / 2.) as f32, (EXTENT / 2. + SMOOTH_BUFFER) as f32];
+        out[27] = 3.;
+        out
+    }
+
+    /// Whether the projection turns every direction at a point of the tile by nearly the same angle.
+    /// Web Mercator, which takes the ellipsoid for a sphere, is itself off by up to 0.7%. Within 1%, a direction is
+    /// turned by at most 0.005 too much, which moves the edge of a stroke of 20 pixels by 0.05.
+    pub(super) fn is_conformal(&self) -> bool {
+        [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]].iter().all(|[u, v]| {
+            let x = [0, 1].map(|i| self.cu[i] + 2. * u * self.cuu[i] + v * self.cuv[i]);
+            let y = [0, 1].map(|i| self.cv[i] + 2. * v * self.cvv[i] + u * self.cuv[i]);
+            (x[0] - y[1]).hypot(x[1] + y[0]) < 0.01 * x[0].hypot(x[1])
+        })
+    }
+}
+
 impl<'a> Ctx<'a> {
     pub(super) fn tile_smooth_entry(&self, tile: &RenderTile) -> (TileSmooth, Option<TileScreenQuad>) {
         *self.smooth_tiles.borrow_mut().entry(*tile).or_insert_with(|| {
@@ -343,6 +367,15 @@ impl<'a> Ctx<'a> {
 
     pub(super) fn flat_tile(&self, tile: &RenderTile) -> bool {
         self.tile_smooth_entry(tile).0 == TileSmooth::Flat
+    }
+
+    /// The projection of a tile if the shader can do it. Its vertices then stay as they are while the camera moves.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn bend(&self, tile: &RenderTile, lines: bool) -> Option<TileScreenQuad> {
+        if self.transform.warp()?.world_range(tile).is_some() {
+            return None;
+        }
+        self.tile_screen_quad(tile).filter(|quad| !lines || quad.is_conformal())
     }
 
     pub(crate) fn tile_screen_quad(&self, tile: &RenderTile) -> Option<TileScreenQuad> {
