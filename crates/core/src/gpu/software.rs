@@ -3,7 +3,7 @@
 use super::terrain::Draped;
 use super::{
     bent::{Bent, Eye},
-    camera::{Camera, Drape, Tilt, project},
+    camera::{Camera, Drape, TileCamera, project},
     extrusion_triangles,
     relief::{Flat, Relief},
 };
@@ -872,7 +872,7 @@ fn ground_effects(
     [w, h]: [usize; 2],
     mask: &mut [u8],
     mesh: &render::ExtrusionMesh,
-    tilt: Tilt,
+    tilt: TileCamera,
     light: &render::ExtrusionLight,
     [strength, radius]: [f64; 2],
     plane: Option<Plane>,
@@ -996,7 +996,7 @@ fn paint_patterned(
     depth: &mut [f32],
     surface: &mut [Pixel],
     mesh: &render::ExtrusionMesh,
-    tilt: Tilt,
+    tilt: TileCamera,
     light: &render::ExtrusionLight,
     wall: [f64; 3],
     skin: Skin,
@@ -1066,7 +1066,7 @@ fn paint_building(
     depth: &mut [f32],
     surface: &mut [Pixel],
     mesh: &render::ExtrusionMesh,
-    tilt: Tilt,
+    tilt: TileCamera,
     light: &render::ExtrusionLight,
     wall: [f64; 3],
 ) {
