@@ -129,7 +129,12 @@ SVG output is a still image of one view, for printing, editing and embedding. It
 
 A binary glTF (GLB) file could carry a styled map into Blender, three.js and other 3D tools. This is an export for a chosen area and reference zoom, closer to `getTile` than to drawing a view. It has no camera, so it would show whether prepared geometry still depends on the screen. The reader resolves occlusion, so the exporter needs no depth buffer.
 
-Start with the ground as an image from the CPU renderer, and add buildings and terrain as meshes. Drawing the ground layers into one image avoids coplanar meshes that flicker and keeps their style order.
+Buildings and terrain are meshes. Offer two forms for the layers on the ground:
+
+| Form | Result | Suited to |
+| --- | --- | --- |
+| Image (first) | One picture from the CPU renderer, used as the texture of the terrain mesh, with [feature IDs in textures](#ids-for-the-ground-image). It keeps the style order, patterns and blur, and cannot flicker. | Faithful appearance, small files, picking |
+| Meshes | Fills as triangles, lines as ribbons whose width is converted to meters at the reference zoom, and points. Overlapping features all remain. Report patterns, dashes and blur that are lost. Raster layers stay in the image. | Editing and reusing shapes |
 
 | Concern | Starting point |
 | --- | --- |
@@ -140,6 +145,18 @@ Start with the ground as an image from the CPU renderer, and add buildings and t
 
 The [WebGPU prototype](../../examples/webgpu-prototype/README.md#buildings-and-terrain) evaluates `fill-extrusion` and builds roof and wall triangles. Export still needs geometry in local meters before projection, joined tile pieces, a terrain mesh from DEM tiles and a GLB writer. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
 
+### Terrain and draping
+
+Simplify the DEM to a height tolerance in meters, so that plains need few triangles and hills keep their shape. Cesium's [quantized-mesh](https://github.com/CesiumGS/quantized-mesh) terrain tiles use such irregular meshes, but they are a separate file format that cannot be embedded in glTF and has no feature properties.
+
+Try [MARTINI](https://github.com/mapbox/martini) first. Its regular hierarchy of triangles makes it quick to find the triangle under a point. It needs a square grid of 2^k+1 samples, so resample the DEM of the whole area into one grid. Simplifying each tile alone can open cracks at the edges. [Delatin](https://github.com/mapbox/delatin) usually needs fewer triangles and accepts other grid sizes, but finding a triangle needs a separate index.
+
+- **Image:** give the terrain vertices texture coordinates. No cutting is needed.
+- **Fills and lines as meshes:** cut them along the terrain triangles and interpolate the height at each new vertex. Every piece then lies in the plane of one triangle. Raise each style layer by a small offset to avoid flicker, including on flat ground, and check it from far away.
+- **Buildings:** raise the whole building by the height at one point and extend the walls down to the lowest ground under the outline, so that no gap shows on a slope.
+
+A full-coverage fill adds about as many triangles as the terrain itself, so the tolerance controls the size of both. Keep `f32` positions at first. [`KHR_mesh_quantization`](https://github.com/KhronosGroup/glTF/tree/main/extensions/2.0/Khronos/KHR_mesh_quantization) allows 16-bit positions, but must be listed in `extensionsRequired`, so readers without it cannot open the file. Make it a later option.
+
 ### Feature IDs and properties
 
 Write each map feature and its properties with the two extensions that [3D Tiles 1.1](https://docs.ogc.org/cs/22-025r4/22-025r4.html) uses, so that a picked building still has its attributes:
@@ -149,7 +166,7 @@ Write each map feature and its properties with the two extensions that [3D Tiles
 
 Both specifications still say "Draft", and their Khronos pull requests ([#2082](https://github.com/KhronosGroup/glTF/pull/2082), [#2151](https://github.com/KhronosGroup/glTF/pull/2151)) were open on 2027-01-03. List them in `extensionsUsed` and leave them out of `extensionsRequired`, so that readers without support still show the meshes.
 
-Start with buildings. Use one class and one table per source layer, shared by every style layer that draws it. Map properties as follows:
+Cover buildings, fills, lines and points. Use one class and one table per source layer, shared by every style layer that draws it. Map properties as follows:
 
 | Source data | Output |
 | --- | --- |
@@ -162,15 +179,23 @@ Start with buildings. Use one class and one table per source layer, shared by ev
 
 Joining decides what counts as one feature. `export_vector` ignores source IDs and can merge touching buildings with equal properties, which would then share a row. Settle the [open check on joining](#join-tile-pieces-for-export) before promising one row per source feature.
 
-Features drawn into the ground image have no vertices of their own. `EXT_mesh_features` can also read IDs from a texture, but a texel in one ID texture names one feature, so overlapping features need a rule or several textures. Leave this until buildings work. Labels exported as points could use the same tables.
+Lines also need joining, which is new work. Until then, a line cut at a tile edge has one row per piece.
+
+#### IDs for the ground image
+
+Features in the ground image have no vertices of their own, so store their IDs in textures on the terrain mesh. Each set of feature IDs refers to one property table. Write one set per source layer, with `nullFeatureId` where the layer draws nothing. Features of different source layers can then overlap. Within a source layer, the topmost feature wins.
+
+IDs are little-endian bytes in chosen channels and cannot be blended. They need a drawing pass without antialiasing, a lossless image and nearest filtering. Two channels hold 65,535 features beside the null value. Measure how many textures a typical basemap needs, and let the caller choose the source layers.
+
+#### Placing the file
 
 glTF has no field for a map CRS. Return the local origin and its CRS alongside the file, so that the host can place it on a globe or write a 3D Tiles `tileset.json`. Tilesets stay outside the first version.
 
 ### Checking a first version
 
-To check a first version, open an area with buildings across a tile edge in Blender. Confirm the heights, scale, orientation, wall normals and alignment between the ground image and the meshes.
+To check a first version, open an area with buildings across a tile edge in Blender. Confirm the heights, scale, orientation, wall normals and alignment between the ground image and the meshes. Repeat on a steep slope and check for gaps under buildings, cracks in the terrain and flicker between draped layers.
 
-Then run the [3D Tiles validator](https://github.com/CesiumGS/3d-tiles-validator) on the GLB with `--tileContentFile`, which checks both extensions. Pick a building in CesiumJS and compare its properties with the source, including a Japanese property name, a missing value and a building joined from two tiles. Record the file size with and without the property table.
+Then run the [3D Tiles validator](https://github.com/CesiumGS/3d-tiles-validator) on the GLB with `--tileContentFile`, which checks both extensions. Pick a building and a road in CesiumJS, in both forms, and compare their properties with the source, including a Japanese property name, a missing value and a building joined from two tiles. Record the triangle count and file size at several height tolerances, with and without the property tables and ID textures.
 
 ## Height and occlusion
 
