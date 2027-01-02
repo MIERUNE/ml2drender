@@ -1,5 +1,6 @@
 import type { FilterSpecification } from '@maplibre/maplibre-gl-style-spec';
-import type { CoreView, FeatureIndex } from './api.ts';
+import { vertices, type PreparedBatches } from './batches.ts';
+import type { CoreView, FeatureIndex, ScreenCamera } from './api.ts';
 import { localName, name } from './overlays.ts';
 import type { DisplayFrame, PresentedMap } from './session.ts';
 
@@ -195,13 +196,17 @@ let abandoned: FinalizationRegistry<{ index: FeatureIndex; sequence: number; pen
 /** A held snapshot keeps its camera, but cannot retain a retired index or a live session. */
 export class FrameQuery {
   #index?: FeatureIndex;
+  #batches?: PreparedBatches;
+  readonly nearest: PresentedMap['nearestVertices'];
   readonly query: PresentedMap['queryRenderedFeatures'];
   readonly querySource: PresentedMap['querySourceFeatures'];
   readonly clusterExpansionZoom: PresentedMap['getClusterExpansionZoom'];
   readonly clusterChildren: PresentedMap['getClusterChildren'];
   readonly clusterLeaves: PresentedMap['getClusterLeaves'];
 
-  constructor(index: FeatureIndex, { revision, sequence }: DisplayFrame, { width, height }: CoreView, composed: boolean, pending: Pending) {
+  constructor(index: FeatureIndex, { revision, sequence }: DisplayFrame, { width, height }: CoreView, composed: boolean, pending: Pending,
+    batches: PreparedBatches | undefined, camera: ScreenCamera) {
+    this.#batches = batches;
     this.#index = index;
     pending.set(sequence, new WeakRef(this));
     abandoned ??= new FinalizationRegistry(({ index, sequence, pending }) => {
@@ -224,6 +229,14 @@ export class FrameQuery {
       const request = JSON.stringify({ bounds: bounds(geometry, width, height), layers, filter: options.filter });
       const hits: Hit[] = JSON.parse(liveIndex().query(request));
       return { revision, sequence, features: hits.map(hit => resolve(hit, composed)) };
+    };
+    this.nearest = (point, options) => {
+      const index = liveIndex();
+      const layers = this.#batches?.layers;
+      return vertices(this.#batches, camera.crsToScreen!, (a, b) => {
+        const hits: Hit[] = JSON.parse(index.query(JSON.stringify({ bounds: [...a, ...b], layers })));
+        return hits.map(({ source, id }) => ({ source: composed ? localName(source)[1] : source, id }));
+      }, point, options);
     };
     this.querySource = (source, options = {}) => {
       const target = resolveSourceTarget(source, composed);
@@ -269,5 +282,6 @@ export class FrameQuery {
     abandoned?.unregister(this);
     this.#index?.dispose();
     this.#index = undefined;
+    this.#batches = undefined;
   }
 }

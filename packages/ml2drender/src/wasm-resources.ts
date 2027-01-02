@@ -19,6 +19,7 @@ const GLYPH_REDRAW_MS = 100;
 export interface Core {
   /** Only draws sharing this tile cache can protect its tiles from eviction. */
   tickets: Set<number>;
+  batchVersions?: Map<string, import('./wasm-batches.ts').BatchVersion>;
   previousOutput?: symbol;
   pixelBuffer?: Uint8Array<ArrayBuffer>;
   pixelWidth?: number;

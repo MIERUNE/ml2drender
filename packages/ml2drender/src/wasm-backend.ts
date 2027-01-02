@@ -1,3 +1,5 @@
+import { BatchFallback } from './batches.ts';
+import { syncBatches } from './wasm-batches.ts';
 import type { GpuPainter } from './gpu-painter.ts';
 import {
   type Backend, type CameraMath, type CoreBox, type CoreState, type CoreView,
@@ -36,7 +38,7 @@ function encodePixels(w: WasmExports, ptr: number, len: number, width: number, h
 }
 
 /** Returns the status of a draw, or `painted` if its picture is not in the output. */
-type Finish = (handle: number, oldest: number, core: object) => number | typeof painted;
+type Finish = (handle: number, oldest: number, core: Core) => number | typeof painted;
 const painted = Symbol('painted');
 
 /** What a backend is created with. None of it changes afterwards. */
@@ -74,6 +76,9 @@ export interface BackendSettings {
 export class WasmBackend implements Backend {
   /** Each draw waits on its own downloads, which overlapping draws share. */
   readonly concurrentDraws = true;
+  get directBatches() {
+    return typeof this.settings.painter === 'object' && !!this.wasm.renderer_gpu_batch;
+  }
   /** The core accepting new renders. */
   private core?: Core;
   /** A trap (Rust panic or out of memory) left the WASM instance in an unknown state. */
@@ -176,6 +181,7 @@ export class WasmBackend implements Backend {
         if (gpu && !fallback) {
           const { width, height } = pixelSize(view);
           const picture = gpu.paint(core, width, height, () => this.wasm.renderer_gpu_reset!(handle), () => {
+            if (frame?.batches?.gpu && 'projjson' in view) syncBatches(wasm, core, view.projjson, frame.batches.gpu);
             check(this.wasm, this.wasm.renderer_gpu_frame_ms!(handle, 0, oldest, nowMs ?? performance.now(), fadeDuration));
             return gpuFrameOutput(this.wasm);
           });
@@ -186,6 +192,9 @@ export class WasmBackend implements Backend {
             return painted;
           }
           fallback = picture.refused;
+        }
+        if (frame?.batches?.gpu && frame.batches.style === frame.batches.declared) {
+          throw new BatchFallback(fallback ?? 'Projected batches require WebGPU');
         }
         if (view.tiled || (!onInvalidate && !fadeDuration && nowMs === undefined)) {
           result = this.wasm.renderer_render(handle, oldest);
@@ -330,6 +339,7 @@ export class WasmBackend implements Backend {
         if (!live) this.retire();
       }
       if (live) {
+        live.batchVersions = undefined;
         live.lastGlobalState = undefined;
         forgetFeatureState(live);
         this.resources.refreshNotifications(live);
@@ -369,7 +379,10 @@ export class WasmBackend implements Backend {
       if (live) {
         // A deleted generation loses its selection even if the next draw
         // presents exactly the same snapshot of feature state.
-        if (captured.some(e => e.type === 'remove-source')) forgetFeatureState(live);
+        if (captured.some(e => e.type === 'remove-source')) {
+          forgetFeatureState(live);
+          live.batchVersions = undefined;
+        }
         this.resources.refreshNotifications(live, captured);
       }
     });

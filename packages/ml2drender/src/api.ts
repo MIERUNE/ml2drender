@@ -445,6 +445,7 @@ export interface FrameOptions {
   interrupt?: Int32Array;
   /** Why a session that asked for WebGPU draws this style on the CPU. */
   software?: string;
+  batches?: import('./batches.ts').PreparedBatches;
 }
 
 export const interruptedFrame = Symbol('interrupted frame');
@@ -560,6 +561,8 @@ export interface StyleMutator {
 
 /** Rendering, tile export, and lifecycle operations on a backend. */
 export interface RenderDriver {
+  /** Accept projected rows directly in frame options. */
+  readonly directBatches?: boolean;
   /** Encode the draw in place on backends where reading RGBA back is expensive. */
   renderEncoded?(view: CoreView | CoreBox, format: ImageFormat, state: CoreState, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** The view's RGBA pixels, after loading the resources it needs. */

@@ -1,3 +1,4 @@
+import { checkBatches } from './projected-batches.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import type { BaseMapRenderer } from '../src/api.ts';
@@ -211,6 +212,7 @@ export async function checkProjectedSession(
 
     await checkOffsetLine(session, init);
     await checkMinzoom(session, init);
+    await checkBatches(session, epsg(6677));
   } finally {
     renderer.dispose();
     session.dispose();

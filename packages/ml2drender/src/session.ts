@@ -4,6 +4,7 @@ import {
   type ReadonlyView, type RenderedImage, type RenderResult, type CameraState, type CrsScreenTransform, type ScreenCamera, type StyleSpecification, type View,
   coreBox, coreState, coreView, projectedGrid, interruptedFrame, pixelSize, renderedImage, serializeStylePatch, prepareStyle, validateState,
 } from './api.ts';
+import { BatchFallback, prepareBatches, type PreparedBatches, type ProjectedBatch, type VertexCandidate, type VertexQueryOptions } from './batches.ts';
 import { noCrs, rememberPlane } from './camera.ts';
 import { capture, captureStyle, planEdits, sameValue } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
@@ -38,6 +39,10 @@ export interface MapSnapshot {
    * The center is longitude/latitude and the zoom belongs to the grid.
    * submitView keeps this CRS. Omit it in a full submission to restore the style projection. */
   crs?: Crs;
+  /** Ordered line and polygon snapshots in this view's CRS, keyed by empty base GeoJSON source ID.
+   * WebGPU can draw them directly. Software rendering uses the tiled geographic fallback.
+   * @experimental */
+  batches?: Readonly<Record<string, ProjectedBatch>>;
   globalState?: Record<string, unknown>;
   featureState?: readonly FeatureState[];
 }
@@ -130,6 +135,9 @@ export interface PresentedMap extends CrsScreenTransform {
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
   unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
+  /** Original batch vertices near a CSS pixel, ordered by distance. Requires queryable.
+   * @experimental */
+  nearestVertices(point: readonly [number, number], options?: VertexQueryOptions): VertexCandidate[];
   /** Query circles, fills, lines and placed symbols at a point, in a box, or across the viewport.
    * Symbol hits use the current placement's padded collision boxes, including line label circles.
    * Line hits include dash gaps and use round ends and joins for every line style.
@@ -249,8 +257,8 @@ function readView(next: View): { view: View; pitchUnsupported: boolean } {
 
 /** Build a snapshot from captured parts, or return `base` if every part is the same. */
 function ownSnapshot(base: MapSnapshot | undefined, parts: MapSnapshot): MapSnapshot {
-  const { style, slots, overlays, view, crs, globalState, featureState } = parts;
-  if (base && style === base.style && slots === base.slots && overlays === base.overlays && view === base.view && crs === base.crs
+  const { style, slots, overlays, view, crs, batches, globalState, featureState } = parts;
+  if (base && style === base.style && slots === base.slots && overlays === base.overlays && view === base.view && crs === base.crs && batches === base.batches
     && globalState === base.globalState && featureState === base.featureState) return base;
   return Object.assign(Object.create(null), {
     style,
@@ -258,6 +266,7 @@ function ownSnapshot(base: MapSnapshot | undefined, parts: MapSnapshot): MapSnap
     ...(overlays !== undefined ? { overlays } : {}),
     view,
     ...(crs !== undefined ? { crs } : {}),
+    ...(batches && { batches }),
     ...(globalState !== undefined ? { globalState } : {}),
     ...(featureState !== undefined ? { featureState } : {}),
   });
@@ -392,6 +401,7 @@ function projectedBox(grid: ReturnType<typeof projectedGrid>, view: View): CoreB
 }
 
 interface Applied extends Composition {
+  batches?: PreparedBatches;
   /** The latest accepted submission. Differs from `input` while an invalid overlay is replaced or omitted. */
   declared: MapSnapshot;
   images?: ImageSet;
@@ -490,6 +500,7 @@ function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQu
     screenToCrs: camera.screenToCrs ?? noCrs,
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
+    nearestVertices: query?.nearest ?? disabled,
     queryRenderedFeatures: query?.query ?? disabled,
     querySourceFeatures: query?.querySource ?? disabled,
     getClusterExpansionZoom: query?.clusterExpansionZoom ?? disabled,
@@ -648,7 +659,13 @@ export function createSession(
       path = 'state';
       const capturedGlobalState = capture(globalState, base?.input.globalState, immutable) as Record<string, unknown> | undefined;
       const capturedFeatureState = capture(featureState, base?.input.featureState, immutable) as readonly FeatureState[] | undefined;
+      path = 'batches';
+      const batches = capture(next.batches, base?.input.batches, immutable) as MapSnapshot['batches'];
+      if (batches !== undefined && (!batches || typeof batches !== 'object' || Array.isArray(batches) || !crs)) {
+        throw new TypeError('Expected batches by source ID and an explicit CRS');
+      }
       const input = ownSnapshot(base?.input, {
+        batches,
         style: capturedStyle, slots: capturedSlots, overlays: capturedOverlays, view: capturedView, crs,
         globalState: capturedGlobalState, featureState: capturedFeatureState,
       });
@@ -684,7 +701,7 @@ export function createSession(
     try {
       const queued = pending?.input;
       const sameStyle = !!queued && sameValue(input.style, queued.style)
-        && sameValue(input.slots, queued.slots) && sameValue(input.overlays, queued.overlays);
+        && sameValue(input.batches, queued.batches) && sameValue(input.slots, queued.slots) && sameValue(input.overlays, queued.overlays);
       const sameImages = equalImages(images, pending?.images);
       if (pending && sameImages && sameStyle && pending.pitchUnsupported === pitchUnsupported
         && sameValue(input.view, queued.view) && sameValue(input.crs, queued.crs)
@@ -753,7 +770,7 @@ export function createSession(
   async function restart(active: Applied, error: unknown) {
     let backend: Backend | undefined;
     try {
-      backend = await start(active.style);
+      backend = await start(active.batches?.style ?? active.style);
       if (active !== current) return backend.dispose();
       const grid = active.input.crs && projectedGrid(backend, active.input.crs);
       backend.prepare?.();
@@ -784,7 +801,7 @@ export function createSession(
       const crashed = previous?.backend.crashed;
       let ready = previous && !crashed ? prepare(request, previous.backend, previous) : undefined;
       const style = ready?.composed.style ?? request.composed?.style ?? request.input.style;
-      const base = previous?.style;
+      const base = previous?.batches?.style ?? previous?.style;
       let editBase = base;
       let editInput = previous?.input;
       // A native draw can be blocked on arbitrary user I/O. A progressive
@@ -793,11 +810,16 @@ export function createSession(
       // Capture shares an unchanged style. A view or state change needs no edit,
       // so a later draw can share downloads with one still waiting on I/O.
       const sameImages = request.images === previous?.images;
-      const reusable = style === base && sameImages && previous?.backend.concurrentDraws;
+      const sameBatches = request.input.batches === previous?.input.batches && (!request.input.batches || request.input.crs === previous?.input.crs);
+      const reusable = sameBatches && style === previous?.style && sameImages && previous?.backend.concurrentDraws;
       // A style write and an image patch can each fail. Stage a combined
       // change, and replay overrides when replacing the underlying sprite.
-      const stageImages = style !== base && (!sameImages || (request.images && base?.sprite !== style.sprite));
-      if (!previous || crashed || stageImages || (previous.draws?.size && !reusable)
+      const stageImages = (!sameBatches || style !== previous?.style) && (!sameImages || (request.images && base?.sprite !== style.sprite));
+      // A new core also retires GPU bindings when a batch is detached.
+      const detach = previous?.batches?.gpu && [...previous.batches.sources.keys()].some(id =>
+        !Object.hasOwn(initial.input.batches ?? {}, id)
+        || !!previous.input.overlays?.length !== !!initial.input.overlays?.length);
+      if (!previous || crashed || detach || stageImages || (previous.draws?.size && !reusable)
         || (previous.loading && changesDownloads(previous.style, style))) {
         // A staged backend can reuse the plain base across requests. Apply
         // scoped overlays as private edits, including after an async supersession.
@@ -818,10 +840,10 @@ export function createSession(
       }
       const { view, images } = request;
       const { composed, outcome, versions, failed } = ready;
-      const { input, style: next, state, styleDiagnostics, diagnostics, pitchUnsupported } = composed;
+      const { input, style: declared, state, styleDiagnostics, diagnostics, pitchUnsupported } = composed;
       if (!request.composed && previous && input.overlays === previous.input.overlays && input.style === previous.input.style
         && input.slots === previous.input.slots
-        && input.view === previous.input.view && input.crs === previous.input.crs
+        && input.view === previous.input.view && input.crs === previous.input.crs && input.batches === previous.input.batches
         && input.globalState === previous.input.globalState
         && input.featureState === previous.input.featureState && images === previous.images
         && pitchUnsupported === previous.pitchUnsupported) {
@@ -839,6 +861,12 @@ export function createSession(
       const grid = !input.crs ? undefined
         : !staged && previous?.input.crs === input.crs ? previous.grid : projectedGrid(backend, input.crs);
       const box = request.box ?? (grid && projectedBox(grid, input.view));
+      path = 'batches';
+      const direct = !!input.batches && !!backend.directBatches && !cpuOnly(declared);
+      const batches = input.batches && grid
+        ? prepareBatches(input.batches, declared, !!input.overlays?.length, backend, grid.projjson, direct, previous?.batches)
+        : undefined;
+      const next = batches?.style ?? declared;
       path = 'style';
       // No await between choosing the latest candidate, mutating the
       // backend and publishing its matching view and state.
@@ -887,7 +915,7 @@ export function createSession(
       backend.pauseDiscovery?.();
       retireBefore(Infinity);
       current = {
-        declared: request.input, input, style: next, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
+        declared: request.input, input, style: declared, batches, view, state, images, versions, failed, styleDiagnostics, diagnostics, pitchUnsupported,
         backend, revision, grid, box,
         // A new backend is already the one further attempt at a declaration that may crash again.
         restart: crashed ? Promise.resolve() : undefined,
@@ -953,7 +981,7 @@ export function createSession(
     return attempt(active, view, nowMs, hints);
   }
 
-  async function attempt(active: Applied, view: CoreView, nowMs?: number, hints?: WorkerHints): Promise<MapFrame | undefined> {
+  async function attempt(active: Applied, view: CoreView, nowMs?: number, hints?: WorkerHints, software?: string): Promise<MapFrame | undefined> {
     const ticket = ++sequence;
     const { backend } = active;
     try {
@@ -964,7 +992,8 @@ export function createSession(
       // Let the new draw join downloads before cancelling older draws.
       const target = active.box ? { ...active.box, pixelRatio: view.pixelRatio } : view;
       const drawing = backend.render(target, active.state, controller.signal, {
-        nowMs, panOrigin, interrupt: hints?.[interruptFlag], software: cpuOnly(active.style),
+        nowMs, panOrigin, interrupt: hints?.[interruptFlag],
+        software: software ?? cpuOnly(active.style), batches: active.batches,
       });
       if (active === current) abortSuperseded();
       const result = await drawing;
@@ -992,7 +1021,7 @@ export function createSession(
         if (displayed && ticket <= displayed.sequence) {
           result.index.dispose();
         } else {
-          query = new FrameQuery(result.index, frame, active.view, composed, pendingQueries);
+          query = new FrameQuery(result.index, frame, active.view, composed, pendingQueries, active.batches, result.camera);
         }
       }
       frames.set(frame, { camera: result.camera, query });
@@ -1000,6 +1029,19 @@ export function createSession(
       return frame;
     } catch (error) {
       if (active !== current || error === interruptedFrame) return undefined;
+      if (error instanceof BatchFallback && active.batches) {
+        // A GPU refusal can come after resource loading. Retry against the
+        // complete software style, never the empty placeholder sources.
+        const b = active.batches;
+        if (b.style === b.declared) {
+          const composed = !!active.input.overlays?.length;
+          const tiled = prepareBatches(b.input, b.declared, composed, backend, b.projjson, false, b);
+          backend.setStyle(...prepareStyle(tiled.style, backend.sourceFilters, composed ? 'composed' : 'session'));
+          // Retry the GPU on future frames, e.g. after a device loss.
+          active.batches = { ...tiled, gpu: b.gpu };
+        }
+        return attempt(active, view, nowMs, hints, error.message);
+      }
       if (!backend.crashed) throw error;
       // Draws that overlap share the new backend.
       await (active.restart ??= restart(active, error));
