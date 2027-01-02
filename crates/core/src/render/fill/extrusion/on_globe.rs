@@ -64,12 +64,15 @@ pub(crate) fn globe_extrusions(
     let mut shaper = super::super::gpu::Shaper::default();
     let mut buffers = Default::default();
     let mut found = Vec::new();
+    let buildings = BuildingPaint::new(layer, ctx);
     if let Some(index) = &mut index {
         index.begin_layer(layer, bounds);
     }
     for tf in tiles {
         let flat = fill_bucket_for_tile(layer, ctx, tf, None);
-        let styles = Styles::evaluate(flat.groups.len(), None, |group| style_of(layer, ctx, tf, &flat, group, sheet));
+        let styles = Styles::evaluate(flat.groups.len(), None, |group| {
+            style_of(buildings.as_ref()?, layer, ctx, tf, &flat, group, sheet)
+        });
         if sheet.is_some_and(|sheet| sheet.is_full()) {
             return Err(Error::Unsupported(format!("GPU prototype: too many patterns in {}", layer.id())));
         }

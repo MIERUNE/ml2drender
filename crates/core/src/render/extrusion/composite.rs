@@ -335,10 +335,9 @@ pub(super) fn blend_surfaces4<S: fearless_simd::Simd>(
     use fearless_simd::{f32x4, prelude::*, u32x4};
     let splat = |v| f32x4::splat(simd, v);
     let alpha = opacity.map_or_else(|| (source >> 24).to_float::<f32x4<_>>() / splat(255.), splat);
-    let [r, g, b] = [0, 8, 16].map(|shift| {
-        let channel = ((source >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<_>>();
-        channel / splat(255.) * alpha
-    });
+    let scale = opacity.map_or_else(|| alpha / splat(255.), |v| splat(v / 255.));
+    let [r, g, b] =
+        [0, 8, 16].map(|shift| ((source >> shift) & u32x4::splat(simd, 255)).to_float::<f32x4<_>>() * scale);
     let keep = !source.simd_eq(u32x4::splat(simd, 0));
     crate::render::simd::blend(simd, dest, [r, g, b, alpha], keep);
 }

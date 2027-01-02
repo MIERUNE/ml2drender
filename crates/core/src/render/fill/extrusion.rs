@@ -22,6 +22,7 @@ use crate::sprite::StyleImage;
 use std::{ops::Range, sync::Arc};
 type Vertex = [f64; 3];
 
+use super::building_paint::BuildingPaint;
 use super::buildings::{clip_roof, clip_wall, on_boundary};
 use crate::render::gpu::Shared;
 
@@ -338,6 +339,7 @@ impl PatternImages for ImageList {
 /// `None` if the building does not show.
 /// `images` takes the images of a layer with a pattern.
 fn style_of(
+    buildings: &BuildingPaint<[f32; 3]>,
     layer: &Layer,
     ctx: &Ctx,
     tf: &TileFeatures,
@@ -345,7 +347,6 @@ fn style_of(
     group: usize,
     images: Option<&dyn PatternImages>,
 ) -> Option<Style> {
-    let roof_color = layer.paint_properties().is_set(Paint::FillExtrusionRoofColor);
     let has_rise = layer.paint_properties().is_set(Paint::FillExtrusionRoofHeight);
     let has_dir = layer.layout_properties().is_set(Layout::FillExtrusionRoofDirection);
     let (f, _) = &bucket.groups[group];
@@ -355,12 +356,11 @@ fn style_of(
     }
     let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
     let layout = |key| ctx.layout(layer, key, Some(feature), &tf.tile);
-    let height = num(&paint(Paint::FillExtrusionHeight)).max(0.);
-    let base = num(&paint(Paint::FillExtrusionBase)).clamp(0., height);
-    let opacity = num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.);
-    if !height.is_finite() || opacity == 0. {
+    let opacity = buildings.opacity.unwrap_or_else(|| building_paint::opacity(&paint(Paint::FillExtrusionOpacity)));
+    if opacity == 0. {
         return None;
     }
+    let height = buildings.height(paint)?;
     let image = match images {
         // Like on the CPU, a building without its image is not there.
         Some(images) => Some(images.image(image_of(layer, ctx, tf, feature)?)),
@@ -374,12 +374,7 @@ fn style_of(
         .then(|| paint(Paint::FillExtrusionRoofHeight).as_f64())
         .flatten()
         .map(|v| v.max(0.));
-    let tint = |paint: &ex::Value| {
-        let [r, g, b, a] = super::super::color(paint, 1.);
-        [r, g, b].map(|c| if a > 0. { c / a } else { 0. })
-    };
-    let wall = tint(&paint(Paint::FillExtrusionColor));
-    let roof = if roof_color { tint(&paint(Paint::FillExtrusionRoofColor)) } else { wall };
+    let (base, wall, roof) = buildings.surfaces(height, paint);
     Some(Style { group, height, base, opacity, wall, roof, shape, direction, rise, image })
 }
 
@@ -442,6 +437,8 @@ pub(crate) fn gpu_extrusions(
     }
     let queries = index.is_some();
     let settled = !ctx.has_paint_transition(layer.index);
+    // A pan can reuse every tile's styles without evaluating any paint.
+    let buildings = std::cell::LazyCell::new(|| BuildingPaint::new(layer, ctx));
     for tf in tiles {
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
         let mut old = previous(&tf.tile).filter(|mesh| !camera.screen_space() && mesh.query.is_some() == queries);
@@ -470,8 +467,9 @@ pub(crate) fn gpu_extrusions(
             };
             (styles, groups.as_slice())
         });
-        let styles =
-            Styles::evaluate(bucket.groups.len(), prior, |group| style_of(layer, ctx, tf, &bucket, group, images));
+        let styles = Styles::evaluate(bucket.groups.len(), prior, |group| {
+            style_of(buildings.as_ref()?, layer, ctx, tf, &bucket, group, images)
+        });
         if images.is_some_and(|images| images.is_full()) {
             return Err(unsupported("too many patterns"));
         }
