@@ -5,14 +5,16 @@ mod flat;
 mod local;
 #[cfg(feature = "font-faces")]
 pub(crate) use local::ideographs_enabled;
+#[cfg(feature = "gpu")]
+mod gpu;
 mod metal;
 mod structure;
 mod video;
 
 use crate::{Tally, find_files, pixelmatch, quality, read_json};
-use ml2drender::expression;
-use ml2drender::reproject::ProjectedView;
-use ml2drender::{LayerEdit, Projection, Renderer, View};
+use ml2d_render::expression;
+use ml2d_render::reproject::ProjectedView;
+use ml2d_render::{LayerEdit, Projection, Renderer, View};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -64,6 +66,10 @@ struct Suite {
     assets: PathBuf,
     reports: PathBuf,
     reuse: Option<Mutex<BTreeMap<String, Value>>>,
+    /// Draw the last picture in bands of so many rows, like a large still.
+    band_rows: Option<usize>,
+    #[cfg(feature = "gpu")]
+    gpu: Option<gpu::Gpu>,
 }
 
 // Compare the entire framebuffer, including pixels outside a fixture's report crop.
@@ -319,6 +325,10 @@ impl InitialImage {
 pub fn run(root: &Path, filter: Option<&str>) {
     let tests_dir = root.join("fixtures/render/tests");
     let reports = root.join("target/test-report/render");
+    #[cfg(feature = "gpu")]
+    let gpu = gpu::Gpu::load(root);
+    #[cfg(feature = "gpu")]
+    let reports = if gpu.is_some() { root.join("target/test-report/render-webgpu") } else { reports };
     let metal_dir = std::env::var_os("ML2D_METAL_DIR").map(PathBuf::from);
     let suite = Suite {
         policy: quality::Policy::load(),
@@ -326,6 +336,9 @@ pub fn run(root: &Path, filter: Option<&str>) {
         assets: root.join("fixtures/render/assets"),
         metal: metal::Metal::load(metal_dir, root, &reports, filter),
         reports,
+        band_rows: std::env::var("ML2D_BAND_ROWS").ok().map(|rows| rows.parse().expect("a number of rows")),
+        #[cfg(feature = "gpu")]
+        gpu,
         reuse: (std::env::var("ML2D_VERIFY_REUSE").as_deref() == Ok("1")).then(Mutex::default),
     };
     let exclusions = read_json(&crate::test_data().join("exclusions.json"));
@@ -468,7 +481,18 @@ pub fn run(root: &Path, filter: Option<&str>) {
     }
     let quality = suite.quality.lock().unwrap();
     fs::write(out_dir.join("hyab.json"), json!({"levels": pixelmatch::LEVELS,"cases": *quality}).to_string()).unwrap();
-    invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
+    #[cfg(feature = "gpu")]
+    let on_gpu = suite.gpu.is_some();
+    #[cfg(not(feature = "gpu"))]
+    let on_gpu = false;
+    if on_gpu {
+        #[cfg(feature = "gpu")]
+        {
+            invalid |= !gpu::report(|id| suite.policy.kind(id), &results, filter, &mut md);
+        }
+    } else {
+        invalid |= !quality::report(&suite.policy, &results, &quality, filter, &mut md);
+    }
     metal::report(suite.metal, out_dir, &results[..upstream_count], &mut md);
     print!("{md}");
     fs::write(out_dir.join("summary.md"), &md).unwrap();
@@ -693,10 +717,10 @@ fn projected_one(
     Ok((hash, Some(format!("{n} pixels differ from the snapshot (UPDATE_SNAPSHOTS=1 to accept)"))))
 }
 
-fn compile_style(style: &Value) -> Result<ml2drender::CompiledStyle, String> {
+fn compile_style(style: &Value) -> Result<ml2d_render::CompiledStyle, String> {
     cfg_select! {
         feature = "font-faces" => local::compile(style),
-        _ => ml2drender::CompiledStyle::compile(&style.to_string()).map_err(|e| e.to_string()),
+        _ => ml2d_render::CompiledStyle::compile(&style.to_string()).map_err(|e| e.to_string()),
     }
 }
 
@@ -711,10 +735,10 @@ fn new_renderer(
     if let Some(p) = projected {
         r.set_projected_view(p).map_err(|e| e.to_string())?;
         // Our own views have no GL JS reference.
-        r.set_text_quality(ml2drender::TextQuality::Sharp);
+        r.set_text_quality(ml2d_render::TextQuality::Sharp);
     } else {
         let t = &style["metadata"]["test"];
-        r.set_line_breaking(ml2drender::LineBreaking::GlJs);
+        r.set_line_breaking(ml2d_render::LineBreaking::GlJs);
         r.set_cross_source_collisions(t["crossSourceCollisions"].as_bool().unwrap_or(true));
         r.set_collision_debug(t["collisionDebug"].as_bool().unwrap_or(false));
         if let Some(z) = t["maxZoom"].as_f64() {
@@ -772,6 +796,20 @@ fn render(
     suite: &Suite,
     out_dir: &Path,
 ) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "gpu")]
+    let gpu = suite.gpu.as_ref().filter(|_| projected.is_none());
+    #[cfg(feature = "gpu")]
+    let id = out_dir.strip_prefix(&suite.reports).unwrap().to_string_lossy().replace('\\', "/");
+    #[cfg(feature = "gpu")]
+    if let Some(picture) = gpu.and_then(|gpu| gpu.picture(&id)) {
+        let borders = flat::borders(style);
+        return picture.map(|mut rgba| {
+            if let Some(borders) = borders {
+                borders.draw(&mut rgba, &suite.assets);
+            }
+            rgba
+        });
+    }
     let edits = style["metadata"]["test"]["operations"].as_array().is_some_and(|ops| {
         ops.iter().any(|op| {
             op[0].as_str().is_some_and(|name| {
@@ -788,6 +826,13 @@ fn render(
         r.render().map_err(|e| e.to_string())?;
     }
     let final_clock = apply_operations(&mut r, style, view, suite)?;
+    #[cfg(feature = "gpu")]
+    if let Some(gpu) = gpu {
+        // A tilted or lifted view needs more tiles than the CPU's.
+        r.set_gpu_pitch(pitch(style));
+        load_resources(&mut r, suite)?;
+        return Err(gpu.write(&id, &mut r, (style, view.pixel_ratio), final_clock));
+    }
     load_resources(&mut r, suite)?;
     let borders = flat::borders(style);
     let render_final = |r: &mut Renderer| match final_clock {
@@ -798,6 +843,14 @@ fn render(
             borders.draw(&mut rgba, &suite.assets);
             rgba
         }),
+        None if let Some(rows) = suite.band_rows => {
+            let mut rgba = Vec::new();
+            let mut push = |px: &[[u8; 4]]| {
+                rgba.extend_from_slice(px.as_flattened());
+                true
+            };
+            if r.render_bands(0, rows, &mut push)? { Ok(rgba) } else { r.render() }
+        }
         None => r.render(),
     };
     let Some(reuse) = &suite.reuse else {
@@ -1129,7 +1182,7 @@ fn percent_decode(s: &str) -> String {
 
 fn style_exclusion(ex: &Value, style: &Value, is_static: bool) -> Option<String> {
     let rule = |table: &str, key: &str| ex[table][key].as_str().map(|r| format!("{table}.{key}: {r}"));
-    if !(0.0..=ml2drender::MAX_PITCH).contains(&pitch(style)) {
+    if !(0.0..=ml2d_render::MAX_PITCH).contains(&pitch(style)) {
         return Some("pitch beyond 85 (3D)".into());
     }
     if style.get("projection").is_some_and(|p| match p.get("type") {
@@ -1416,7 +1469,10 @@ mod tests {
             metal: None,
             assets: PathBuf::new(),
             reports: PathBuf::new(),
+            #[cfg(feature = "gpu")]
+            gpu: None,
             reuse: None,
+            band_rows: None,
         }
     }
 

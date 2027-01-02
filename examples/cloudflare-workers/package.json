@@ -11,7 +11,7 @@
     "bundle": "wrangler deploy --dry-run --outdir dist"
   },
   "dependencies": {
-    "@ml2drender/wasm": "workspace:*"
+    "@ml2d/render": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

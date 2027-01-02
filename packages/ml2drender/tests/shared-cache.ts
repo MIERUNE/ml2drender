@@ -111,7 +111,17 @@ try {
 
 assert.throws(() => createCache({ glyphBytes: -1 }), RangeError);
 assert.throws(() => createCache({ maxAgeMs: NaN }), RangeError);
-await assert.rejects(MapRenderer.init(label('A'), { wasm, cache: { shared } }), /requires cache.ttlMs: 0/);
+// cache.shared defaults ttlMs to 0; only an explicit positive ttlMs is rejected.
+{
+  const r = await MapRenderer.init(label('A'), { wasm, loadResource, cache: { shared } });
+  await r.renderView({ center: [0, 0], zoom: 0, width: 128, height: 64 });
+  r.dispose();
+  const s = createMapSession({ wasm, loadResource, cache: { shared } });
+  await s.submit({ style: label('A'), view: { center: [0, 0], zoom: 0, width: 128, height: 64 } });
+  assert.ok(await s.render());
+  s.dispose();
+}
+await assert.rejects(MapRenderer.init(label('A'), { wasm, cache: { shared, ttlMs: 1000 } }), /requires cache.ttlMs: 0/);
 console.log('ok: shared glyphs, separate loaders, expiry and eviction during a render');
 
 assert.throws(() => createCache({ styleBytes: -1 }), RangeError);

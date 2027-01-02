@@ -1,6 +1,6 @@
 //! Scene light and a ground-space mesh for cast shadows and contact darkening.
 use super::{Ctx, Vertex, ex};
-use crate::render::light::{SceneLight, SunDirection};
+use crate::render::light::{SceneLight, SunDirection, wall_gradient};
 use ex::style::{Light, RootProperties};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,6 +37,7 @@ impl ExtrusionLight {
     }
 
     /// Rotate the light into the local east, south and up frame, as in GLOBE_BUILDING.
+    #[cfg(feature = "cpu")]
     pub(crate) fn on_globe(&self, sun: Vertex, up: Vertex, globeness: f64) -> Vertex {
         let [x, y, z] = up;
         let length = x.hypot(z).max(1e-12);
@@ -46,10 +47,12 @@ impl ExtrusionLight {
         std::array::from_fn(|i| self.direction[i] + (local[i] - self.direction[i]) * globeness)
     }
 
+    #[cfg(feature = "cpu")]
     pub(crate) fn with_direction(self, direction: Vertex) -> Self {
         Self { direction, ..self }
     }
 
+    #[cfg(feature = "cpu")]
     pub(super) fn direction(&self) -> Vertex {
         self.direction
     }
@@ -68,7 +71,14 @@ impl ExtrusionLight {
         self.shade(rgb, self.incidence(normal), ao as f32, gradient as f32)
     }
 
+    /// What the vertical gradient leaves of the light of a wall, `above` its foot.
+    pub(crate) fn gradient(&self, above: f64, foot: f64, height: f64) -> f64 {
+        let t = (above / (height - foot).max(1e-9)).clamp(0., 1.);
+        f64::from(wall_gradient(t as f32, foot as f32, height as f32, self.intensity))
+    }
+
     /// What multiplies the image of a pattern, which takes the peak for a color of middle brightness.
+    #[cfg(feature = "cpu")]
     pub(crate) fn pattern(&self, normal: Vertex, ao: f64, gradient: f64) -> [f32; 3] {
         let ambient = 1. - self.intensity;
         let direct = ((0.5 + self.intensity).max(1.) - ambient) * (self.incidence(normal) * self.radius).min(1.) as f32;

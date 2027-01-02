@@ -1,34 +1,11 @@
 //! Hits of features that were drawn without tiles, tested against their original coordinates.
 use super::{Bounds, D, Geometry, LayerInfo, Point, QueryHit};
 use crate::{
-    Error, expression as ex,
-    gpu::batch::{Grid, Parts, Placement, Row, Rows, place_in_chunk},
+    Error,
+    batch::{BatchHits, Grid, Reach, Row, place_in_chunk},
+    expression as ex,
     mvt::{FeatureId, GeomType},
 };
-use std::sync::Arc;
-
-/// How far lines reach from their center in device pixels.
-#[derive(Clone)]
-pub(crate) enum Reach {
-    Same(f32),
-    /// By slot of the chunk, and at least the largest one.
-    Each {
-        of: Arc<Vec<f32>>,
-        most: f32,
-    },
-}
-
-/// What a frame showed of a batch.
-pub(crate) struct BatchHits {
-    pub(crate) rows: Rows,
-    pub(crate) shown: Parts<bool>,
-    /// Of all features, also those that are not shown.
-    pub(crate) grid: Arc<Grid>,
-    pub(crate) place: Placement,
-    /// By chunk. `None` for fills.
-    pub(crate) reach: Option<Vec<Reach>>,
-    pub(crate) zoom: f64,
-}
 
 impl BatchHits {
     /// Give `emit` what is in `bounds`, the last one drawn first. Each feature comes once, as a whole.
@@ -42,36 +19,25 @@ impl BatchHits {
         if filter.is_some_and(|f| f.dependencies().contains(D::GEOMETRY)) {
             return Err(Error::Unsupported("a query filter that reads the geometry of untiled features".into()));
         }
-        let [l, t, r, b] = bounds;
-        let corners = [[l, t], [r, t], [r, b], [l, b]].map(|p| self.place.locate(p));
         let most = |reach: &Reach| match reach {
             Reach::Same(reach) => *reach,
             Reach::Each { most, .. } => *most,
         };
         let widest = self.reach.iter().flatten().map(most).fold(0., f32::max);
-        let pad = f64::from(widest) / self.place.to_screen[0].min(self.place.to_screen[1]);
-        let range = |k: usize, sign: f64, origin: f64| {
-            let values = corners.map(|c| c[k] * sign);
-            let [low, high] = [
-                values.iter().copied().fold(f64::INFINITY, f64::min),
-                values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            ];
-            [origin + low - pad, origin + high + pad]
-        };
-        let ([west, east], [south, north]) = (range(0, 1., self.place.origin[0]), range(1, -1., self.place.origin[1]));
-        let near = self.grid.candidates([west, south, east, north]);
+        let area = self.place.crs_bounds(bounds, f64::from(widest));
+        let grid = self.grid.get_or_init(|| Grid::new(self.rows.iter().map(|row| row.bounds())));
+        let near = grid.candidates(area);
         let count = near.as_ref().map_or(self.rows.len(), Vec::len);
         for i in 0..count {
             let slot = near.as_ref().map_or(count - 1 - i, |near| near[i] as usize);
             let row = &**self.rows.get(slot);
-            let b = row.bounds;
-            if b[0] > east || b[2] < west || b[1] > north || b[3] < south || !*self.shown.get(slot) {
+            if !row.overlaps(area, 0.) || !*self.shown.get(slot) {
                 continue;
             }
             if !self.touches(row, slot, bounds) {
                 continue;
             }
-            let feature = &row.feature.feature;
+            let feature = &row.feature().feature;
             if let Some(filter) = filter {
                 let ctx = ex::EvalContext::at_zoom(self.zoom.floor()).with_feature(feature);
                 if !filter.evaluate(&ctx).is_truthy() {
@@ -86,7 +52,7 @@ impl BatchHits {
                 occurrence: (0, 0, 0, 0, slot),
                 source_layer: None,
                 geometry: Some(geometry(row)),
-                id: row.feature.id.as_ref().map(|id: &FeatureId| id.to_value().to_json()),
+                id: row.feature().id.as_ref().map(|id: &FeatureId| id.to_value().to_json()),
             })?;
         }
         Ok(())
@@ -103,14 +69,13 @@ impl BatchHits {
                     Reach::Each { of, .. } => of[slot],
                 };
                 reach > 0.
-                    && row.paths.iter().any(|path| {
+                    && row.paths().any(|path| {
                         let points: Vec<_> = path.iter().map(screen).collect();
                         points.windows(2).any(|s| crate::render::line::intersects(s[0], s[1], reach.into(), bounds))
                     })
             }
             None => row.areas().any(|rings| {
                 let edges: Vec<[Point; 2]> = rings
-                    .iter()
                     .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)))
                     .map(|(a, b)| [screen(a), screen(b)])
                     .collect();
@@ -121,11 +86,13 @@ impl BatchHits {
 }
 
 fn geometry(row: &Row) -> Geometry {
-    let all = || row.paths.clone();
-    match (row.feature.ty, row.multi) {
+    let all = || row.paths().map(<[_]>::to_vec).collect();
+    match (row.feature().ty, row.multi()) {
         (GeomType::Polygon, false) => Geometry::Polygon(all()),
-        (GeomType::Polygon, true) => Geometry::MultiPolygon(row.areas().map(<[_]>::to_vec).collect()),
-        (_, false) => Geometry::LineString(row.paths[0].clone()),
+        (GeomType::Polygon, true) => {
+            Geometry::MultiPolygon(row.areas().map(|rings| rings.map(<[_]>::to_vec).collect()).collect())
+        }
+        (_, false) => Geometry::LineString(row.paths().next().unwrap().to_vec()),
         (_, true) => Geometry::MultiLineString(all()),
     }
 }

@@ -10,8 +10,8 @@ use crate::expression::{Value, style::Layout};
 use crate::render::line_segment::{self, DashPaint, PathPainter, ThinLayout, TileAffine};
 use crate::render::raster::{Mask, Target};
 use crate::render::{
-    BEND_PX, BucketFeature, EXTENT, PaintPadHint, PaintScan, SMOOTH_BUFFER, TileClipInv, TileFeatures, TileScreenQuad,
-    color, num,
+    BEND_PX, BucketFeature, EXTENT, GlobeTile, PaintPadHint, PaintScan, SMOOTH_BUFFER, TileClipInv, TileFeatures,
+    TileScreenQuad, color, num,
 };
 
 #[inline]
@@ -44,6 +44,8 @@ pub(super) struct LineTile<'a> {
     pub(super) tr: P,
     pub(super) smooth: bool,
     pub(super) quad: Option<TileScreenQuad>,
+    /// A tile of a globe whose thin strokes are drawn from their centre lines.
+    pub(super) globe: Option<GlobeTile>,
     pub(super) warped: Option<WarpedTile<'a>>,
     /// Flat Mercator only.
     clip_inv: Option<TileClipInv>,
@@ -75,11 +77,15 @@ impl<'a> LineTile<'a> {
         let dash = style.shared_dash(dashes, tile);
         // A tilted join can turn sharply even when the source angle is mild.
         // Keep the tessellated join shared with the GPU in that case.
-        let thin_warp = style.can_thin && projected.is_some_and(|w| w.has_crs_pitch(0.)) && tr == [0.0, 0.0];
+        let globe = if projected.is_none() && style.can_thin && tr == [0.0, 0.0] { ctx.globe_tile(tile) } else { None };
+        let thin_warp =
+            globe.is_some() || style.can_thin && projected.is_some_and(|w| w.has_crs_pitch(0.)) && tr == [0.0, 0.0];
         let thin_layout =
             ((style.can_thin_flat || thin_warp) && style.shared_layout).then(|| style.thin_layout(None, tile));
+        // A feature of a globe may reach past the tile's buffer. `draw_raw` then goes on with triangles.
         let painter = shared
             .zip(thin_layout)
+            .filter(|_| globe.is_none())
             .filter(|_| dash == Some(None))
             .and_then(|(values, layout)| style.thin_painter(values, layout, true, tile, clip));
         let to_world = ctx.tile_to_world(tile);
@@ -94,6 +100,8 @@ impl<'a> LineTile<'a> {
             let overzoom = 2f64.powf((ctx.transform.zoom - tile.overscaled_z as f64).max(0.0));
             let extra = (overzoom * BEND_PX + tr[0].hypot(tr[1])) * style.dpr;
             TileClipInv::from_quad(q, clip, extra)
+        } else if let Some((quad, off)) = globe.as_ref().map(|g| g.quad) {
+            TileClipInv::from_quad(quad, clip, off)
         } else {
             None
         };
@@ -104,6 +112,7 @@ impl<'a> LineTile<'a> {
             tr,
             smooth,
             quad,
+            globe,
             warped: projected.map(|warp| WarpedTile::new(warp, tile)),
             clip_inv,
             affine: style.can_thin_flat.then(|| {
@@ -122,7 +131,8 @@ impl<'a> LineTile<'a> {
     pub(super) fn prefers_raw(&self, style: &LineStyle) -> bool {
         if self.dash == Some(None) {
             return self.thin_layout.is_some_and(|l| l.is_eligible())
-                && (self.shared.is_none() || self.painter.is_some());
+                && (self.shared.is_none() || self.painter.is_some() || self.globe.is_some())
+                && self.shared.is_none_or(|v| self.keeps_width(v, style.dpr));
         }
         (self.affine.is_some() || (self.thin_warp && self.quad.is_some()))
             && self.thin_layout.is_some_and(|l| l.is_eligible() && l.cap != line_segment::Cap::Square)
@@ -130,6 +140,11 @@ impl<'a> LineTile<'a> {
                 v.width * style.dpr <= 3.0
                     && style.thin_painter(v, self.thin_layout.unwrap(), false, &self.tf.tile, self.clip).is_some()
             })
+    }
+
+    /// Whether a globe lets thin strokes of this width be drawn from their centre lines.
+    pub(super) fn keeps_width(&self, v: LinePaint, dpr: f64) -> bool {
+        self.globe.as_ref().is_none_or(|g| g.keeps_width(v.width * 0.5 * dpr + 0.5))
     }
 
     /// The layout of a feature whose stroke can be drawn from its centre line if it is thin.
@@ -171,7 +186,7 @@ impl<'a> LineTile<'a> {
                 self.draw_quad_paths(
                     painter,
                     target,
-                    quad,
+                    |p| quad.eval(p),
                     paths,
                     fl.is_polygon(),
                     None,
@@ -223,9 +238,27 @@ impl<'a> LineTile<'a> {
             let dash = self.dash.unwrap_or_else(|| style.dash(dashes, Some(f), &self.tf.tile));
             match dash {
                 None => {
-                    let Some(painter) = style.thin_painter(values, layout, true, &self.tf.tile, self.clip) else {
+                    let painter = style.thin_painter(values, layout, true, &self.tf.tile, self.clip);
+                    let Some(painter) = painter.filter(|_| self.keeps_width(values, style.dpr)) else {
                         return Some(i);
                     };
+                    if let Some(globe) = &self.globe {
+                        let paths = raw.paths(fl, &mut scratch.unpacked).map(|path| path.iter().copied());
+                        let LineScratch { segments, vertices, .. } = scratch;
+                        if !self.draw_quad_paths(
+                            &painter,
+                            target,
+                            |p| globe.to_screen(p),
+                            paths,
+                            fl.is_polygon(),
+                            None,
+                            segments,
+                            vertices,
+                        ) {
+                            return Some(i);
+                        }
+                        continue;
+                    }
                     self.draw_thin(&painter, target, geom, i, scratch);
                 }
                 Some(di) => {
@@ -280,7 +313,7 @@ impl<'a> LineTile<'a> {
                     if !self.draw_quad_paths(
                         painter,
                         target,
-                        quad,
+                        |p| quad.eval(p),
                         paths,
                         fl.is_polygon(),
                         dash,
@@ -302,7 +335,7 @@ impl<'a> LineTile<'a> {
         &self,
         painter: &PathPainter,
         target: &mut Target,
-        quad: TileScreenQuad,
+        to_screen: impl Fn(P) -> P,
         paths: impl Iterator<Item = impl Iterator<Item = P>> + Clone,
         is_polygon: bool,
         dash: Option<DashPaint>,
@@ -314,7 +347,7 @@ impl<'a> LineTile<'a> {
             if !range.contains(&p[0]) || !range.contains(&p[1]) {
                 return None;
             }
-            let sp = quad.eval(p);
+            let sp = to_screen(p);
             (sp[0].is_finite() && sp[1].is_finite()).then_some(sp)
         };
         // Fallback restarts the entire feature. Validate later paths before emitting the first,

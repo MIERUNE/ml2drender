@@ -3,7 +3,7 @@
 Run from the repository root in a terminal with Japanese and emoji fonts. The style embeds all its data. The lines and locations form an illustrative sketch of central Tokyo and are unsuitable for navigation.
 
 ```sh
-cargo run --release --locked -p ml2drender-cli -- term examples/terminal/tokyo.json
+cargo run --release --locked -p ml2d-cli -- term examples/terminal/tokyo.json
 ```
 
 Drag to pan and use the wheel to zoom. Press `b` to cycle through Braille, ASCII and smooth geometry, `l` to toggle labels, `m` to toggle monochrome and `q` to quit. A MapLibre expression maps the feature’s `kind` to 🚅 for Shinkansen stations, 🚉 for other railway stations, 🚇 for subway stations and 🌳 for parks. The terminal controls emoji appearance. ASCII mode preserves Unicode labels.

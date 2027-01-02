@@ -6,8 +6,13 @@ use super::{Rgba, Target};
 
 /// Visit pixels whose centers are covered by the triangle (top-left fill rule), with
 /// barycentric weights.
-pub fn for_each_pixel(w: usize, h: usize, p: [[f64; 2]; 3], mut f: impl FnMut(usize, usize, [f64; 3])) {
-    let Some(setup) = Setup::new([0, 0, w, h], p) else { return };
+pub fn for_each_pixel(w: usize, h: usize, p: [[f64; 2]; 3], f: impl FnMut(usize, usize, [f64; 3])) {
+    for_each_pixel_in([0, 0, w, h], p, f);
+}
+
+/// `for_each_pixel` within `[x0, y0, x1, y1]`.
+pub fn for_each_pixel_in(clip: [usize; 4], p: [[f64; 2]; 3], mut f: impl FnMut(usize, usize, [f64; 3])) {
+    let Some(setup) = Setup::new(clip, p) else { return };
     setup.runs(|y, x0, x1| {
         let cy = y as f64 + 0.5;
         for x in x0..x1 {
@@ -26,7 +31,12 @@ pub fn for_each_pixel(w: usize, h: usize, p: [[f64; 2]; 3], mut f: impl FnMut(us
 
 /// `for_each_pixel` by runs: `f(y, x0, x1)` for the covered pixels `x0..x1` of row `y`.
 pub fn for_each_run(w: usize, h: usize, p: [[f64; 2]; 3], f: impl FnMut(usize, usize, usize)) {
-    if let Some(setup) = Setup::new([0, 0, w, h], p) {
+    for_each_run_in([0, 0, w, h], p, f);
+}
+
+/// `for_each_run` within `[x0, y0, x1, y1]`.
+pub fn for_each_run_in(clip: [usize; 4], p: [[f64; 2]; 3], f: impl FnMut(usize, usize, usize)) {
+    if let Some(setup) = Setup::new(clip, p) {
         setup.runs(f);
     }
 }
@@ -570,6 +580,8 @@ pub struct Scan {
     edges: Vec<ScanEdge>,
     /// Pixel column in the high bits, positive winding in the low bit.
     cuts: Vec<u32>,
+    /// Collapsed `(x0, x1, count)` spans reused across every row of a vertical-edge band.
+    fixed_runs: Vec<(u32, u32, u32)>,
 }
 
 const SCAN_LIMIT: f64 = (1 << 20) as f64;
@@ -700,6 +712,76 @@ impl Scan {
         }
     }
 
+    fn check_points(p: &[[f64; 2]]) -> bool {
+        const NEAR: f64 = 1e-6;
+        for q in p {
+            // Not NaN either.
+            if !(q[0].abs() < SCAN_LIMIT && q[1].abs() < SCAN_LIMIT) {
+                return false;
+            }
+            let (dx, dy) = ((q[0] - q[0].floor() - 0.5).abs(), (q[1] - q[1].floor() - 0.5).abs());
+            if dx < NEAR && dy < NEAR && (dx != 0.0 || dy != 0.0) {
+                return exact_edge_products(p);
+            }
+        }
+        true
+    }
+
+    fn build_edges(&mut self, top: i32, bottom: i32, p: &[[f64; 2]], outline: &[[u32; 2]]) {
+        self.edges.clear();
+        for &[i, j] in outline {
+            let (a, b) = (p[i as usize], p[j as usize]);
+            if a[1] == b[1] {
+                continue;
+            }
+            let (min_y, max_y) = if b[1] > a[1] { (a[1], b[1]) } else { (b[1], a[1]) };
+            // Rows whose center is below the upper end and not below the lower one: a center
+            // level with a corner belongs to what is above it (bottom edges are included).
+            let y0 = ((min_y - 0.5).floor() as i32 + 1).max(top);
+            let y1 = ((max_y - 0.5).floor() as i32 + 1).min(bottom);
+            if y0 < y1 {
+                self.edges.push(ScanEdge::new(a, b, y0, y1));
+            }
+        }
+        self.edges.sort_unstable_by_key(|e| e.first);
+    }
+
+    fn sort_cuts(&mut self, active_range: std::ops::Range<usize>, lo: i32, hi: i32, cy: f64) {
+        let active = &self.edges[active_range];
+        self.cuts.clear();
+        self.cuts.extend(active.iter().map(|e| (e.cut(lo, hi, cy) as u32) << 1 | u32::from(e.left())));
+        self.cuts.sort_unstable();
+    }
+
+    fn build_fixed_runs(&mut self, active_range: std::ops::Range<usize>, lo: i32, hi: i32, cy: f64) {
+        self.sort_cuts(active_range, lo, hi, cy);
+        self.fixed_runs.clear();
+        let (mut inside, mut previous) = (0i32, lo as usize);
+        let mut cuts = self.cuts.as_slice();
+        while let Some((&cut, rest)) = cuts.split_first() {
+            let x = cut >> 1;
+            let winding = |c: u32| if c & 1 == 0 { -1 } else { 1 };
+            let mut w = winding(cut);
+            cuts = rest;
+            while let Some((&next, rest)) = cuts.split_first() {
+                if next >> 1 != x {
+                    break;
+                }
+                w += winding(next);
+                cuts = rest;
+            }
+            if w == 0 {
+                continue;
+            }
+            let x = x as usize;
+            if inside > 0 && x > previous {
+                self.fixed_runs.push((previous as u32, x as u32, inside as u32));
+            }
+            inside += w;
+            previous = x;
+        }
+    }
+
     /// Calls `f(y, x0, x1, count)` for the pixels of each row that the triangles behind `outline` cover:
     /// `Setup::runs` of each of them, with the number of covering triangles. `outline` is
     /// `triangle_outline` of triangles with corners `p`, which wind around their interior
@@ -718,19 +800,8 @@ impl Scan {
         outline: &[[u32; 2]],
         mut f: impl FnMut(usize, usize, usize, usize),
     ) -> bool {
-        const NEAR: f64 = 1e-6;
-        for q in p {
-            // Not NaN either.
-            if !(q[0].abs() < SCAN_LIMIT && q[1].abs() < SCAN_LIMIT) {
-                return false;
-            }
-            let (dx, dy) = ((q[0] - q[0].floor() - 0.5).abs(), (q[1] - q[1].floor() - 0.5).abs());
-            if dx < NEAR && dy < NEAR && (dx != 0.0 || dy != 0.0) {
-                if !exact_edge_products(p) {
-                    return false;
-                }
-                break;
-            }
+        if !Self::check_points(p) {
+            return false;
         }
         // All vertices are inside SCAN_LIMIT. Clip before narrowing so
         // even a larger viewport fits in signed 32-bit row and cut indices.
@@ -739,22 +810,7 @@ impl Scan {
         if lo >= hi || top >= bottom || (outline.len() == 4 && Self::quad(clip, p, outline, &mut f)) {
             return true;
         }
-        self.edges.clear();
-        for &[i, j] in outline {
-            let (a, b) = (p[i as usize], p[j as usize]);
-            if a[1] == b[1] {
-                continue;
-            }
-            let (min_y, max_y) = if b[1] > a[1] { (a[1], b[1]) } else { (b[1], a[1]) };
-            // Rows whose center is below the upper end and not below the lower one: a center
-            // level with a corner belongs to what is above it (bottom edges are included).
-            let y0 = ((min_y - 0.5).floor() as i32 + 1).max(top);
-            let y1 = ((max_y - 0.5).floor() as i32 + 1).min(bottom);
-            if y0 < y1 {
-                self.edges.push(ScanEdge::new(a, b, y0, y1));
-            }
-        }
-        self.edges.sort_unstable_by_key(|e| e.first);
+        self.build_edges(top, bottom, p, outline);
         // In the sorted buffer, edges before first have expired and those
         // from next onwards have yet to start. Group all active edges in between.
         let (mut first, mut next) = (0, 0);
@@ -802,15 +858,20 @@ impl Scan {
             }
             // Vertical edges keep the same cuts until the active set changes.
             // A hole opening or closing starts a new band and forces a fresh sort.
-            let first_row = y;
             let fixed = end - y > 1 && active.iter().all(|e| e.dx == 0.0);
-            while y < end {
-                if y == first_row || !fixed {
-                    let cy = y as f64 + 0.5;
-                    self.cuts.clear();
-                    self.cuts.extend(active.iter().map(|e| (e.cut(lo, hi, cy) as u32) << 1 | u32::from(e.left())));
-                    self.cuts.sort_unstable();
+            if fixed {
+                self.build_fixed_runs(first..next, lo, hi, y as f64 + 0.5);
+                while y < end {
+                    let yu = y as usize;
+                    for &(x0, x1, count) in &self.fixed_runs {
+                        f(yu, x0 as usize, x1 as usize, count as usize);
+                    }
+                    y += 1;
                 }
+                continue;
+            }
+            while y < end {
+                self.sort_cuts(first..next, lo, hi, y as f64 + 0.5);
                 // Inside while more left edges than right ones lie to the left. Cuts that rounding
                 // put in the wrong order leave a negative count, which covers nothing, as the
                 // empty run of the triangle between them.
@@ -1303,6 +1364,38 @@ fn scan_vertical_bands_refresh_cuts_when_edges_change() {
     assert!(Scan::default().runs([1, 0, 8, 6], &points, &edges, |y, l, r, n| pixels[y][l..r].fill(n)));
     assert_eq!(pixels[..3], [[0, 1, 2, 2, 2, 1, 1, 0, 0]; 3]);
     assert_eq!(pixels[3..], [[0, 0, 1, 1, 1, 1, 2, 1, 0]; 3]);
+}
+
+#[cfg(test)]
+#[test]
+fn scan_vertical_bands_collapse_coincident_edges_and_holes() {
+    // Two touching teeth at x=4 cancel their shared edge, a third tooth sits apart,
+    // an inner hole opens for rows 2..5, and an overlapping rectangle bumps count to 2.
+    let mut points = Vec::new();
+    let mut edges = Vec::new();
+    for (l, t, r, b) in [(1., 0., 4., 7.), (4., 0., 8., 7.), (10., 0., 13., 7.), (2., 0., 6., 7.)] {
+        let i = points.len() as u32;
+        points.extend([[l, t], [r, t], [r, b], [l, b]]);
+        edges.extend([[i, i + 1], [i + 1, i + 2], [i + 2, i + 3], [i + 3, i]]);
+    }
+    // Counter-clockwise hole inside rows 2..5, columns 3..5.
+    let h = points.len() as u32;
+    points.extend([[3., 2.], [3., 5.], [5., 5.], [5., 2.]]);
+    edges.extend([[h, h + 1], [h + 1, h + 2], [h + 2, h + 3], [h + 3, h]]);
+
+    let mut runs = Vec::new();
+    assert!(Scan::default().runs([0, 0, 14, 7], &points, &edges, |y, x0, x1, count| {
+        runs.push((y, x0, x1, count));
+    }));
+    let mut expected = Vec::new();
+    for y in 0..7 {
+        if (2..5).contains(&y) {
+            expected.extend([(y, 1, 2, 1), (y, 2, 3, 2), (y, 3, 5, 1), (y, 5, 6, 2), (y, 6, 8, 1), (y, 10, 13, 1)]);
+        } else {
+            expected.extend([(y, 1, 2, 1), (y, 2, 6, 2), (y, 6, 8, 1), (y, 10, 13, 1)]);
+        }
+    }
+    assert_eq!(runs, expected);
 }
 
 #[cfg(test)]

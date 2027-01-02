@@ -1,5 +1,5 @@
 // The addon renders views of a style, loading what they need, and encodes the result, with the API of
-// @ml2drender/wasm (tests/parity.ts compares the two).
+// @ml2d/render (tests/parity.ts compares the two).
 // Run: node tests/render.ts (after pnpm build:native)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -343,6 +343,100 @@ try {
   await slow;
   assert.equal(loads.get('3/0/3'), 1, 'the waiting draw kept its own tile');
   map.dispose();
+}
+
+// A Mercator tile without a margin requests glyphs while another source is still loading. Other draws wait for both.
+{
+  const deferred = <T>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>(r => { resolve = r; });
+    return { promise, resolve };
+  };
+  const field = (tag: number, values: number[]): number[] =>
+    [tag * 8 + 2, ...(values.length < 128 ? [values.length] : [128 + values.length % 128, values.length >> 7]), ...values];
+  // A and B in one range: the core keeps only the letters it asked for.
+  const font = new Uint8Array(field(1, [65, 66].flatMap(cp => field(3, [
+    8, cp, ...field(2, Array(100).fill(255)), 24, 4, 32, 4, 40, 6, 48, 20, 56, 10,
+  ]))));
+  const point = (x: number) => new TextEncoder().encode(JSON.stringify({ type: 'Point', coordinates: [x, 0] }));
+  const glyphs = 'test://Test/0-255', size = 2 * Math.PI * 6378137;
+  const labels: StyleSpecification = {
+    version: 8, glyphs: 'test://{fontstack}/{range}',
+    sources: { a: { type: 'geojson', data: 'a' }, b: { type: 'geojson', data: 'b' } },
+    layers: ['a', 'b'].map(source => ({
+      id: source, type: 'symbol', source,
+      layout: { 'text-field': source.toUpperCase(), 'text-font': ['Test'], 'text-allow-overlap': true },
+    })),
+  };
+  const grid = {
+    projjson: {
+      type: 'ProjectedCRS', name: 'WGS 84 / Pseudo-Mercator',
+      base_crs: { name: 'WGS 84', datum: { ellipsoid: { semi_major_axis: 6378137, inverse_flattening: 298.257223563 } } },
+      conversion: { method: { name: 'Popular Visualisation Pseudo Mercator' }, parameters: [] },
+      coordinate_system: { axis: [{ name: 'X', direction: 'east', unit: 'metre' }, { name: 'Y', direction: 'north', unit: 'metre' }] },
+    },
+    tileMatrixSet: { origin: [-size / 2, size / 2] as [number, number], extentAtZoom0: size },
+  };
+  const tile = { z: 0, x: 0, y: 0, tileSize: 128 };
+  const draws: [name: string, early: boolean, draw: (r: MapRenderer, signal?: AbortSignal) => Promise<{ data: Uint8ClampedArray }>][] = [
+    ['tile', true, (r, signal) => r.renderTile(tile, { signal })],
+    ['margin', false, r => r.renderTile({ ...tile, margin: 16 })],
+    ['view', false, r => r.renderView({ center: [0, 0], zoom: 0, width: 128, height: 64 })],
+    ['projected', false, r => r.projected(grid).renderTile(tile)],
+  ];
+  const turn = () => new Promise(resolve => setTimeout(resolve, 100));
+  for (const ttlMs of [0, Infinity]) for (const [name, early, draw] of draws) {
+    const label = `${name} ${ttlMs}`, calls: string[] = [];
+    const late = deferred<Uint8Array<ArrayBuffer>>(), started = deferred<void>();
+    const r = await MapRenderer.init(labels, { cache: { ttlMs }, loadResource: async url => {
+      calls.push(url);
+      if (url === glyphs) started.resolve();
+      return url === 'a' ? point(-20) : url === 'b' ? late.promise : font;
+    } });
+    const drawing = draw(r);
+    if (early) await started.promise; // Would hang if the glyphs waited for `b`.
+    else {
+      await turn();
+      assert.ok(!calls.includes(glyphs), label);
+    }
+    await turn();
+    late.resolve(point(20));
+    const image = await drawing;
+    // The late source needs another letter of the range, which the draw still has.
+    assert.deepEqual(calls.sort(), ['a', 'b', glyphs].sort(), label);
+    const plain = await MapRenderer.init(labels, { loadResource: async url =>
+      url === 'a' ? point(-20) : url === 'b' ? point(20) : font });
+    await plain.renderTile(tile);
+    const expected = await draw(plain);
+    assert.ok(expected.data.some(x => x), label);
+    assert.deepEqual(image.data, expected.data, label);
+    plain.dispose();
+    r.dispose();
+  }
+
+  // A glyph failure rejects at once and cancels the source of the earlier round. So does the caller's signal.
+  for (const abort of [false, true]) {
+    let broken = true, source: AbortSignal | undefined;
+    const started = deferred<void>(), controller = new AbortController();
+    const r = await MapRenderer.init(labels, { loadResource: async (url, signal) => {
+      if (url === 'a') return point(-20);
+      if (broken && url === 'b') {
+        source = signal;
+        return new Promise<never>((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason)));
+      }
+      if (broken && !abort) throw new Error('font unavailable');
+      started.resolve();
+      if (broken) return new Promise<never>((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason)));
+      return url === 'b' ? point(20) : font;
+    } });
+    const drawing = r.renderTile(tile, { signal: controller.signal });
+    if (abort) void started.promise.then(() => controller.abort());
+    await assert.rejects(drawing, abort ? { name: 'AbortError' } : /font unavailable/);
+    assert.ok(source?.aborted);
+    broken = false;
+    assert.ok((await r.renderTile(tile)).data.some(x => x));
+    r.dispose();
+  }
 }
 
 // Overlapping renders on one renderer fetch concurrently, deduplicate shared URLs, isolate aborts,

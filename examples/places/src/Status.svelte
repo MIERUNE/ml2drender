@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getMap, getPresentedMap } from '@ml2drender/svelte';
+  import { getMap, getPresentedMap } from '@ml2d/svelte';
 
   const { getSession } = getMap();
   const map = getPresentedMap();

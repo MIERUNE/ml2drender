@@ -19,6 +19,7 @@ pub(super) fn picture(
     owner: Option<RenderTile>,
 ) -> Picture {
     if let Some(globe) = ctx.globe {
+        let shift = globe.raster_shift(ctx);
         return Picture {
             under: None,
             pixels,
@@ -26,8 +27,8 @@ pub(super) fn picture(
             vertices: Vec::new(),
             place,
             owner,
-            globe: Some(globe.numbers(tile, [0.; 2])),
-            flat: Some(crate::render::gpu::placement(ctx, tile, [0.; 2])),
+            globe: Some(globe.numbers(tile, shift)),
+            flat: Some(crate::render::gpu::placement(ctx, tile, shift)),
         };
     }
     let (points, uv) = quad_geometry(ctx, tile);

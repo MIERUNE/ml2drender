@@ -1,8 +1,8 @@
 import { FrameBitmaps, readBitmap } from './frame-bitmaps.ts';
 import {
-  coreView, resourceBytes, type Attribution, type CameraState, type ScreenCamera, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
+  coreView, resourceBytes, type Attribution, type CameraState, type CrsScreenTransform, type ScreenCamera, type InitOptions, type ReadonlyView, type RenderedImage, type ResourceFailure, type View, warnFailure,
 } from './api.ts';
-import { projectedCamera, projectPoint, rememberPlane, unprojectPoint } from './camera.ts';
+import { projectedCamera, projectPoint, noCrs, rememberPlane, unprojectPoint } from './camera.ts';
 import { sharedWasm, wasmCoordinates } from './wasm-bridge.ts';
 import { wasmLimit } from './wasm-memory.ts';
 import { getFrameUpdate, recordUpdate } from './frame-update.ts';
@@ -36,7 +36,7 @@ export interface WorkerEndpoint {
 /**
  * Identity, view and coordinates of the displayed worker frame, with asynchronous feature queries.
  */
-export interface WorkerPresentedMap {
+export interface WorkerPresentedMap extends CrsScreenTransform {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. */
@@ -676,6 +676,8 @@ export function createWorkerSession(
       isLoading,
       renderer,
       ...(fallback !== undefined && { fallback }),
+      crsToScreen: camera?.crsToScreen ?? noCrs,
+      screenToCrs: camera?.screenToCrs ?? noCrs,
       project: lngLat => knownCamera().project(...lngLat),
       unproject: point => knownCamera().unproject(...point),
       async queryRenderedFeatures(geometry, queryOptions) {

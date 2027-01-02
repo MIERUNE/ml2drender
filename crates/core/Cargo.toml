@@ -1,5 +1,5 @@
 [package]
-name = "ml2drender"
+name = "ml2d-render"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -7,15 +7,18 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["cpu-extrusion"]
+default = ["cpu", "cpu-extrusion"]
+# Software RGBA rasterizer, pixel-reuse caches, and raster/DEM tile export.
+cpu = []
 # Test harness access to a fixed GeoJSON tile cover.
-render-tests = []
+render-tests = ["cpu"]
 # Opt-in pre-rasterization scene capture for experimental backends (CLI prototype).
-scene-capture = []
-# Private experiment: fills as buffers and draws for a WebGPU executor.
-gpu-prototype = ["cpu-extrusion", "dep:serde"]
-# Buildings (`fill-extrusion`) on the CPU. Turn off the default features for a smaller build that skips them.
-cpu-extrusion = []
+scene-capture = ["cpu"]
+# WebGPU commands and software perspective. Add cpu-extrusion for ordinary CPU building draws.
+gpu-prototype = []
+# Buildings (`fill-extrusion`) on the CPU. Turn off the default features and turn on `cpu` for a smaller build that
+# skips them.
+cpu-extrusion = ["cpu"]
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
 font-faces = [
@@ -36,7 +39,7 @@ icu_segmenter = { version = "2.4", default-features = false, features = ["compil
 ml2drender-style = { package = "ml-style-vm", version = "0.2.5" }
 serde_json.workspace = true
 serde_core = "1"
-serde = { version = "1", features = ["derive"], optional = true }
+serde = { version = "1", features = ["derive"] }
 indexmap = "2"
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"

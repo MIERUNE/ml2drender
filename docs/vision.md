@@ -25,9 +25,10 @@ The two [APIs](decisions/0004-reactivity.md) have different lifetimes. A session
 | Interactive CPU maps | JavaScript sessions support Web Mercator, zero-pitch globe views and explicit CRSs. The Rust CPU core also tilts flat maps and globes through `Renderer::set_pitch`. See [workflow support](issues/interactive-map-roadmap.md#workflow-support). |
 | Buildings on the CPU | In the standard build on flat and tilted maps and tiles; globe buildings, terrain and elevated lines run on the CPU through the [software perspective](issues/software-perspective.md) pass. |
 | Terminal map | [Experimental example](../examples/terminal/README.md) |
-| Interactive WebGPU maps | [Experimental option](../README.md#draw-with-webgpu) of `createBrowserMap` for flat maps in Web Mercator and explicit CRSs. Globes, tilt and terrain are in the [prototype](../examples/webgpu-prototype/README.md) only. |
+| Interactive WebGPU maps | [Experimental option](../README.md#draw-with-webgpu) of `createBrowserMap` for globes and flat maps in Web Mercator and explicit CRSs. Tilt and terrain are in the [prototype](../examples/webgpu-prototype/README.md) only. |
 | Interactive editing in a projected CRS | [JavaScript sessions](../README.md#use-a-projected-crs-in-a-session) support camera updates and feature queries. Browser controls follow the projected grid. [MapLibre GL JS can also display reprojected sources](../README.md#maplibre-gl-js-in-any-crs). |
-| SVG export | [Design proposal](issues/rendering-backends.md#candidate-svg-export) |
+| Browser tests without WebGL | Private [`@ml2d/testing`](../packages/testing/README.md) package for Playwright and Vitest browser mode. See [open gaps](issues/testing-package.md). |
+| SVG export | [Design proposal](issues/svg-export.md) |
 
 ## What should agree across outputs
 
@@ -51,6 +52,8 @@ The [draft on source access](decisions/0008-source-access.md) examines how to ke
 
 ## Where the application takes over
 
-A query can identify a road, but its returned geometry can be clipped or rounded during tiling. Use a stable source and feature ID to look up the original record for editing. The application and its editing tools own snapping rules, topology, undo, storage, access control and page layout, including legends and PDF pages. [Draft ADR 0010](decisions/0010-interactive-editing.md) proposes what the renderer should report to support them.
+A query can identify a road, but its returned geometry can be clipped or rounded during tiling. Use a stable source and feature ID to look up the original record for editing. The renderer owns the shared map truth—style evaluation, projection, rasterization, label placement, presented-frame hit testing, and screen-to-CRS coordinate conversion—so that browsers, workers and native servers agree on the map.
+
+An editing layer or host application owns everything that does not need the renderer's internal tiles or caches: snapping rules and spatial candidate indexes over source coordinates, topology checks, undo history, access control, storage, and page layout including legends and PDF pages. On the web, keeping high-frequency transient overlays (rubber bands, drag handles, snap guides) in JS/TS 2D Canvas or SVG—computing their screen positions from the presented frame's coordinate conversion so they stay aligned with the map during pans—avoids waiting for a full map redraw and avoids Wasm round-trips, while keeping pointer/keyboard gestures, browser storage and UI layout native to the host. [Draft ADR 0010](decisions/0010-interactive-editing.md) defines this boundary.
 
 The host supplies I/O, byte caching and scheduling. The renderer supports [specific projection methods](../README.md#projected-coordinate-reference-systems) and performs no datum transformation. The application must arrange any required datum conversion before rendering.

@@ -1,6 +1,6 @@
 # WebGPU rendering prototype
 
-A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The frame format is private. The executor is part of `@ml2drender/wasm`, where [`createBrowserMap`](../../README.md#draw-with-webgpu) uses it for flat maps.
+A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The frame format is private. The executor is part of `@ml2d/render`, where [`createBrowserMap`](../../README.md#draw-with-webgpu) uses it for flat maps.
 
 ## Compare with the CPU renderer
 
@@ -22,6 +22,17 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 ```
 
 The tests named `stages of a change` report times and check only that the changes run, with few features and repeats. Run `MEASURE=1 node --test --test-name-pattern='stages of a change' tests/drag.test.ts` in this directory to measure among up to 100,000 features.
+
+### GL JS render tests
+
+With the repository fixtures, run the upstream render tests on WebGPU from this directory:
+
+```sh
+cargo build --release -p ml2d-cli --features gpu
+node tests/render-tests.ts            # or a part of the test IDs as a filter
+```
+
+The command line renderer applies the style and the operations of each test and writes its frame. Chrome draws the frames, and the command line renderer compares the pictures with the references and limits of `pnpm test:render`. The report is in `target/test-report/render-webgpu/`. `crates/cli/tests/known-failures-webgpu.json` lists the tests that fail only on WebGPU, with a reason and a [kind](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/render-quality.md). Other failures make the command fail. Results depend on the GPU, and the list is for Apple GPUs.
 
 ### Berlin building pan benchmark
 
@@ -106,7 +117,7 @@ The layers on the ground are painted into up to three pictures as large as the v
 
 ### Camera and elevation input
 
-Set `View.pitch` in degrees from 0 (straight down) to 60. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. The tiles are those of the ground in view, so a building beyond its far edge is missing even if its roof would show.
+Set `View.pitch` in degrees from 0 (straight down) to 85, or to 60 with terrain, elevated lines or an explicit PROJJSON. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. The tiles are those of the ground in view, so a building beyond its far edge is missing even if its roof would show.
 
 ```ts
 core.setTerrain({
@@ -193,7 +204,7 @@ Run `node measure-terrain.mjs --samples` after building Wasm. One local Chrome r
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use the presented frame’s camera and immutable height samples. The core intersects the pick ray with the grid one row at a time, testing the triangles of crossed cells for the nearest ground depth. It compares this depth to projected building triangles before applying layer filters. A frame with CPU-projected terrain keeps projected triangles for picking. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-For an explicit CRS, call `core.setProjectedView(projjson, bbox, view)` before supplying tiles. The bbox describes the untilted frame in CRS units. The prototype rotates it by `view.bearing` and then applies `view.pitch` from 0 to 60 degrees about the output center. Zoom stays tied to the original bbox. The browser comparison uses level views. Strokes retain their screen-space width. On a level view inside the projection, the outlines of the tiles tell the GPU which tile owns each pixel. Elsewhere, for example with pitch or terrain, Rust sends a number for every pixel. On such a view, solid and dashed lines and fills also keep their vertices in units of their tile, and the shader applies a quadratic for each tile that Rust has checked against the projection. A pan or a turn then sends no vertices, and a zoom sends only the distances along dashes. Vertices stay output pixels for patterns, gradients and translated layers, for lines in a CRS that is not conformal, and where no quadratic fits. Projected tiles require zero pitch and flat 2D content. Margins remain unsupported.
+For an explicit CRS, call `core.setProjectedView(projjson, bbox, view)` before supplying tiles. The bbox describes the untilted frame in CRS units. The prototype rotates it by `view.bearing` and then applies `view.pitch` from 0 to 60 degrees about the output center. Zoom stays tied to the original bbox. The browser comparison uses level views. Strokes retain their screen-space width. On a level view inside the projection, the outlines of the tiles tell the GPU which tile owns each pixel. Elsewhere, for example with pitch or terrain, Rust sends a number for every pixel. On such a view, solid and dashed lines and fills also keep their vertices in units of their tile, and the shader applies a quadratic for each tile that Rust has checked against the projection. Without a tilt, buildings do the same. A pan or a turn then sends no vertices, and a zoom sends only the distances along dashes. Vertices stay output pixels for patterns, gradients and translated layers, for lines in a CRS that is not conformal, for buildings of a tilted view, and where no quadratic fits. Projected tiles require zero pitch and flat 2D content. Margins remain unsupported.
 
 Projected viewports accept GeoJSON lines with `heightMode` set to `absolute` or `ground`, `fill-extrusion` layers, and either a host elevation grid or style terrain from a `raster-dem` source. Heights are in meters, using the local scale at the center of the bbox. The center must have a valid inverse projection. Rust projects the surfaces for each camera and WebGPU tests their depth. Use point queries for a map draped over terrain.
 
@@ -505,7 +516,7 @@ A style with `projection` `globe` or `vertical-perspective`, or a transition fro
 
 The atmosphere of `sky` is one draw on top of all layers. Its shader has the formulas of the CPU and takes six numbers and the size of the view, so neither a turn nor an edit of `atmosphere-blend` or of the light sends geometry.
 
-Geometry stays that of a flat map, and the vertex shader puts it on the sphere. Only 36 numbers for each tile depend on the camera, so a turn or a zoom sends no geometry. Fills and lines are cut along a grid of cells when their tile is made, feature by feature, so that an edit still replaces one feature. All layers of a tile and the texture with the owner of each pixel use the same grid, which leaves no gaps between them. A cell is small enough that its chords stay within a quarter of a CSS pixel of the sphere. That takes 64 cells on each side of a tile at zoom 0, 16 at zoom 4 and none from zoom 12.
+Geometry stays that of a flat map, and the vertex shader puts it on the sphere. Only 36 numbers for each tile depend on the camera, so a turn or a zoom sends no geometry. Fills and lines are cut along a grid of cells when their tile is made, feature by feature, so that an edit still replaces one feature. No line is cut close to its corners, where a short piece would overlap the join and show in a translucent line. All layers of a tile and the texture with the owner of each pixel use the same grid, which leaves no gaps between them. A cell is small enough that its chords stay within a quarter of a CSS pixel of the sphere. That takes 64 cells on each side of a tile at zoom 0, 16 at zoom 4 and none from zoom 12.
 
 A tilt is part of those numbers too. All ground layers go through the same projection, so unlike a map with terrain, a tilted globe needs no texture for its ground, and it shows whatever the view reaches up to the horizon. `renderer_gpu_pitch` has to come before the core is asked for its needs, since a tilted view shows more tiles. They all have the zoom of the middle of the view. With the GPU feature, the CPU renderer tilts its globe as well, which gives the tests something to compare with and places labels and hits. Its tilted picture has faults in a transition where the whole world shows.
 

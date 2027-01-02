@@ -1,9 +1,13 @@
 //! The buildings of a `fill-extrusion` layer before the camera and the light apply: footprints in
 //! tile units, heights in metres and unlit colors.
+#[cfg(feature = "cpu-extrusion")]
 use super::building_paint::BuildingPaint;
 use super::*;
+#[cfg(feature = "cpu-extrusion")]
 use crate::expression::Value;
+#[cfg(feature = "cpu-extrusion")]
 use crate::expression::style::{Layout, Paint};
+#[cfg(feature = "cpu-extrusion")]
 use crate::sprite::StyleImage;
 
 /// How a roof rises above its walls.
@@ -76,6 +80,7 @@ impl RoofShape {
     }
 }
 
+#[cfg(feature = "cpu-extrusion")]
 pub(in crate::render) struct Building<'a> {
     pub(in crate::render) feature: &'a BucketFeature,
     /// Metres above the ground.
@@ -95,6 +100,7 @@ pub(in crate::render) struct Building<'a> {
     outlines: &'a [[u32; 2]],
 }
 
+#[cfg(feature = "cpu-extrusion")]
 /// One polygon, its outer ring first. Not clipped to the tile.
 pub(in crate::render) struct Footprint<'a> {
     pub(in crate::render) points: &'a [[f64; 2]],
@@ -178,6 +184,7 @@ pub(in crate::render) fn clip_wall(c: [f64; 3], d: [f64; 3], foot: f64) -> Optio
     Some([[c[0], c[1], foot], [d[0], d[1], foot], c, d])
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl Footprint<'_> {
     /// The triangles of a footprint that came with an outline only.
     pub(in crate::render) fn triangulate(&self) -> Vec<[u32; 3]> {
@@ -215,6 +222,7 @@ impl Footprint<'_> {
     }
 }
 
+#[cfg(feature = "cpu-extrusion")]
 impl Building<'_> {
     /// Whether it has a roof. Lines only have walls.
     pub(in crate::render) fn is_area(&self) -> bool {
@@ -222,7 +230,16 @@ impl Building<'_> {
     }
 
     pub(in crate::render) fn footprints(&self) -> impl Iterator<Item = Footprint<'_>> {
-        self.polygons.iter().map(|p| Footprint {
+        self.polygons.iter().map(|p| self.footprint_of(p))
+    }
+
+    /// The one that `footprints` gives after `n` others. A building can have thousands.
+    pub(in crate::render) fn footprint(&self, n: usize) -> Footprint<'_> {
+        self.footprint_of(&self.polygons[n])
+    }
+
+    fn footprint_of(&self, p: &FillPolygon) -> Footprint<'_> {
+        Footprint {
             points: &self.bucket.points[p.points.clone()],
             ring_lens: &self.bucket.ring_lens[p.ring_lens.clone()],
             triangles: p.triangles.get().map_or(&[], |range| &self.triangles[range.clone()]),
@@ -232,10 +249,11 @@ impl Building<'_> {
                 .filter(|_| p.triangles.get().is_none())
                 .map(|o| o.edges(self.outlines))
                 .filter(|edges| !edges.is_empty()),
-        })
+        }
     }
 }
 
+#[cfg(feature = "cpu-extrusion")]
 /// The buildings of a layer, evaluated once for all that a frame draws from them.
 pub(in crate::render) struct Buildings {
     /// By tile.
@@ -243,6 +261,7 @@ pub(in crate::render) struct Buildings {
     all: Vec<Evaluated>,
 }
 
+#[cfg(feature = "cpu-extrusion")]
 struct Evaluated {
     tile: usize,
     feature: usize,
@@ -258,6 +277,29 @@ struct Evaluated {
     roof_direction: Option<f64>,
 }
 
+#[cfg(feature = "cpu-extrusion")]
+impl Evaluated {
+    fn building<'a>(&'a self, bucket: &'a FillBucket, triangles: &'a [u32], outlines: &'a [[u32; 2]]) -> Building<'a> {
+        Building {
+            feature: &bucket.features[self.feature],
+            height: self.height,
+            base: self.base,
+            opacity: self.opacity,
+            wall: self.wall,
+            roof: self.roof,
+            pattern: self.pattern.as_ref(),
+            shape: self.shape,
+            roof_height: self.roof_height,
+            roof_direction: self.roof_direction,
+            bucket,
+            polygons: &bucket.polygons[self.polygons.clone()],
+            triangles,
+            outlines,
+        }
+    }
+}
+
+#[cfg(feature = "cpu-extrusion")]
 impl Buildings {
     /// `needed` is the part of a tile, in tile units, outside of which a footprint cannot matter.
     /// `None` keeps the whole tile.
@@ -316,9 +358,17 @@ impl Buildings {
         let (mut edges, mut rings) = (Vec::new(), RingCheck::default());
         let mut out = Self { buckets: Vec::with_capacity(tiles.len()), all: Vec::new() };
         for (tile, tf) in tiles.iter().enumerate() {
-            let bucket = fill_bucket_for_tile(layer, ctx, tf, rounding);
             // A varying opacity picks the compositor, so look at all of them in every view.
             let needed = const_opacity.and_then(|_| needed(&tf.tile));
+            let bucket = match needed {
+                // Nothing will reuse the bucket, so leave out what this picture does not need.
+                Some(part) if !ctx.keep_buckets && !ctx.queryable && rounding.is_none() => {
+                    // Rounding to f32 must not leave out more than `unneeded`.
+                    let [l, t, r, b] = part.map(|v| v as f32);
+                    ctx.clipped_fill(layer, tf, [l - 1., t - 1., r + 1., b + 1.], true)
+                }
+                _ => fill_bucket_for_tile(layer, ctx, tf, rounding),
+            };
             let unneeded = |p: &FillPolygon| {
                 needed.is_some_and(|[l, t, r, b]| {
                     let [x0, y0, x1, y1] = p.bounds.map(f64::from);
@@ -423,25 +473,16 @@ impl Buildings {
             let bucket = &*self.buckets[group[0].tile];
             let (triangles, outlines) = (bucket.triangles.borrow(), bucket.outline.borrow());
             for b in group {
-                let building = Building {
-                    feature: &bucket.features[b.feature],
-                    height: b.height,
-                    base: b.base,
-                    opacity: b.opacity,
-                    wall: b.wall,
-                    roof: b.roof,
-                    pattern: b.pattern.as_ref(),
-                    shape: b.shape,
-                    roof_height: b.roof_height,
-                    roof_direction: b.roof_direction,
-                    bucket,
-                    polygons: &bucket.polygons[b.polygons.clone()],
-                    triangles: &triangles,
-                    outlines: &outlines,
-                };
-                f(b.tile, &building);
+                f(b.tile, &b.building(bucket, &triangles, &outlines));
             }
         }
+    }
+
+    /// Like `visit`, for the building that it visits after `n` others.
+    pub(in crate::render) fn with<R>(&self, n: usize, f: impl FnOnce(usize, &Building) -> R) -> R {
+        let b = &self.all[n];
+        let bucket = &*self.buckets[b.tile];
+        f(b.tile, &b.building(bucket, &bucket.triangles.borrow(), &bucket.outline.borrow()))
     }
 }
 

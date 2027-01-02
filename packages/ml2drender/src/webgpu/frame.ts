@@ -38,6 +38,8 @@ export interface Header {
   draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
     /** From units of a tile to pixels from the middle of the screen: a turn that also scales, and a shift. */
     rotation?: [number, number, number, number];
+    /** Instead of `rotation`, for buildings of a projected tile: TileCamera::bend in crates/core/src/gpu/camera.rs. */
+    bend?: number[];
     /** The elevation of the view's center in meters, and pixels per meter. */
     heights?: [number, number];
     /** The shift of a shadow in units of a tile, for each meter of height. */
@@ -61,12 +63,14 @@ export interface Header {
     owner?: [number, number] | null; label?: Label; repeat?: Repeat | null; sheet?: number | null;
     /** Of a background: a premultiplied color, or an image like those of a pattern. */
     color?: [number, number, number, number]; picture?: Picture;
-    /** What puts the tile on a globe, and one if this draws all of a sphere, or less than zero for so many worlds of a flat map. */
+    /** What puts the tile on a globe, and one if this draws all of a sphere, or less than zero for so many tiles (`worldCorner`). */
     globe?: number[] | null; disk?: number;
     /** Of buildings on a globe: the ambient light and intensity, the light that comes from a direction, and that direction in the frame of the tile and on the flat map. */
     globeLight?: { explicitAmbient: boolean; ambient: number[]; direct: number[]; onGlobe: number[]; onMap: number[] };
     /** The atmosphere, whose sun and strength are in `toScreen`: the distance of the camera from the center of the globe, and its focal length. */
     air?: [number, number]; tilt?: number[];
+    /** What the shader of the sky above the horizon reads. */
+    sky?: number[];
     /** Whether the circles lie on the ground of the globe, and whether they shrink with the distance. */
     onGround?: [number, number];
     /** Whether it stands on terrain and faces the camera, instead of being in the picture of the ground. */
@@ -84,7 +88,7 @@ export interface Header {
   /** Whether buildings hide the circles and labels behind them. */
   hidesMarks: boolean;
   /** New RGBA textures and those that nothing shows any more. */
-  images: { image: number; start: number; width: number; height: number }[];
+  images: { image: number; start: number; width: number; height: number; mips?: boolean }[];
   unusedImages: number[];
   /** Tiles with their number and corners. Later ones own the pixels that they share with earlier ones. */
   boundary?: [number, number] | null;
@@ -102,15 +106,15 @@ export interface Header {
 /** On a globe, the numbers, `turn` and `toScreen` of a draw instead of corners. */
 export type Cover = [number, [number, number][], number[]?, [number, number]?, [number, number, number, number]?];
 /** The kind `circle` is for circles in pixels, which sort across tiles or are rotated, and `point` for those of one tile. */
-export type Kind = 'background' | 'globe' | 'air' | 'world' | 'sheets' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'label' | Textured | 'kernel' | Repeated;
+export type Kind = 'background' | 'globe' | 'air' | 'sky' | 'world' | 'sheets' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'label' | Textured | 'kernel' | Repeated;
 /** Kinds without paint that slots choose. */
-export type Flat = 'background' | 'globe' | 'air' | 'world' | 'sheets' | 'circle';
+export type Flat = 'background' | 'globe' | 'air' | 'sky' | 'world' | 'sheets' | 'circle';
 /** Shapes that read the sheet. */
 type Repeated = 'projectedFillPattern' | 'projectedOutlinePattern' | 'fillPattern' | 'outlinePattern' | 'dash' | 'linePattern' | 'gradient';
 /** Layers with a texture. That of a heatmap is the sum of its kernels. */
-export type Textured = 'raster' | 'hillshade' | 'relief' | 'heatmap';
-export const TEXTURED: readonly string[] = ['raster', 'hillshade', 'relief', 'heatmap'] satisfies Textured[];
-interface Picture { direct?: boolean; image: number; numbers: number; nearest: boolean; place: [number, number];
+export type Textured = 'raster' | 'hillshade' | 'relief' | 'heatmap' | 'fog';
+export const TEXTURED: readonly string[] = ['raster', 'hillshade', 'relief', 'heatmap', 'fog'] satisfies Textured[];
+export interface Picture { direct?: boolean; image: number; numbers: number; nearest: boolean; place: [number, number];
   /** What shows below a tile that is new: the scale and the corner of its part, and how much of the tile shows. */
   under?: { image: number; nearest: boolean; place: [number, number, number, number] } | null }
 export interface Image {
@@ -134,7 +138,9 @@ export interface TileMask extends Ownership {
 export const SPAN_OFFSET = (1 + 256 * 4) * 4;
 export interface Density extends Image { inputs?: readonly unknown[]; kernels: Set<number>; spanMesh: number }
 /** The softness of an edge for a font scale of one, how to sample icons, and what this pass draws. */
-interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean }
+interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean;
+  /** Where the x and y axes of labels go on the ground that follow a rolled viewport. */
+  axes?: [[number, number], [number, number]] }
 /** What repeats. That of a fill or a background has an offset, and that of a line the lengths in repeats.ts. */
 interface Repeat { along: number; offset?: [number, number, number, number]; outlined?: boolean;
   shift?: number; soft?: number; dash?: [number, number, number] | null; gradient?: [number, number, number] | null }

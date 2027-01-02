@@ -61,7 +61,64 @@ async function settled(shown: Shown, accept: (renderer: string) => boolean = () 
   throw new Error('The map did not settle: ' + shown.errors.join());
 }
 const pixels = (canvas: HTMLCanvasElement) => canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height).data;
+/** Whether `b` has the color of pixel `i` of `a` there or next to it. */
+function beside(a: Uint8ClampedArray, b: Uint8ClampedArray, i: number, width: number) {
+  for (const y of [-1, 0, 1]) for (const x of [-1, 0, 1]) {
+    const j = i + (y * width + x) * 4;
+    if ([0, 1, 2, 3].every(c => Math.abs(a[i + c]! - (b[j + c] ?? 0)) <= 24)) return true;
+  }
+  return false;
+}
 const PROBES = [[256, 256], [230, 230], [320, 290], [350, 300], [180, 170], [420, 120], [60, 400], [500, 20]] as const;
+
+/** A small dot on each, to find where the picture shows a place. */
+const MARKS = [[10, 20], [-30, 40], [55, -25], [100, 10], [175, 5], [-175, -10], [0, 75], [-120, 35], [-170, -60]] as const;
+function world(projection: unknown, moved = 0, extra: object = {}) {
+  const cells = [];
+  for (let x = -180; x < 180; x += 20) for (let y = -60; y < 60; y += 20) {
+    const dx = x === 0 && y === 20 ? moved : 0;
+    cells.push({ type: 'Feature', id: cells.length + 1, properties: { c: `hsl(${(cells.length * 47) % 360},60%,60%)` },
+      geometry: { type: 'Polygon', coordinates: [[[x + 2 + dx, y + 2], [x + 17 + dx, y + 2], [x + 17 + dx, y + 16], [x + 2 + dx, y + 16], [x + 2 + dx, y + 2]]] } });
+  }
+  return {
+    version: 8, transition: { duration: 0 }, projection: { type: projection }, glyphs: 'https://example.test/{fontstack}/{range}', ...extra,
+    sources: {
+      cells: { type: 'geojson', data: { type: 'FeatureCollection', features: cells } },
+      marks: { type: 'geojson', data: { type: 'FeatureCollection', features: MARKS.map((coordinates, i) => ({ type: 'Feature', id: 1000 + i, properties: {}, geometry: { type: 'Point', coordinates } })) } },
+      names: { type: 'geojson', data: { type: 'FeatureCollection', features: [[25, 5], [-45, 15], [140, 35]].map((coordinates, i) => ({ type: 'Feature', id: 2000 + i, properties: {}, geometry: { type: 'Point', coordinates } })) } },
+      dem: { type: 'raster-dem', tiles: ['https://example.test/{z}/{x}/{y}.png'], tileSize: 256 },
+    },
+    layers: [
+      { id: 'background', type: 'background', paint: { 'background-color': '#dfeaf2' } },
+      { id: 'cells', type: 'fill', source: 'cells', paint: { 'fill-color': ['to-color', ['get', 'c']], 'fill-opacity': 0.8 } },
+      { id: 'edges', type: 'line', source: 'cells', paint: { 'line-color': '#333', 'line-width': 2 } },
+      { id: 'names', type: 'symbol', source: 'names', layout: { 'text-field': '地図', 'text-size': 24, 'text-font': ['x'] } },
+      { id: 'marks', type: 'circle', source: 'marks', paint: { 'circle-radius': 5, 'circle-color': '#ff00ff' } },
+    ],
+  } as unknown as StyleSpecification;
+}
+
+/** How far each visible mark is in the picture by WebGPU from where `project` puts it, and back with `unproject`. */
+function marks() {
+  const { map, canvas } = maps[1];
+  const at = map.session.presented.getSnapshot()!, p = pixels(canvas), W = canvas.width;
+  let off = 0, back = 0, seen = 0, astray = 0;
+  for (const place of MARKS) {
+    const xy = at.project(place);
+    if (!xy || xy[0] < 12 || xy[1] < 12 || xy[0] > W - 12 || xy[1] > canvas.height - 12) continue;
+    let n = 0, sx = 0, sy = 0;
+    for (let y = Math.round(xy[1]) - 10; y < xy[1] + 10; y++) for (let x = Math.round(xy[0]) - 10; x < xy[0] + 10; x++) {
+      const i = (y * W + x) * 4;
+      if (p[i]! > 240 && p[i + 1]! < 20 && p[i + 2]! > 240) { n++; sx += x + 0.5; sy += y + 0.5; }
+    }
+    if (!n) { astray++; continue; }
+    seen++;
+    off = Math.max(off, Math.hypot(sx / n - xy[0], sy / n - xy[1]));
+    const again = at.unproject(xy), xy2 = again && at.project(again);
+    back = Math.max(back, xy2 ? Math.hypot(xy2[0] - xy[0], xy2[1] - xy[1]) : Infinity);
+  }
+  return { seen, astray, off, back };
+}
 
 let maps: [Shown, Shown];
 async function update(next: Partial<BrowserMapState>) {
@@ -86,18 +143,19 @@ async function compareShown(accept?: (renderer: string) => boolean) {
   const [cpu, gpu] = maps;
   const a = await settled(cpu), b = await settled(gpu, accept);
   const [p, q] = [pixels(cpu.canvas), pixels(gpu.canvas)];
-  let different = 0, far = 0, max = 0;
+  let different = 0, far = 0, max = 0, elsewhere = 0;
   for (let i = 0; i < p.length; i += 4) {
     const d = Math.max(...[0, 1, 2, 3].map(c => Math.abs(p[i + c]! - q[i + c]!)));
     max = Math.max(max, d);
     if (d > 2) different++;
     if (d > 24) far++;
+    if (d > 24 && !(beside(p, q, i, cpu.canvas.width) && beside(q, p, i, cpu.canvas.width))) elsewhere++;
   }
   const hits = async (at: typeof a) => JSON.stringify(await Promise.all(PROBES.map(async ([x, y]) =>
     (await at.queryRenderedFeatures([x, y])).features.map(f => `${f.layer.id} ${f.id}`))));
   const [h, k] = [await hits(a), await hits(b)];
   return {
-    renderer: b.renderer, fallback: b.fallback, different, far, max, size: p.length === q.length, hits: h === k, hitCount: h.length,
+    renderer: b.renderer, fallback: b.fallback, different, far, max, elsewhere, size: p.length === q.length, hits: h === k, hitCount: h.length,
     colors: new Set(new Uint32Array(q.buffer)).size, where: JSON.stringify([a.project(center as [number, number]), b.project(center as [number, number])]),
     errors: maps.flatMap(m => m.errors),
   };
@@ -120,6 +178,23 @@ const tests = {
     while (maps.some(m => !m.outcome)) await wait(5);
     return compare();
   },
+  async openWebGpuOnly(execution: Execution) {
+    maps?.forEach(m => m.map.dispose());
+    devices = [];
+    const gpu = show('webgpu', execution);
+    maps = [gpu, gpu];
+    while (!gpu.outcome) await wait(5);
+    const at = await settled(gpu);
+    return { renderer: at.renderer, fallback: at.fallback };
+  },
+  async switchToTerrain() {
+    const gpu = maps[1];
+    gpu.outcome = undefined;
+    gpu.map.update({ style: { ...world('mercator'), terrain: { source: 'dem' } } as never, center: [10, 20], zoom: 2, bearing: 0 });
+    while (!gpu.outcome) await wait(5);
+    const at = await settled(gpu, r => r === 'cpu');
+    return { renderer: at.renderer, fallback: at.fallback };
+  },
   move: (x: number, y: number) => update({ style: style(x, y) }),
   camera: (dx: number, zoom: number, bearing = 0) => update({ center: view(dx).center, zoom, bearing }),
   state: () => update({ featureState: [{ source: 'parcels', id: 1, state: { hover: true } }] }),
@@ -136,7 +211,14 @@ const tests = {
       { id: 'edges', type: 'line', source: 'parcels', paint: { 'line-width': 3, 'line-color': '#a00' } }],
   } as unknown as StyleSpecification, crs: PLANE, center: [139.75, 35.67], zoom: 12 }),
   back: () => update({ crs: undefined, style: style(), center, zoom, bearing: 0 }),
-  globe: () => update({ style: style(330, 300, [], { projection: { type: 'globe' } }), zoom: 4 }),
+  /** The parcels where the `globe` projection is round (up to zoom 11), flat (from 12) or in between. */
+  globe: (zoom: number, x = 330) => update({ style: style(x, 300, [], { projection: { type: 'globe' } }), center, zoom, bearing: 0 }),
+  /** The whole world. */
+  async world(projection: unknown, camera: { center: [number, number]; zoom: number; bearing?: number }, moved = 0, extra?: object) {
+    const state = await update({ style: world(projection, moved, extra), bearing: 0, ...camera });
+    return { ...state, ...marks() };
+  },
+  terrain: () => update({ style: { ...world('mercator'), terrain: { source: 'dem' } } as never, center: [10, 20], zoom: 2, bearing: 0 }),
   flat: () => update({ style: style(), zoom }),
   /** Let WebGPU report a layer that it cannot draw. Only for maps on the main thread. */
   refuse(on: boolean) {

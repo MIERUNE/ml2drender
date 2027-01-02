@@ -51,6 +51,8 @@ pub use decode::{DecodeLimits, Image, decode_pixels, decode_rgba8, decode_rgba8_
 #[derive(Debug)]
 pub enum Error {
     Dimensions,
+    /// An opaque row stream received a pixel with alpha below 255.
+    NotOpaque,
     TooLarge,
     #[cfg(feature = "decode")]
     Animated,
@@ -62,6 +64,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Dimensions => f.write_str("invalid PNG dimensions or RGBA8 length"),
+            Self::NotOpaque => f.write_str("nonopaque pixel in opaque PNG input"),
             Self::TooLarge => f.write_str("image exceeds the size limit"),
             #[cfg(feature = "decode")]
             Self::Animated => f.write_str("expected a static PNG"),
@@ -877,16 +880,10 @@ fn opaque_band(row: &[u8]) -> bool {
 /// Writes an RGB PNG when every pixel is opaque and an RGBA PNG otherwise.
 /// Returns TooLarge when the stream cannot fit a single IDAT or allocation fails.
 pub fn encode_rgba8(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-    if !(1..=0x7fffffff).contains(&width)
-        || !(1..=0x7fffffff).contains(&height)
-        || width as u64 * height as u64 * 4 != pixels.len() as u64
-    {
+    if !pixels.len().is_multiple_of(4) || u64::from(width) * u64::from(height) != (pixels.len() / 4) as u64 {
         return Err(Error::Dimensions);
     }
-    // At most 44 bits per pixel, plus the row filter, header and scratch.
-    if width as u64 * height as u64 * 6 + height as u64 + 32768 > i32::MAX as u64 {
-        return Err(Error::TooLarge);
-    }
+    check_size(width, height)?;
     // Probe thin edge bands, including antialiasing just inside a tile.
     // Inspect about 1% of the input even on large opaque maps. Interior
     // alpha changes are still caught by the scanline filter.
@@ -901,74 +898,214 @@ pub fn encode_rgba8(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, E
     encode::<4>(pixels, width, height)?.ok_or(Error::Dimensions)
 }
 
+fn check_size(width: u32, height: u32) -> Result<(), Error> {
+    if !(1..=0x7fffffff).contains(&width) || !(1..=0x7fffffff).contains(&height) {
+        return Err(Error::Dimensions);
+    }
+    // At most 44 bits per pixel, plus the row filter, header and scratch.
+    if u64::from(width) * u64::from(height) > (i32::MAX as u64).saturating_sub(u64::from(height) + 32768) / 6 {
+        return Err(Error::TooLarge);
+    }
+    Ok(())
+}
+
 // None if CH = 3 and a pixel is not opaque.
 fn encode<const CH: usize>(pixels: &[u8], width: u32, height: u32) -> Result<Option<Vec<u8>>, Error> {
     let w = width as usize;
-    let stride = w * 4;
-    let mut png = Vec::new();
-    png.try_reserve_exact(pixels.len() / 3 + 1024)?;
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\0IHDR");
-    png.extend_from_slice(&width.to_be_bytes());
-    png.extend_from_slice(&height.to_be_bytes());
-    png.extend_from_slice(&[8, if CH == 3 { 2 } else { 6 }, 0, 0, 0]);
-    finish_chunk(&mut png, 8);
-    png.extend_from_slice(b"\0\0\0\0IDAT\x78\x01");
-    let deflate_start = png.len();
-    png.resize(256, 0);
-    let mut s = Sink { out: &mut png, at: deflate_start, carry: 0, shift: 0 };
-    s.header();
-    let mut cursor = (s.at, s.carry, s.shift);
-    let mut line = Vec::new();
-    line.try_reserve_exact(stride)?;
-    line.resize(stride, 0);
-    let mut scratch = Scratch {
-        line,
-        masks: [0; PART / 256],
-        #[cfg(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        ))]
-        stage: [0; STAGE_MASK + 1 + 16],
-        #[cfg(all(feature = "simd", target_arch = "x86_64"))]
-        level: fearless_simd::Level::new(),
-    };
-    let mut adler = Adler32::new();
-    let mut above = None;
-    let mut previous_size = 0;
-    for (y, row) in pixels.chunks_exact(stride).enumerate() {
-        let (at, carry, shift) = cursor;
-        let need = at + 6 * w + 32;
-        if png.len() < need {
-            let len = need + pixels.len().min(16384);
-            png.try_reserve(len - png.len())?;
-            png.resize(len, 0);
-        }
-        let mut s = Sink { out: &mut png, at, carry, shift };
-        if !s.scanline::<CH>(row, above, &mut scratch, &mut adler, previous_size) {
-            return Ok(None);
-        }
-        previous_size = s.at - at;
-        above = Some(row);
-        if y + 1 == height as usize {
-            s.sym(256);
-        }
-        cursor = (s.at, s.carry, s.shift);
+    let mut stream = Stream::new(width, height, CH == 3, pixels.len() / 3 + 1024)?;
+    if !stream.rows::<CH>(pixels, None, true, pixels.len().min(16384))? {
+        return Ok(None);
     }
-    png.truncate(cursor.0 + usize::from(cursor.2 != 0));
+    let mut png = stream.png;
     let filtered = (w * CH + 1) * height as usize;
     // Each stored block has a flag byte, LEN and NLEN. Retain the zlib header.
-    if png.len() - deflate_start > filtered + 5 * filtered.div_ceil(BLOCK) {
-        png.truncate(deflate_start);
-        store_rows::<CH>(&mut png, pixels, &mut scratch.line, filtered);
+    if png.len() - DEFLATE_START > filtered + 5 * filtered.div_ceil(BLOCK) {
+        png.truncate(DEFLATE_START);
+        store_rows::<CH>(&mut png, pixels, &mut stream.scratch.line, filtered);
     }
+    finish_png(png, stream.adler, 33).map(Some)
+}
+
+// Signature, IHDR, IDAT length and type, then the zlib header.
+const DEFLATE_START: usize = 33 + 8 + 2;
+
+struct Stream {
+    png: Vec<u8>,
+    scratch: Scratch,
+    adler: Adler32,
+    cursor: (usize, u64, u32),
+    previous_size: usize,
+}
+
+impl Stream {
+    fn new(width: u32, height: u32, opaque: bool, reserve: usize) -> Result<Self, Error> {
+        let stride = width as usize * 4;
+        let mut png = Vec::new();
+        png.try_reserve_exact(reserve)?;
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\0IHDR");
+        png.extend_from_slice(&width.to_be_bytes());
+        png.extend_from_slice(&height.to_be_bytes());
+        png.extend_from_slice(&[8, if opaque { 2 } else { 6 }, 0, 0, 0]);
+        finish_chunk(&mut png, 8);
+        png.extend_from_slice(b"\0\0\0\0IDAT\x78\x01");
+        debug_assert_eq!(png.len(), DEFLATE_START);
+        png.resize(256, 0);
+        let mut s = Sink { out: &mut png, at: DEFLATE_START, carry: 0, shift: 0 };
+        s.header();
+        let cursor = (s.at, s.carry, s.shift);
+        let mut line = Vec::new();
+        line.try_reserve_exact(stride)?;
+        line.resize(stride, 0);
+        let scratch = Scratch {
+            line,
+            masks: [0; PART / 256],
+            #[cfg(all(
+                feature = "simd",
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    all(target_arch = "aarch64", target_endian = "little", target_feature = "neon"),
+                    target_arch = "x86_64"
+                )
+            ))]
+            stage: [0; STAGE_MASK + 1 + 16],
+            #[cfg(all(feature = "simd", target_arch = "x86_64"))]
+            level: fearless_simd::Level::new(),
+        };
+
+        Ok(Self { png, scratch, adler: Adler32::new(), cursor, previous_size: 0 })
+    }
+
+    #[inline]
+    fn rows<'a, const CH: usize>(
+        &mut self,
+        pixels: &'a [u8],
+        mut above: Option<&'a [u8]>,
+        last: bool,
+        slack: usize,
+    ) -> Result<bool, Error> {
+        let Self { png, scratch, adler, cursor, previous_size } = self;
+        let stride = scratch.line.len();
+        let w = stride / 4;
+        for (y, row) in pixels.chunks_exact(stride).enumerate() {
+            let (at, carry, shift) = *cursor;
+            let need = at + 6 * w + 32;
+            if png.len() < need {
+                let len = need + slack;
+                png.try_reserve(len - png.len())?;
+                png.resize(len, 0);
+            }
+            let mut s = Sink { out: png, at, carry, shift };
+            if !s.scanline::<CH>(row, above, scratch, adler, *previous_size) {
+                return Ok(false);
+            }
+            *previous_size = s.at - at;
+            above = Some(row);
+            if last && y + 1 == pixels.len() / stride {
+                s.sym(256);
+            }
+            *cursor = (s.at, s.carry, s.shift);
+        }
+
+        if last {
+            png.truncate(cursor.0 + usize::from(cursor.2 != 0));
+        }
+        Ok(true)
+    }
+}
+
+fn finish_png(mut png: Vec<u8>, adler: Adler32, chunk: usize) -> Result<Vec<u8>, Error> {
     // Adler-32, IDAT CRC and IEND.
     png.try_reserve_exact(20)?;
     png.extend_from_slice(&adler.finish().to_be_bytes());
-    finish_chunk(&mut png, 33);
+    finish_chunk(&mut png, chunk);
     png.extend_from_slice(b"\0\0\0\0IEND\xaeB\x60\x82");
-    Ok(Some(png))
+    Ok(png)
+}
+
+/// Incremental PNG input for banded rendering. Keeps one previous row across calls.
+/// The color type is fixed at start. Without the original pixels we cannot retry
+/// as RGB or replace the compressed stream with uncompressed blocks at the end.
+#[doc(hidden)]
+pub struct RowEncoder {
+    stream: Stream,
+    above: Vec<u8>,
+    // None after an allocation failure partway through a band.
+    remaining: Option<usize>,
+    opaque: bool,
+    /// Where the open IDAT starts in the bytes not taken yet.
+    chunk: usize,
+}
+
+impl RowEncoder {
+    /// Set opaque only when all pixels have alpha 255.
+    pub fn start(width: u32, height: u32, opaque: bool) -> Result<Self, Error> {
+        check_size(width, height)?;
+        let mut above = Vec::new();
+        above.try_reserve_exact(width as usize * 4)?;
+        Ok(Self {
+            stream: Stream::new(width, height, opaque, 1024)?,
+            above,
+            remaining: Some(height as usize),
+            opaque,
+            chunk: 33,
+        })
+    }
+
+    /// Append complete straight-alpha RGBA8 rows in top-to-bottom order.
+    pub fn push_rows(&mut self, rgba: &[u8]) -> Result<(), Error> {
+        let remaining = self.remaining.ok_or(Error::TooLarge)?;
+        if rgba.is_empty() {
+            return Ok(());
+        }
+        let stride = self.stream.scratch.line.len();
+        let count = rgba.len() / stride;
+        if !rgba.len().is_multiple_of(stride) || count > remaining {
+            return Err(Error::Dimensions);
+        }
+        let above = (!self.above.is_empty()).then_some(self.above.as_slice());
+        let last = count == remaining;
+        if self.opaque && !opaque_band(rgba) {
+            return Err(Error::NotOpaque);
+        }
+        self.remaining = None;
+        let ok = if self.opaque {
+            self.stream.rows::<3>(rgba, above, last, 16384)?
+        } else {
+            self.stream.rows::<4>(rgba, above, last, 16384)?
+        };
+        debug_assert!(ok);
+        self.remaining = Some(remaining - count);
+        if !last {
+            self.above.clear();
+            self.above.extend_from_slice(&rgba[rgba.len() - stride..]);
+        }
+        Ok(())
+    }
+
+    /// The bytes of the PNG that are ready, for a host that writes them out as it goes. They end an IDAT, and
+    /// `finish` returns what follows them.
+    pub fn take(&mut self) -> Result<Vec<u8>, Error> {
+        let (at, carry, shift) = self.stream.cursor;
+        if at <= self.chunk + 8 || self.remaining.ok_or(Error::TooLarge)? == 0 {
+            return Ok(Vec::new());
+        }
+        let mut next = Vec::new();
+        next.try_reserve_exact(256)?;
+        next.extend_from_slice(b"\0\0\0\0IDAT");
+        next.resize(256, 0);
+        let mut ready = std::mem::replace(&mut self.stream.png, next);
+        ready.truncate(at);
+        ready.try_reserve_exact(4)?;
+        finish_chunk(&mut ready, self.chunk);
+        (self.stream.cursor, self.chunk) = ((8, carry, shift), 0);
+        Ok(ready)
+    }
+
+    /// Return the complete PNG once all rows have been supplied, or what `take` has not returned of it.
+    pub fn finish(self) -> Result<Vec<u8>, Error> {
+        if self.remaining.ok_or(Error::TooLarge)? != 0 {
+            return Err(Error::Dimensions);
+        }
+        finish_png(self.stream.png, self.stream.adler, self.chunk)
+    }
 }

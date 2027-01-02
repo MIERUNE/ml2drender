@@ -1301,6 +1301,76 @@ class TestStateOverrides(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(out_empty["sources"], {})
 
+    async def test_compiled_style_reused_across_renderers_and_threads(self):
+        style = copy.deepcopy(STYLE)
+        style["sources"]["points"]["data"] = {
+            "type": "Feature",
+            "properties": {"start": 1900},
+            "geometry": {"type": "Point", "coordinates": [140, 37]},
+        }
+        started = {"points": ["<=", ["get", "start"], ["global-state", "year"]]}
+        view = ml2drender.View((140, 37), 3, 32, 32)
+        expected_1900 = (
+            await ml2drender.MapRenderer(style, source_filters=started).render_view(view, global_state={"year": 1900})
+        ).data
+        expected_1899 = (
+            await ml2drender.MapRenderer(style, source_filters=started).render_view(view, global_state={"year": 1899})
+        ).data
+        self.assertNotEqual(expected_1900, expected_1899)
+
+        compiled = ml2drender.CompiledStyle(style, source_filters=started)
+        # Mutating the input dict after compilation does not affect the compiled snapshot.
+        style["layers"][0]["paint"]["background-color"] = "#000000"
+
+        with self.assertRaisesRegex(TypeError, "source_filters"):
+            ml2drender.MapRenderer(compiled, source_filters=started)
+        with self.assertRaises(TypeError):
+            ml2drender.CompiledStyle({"version": 8})
+        with self.assertRaises(TypeError):
+            ml2drender.CompiledStyle(STYLE, source_filters=["not", "a", "mapping"])
+        with self.assertRaises(RuntimeError):
+            ml2drender.CompiledStyle(STYLE, source_filters={"points": ["unknown"]})
+
+        # Separate renderers with ttl=0 and multi-worker pools share one compiled style across threads.
+        def draw_in_thread(year: int) -> bytes:
+            async def run() -> bytes:
+                r = ml2drender.MapRenderer(compiled, cache_ttl=0, max_workers=2)
+                imgs = await asyncio.gather(
+                    r.render_view(view, global_state={"year": year}),
+                    r.render_view(view, global_state={"year": year}),
+                )
+                self.assertEqual(imgs[0].data, imgs[1].data)
+                return imgs[0].data
+
+            return asyncio.run(run())
+
+        years = [1900, 1899, 1900, 1899]
+        results: list[bytes | None] = [None] * len(years)
+        threads = [
+            Thread(target=lambda i=i, y=y: results.__setitem__(i, draw_in_thread(y))) for i, y in enumerate(years)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for y, data in zip(years, results, strict=True):
+            self.assertEqual(data, expected_1900 if y == 1900 else expected_1899)
+
+        # ProjectedRenderer.to_style still works from a CompiledStyle snapshot without source_filters leaking.
+        datum = {
+            "type": "GeodeticReferenceFrame",
+            "name": "WGS 84",
+            "ellipsoid": {"name": "WGS 84", "semi_major_axis": 6378137, "inverse_flattening": 298.257223563},
+        }
+        longlat = {"type": "GeographicCRS", "name": "WGS 84", "datum": datum}
+        out = (
+            ml2drender.MapRenderer(compiled)
+            .projected(ml2drender.Crs(longlat, name="longlat"))
+            .to_style(lambda src: f"https://example.com/{src}/{{z}}/{{x}}/{{y}}.pbf")
+        )
+        self.assertEqual(out["layers"][0]["paint"]["background-color"], "#ffffff")
+        self.assertNotIn("ml2drender:source-filters", out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -43,7 +43,7 @@ fn aligned_copy_rejects_subpixel_and_transformed_quads() {
     ] {
         assert!(!copy_aligned(&mut dst, q, &level));
     }
-    assert_eq!(dst.px, [[0; 4]; 16]);
+    assert_eq!(dst.px.data, [[0; 4]; 16]);
 }
 
 #[test]

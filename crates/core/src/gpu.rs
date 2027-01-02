@@ -8,6 +8,7 @@ use crate::{
     ActiveProjection, Error, FeatureIndex, HashMap, Renderer, View,
     expression::style::LayerType,
     gpu::relief::Relief,
+    image::Texture,
     layer_draw::LayerInput,
     query::{LayerIndex, deferred},
     render::{
@@ -44,6 +45,11 @@ pub(crate) mod terrain;
 
 type Key = (usize, RenderTile);
 
+/// What tells a layer of buildings from others in the stencil. Bit 0 is that of terrain.
+fn building_mark(layer: usize) -> u32 {
+    (layer % 127 + 1) as u32 * 2
+}
+
 /// What changes with time alone, and the time.
 struct Clocks<'a> {
     /// In durations of a fade.
@@ -54,6 +60,7 @@ struct Clocks<'a> {
 
 const TERRAIN: usize = usize::MAX;
 const GROUND_EFFECTS: usize = usize::MAX - 1;
+const FOG: usize = usize::MAX - 2;
 
 // Each building layer can also have a separate ground-mask draw.
 struct Ground {
@@ -65,8 +72,12 @@ struct Ground {
 // The same vertices back both the GPU upload and a frame's surface hits.
 mod elevated;
 mod output;
+#[cfg(feature = "cpu")]
 mod software;
+#[cfg(feature = "cpu")]
 pub(crate) use software::GlobeRaster;
+#[cfg(not(feature = "cpu"))]
+pub(crate) enum GlobeRaster {}
 mod surface;
 pub(crate) use surface::{Surface, SurfaceRows};
 
@@ -146,8 +157,8 @@ pub(crate) struct Meshes {
     sent_grid: [Option<Arc<camera::HeightField>>; 2],
     next: u32,
     live: HashMap<Key, (u32, HeldTile)>,
-    /// Features that are drawn without tiles.
-    batches: batch::Batches,
+    /// Cached meshes of layers drawn without tiles.
+    batches: batch::BatchMeshes,
     sheet: Sheet,
     /// The executor's name of the sheet, and the words that its quads and texels have room for.
     sheet_room: Option<(u32, [usize; 2])>,
@@ -789,7 +800,7 @@ impl Renderer {
         }
     }
 
-    /// Tilt the view by 0 to 60 degrees before asking for its needs, since it then shows more.
+    /// Tilt the view by 0 to 85 degrees, or up to 60 with terrain or a projected view, before asking for its needs, since it then shows more.
     /// False means the CPU needs the separate software perspective pass, or that the pitch is out of range.
     pub fn set_gpu_pitch(&mut self, pitch: f64) -> bool {
         self.gpu.drapes = false;
@@ -799,8 +810,7 @@ impl Renderer {
     fn tilt(&mut self, pitch: f64) -> bool {
         self.gpu_view = true;
         let previous = self.pitch;
-        // The CPU can tilt further.
-        if pitch > 60. || !self.set_pitch(pitch) {
+        if !self.set_pitch(pitch) {
             return false;
         }
         if let Some(ActiveProjection::Projected(view, warp)) = self.projection.active() {
@@ -829,9 +839,10 @@ impl Renderer {
             && (self.tiled() || self.transform.identity || !self.needs_software_surface(globe))
     }
 
-    // The ordinary CPU renderer tilts buildings in Mercator only. Height-mode
-    // lines need the mesh pass even when there is no elevation grid.
+    // The ordinary CPU renderer tilts buildings in Mercator only when `cpu-extrusion` is enabled.
+    // Height-mode lines need the mesh pass even when there is no elevation grid.
     fn needs_software_surface(&self, project_buildings: bool) -> bool {
+        let project_buildings = project_buildings || !cfg!(feature = "cpu-extrusion");
         let eval = self.eval_context(self.transform.zoom);
         self.style.layers.iter().any(|layer| {
             ((project_buildings && *layer.layer_type() == LayerType::FillExtrusion)
@@ -840,7 +851,7 @@ impl Renderer {
         })
     }
 
-    /// Tilt the view by 0 to 60 degrees towards what is at its top.
+    /// Tilt the view by 0 to 85 degrees towards what is at its top, or to 60 with terrain or in a projected CRS.
     pub fn gpu_frame_at_pitch(&mut self, pitch: f64) -> Result<GpuFrame, Error> {
         self.set_gpu_pitch(pitch);
         self.settle_gpu_ground();
@@ -891,11 +902,14 @@ impl Renderer {
         now_ms: Option<f64>,
         symbol_time: Option<f64>,
     ) -> Result<GpuFrame, Error> {
-        if !(0.0..=60.).contains(&pitch) {
-            return Err(Error::Unsupported("GPU pitch must be in 0..=60 degrees".into()));
+        let flat_camera =
+            self.lifts_ground() || matches!(self.projection.active(), Some(ActiveProjection::Projected(..)));
+        let most = if flat_camera { 60. } else { crate::MAX_PITCH };
+        if !(0.0..=most).contains(&pitch) {
+            return Err(Error::Unsupported(format!("GPU pitch must be in 0..={most} degrees for this view")));
         }
-        if self.turns_screen() {
-            return unsupported("a roll");
+        if self.turns_screen() && self.lifts_ground() {
+            return unsupported("a roll with terrain");
         }
         let margin = self.active_warp().map_or(self.view.margin != 0, |warp| warp.margin != 0);
         if margin {
@@ -1215,12 +1229,31 @@ impl Renderer {
                 json!({"layer":"terrain","reason":"terrain on a globe seen from so far away or so close to a pole"}),
             );
         }
-        if let Some(warp) = self.active_warp()
-            && let Some((sky, view)) = self.sky(transform.zoom)
-            && sky.shows(warp.size, &view, warp)
-        {
-            skipped.push(json!({"layer":"sky","reason":"the sky above the horizon"}));
-        }
+        let sky = self.active_warp().and_then(|warp| {
+            let (sky, view) = self.sky(transform.zoom)?;
+            sky.gpu_sky(warp.size, &view, warp)
+        });
+        let visible: Vec<_> = self.style.layers.iter().map(|layer| !layer.is_hidden(&eval)).collect();
+        let mut fog = self.active_warp().zip(globe).and_then(|(warp, globe)| {
+            let (before, sky, view, opacity) = self.fog(&visible, transform.zoom)?;
+            static BLANK: std::sync::OnceLock<Arc<Texture>> = std::sync::OnceLock::new();
+            let blank = BLANK.get_or_init(|| Arc::new(Texture::from_premultiplied(1, 1, vec![[0; 4]], false)));
+            let pictures = globe.ground().into_iter().map(|tile| {
+                let picture = Picture {
+                    pixels: Pixels::Image(Arc::clone(blank), 0),
+                    nearest: true,
+                    vertices: Vec::new(),
+                    place: [0.; 2],
+                    under: None,
+                    owner: None,
+                    globe: Some(globe.numbers(&tile, [0.; 2])),
+                    flat: Some(render::gpu::placement(&ctx, &tile, [0.; 2])),
+                };
+                (None, picture)
+            });
+            let numbers = sky.gpu_fog(warp.size, &view, warp, opacity);
+            Some((before, ((FOG, render::dummy_tile()), Part::Pictures("fog", pictures.collect(), numbers))))
+        });
         // The layers that are drawn apart and then put on the others.
         let mut composites = HashMap::default();
         let shared = Shared::new(&self.feature_state.log, &mut meshes.sheet);
@@ -1242,6 +1275,7 @@ impl Renderer {
         }
         let labels_fade = clocks.labels.as_ref().is_some_and(|(fades, _)| fades.pending);
         for (i, layer) in self.style.layers.iter().enumerate() {
+            tiles.extend(fog.take_if(|(before, _)| *before == i).map(|(_, part)| part));
             // Labels of a hidden layer can still fade out.
             let leaving = *layer.layer_type() == LayerType::Symbol
                 && labels_fade
@@ -1281,11 +1315,11 @@ impl Renderer {
                         };
                         tiles.push(((layer.index, render::dummy_tile()), part));
                     }
-                    LayerInput::Features { name, .. } if meshes.batches.has(name) => {
+                    LayerInput::Batch(batch) => {
                         let held = |chunk| meshes.live.get(&(layer.index, chunk)).map(|(_, held)| held);
-                        let (view, query) = (self.projection.active(), index.is_some());
+                        let (view, query) = (&self.projection, index.is_some());
                         let (shapes, hits) =
-                            meshes.batches.prepare(name, layer, &ctx, view, clip, &shared, held, query)?;
+                            meshes.batches.prepare(batch, layer, &ctx, view, clip, &shared, held, query)?;
                         if let (Some(index), Some(hits)) = (&mut index, hits) {
                             index.batch_layer(layer, clip, hits);
                         }
@@ -1345,6 +1379,7 @@ impl Renderer {
                                         &tiles,
                                         clip,
                                         &camera,
+                                        scene_light(),
                                         Some(&shared),
                                         index.as_deref_mut(),
                                         None,
@@ -1381,10 +1416,10 @@ impl Renderer {
                                         index.as_deref_mut(),
                                     )
                                 })?;
-                            for render::TileMesh { tile, tilt, mesh: scene, patches, pattern } in scenes {
+                            for render::TileMesh { tile, tilt, pixels, mesh: scene, patches, pattern } in scenes {
                                 let [faces, mask, patch] = patches;
                                 if !scene.rows.is_empty() {
-                                    let view = (!camera.screen_space()).then_some(tilt);
+                                    let view = (!pixels).then_some(tilt);
                                     let rows = scene.patterns.clone();
                                     let pattern = pattern.map(|view| Patterned { rows, patch, view }.into());
                                     let part = Part::Buildings(scene.rows.clone(), view, None, wall, faces, pattern);
@@ -1402,7 +1437,7 @@ impl Renderer {
                                     );
                                     effects.push(((GROUND_EFFECTS, tile), part));
                                 }
-                                if !camera.screen_space() {
+                                if !pixels {
                                     extrusions.insert((layer.index, tile), scene);
                                 }
                             }
@@ -1538,9 +1573,6 @@ impl Renderer {
                         );
                     }
                     LayerInput::Symbols { placed, group } => {
-                        if placed.debug.get(group).is_some_and(|debug| debug.iter().any(|d| !d.is_empty())) {
-                            return unsupported("collision boxes");
-                        }
                         let buckets = &placed.layers[group].1;
                         // Those that fade out are not among the shown ones.
                         let shown = if labels_fade { None } else { placed.shown.get(group) };
@@ -1559,6 +1591,14 @@ impl Renderer {
                             &mut shared.sheet.borrow_mut(),
                         )?;
                         tiles.extend(labels.into_iter().map(|l| ((layer.index, l.tile), Part::Labels(l.into()))));
+                        if let Some(debug) = placed.debug.get(group)
+                            && let Some(picture) = crate::symbol::draw::gpu::collision_debug(label_ctx, debug, (w, h))
+                        {
+                            // Opaque, with the colors as they are.
+                            let numbers = vec![1., 0., 1., 0., 1., 1., 0., 0.];
+                            let part = Part::Pictures("raster", vec![(None, picture)], numbers);
+                            tiles.push(((layer.index, render::dummy_tile()), part));
+                        }
                         if let Some(index) = &mut index {
                             let size = ((view_w, view_h), view_clip);
                             self.index_symbols(index, layer, label_ctx, &mut frame, (placed, group), size);
@@ -1676,6 +1716,7 @@ impl Renderer {
                 composites.insert(layer.index, (opacity, blend));
             }
         }
+        tiles.extend(fog.map(|(_, part)| part));
         // A single max mask for all casters, including layers above the first.
         if !effects.is_empty() {
             let first = tiles
@@ -1781,9 +1822,25 @@ impl Renderer {
                 }
                 Part::Globe(color) => {
                     let globe = globe.expect("a globe");
-                    let mut draw = json!({"kind":"globe","mesh":0,"clip":clip,"mark":mark,"pieces":[],"color":color});
-                    on_whole_globe(&mut draw, globe, &self.transform);
-                    draws.push(Draw::Other(draw));
+                    let draw = json!({"kind":"globe","mesh":0,"clip":clip,"mark":mark,"pieces":[],"color":color});
+                    // What a tilted camera shows of a transition ends where the fog does, which has the same tiles.
+                    if globe.tilted() && (f64::MIN_POSITIVE..1.).contains(&globe.globeness) {
+                        for tile in globe.ground() {
+                            let mut draw = draw.clone();
+                            let (mut numbers, turn, mut to_screen) = on_tiles(&mut draw, &ctx, globe, (tile, [1, 1]));
+                            draws.push(Draw::Other(draw.clone()));
+                            // The part of the tile that is at the other end of the flat map.
+                            if globe.other_side(&mut numbers, turn, &mut to_screen) {
+                                draw["toScreen"] = json!(to_screen);
+                                draw["globe"] = json!(numbers.as_slice());
+                                draws.push(Draw::Other(draw));
+                            }
+                        }
+                    } else {
+                        let mut draw = draw;
+                        on_whole_globe(&mut draw, &ctx, globe);
+                        draws.push(Draw::Other(draw));
+                    }
                     continue;
                 }
                 Part::Background(color) => {
@@ -1828,10 +1885,12 @@ impl Renderer {
                         let [w, h] = above.pixel_size().map(|size| size as f64 / 2.);
                         let [sin, cos, focal, _] =
                             camera::Camera::new(transform, pitch, None, false).drape().parameters;
-                        draw["spanTilt"] = json!([sin, cos, focal, w, h]);
+                        let roll =
+                            (self.transform.roll_deg - (self.transform.roll_deg / 360.).round() * 360.).to_radians();
+                        draw["spanTilt"] = json!([sin, cos, focal, w, h, (roll / 4.).tan()]);
                     }
                     if let Some(globe) = globe.filter(|globe| !globe.covers_view) {
-                        on_whole_globe(&mut draw, globe, &self.transform);
+                        on_whole_globe(&mut draw, &ctx, globe);
                     }
                     draws.push(Draw::Other(draw));
                     meshes.numbers.insert(key.0, (id, cap, numbers));
@@ -1859,7 +1918,8 @@ impl Renderer {
                                 let start = out.len();
                                 out.run(Run::Pixels(upload));
                                 let id = meshes.next;
-                                new_images.push(header::Image { image: id, start, width, height });
+                                let mips = matches!(pixels, Pixels::Mipped(_));
+                                new_images.push(header::Image { image: id, start, width, height, mips });
                                 images.push(Image { id, pixels: pixels.clone(), used: false });
                                 images.len() - 1
                             });
@@ -1998,8 +2058,7 @@ impl Renderer {
                         _ if ground.is_some() => "effects",
                         _ => "extrusion",
                     };
-                    let mut draw =
-                        json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":0,"pieces":[[0,count]]});
+                    let mut draw = json!({"kind":kind,"mesh":id,"clip":clip,"toScreen":[1,1,0,0],"mark":building_mark(key.0),"pieces":[[0,count]]});
                     if let Some(pattern) = pattern {
                         draw["pattern"] = pattern;
                         draw["sheet"] = json!(sheet);
@@ -2009,6 +2068,9 @@ impl Renderer {
                     }
                     if let Some(view) = view {
                         draw["rotation"] = json!(view.rotation);
+                        if let Some(bend) = view.bend {
+                            draw["bend"] = json!(bend.as_flattened());
+                        }
                         if let Some(Ground { contacts, ao: [ao, radius], .. }) = ground {
                             // Lengths on the ground in units of the tile.
                             draw["contacts"] = json!(contacts);
@@ -2056,7 +2118,7 @@ impl Renderer {
                         clip,
                         to_screen: place.to_screen,
                         turn: place.turn,
-                        mark: 0,
+                        mark: building_mark(key.0),
                         pieces: [[0, rows.len()]],
                         globe: Numbers::boxed(place.numbers),
                         globe_light: header::GlobeLight {
@@ -2118,6 +2180,7 @@ impl Renderer {
                                 linear: labels.linear,
                                 halo: *halo,
                                 fill: *fill,
+                                axes: labels.axes,
                             },
                         });
                     }
@@ -2265,9 +2328,13 @@ impl Renderer {
                 Some(header::Group { first: *first, end, opacity: *opacity, blend: blend.name() })
             })
             .collect();
+        if let Some(sky) = sky {
+            draws.push(Draw::Other(json!({"kind":"sky","mesh":0,"clip":view_clip,"upright":true,"toScreen":[1,1,0,0],"mark":0,"pieces":[],"sky":sky})));
+        }
         if let Some(air) = air {
             let [x, y, z] = air.sun;
-            draws.push(Draw::Other(json!({"kind":"air","mesh":0,"clip":view_clip,"upright":true,"toScreen":[x,y,z,air.blend],"mark":0,"pieces":[],"air":[air.camera[2],air.focal],"tilt":air.tilt.unwrap_or([0., 1.])})));
+            let tilt = [air.tilt.unwrap_or([0., 1.]), air.roll].concat();
+            draws.push(Draw::Other(json!({"kind":"air","mesh":0,"clip":view_clip,"upright":true,"toScreen":[x,y,z,air.blend],"mark":0,"pieces":[],"air":[air.camera[2],air.focal],"tilt":tilt})));
         }
         drops.extend(old.into_values().map(|(id, _)| id));
         drops.extend(old_grids.into_iter().flatten().map(|(id, _)| id));
@@ -2357,27 +2424,40 @@ impl Renderer {
     }
 }
 
-/// Let a draw cover the globe and nothing beside it. A tilted flat map has as many worlds side by side as `tiles`, the
-/// view whose tiles it shows.
-fn on_whole_globe(draw: &mut J, globe: &render::globe::GlobeCamera, tiles: &Transform) {
-    let (numbers, turn, mut to_screen) = globe.world();
-    // The outline of a whole globe is that of a sphere, whatever the cells are.
-    let mut disk = i64::from(globe.globeness == 1.);
+/// Let a draw cover the globe, or the ground that a tilted flat map shows, and nothing beside it.
+fn on_whole_globe(draw: &mut J, ctx: &render::Ctx, globe: &render::globe::GlobeCamera) {
     if globe.globeness == 0. {
-        let [w, h] = tiles.pixel_size().map(|n| n as f64);
-        let worlds = [[0., 0.], [w, 0.], [0., h], [w, h]]
-            .map(|p| ((tiles.screen_to_world(p)[0] - globe.flat.center[0]) / tiles.world_size).round() as i64);
-        let (first, last) = worlds.iter().fold((0, 0), |(a, b), &n| (n.min(a), n.max(b)));
-        let start = first as f64 * globe.flat.world_size * globe.flat.pixel_ratio;
-        to_screen[2] += start * turn[0];
-        to_screen[3] += start * turn[1];
-        // Less than zero is how many worlds the shader draws as one.
-        disk = first - last - 1;
+        on_tiles(draw, ctx, globe, globe.sheet());
+        return;
     }
+    if let Some(cells) = globe.outline_cells() {
+        on_tiles(draw, ctx, globe, (render::dummy_tile(), [1, 1]));
+        draw["globe"][render::globe::CELLS] = json!(cells);
+        return;
+    }
+    let (numbers, turn, to_screen) = globe.world();
     draw["toScreen"] = json!(to_screen);
     draw["turn"] = json!(turn);
     draw["globe"] = json!(numbers.as_slice());
-    draw["disk"] = json!(disk);
+    // Elsewhere the outline of a whole globe is that of a sphere, whatever the cells are.
+    draw["disk"] = json!(i64::from(globe.globeness == 1.));
+}
+
+/// Let a draw cover `columns` by `rows` tiles from the first one on. Returns where that is.
+fn on_tiles(
+    draw: &mut J,
+    ctx: &render::Ctx,
+    globe: &render::globe::GlobeCamera,
+    (first, [columns, rows]): (RenderTile, [i64; 2]),
+) -> ([f32; render::globe::NUMBERS], [f64; 2], [f64; 4]) {
+    let (turn, to_screen) = render::gpu::placement(ctx, &first, [0.; 2]);
+    draw["toScreen"] = json!(to_screen);
+    draw["turn"] = json!(turn);
+    let numbers = globe.numbers(&first, [0.; 2]);
+    draw["globe"] = json!(numbers.as_slice());
+    // Less than zero is how many tiles the shader draws as one.
+    draw["disk"] = json!(-(columns.min(4095) + 4096 * rows));
+    (numbers, turn, to_screen)
 }
 
 /// Index the hits of a layer, or leave them for later if all are needed. The changes that updated its

@@ -20,7 +20,6 @@
     "projection/globe/sky": {"max_diff_pixels": 38, "max_hyab_rmse": 0.009664, "reason": "Pixels at the edge of the ground."},
     "projection/globe/fog": {"max_diff_pixels": 1, "reason": "Pixels at the edge of the ground."},
     "projection/globe/atmosphere/pitched": {"max_diff_pixels": 4, "reason": "Pixels at the edge of the ground."},
-    "line-overlap": {"max_diff_pixels": 1, "reason": "Antialiasing of a thin line near the far edge of a 2500 pixel wide view, where GL JS takes coarser tiles."},
     "debug/collision-horizon-cutoff": {"max_diff_pixels": 664, "max_hyab_rmse": 0.019185, "reason": "Corners and single lines of debug boxes are a pixel off. The labels match."},
     "projection/globe/terrain/circle-pitch-alignment/map-scale-map": {"max_diff_pixels": 2, "max_hyab_rmse": 0.004816},
     "projection/globe/terrain/circle-pitch-alignment/map-scale-viewport": {"max_diff_pixels": 2, "max_hyab_rmse": 0.005862},
@@ -395,19 +394,19 @@
     "raster-npot-mipmap/pitch-60": {
       "max_diff_pixels": 972,
       "max_hyab_rmse": 0.036961,
-      "kind": "ours",
+      "kind": "intended",
       "reason": "We take coarser tiles in the distance. All tiles of this test hold the same checkerboard, so those show larger squares instead of an even gray."
     },
     "fill-extrusion-rounded-corner-distance/houses": {
       "max_diff_pixels": 115,
       "max_hyab_rmse": 0.020738,
-      "kind": "ours",
+      "kind": "intended",
       "reason": "One building crosses the edge of a tile. GL JS also draws the copy that the next tile cuts off, whose corner is less round. We draw only the part inside each tile."
     },
     "fill-extrusion-height/steep-pitch-near-horizon": {
       "max_diff_pixels": 7808,
       "max_hyab_rmse": 0.046444,
-      "kind": "ours",
+      "kind": "intended",
       "reason": "All tiles of this test hold the same buildings, which reach over their edges. GL JS draws those of both tiles there. We draw each only inside its own tile, which shows the same on a map whose tiles agree. We also keep more detail in the distance (ADR 0009)."
     },
     "combinations/color-relief-translucent--hillshade-translucent-low-zoom": {
@@ -631,7 +630,7 @@
       "max_diff_pixels": 960,
       "max_hyab_rmse": 0.070691,
       "kind": "ours",
-      "reason": "GL JS draws its sky above a globe that is seen from close by. The sky is out of scope."
+      "reason": "GL JS draws its sky above a globe that is seen from close by. We leave it out."
     },
     "projection/globe/icon-text-translate-viewport": {
       "max_diff_pixels": 22,

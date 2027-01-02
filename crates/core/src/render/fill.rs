@@ -7,14 +7,16 @@ use super::{
     line_segment, mvt, num, outside_clip, outside_clip_padded, pattern, raster, signed_area, subset_in_tile,
 };
 
+mod batch;
 mod build;
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod building_paint;
-#[cfg(feature = "cpu-extrusion")]
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod buildings;
 mod cap;
+pub(crate) use batch::draw_batch;
 mod cpu;
-#[cfg(all(test, feature = "cpu-extrusion"))]
+#[cfg(all(test, any(feature = "cpu-extrusion", feature = "gpu-prototype")))]
 pub(super) use buildings::ROOF_HEIGHTS;
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
@@ -30,12 +32,16 @@ mod tests;
 mod tile;
 
 use crate::hash::HashMap;
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
+pub(super) use buildings::RoofShape;
 #[cfg(feature = "cpu-extrusion")]
-pub(super) use buildings::{Building, Buildings, Footprint, RoofShape, clip_wall, on_boundary};
+pub(super) use buildings::{Building, Buildings, Footprint, clip_wall, on_boundary};
 pub(crate) use cpu::draw;
+#[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
+pub(crate) use extrusion::ImageList;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use extrusion::{
-    ExtrusionLight, ExtrusionMesh, GlobeBuildings, ImageList, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
+    ExtrusionLight, ExtrusionMesh, GlobeBuildings, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
 };
 use interior::{BucketCaches, FillPainter, draw_polygon};
 use paint::{FillLayerPaint, FillPaint};
@@ -627,7 +633,12 @@ fn fill_bucket_for_tile(
     let meters = rounding.map_or(0., |p| num(&ctx.eval(p, None, &tf.tile, tf.tile.overscaled_z as f64)));
     if meters > 0. {
         let crs = ctx.transform.crs_key();
-        let key = BucketKey::RoundedFill { layout: layer.bucket_id, crs, meters: meters.to_bits() };
+        let key = BucketKey::RoundedFill {
+            layout: layer.bucket_id,
+            crs,
+            copy: ctx.transform.world_copy(&tf.tile),
+            meters: meters.to_bits(),
+        };
         tf.cached_bucket(key)
             .and_then(|bucket| updated_bucket(bucket, key, layer, ctx, tf, meters))
             .unwrap_or_else(|| tf.store_bucket(key, FillBucket::new(layer, ctx, tf, meters)))
@@ -643,10 +654,26 @@ fn fill_bucket_for_tile(
 
 /// The bucket without rounded corners, with the edits since it was last used.
 fn fill_geometry(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, step: f64, smooth: bool) -> Rc<FillBucket> {
+    fill_geometry_of(None, layer, ctx, tf, step, smooth)
+}
+
+/// That of the whole tile if it is cached, and otherwise of the features in `subset`. Edits drop what is bent for a
+/// camera, and a few features need not bring back the others.
+fn fill_geometry_of(
+    subset: super::Subset,
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    step: f64,
+    smooth: bool,
+) -> Rc<FillBucket> {
     if let Some(bucket) = tf.cached_geometry(layer, ctx, step, smooth)
-        && let Some(bucket) = updated_bucket(bucket, BucketKey::geometry(layer, ctx), layer, ctx, tf, 0.)
+        && let Some(bucket) = updated_bucket(bucket, BucketKey::geometry(layer, ctx, &tf.tile), layer, ctx, tf, 0.)
     {
         return bucket;
+    }
+    if let Some(subset) = subset {
+        return Rc::new(FillBucket::of(ctx.subset_selection(layer, tf, subset), layer, ctx, tf, 0., None));
     }
     tf.store_geometry(layer, ctx, step, smooth, FillBucket::new(layer, ctx, tf, 0.0))
 }

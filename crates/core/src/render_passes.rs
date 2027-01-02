@@ -186,12 +186,13 @@ impl Renderer {
         use render::BucketKey;
         ctx.release_clipped_fills(layer.bucket_id);
         let Some(buckets_map) = src.buckets() else { return };
-        let key = BucketKey::geometry(layer, ctx);
+        let crs_key = ctx.transform.crs_key();
         for buckets in buckets_map.borrow().values() {
             buckets.borrow_mut().retain(|k, _| match k {
                 BucketKey::Globe { layout, .. } => *layout != layer.bucket_id,
                 BucketKey::RoundedFill { layout, .. } if rounded => *layout != layer.bucket_id,
-                _ => *k != key,
+                BucketKey::Geometry { layout, crs, .. } => *layout != layer.bucket_id || *crs != crs_key,
+                _ => true,
             });
         }
     }
@@ -513,7 +514,8 @@ impl Renderer {
                     *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
                 });
         if occlusion {
-            target.occ.resize(target.w * target.h, 0);
+            target.occ.data.resize(target.px.data.len(), 0);
+            target.occ.base = target.px.base;
             // The first opaque layer can overwrite whole runs, including
             // pixels previously covered at the same depth.
             target.cull = false;
@@ -557,7 +559,7 @@ impl Renderer {
                 depth -= u8::from(opaque_drawn[i]);
             }
             if !target.cull {
-                target.occ = Vec::new();
+                target.occ = Default::default();
             }
         }
         opaque_drawn

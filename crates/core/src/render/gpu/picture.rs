@@ -11,6 +11,8 @@ use std::sync::Arc;
 pub(crate) enum Pixels {
     /// A level of an image.
     Image(Arc<Texture>, usize),
+    /// An image whose smaller levels the GPU makes, for shaders that choose one for each pixel.
+    Mipped(Arc<Texture>),
     /// The slopes of an elevation tile.
     Slopes(Rc<DemTile>, f64, bool),
     /// The encoded elevations with their border.
@@ -18,9 +20,15 @@ pub(crate) enum Pixels {
 }
 
 impl Pixels {
+    /// All levels of an image. The image of a source of its own has only one.
+    pub(crate) fn all_levels(texture: &Arc<Texture>) -> Self {
+        if texture.max_mip > 0 { Self::Mipped(Arc::clone(texture)) } else { Self::Image(Arc::clone(texture), 0) }
+    }
+
     pub(crate) fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Image(a, i), Self::Image(b, j)) => Arc::ptr_eq(a, b) && i == j,
+            (Self::Mipped(a), Self::Mipped(b)) => Arc::ptr_eq(a, b),
             (Self::Slopes(a, ..), Self::Slopes(b, ..)) | (Self::Heights(a), Self::Heights(b)) => Rc::ptr_eq(a, b),
             _ => false,
         }
@@ -29,6 +37,7 @@ impl Pixels {
     pub(crate) fn upload(&self) -> Upload {
         match self {
             Self::Image(texture, level) => Upload::Level(Arc::clone(texture.stored_level(*level))),
+            Self::Mipped(texture) => Upload::Level(Arc::clone(texture.stored_level(0))),
             Self::Slopes(dem, zoom, identity) => {
                 Upload::Level(Arc::clone(dem.slopes(*zoom, *identity).stored_level(0)))
             }

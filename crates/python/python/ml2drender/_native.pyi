@@ -4,13 +4,22 @@ The renderer asks for the resources it needs (TileJSON, GeoJSON, sprites, tiles,
 them; the package's ``MapRenderer`` drives it.
 """
 
+class CompiledStyle:
+    """A parsed and compiled style (JSON string), immutable and shareable across renderers and threads.
+
+    Raises ``RuntimeError`` on an invalid style.
+    """
+
+    def __init__(self, style: str) -> None: ...
+
 class Renderer:
-    """A style (JSON string) fixed at creation, drawn for a view once the resources it needs are provided.
+    """A style (JSON string or :class:`CompiledStyle`) fixed at creation, drawn for a view once the resources it
+    needs are provided.
 
     Raises ``RuntimeError`` on an invalid style. Calls must be exclusive. Only move the core between loops when idle.
     """
 
-    def __init__(self, style: str) -> None: ...
+    def __init__(self, style: str | CompiledStyle) -> None: ...
     def set_view(
         self,
         lng: float,

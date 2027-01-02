@@ -1,5 +1,5 @@
 [package]
-name = "ml2drender-cli"
+name = "ml2d-cli"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -11,19 +11,21 @@ name = "ml2drender"
 path = "src/main.rs"
 
 [features]
-font-faces = ["ml2drender/font-faces", "word-breaks"]
-word-breaks = ["ml2drender/word-breaks"]
+font-faces = ["ml2d-render/font-faces", "word-breaks"]
+word-breaks = ["ml2d-render/word-breaks"]
+# Render tests on WebGPU (examples/webgpu-prototype/tests/render-tests.ts).
+gpu = ["ml2d-render/gpu-prototype"]
 # The WASM render tests without SIMD, for CI.
 scalar = []
 
 [dependencies]
-ml2drender = { path = "../core", features = ["label-reports", "render-tests"] }
+ml2d-render = { path = "../core", features = ["label-reports", "render-tests"] }
 serde_json.workspace = true
 serde = { version = "1", features = ["derive"] }
 png = "0.18"
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
-ml2drender-term = { path = "../term" }
+ml2d-term = { path = "../term" }
 
 [lints]
 workspace = true

@@ -1,6 +1,7 @@
 //! Builds a tile's `FillBucket`: joins rings to polygons, and shapes them for the projection.
 
 use super::{FillBucket, FillPolygon, RingCheck, bent_short_edge, folded, projected_ring_outline, triangle_outline};
+use crate::render::bucket::GeometrySelection;
 use crate::render::densify::{CheckedEdges, OrthoBend, subdivide};
 use crate::render::patch::Edits;
 use crate::render::{
@@ -23,9 +24,19 @@ impl FillBucket {
     /// When building for one frame, reject disjoint polygons against the same
     /// padded Mercator bounds as FillTile::shape. Classify holes before culling.
     pub(super) fn build(layer: &Layer, ctx: &Ctx, tf: &TileFeatures, meters: f64, area: Option<[f32; 4]>) -> Self {
+        Self::of(ctx.geometry_selection(layer, tf, "fill-sort-key"), layer, ctx, tf, meters, area)
+    }
+
+    pub(super) fn of(
+        selection: GeometrySelection,
+        layer: &Layer,
+        ctx: &Ctx,
+        tf: &TileFeatures,
+        meters: f64,
+        area: Option<[f32; 4]>,
+    ) -> Self {
         let mut rounding = rounding(tf, meters);
         let unsorted = layer.layer_type() != &crate::LayerType::Fill || layer.layout("fill-sort-key").is_constant();
-        let selection = ctx.geometry_selection(layer, tf, "fill-sort-key");
         let per_feature = selection.per_feature();
         let count = selection.len();
         let projection = if count == 0 { None } else { MeshProjection::new(layer, ctx, &tf.tile) };

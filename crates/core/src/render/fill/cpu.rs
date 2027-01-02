@@ -59,7 +59,8 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
 ) {
     // Reading `occ` while drawing needs it out of the target, so its culling is applied here instead.
     let (w, layer_index) = (target.w, target.layer);
-    let occ = if outline_hidden && pass == Pass::Translucent { std::mem::take(&mut target.occ) } else { Vec::new() };
+    let occ =
+        if outline_hidden && pass == Pass::Translucent { std::mem::take(&mut target.occ) } else { Default::default() };
     let cull = target.cull;
     target.cull = cull && occ.is_empty();
     let below = |i: usize| occ[i] < layer_index || !cull && occ[i] != layer_index;
@@ -271,7 +272,7 @@ pub(crate) fn draw(
     if let Some(index) = &mut index {
         index.begin_layer(layer, target.clip);
     }
-    let Some(lp) = FillLayerPaint::new(layer, ctx, tiles, pass) else {
+    let Some(lp) = FillLayerPaint::new(layer, ctx, tiles.first().map(|t| t.tile), pass) else {
         return false;
     };
     let capturing = cfg_select! {
@@ -370,7 +371,7 @@ pub(crate) fn draw(
                 continue;
             }
             let f = &tile.bucket.features[*i];
-            let Some(fill) = lp.feature(layer, ctx, tf, f, &mut fill_scan, pass) else { continue };
+            let Some(fill) = lp.feature(layer, ctx, &tf.tile, f, &mut fill_scan, pass) else { continue };
             if lp.antialias && fill.visible {
                 if !is_projected && one_group && pass == Pass::All && groups.len() == 1 {
                     reuse_until = tile.reserve_outline(&mut projected, &mut remaining);

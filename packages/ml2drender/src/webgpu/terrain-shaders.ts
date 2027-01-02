@@ -10,7 +10,7 @@ struct SurfaceView {
   lightDir: vec4f, lightAmbient: vec4f, lightDirect: vec4f, wallParams: vec4f,
   /** The color of the ground where nothing is painted. */
   base: vec4f,
-  /** Of each picture of the ground: its corner from that of the view, its scale, and whether it is there. */
+  /** Of buildings of a projected tile, the terms of its place. Of each picture of the ground: its corner from that of the view, its scale, and whether it is there. */
   maps: array<vec4f, 3>,
   shadowRay: vec4f,
 }
@@ -36,7 +36,12 @@ fn surfacePosition(p: vec3f, word: u32) -> vec4f {
   }
   if (view.terrain == 0.0 && view.camera.z > 0.0) {
     let r = view.rotation;
-    let xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+    var xy = p.x * r.xy + p.y * vec2f(-r.y, r.x) + r.zw;
+    if (view.wallParams.z == 2.0) {
+      let m = view.maps;
+      let q = p.xy / 4096.0 - 1.0;
+      xy = m[0].xy + q.x * (m[0].zw + q.x * m[1].zw + q.y * m[2].zw) + q.y * (m[1].xy + q.y * m[2].xy);
+    }
     return perspective(xy, (p.z - view.focus) * view.scale);
   }
   return vec4f(p.xy * view.transform.xy + view.transform.zw, p.z, 1);
@@ -149,7 +154,7 @@ fn buildingVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
     let wn = select(vec2f(0.0, 1.0), vec2f(d.y, -d.x) / len, len > 0.0);
     let above = p.z - bitcast<f32>(a.z);
     let wallH = bitcast<f32>(b.w);
-    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(wn, 0.0, 2.0), vec4f(above, wallH, 0.0, 0.0), receiver${onWall});
+    return BuildingOut(surf.pos, vec4f(0.0), baseColor, vec4f(wn, 0.0, 2.0), vec4f(above, wallH, bitcast<f32>(c.w), 0.0), receiver${onWall});
   }
   let curved = (c.w >> 30u) != 0u;
   let n0 = unpackNormal(vec2f(unpackS10(b.w), unpackS10(b.w >> 10u)));
@@ -194,7 +199,9 @@ fn buildingVertex(i: u32, a: vec4u, b: vec4u, c: vec4u) -> vec4u {
     let above = max(in.vary.x, 0.0);
     let wallH = in.vary.y;
     if (view.wallParams.y > 0.0 && wallH > 0.0) {
-      grad = 0.72 + 0.28 * clamp(above / wallH, 0.0, 1.0);
+      // wall_gradient in crates/core/src/render/light.rs.
+      let foot = max(in.vary.z, 0.0);
+      grad = clamp((clamp(above / wallH, 0.0, 1.0) + foot) * sqrt(max(in.vary.z + wallH, 0.0) / 150.0), 0.98 - 0.28 * view.lightDir.w, 1.0);
     }
     if (view.lightDirect.w > 0.0) {
       ao = view.lightAmbient.w * max(1.0 - above / view.lightDirect.w, 0.0);
@@ -233,7 +240,7 @@ struct Out { @invariant @builtin(position) position: vec4f, @location(0) color: 
   let f = place(p.xy);
   let up = (height - g[8].w) * 3 / g[8].z;
   let ground = vec3f(f.x, f.y * g[8].x + up * g[8].y, 1 + (f.y * g[8].y - up * g[8].x) / 3);
-  let at = globePoint(p.xy + g[5].zw);
+  let at = globePoint(apart(p.xy));
   let v = at + vec3f(0, g[4].yz);
   let round = vec4f(at + v * height, 1);
   let xyw = mix(ground, vec3f(dot(g[0], round), dot(g[1], round), dot(g[3], round)), g[4].w);
@@ -242,7 +249,7 @@ struct Out { @invariant @builtin(position) position: vec4f, @location(0) color: 
   let south = vec3f(-east.z * v.y, east.z * v.x - east.x * v.z, east.x * v.y);
   let local = vec3f(dot(east, view.offset.xyz), dot(south, view.offset.xyz), dot(v, view.offset.xyz));
   let sun = mix(vec3f(view.offset.w, view.color.w, view.along), local, g[4].w);
-  return Out(vec4f(xyw.xy, xyw.z - 0.01, xyw.z), color, n, sun, shade.xy,
+  return Out(rolled(vec4f(xyw.xy, xyw.z - 0.01, xyw.z)), color, n, sun, shade.xy,
     vec3f(-2 * dot(g[2], round), height, (g[7].x - p.x) * g[7].y)${patterned ? ', imageOf(record), onBuilding(record, p, shade.zw)' : ''});
 }
 @fragment fn fs(in: Out) -> @location(0) vec4f {

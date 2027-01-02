@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { Map, Marker, Overlay, type Camera, type OverlayProps } from '@ml2drender/svelte';
-  import type { MapCanvasProjection, StyleSpecification } from '@ml2drender/wasm';
+  import { Map, Marker, Overlay, type Camera, type OverlayProps } from '@ml2d/svelte';
+  import type { StyleSpecification } from '@ml2d/render';
+  import type { MapCanvasProjection } from '@ml2d/render/browser';
   import type { Feature } from 'geojson';
 
   const cities = [

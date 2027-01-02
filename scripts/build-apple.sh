@@ -22,16 +22,16 @@ for slice in aarch64-apple-ios:ios-arm64:ios: aarch64-apple-ios-sim:ios-arm64-si
 $slice
 END
   rustup target add "$target"
-  cargo build --locked -p ml2drender-apple --target "$target" --profile native
+  cargo build --locked -p ml2d-apple --target "$target" --profile native
   # Headers in a folder of the module's name: Xcode copies every XCFramework's Headers into one folder.
   mkdir -p "$out/$id/Headers/Ml2drenderFFI"
-  cp "target/$target/native/libml2drender_apple.a" "$out/$id/"
+  cp "target/$target/native/libml2d_apple.a" "$out/$id/"
   cp crates/apple/include/* "$out/$id/Headers/Ml2drenderFFI/"
   libraries="$libraries
 		<dict>
 			<key>HeadersPath</key><string>Headers</string>
 			<key>LibraryIdentifier</key><string>$id</string>
-			<key>LibraryPath</key><string>libml2drender_apple.a</string>
+			<key>LibraryPath</key><string>libml2d_apple.a</string>
 			<key>SupportedArchitectures</key><array><string>arm64</string></array>
 			<key>SupportedPlatform</key><string>$platform</string>${variant:+
 			<key>SupportedPlatformVariant</key><string>$variant</string>}

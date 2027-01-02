@@ -17,6 +17,17 @@ enum Method {
     Globe(Globe),
 }
 
+/// The inverse of a globe's projection, apart from the projection itself.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GlobeInverse(Globe);
+
+impl GlobeInverse {
+    /// See [`Projection::inverse`].
+    pub(crate) fn lnglat(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
+        self.0.lnglat(xy)
+    }
+}
+
 pub(crate) struct PatternGrid<'a> {
     g: &'a Globe,
     lon: Vec<(f64, f64)>,
@@ -135,15 +146,13 @@ impl Projection {
     pub fn inverse(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
         match &self.0 {
             Method::Crs(p) => p.inverse(xy),
-            Method::Globe(g) => {
-                let [lam, phi] = g.inverse(xy);
-                let lng = g.lon_0 + lam.to_degrees();
-                // Only a flat map has copies of the world.
-                let lng = if g.globeness == 0. { lng } else { (lng + 540.0).rem_euclid(360.0) - 180.0 };
-                let lat = phi.to_degrees();
-                (lng.is_finite() && lat.is_finite()).then_some([lng, lat])
-            }
+            Method::Globe(g) => g.lnglat(xy),
         }
+    }
+
+    pub(crate) fn globe_inverse(&self) -> Option<GlobeInverse> {
+        let Method::Globe(g) = &self.0 else { return None };
+        Some(GlobeInverse(*g))
     }
 
     /// `inverse` for drawing, which may be off by a few millimetres on the ground.
@@ -437,7 +446,7 @@ impl Projection {
     /// Cache the longitudes once and evaluate latitude once per row.
     pub(crate) fn pattern_grid(&self) -> Option<PatternGrid<'_>> {
         let Method::Globe(g) = &self.0 else { return None };
-        let n = Globe::limb_cells(g.world_size)?;
+        let n = outline_cells(g.world_size)?;
         if n != 128
             || g.tilt.is_some()
             || g.globeness != 1.
@@ -571,6 +580,15 @@ impl Projection {
         }
     }
 
+    /// Where the line `from + t * step` in the CRS enters and leaves what a tilted camera sees of a pure globe, as a
+    /// range of `t` that is empty where it misses the globe. `None` for other projections and cameras.
+    pub(crate) fn tilted_globe_span(&self, from: [f64; 2], step: [f64; 2]) -> Option<std::ops::Range<f64>> {
+        match &self.0 {
+            Method::Globe(g) if g.globeness >= 0.9999 => g.tilt.map(|tilt| tilt.span(from, step, g.dist)),
+            _ => None,
+        }
+    }
+
     /// Whether a pure globe may show part of the Mercator `tile` ([x0, y0, x1, y1], world = 1) where
     /// `a * x + b * y <= c` in the CRS for each of `edges`. Each edge of the view and the horizon are
     /// planes through the globe, which the tile is tested against one by one.
@@ -615,7 +633,7 @@ impl Projection {
         if g.globeness < 0.9999 || g.tilt.is_some() {
             return None;
         }
-        let cells = Globe::limb_cells(g.world_size)?;
+        let cells = outline_cells(g.world_size)?;
         let screen = |[x, y, z]: [f64; 3]| {
             let s = g.dist / (g.dist + g.radius * (1.0 - z));
             [x * s, y * s]
@@ -713,6 +731,20 @@ impl Projection {
     }
 }
 
+/// GL JS halves subdivisions per tile down to 32. Across the world this gives
+/// 128 cells through z2 and 256 at z3. Bound the cost at higher zooms, where
+/// the horizon may span several tile LODs and a uniform mesh is less useful.
+pub(crate) fn outline_cells(world_size: f64) -> Option<usize> {
+    const Z3: f64 = 512.0 * 8.0 * (1.0 - 1e-9);
+    if world_size >= 2.0 * Z3 {
+        None
+    } else if world_size >= Z3 {
+        Some(256)
+    } else {
+        Some(128)
+    }
+}
+
 /// Camera and subdivision parameters for projecting a pure-globe tile mesh.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GlobeMeshParams {
@@ -728,7 +760,7 @@ pub(crate) struct GlobeMeshParams {
 /// MapLibre GL JS's vertical-perspective globe (`pitch = 0`) and its linear clip-space transition
 /// to Web Mercator (`globeness` in `(0, 1]`). Coordinates are CSS pixels centered on the camera's
 /// center (+x east, +y north).
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Globe {
     lon_0: f64,
     lat_0: f64,
@@ -871,6 +903,39 @@ impl GlobeCamera {
         ((1.0 - one_minus_z) * (1.0 + self.near * self.pitch.cos) - along * self.near * self.pitch.sin) / self.far
     }
 
+    /// `Projection::tilted_globe_span`. The rays that meet the globe are a convex cone, and `inverse_vp` has the
+    /// condition for one of them: `b > 0` and `b * b >= outside * |ray|^2`.
+    fn span(&self, from: [f64; 2], step: [f64; 2], dist: f64) -> std::ops::Range<f64> {
+        const NOTHING: std::ops::Range<f64> = 0.0..0.0;
+        let start = self.ray(from, dist);
+        let end = self.ray([from[0] + step[0], from[1] + step[1]], dist);
+        let along: [f64; 3] = std::array::from_fn(|k| end[k] - start[k]);
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        let Tilt { sin, cos } = self.pitch;
+        let camera = [-self.up[0] * sin * self.near, -self.up[1] * sin * self.near, 1.0 + self.near * cos];
+        let outside = self.near * (self.near + 2.0 * cos);
+        let (b0, b1) = (-dot(camera, start), -dot(camera, along));
+        // `a * t * t + 2 * b * t + c >= 0`.
+        let a = b1 * b1 - outside * dot(along, along);
+        let b = b0 * b1 - outside * dot(start, along);
+        let c = b0 * b0 - outside * dot(start, start);
+        let disc = b * b - a * c;
+        if !(disc > 0.0) {
+            return NOTHING;
+        }
+        let q = -(b + disc.sqrt().copysign(b));
+        let (r, s) = (q / a, c / q);
+        let (low, high) = (r.min(s), r.max(s));
+        if a < 0.0 {
+            // The other half of the cone is behind the camera.
+            if b0 + b1 * (low + high) / 2.0 > 0.0 { low..high } else { NOTHING }
+        } else if b1 > 0.0 {
+            high..f64::INFINITY
+        } else {
+            f64::NEG_INFINITY..low
+        }
+    }
+
     /// The direction from the camera through a point of the output, as [east, north, towards the camera].
     fn ray(&self, [x, y]: [f64; 2], dist: f64) -> [f64; 3] {
         let along = x * self.up[0] + y * self.up[1];
@@ -880,6 +945,15 @@ impl GlobeCamera {
 }
 
 impl Globe {
+    fn lnglat(&self, xy: [f64; 2]) -> Option<[f64; 2]> {
+        let [lam, phi] = self.inverse(xy);
+        let lng = self.lon_0 + lam.to_degrees();
+        // Only a flat map has copies of the world.
+        let lng = if self.globeness == 0. { lng } else { (lng + 540.0).rem_euclid(360.0) - 180.0 };
+        let lat = phi.to_degrees();
+        (lng.is_finite() && lat.is_finite()).then_some([lng, lat])
+    }
+
     /// Tilt the camera by a pitch in radians towards what a bearing in radians puts at the top.
     fn tilted(mut self, pitch: f64, bearing: f64) -> Self {
         if pitch != 0.0 {
@@ -942,20 +1016,6 @@ impl Globe {
 
     // Leave the exact horizon test (tolerance 1e-12) a wide rounding margin.
     const HORIZON_PAD: f64 = 1e-9;
-
-    // GL JS halves subdivisions per tile down to 32. Across the world this gives
-    // 128 cells through z2 and 256 at z3. Bound the cost at higher zooms, where
-    // the horizon may span several tile LODs and a uniform mesh is less useful.
-    fn limb_cells(world_size: f64) -> Option<usize> {
-        const Z3: f64 = 512.0 * 8.0 * (1.0 - 1e-9);
-        if world_size >= 2.0 * Z3 {
-            None
-        } else if world_size >= Z3 {
-            Some(256)
-        } else {
-            Some(128)
-        }
-    }
 
     fn new([lon_0, lat_0]: [f64; 2], radius: f64, dist: f64, world_size: f64, globeness: f64) -> Self {
         let phi_0 = lat_0.clamp(-90.0, 90.0).to_radians();
@@ -1301,7 +1361,7 @@ mod tests {
 
     #[test]
     fn globe_limb_resolution_at_integer_zooms() {
-        let cells = |z: f64| Globe::limb_cells(512.0 * 2f64.powf(z));
+        let cells = |z: f64| outline_cells(512.0 * 2f64.powf(z));
         assert_eq!(cells(2.999999), Some(128));
         assert_eq!(cells(3.0), Some(256));
         assert_eq!(cells(3.999999), Some(256));

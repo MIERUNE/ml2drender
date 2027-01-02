@@ -3,7 +3,7 @@
 # that and makes the draft release; the zip is byte-identical on the same host triple as build.yml's apple job,
 # which checks the checksum).
 # Publish the version in the repository (all packages share it) to npm and PyPI.
-#   npm:  @ml2drender/wasm, @ml2drender/node and its platform packages (@ml2drender/node-<platform>-<arch>)
+#   npm:  @ml2d/render, @ml2d/render-node and its platform packages (@ml2d/render-node-<platform>-<arch>)
 #   PyPI: ml2drender (wheels only)
 # Both use trusted publishing (OIDC) with provenance. npm accepts trusted publishing only for packages
 # that exist, so the first npm release needs an NPM_TOKEN secret of the `npm` environment (not a
@@ -51,7 +51,7 @@ jobs:
           npm=$(node -p "require('./packages/ml2drender/package.json').version")
           node=$(node -p "require('./packages/ml2drender-node/package.json').version")
           python=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/python/Cargo.toml)
-          echo "@ml2drender/wasm $npm, @ml2drender/node $node, python $python"
+          echo "@ml2d/render $npm, @ml2d/render-node $node, python $python"
           test "$npm" = "$node" && test "$npm" = "$python"
           if [ "$GITHUB_EVENT_NAME" = release ]; then
             test "$TAG" = "v$npm"
@@ -92,13 +92,13 @@ jobs:
         with:
           name: npm
           path: npm
-      # Platform packages first: @ml2drender/node depends on them.
+      # Platform packages first: @ml2d/render-node depends on them.
       # Paths start with ./ because npm reads a bare `a/b` as the GitHub repository a/b.
       - run: |
           node scripts/npm-node.ts platforms napi platforms
           for dir in ./platforms/*; do npm publish "$dir" $FLAGS; done
-          npm publish "./npm/ml2drender-node-$VERSION.tgz" $FLAGS
-          npm publish "./npm/ml2drender-wasm-$VERSION.tgz" $FLAGS
+          npm publish "./npm/ml2d-render-node-$VERSION.tgz" $FLAGS
+          npm publish "./npm/ml2d-render-$VERSION.tgz" $FLAGS
 
   pypi:
     if: github.event_name == 'release' || inputs.pypi

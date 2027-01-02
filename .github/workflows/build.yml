@@ -1,6 +1,6 @@
 # Lint, build and test every package on every runtime, and keep what would be published as artifacts:
-#   npm         @ml2drender/wasm (TypeScript + WASM) and @ml2drender/node (the addon's loader) tarballs
-#   napi-*      the Node-API addon of each platform (no Intel Mac on pull requests)
+#   npm         @ml2d/render (TypeScript + WASM) and @ml2d/render-node (the addon's loader) tarballs
+#   napi-*      the Node-API addon of each platform (ci.yml: Macs on main, and on few pull requests)
 #   wheel-*     the Python wheel of each platform (likewise; no sdist: installing never builds on the user's machine)
 #   apple       the Swift package's XCFramework (iOS, iOS simulator and macOS, arm64)
 # Called by ci.yml (pull requests, main), ci-macos.yml (main) and publish.yml. Rust comes from rust-toolchain.toml.
@@ -10,7 +10,7 @@ on:
   workflow_call:
     inputs:
       runners:
-        description: Jobs to run. "all", "macos" (those on macOS runners) or "other" (the rest).
+        description: Jobs to run. "all", "macos" (those on macOS runners), "webgpu" (one of those) or "other" (the rest).
         type: string
         default: all
 
@@ -23,7 +23,7 @@ env:
 
 jobs:
   lint:
-    if: inputs.runners != 'macos'
+    if: contains(fromJSON('["all","other"]'), inputs.runners)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -35,15 +35,16 @@ jobs:
 
   # Each set of features compiles the renderer again, so they run side by side.
   rust-tests:
-    if: inputs.runners != 'macos'
+    if: contains(fromJSON('["all","other"]'), inputs.runners)
     strategy:
       fail-fast: false
       matrix:
         include:
           - { name: workspace, args: "" }
-          - { name: font-faces, args: "-p ml2drender -p ml2drender-cli --features font-faces" }
-          - { name: gpu-prototype, args: "-p ml2drender --lib --features gpu-prototype" }
-          - { name: default, args: "-p ml2drender --lib" }
+          - { name: font-faces, args: "-p ml2d-render -p ml2d-cli --features font-faces" }
+          - { name: gpu-prototype, args: "-p ml2d-render --lib --no-default-features --features cpu,gpu-prototype" }
+          - { name: gpu-with-cpu-buildings, args: "-p ml2d-render --lib --features gpu-prototype,cpu-extrusion" }
+          - { name: default, args: "-p ml2d-render --lib" }
     name: rust (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -83,7 +84,7 @@ jobs:
           key: hyab-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-fixtures.sh', 'scripts/fetch-font-faces.py') }}-${{ github.event.pull_request.base.sha }}
       # Keep checking the PBF-only build that ships by default, including repeated draws.
       - if: matrix.name == 'default'
-        run: cargo run --release --locked -p ml2drender-cli -- render-tests
+        run: cargo run --release --locked -p ml2d-cli -- render-tests
         env:
           ML2D_VERIFY_REUSE: "1"
       # Check upstream failures and per-fixture quality limits in crates/cli/tests/known-failures.json.
@@ -92,7 +93,7 @@ jobs:
         env:
           ML2D_VERIFY_REUSE: "1"
           ML2D_IDEOGRAPHS: "1"
-        run: cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
+        run: cargo run --release --locked -p ml2d-cli --features font-faces -- render-tests
       - name: Report pixel distances
         if: ${{ !cancelled() && steps.render.conclusion != 'skipped' && hashFiles('target/test-report/render/hyab.json') != '' }}
         run: |
@@ -126,7 +127,7 @@ jobs:
   # The ruleset of main requires this name. It always runs, since a skipped check would count as passed.
   rust:
     needs: rust-tests
-    if: ${{ always() && inputs.runners != 'macos' }}
+    if: ${{ always() && contains(fromJSON('["all","other"]'), inputs.runners) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -136,7 +137,7 @@ jobs:
 
   # The WASM package on Node.js, Deno and a browser bundler (Vite), then packed as published.
   js:
-    if: inputs.runners != 'macos'
+    if: contains(fromJSON('["all","other"]'), inputs.runners)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -170,20 +171,20 @@ jobs:
         env:
           SOFTWARE_GPU: 1
       - name: Test on Node.js
-        run: pnpm --filter @ml2drender/wasm test
+        run: pnpm --filter @ml2d/render test
       # In the runner's Chrome, drawing in a worker and on the page's thread.
       - name: Test the React and Svelte packages
-        run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-places --workspace-concurrency 1 test
+        run: pnpm --filter @ml2d/react --filter @ml2d/svelte --filter demo-places --workspace-concurrency 1 test
       - name: Build the React and Svelte packages and examples
-        run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-react --filter demo-svelte --filter demo-places build
+        run: pnpm --filter @ml2d/react --filter @ml2d/svelte --filter demo-react --filter demo-svelte --filter demo-places build
       - name: Test interruptible worker refreshes
         run: pnpm build:wasm:interruptible && node packages/ml2drender/tests/interruptible.ts
       - name: Test the Cloudflare Worker offline in workerd
         run: pnpm test:workers
-      - name: Test that @ml2drender/node gives what @ml2drender/wasm gives
+      - name: Test that @ml2d/render-node gives what @ml2d/render gives
         run: pnpm build:native && pnpm test:parity
       - name: Test the offline EPSG catalog on both renderers
-        run: pnpm --filter @ml2drender/epsg test
+        run: pnpm --filter @ml2d/projection test
       - name: Test on Deno
         working-directory: packages/ml2drender
         run: for t in single-flight shared-instance projected-view; do deno run --allow-read tests/$t.ts; done
@@ -193,9 +194,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/npm"
           cp README.md LICENSE packages/ml2drender/
-          pnpm --filter @ml2drender/wasm build
+          pnpm --filter @ml2d/render build
           (cd packages/ml2drender && pnpm pack --pack-destination "$RUNNER_TEMP/npm")
-          pnpm --filter @ml2drender/node build
+          pnpm --filter @ml2d/render-node build
           node scripts/npm-node.ts deps
           (cd packages/ml2drender-node && pnpm pack --pack-destination "$RUNNER_TEMP/npm")
       - name: Test the packed package
@@ -203,7 +204,7 @@ jobs:
           version=$(node -p "require('./packages/ml2drender/package.json').version")
           mkdir "$RUNNER_TEMP/installed" && cd "$RUNNER_TEMP/installed"
           echo '{ "type": "module" }' > package.json
-          pnpm add "$RUNNER_TEMP/npm/ml2drender-wasm-$version.tgz"
+          pnpm add "$RUNNER_TEMP/npm/ml2d-render-$version.tgz"
           cp "$GITHUB_WORKSPACE/packages/ml2drender/tests/installed.ts" . && node installed.ts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -212,7 +213,7 @@ jobs:
 
   # The Swift package: its XCFramework, tested on macOS and built for iOS devices and simulators.
   apple:
-    if: inputs.runners != 'other'
+    if: contains(fromJSON('["all","macos"]'), inputs.runners)
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -238,31 +239,10 @@ jobs:
           name: apple
           path: crates/apple/Ml2drenderFFI.xcframework.zip
 
-  # Whether a pull request can change what the WebGPU tests draw.
-  changes:
-    if: github.event_name == 'pull_request' && inputs.runners != 'macos'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      webgpu: ${{ steps.diff.outputs.webgpu }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-      - id: diff
-        run: |
-          files=$(git diff --name-only HEAD^1 HEAD)
-          if echo "$files" | grep -qvE '\.md$|^docs/|^crates/(apple|napi|python)/|^packages/ml2drender-|^\.github/workflows/(advisories|bench|cache-replay|ci|fuzz|pages|publish|release|testing)[a-z-]*\.yml$'; then
-            echo webgpu=true >> "$GITHUB_OUTPUT"
-          else
-            echo webgpu=false >> "$GITHUB_OUTPUT"
-          fi
-
   # The WebGPU prototype against the CPU renderer on the GPU of a Mac. Linux runners have none. Releases do not
   # contain the prototype and do not wait for this.
   webgpu:
-    needs: changes
-    if: ${{ !cancelled() && (inputs.runners == 'macos' || (github.event_name == 'pull_request' && needs.changes.outputs.webgpu != 'false')) }}
+    if: contains(fromJSON('["macos","webgpu"]'), inputs.runners)
     runs-on: macos-latest
     timeout-minutes: 45
     env:
@@ -279,7 +259,7 @@ jobs:
       - run: rustup toolchain install # rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build:wasm && pnpm --filter @ml2drender/wasm build
+      - run: pnpm build:wasm && pnpm --filter @ml2d/render build
       - run: pnpm --filter demo-browser build # with the Wasm of the prototype
       - name: Compare the prototype with the CPU renderer
         run: pnpm --filter demo-webgpu-prototype test
@@ -288,10 +268,11 @@ jobs:
 
   # The Node-API addon and the Python wheel, built and tested on each platform.
   native:
+    if: inputs.runners != 'webgpu'
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON('{"all":["linux","darwin","win32"],"macos":["darwin"],"other":["linux","win32"]}')[inputs.runners] }}
+        platform: ${{ fromJSON('{"all":["linux","darwin","win32"],"macos":["darwin"],"other":["linux","win32"],"webgpu":[""]}')[inputs.runners] }}
         arch: [x64, arm64]
         exclude:
           - { platform: win32, arch: arm64 }
@@ -325,6 +306,15 @@ jobs:
         with:
           name: napi-${{ matrix.platform }}-${{ matrix.arch }}
           path: packages/ml2drender-node/native/*.node
+      - name: Download the manylinux image
+        # maturin-action pulls it only once, and a broken download fails the job. What is pulled here is not downloaded again.
+        if: runner.os == 'Linux'
+        run: |
+          for wait in 10 30 60 0; do
+            docker pull --quiet "quay.io/pypa/manylinux2014_$(uname -m):latest" && exit 0
+            sleep "$wait"
+          done
+          exit 1
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           command: build

@@ -293,7 +293,10 @@ fn pair(v: u32) -> vec2f { return vec2f(vec2i(i32(v << 16) >> 16, i32(v) >> 16))
   if (view.globe[6].w != 0) {
     let fixed = select(pair(quad.fixedTl), pair(quad.fixedBr), corner == vec2u(1));
     let v = pair(array(quad.tl, quad.tr, quad.bl, quad.br)[corner.x + 2u * corner.y]) / 32 * scale + fixed / 16;
-    out.position = moved(record.at, vec2f(c.x * v.x - c.y * v.y, c.y * v.x + c.x * v.y));
+    let r = vec2f(c.x * v.x - c.y * v.y, c.y * v.x + c.x * v.y);
+    // The axes of labels that follow a rolled viewport.
+    let axes = view.offset;
+    out.position = moved(record.at, select(r, r.x * axes.xy + r.y * axes.zw, any(axes != vec4f())));
   } else {
     out.position = vec4f((p / view.size * 2 - 1) * vec2f(1, -1), 0, 1);
     out.ends = vec4f(a, b);

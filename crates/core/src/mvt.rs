@@ -117,6 +117,11 @@ impl std::ops::Deref for CachedLayers {
 }
 
 impl CachedLayers {
+    pub(crate) fn layers_mut(&mut self) -> &mut [Layer] {
+        self.usage.take();
+        &mut self.layers
+    }
+
     pub(crate) fn first_mut(&mut self) -> Option<&mut Layer> {
         self.usage.take();
         self.layers.first_mut()
@@ -167,6 +172,81 @@ impl CachedLayers {
 }
 
 impl Layer {
+    /// Drop the features that are not in `keep`, with the values and commands only they use.
+    pub(crate) fn retain(&mut self, keep: &[bool]) {
+        let count = keep.iter().filter(|k| **k).count();
+        let old = std::mem::take(&mut self.features);
+        let old_commands = old.iter().find_map(|f| match &f.geometry {
+            Geometry::Packed(g) => Some(Arc::clone(&g.layer)),
+            _ => None,
+        });
+        let old_table = old.iter().find_map(|f| match &f.properties {
+            Properties::Tags(tags) => Some(Arc::clone(tags.table())),
+            _ => None,
+        });
+        let kept = || old.iter().zip(keep).filter(|(_, k)| **k).map(|(f, _)| f);
+        let (mut tags, mut values) = (Vec::new(), Vec::new());
+        if let Some(table) = &old_table {
+            let mut moved = vec![u32::MAX; table.values().len()];
+            for f in kept() {
+                let Properties::Tags(t) = &f.properties else { continue };
+                for (key, value) in t.pairs() {
+                    let to = &mut moved[value as usize];
+                    if *to == u32::MAX {
+                        *to = values.len() as u32;
+                        values.push(value);
+                    }
+                    tags.extend([key, *to]);
+                }
+            }
+        }
+        let table = old_table.map(|table| {
+            let keys = table.keys().map(Arc::from).collect();
+            let value = |&i: &u32| match table.value(i) {
+                Some(PropertyRef::String(s)) => TagValue::String(s.to_shared()),
+                Some(PropertyRef::Number(n)) => TagValue::Number(n),
+                Some(PropertyRef::Bool(b)) => TagValue::Bool(b),
+                _ => TagValue::Null,
+            };
+            tags.shrink_to_fit();
+            Arc::new(TagTable::from_tags(keys, values.iter().map(value).collect(), tags))
+        });
+        let mut slots = 0;
+        let mut bytes = Vec::new();
+        for f in kept() {
+            if let Geometry::Packed(g) = &f.geometry {
+                bytes.extend_from_slice(&g.layer.bytes[g.start as usize..g.end as usize]);
+                slots += 1;
+            }
+        }
+        let commands = old_commands.map(|_| {
+            Arc::new(LayerCommands {
+                bytes: bytes.into_boxed_slice(),
+                slots,
+                decoded_bytes: Default::default(),
+                cache: OnceLock::new(),
+                bounds: OnceLock::new(),
+            })
+        });
+        let (mut tag, mut command, mut slot) = (0, 0, 0);
+        let mut features = Vec::with_capacity(count);
+        for (mut f, _) in old.into_iter().zip(keep).filter(|(_, k)| **k) {
+            if let (Properties::Tags(t), Some(table)) = (&f.properties, &table) {
+                let end = tag + 2 * t.pairs().len() as u32;
+                f.properties = Properties::tags(Arc::clone(table), tag..end);
+                tag = end;
+            }
+            if let (Geometry::Packed(g), Some(commands)) = (&mut f.geometry, &commands) {
+                let end = command + (g.end - g.start);
+                (g.layer, g.start, g.end, g.slot) = (Arc::clone(commands), command, end, slot);
+                command = end;
+                slot += 1;
+            }
+            features.push(f);
+        }
+        self.features = features;
+    }
+
     /// Storage private to a layer, excluding dictionaries shared with its parent.
     pub(crate) fn owned_bytes(&self) -> usize {
         self.name.capacity()
@@ -604,7 +684,7 @@ fn decode_layer<'a>(
         entry.decode_into(&mut tags, |f, range| row(f.id, f.into_geometry(), range))?
     };
     let keys = layer.keys.into_iter().map(Arc::from).collect();
-    let values = layer
+    let mut values: Vec<_> = layer
         .values
         .into_iter()
         .map(|v| match v {
@@ -617,6 +697,9 @@ fn decode_layer<'a>(
             V::Null => TagValue::Null,
         })
         .collect();
+    // Their final sizes were unknown, and the tile cache keeps them.
+    values.shrink_to_fit();
+    tags.shrink_to_fit();
     let table = Arc::new(TagTable::from_tags(keys, values, tags));
     let data = if packed_count > 0 {
         let _ = u32::try_from(total_cmd_bytes).map_err(|_| tinymvt::codec::Error::Geometry)?;

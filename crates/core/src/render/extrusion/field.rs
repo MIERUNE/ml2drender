@@ -5,13 +5,13 @@
 //! roofs compare their own height with it. Nothing here depends on the position of the camera, so a moved
 //! view reads the same cells.
 use super::{
-    AoEmitter, AoStrengths, Casters, Column, Ctx, FeatureShape, Layer, LightParams, Raised, RoofFace, RoofFrame,
-    RoofWindow, ShadowColumns, Slopes, TileFeatures, append_faces, compute_ground_ao_emitter, rasterize_roof, repeated,
+    AoEmitter, AoStrengths, Casters, Column, Ctx, FeatureShape, Layer, LightParams, Raised, RoofFace, RoofWindow,
+    ShadowColumns, Slopes, TileFeatures, append_faces, compute_ground_ao_emitter, rasterize_roof, repeated,
 };
 use crate::hash::FxHasher;
-use crate::render::EXTENT;
-use crate::render::fill::Buildings;
-use std::{hash::Hasher, ops::Range, sync::Arc};
+use crate::render::fill::{Building, Buildings};
+use crate::render::{EXTENT, RenderTile};
+use std::{cell::Cell, hash::Hasher, ops::Range, sync::Arc};
 
 type Point = [f64; 2];
 
@@ -144,6 +144,17 @@ struct Cause {
     raised: bool,
 }
 
+impl Cause {
+    fn reaches(&self, [top, bottom]: [i64; 2]) -> bool {
+        self.bottom >= top && self.top <= bottom
+    }
+}
+
+/// Whether light passes below it.
+fn is_raised(b: &Building) -> bool {
+    b.base as f32 > 0.01 && b.height as f32 > b.base as f32
+}
+
 /// The rows whose causes decide what the rows of `range` hold. The dark intervals below raised structures
 /// merge on their way, so those before the range count too when others carry them on.
 fn origin(causes: &[Cause], [mut top, bottom]: [i64; 2]) -> [i64; 2] {
@@ -157,9 +168,8 @@ fn origin(causes: &[Cause], [mut top, bottom]: [i64; 2]) -> [i64; 2] {
 
 /// In any order, because the highest surface wins in any order.
 fn combined(causes: &[Cause], range: [i64; 2]) -> u64 {
-    let [top, bottom] = origin(causes, range);
-    let all = causes.iter().filter(|c| c.bottom >= top && c.top <= bottom);
-    all.fold(0, |sum, c| sum.wrapping_add(c.hash))
+    let rows = origin(causes, range);
+    causes.iter().filter(|c| c.reaches(rows)).fold(0, |sum, c| sum.wrapping_add(c.hash))
 }
 
 /// The strips of the last frame, by layer. They show the same as new ones, whatever was drawn before.
@@ -187,23 +197,30 @@ struct KeptLayer {
     strips: Vec<Option<Arc<Strip>>>,
 }
 
+impl KeptLayer {
+    fn strip(&self, s: i64) -> Option<&Arc<Strip>> {
+        self.strips.get(usize::try_from(s.checked_sub(self.first)?).ok()?)?.as_ref()
+    }
+}
+
 pub(super) struct Ao {
     pub(super) intensity: f32,
     pub(super) radius_m: f64,
 }
 
+/// The roofs over a strip.
+#[derive(Default)]
 struct Shapes {
     shapes: Vec<FeatureShape>,
-    points: Vec<Point>,
-    triangles: Vec<u32>,
-    /// Of the outer ring in `points`, of all points and of `triangles`, by shape.
-    ranges: Vec<[Range<usize>; 3]>,
-    raised: Vec<Raised>,
-    turn_deg: f64,
-    m_per_cell: f64,
-    hashes: Vec<u64>,
-    /// Filled for the shapes that a strip needs, like their frames.
     faces: Vec<RoofFace>,
+}
+
+/// The footprints that decide what a strip holds. Dense maps have many, so a shape is only built for its strips.
+#[derive(Default)]
+struct Touching {
+    /// For `Buildings::with` and `Building::footprint`, in drawing order.
+    footprints: Vec<[usize; 2]>,
+    causes: Vec<Cause>,
 }
 
 /// The rows that a convex polygon has between two columns.
@@ -242,8 +259,12 @@ pub(super) fn field(
     let m_per_cell = ((m_per_px * grid.scale).log2() * 1024.).round() / 1024.;
     let m_per_cell = m_per_cell.exp2();
     let casts = light.casts_shadows();
-    let mut shapes = collect(layer, ctx, tiles, buildings, &grid, m_per_cell);
-    let max_height = shapes.shapes.iter().fold(0f32, |v, s| v.max(s.height));
+    let max_height = {
+        let max = Cell::new(0f32);
+        let higher = |b: &Building| b.height as f32 > max.get();
+        casters(layer, ctx, tiles, buildings, &grid, false, higher, |b, _, _, _| max.set(b.height as f32));
+        max.get()
+    };
     if max_height <= 0. {
         if !partial && let Some(store) = ctx.shadow_strips {
             store.borrow_mut().remove(layer.id());
@@ -285,28 +306,65 @@ pub(super) fn field(
     let count = usize::try_from(last.checked_sub(first)?.checked_add(1)?).ok()?;
 
     let reach = |h: f32| if casts { f64::from(h) / m_per_cell * light.tan_polar } else { 0. };
-    let mut causes = vec![Vec::new(); count];
-    for (i, (shape, &hash)) in shapes.shapes.iter().zip(&shapes.hashes).enumerate() {
-        let [left, top, right, bottom] = shape.bbox;
-        let beside = pad as f64 + 2.;
-        let cause = Cause {
-            top: (top - beside).floor() as i64,
-            bottom: (bottom + reach(shape.height) + beside).ceil() as i64,
-            hash,
-            raised: shape.base > 0.01 && shape.height > shape.base,
-        };
-        let from = ((left - beside) / width).floor() as i64 - first;
-        let to = ((right + beside) / width).floor() as i64 - first;
-        for s in from.max(0)..=to.min(count as i64 - 1) {
-            causes[s as usize].push((i, cause));
-        }
-    }
-
     let mut old = store.and_then(|store| {
         let mut layers = store.borrow_mut();
         let i = layers.0.iter().position(|k| k.id == layer.id())?;
         Some(layers.0.remove(i)).filter(|k| k.key == key)
     });
+    // The rows that the view looks at, and those to build.
+    let rows = |s: i64| {
+        let left = s as f64 * width;
+        let [a, b] = rows(&polygon, left - 2., left + width + 2.)?;
+        let seen = [a.floor() as i64 - 2, b.ceil() as i64 + 2];
+        let Some(old) = &old else { return Some((seen, seen)) };
+        // A view that moves gets room to move in. A single picture does not pay for it.
+        let mut built = [seen[0] - 64, seen[1] + 64];
+        if partial && let Some(kept) = old.strip(s) {
+            built = [built[0].min(kept.y0), built[1].max(kept.y1)];
+        }
+        Some((seen, built))
+    };
+    let rows: Vec<_> = (first..=last).map(rows).collect();
+    let cause = |b: &Building, bbox: [f64; 4], hash: u64| {
+        let [left, top, right, bottom] = bbox;
+        let beside = pad as f64 + 2.;
+        let cause = Cause {
+            top: (top - beside).floor() as i64,
+            bottom: (bottom + reach(b.height as f32) + beside).ceil() as i64,
+            hash,
+            raised: is_raised(b),
+        };
+        let from = ((left - beside) / width).floor() as i64 - first;
+        let to = ((right + beside) / width).floor() as i64 - first;
+        (cause, from.max(0)..=to.min(count as i64 - 1))
+    };
+    let mut raised = vec![Vec::new(); count];
+    casters(layer, ctx, tiles, buildings, &grid, false, is_raised, |b, _, bbox, hash| {
+        let (cause, strips) = cause(b, bbox, hash);
+        strips.for_each(|s| raised[s as usize].push(cause));
+    });
+    let needed: Vec<_> =
+        rows.iter().zip(raised).map(|(rows, raised)| Some(origin(&raised, rows.as_ref()?.1))).collect();
+    let mut touching: Vec<_> = (0..count).map(|_| Touching::default()).collect();
+    casters(
+        layer,
+        ctx,
+        tiles,
+        buildings,
+        &grid,
+        store.is_some(),
+        |_| true,
+        |b, at, bbox, hash| {
+            let (cause, strips) = cause(b, bbox, hash);
+            for s in strips {
+                if needed[s as usize].is_some_and(|rows| cause.reaches(rows)) {
+                    let touching = &mut touching[s as usize];
+                    touching.footprints.push(at);
+                    touching.causes.push(cause);
+                }
+            }
+        },
+    );
     let drop = (m_per_cell / light.tan_polar.max(1e-6)) as f32;
     let step_f32 = step as f32;
     let step_inv = 1. / step_f32;
@@ -325,39 +383,26 @@ pub(super) fn field(
         first,
         strips: Vec::with_capacity(count),
     };
-    for (s, touching) in (first..=last).zip(causes) {
-        let left = s as f64 * width;
-        let Some([a, b]) = rows(&polygon, left - 2., left + width + 2.) else {
+    let mut shapes = Shapes::default();
+    for ((s, rows), Touching { footprints, causes }) in (first..=last).zip(rows).zip(touching) {
+        let Some((seen, built)) = rows else {
             field.strips.push(None);
             continue;
         };
-        let (mut y0, mut y1) = (a.floor() as i64 - 2, b.ceil() as i64 + 2);
-        let (indices, causes): (Vec<_>, Vec<_>) = touching.into_iter().unzip();
-        if let Some(old) = &old {
-            let kept = usize::try_from(s - old.first).ok().and_then(|i| old.strips.get(i)).and_then(Option::as_ref);
-            if let Some(kept) = kept.filter(|k| k.y0 <= y0 && k.y1 >= y1)
-                && combined(&kept.causes, [y0, y1]) == combined(&causes, [y0, y1])
-            {
-                field.max_dark = field.max_dark.max(kept.max_dark);
-                field.has_band |= !kept.band.is_empty();
-                field.strips.push(Some(kept.clone()));
-                continue;
-            }
-            // A view that moves gets room to move in. A single picture does not pay for it.
-            (y0, y1) = (y0 - 64, y1 + 64);
-            if let Some(kept) = kept.filter(|_| partial) {
-                (y0, y1) = (y0.min(kept.y0), y1.max(kept.y1));
-            }
+        if let Some(kept) = old.as_ref().and_then(|old| old.strip(s))
+            && kept.y0 <= seen[0]
+            && kept.y1 >= seen[1]
+            && combined(&kept.causes, seen) == combined(&causes, seen)
+        {
+            field.max_dark = field.max_dark.max(kept.max_dark);
+            field.has_band |= !kept.band.is_empty();
+            field.strips.push(Some(kept.clone()));
+            continue;
         }
-        let [top, bottom] = origin(&causes, [y0, y1]);
-        let needed = |c: &Cause| c.bottom >= top && c.top <= bottom;
-        let indices: Vec<_> = indices.into_iter().zip(&causes).filter(|(_, c)| needed(c)).map(|(i, _)| i).collect();
-        for &i in &indices {
-            shapes.prepare(i);
-        }
-        let mut strip = build(&shapes, &indices, light, ao, m_per_cell, ao_cells, pad, &field, left as i64, [y0, y1]);
+        shapes.fill(&footprints, layer, ctx, tiles, buildings, &grid, m_per_cell);
+        let mut strip = build(&shapes, light, ao, m_per_cell, ao_cells, pad, &field, s << shift, built);
         if store.is_some() {
-            strip.causes = causes.into_iter().filter(needed).collect();
+            strip.causes = causes;
         }
         field.max_dark = field.max_dark.max(strip.max_dark);
         field.has_band |= !strip.band.is_empty();
@@ -393,99 +438,100 @@ pub(super) fn field(
     Some((field, grid))
 }
 
-fn collect(
+/// Where a tile puts its points on the grid.
+struct Place<F> {
+    /// Exact, so a tile puts its buildings at the same place in every view.
+    corner: Point,
+    shift: Point,
+    tiles_across: f64,
+    /// For a projected output.
+    to_crs: Option<F>,
+}
+
+fn place<'a>(layer: &Layer, ctx: &'a Ctx, tile: &'a RenderTile) -> Place<impl Fn(Point) -> Point + use<'a>> {
+    let tr = ctx.translate(layer, "fill-extrusion", tile);
+    let id = tile.canonical;
+    let tiles_across = f64::from(id.z).exp2();
+    Place {
+        corner: [f64::from(id.x) + f64::from(tile.wrap) * tiles_across, f64::from(id.y)],
+        shift: tr.map(|v| v / ctx.transform.world_size),
+        tiles_across,
+        to_crs: super::tile_to_crs(ctx, tile, tr),
+    }
+}
+
+impl<F: Fn(Point) -> Point> Place<F> {
+    fn cell(&self, grid: &Grid, p: Point) -> Point {
+        grid.cell_of_world(match &self.to_crs {
+            Some(to_crs) => {
+                let [x, y] = to_crs(p);
+                [x, -y]
+            }
+            None => [0, 1].map(|k| (self.corner[k] + p[k] / EXTENT) / self.tiles_across + self.shift[k]),
+        })
+    }
+}
+
+/// Calls `f` for the footprints of the `wanted` buildings that can change the field, in drawing order, with the place
+/// for `Touching`, the bounds on the grid and, if `hashed`, a hash of all that the field depends on.
+#[expect(clippy::too_many_arguments)]
+fn casters(
     layer: &Layer,
     ctx: &Ctx,
     tiles: &[TileFeatures],
     buildings: &Buildings,
     grid: &Grid,
-    m_per_cell: f64,
-) -> Shapes {
-    let mut out = Shapes {
-        shapes: Vec::new(),
-        points: Vec::new(),
-        triangles: Vec::new(),
-        ranges: Vec::new(),
-        raised: Vec::new(),
-        turn_deg: grid.turn_deg,
-        m_per_cell,
-        hashes: Vec::new(),
-        faces: Vec::new(),
-    };
-    let mut of_tile = None::<(usize, _, _)>;
+    hashed: bool,
+    wanted: impl Fn(&Building) -> bool,
+    mut f: impl FnMut(&Building, [usize; 2], [f64; 4], u64),
+) {
+    let mut of_tile = None;
+    let mut visited = 0..;
     buildings.visit(|i, b| {
-        if !b.is_area() {
+        let index = visited.next().unwrap();
+        if !b.is_area() || !wanted(b) {
             return;
         }
         let tile = &tiles[i].tile;
-        let id = tile.canonical;
-        if of_tile.as_ref().is_none_or(|&(of, ..)| of != i) {
-            let tr = ctx.translate(layer, "fill-extrusion", tile);
-            of_tile = Some((i, tr.map(|v| v / ctx.transform.world_size), super::tile_to_crs(ctx, tile, tr)));
+        if of_tile.as_ref().is_none_or(|&(of, _)| of != i) {
+            of_tile = Some((i, place(layer, ctx, tile)));
         }
-        let Some((_, shift, to_crs)) = &of_tile else { return };
-        let tiles_across = f64::from(id.z).exp2();
-        // Exact, so a tile puts its buildings at the same place in every view.
-        let corner = [f64::from(id.x) + f64::from(tile.wrap) * tiles_across, f64::from(id.y)];
+        let Some((_, place)) = &of_tile else { return };
         let mut building = FxHasher::default();
         for v in [b.height, b.base, b.roof_height.unwrap_or(-1.), b.roof_direction.unwrap_or(-1e9)] {
             building.write_u64(v.to_bits());
         }
         building.write_u8(b.shape as u8);
         building.write_u32(b.opacity.to_bits());
-        for v in corner.iter().chain(shift) {
+        for v in place.corner.iter().chain(&place.shift) {
             building.write_u64(v.to_bits());
         }
-        building.write_u8(id.z);
+        building.write_u8(tile.canonical.z);
         // The zoom of a tile decides how closely its projection is approximated.
-        building.write_u8(to_crs.as_ref().map_or(0, |_| tile.overscaled_z));
-        for footprint in b.footprints() {
+        building.write_u8(place.to_crs.as_ref().map_or(0, |_| tile.overscaled_z));
+        for (n, footprint) in b.footprints().enumerate() {
             let outer = footprint.ring_lens[0];
             if footprint.triangles.is_empty() || repeated(tiles, i, &footprint.points[..outer]) {
                 continue;
             }
-            let mut hash = building;
-            let (start, first) = (out.points.len(), out.triangles.len());
             let mut bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-            out.points.extend(footprint.points.iter().map(|p| {
-                hash.write_u64(p[0].to_bits());
-                hash.write_u64(p[1].to_bits());
-                let p = grid.cell_of_world(match to_crs {
-                    Some(to_crs) => {
-                        let [x, y] = to_crs(*p);
-                        [x, -y]
-                    }
-                    None => [0, 1].map(|k| (corner[k] + p[k] / EXTENT) / tiles_across + shift[k]),
-                });
+            let mut on_map = true;
+            for p in footprint.points {
+                let p = place.cell(grid, *p);
+                on_map &= p[0].is_finite() && p[1].is_finite();
                 bbox = [bbox[0].min(p[0]), bbox[1].min(p[1]), bbox[2].max(p[0]), bbox[3].max(p[1])];
-                p
-            }));
-            if super::off_map(ctx, &out.points[start..]) {
-                out.points.truncate(start);
+            }
+            if ctx.transform.is_projected() && !on_map {
                 continue;
             }
-            for &len in footprint.ring_lens {
-                hash.write_usize(len);
+            let mut hash = building;
+            if hashed {
+                footprint.points.as_flattened().iter().for_each(|v| hash.write_u64(v.to_bits()));
+                footprint.ring_lens.iter().for_each(|&len| hash.write_usize(len));
             }
-            out.triangles.extend_from_slice(footprint.triangles);
-            out.shapes.push(FeatureShape {
-                faces: 0..0,
-                bbox,
-                height: b.height as f32,
-                base: b.base as f32,
-                opacity: b.opacity,
-                eaves: b.height as f32,
-                color: b.roof,
-                roof_shape: b.shape,
-                frame: RoofFrame::default(),
-                radial: None,
-            });
-            out.ranges.push([start..start + outer, start..out.points.len(), first..out.triangles.len()]);
-            out.raised.push(Raised::new(b, ctx, tile, footprint.points[0]));
-            out.hashes.push(mixed(hash.finish()));
+            f(b, [index, n], bbox, mixed(hash.finish()));
         }
     });
-    out
 }
 
 /// Hashes are added up, so every bit has to depend on all others.
@@ -496,15 +542,56 @@ fn mixed(mut h: u64) -> u64 {
 }
 
 impl Shapes {
-    fn prepare(&mut self, i: usize) {
-        if self.shapes[i].faces.is_empty() {
-            let [outer, points, triangles] = self.ranges[i].clone();
-            let first = self.faces.len();
-            append_faces(&mut self.faces, &self.points[points], self.triangles[triangles].as_chunks::<3>().0);
-            let shape = &mut self.shapes[i];
-            shape.faces = first..self.faces.len();
-            (shape.frame, shape.eaves, shape.radial) =
-                self.raised[i].over(&self.points[outer], self.turn_deg, self.m_per_cell);
+    /// Replaces the shapes by those of `footprints` from `Touching`.
+    #[expect(clippy::too_many_arguments)]
+    fn fill(
+        &mut self,
+        footprints: &[[usize; 2]],
+        layer: &Layer,
+        ctx: &Ctx,
+        tiles: &[TileFeatures],
+        buildings: &Buildings,
+        grid: &Grid,
+        m_per_cell: f64,
+    ) {
+        self.shapes.clear();
+        self.faces.clear();
+        let mut points = Vec::new();
+        let mut of_tile = None;
+        for &[building, footprint] in footprints {
+            buildings.with(building, |i, b| {
+                let tile = &tiles[i].tile;
+                if of_tile.as_ref().is_none_or(|&(of, _)| of != i) {
+                    of_tile = Some((i, place(layer, ctx, tile)));
+                }
+                let Some((_, place)) = &of_tile else { return };
+                let footprint = b.footprint(footprint);
+                points.clear();
+                points.extend(footprint.points.iter().map(|p| place.cell(grid, *p)));
+                let first = self.faces.len();
+                append_faces(&mut self.faces, &points, footprint.triangles.as_chunks::<3>().0);
+                let (frame, eaves, radial) = Raised::new(b, ctx, tile, footprint.points[0]).over(
+                    &points[..footprint.ring_lens[0]],
+                    grid.turn_deg,
+                    m_per_cell,
+                );
+                self.shapes.push(FeatureShape {
+                    faces: first..self.faces.len(),
+                    bbox: points
+                        .iter()
+                        .fold([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |b, p| {
+                            [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
+                        }),
+                    height: b.height as f32,
+                    base: b.base as f32,
+                    opacity: b.opacity,
+                    eaves,
+                    color: b.roof,
+                    roof_shape: b.shape,
+                    frame,
+                    radial,
+                });
+            });
         }
     }
 }
@@ -512,8 +599,7 @@ impl Shapes {
 /// The rows `y0..y1` of a strip under the shapes of `indices`.
 #[expect(clippy::too_many_arguments)]
 fn build(
-    Shapes { shapes, faces, .. }: &Shapes,
-    indices: &[usize],
+    Shapes { shapes, faces }: &Shapes,
     light: &LightParams,
     ao: &Ao,
     m_per_cell: f64,
@@ -524,14 +610,14 @@ fn build(
     [y0, y1]: [i64; 2],
 ) -> Strip {
     let casts = light.casts_shadows();
-    let elevated = indices.iter().any(|&i| shapes[i].base > 0.01 && shapes[i].height > shapes[i].base);
+    let elevated = shapes.iter().any(|s| s.base > 0.01 && s.height > s.base);
     let width = (1usize << field.shift) + 1;
     // One more cell on each side continues the ground below buildings.
     let side = pad.max(1);
     let w = width + 2 * side;
     let x0 = left as f64 - side as f64;
     // What casts a shadow into the strip stands before its first row.
-    let first = if casts { indices.iter().fold(y0, |y, &i| y.min(shapes[i].bbox[1].floor() as i64)) } else { y0 };
+    let first = if casts { shapes.iter().fold(y0, |y, s| y.min(s.bbox[1].floor() as i64)) } else { y0 };
     let before = ((y0 - first) as usize).max(side);
     let top_row = y0 - before as i64;
     let h = (y1 - top_row) as usize + side;
@@ -545,9 +631,8 @@ fn build(
     let mut palette: Vec<f32> = Vec::new();
     if ao_cells > 0. {
         let r = ao.radius_m as f32;
-        shape_ao.reserve(indices.len());
-        for &id in indices {
-            let shape = &shapes[id];
+        shape_ao.reserve(shapes.len());
+        for shape in shapes {
             let lifted = 1. - (shape.base / r).clamp(0., 1.);
             let strength =
                 ao.intensity * shape.opacity * lifted * lifted.sqrt() * ((shape.height - shape.base) / r).clamp(0., 1.);
@@ -578,9 +663,8 @@ fn build(
     };
     #[cfg(simd)]
     fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-        for (pos, &id) in indices.iter().enumerate() {
-            let shape = &shapes[id];
-            let strength = shape_ao.get(pos).copied().unwrap_or(0.);
+        for (id, shape) in shapes.iter().enumerate() {
+            let strength = shape_ao.get(id).copied().unwrap_or(0.);
             let ao_code = emitters.code_for(strength, shape.bbox, (x0, top_row as f64), all);
             rasterize_roof(
                 simd,
@@ -603,9 +687,8 @@ fn build(
         }
     });
     #[cfg(not(simd))]
-    for (pos, &id) in indices.iter().enumerate() {
-        let shape = &shapes[id];
-        let strength = shape_ao.get(pos).copied().unwrap_or(0.);
+    for (id, shape) in shapes.iter().enumerate() {
+        let strength = shape_ao.get(id).copied().unwrap_or(0.);
         let ao_code = emitters.code_for(strength, shape.bbox, (x0, top_row as f64), all);
         rasterize_roof(
             shapes,
@@ -1427,7 +1510,74 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::extrusion::RoofShape;
+    use crate::render::extrusion::{RoofFrame, RoofShape};
+    use crate::{Renderer, View};
+    use serde_json::json;
+
+    proptest::proptest! {
+        #![proptest_config(crate::proptests::cases(48))]
+
+        /// Only the footprints that reach the rows of a strip are collected.
+        #[test]
+        fn some_rows_hold_the_same_as_in_the_whole_field(
+            x in -0.004f64..0.004,
+            y in -0.004f64..0.004,
+            zoom in 14f64..17.,
+            bearing in proptest::sample::select(vec![0., 31., 200.]),
+            sun in (0f64..360., proptest::prop_oneof![5f64..60., 60f64..85.]),
+            rows in (0f64..1., 1f64..40.),
+            occlusion in proptest::sample::select(vec![0., 0.4]),
+            // Dark intervals below raised structures merge on their way.
+            raised in proptest::sample::select(vec![0., 0.5, 0.9, 0.9]),
+            opacity in proptest::sample::select(vec![json!(0.9), json!(["case", [">", ["get", "h"], 50], 0.5, 1])]),
+        ) {
+            let mut style = crate::render::extrusion::tests::town(40.);
+            style["light"]["position"] = json!([1.5, sun.0, sun.1]);
+            style["layers"][1]["paint"]["fill-extrusion-base"] = json!(["*", ["get", "h"], raised]);
+            style["layers"][1]["paint"]["fill-extrusion-opacity"] = opacity;
+            let [w, h] = [200., 160.];
+            let view = View { center: [x, y], zoom, bearing, width: 200, height: 160, ..View::tile(0, 0, 0, 256) };
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            // The second field must not reuse the first one.
+            r.set_keep_buckets(false);
+            assert!(r.needs().is_empty());
+            let (ctx, layer, source) = (r.ctx(), &r.style.layers[1], &r.sources["b"]);
+            let resolved = r.tile_layers(source);
+            let mask = crate::render::raster::Mask::empty();
+            let tiles: Vec<_> = resolved
+                .iter()
+                .filter_map(|(tile, layers, _)| {
+                    let layer = layers.as_ref()?.iter().next()?;
+                    Some(TileFeatures { tile: *tile, mask: &mask, layer, buckets: None })
+                })
+                .collect();
+            let buildings = Buildings::new(layer, &ctx, &tiles, |_| None, false);
+            let light = LightParams::eval(ctx.light, &ctx);
+            let m_per_px = super::super::meters_per_pixel(&ctx);
+            let field = |top: f64, bottom: f64| {
+                let ao = Ao { intensity: occlusion, radius_m: 6. };
+                let area = |_| vec![[0., top], [w, top], [w, bottom], [0., bottom]];
+                field(layer, &ctx, &tiles, &buildings, &light, &ao, m_per_px, false, area)
+            };
+            let (top, bottom) = (rows.0 * h, (rows.0 * h + rows.1).min(h));
+            if let (Some((whole, grid)), Some((part, _))) = (field(0., h), field(top, bottom)) {
+                for (s, strip) in (part.first..).zip(&part.strips) {
+                    let Some(strip) = strip else { continue };
+                    let all = whole.strips[(s - whole.first) as usize].as_ref().unwrap();
+                    let cells = strip.width * (strip.y1 - strip.y0) as usize;
+                    let from = strip.width * (strip.y0 - all.y0) as usize;
+                    proptest::prop_assert!(strip.ground[..cells] == all.ground[from..from + cells], "ground");
+                    proptest::prop_assert!(strip.solid[..cells] == all.solid[from..from + cells], "solid");
+                }
+                for i in 0..2000 {
+                    let p = [f64::from(i % 50) * 4. + 0.5, top + (bottom - top) * (f64::from(i / 50) + 0.5) / 40.];
+                    for z in [0., 1., 9., 30., 70.] {
+                        proptest::prop_assert_eq!(part.shadow(&grid, p, z), whole.shadow(&grid, p, z));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn heights_in_shadow_match_rays_through_a_building_and_a_bridge() {
@@ -1448,22 +1598,11 @@ mod tests {
                         frame: RoofFrame::default(),
                         radial: None,
                     }],
-                    points: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
-                    triangles: vec![0, 1, 2, 0, 2, 3],
-                    ranges: vec![[0..4, 0..4, 0..6]],
-                    raised: vec![Raised {
-                        shape: RoofShape::Flat,
-                        height: high,
-                        base: low,
-                        roof_height: None,
-                        direction: None,
-                    }],
-                    turn_deg: 0.0,
-                    m_per_cell,
-                    hashes: vec![0],
                     faces: Vec::new(),
                 };
-                shapes.prepare(0);
+                let points = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                append_faces(&mut shapes.faces, &points, &[[0, 1, 2], [0, 2, 3]]);
+                shapes.shapes[0].faces = 0..shapes.faces.len();
                 let light = LightParams {
                     dir: [0.0; 3],
                     shadow_xy: [0.0, 1.0],
@@ -1499,7 +1638,7 @@ mod tests {
                     strips: Vec::new(),
                 };
                 let ao = Ao { intensity: 0.0, radius_m: 0.0 };
-                let strip = build(&shapes, &[0], &light, &ao, m_per_cell, 0.0, 0, &field, 0, [35, 150]);
+                let strip = build(&shapes, &light, &ao, m_per_cell, 0.0, 0, &field, 0, [35, 150]);
                 field.max_dark = strip.max_dark;
                 field.has_band = !strip.band.is_empty();
                 field.strips.push(Some(Arc::new(strip)));

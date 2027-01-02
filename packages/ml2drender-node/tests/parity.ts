@@ -1,4 +1,4 @@
-// @ml2drender/node and @ml2drender/wasm are one API on two backends: the same calls give the same pixels, bytes
+// @ml2d/render-node and @ml2d/render are one API on two backends: the same calls give the same pixels, bytes
 // and errors.
 // Run: node tests/parity.ts (after pnpm build:native and pnpm build:wasm)
 import assert from 'node:assert/strict';
@@ -417,8 +417,10 @@ for (const [name, call] of cases) {
       { id: 'child', type: 'circle', source: 'g', filter: false, paint: { 'circle-color': 'lime' } },
     ],
   } as unknown as StyleSpecification;
-  const cache = { ttlMs: 0, reuseStyle: true };
-  for (const session of [createWasmSession({ wasm, cache }), createNodeSession({ cache })]) {
+  for (const session of [
+    createWasmSession({ wasm, cache: { ttlMs: 0, reuseStyle: true } }),
+    createNodeSession({ cache: { ttlMs: 0 } }),
+  ]) {
     const pixel = async (parent: unknown, child: unknown) => {
       const filters = [parent, child];
       const layers = original.layers.map((layer, i) => ({ ...layer, filter: filters[i] }) as typeof layer);
@@ -705,4 +707,4 @@ for (const suite of simdSuites) {
   }
 }
 
-console.log(`ok: @ml2drender/node and @ml2drender/wasm agree on ${cases.length} exact calls and ${simdSuites.length} SIMD suites`);
+console.log(`ok: @ml2d/render-node and @ml2d/render agree on ${cases.length} exact calls and ${simdSuites.length} SIMD suites`);

@@ -21,6 +21,11 @@ pub use compiled_style::CompiledStyle;
 mod delivery;
 #[cfg(test)]
 use delivery::is_simple_lossless_webp;
+#[cfg(feature = "cpu")]
+mod bands;
+#[doc(hidden)]
+#[cfg(feature = "cpu")]
+pub use bands::{RowFormat, Still};
 mod draw_view;
 mod edits;
 mod export;
@@ -37,6 +42,7 @@ mod frame_cache;
 mod layer_draw;
 mod layer_traits;
 use layer_draw::LayerPass;
+mod batch;
 pub(crate) mod geojson;
 #[cfg(feature = "gpu-prototype")]
 mod gpu;
@@ -301,6 +307,7 @@ struct ProjectionTransition {
 /// retention) and optional sibling camera cache (for interleaved projected renders).
 #[derive(Default)]
 struct ProjectionState {
+    batch_crs: std::cell::OnceCell<Option<String>>,
     active: Option<ActiveProjection>,
     /// The PROJJSON CRSs drawn last, the newest at the end, and whether each was returned to after
     /// another. Only those and the current one keep their geometry on the tiles.
@@ -370,6 +377,15 @@ impl ProjectionState {
             Some(ActiveProjection::Projected(_, warp)) => Some(warp.crs_key),
             _ => None,
         };
+        if self.batch_crs.get().is_some()
+            && !matches!(
+                (&self.active, &next),
+                (Some(ActiveProjection::Projected(a, _)), Some(ActiveProjection::Projected(b, _)))
+                    if a.projjson == b.projjson
+            )
+        {
+            self.batch_crs.take();
+        }
         let previous = std::mem::replace(&mut self.active, next);
         let mut drop_globe = None;
         // A globe CRS includes the camera center and radius. During fractional
@@ -623,6 +639,7 @@ pub struct Renderer {
     defer_hits: bool,
     #[cfg(feature = "gpu-prototype")]
     gpu: gpu::Meshes,
+    batch_state: batch::BatchState,
     /// How far the camera tilts, in degrees.
     pitch: f64,
     /// How far the screen turns after the camera is tilted, in degrees.
@@ -847,6 +864,7 @@ impl Renderer {
             feature_index: None,
             #[cfg(feature = "gpu-prototype")]
             gpu: Default::default(),
+            batch_state: Default::default(),
             pitch: 0.,
             roll: 0.,
             #[cfg(feature = "gpu-prototype")]
@@ -914,6 +932,7 @@ impl Renderer {
 
     /// Replace the style from a precompiled handle, reusing compatible cached resources.
     pub fn set_compiled_style(&mut self, compiled: &CompiledStyle) {
+        self.forget_draw_zooms();
         self.settle_hits();
         let sprites_changed = self.style.sprites != compiled.style.sprites;
         let glyphs_changed = self.style.glyphs != compiled.style.glyphs;
@@ -950,8 +969,7 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_state.retain_sources(|id| retained_sources.contains(id));
-        #[cfg(feature = "gpu-prototype")]
-        self.retain_gpu_batches(|id| retained_sources.contains(id));
+        self.retain_batch_resources(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
                 Some(src) => {
@@ -1082,6 +1100,7 @@ impl Renderer {
         if valid && pitch != self.pitch {
             self.pitch = pitch;
             self.refresh_style_projection();
+            self.recheck_draw_zooms();
         }
         valid
     }
@@ -1093,6 +1112,7 @@ impl Renderer {
         if roll.is_finite() && roll != self.roll {
             self.roll = roll;
             self.refresh_style_projection();
+            self.recheck_draw_zooms();
         }
         roll.is_finite()
     }
@@ -1329,6 +1349,7 @@ impl Renderer {
         self.sync_pixel_ratio(view.pixel_ratio);
         self.clock += 1;
         self.apply_style_projection(view);
+        self.recheck_draw_zooms();
         if let Some(pan) = pan {
             self.restore_pan(pan, view);
         }
@@ -1430,6 +1451,7 @@ impl Renderer {
         #[cfg(feature = "gpu-prototype")]
         self.gpu.invalidate_extrusion_styles();
         self.global_state = state;
+        self.forget_draw_zooms();
         if update_projection {
             self.refresh_style_projection();
         }
@@ -1478,6 +1500,9 @@ impl Renderer {
     pub fn set_keep_buckets(&mut self, keep: bool) {
         self.invalidate_frame();
         self.keep_buckets = keep;
+        if keep {
+            self.forget_draw_zooms();
+        }
         *self.last_placement.get_mut() = None;
         #[cfg(feature = "cpu-extrusion")]
         {
@@ -1546,6 +1571,7 @@ impl Renderer {
         if view.tiled != tiled {
             self.glyphs.invalidate_plan();
         }
+        self.recheck_draw_zooms();
         Ok(())
     }
 
@@ -1950,7 +1976,7 @@ impl Renderer {
                 Ok(())
             })?;
         }
-        Ok(target.px.into_flattened())
+        Ok(target.px.data.into_flattened())
     }
 
     /// `render`, keeping the cached tiles needed by tickets `oldest` and later (see `set_ticket`);
@@ -1962,6 +1988,7 @@ impl Renderer {
     /// Like [Self::render_retaining], with shareable output for bindings.
     #[doc(hidden)]
     pub fn render_output(&mut self, oldest: u64) -> Result<FrameOutput, Error> {
+        self.validate_batches()?;
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
@@ -2055,6 +2082,7 @@ impl Renderer {
         if interrupt.is_some_and(|stop| stop()) {
             return Ok(None);
         }
+        self.validate_batches()?;
         let pending = self.frame_needs();
         let glyph_only = pending.glyph_only;
         self.preview = !pending.is_empty();
@@ -2190,7 +2218,7 @@ impl Renderer {
             clear,
             None,
         );
-        base.pixels = surface.px;
+        base.pixels = surface.px.data;
     }
 
     fn index_scroll_base<'a>(
@@ -2331,7 +2359,7 @@ impl Renderer {
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> =
             self.style.layers.iter().map(|l| self.draws_layer(l) && !l.is_hidden(&visible_ctx)).collect();
-        #[cfg(feature = "gpu-prototype")]
+        #[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
         if self.gpu.ground_pitch.is_some() {
             for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
                 *show &= *layer.layer_type() != LayerType::FillExtrusion
@@ -2352,6 +2380,9 @@ impl Renderer {
             FramePlan::Repaint(rf) => {
                 #[cfg(test)]
                 self.probe.path.set(frame_bench::FramePath::Repaint);
+                if let Some((fades, time)) = animation {
+                    fades.reuse_settled_placement(time, self.transform.zoom);
+                }
                 return Some(self.render_dirty_regions(rf, &visible, raster_animation, index));
             }
             FramePlan::Draw { start, keep_frame, seed_pan } => (start, keep_frame, seed_pan),
@@ -2499,6 +2530,9 @@ impl Renderer {
             warped_pending: false,
             // Heatmaps have no depth test. Reapply them over opaque-pass pixels.
             heatmaps: Vec::new(),
+            #[cfg(feature = "cpu-extrusion")]
+            held_buildings: None,
+            held_heatmaps: None,
             last_bucket_use: self.last_bucket_use(&visible),
             index: index.as_deref_mut(),
             padding: &mut layer_max_pad,
@@ -2553,7 +2587,7 @@ impl Renderer {
                     self.kept.prepare(PreparedBase {
                         ticket: self.clock,
                         next_layer: i,
-                        pixels: target.px,
+                        pixels: target.px.data,
                         _reservation: reservation,
                     });
                     return Some(FrameOutput::Owned(Vec::new()));
@@ -2563,7 +2597,7 @@ impl Renderer {
             // Once past the highest opaque layer (including its own translucent outline pass),
             // nothing can read `target.occ` again; release it before later layers allocate.
             if i > top_opaque && !target.occ.is_empty() {
-                target.occ = Vec::new();
+                target.occ = Default::default();
                 target.cull = false;
             }
             if boundary_aa_before == Some(i)
@@ -2585,7 +2619,7 @@ impl Renderer {
                 && i == base.stop
                 && base.pixels.is_empty()
             {
-                base.pixels.clone_from(&target.px);
+                base.pixels.clone_from(&target.px.data);
             }
             // Preserve layer order, including any overlays above symbols.
             // A later opaque pass would require restoring the depth buffer too.
@@ -2595,7 +2629,7 @@ impl Renderer {
             {
                 *slot = Some(frame_cache::FadeBackground {
                     stop: i,
-                    pixels: out.as_ref().unwrap_or(&target).px.clone(),
+                    pixels: out.as_ref().unwrap_or(&target).px.data.clone(),
                     queries: full.index.as_deref_mut().map(FeatureIndex::snapshot_prefix).unwrap_or_default(),
                 });
             }
@@ -2657,7 +2691,7 @@ impl Renderer {
                 LayerPass::Full { draw: &mut full, raster: raster.as_ref() },
             );
         }
-        target.occ = Vec::new();
+        target.occ = Default::default();
         target.cull = false;
         draw_fog(self.style.layers.len(), &mut target, &mut out, &mut full);
         self.finish_frame_surfaces(
@@ -2688,7 +2722,7 @@ impl Renderer {
         let w = output.w;
         let rgba = if retain_after {
             debug_assert_eq!(margin, 0);
-            let pixels = Rc::new(output.px);
+            let pixels = Rc::new(output.px.data);
             self.kept.settle(RetainedFrame::settled(
                 Rc::clone(&pixels),
                 (w, h),
@@ -2699,7 +2733,7 @@ impl Renderer {
             ));
             FrameOutput::Retained(pixels, None)
         } else {
-            FrameOutput::Owned(crop(output.px.into_flattened(), w, margin))
+            FrameOutput::Owned(crop(output.px.data.into_flattened(), w, margin))
         };
         self.keep_hit_inputs(hit_inputs);
         self.kept.save_backgrounds(pan, fade_background);

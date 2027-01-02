@@ -119,6 +119,12 @@ One batch of fills and lines drew on the WebGPU path in a projected CRS, with ed
 
 The [second prototype](../measurements/untiled-batches.md#replay-the-projected-batch-experiment) shares the fill and line preparation code and splits meshes into ordered chunks. It extends the private frame with a camera-relative anchor. A hit grid follows edits and the renderer rejects a stale base revision. The browser test compares edits against a fresh snapshot with tiled layers above and below.
 
+### CPU drawing from the same rows
+
+The Rust renderer and standard Wasm accept projected batches of solid fills and lines. The CPU subtracts the view center in double precision and draws directly in the output target, interleaved with tiled layers. Both backends keep the rows shown by each frame for picking when requested. The first query builds the grid. An edit invalidates the CPU frame, so a sparse change can still cost a full redraw.
+
+The batch and projected view must have the same PROJJSON definition after parsing and sorting object keys. A host that needs another CRS must choose an explicit conversion. See [the replay and limits](../measurements/untiled-batches.md#cpu-replay).
+
 Open questions for wider use follow.
 
 1. Measure the remaining cost of visiting every chunk for sparse edits.
@@ -126,6 +132,17 @@ Open questions for wider use follow.
 3. Measure scattered edits that force many chunks to grow or move the origin.
 4. Measure a drag in a browser from input to presentation. The results so far cover only the preparation of a frame.
 5. Draw points, then labels, whose layout and placement depend most on tiles.
+
+### What a raster window needs
+
+A [CPU prototype](../measurements/raster-windows.md) drew windows of a raster straight into a projected view whose CRS they share. They matched the same raster in one piece. An `image` source cannot stand in for them over wide areas, since it knows only four corners in longitude and latitude. Inside a raster 40 km wide that leaves it up to 45 m off by calculation. The contract for a window follows from the results.
+
+- **Bounds in the CRS of the output.** The renderer then needs no projection per pixel.
+- **The same number for a shared border.** Derive both sides from one grid origin and index. Each pixel then belongs to exactly one window, also when the layer is translucent.
+- **Padding from the neighbors, stated separately from the bounds.** One texel is enough up to 1:1. A view that shrinks the window by up to half needs two, and by up to a quarter needs four. A host that picks the nearest overview of a GeoTIFF rarely needs more than two.
+- **Transparent texels for missing data.** Filtering then leaves no dark edge.
+
+Before proposing an API, draw windows on WebGPU and in tilted views, pass elevation through the same contract, and mix overview levels while a view loads.
 
 Columnar input and drawing between MVT layers in a full style remain to be tested. Compare the GeoJSON path separately with its own tiled reference.
 

@@ -19,7 +19,7 @@ It runs on iOS 15+ and macOS 12+, arm64 only (iOS devices, iOS simulators on App
 
 ## Usage
 
-The API is that of the JavaScript packages ([`@ml2drender/wasm` and `@ml2drender/node`](https://github.com/Kanahiro/ml2drender#javascript-api)) and the [Python package](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), with Swift names.
+The API is that of the JavaScript packages ([`@ml2d/render` and `@ml2d/render-node`](https://github.com/Kanahiro/ml2drender#javascript-api)) and the [Python package](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), with Swift names.
 
 Swift, Python and Node use the ICU4X dictionary to wrap Thai, Lao, Khmer and Burmese labels. WebAssembly uses the host’s `Intl.Segmenter` when available. Different dictionaries can change line breaks, label collisions and the resulting pixels.
 

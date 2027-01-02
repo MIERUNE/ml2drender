@@ -1,7 +1,7 @@
 #![no_main]
 //! Feeds arbitrary JSON to the style compiler. Replacing a style must match a new renderer.
 
-use ml2drender::{CompiledStyle, Renderer, View};
+use ml2d_render::{CompiledStyle, Renderer, View};
 
 const SIZE: u32 = 32;
 

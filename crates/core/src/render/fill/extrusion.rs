@@ -270,6 +270,8 @@ impl ExtrusionMesh {
 pub(crate) struct TileMesh {
     pub(crate) tile: RenderTile,
     pub(crate) tilt: TileCamera,
+    /// Whether the vertices are output pixels, which last for one frame, and not units of the tile.
+    pub(crate) pixels: bool,
     pub(crate) mesh: Rc<ExtrusionMesh>,
     /// What changed in the rows, the effects and the patterns.
     pub(crate) patches: [Option<SurfacePatch>; 3],
@@ -314,8 +316,10 @@ impl PatternImages for Shared<'_> {
 
 /// The software renderer reads the images themselves. The place of one is its position here.
 #[derive(Default)]
+#[cfg(feature = "cpu")]
 pub(crate) struct ImageList(pub(crate) std::cell::RefCell<Vec<Rc<StyleImage>>>);
 
+#[cfg(feature = "cpu")]
 impl PatternImages for ImageList {
     fn image(&self, image: &Rc<StyleImage>) -> Image {
         let mut list = self.0.borrow_mut();
@@ -437,11 +441,15 @@ pub(crate) fn gpu_extrusions(
     }
     let queries = index.is_some();
     let settled = !ctx.has_paint_transition(layer.index);
+    let bends = !camera.tiled && t.warp().is_some_and(|warp| warp.shows_plain_tiles());
     // A pan can reuse every tile's styles without evaluating any paint.
     let buildings = std::cell::LazyCell::new(|| BuildingPaint::new(layer, ctx));
     for tf in tiles {
         let bucket = fill_bucket_for_tile(layer, ctx, tf, None);
-        let mut old = previous(&tf.tile).filter(|mesh| !camera.screen_space() && mesh.query.is_some() == queries);
+        let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
+        let bend = (bends && translate == [0.; 2]).then(|| ctx.bend(&tf.tile, false)).flatten();
+        let pixels = camera.screen_space() && bend.is_none();
+        let mut old = previous(&tf.tile).filter(|mesh| !pixels && mesh.query.is_some() == queries);
         let dirty = old.as_ref().filter(|mesh| mesh.places.get() == places).and_then(|mesh| {
             // State-dependent expressions can be reused across a pan, but
             // a new bucket revision requires checking their dependencies.
@@ -482,8 +490,7 @@ pub(crate) fn gpu_extrusions(
             styles,
         };
         let inputs = Inputs { shadows, contacts, tile };
-        let translate = ctx.translate(layer, "fill-extrusion", &tf.tile);
-        let tilt = camera.tilt(&tf.tile, translate);
+        let tilt = bend.map_or_else(|| camera.tilt(&tf.tile, translate), |quad| camera.bent(&tf.tile, &quad));
         let mut patches = [None, None, None];
         let same_inputs = old.as_ref().is_some_and(|m| m.inputs == inputs);
         let dirty = match (same_inputs, previous_ground) {
@@ -503,7 +510,14 @@ pub(crate) fn gpu_extrusions(
                     let [x, y] = to_world(p);
                     [x + translate[0], y + translate[1]]
                 };
-                build_mesh(inputs, (light, wall_style), (&bucket, rounded.as_ref()), camera, world, &mut shaper)
+                build_mesh(
+                    inputs,
+                    (light, wall_style),
+                    (&bucket, rounded.as_ref()),
+                    (camera, pixels),
+                    world,
+                    &mut shaper,
+                )
             };
             let wire_id = layer.source_layer().is_some();
             let record =
@@ -530,10 +544,10 @@ pub(crate) fn gpu_extrusions(
         };
         mesh.places.set(places);
         if let (Some(idx), Some(query)) = (&mut index, &mesh.query) {
-            idx.buildings(&mesh.rows, query, (!camera.screen_space()).then_some(tilt));
+            idx.buildings(&mesh.rows, query, (!pixels).then_some(tilt));
         }
         let pattern = patterned.then(|| PatternView::new(ctx, &tf.tile));
-        scenes.push(TileMesh { tile: tf.tile, tilt, mesh, patches, pattern });
+        scenes.push(TileMesh { tile: tf.tile, tilt, pixels, mesh, patches, pattern });
     }
     Ok((scenes, [ground.intensity, ground.radius], wall_style))
 }
@@ -688,7 +702,7 @@ fn build_mesh(
     inputs: Inputs,
     (light, wall_style): (&ExtrusionLight, [f64; 3]),
     (bucket, rounded): (&Rc<FillBucket>, Option<&Rc<FillBucket>>),
-    camera: &Camera,
+    (camera, pixels): (&Camera, bool),
     to_world: impl Fn([f64; 2]) -> [f64; 2],
     shaper: &mut super::gpu::Shaper,
 ) -> ExtrusionMesh {
@@ -732,7 +746,7 @@ fn build_mesh(
                             effects.cast(tri, opacity);
                         }
                         let lifted = tri.map(|[x, y, h]| [x, y, anchor + h]);
-                        if camera.screen_space() {
+                        if pixels {
                             let mut write = |pos, cos| rows.push(screen_vertex(pos, light.roof(roof, cos), alpha));
                             let world = |v: Vertex| {
                                 let [x, y] = to_world([v[0], v[1]]);
@@ -787,10 +801,7 @@ fn build_mesh(
             );
             // A flat, uncut roof shares one color and height across the
             // entire triangulation, including the rounded corners.
-            if shape == RoofShape::Flat
-                && !camera.screen_space()
-                && points.as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v))
-            {
+            if shape == RoofShape::Flat && !pixels && points.as_flattened().iter().all(|v| (0.0..=EXTENT).contains(v)) {
                 let (lo, hi) = pack_planar_normal([0., 0., 1.]);
                 let z = ((anchor + height) as f32).to_bits();
                 let shadow = shadows && height > 0.;
@@ -856,7 +867,7 @@ fn build_mesh(
                         if camera.tiled {
                             return;
                         }
-                        if camera.screen_space() {
+                        if pixels {
                             let [ao, radius, gradient] = wall_style;
                             let normal = [dy / len, -dx / len, 0.];
                             let vertex = |[x, y, h]: Vertex| {
@@ -867,7 +878,7 @@ fn build_mesh(
                                 camera.clip_triangle(tri.map(vertex), |pos, above| {
                                     let shade = if radius > 0. { ao * (1. - above / radius).max(0.) } else { 0. };
                                     let grad = if gradient > 0. && height > foot {
-                                        0.72 + 0.28 * (above / (height - foot)).clamp(0., 1.)
+                                        light.gradient(above, foot, height)
                                     } else {
                                         1.
                                     };
@@ -885,11 +896,8 @@ fn build_mesh(
                         let cz = ((anchor + c[2]) as f32).to_bits();
                         rows.push([ax, ay, az, wall_rgba]);
                         rows.push([dx, dy, dz, wall_h]);
-                        let (Some([at, size, ratio]), Some(reach)) = (image, &reach) else {
-                            rows.push([WALL_TAG, cz, wall_rgba, 0]);
-                            return;
-                        };
                         rows.push([WALL_TAG, cz, wall_rgba, (foot as f32).to_bits()]);
+                        let (Some([at, size, ratio]), Some(reach)) = (image, &reach) else { return };
                         let [from, to] = [a, d].map(|v| u32::from(reach.at([v[0], v[1]])));
                         patterns.push([at, size | reach.first << 24, ratio, from | to << 16]);
                     });

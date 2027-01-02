@@ -136,6 +136,7 @@ fn single_token_key(s: &str) -> Option<&str> {
 pub(super) enum TextTemplate {
     Plain(Arc<str>),
     SingleToken(Arc<str>),
+    DirectGet(Arc<str>),
     PlainTokens(Arc<str>),
     Formatted(Arc<Formatted>),
 }
@@ -226,6 +227,11 @@ impl LabelStyle {
         } else if text_prop.is_feature_constant() {
             let v = text_prop.evaluate(&eval_ctx);
             Some(value_to_template(&v, text_tokens, &empty_str))
+        } else if let Some(key) = &layer.text_field_get
+            && !text_tokens
+            && text_prop.dependencies() == crate::expression::analysis::Dependencies::FEATURE_PROPERTIES
+        {
+            Some(TextTemplate::DirectGet(Arc::clone(key)))
         } else {
             None
         };
@@ -365,6 +371,30 @@ pub(super) fn feature_text(style: &LabelStyle, f: &BucketFeature, row: &[Value])
             };
             TextContent::Plain(transform_plain(raw, transform_str))
         }
+        Some(TextTemplate::DirectGet(key)) => {
+            let raw = match f.feature.properties.get(key) {
+                None | Some(PropertyRef::Null) => Arc::clone(&style.empty_str),
+                Some(PropertyRef::String(PropertyString::Shared(s))) => Arc::clone(s),
+                Some(PropertyRef::String(PropertyString::Borrowed(s))) => Arc::from(s),
+                Some(PropertyRef::Other(Value::Formatted(t))) => {
+                    return Some(FeatureText {
+                        content: TextContent::Formatted(transform_formatted(Arc::clone(t), f, false, transform_str)),
+                        font_stack,
+                    });
+                }
+                Some(other) => {
+                    return Some(FeatureText {
+                        content: TextContent::Plain(transform_plain_owned(
+                            other.to_js_string(),
+                            transform_str,
+                            &style.empty_str,
+                        )),
+                        font_stack,
+                    });
+                }
+            };
+            TextContent::Plain(transform_plain(raw, transform_str))
+        }
         Some(TextTemplate::PlainTokens(tpl)) => TextContent::Plain(transform_plain_owned(
             resolve_tokens(&f.feature.properties, tpl),
             transform_str,
@@ -480,9 +510,6 @@ pub(super) fn prepare_labels(
     if features.is_empty() {
         return Vec::new();
     }
-    let names = ctx.images.names();
-    let lookup = |name: &str| names.contains(name);
-    let env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
     use crate::expression::style::Layout;
     let dynamic = || {
         [
@@ -493,10 +520,13 @@ pub(super) fn prepare_labels(
         .into_iter()
         .flatten()
     };
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
+    let env;
     let mut text_scan = if style.has_text && dynamic().next().is_some() {
+        env = ctx.eval_environment(tf.tile.overscaled_z as f64).with_image_lookup(&lookup);
         let plan = layer.text_field_plan.get_or_init(|| std::sync::Arc::new(layer.property_plan(dynamic())));
-        let scan = plan.scan(&env);
-        Some(scan)
+        Some(plan.scan(&env))
     } else {
         None
     };

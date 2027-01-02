@@ -208,12 +208,12 @@ impl Shapes for BatchLine<'_> {
     }
 
     fn mesh_size(&self) -> [usize; 2] {
-        let points: usize = self.chunk.rows().flat_map(|row| &row.paths).map(Vec::len).sum();
+        let points: usize = self.chunk.rows().flat_map(|row| row.paths()).map(<[_]>::len).sum();
         [points * 4, points * 12]
     }
 
     fn feature(&self, slot: usize) -> &BucketFeature {
-        &self.chunk.row(slot).feature
+        self.chunk.row(slot).feature()
     }
 
     fn log(&self) -> &ChangeLog<usize> {
@@ -223,16 +223,9 @@ impl Shapes for BatchLine<'_> {
     fn add(&self, slot: usize, base: u32, mesh: &mut Mesh, (builder, points): &mut (Builder, Vec<P>)) {
         assert!((slot as u32) < ROUND, "too many lines in a batch");
         let Some(row) = self.chunk.build(slot) else { return };
-        let own = self.joints.is_none().then(|| Joints::new(self.layer, self.ctx, Some(&row.feature), &self.tile));
+        let own = self.joints.is_none().then(|| Joints::new(self.layer, self.ctx, Some(row.feature()), &self.tile));
         let joints = own.as_ref().or(self.joints).expect("shared or its own");
-        *builder = Builder::default();
-        for path in &row.paths {
-            // Normals do not depend on where the vertices count from. So much overscaling leaves out the
-            // vertices that keep patterns straight at sharp corners, whose distance is in tile units.
-            points.clear();
-            points.extend(path.iter().map(|p| [p[0], -p[1]]));
-            joints.add_line(builder, points, row.feature.ty == GeomType::Polygon, f64::INFINITY);
-        }
+        joints.batch(row, builder, points, [0.; 2]);
         let line = builder.as_slice();
         mesh.vertices.extend(line.vertices.iter().flat_map(|v| {
             let ([x, y], [_, _, sides, slot]) = (self.chunk.vertex([v.pos[0], -v.pos[1]]), packed_vertex(v, slot));
@@ -242,7 +235,7 @@ impl Shapes for BatchLine<'_> {
     }
 }
 
-/// Like `prepare`, for each chunk of a batch. Also tell whether any line has an offset.
+/// Like `prepare`, for each chunk of a batch.
 pub(crate) fn prepare_batch<'h>(
     layer: &Layer,
     ctx: &Ctx,
@@ -250,24 +243,11 @@ pub(crate) fn prepare_batch<'h>(
     place: (&crate::gpu::batch::Placement, [usize; 4]),
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
-) -> Result<(Vec<TileShapes>, bool), Error> {
-    let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} of untiled features")));
-    let LineTextures { pattern, gradient, dashed, .. } = LineTextures::new(layer);
-    if pattern || gradient || dashed {
-        return unsupported("patterns, gradients and dashes");
-    }
-    if layer.layout_properties().is_set(Layout::LineSortKey) {
-        return unsupported("sort keys");
-    }
-    if ctx.translate(layer, "line", &dummy_tile()) != [0.; 2] {
-        return unsupported("line-translate");
-    }
+) -> Result<Vec<TileShapes>, Error> {
     let tile = RenderTile { overscaled_z: ctx.transform.zoom.floor().max(0.) as u8, ..dummy_tile() };
     let joints = Joints::shared(layer, ctx, &tile);
     let lines = mesh.chunks().map(|chunk| BatchLine { chunk, layer, ctx, tile, joints: joints.as_ref() });
-    let shapes = batch_shapes(layer, ctx, lines, place, shared, held)?;
-    let offset = layer.paint(Paint::LineOffset).input_independent_value().is_none_or(|v| num(&v) != 0.);
-    Ok((shapes, offset))
+    batch_shapes(layer, ctx, lines, place, shared, held)
 }
 
 /// Dashes need to know how far along the line a vertex is. Solid lines do without.

@@ -1,5 +1,5 @@
 // Data and layers shared by the React and Svelte pages.
-import type { MapOverlay, StyleSpecification } from '@ml2drender/wasm';
+import type { MapOverlay, StyleSpecification } from '@ml2d/render';
 
 export type Category = 'cafe' | 'library' | 'park';
 export interface Place { id: string; name: string; category: Category; at: [number, number] }

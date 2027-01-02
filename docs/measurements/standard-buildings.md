@@ -40,7 +40,7 @@ Build both modules from one checkout, then compare them. The script downloads th
 
 ```sh
 wasm=target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm
-cargo rustc --locked -p ml2drender-wasm --no-default-features --features extra-encoders --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations
+cargo rustc --locked -p ml2d-wasm --no-default-features --features cpu,extra-encoders --target wasm32-unknown-unknown --profile wasm -- -C link-arg=--compress-relocations
 cp "$wasm" target/without-buildings.wasm
 pnpm build:wasm
 node docs/measurements/standard-buildings.mjs target/without-buildings.wasm "$wasm" 7

@@ -145,8 +145,8 @@ impl GeoJsonConfig {
         check: &(dyn Fn(&str) -> bool + Sync),
     ) -> Option<(geojson::GeoJsonIndex, bool)> {
         let mut keep = self.filter(check);
-        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut |f| {
-            self.filter.is_none() || keep(&f["id"], &f["properties"])
+        geojson::GeoJsonIndex::read(bytes, self.options.clone(), &mut |id, properties| {
+            self.filter.is_none() || keep(id, properties)
         })
     }
 
@@ -355,6 +355,13 @@ impl CompiledSource {
 /// A neighbor can be two tiles of the next zoom.
 pub(crate) type DemTileKey = (TileId, [[Option<TileId>; 2]; 8], bool, bool);
 
+/// What decides which layers draw a tile, and which features pass their filters.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct DrawZoom {
+    pub(crate) view: f64,
+    pub(crate) overscaled: u8,
+}
+
 /// Decoded tile cache shared by tiled sources (`Vector`, `Raster`, `RasterDem`).
 #[derive(Default)]
 pub(crate) struct TileCache {
@@ -366,10 +373,14 @@ pub(crate) struct TileCache {
     pub(crate) stale_tiles: hash::HashSet<TileId>,
     /// The draws that needed each data tile, including tiles still to arrive.
     pub(crate) last_used: std::cell::RefCell<HashMap<TileId, Uses>>,
+    /// The zoom that all draws of a tile have in common, from the first request on. Once it arrives, only the
+    /// features drawn at this zoom are kept (see `Renderer::drop_undrawn`). `None` keeps all of them.
+    pub(crate) only_zoom: std::cell::RefCell<HashMap<TileId, Option<DrawZoom>>>,
 }
 
 impl TileCache {
     fn clear(&mut self) {
+        self.only_zoom.get_mut().clear();
         self.tiles.clear();
         self.other_density.clear();
         self.stale_tiles.clear();
@@ -387,6 +398,7 @@ impl TileCache {
             self.tiles.retain(|id, _| !evicted.contains(id));
             self.other_density.retain(|id, _| !evicted.contains(id));
             self.stale_tiles.retain(|id| !evicted.contains(id));
+            self.only_zoom.get_mut().retain(|id, _| !evicted.contains(id));
         }
         evicted
     }
@@ -423,6 +435,7 @@ impl VectorCache {
 /// combinations are unrepresentable and non-vector sources do not carry unused hash maps or DEM
 /// parameters.
 pub(crate) enum SourceStorage {
+    Batch(Box<crate::batch::Batch>),
     Vector {
         tiled: TileCache,
         vector: VectorCache,
@@ -492,6 +505,24 @@ impl Source {
         }
     }
 
+    fn geojson_storage() -> SourceStorage {
+        SourceStorage::GeoJson {
+            last_used: Default::default(),
+            vector: VectorCache::default(),
+            geojson_tile_rows: Default::default(),
+        }
+    }
+
+    pub(crate) fn batch(&self) -> Option<&crate::batch::Batch> {
+        if let SourceStorage::Batch(batch) = &self.storage { Some(batch) } else { None }
+    }
+
+    pub(crate) fn remove_batch(&mut self) {
+        if self.batch().is_some() {
+            self.storage = Self::geojson_storage();
+        }
+    }
+
     pub(crate) fn from_compiled(def: CompiledSource) -> Self {
         let origin = match &def.data {
             Data::Pending(url, config) => Some((url.clone(), config.clone())),
@@ -505,11 +536,7 @@ impl Source {
                 all_layers: false,
                 requirements: def.requirements,
             },
-            SourceKind::GeoJson => SourceStorage::GeoJson {
-                last_used: Default::default(),
-                vector: VectorCache::default(),
-                geojson_tile_rows: Default::default(),
-            },
+            SourceKind::GeoJson => Self::geojson_storage(),
             SourceKind::Raster => SourceStorage::Raster { tiled: TileCache::default() },
             SourceKind::RasterDem => SourceStorage::RasterDem {
                 tiled: TileCache::default(),
@@ -537,6 +564,7 @@ impl Source {
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
             SourceStorage::GeoJson { .. } | SourceStorage::None => None,
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -547,6 +575,7 @@ impl Source {
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
             SourceStorage::GeoJson { .. } | SourceStorage::None => None,
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -573,6 +602,7 @@ impl Source {
         match &self.storage {
             SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
             SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -581,6 +611,7 @@ impl Source {
         match &mut self.storage {
             SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
             SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -650,6 +681,7 @@ impl Source {
             | SourceStorage::RasterDem { tiled, .. } => Some(&tiled.last_used),
             SourceStorage::GeoJson { last_used, .. } => Some(last_used),
             SourceStorage::None => None,
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -774,6 +806,11 @@ impl Source {
         if !same_kind {
             return Self::from_compiled(def);
         }
+        // A compatible style keeps the committed rows and replaces the base
+        // definition used when the host detaches the batch.
+        if matches!(old.storage, SourceStorage::Batch(_)) {
+            return Self { storage: old.storage, ..Self::from_compiled(def) };
+        }
         let can_reuse_tiles = def.kind != SourceKind::Vector
             || old.all_layers()
             || old.requirements().is_some_and(|req| requirements_cover(req, &def.requirements));
@@ -862,6 +899,7 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::None => {}
+            SourceStorage::Batch(_) => {}
         }
     }
 
@@ -878,6 +916,7 @@ impl Source {
             }
             SourceStorage::RasterDem { dem_tiles, .. } => dem_tiles.get_mut().clear(),
             SourceStorage::Raster { .. } | SourceStorage::None => {}
+            SourceStorage::Batch(_) => {}
         }
     }
 
@@ -918,6 +957,7 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::Raster { .. } | SourceStorage::None => {}
+            SourceStorage::Batch(_) => {}
         }
     }
 
@@ -975,6 +1015,7 @@ impl Source {
                     None
                 };
                 tiled.other_density.clear();
+                tiled.only_zoom.get_mut().retain(|id, _| Some(*id) == parent);
                 tiled.tiles.retain(|id, _| Some(*id) == parent);
                 tiled.stale_tiles.retain(|id| Some(*id) == parent);
                 tiled.last_used.get_mut().retain(|id, _| Some(*id) == parent);
@@ -992,6 +1033,7 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::None => {}
+            SourceStorage::Batch(_) => {}
         }
     }
 
@@ -1058,6 +1100,7 @@ impl Source {
                 }
             }
             SourceStorage::None => {}
+            SourceStorage::Batch(_) => {}
         }
     }
 }
@@ -1172,6 +1215,7 @@ impl Source {
                 tiles + slopes
             }
             SourceStorage::None => 0,
+            SourceStorage::Batch(_) => 0,
         }
     }
 
@@ -1205,6 +1249,7 @@ impl Source {
                 }
             }
             SourceStorage::None => {}
+            SourceStorage::Batch(_) => {}
         }
     }
 

@@ -232,13 +232,14 @@ fn bend(g: &[f32], p: [f64; 2]) -> [[f32; 2]; 2] {
 }
 
 /// How far in pixels the shader is from the projection: a point of a tile, and the edge of a stroke 10 pixels from it.
-/// The second is only for lines that the shader places. `None` if all vertices are output pixels. `up` takes parents of the tiles, as above the last zoom of
-/// a source.
+/// The second is only for lines that the shader places. The third is for a point of a building, and the fourth how far
+/// a part of a box is outside its bounds. `None` if all vertices are output pixels. `up` takes parents of the tiles,
+/// as above the last zoom of a source.
 fn distance(
     (which, from, unit, bearing, _): (usize, [f64; 2], f64, f64, u32),
     up: u8,
     at: &[[f64; 2]],
-) -> Option<[f64; 2]> {
+) -> Option<[f64; 4]> {
     let (projjson, middle, scale) = outlines::crs(which);
     let half = 128. * unit * scale;
     let [x, y] = [0, 1].map(|i| middle[i] + from[i] * half);
@@ -260,12 +261,40 @@ fn distance(
             RenderTile { overscaled_z: z as u8, wrap, canonical: id.parent_at((z as u8).saturating_sub(up)) }
         })
         .collect();
+    let camera = super::camera::Camera::new(&transform, 0., None, false);
+    let focal = camera.drape().parameters[2];
     let mut worst = None;
     for tile in &tiles {
         let Some(bend_of) = ctx.bend(tile, false) else { continue };
         let strokes = ctx.bend(tile, true).is_some();
         let numbers = bend_of.numbers();
         let exact = |p: [f64; 2]| transform.world_to_screen(ctx.tile_to_world(tile)(p));
+        let tilt = camera.bent(tile, &bend_of);
+        // Where a point of a building is in the picture, up to four fifths of the way to the camera.
+        let shown = |[x, y, w]: [f64; 3]| [x, y].map(|v| v * focal / w + 128.);
+        let raised = |[x, y]: [f64; 2], h: f64| {
+            let [u, v] = ctx.tile_to_world(tile)([x, y]);
+            camera.eye([u, v, h]).map(shown)
+        };
+        for pair in at.as_chunks::<2>().0 {
+            let [p, q] = pair.map(|p| p.map(|v| v * EXTENT));
+            let [low, high] = [pair[0][0], pair[1][1]].map(|v| v * 0.8 * focal / camera.meter());
+            let corner = |pick: fn(f64, f64) -> f64| [pick(p[0], q[0]), pick(p[1], q[1]), pick(low, high)];
+            let bounds = tilt.bounds([corner(f64::min), corner(f64::max)].map(|c| c.map(|v| v as f32)));
+            for (i, j) in (0..=4).flat_map(|i| (0..=4).map(move |j| (i, j))) {
+                let [a, b] = [i, j].map(|i| f64::from(i) / 4.);
+                let at = [p[0] + (q[0] - p[0]) * a, p[1] + (q[1] - p[1]) * b];
+                for h in [low, high] {
+                    let Some(to) = raised(at, h).filter(|to| to.iter().all(|v| (-64. ..320.).contains(v))) else {
+                        continue;
+                    };
+                    let [x, y] = shown(tilt.transform([at[0], at[1], h]));
+                    let out = (bounds[0] - to[0]).max(bounds[1] - to[1]).max(to[0] - bounds[2]).max(to[1] - bounds[3]);
+                    let [d, e, f, g] = worst.unwrap_or([0_f64; 4]);
+                    worst = Some([d, e, f.max((x - to[0]).hypot(y - to[1])), g.max(out)]);
+                }
+            }
+        }
         for p in at.iter().map(|p| p.map(|v| (v * 1.25 - 0.125) * EXTENT)) {
             let to = exact(p);
             // Far from the picture, nothing shows.
@@ -281,8 +310,9 @@ fn distance(
             let [a, b] = [ax + by, ay - bx];
             let turned = [a, b].map(|v| v / a.hypot(b));
             let apart = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
-            let [d, e] = worst.unwrap_or([0_f64; 2]);
-            worst = Some([d.max(apart(point, to)), if strokes { e.max(10. * apart(right, turned)) } else { e }]);
+            let [d, e, f, g] = worst.unwrap_or([0_f64; 4]);
+            let stroke = if strokes { 10. * apart(right, turned) } else { 0. };
+            worst = Some([d.max(apart(point, to)), e.max(stroke), f, g]);
         }
     }
     worst
@@ -295,9 +325,11 @@ proptest! {
     fn the_shader_puts_vertices_where_the_projection_does(
         view in outlines::views(), up in 0..6u8, at in prop::collection::vec([0.0..1.0f64, 0.0..1.0], 64),
     ) {
-        if let Some([point, stroke]) = distance(view, up, &at) {
-            // At most 0.002 in 4,500 views.
+        if let Some([point, stroke, raised, outside]) = distance(view, up, &at) {
+            // Rust accepts a tile within 0.005.
             prop_assert!(point < 0.01 && stroke < 0.01, "{point} {stroke}");
+            // The camera enlarges a distance at these heights up to five times.
+            prop_assert!(raised < 0.05 && outside < 0.05, "{raised} {outside}");
         }
     }
 }
@@ -347,4 +379,104 @@ fn hits_asked_later_equal_those_of_the_frame_in_every_projected_view() {
         }
     }
     assert!(found.iter().all(|n| *n > 0), "{found:?}");
+}
+
+fn buildings() -> Vec<J> {
+    (0..80).map(|i| regular(i * 5, place(i * 5), 0.002 + (i % 7) as f64 * 0.0004, 3 + i % 6)).collect()
+}
+
+fn building_layer(translate: f64) -> J {
+    json!({"id":"towers","type":"fill-extrusion","source":"s",
+        "layout":{"fill-extrusion-roof-shape":["match", ["get", "kind"], 0, "flat", 1, "gabled", "dome"]},
+        "paint":{"fill-extrusion-height":["+", 300, ["*", 200, ["get", "kind"]]],"fill-extrusion-color":"#a86",
+        "fill-extrusion-opacity":["case", ["boolean", ["feature-state", "on"], false], 0.5, 1],
+        "fill-extrusion-translate":[translate, 0]}})
+}
+
+/// The draws of buildings without the numbers of their meshes, and their vertices.
+fn surfaces(gpu: &Gpu) -> Vec<(J, Vec<u8>)> {
+    let draws = gpu.header["draws"].as_array().unwrap().iter().filter(|d| d["kind"] == "extrusion");
+    let mut all: Vec<_> = draws
+        .map(|draw| {
+            let (mut draw, mesh) = (draw.clone(), draw["mesh"].as_u64().unwrap());
+            draw.as_object_mut().unwrap().remove("mesh");
+            let used = draw["pieces"][0][1].as_u64().unwrap() as usize * 16;
+            (draw, gpu.meshes[&mesh].values().next().unwrap()[..used].to_vec())
+        })
+        .collect();
+    all.sort_by_key(|(draw, _)| draw.to_string());
+    all
+}
+
+/// Buildings that the shader places hide and are hit where those are that the CPU projects.
+#[test]
+fn buildings_in_units_of_their_tile_are_where_the_crs_has_them() {
+    for conformal in [true, false] {
+        let crs = crs(conformal);
+        // A move that no picture shows leaves the projection to the CPU.
+        let [mut held, mut placed] = [0., 1e-9].map(|d| {
+            let mut r = renderer(&buildings(), &[building_layer(d)], view());
+            r.enable_feature_queries();
+            r
+        });
+        let mut pictures = [(); 2].map(|()| Gpu::default());
+        for (d, unit, bearing) in [(0., 20., 0.), (400., 14., 0.), (-700., 25., 73.), (0., 30., 200.)] {
+            let [first, second] = &mut pictures;
+            let [a, b] = [(&mut held, first), (&mut placed, second)].map(|(r, gpu)| {
+                r.set_projected_view(&camera(&crs, [d, -d], unit, bearing)).unwrap();
+                gpu.apply(&r.gpu_frame().unwrap());
+                let index = r.take_feature_index().unwrap();
+                (surfaces(gpu), hits(r, index))
+            });
+            let bent = |drawn: &[(J, Vec<u8>)]| drawn.iter().filter(|(d, _)| d["bend"].is_array()).count();
+            assert_eq!([bent(&a.0), bent(&b.0)], [a.0.len(), 0], "{conformal} {d} {unit} {bearing}");
+            assert!(a.1.iter().filter(|hits| !hits.is_empty()).count() > 20, "something to hit");
+            let other = a.1.iter().zip(&b.1).filter(|(a, b)| a != b).count();
+            assert_eq!(other, 0, "{conformal} {d} {unit} {bearing}");
+        }
+    }
+}
+
+#[test]
+fn projected_buildings_stay_and_equal_those_of_a_new_renderer() {
+    for conformal in [true, false] {
+        let crs = crs(conformal);
+        let (mut features, mut random) = (buildings(), Random(77));
+        let mut r = renderer(&features, &[building_layer(0.)], view());
+        r.enable_feature_queries();
+        let mut gpu = Gpu::default();
+        let (mut at, mut states) = (camera(&crs, [0., 0.], 20., 0.), json!([]));
+        for step in 0..25 {
+            let moves = step > 0 && random.below(2) == 0;
+            if moves {
+                let turn = random.next() * 360.;
+                at = camera(&crs, [0, 1].map(|_| (random.next() - 0.5) * 100.), 19.5 + random.next(), turn);
+            } else if random.below(2) == 0 {
+                let i = random.below(features.len());
+                let id = features[i]["id"].as_u64().unwrap() as usize;
+                features[i] = regular(id, place(id), 0.001 + random.next() * 0.003, 3 + random.below(6));
+                r.update_geojson("s", &[features[i].clone()], &[]).unwrap();
+            } else {
+                states = json!([{"source":"s","id":random.below(80) * 5,"state":{"on":true}}]);
+                r.set_feature_states_json(Some(&states.to_string())).unwrap();
+            }
+            r.set_projected_view(&at).unwrap();
+            let frame = r.gpu_frame().unwrap();
+            gpu.apply(&frame);
+            let writes = gpu.header["writes"].as_array().unwrap();
+            assert!(!moves || writes.is_empty(), "step {step} sends {writes:?}");
+            let mut fresh = renderer(&features, &[building_layer(0.)], view());
+            fresh.enable_feature_queries();
+            fresh.set_feature_states_json(Some(&states.to_string())).unwrap();
+            fresh.set_projected_view(&at).unwrap();
+            let mut expected = Gpu::default();
+            expected.apply(&fresh.gpu_frame().unwrap());
+            assert!(surfaces(&gpu) == surfaces(&expected), "{conformal}, step {step}");
+            let [index, wanted] = [&mut r, &mut fresh].map(|r| {
+                let index = r.take_feature_index().unwrap();
+                hits(r, index)
+            });
+            assert!(index == wanted, "hits of {conformal}, step {step}");
+        }
+    }
 }

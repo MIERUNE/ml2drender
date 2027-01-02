@@ -31,6 +31,51 @@ pub extern "C" fn lossy() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn lossy_parity() {
+    // Whole RGBA would take 16 MiB, twice the linear memory limit.
+    let mut stream = webp::LossyRowEncoder::start(2048, 2048, true, 80).unwrap();
+    let band = vec![255; 2048 * 4 * 32];
+    for _ in 0..64 {
+        stream.push_rows(&band).unwrap();
+    }
+    assert!(stream.finish().is_ok());
+    let mut lossless = webp::RowEncoder::start(2048, 2048, true).unwrap();
+    for _ in 0..64 {
+        lossless.push_rows(&band).unwrap();
+    }
+    assert!(lossless.finish().is_ok());
+    drop(band);
+
+    // An expanded RGBA copy of the alpha plane alone would exceed 8 MiB.
+    let mut transparent = webp::LossyRowEncoder::start(1536, 1536, false, 80).unwrap();
+    let band = vec![127; 1536 * 4 * 32];
+    for _ in 0..48 {
+        transparent.push_rows(&band).unwrap();
+    }
+    let encoded = transparent.finish().unwrap();
+    assert_eq!(&encoded[30..34], b"ALPH");
+    assert_eq!(encoded[38], 5); // VP8L with horizontal filtering
+    drop(band);
+
+    // A noisy image exercises multiple output chunks and wide coefficients
+    // under the same memory limit. Compare against a contiguous scalar encode.
+    {
+        let (w, h) = (513, 385);
+        let mut seed = 1u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let [r, g, b, _] = seed.to_le_bytes();
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        let expected = webp_reference::encode_lossy_rgba8(&rgba, w, h, 100).unwrap();
+        assert!(expected.len() > 128 * 1024);
+        let mut stream = webp::LossyRowEncoder::start(w, h, true, 100).unwrap();
+        for band in rgba.chunks(37 * w as usize * 4) {
+            stream.push_rows(band).unwrap();
+        }
+        assert_eq!(stream.finish().unwrap(), expected);
+    }
+
     // Exercise every eight-pixel tail, padded macroblocks, saturated
     // colors, and sharp changes across predictor boundaries.
     for w in 29u32..=36 {
@@ -46,6 +91,11 @@ pub extern "C" fn lossy_parity() {
         for q in 0..=100 {
             let expected = webp_reference::encode_lossy_rgba8(&rgba, w, h, q).unwrap();
             let actual = webp::encode_lossy_rgba8(&rgba, w, h, q).unwrap();
+            let mut stream = webp::LossyRowEncoder::start(w, h, true, q).unwrap();
+            for rows in rgba.chunks(w as usize * 4 * 7) {
+                stream.push_rows(rows).unwrap();
+            }
+            assert_eq!(stream.finish().unwrap(), expected);
             assert_eq!(actual, expected, "{w}x{h} at quality {q}");
         }
     }

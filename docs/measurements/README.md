@@ -22,6 +22,8 @@ cp -Rn docs/measurements/. ../ml2drender-replay/docs/measurements/
 cd ../ml2drender-replay
 ```
 
+The crates were renamed on 2027-01-02. Reports measured before the rename use the names of their revision. To run such a command on a later one, replace `-p ml2drender` with `-p ml2d-render`, `-p ml2drender-wasm` with `-p ml2d-wasm` and so on, and the Rust path `ml2drender` with `ml2d_render`. The package directories and the file names of the builds stayed the same.
+
 Use the revisions, build options and fixtures listed in the report. Some experiments also require a local tile snapshot.
 
 The [integration studies](integration/README.md) use a separate ml-style-vm checkout for VM benchmarks. In those commands, `benches/`, `scripts/` and `docs/measurements/` refer to the VM repository unless the report specifies a renderer checkout. Commands that use `docs/render/integration/` run in the [historical VM checkout](https://github.com/MIERUNE/ml-style-vm/tree/833b0280710a728a5d7ed1e4e47be3052ca1dd3f/docs/render/integration).
@@ -52,7 +54,9 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Static map CPU time through PNG encoding](static-request.md)
 - [First static render and optimizations that did not pay off](first-static-render.md)
 - [Memory budgets for compiled Wasm styles](style-cache.md)
+- [Native worker-pool scaling with shared compiled styles](shared-compiled-styles.md)
 - [Overlapping glyph requests with slow tiles](glyph-waterfall.md)
+- [Which draws should overlap glyph requests by default](overlap-default.md)
 - [Caches for short-lived renderers on random city tiles](short-lived-caches.md)
 - [Timed paint replay in the GL JS render tests](timed-paint.md)
 - [Updating one point in an inline GeoJSON source](geojson-updates.md)
@@ -70,6 +74,8 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Spatial candidates and moving a point](spatial-candidates.md)
 - [Editing one point of a large collection](edit-in-place.md)
 - [Untiled fills and lines on WebGPU](untiled-batches.md)
+- [Dragging a vertex with the editing core in TypeScript or Rust](edit-drag-paths.md)
+- [Raster windows in a projected CRS](raster-windows.md)
 - [Replacing one polygon in a fill bucket](fill-bucket-patches.md)
 - [Continuous symbol fades](continuous-fades.md)
 - [Stationary symbol fades](stationary-fades.md)
@@ -103,6 +109,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Cache replay](cache-replay.md)
 - [Tile cache accounting and memory during overlapping renders](tile-cache-budget.md)
 - [Memory with many tiles in progress](concurrent-draws.md)
+- [Large pictures drawn in bands of rows](picture-bands.md)
 - [Reading inline GeoJSON collections](inline-geojson.md)
 - [GeoJSON tiling and clustering](geojson-tiling.md)
 - [Output-sized Mercator framebuffers](mercator-margin.md)

@@ -12,7 +12,7 @@ Accepted on 2026-12-22
 
 ml2drender renders like GL JS by default. Where an exact GL JS match costs quality and we can measure a better result, add an explicit renderer option instead of changing the default. The first option is `TextQuality`. `TextQuality::GlJs`, the default, keeps GL JS's SDF text edge width of 0.105. `TextQuality::Sharp` narrows that base edge width to 0.08, which affects both glyph fills and text halos (their halo edge width adds the same base term).
 
-The GL JS render tests use the defaults, with `LineBreaking::GlJs`. `@ml2drender/testing` stands in for GL JS and uses it too. Views without a GL JS reference, such as ml2drender's own projected-view snapshots, may opt in.
+The GL JS render tests use the defaults, with `LineBreaking::GlJs`. `@ml2d/testing` stands in for GL JS and uses it too. Views without a GL JS reference, such as ml2drender's own projected-view snapshots, may opt in.
 
 Compatibility does not extend to errors. Where the style specification or the math shows that GL JS is wrong, the correct result is the default. A difference from another renderer alone does not show that. The render tests list each case with its reason in `known-failures.json`, whose `upstream_bugs` links the reports that we know of. There are five so far.
 

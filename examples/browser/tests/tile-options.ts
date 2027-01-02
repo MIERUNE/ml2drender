@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { MapRenderer, type StyleSpecification } from '@ml2drender/wasm';
+import { MapRenderer, type StyleSpecification } from '@ml2d/render';
 import { tileMargin } from '../src/tile-options.ts';
 
 test('circles at tile boundaries match a single view on both demo grids', async () => {

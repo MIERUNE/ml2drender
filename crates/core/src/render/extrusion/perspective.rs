@@ -8,7 +8,7 @@ use super::{
 use crate::expression::style::Paint;
 use crate::projection::Tilt;
 use crate::render::fill::{Building, Buildings, Footprint, on_boundary};
-use crate::render::light::Occlusion;
+use crate::render::light::{Occlusion, wall_gradient};
 use crate::render::roof::{Space, crossings, mix, side};
 use crate::render::{EXTENT, RenderTile, dummy_tile};
 
@@ -215,8 +215,7 @@ pub(super) struct Roof {
     pub(super) m_per_px: f64,
 }
 
-/// The strips of a curved profile from its ridge to the eaves.
-const STRIPS: usize = 8;
+use crate::render::roof::STRIPS;
 
 /// Zero where `a * x + b * y + c` is.
 type Line = [f64; 3];
@@ -370,34 +369,6 @@ impl Roof {
     }
 }
 
-impl RadialFootprint {
-    pub(in crate::render) fn facets(&self, triangle: [Point; 3], shape: RoofShape, emit: &mut impl FnMut(&[Point])) {
-        let c = self.center;
-        for wedge in &self.wedges {
-            // Zero on the two sides and positive between them.
-            let through = |[x, y]: Point, s: f64| [-y * s, x * s, (y * c[0] - x * c[1]) * s];
-            let sides = [through(wedge.e0, 1.), through(wedge.e1, -1.)];
-            if sides.iter().any(|&s| triangle.iter().all(|&p| side(s, p) <= 0.)) {
-                continue;
-            }
-            let mut lines = Vec::new();
-            if shape == RoofShape::Dome {
-                let [x, y] = wedge.grad_t;
-                lines.extend((1..STRIPS).map(|i| {
-                    let t = (std::f64::consts::FRAC_PI_2 * i as f64 / STRIPS as f64).sin();
-                    [x, y, -x * c[0] - y * c[1] - t]
-                }));
-            }
-            Space::Screen.split(&triangle, &sides, &mut |part| {
-                let middle = [0, 1].map(|k| part.iter().map(|p| p[k]).sum::<f64>() / part.len() as f64);
-                if sides.iter().all(|&s| side(s, middle) > 0.) {
-                    Space::Screen.split(part, &lines, emit);
-                }
-            });
-        }
-    }
-}
-
 #[test]
 fn a_transparent_texel_still_claims_its_depth_in_the_layer() {
     let mut target = Target::new(1, 1);
@@ -432,7 +403,8 @@ impl Canvas<'_> {
     #[inline(always)]
     fn put_rgba(&mut self, x: usize, y: usize, depth: f32, shade: impl FnOnce() -> [u8; 4]) {
         let i = y * self.target.w + x;
-        let nearest = self.target.depth[i];
+        let deep = self.target.depth_row(y) + x;
+        let nearest = self.target.depth[deep];
         if depth < nearest || !self.target.visible(i) {
             return;
         }
@@ -450,7 +422,7 @@ impl Canvas<'_> {
             // Reserve all-zero for untouched pixels. The compositor skips zero alpha.
             *color = if rgba[3] == 0 { [1, 0, 0, 0] } else { rgba };
         }
-        self.target.depth[i] = depth;
+        self.target.depth[deep] = depth;
     }
 
     /// `put` for a row of pixels. `depth` and `rgb` get the horizontal center of a pixel, and `rgb` the unrounded
@@ -473,7 +445,8 @@ impl Canvas<'_> {
         }
         let alpha = self.alpha;
         let row = y * self.target.w;
-        let depths = &mut self.target.depth[row + from..row + to];
+        let deep = self.target.depth_row(y);
+        let depths = &mut self.target.depth[deep + from..deep + to];
         if self.colors.is_empty() {
             let pixels = &mut self.target.px[row + from..row + to];
             for (k, (px, nearest)) in pixels.iter_mut().zip(depths).enumerate() {
@@ -502,7 +475,196 @@ impl Canvas<'_> {
     /// `put_row` for a plane with one color. Its depth is `start` at pixel 0 and grows by `step` per pixel.
     #[inline(always)]
     fn put_plane(&mut self, y: usize, from: usize, to: usize, [step, start]: [f64; 2], range: [f64; 2], rgb: [u8; 3]) {
+        cfg_select! {
+            simd => {
+                if !self.target.cull && to - from >= 4 {
+                    let depth = |x: usize| (step * (x as f64 + 0.5) + start).clamp(range[0], range[1]) as f32;
+                    let color = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], self.alpha]);
+                    let row = y * self.target.w;
+                    let deep = self.target.depth_row(y);
+                    let depths = &mut self.target.depth[deep + from..deep + to];
+                    let done = if self.colors.is_empty() {
+                        let pixels = &mut self.target.px[row + from..row + to];
+                        let (px_chunks, _) = pixels.as_chunks_mut::<4>();
+                        let (d_chunks, _) = depths.as_chunks_mut::<4>();
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*, u32x4};
+                            let cv = u32x4::splat(simd, color);
+                            let mut x = from;
+                            for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
+                                let qv = f32x4::from_slice(
+                                    simd,
+                                    &[depth(x), depth(x + 1), depth(x + 2), depth(x + 3)],
+                                );
+                                x += 4;
+                                let nearest = f32x4::from_slice(simd, dc);
+                                let nearer = qv.simd_ge(nearest);
+                                let old = u32x4::from_slice(simd, &pc.map(u32::from_le_bytes));
+                                *pc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
+                                *dc = nearer.select(qv, nearest).to_array();
+                            }
+                        });
+                        px_chunks.len() * 4
+                    } else {
+                        let [x0, y0, x1, _] = self.target.clip;
+                        let crow = (y - y0) * (x1 - x0);
+                        let pixels = &mut self.colors[crow + from - x0..crow + to - x0];
+                        let (px_chunks, _) = pixels.as_chunks_mut::<4>();
+                        let (d_chunks, _) = depths.as_chunks_mut::<4>();
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*, u32x4};
+                            let cv = u32x4::splat(simd, color);
+                            let zero = u32x4::splat(simd, 0);
+                            let mut x = from;
+                            for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
+                                let qv = f32x4::from_slice(
+                                    simd,
+                                    &[depth(x), depth(x + 1), depth(x + 2), depth(x + 3)],
+                                );
+                                x += 4;
+                                let nearest = f32x4::from_slice(simd, dc);
+                                let old = u32x4::from_slice(simd, &pc.map(u32::from_le_bytes));
+                                let nearer = qv.simd_gt(nearest) | (qv.simd_eq(nearest) & (old >> 24).simd_eq(zero));
+                                *pc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
+                                *dc = nearer.select(qv, nearest).to_array();
+                            }
+                        });
+                        px_chunks.len() * 4
+                    };
+                    if from + done < to {
+                        self.put_row(y, [from + done, to], |cx| (step * cx + start).clamp(range[0], range[1]), |_, _| rgb);
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
         self.put_row(y, [from, to], |cx| (step * cx + start).clamp(range[0], range[1]), |_, _| rgb);
+    }
+
+    /// `put_row` for a plane with a perspective-correct vertical RGB gradient (`from + delta * v`).
+    #[allow(clippy::too_many_arguments)]
+    fn put_gradient_plane(
+        &mut self,
+        y: usize,
+        from_x: usize,
+        to_x: usize,
+        [d_step, d_start]: [f64; 2],
+        [r_step, r_start]: [f64; 2],
+        range: [f64; 2],
+        from: [f32; 3],
+        delta: [f32; 3],
+    ) {
+        cfg_select! {
+            simd => {
+                if !self.target.cull && to_x - from_x >= 4 {
+                    let alpha_u32 = u32::from(self.alpha) << 24;
+                    let from255 = from.map(|c| c * 255.);
+                    let delta255 = delta.map(|c| c * 255.);
+                    let row = y * self.target.w;
+                    let deep = self.target.depth_row(y);
+                    let depths = &mut self.target.depth[deep + from_x..deep + to_x];
+                    let done = if self.colors.is_empty() {
+                        let pixels = &mut self.target.px[row + from_x..row + to_x];
+                        let (px_chunks, _) = pixels.as_chunks_mut::<4>();
+                        let (d_chunks, _) = depths.as_chunks_mut::<4>();
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*, u32x4};
+                            let zero = f32x4::splat(simd, 0.);
+                            let one = f32x4::splat(simd, 1.);
+                            let alpha_v = u32x4::splat(simd, alpha_u32);
+                            let f255 = from255.map(|c| f32x4::splat(simd, c));
+                            let d255 = delta255.map(|c| f32x4::splat(simd, c));
+                            let mut x = from_x;
+                            for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
+                                let cxs = [x, x + 1, x + 2, x + 3].map(|xi| xi as f64 + 0.5);
+                                x += 4;
+                                let qs = cxs.map(|cx| (d_step * cx + d_start).clamp(range[0], range[1]));
+                                let qv = f32x4::from_slice(simd, &qs.map(|q| q as f32));
+                                let nearest = f32x4::from_slice(simd, dc);
+                                let nearer = qv.simd_ge(nearest);
+                                if !nearer.any_true() {
+                                    continue;
+                                }
+                                let vs: [f32; 4] =
+                                    std::array::from_fn(|k| ((r_step * cxs[k] + r_start) / qs[k]) as f32);
+                                let vv = f32x4::from_slice(simd, &vs).max_precise(zero).min_precise(one);
+                                let mut cv = alpha_v;
+                                for c in 0..3 {
+                                    let val = (f255[c] + d255[c] * vv).max_precise(zero);
+                                    cv |= crate::render::simd::round_bytes(simd, val) << (c as u32 * 8);
+                                }
+                                let old = u32x4::from_slice(simd, &pc.map(u32::from_le_bytes));
+                                *pc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
+                                *dc = nearer.select(qv, nearest).to_array();
+                            }
+                        });
+                        px_chunks.len() * 4
+                    } else {
+                        let [x0, y0, x1, _] = self.target.clip;
+                        let crow = (y - y0) * (x1 - x0);
+                        let pixels = &mut self.colors[crow + from_x - x0..crow + to_x - x0];
+                        let (px_chunks, _) = pixels.as_chunks_mut::<4>();
+                        let (d_chunks, _) = depths.as_chunks_mut::<4>();
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*, u32x4};
+                            let zero_f = f32x4::splat(simd, 0.);
+                            let one = f32x4::splat(simd, 1.);
+                            let zero_u = u32x4::splat(simd, 0);
+                            let alpha_v = u32x4::splat(simd, alpha_u32);
+                            let f255 = from255.map(|c| f32x4::splat(simd, c));
+                            let d255 = delta255.map(|c| f32x4::splat(simd, c));
+                            let mut x = from_x;
+                            for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
+                                let cxs = [x, x + 1, x + 2, x + 3].map(|xi| xi as f64 + 0.5);
+                                x += 4;
+                                let qs = cxs.map(|cx| (d_step * cx + d_start).clamp(range[0], range[1]));
+                                let qv = f32x4::from_slice(simd, &qs.map(|q| q as f32));
+                                let nearest = f32x4::from_slice(simd, dc);
+                                let old = u32x4::from_slice(simd, &pc.map(u32::from_le_bytes));
+                                let nearer = qv.simd_gt(nearest) | (qv.simd_eq(nearest) & (old >> 24).simd_eq(zero_u));
+                                if !nearer.any_true() {
+                                    continue;
+                                }
+                                let vs: [f32; 4] =
+                                    std::array::from_fn(|k| ((r_step * cxs[k] + r_start) / qs[k]) as f32);
+                                let vv = f32x4::from_slice(simd, &vs).max_precise(zero_f).min_precise(one);
+                                let mut cv = alpha_v;
+                                for c in 0..3 {
+                                    let val = (f255[c] + d255[c] * vv).max_precise(zero_f);
+                                    cv |= crate::render::simd::round_bytes(simd, val) << (c as u32 * 8);
+                                }
+                                *pc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
+                                *dc = nearer.select(qv, nearest).to_array();
+                            }
+                        });
+                        px_chunks.len() * 4
+                    };
+                    if from_x + done < to_x {
+                        self.put_row(
+                            y,
+                            [from_x + done, to_x],
+                            |cx| (d_step * cx + d_start).clamp(range[0], range[1]),
+                            |cx, q| {
+                                let v = ((r_step * cx + r_start) / q).clamp(0., 1.) as f32;
+                                round([from[0] + delta[0] * v, from[1] + delta[1] * v, from[2] + delta[2] * v])
+                            },
+                        );
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.put_row(
+            y,
+            [from_x, to_x],
+            |cx| (d_step * cx + d_start).clamp(range[0], range[1]),
+            |cx, q| {
+                let v = ((r_step * cx + r_start) / q).clamp(0., 1.) as f32;
+                round([from[0] + delta[0] * v, from[1] + delta[1] * v, from[2] + delta[2] * v])
+            },
+        );
     }
 
     /// `put` for pixels from `from` to `to` that share a depth and a color.
@@ -512,7 +674,8 @@ impl Canvas<'_> {
         }
         let color = u32::from_ne_bytes([r, g, b, self.alpha]);
         let row = y * self.target.w;
-        let depths = &mut self.target.depth[row + from..row + to];
+        let deep = self.target.depth_row(y);
+        let depths = &mut self.target.depth[deep + from..deep + to];
         if self.colors.is_empty() {
             let pixels = &mut self.target.px[row + from..row + to];
             let (pixels, depths) = cfg_select! {
@@ -583,9 +746,28 @@ impl Canvas<'_> {
         let Self { target, colors, .. } = self;
         let [x0, y0, x1, _] = target.clip;
         for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
-            let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
+            let row_at = y * target.w;
+            let pixels = &mut target.px[row_at + x0..row_at + x1];
             if patterned {
-                for (px, &src) in pixels.iter_mut().zip(row) {
+                let tail = if cfg!(simd) { row.len() / 4 * 4 } else { 0 };
+                #[cfg(simd)]
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    use fearless_simd::{f32x4, prelude::*, u32x4};
+                    let scale = f32x4::splat(simd, opacity.unwrap_or(1.) / 255.);
+                    let mask255 = u32x4::splat(simd, 255);
+                    let zero = u32x4::splat(simd, 0);
+                    for (dest, group) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                        let source = u32x4::from_slice(simd, &group.map(u32::from_le_bytes));
+                        let keep = !(source >> 24).simd_eq(zero);
+                        if !keep.any_true() {
+                            continue;
+                        }
+                        let color = [0u32, 8, 16, 24]
+                            .map(|shift| ((source >> shift) & mask255).to_float::<f32x4<_>>() * scale);
+                        crate::render::simd::blend(simd, dest, color, keep);
+                    }
+                });
+                for (px, &src) in pixels.iter_mut().zip(row).skip(tail) {
                     if src[3] != 0 {
                         *px = raster::blend_pixel(*px, src.map(|v| f32::from(v) / 255. * opacity.unwrap_or(1.)));
                     }
@@ -648,6 +830,23 @@ fn entirely_outside(ring: &[[f64; 2]]) -> bool {
 pub(super) enum Output<'a> {
     Frame(&'a mut Target, Option<&'a mut crate::FeatureIndex>),
     Hits([usize; 4], &'a mut crate::FeatureIndex),
+    /// Only fills `Spans`.
+    Plan([usize; 4]),
+}
+
+/// What the bands of a picture share.
+#[derive(Default)]
+pub(super) struct Spans {
+    /// The first and last row of each building, in drawing order. The first pass over a picture finds them, so that
+    /// the others skip the buildings that do not reach them.
+    rows: Vec<[i32; 2]>,
+    origins: PatternOrigins,
+}
+
+impl Spans {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -661,10 +860,12 @@ pub(super) fn draw(
     opacity: Option<f32>,
     shadows: Option<(&Field, &Grid)>,
     tilt: Option<&BuildingCamera>,
+    spans: Option<&mut Spans>,
 ) {
     let (clip, target, index) = match output {
         Output::Frame(t, i) => (t.clip, Some(t), i),
         Output::Hits(clip, i) => (clip, None, Some(i)),
+        Output::Plan(clip) => (clip, None, None),
     };
     let [x0, y0, x1, y1] = clip;
     if x0 >= x1 || y0 >= y1 {
@@ -673,7 +874,9 @@ pub(super) fn draw(
     let scene = Scene::new(clip, layer, ctx, light, opacity, shadows, tilt);
     let canvas = target.map(|target| {
         if target.depth.is_empty() {
-            target.depth = vec![0.; target.w * target.h];
+            // A band of the picture needs the depths of its own rows, and keeps them for the next layer.
+            target.depth = vec![0.; target.px.data.len()];
+            target.depth_top = target.px.base / target.w;
         }
         let layered = scene.patterned || opacity != Some(1.);
         let colors = if layered { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
@@ -681,8 +884,25 @@ pub(super) fn draw(
     });
     let mut sink = Sink { canvas, index, scan: raster::Scan::default() };
     let (mut outline, mut clipped, mut placed) = (Outline::default(), Vec::new(), None);
-    let mut origins = PatternOrigins::default();
+    let mut own = PatternOrigins::default();
+    let (mut spans, origins) = match spans {
+        Some(spans) => (Some(&mut spans.rows), &mut spans.origins),
+        None => (None, &mut own),
+    };
+    let mut number = 0;
+    let known = spans.as_ref().is_some_and(|spans| !spans.is_empty());
     buildings.visit(|i, building| {
+        let mut span = None;
+        if let Some(spans) = &mut spans {
+            if !known {
+                spans.push([i32::MAX, i32::MIN]);
+                span = spans.last_mut();
+            } else if spans[number][0] > y1 as i32 || spans[number][1] < y0 as i32 {
+                number += 1;
+                return;
+            }
+            number += 1;
+        }
         let tile = &tiles[i].tile;
         if placed.as_ref().is_none_or(|&(of, _)| of != i) {
             placed = Some((i, super::tile_to_screen(layer, ctx, tile)));
@@ -708,7 +928,7 @@ pub(super) fn draw(
             {
                 continue;
             }
-            if !block.shows(&mut outline) {
+            if !block.shows(&mut outline, span.as_deref_mut()) {
                 continue;
             }
             let outer = &outline.ground[..footprint.ring_lens[0]];
@@ -717,7 +937,7 @@ pub(super) fn draw(
                 block.draw_roof(&mut sink, &footprint, &outline, triangles, roof.as_ref());
             }
             if building.height > building.base {
-                block.draw_walls(&mut sink, &footprint, &outline.ground, roof.as_ref(), tile, to_screen, &mut origins);
+                block.draw_walls(&mut sink, &footprint, &outline.ground, roof.as_ref(), tile, to_screen, origins);
             }
         }
         if let Some(hits) = &mut sink.index {
@@ -876,11 +1096,16 @@ impl<'a> Block<'a> {
         pack(if self.scene.opacity.is_some() { rgba } else { rgba.map(|v| v * self.building.opacity) })
     }
 
-    /// Whether a part of the output can show the building. Without a tilt, also places its top.
-    fn shows(&self, outline: &mut Outline) -> bool {
+    /// Whether a part of the output can show the building, whose rows also go to `span`. Without a tilt, also places
+    /// its top.
+    fn shows(&self, outline: &mut Outline, span: Option<&mut [i32; 2]>) -> bool {
         let &Self { scene, building, .. } = self;
         if let Some(tilt) = scene.tilt {
             let heights = [building.base, building.height.max(building.base)].map(|z| z * scene.px_per_m);
+            if let Some(span) = span {
+                // A tilt only knows whether the building shows.
+                *span = [i32::MIN, i32::MAX];
+            }
             return tilt.shows(&outline.ground, heights, scene.clip);
         }
         // It leans away from the center from its base to its top, or up to the camera.
@@ -896,6 +1121,9 @@ impl<'a> Block<'a> {
                 bounds[2].max(bp[0]).max(tp[0]),
                 bounds[3].max(bp[1]).max(tp[1]),
             ];
+        }
+        if let Some(span) = span {
+            *span = [span[0].min(bounds[1].floor() as i32), span[1].max(bounds[3].ceil() as i32)];
         }
         let [x0, y0, x1, y1] = scene.clip.map(|v| v as f64);
         !(bounds[0] > x1 || bounds[1] > y1 || bounds[2] < x0 || bounds[3] < y0)
@@ -1374,9 +1602,7 @@ impl<'a> Wall<'a> {
         let normal = [dy / length * turn, -dx / length * turn];
         let facing = light.facing([normal[0] as f32, normal[1] as f32, 0.]);
         let gradient = if scene.gradient {
-            let steep = (building.height / 150.).sqrt() as f32;
-            let least = 0.98 - 0.28 * light.intensity;
-            [0., 1.].map(|v| ((v + building.base as f32) * steep).clamp(least, 1.))
+            [0., 1.].map(|t| wall_gradient(t, building.base as f32, building.height as f32, light.intensity))
         } else {
             [1.; 2]
         };
@@ -1497,15 +1723,7 @@ impl<'a> Wall<'a> {
             let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
             runs(&mut |y, left, right| {
                 let [d, r] = [depth, rise].map(|p| p[1] * (y as f64 + 0.5) + p[2]);
-                canvas.put_row(
-                    y,
-                    [left, right],
-                    |cx| (depth[0] * cx + d).clamp(range[0], range[1]),
-                    |cx, q| {
-                        let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
-                        round([from[0] + delta[0] * v, from[1] + delta[1] * v, from[2] + delta[2] * v])
-                    },
-                );
+                canvas.put_gradient_plane(y, left, right, [depth[0], d], [rise[0], r], range, from, delta);
             });
         }
     }
@@ -1581,5 +1799,78 @@ impl<'a> Wall<'a> {
             let left = ambient[c] * (1. - ao) + direct[c] * (1. - shadow);
             (rgb[c] * left * self.inv_share_sum[c]).max(self.darkest[c])
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn planes_match_rows_of_single_pixels(
+            runs in prop::collection::vec((0usize..20, 0usize..20, -0.02f64..0.02, 0f64..1., any::<[u8; 3]>(),
+                any::<u8>()), 1..6),
+            translucent in any::<bool>(),
+        ) {
+            let (mut fast, mut slow) = (Target::new(24, 3), Target::new(24, 3));
+            for target in [&mut fast, &mut slow] {
+                target.depth = vec![0.; 24 * 3];
+                target.clip = [2, 1, 23, 3];
+            }
+            let colors = if translucent { vec![[0; 4]; 21 * 2] } else { Vec::new() };
+            let mut fast = Canvas { target: &mut fast, colors: colors.clone(), alpha: 255 };
+            let mut slow = Canvas { target: &mut slow, colors, alpha: 255 };
+            for (from, count, step, start, rgb, alpha) in runs {
+                // The same depth twice, and depths cut off at the ends of the range.
+                let (from, to) = (from + 2, (from + 2 + count).min(23));
+                let range = [0.1, 0.8];
+                let alpha = if translucent { alpha } else { 255 };
+                (fast.alpha, slow.alpha) = (alpha, alpha);
+                fast.put_plane(1, from, to.max(from), [step, start], range, rgb);
+                slow.put_row(1, [from, to.max(from)], |x| (step * x + start).clamp(range[0], range[1]), |_, _| rgb);
+            }
+            prop_assert_eq!(&fast.target.depth, &slow.target.depth);
+            prop_assert_eq!(&fast.target.px, &slow.target.px);
+            prop_assert_eq!(fast.colors, slow.colors);
+        }
+
+        #[test]
+        fn gradient_planes_match_rows_of_single_pixels(
+            runs in prop::collection::vec((0usize..20, 0usize..20, [-0.02f64..0.02, 0f64..1.], [-0.05f64..0.05, -0.2f64..1.],
+                prop::array::uniform3(0f32..1.), prop::array::uniform3(0f32..1.), any::<u8>()), 1..6),
+            translucent in any::<bool>(),
+        ) {
+            let (mut fast, mut slow) = (Target::new(24, 3), Target::new(24, 3));
+            for target in [&mut fast, &mut slow] {
+                target.depth = vec![0.; 24 * 3];
+                target.clip = [2, 1, 23, 3];
+            }
+            let colors = if translucent { vec![[0; 4]; 21 * 2] } else { Vec::new() };
+            let mut fast = Canvas { target: &mut fast, colors: colors.clone(), alpha: 255 };
+            let mut slow = Canvas { target: &mut slow, colors, alpha: 255 };
+            for (from, count, [step, start], [rise, low], bottom, top, alpha) in runs {
+                let (left, right) = (from + 2, (from + 2 + count).min(23).max(from + 2));
+                let range = [0.1, 0.8];
+                let delta = [0, 1, 2].map(|c| top[c] - bottom[c]);
+                let alpha = if translucent { alpha } else { 255 };
+                (fast.alpha, slow.alpha) = (alpha, alpha);
+                fast.put_gradient_plane(1, left, right, [step, start], [rise, low], range, bottom, delta);
+                slow.put_row(
+                    1,
+                    [left, right],
+                    |x| (step * x + start).clamp(range[0], range[1]),
+                    |x, q| {
+                        let v = ((rise * x + low) / q).clamp(0., 1.) as f32;
+                        round([0, 1, 2].map(|c| bottom[c] + delta[c] * v))
+                    },
+                );
+            }
+            prop_assert_eq!(&fast.target.depth, &slow.target.depth);
+            for (a, b) in fast.target.px.iter().chain(&fast.colors).zip(slow.target.px.iter().chain(&slow.colors)) {
+                prop_assert!((0..4).all(|k| a[k].abs_diff(b[k]) <= 1), "{:?} {:?}", a, b);
+            }
+        }
     }
 }

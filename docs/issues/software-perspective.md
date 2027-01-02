@@ -10,6 +10,8 @@ For ordinary Mercator and globe views, call `Renderer::set_pitch(degrees)` befor
 
 The core crate's `gpu-prototype` feature enables an experimental software perspective pass for terrain, elevated lines and globe buildings. It consumes the WebGPU prototype's meshes in Rust and needs no GPU device, matching the goal that the CPU renderer does not give up on MapLibre Style Spec visual features without a GPU. When a view has neither terrain nor elevated geometry, `render_at_pitch` uses the ordinary renderer and restores the previous pitch after drawing. For external tile sources set the intended pitch before resource discovery so distant tiles are available.
 
+`gpu-prototype` and `cpu-extrusion` can be built independently. With only `gpu-prototype`, visible Mercator buildings use the perspective mesh in `render_at_pitch`. Ordinary `render()` skips them. The browser WebGPU build enables both features so a CPU fallback can still draw buildings with patterns and shadows.
+
 ## Terrain and elevated lines
 
 1. Set a Web Mercator, globe or projected viewport without margins. Call `prepare_perspective()` before polling `needs()` to include a style's terrain source. A host can supply a regular elevation grid in meters with `set_terrain`.

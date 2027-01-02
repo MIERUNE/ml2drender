@@ -62,13 +62,13 @@ pub struct HeatmapResult {
     opacity: f32,
     empty: Rgba,
     globe_mask: Option<BitSet>,
-    has_alpha: bool,
+    has_alpha: std::cell::Cell<bool>,
 }
 
 impl HeatmapResult {
     #[cfg(feature = "scene-capture")]
     pub(crate) fn has_alpha(&self) -> bool {
-        self.has_alpha
+        self.has_alpha.get()
     }
 
     #[inline]
@@ -84,14 +84,14 @@ impl HeatmapResult {
         std::array::from_fn(|k| (a[k] * (1.0 - f) + b[k] * f) * self.opacity)
     }
 
-    fn blend_all(&mut self, target: &mut Target) {
+    pub(crate) fn blend_all(&self, target: &mut Target) {
         let non_zero = |c: Rgba| c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 || c[3] != 0.0;
         let empty_non_zero = non_zero(self.empty);
         if self.density.is_empty() {
             if !empty_non_zero {
                 return;
             }
-            self.has_alpha = self.empty[3] > 0.0;
+            self.has_alpha.set(self.empty[3] > 0.0);
             match &self.globe_mask {
                 Some(mask) => {
                     for (word_idx, &word) in mask.words().iter().enumerate() {
@@ -100,13 +100,15 @@ impl HeatmapResult {
                         while w != 0 {
                             let i = base + w.trailing_zeros() as usize;
                             w &= w - 1;
-                            target.blend(i, self.empty);
+                            if target.within(i..i + 1).contains(&i) {
+                                target.blend(i, self.empty);
+                            }
                         }
                     }
                 }
                 None => {
-                    for i in 0..target.w * target.h {
-                        target.blend(i, self.empty);
+                    for y in target.clip[1]..target.clip[3] {
+                        target.blend_run(None, y, 0..target.w, self.empty, 1);
                     }
                 }
             }
@@ -115,12 +117,97 @@ impl HeatmapResult {
         let (w4, h4) = (self.w4, self.h4);
         let xs: Vec<_> = (0..target.w).map(|x| sample_axis(x, target.w, w4)).collect();
         let mut has_alpha = false;
-        for y in 0..target.h {
+        for y in target.clip[1]..target.clip[3] {
             let (y0, y1, fy) = sample_axis(y, target.h, h4);
             let a = &self.density[y0 * w4..(y0 + 1) * w4];
             let b = &self.density[y1 * w4..(y1 + 1) * w4];
             let row_base = y * target.w;
-            for (x, &(x0, x1, fx)) in xs.iter().enumerate() {
+            let start = cfg_select! {
+                simd => {{
+                    let has_mask = self.globe_mask.is_some();
+                    let cull = target.cull;
+                    if !has_mask {
+                        let full = xs.len() / 4 * 4;
+                        if full > 0 {
+                            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                                use fearless_simd::{f32x4, mask32x4, prelude::*};
+                                let one = f32x4::splat(simd, 1.0);
+                                let fy_v = f32x4::splat(simd, fy);
+                                let inv_fy_v = f32x4::splat(simd, 1.0 - fy);
+                                let empty_v = self.empty.map(|c| f32x4::splat(simd, c));
+                                let all_keep = mask32x4::splat(simd, true);
+                                let layer = target.layer;
+                                for base in (0..full).step_by(4) {
+                                    let [(x00, x10, fx0), (x01, x11, fx1), (x02, x12, fx2), (x03, x13, fx3)] =
+                                        [xs[base], xs[base + 1], xs[base + 2], xs[base + 3]];
+                                    let a0 = [a[x00], a[x01], a[x02], a[x03]];
+                                    let a1 = [a[x10], a[x11], a[x12], a[x13]];
+                                    let b0 = [b[x00], b[x01], b[x02], b[x03]];
+                                    let b1 = [b[x10], b[x11], b[x12], b[x13]];
+                                    if a0 == [0.0; 4] && a1 == [0.0; 4] && b0 == [0.0; 4] && b1 == [0.0; 4] {
+                                        if empty_non_zero {
+                                            has_alpha |= self.empty[3] > 0.0;
+                                            let keep = if cull {
+                                                let occ = &target.occ[row_base + base..row_base + base + 4];
+                                                mask32x4::from_slice(
+                                                    simd,
+                                                    &[
+                                                        if occ[0] <= layer { -1 } else { 0 },
+                                                        if occ[1] <= layer { -1 } else { 0 },
+                                                        if occ[2] <= layer { -1 } else { 0 },
+                                                        if occ[3] <= layer { -1 } else { 0 },
+                                                    ],
+                                                )
+                                            } else {
+                                                all_keep
+                                            };
+                                            if keep.any_true() {
+                                                let dst = &mut target.px[row_base + base..row_base + base + 4]
+                                                    .as_chunks_mut::<4>()
+                                                    .0[0];
+                                                super::simd::blend(simd, dst, empty_v, keep);
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    let fx_v = f32x4::from_slice(simd, &[fx0, fx1, fx2, fx3]);
+                                    let inv_fx_v = one - fx_v;
+                                    let top = f32x4::from_slice(simd, &a0) * inv_fx_v
+                                        + f32x4::from_slice(simd, &a1) * fx_v;
+                                    let bot = f32x4::from_slice(simd, &b0) * inv_fx_v
+                                        + f32x4::from_slice(simd, &b1) * fx_v;
+                                    let d = (top * inv_fy_v + bot * fy_v).to_array();
+                                    let c = d.map(|di| self.color_at(di));
+                                    let mut draw = [0i32; 4];
+                                    let mut any_draw = false;
+                                    for k in 0..4 {
+                                        if non_zero(c[k]) && (!cull || target.occ[row_base + base + k] <= layer) {
+                                            has_alpha |= c[k][3] > 0.0;
+                                            draw[k] = -1;
+                                            any_draw = true;
+                                        }
+                                    }
+                                    if any_draw {
+                                        let color_v = std::array::from_fn(|ch| {
+                                            f32x4::from_slice(simd, &[c[0][ch], c[1][ch], c[2][ch], c[3][ch]])
+                                        });
+                                        let dst = &mut target.px[row_base + base..row_base + base + 4]
+                                            .as_chunks_mut::<4>()
+                                            .0[0];
+                                        super::simd::blend(simd, dst, color_v, mask32x4::from_slice(simd, &draw));
+                                    }
+                                }
+                            });
+                        }
+                        full
+                    } else {
+                        0
+                    }
+                }}
+                _ => 0,
+            };
+            for (dx, &(x0, x1, fx)) in xs[start..].iter().enumerate() {
+                let x = start + dx;
                 let idx = row_base + x;
                 if let Some(mask) = &self.globe_mask
                     && !mask.get(idx)
@@ -143,7 +230,7 @@ impl HeatmapResult {
                 }
             }
         }
-        self.has_alpha = has_alpha;
+        self.has_alpha.set(has_alpha);
     }
 
     fn blend_masked(&self, target: &mut Target, only: &BitSet) {
@@ -156,7 +243,7 @@ impl HeatmapResult {
             while w != 0 {
                 let idx = base + w.trailing_zeros() as usize;
                 w &= w - 1;
-                if idx >= tw * th {
+                if !target.within(idx..idx + 1).contains(&idx) {
                     continue;
                 }
                 if let Some(mask) = &self.globe_mask
@@ -444,7 +531,7 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
         }
         mask
     });
-    let mut result = HeatmapResult {
+    let result = HeatmapResult {
         w4,
         h4,
         density: if any_density { density } else { Vec::new() },
@@ -452,14 +539,14 @@ pub fn draw_heatmap(target: &mut Target, layer: &Layer, ctx: &Ctx, tiles: &[Tile
         opacity,
         empty,
         globe_mask,
-        has_alpha: false,
+        has_alpha: Default::default(),
     };
     result.blend_all(target);
     Some(result)
 }
 
 /// Blend the heatmaps again over the pixels the last layer wrote in the opaque pass.
-pub fn reapply(target: &mut Target, heatmaps: &[HeatmapResult]) {
+pub fn reapply(target: &mut Target, heatmaps: &[std::rc::Rc<HeatmapResult>]) {
     let only = std::mem::take(&mut target.opaque);
     if only.any() {
         for hm in heatmaps {

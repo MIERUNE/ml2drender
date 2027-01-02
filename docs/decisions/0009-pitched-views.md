@@ -40,7 +40,7 @@ The render tests skip 287 cases for their pitch. At least 189 of these use flat 
 
 **One set of buildings on the CPU.** Keep the perspective buildings of main and their shadow field, and give them the tilted camera. C has done most of this. The painter of B, which draws the WebGPU meshes in software, can serve as a reference in tests.
 
-**Scope.** CPU cameras support 0 through 85 degrees on flat maps and globes. WebGPU, terrain and elevated lines support up to 60 degrees. Tiles stay orthographic at zero pitch, because neighbors drawn in separate requests have to join. Views in other projections [come later](#terrain-beyond-the-first-version). Combinations that a backend cannot draw are reported by name, never drawn flat without notice.
+**Scope.** Cameras support 0 through 85 degrees on flat maps and globes, on the CPU and on WebGPU. Terrain and elevated lines support up to 60 degrees. Tiles stay orthographic at zero pitch, because neighbors drawn in separate requests have to join. Views in other projections [come later](#terrain-beyond-the-first-version). Combinations that a backend cannot draw are reported by name, never drawn flat without notice.
 
 **Every standard layer on the CPU.** Since 2027-01-01, no layer or camera property of the style specification is out of scope for the CPU renderer. What is missing is work not done yet, not a boundary, and it is skipped or reported by name until then. Experiments that draw correctly join the standard build, within the [size rule](#alternatives-and-consequences) below.
 
@@ -59,7 +59,7 @@ Extend terrain in stages, on the same camera.
 
 ## Steep views
 
-The CPU renderer tilts up to 85 degrees. WebGPU, terrain and elevated lines stop at 60 and report more as unsupported.
+Both renderers tilt up to 85 degrees. Terrain and elevated lines stop at 60 and report more as unsupported. WebGPU reports a roll with terrain as unsupported too.
 
 Above 60 degrees, or less when a roll brings the horizon closer, vector tiles get coarser in the distance. The zoom that a distance calls for is that of GL JS, which applies it to all tiles at once. Even the middle of its view loses detail as soon as the pitch passes 60 degrees: about half a zoom level at 61 degrees and 1.7 at 85. We put quality first and follow mln-rs here. A tile keeps its zoom until the distance calls for one more than 2.5 levels away, and then changes only by the excess. Images and elevations already change their zoom at any tilt.
 
@@ -84,7 +84,7 @@ The sky is painted last, under what the map leaves empty, which gives the same c
 
 In OpenFreeMap Liberty at 1024 × 768 pixels, they add about 4 to 6 ms to frames of 66 to 221 ms on macOS arm64.
 
-WebGPU frames name `sky` in `skipped` when it would show. Views with terrain do not draw it yet.
+WebGPU paints the sky and the fog in the same order, with the formulas of the CPU in its shaders. Views with terrain do not draw them yet.
 
 ## Alternatives and consequences
 

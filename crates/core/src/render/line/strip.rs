@@ -92,6 +92,19 @@ pub(super) fn shifted_point(c: P, [ox, oy]: P, (sin, cos): (f64, f64), [tx, ty]:
     [c[0] + (ox * cos - oy * sin + tx) * dpr, c[1] + (ox * sin + oy * cos + ty) * dpr]
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Draw also what the picture does not show, and every stroke as if it had a pattern: what tests compare with.
+    pub(super) static KEEP_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn keeps_hidden() -> bool {
+    #[cfg(test)]
+    return KEEP_HIDDEN.get();
+    #[cfg(not(test))]
+    false
+}
+
 /// A vertex of a strip that gets closer to the camera along its way.
 #[derive(Clone, Copy)]
 struct TiltedVertex {
@@ -101,6 +114,8 @@ struct TiltedVertex {
     inside: [f64; 2],
     /// How many times longer the stroke is on the map than on the screen (`v_gamma_scale`).
     squeeze: f64,
+    /// A bit for each side of the picture, the horizon and the camera, that the vertex is past.
+    past: u8,
 }
 
 /// The stroke of a feature, in pixels from its centre line.
@@ -135,7 +150,7 @@ impl Stroke {
 
     /// How far a vertex is from the centre line.
     #[inline(always)]
-    fn extrude(&self, v: &Vertex) -> P {
+    pub(super) fn extrude(&self, v: &Vertex) -> P {
         let [nx, ny] = self.shift(v);
         let [ex, ey] = v.extrude.map(|e| e as f64 / EXTRUDE_SCALE);
         [nx + self.outset * ex, ny + self.outset * ey]
@@ -554,7 +569,9 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
             }
             (None, Some(warp)) => {
                 if warp.tilt().is_some() {
-                    self.project_tilted(stroke, b, warp, scratch);
+                    if !self.project_tilted(stroke, b, warp, scratch) {
+                        return None;
+                    }
                 } else if !self.project_globe(stroke, b, warp, scratch) {
                     return None;
                 }
@@ -792,8 +809,9 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         true
     }
 
-    /// The same for a tilted camera, which may have a part of a triangle behind it.
-    fn project_tilted(&self, stroke: &Stroke, b: LineSlice<'_>, warp: &Warp, scratch: &mut VertexScratch) {
+    /// The same for a tilted camera, which may have a part of a triangle behind it. Returns `false` when the picture
+    /// shows nothing of the feature.
+    fn project_tilted(&self, stroke: &Stroke, b: LineSlice<'_>, warp: &Warp, scratch: &mut VertexScratch) -> bool {
         let VertexScratch { screen, extruded_x, tilted, .. } = scratch;
         let ctx = self.style.ctx;
         let tr = self.tile.tr;
@@ -801,34 +819,71 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         let ws = ctx.transform.world_size;
         let tile_px = ctx.tile_px(&self.tile.tf.tile);
         let flat = warp.globeness() == 0.0;
+        let correction =
+            |w: P| if flat { 1.0 } else { warp.globe_pitched_correction([0.5, (w[1] / ws).clamp(0.0, 1.0)]) };
+        let at = |w: P, adj: f64, [x, y]: P| {
+            let p = [(w[0] + x * adj + tr[0]) / ws, (w[1] + y * adj + tr[1]) / ws];
+            warp.globe_clip_at(p).unwrap_or(([0.0, 0.0, 1.0], [-1.0; 2]))
+        };
+        let [left, top, right, bottom] = self.tile.clip.map(|v| v as f64);
+        // The screen position is even in x / w and y / w. Without the division a side of the picture is a plane also
+        // for what is behind the camera.
+        let to_screen = |x, y| warp.globe_clip_to_screen([x, y, 1.0]);
+        let origin = to_screen(0.0, 0.0);
+        let (ex, ey) = (sub(to_screen(1.0, 0.0), origin), sub(to_screen(0.0, 1.0), origin));
+        let mut all = u8::MAX;
+        for v in b.vertices {
+            let w = (self.to_world)(v.pos);
+            let to = stroke.extrude(v);
+            let adj = correction(w);
+            let (clip, inside) = at(w, adj, to);
+            let [x, y, cw] = clip;
+            let [x, y] = [0, 1].map(|k| x * ex[k] + y * ey[k] + origin[k] * cw);
+            let past = if self.whole || keeps_hidden() {
+                0
+            } else if inside[0].max(inside[1]) == -1.0 {
+                0b11_0000
+            } else {
+                u8::from(x < (left - 1.0) * cw)
+                    | u8::from(x > (right + 1.0) * cw) << 1
+                    | u8::from(y < (top - 1.0) * cw) << 2
+                    | u8::from(y > (bottom + 1.0) * cw) << 3
+                    | u8::from(inside[0] <= 0.0) << 4
+                    | u8::from(inside[1] <= 0.0) << 5
+            };
+            all &= past;
+            tilted.push(TiltedVertex { clip, inside, squeeze: 1.0, past });
+        }
+        if all != 0 {
+            return false;
+        }
         // The vertices on both sides of a line have the same middle.
         let mut last = None;
         extruded_x.clear();
         screen.clear();
-        for v in b.vertices {
+        for (v, t) in b.vertices.iter().zip(tilted) {
             let w = (self.to_world)(v.pos);
-            let adj = if flat { 1.0 } else { warp.globe_pitched_correction([0.5, (w[1] / ws).clamp(0.0, 1.0)]) };
-            let at = |[x, y]: P| {
-                let p = [(w[0] + x * adj + tr[0]) / ws, (w[1] + y * adj + tr[1]) / ws];
-                warp.globe_clip_at(p).unwrap_or(([0.0, 0.0, 1.0], [-1.0; 2]))
-            };
+            let adj = correction(w);
             let (to, from) = (stroke.extrude(v), stroke.shift(v));
-            let (clip, inside) = at(to);
             let middle = match last {
                 Some((pos, offset, middle)) if (pos, offset) == (v.pos, from) => middle,
-                _ => at(from).0,
+                _ => at(w, adj, from).0,
             };
             last = Some((v.pos, from, middle));
             // The square root of the squares: `hypot` takes a software `fma` in WebAssembly.
             let long = mag(sub(to, from));
-            let seen = mag([clip[0] - middle[0], clip[1] - middle[1]]) / clip[2];
-            let squeeze = if long > 0.0 && seen > 0.0 { long / seen } else { 1.0 };
-            tilted.push(TiltedVertex { clip, inside, squeeze });
-            screen.push(if inside.iter().all(|&d| d > 0.0) { warp.globe_clip_to_screen(clip) } else { [f64::NAN; 2] });
+            let seen = mag([t.clip[0] - middle[0], t.clip[1] - middle[1]]) / t.clip[2];
+            t.squeeze = if long > 0.0 && seen > 0.0 { long / seen } else { 1.0 };
+            screen.push(if t.inside.iter().all(|&d| d > 0.0) {
+                warp.globe_clip_to_screen(t.clip)
+            } else {
+                [f64::NAN; 2]
+            });
             if clip_x {
                 extruded_x.push((v.pos[0] + (to[0] * adj + tr[0]) * EXTENT / tile_px) as f32);
             }
         }
+        true
     }
 
     /// Other projections: project the centre line and extrude it on the screen.
@@ -956,17 +1011,34 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
         texture: &Texture,
         b: LineSlice<'_>,
         texture_x: impl Fn(usize) -> f32,
-        VertexScratch { extruded_x, tilted, .. }: &VertexScratch,
+        VertexScratch { screen, extruded_x, tilted, .. }: &VertexScratch,
     ) {
         let Some(warp) = self.globe else { return };
         let gradient = self.gradient.as_ref();
         let Texture { pattern, dash, .. } = *texture;
         let (c, opacity) = (paint.c, paint.opacity as f32);
         let (outset, inset, blur) = (stroke.outset as f32, stroke.inset as f32, stroke.blur as f32);
+        let solid = pattern.is_none() && dash.is_none() && gradient.is_none() && extruded_x.is_empty();
+        #[cfg(feature = "render-tests")]
+        let solid = solid && !target.counting_fragments();
+        let solid = solid && !keeps_hidden();
         for t in b.triangles() {
+            if t.iter().fold(u8::MAX, |all, &i| all & tilted[i].past) != 0 {
+                continue;
+            }
+            if solid && t.iter().all(|&i| tilted[i].inside.iter().all(|&d| d > 0.0)) {
+                let vary = t.map(|i| {
+                    let (v, scale) = (&b.vertices[i], 1.0 / tilted[i].clip[2]);
+                    let (round, up) = (if v.round() { 1.0 } else { 0.0 }, if v.up() { 1.0 } else { -1.0 });
+                    [round * scale, up * scale, tilted[i].squeeze * scale, scale].map(|v| v as f32)
+                });
+                let shader = Fragment { outset, inset, blur, c, opacity, pattern, dash, gradient, split: 0 };
+                shader.solid_in_perspective(target, self.solid_mask, t.map(|i| screen[i]), vary);
+                continue;
+            }
             let corners = t.map(|i| {
                 let v = &b.vertices[i];
-                let TiltedVertex { clip, inside, squeeze } = tilted[i];
+                let TiltedVertex { clip, inside, squeeze, .. } = tilted[i];
                 let (round, up) = (if v.round() { 1.0 } else { 0.0 }, if v.up() { 1.0 } else { -1.0 });
                 let [phase, progress, x] =
                     [texture_x(i), b.gradient(i).0, extruded_x.get(i).copied().unwrap_or(0.0)].map(f64::from);
@@ -1129,7 +1201,7 @@ impl<'a, W: Fn(P) -> P> StripPainter<'a, W> {
 }
 
 #[inline]
-fn edge_alpha(round: f32, up: f32, outset: f32, inset: f32, blur: f32) -> f32 {
+pub(super) fn edge_alpha(round: f32, up: f32, outset: f32, inset: f32, blur: f32) -> f32 {
     let d = (round * round + up * up).sqrt() * outset;
     ((d - (inset - blur)).min(outset - d) / blur).clamp(0.0, 1.0)
 }
@@ -1187,6 +1259,25 @@ impl Fragment<'_> {
             return;
         }
         let mask = if cut.is_some() { Some(mask) } else { solid_mask };
+        raster::triangle(target, mask, tri, vary, &mut shade);
+    }
+
+    /// `triangle_in_perspective` without what only patterns, dashes and gradients need.
+    fn solid_in_perspective(&self, target: &mut Target, mask: Option<&Mask>, tri: [P; 3], vary: [[f32; 4]; 3]) {
+        let mut shade = |&[round, up, squeeze, scale]: &[f32; 4]| {
+            let [round, up, squeeze] = [round, up, squeeze].map(|v| v / scale);
+            let alpha = edge_alpha(round, up, self.outset, self.inset, self.blur * squeeze);
+            (alpha > 0.0).then(|| self.c.map(|v| v * alpha))
+        };
+        #[cfg(simd)]
+        if Self::is_wide(tri) {
+            let blur = self.blur;
+            x4::triangle(target, mask, tri, vary, &mut shade, &mut |&[round, up, squeeze, scale], k| {
+                let [round, up, squeeze] = [round, up, squeeze].map(|v| f32x4_div(v, scale));
+                self.shade4_soft(&[round, up, k.zero, k.zero], f32x4_mul(f32x4_splat(blur), squeeze), k)
+            });
+            return;
+        }
         raster::triangle(target, mask, tri, vary, &mut shade);
     }
 
@@ -1325,7 +1416,7 @@ mod tests {
                         shader.triangle(&mut got, mask, tri, vary);
                         raster::triangle(&mut expected, mask, tri, vary, &mut |v| shader.shade(v));
                         assert!(expected.px.iter().any(|p| *p != [41, 76, 9, 110]));
-                        for (i, (actual, want)) in got.px.iter().zip(&expected.px).enumerate() {
+                        for (i, (actual, want)) in got.px.iter().zip(&expected.px.data).enumerate() {
                             assert_eq!(
                                 actual,
                                 want,
@@ -1379,7 +1470,7 @@ mod tests {
                         };
                         raster::triangle(&mut expected, None, [q[0], q[1], q[2]], [v[0], v[1], v[2]], &mut shade);
                         raster::triangle(&mut expected, None, [q[0], q[2], q[3]], [v[0], v[2], v[3]], &mut shade);
-                        for (a, e) in actual.px.iter().zip(&expected.px) {
+                        for (a, e) in actual.px.iter().zip(&expected.px.data) {
                             for k in 0..4 {
                                 assert!(
                                     a[k].abs_diff(e[k]) <= 1,

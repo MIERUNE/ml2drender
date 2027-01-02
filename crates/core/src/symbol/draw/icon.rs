@@ -112,7 +112,7 @@ fn draw_nearest(
     let tw = target.w;
 
     #[cfg(simd)]
-    let constants = (contiguous && span >= 4).then(crate::render::x4::K::new);
+    let constants = (span >= 4).then(crate::render::x4::K::new);
     for y in y0..y1 {
         let ty = (ry as f64 + (y as f64 + 0.5 - top) * dv) as f32;
         let sy = (ty / hf) * hf;
@@ -153,26 +153,68 @@ fn draw_nearest(
                     blend_nearest_pixel(&mut target.px[i], p, full_opacity, total_opacity);
                 }
             }
-        } else if !cull {
-            let dst = &mut target.px[row_start..row_start + span];
-            for (&sx, d) in x_map[..span].iter().zip(dst) {
-                let p = src_row[sx as usize];
-                if u32::from_ne_bytes(p) == 0 {
-                    continue;
-                }
-                blend_nearest_pixel(d, p, full_opacity, total_opacity);
-            }
         } else {
-            for (dx, &sx) in x_map[..span].iter().enumerate() {
-                let p = src_row[sx as usize];
-                if u32::from_ne_bytes(p) == 0 {
-                    continue;
+            let start = cfg_select! {
+                simd => {{
+                    let mut start = 0;
+                    if let Some(k) = &constants {
+                        use crate::render::{v128::*, x4};
+                        let alpha255 = u32x4_splat(255);
+                        let opacity_v = f32x4_splat(total_opacity);
+                        for xs in x_map[..span].as_chunks::<4>().0 {
+                            let i = row_start + start;
+                            start += 4;
+                            let pixels = [
+                                src_row[xs[0] as usize],
+                                src_row[xs[1] as usize],
+                                src_row[xs[2] as usize],
+                                src_row[xs[3] as usize],
+                            ];
+                            let packed = u32x4(
+                                u32::from_ne_bytes(pixels[0]),
+                                u32::from_ne_bytes(pixels[1]),
+                                u32::from_ne_bytes(pixels[2]),
+                                u32::from_ne_bytes(pixels[3]),
+                            );
+                            if !v128_any_true(packed) {
+                                continue;
+                            }
+                            if full_opacity && !cull && u32x4_all_true(i32x4_eq(u32x4_shr(packed, 24), alpha255)) {
+                                target.px[i..i + 4].copy_from_slice(&pixels);
+                                continue;
+                            }
+                            let c = k.channels_raw::<4>(packed).map(|ch| {
+                                let unit = f32x4_div(ch, k.f255);
+                                if full_opacity { unit } else { f32x4_mul(unit, opacity_v) }
+                            });
+                            x4::blend_row4(target, i, c);
+                        }
+                    }
+                    start
+                }}
+                _ => 0,
+            };
+            if !cull {
+                let dst = &mut target.px[row_start + start..row_start + span];
+                for (&sx, d) in x_map[start..span].iter().zip(dst) {
+                    let p = src_row[sx as usize];
+                    if u32::from_ne_bytes(p) == 0 {
+                        continue;
+                    }
+                    blend_nearest_pixel(d, p, full_opacity, total_opacity);
                 }
-                let i = row_start + dx;
-                if !target.visible(i) {
-                    continue;
+            } else {
+                for (dx, &sx) in x_map[start..span].iter().enumerate() {
+                    let p = src_row[sx as usize];
+                    if u32::from_ne_bytes(p) == 0 {
+                        continue;
+                    }
+                    let i = row_start + start + dx;
+                    if !target.visible(i) {
+                        continue;
+                    }
+                    blend_nearest_pixel(&mut target.px[i], p, full_opacity, total_opacity);
                 }
-                blend_nearest_pixel(&mut target.px[i], p, full_opacity, total_opacity);
             }
         }
     }
@@ -424,7 +466,7 @@ mod tests {
                 t.cull = cull;
                 t.layer = 2;
                 if cull {
-                    t.occ = vec![0; 24 * 24];
+                    t.occ = vec![0; 24 * 24].into();
                     for y in 0..24 {
                         for x in 0..24 {
                             if (x + y) % 3 == 0 {

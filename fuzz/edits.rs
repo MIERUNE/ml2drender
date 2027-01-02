@@ -1,6 +1,6 @@
 #![no_main]
 //! Rejected edits must leave the old image unchanged. Export the edited source as projected MVT.
-use ml2drender::{Renderer, View, reproject::ProjectedView};
+use ml2d_render::{Renderer, View, reproject::ProjectedView};
 
 const STYLE: &str = r#"{"version":8,"projection":{"type":"globe"},
     "sources":{"s":{"type":"geojson","data":{"type":"Feature","id":1,"properties":{},
