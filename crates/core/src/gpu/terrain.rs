@@ -1,9 +1,11 @@
 //! The grid of elevations for a style's `terrain`, from the tiles of its `raster-dem` source.
 use super::camera::{Camera, HeightField};
 use crate::{
-    ActiveProjection, Renderer, View,
+    ActiveProjection, Error, Renderer, View,
     expression::{Value, style::Terrain},
+    query::Plane,
     render::{self, dem::DemTile},
+    reproject::Warp,
     source::{Source, SourceKind},
     tile::{Reach, RenderTile, Transform},
 };
@@ -27,6 +29,8 @@ const ROUND_COARSER: f64 = 8.;
 /// By how much the ground may rise above the center or sink below it, as a part of the camera's height, for a view to
 /// show all of it.
 const RELIEF: f64 = 0.5;
+/// How many pixels the picture of a globe or of an explicit CRS has at most outside the view, which are 16 MiB.
+const LARGEST_EDGE: f64 = (4 << 20) as f64;
 
 /// A grid and what it was made of.
 pub(crate) struct Surface {
@@ -224,6 +228,139 @@ fn relief_step(part: f64) -> f64 {
     steps.into_iter().find(|&step| part <= step + 1e-9).unwrap_or(RELIEF)
 }
 
+/// The same for the lowest and the highest place of grids.
+fn relief_steps(camera: &Camera, near: Option<&Arc<HeightField>>, far: Option<&Far>) -> [f64; 2] {
+    let part = |h: f64| camera.elevation(h) / camera.altitude();
+    let ranges = near.into_iter().chain(far.map(|(grid, _)| grid)).map(|grid| grid.range);
+    let [low, high] = ranges.fold([0_f64; 2], |[low, high], [lo, hi]| [low.min(part(lo)), high.max(part(hi))]);
+    [relief_step(-low), relief_step(high)]
+}
+
+/// How far points of the ground, before its tilt, are outside a view on the left, at the top, on the right and at the
+/// bottom.
+fn rough_more(plane: &Plane, [w, h]: [f64; 2], points: impl Iterator<Item = [f64; 2]>) -> [f64; 4] {
+    let mut more = [0_f64; 4];
+    for p in points {
+        let [x, y] = plane.project(p);
+        for (most, over) in more.iter_mut().zip([-x, -y, x - w, y - h]) {
+            // The corners of level ground are those of the view.
+            *most = most.max((over - 1e-3).ceil());
+        }
+    }
+    more
+}
+
+/// How far points of a picture are outside the view.
+pub(super) struct Beyond {
+    half: [f64; 2],
+    focal: f64,
+    /// Both from the middle of the view, in focal lengths.
+    low: [f64; 2],
+    high: [f64; 2],
+}
+
+impl Beyond {
+    /// More pixels come in steps, so that they seldom change with the camera.
+    const STEP: f64 = 8.;
+
+    pub(super) fn new(half: [f64; 2], focal: f64) -> Self {
+        Self { half, focal, low: half.map(|n| -n / focal), high: half.map(|n| n / focal) }
+    }
+
+    /// A triangle of the ground: where its corners are for the camera, which are the pixels from the middle of the view
+    /// to the right and down and the distance, and the same for the point of the picture that they show.
+    pub(super) fn add(&mut self, tri: [[f64; 6]; 3]) {
+        // How far inside each side of the view something is. These are linear, also behind the camera.
+        let [x, y] = self.half.map(|n| n / self.focal);
+        let sides = [
+            |p: &[f64; 6], [x, _]: [f64; 2]| p[2] * x + p[0],
+            |p: &[f64; 6], [_, y]: [f64; 2]| p[2] * y + p[1],
+            |p: &[f64; 6], [x, _]: [f64; 2]| p[2] * x - p[0],
+            |p: &[f64; 6], [_, y]: [f64; 2]| p[2] * y - p[1],
+        ];
+        // Most triangles are outside the view or show what the picture has already.
+        let known = |[_, _, _, a, b, q]: &[f64; 6]| {
+            *q > 0.
+                && *a >= self.low[0] * q
+                && *a <= self.high[0] * q
+                && *b >= self.low[1] * q
+                && *b <= self.high[1] * q
+        };
+        if sides.iter().any(|inside| tri.iter().all(|p| inside(p, [x, y]) < 0.)) || tri.iter().all(known) {
+            return;
+        }
+        // Up to seven corners are left within the four sides.
+        let (mut shape, mut count) = ([[0.; 6]; 8], 3);
+        shape[..3].copy_from_slice(&tri);
+        for inside in sides {
+            if shape[..count].iter().all(|p| inside(p, [x, y]) >= 0.) {
+                continue;
+            }
+            let (before, corners) = (shape, count);
+            count = 0;
+            for k in 0..corners {
+                let (a, b) = (before[(k + corners - 1) % corners], before[k]);
+                let (from, to) = (inside(&a, [x, y]), inside(&b, [x, y]));
+                if (from >= 0.) != (to >= 0.) {
+                    let t = from / (from - to);
+                    shape[count] = std::array::from_fn(|n| a[n] + (b[n] - a[n]) * t);
+                    count += 1;
+                }
+                if to >= 0. {
+                    shape[count] = b;
+                    count += 1;
+                }
+            }
+        }
+        for [_, _, _, a, b, q] in &shape[..count] {
+            if *q > 0. {
+                let [x, y] = [a / q, b / q];
+                self.low = [self.low[0].min(x), self.low[1].min(y)];
+                self.high = [self.high[0].max(x), self.high[1].max(y)];
+            }
+        }
+    }
+
+    /// On the left, at the top, on the right and at the bottom.
+    pub(super) fn more(&self) -> [f64; 4] {
+        let ([left, top], [right, bottom], [x, y]) = (self.low, self.high, self.half);
+        // Level ground ends where the view does.
+        [-left * self.focal - x, -top * self.focal - y, right * self.focal - x, bottom * self.focal - y]
+            .map(|over| ((over - 0.05) / Self::STEP).ceil().max(0.) * Self::STEP)
+    }
+}
+
+type Far = (Arc<HeightField>, [usize; 4]);
+
+/// What `Renderer::fitted` was last computed for, since one frame asks for the same several times.
+pub(super) struct Extent {
+    camera: ExtentCamera,
+    near: Arc<HeightField>,
+    far: Option<Far>,
+    more: [f64; 4],
+}
+
+#[derive(PartialEq)]
+enum ExtentCamera {
+    Flat(Box<Transform>, f64),
+    /// `Warp::screen_key` of the view, and the pitch. The Mercator view behind it does not matter.
+    Projected(u64, f64),
+    Globe(super::bent::Eye),
+}
+
+/// The pixels of a picture outside the view.
+fn edge(more: [f64; 4], [w, h]: [f64; 2]) -> f64 {
+    (w + more[0] + more[2]) * (h + more[1] + more[3]) - w * h
+}
+
+/// Rather leave some ground without its map than have no picture at all.
+fn within_limit(mut more: [f64; 4], size: [f64; 2]) -> [f64; 4] {
+    while edge(more, size) > LARGEST_EDGE {
+        more = more.map(|n| (n * 0.9).floor());
+    }
+    more
+}
+
 /// The corners of the view from above in the picture of the ground.
 fn view_corners(t: &Transform) -> Vec<[f64; 2]> {
     let ([x, y], [w, h]) = (t.ground_margin(), t.pixel_size().map(|n| n as f64));
@@ -290,8 +427,119 @@ impl Draped {
 impl Renderer {
     /// Note the picture that the CPU lays on the ground for a view, and return its `more`.
     pub(crate) fn drape_picture(&mut self, view: &View, globeness: f64) -> [f64; 4] {
+        self.gpu.larger = self.globe_more(view, globeness);
+        self.gpu.projected_view = None;
         self.gpu.draped = (self.gpu.drapes && globeness == 0.).then(|| self.picture_of(view));
-        self.gpu.draped.as_ref().map_or([0.; 4], |draped| draped.more)
+        self.gpu.draped.as_ref().map_or(self.gpu.larger, |draped| draped.more)
+    }
+
+    /// The same as `Draped::more` for the picture of a globe.
+    fn globe_more(&self, view: &View, globeness: f64) -> [f64; 4] {
+        if !self.gpu.drapes || globeness == 0. {
+            return [0.; 4];
+        }
+        let pitch: [f64; 2] = self.pitch.to_radians().sin_cos().into();
+        let eye = super::bent::Eye::tilted(view, globeness, pitch);
+        let (focus, relief) = self.relief_of(view, &eye);
+        let size = [view.width, view.height].map(|n| (f64::from(n) * view.pixel_ratio).round());
+        let rough = eye.more([focus - relief[0] * eye.altitude(), focus + relief[1] * eye.altitude()], focus);
+        let mut more = self.fitted(rough, relief, size, ExtentCamera::Globe(eye.clone()), |near, far| {
+            super::bent::Bent::with_picture(eye, near, far, Some([0.; 4])).expect("tilted picture").more()
+        });
+        if self.pitch == 0. {
+            // The sky of a camera that looks straight down is symmetric.
+            let [x, y] = [0, 1].map(|i| more[i].max(more[i + 2]));
+            more = [x, y, x, y];
+        }
+        within_limit(more, size)
+    }
+
+    /// Whether the picture of a globe or of an explicit CRS is larger than the view without a reason.
+    pub(crate) fn has_old_picture(&self) -> bool {
+        self.gpu.larger != [0.; 4] && !(self.gpu.drapes && self.lifts_ground())
+    }
+
+    /// Show no more than the view again, unless the picture is for the ground.
+    pub(crate) fn forget_larger_picture(&mut self) {
+        if self.gpu.larger == [0.; 4] || self.gpu.ground_pitch.is_some() {
+            return;
+        }
+        self.gpu.drapes = false;
+        if let Some(ActiveProjection::Projected(view, _)) = self.projection.active() {
+            self.set_projected_view(&view.clone()).expect("previously validated projected view");
+        } else {
+            self.refresh_style_projection();
+        }
+    }
+
+    /// Make the picture of a view in an explicit CRS as large as the CPU needs it for the ground.
+    pub(crate) fn drape_projected(
+        &mut self,
+        next: ActiveProjection,
+        mercator: Option<View>,
+        pitch: f64,
+    ) -> Result<(ActiveProjection, Option<View>), Error> {
+        (self.gpu.larger, self.gpu.projected_view) = ([0.; 4], None);
+        let (ActiveProjection::Projected(view, warp), true) = (&next, self.gpu.drapes) else {
+            return Ok((next, mercator));
+        };
+        let more = self.projected_more(warp, pitch);
+        if more == [0.; 4] {
+            return Ok((next, mercator));
+        }
+        let (picture, mercator) = Warp::for_camera(view, Some(warp), pitch, more)?;
+        (self.gpu.larger, self.gpu.projected_view) = (more, Some(Rc::clone(warp)));
+        Ok((ActiveProjection::Projected(view.clone(), Rc::new(picture)), mercator))
+    }
+
+    /// The same as `Draped::more` for the picture of an explicit CRS. `warp` is that of the view.
+    fn projected_more(&self, warp: &Rc<Warp>, pitch: f64) -> [f64; 4] {
+        let t = self.transform.reprojected(Rc::clone(warp));
+        let grid = self.gpu.ground().0.filter(|_| self.lifts_ground());
+        let camera = Camera::new(&t, pitch, grid.map(|grid| &**grid), false);
+        if grid.is_none() || camera.meter() == 0. || warp.margin != 0 {
+            return [0.; 4];
+        }
+        let plane = Plane::new(warp.size, pitch.to_radians().sin_cos().into(), 0.);
+        let relief = relief_steps(&camera, grid, None);
+        let corners = [-relief[0], relief[1]].into_iter().flat_map(|z| camera.shown(z * camera.altitude()));
+        let size = warp.size.map(|n| n as f64);
+        let corners = corners.map(|p| [0, 1].map(|i| p[i] + size[i] / 2.));
+        let rough = rough_more(&plane, size, corners);
+        let key = ExtentCamera::Projected(warp.screen_key(), pitch);
+        within_limit(self.fitted(rough, relief, size, key, |_, _| camera.more()), size)
+    }
+
+    /// How much larger than the view, whose size this has, the picture is. `rough` is enough if the ground has the
+    /// heights of `relief` anywhere in the view. Mountains can be higher, and then this may also be far too large, so
+    /// `compute` finds what the ground really shows. That takes much longer.
+    fn fitted(
+        &self,
+        rough: [f64; 4],
+        relief: [f64; 2],
+        size: [f64; 2],
+        camera: ExtentCamera,
+        compute: impl FnOnce(&Arc<HeightField>, Option<&Far>) -> [f64; 4],
+    ) -> [f64; 4] {
+        let (Some(near), far) = self.gpu.ground() else { return rough };
+        if !self.lifts_ground() || (!relief.contains(&RELIEF) && edge(rough, size) <= LARGEST_EDGE) {
+            return rough;
+        }
+        let same_far = |held: &Option<Far>| match (held, far) {
+            (Some((a, skip)), Some((b, other))) => Arc::ptr_eq(a, b) && skip == other,
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let mut last = self.gpu.extent.borrow_mut();
+        if let Some(held) = &*last
+            && Arc::ptr_eq(&held.near, near)
+            && same_far(&held.far)
+            && held.camera == camera
+        {
+            return held.more;
+        }
+        let more = compute(near, far);
+        *last = Some(Extent { camera, near: Arc::clone(near), far: far.cloned(), more });
+        more
     }
 
     fn picture_of(&self, view: &View) -> Draped {
@@ -299,16 +547,19 @@ impl Renderer {
         let mut flat = Transform::new(view.center, view.zoom, view.bearing, w, h, view.pixel_ratio);
         flat.set_reach(self.reach_of(&flat));
         let [w, h] = flat.viewport_size.map(|css| (css * flat.pixel_ratio).round());
-        let plane = crate::query::Plane::new([w as usize, h as usize], self.pitch.to_radians().sin_cos().into(), 0.);
+        let plane = Plane::new([w as usize, h as usize], self.pitch.to_radians().sin_cos().into(), 0.);
         let margin = flat.ground_margin();
-        let mut more = [0_f64; 4];
-        for [x, y] in flat.reach.iter().flat_map(|reach| &reach.corners) {
-            let [x, y] = plane.project([x - margin[0], y - margin[1]]);
-            for (most, over) in more.iter_mut().zip([-x, -y, x - w, y - h]) {
-                // The corners of level ground are those of the view.
-                *most = most.max((over - 1e-3).ceil());
-            }
-        }
+        let corners = flat.reach.iter().flat_map(|reach| &reach.corners);
+        let rough = rough_more(&plane, [w, h], corners.map(|[x, y]| [x - margin[0], y - margin[1]]));
+        let (near, far) = self.gpu.ground();
+        let relief = relief_steps(&Camera::new(&flat, self.pitch, near.map(|grid| &**grid), false), near, far);
+        let key = ExtentCamera::Flat(Box::new(flat.clone()), self.pitch);
+        let more = self.fitted(rough, relief, [w, h], key, |near, far| {
+            let far = far.map(|(grid, skip)| (&**grid, *skip));
+            Camera::new(&flat, self.pitch, Some(near), false).with_far(far).more()
+        });
+        // Mountains right in front of the camera would need a picture without bounds.
+        let more = if edge(more, [w, h]) > edge(rough, [w, h]) { within_limit(more, [w, h]) } else { more };
         Draped { flat, more }
     }
 
@@ -327,11 +578,8 @@ impl Renderer {
         let (near, far) = self.gpu.ground();
         let far = far.map(|(grid, skip)| (&**grid, *skip));
         let camera = Camera::new(t, self.pitch, near.map(|grid| &**grid), false).with_far(far);
-        let part = |h: f64| camera.elevation(h) / camera.altitude();
-        let ranges = near.iter().map(|grid| grid.range).chain(far.map(|(grid, _)| grid.range));
-        let [low, high] = ranges.fold([0_f64; 2], |[low, high], [lo, hi]| [low.min(part(lo)), high.max(part(hi))]);
-        let points =
-            [relief_step(high), -relief_step(-low)].into_iter().flat_map(|z| camera.shown(z * camera.altitude()));
+        let [down, up] = relief_steps(&camera, near, self.gpu.ground().1);
+        let points = [up, -down].into_iter().flat_map(|z| camera.shown(z * camera.altitude()));
         let mut corners = hull(points.collect());
         let half = [0, 1].map(|i| t.pixel_size()[i] as f64 / 2. - t.ground_margin()[i]);
         let margin = [0, 1].map(|i| corners.iter().fold(0_f64, |most, p| most.max(p[i].abs() - half[i])).ceil());
@@ -353,7 +601,10 @@ impl Renderer {
             self.gpu.surface = self.terrain_surface(held, self.gpu.host_grid.as_ref());
             if let Some((view, warp)) = self.globe() {
                 let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
-                if self.globe_relief(&View { zoom, ..*view }, warp).1 == self.gpu.globe_relief {
+                let clamped = View { zoom, ..*view };
+                if self.globe_relief(&clamped, warp).1 == self.gpu.globe_relief
+                    && self.globe_more(&clamped, warp.globeness()) == self.gpu.larger
+                {
                     return;
                 }
                 self.refresh_style_projection();
@@ -369,6 +620,16 @@ impl Renderer {
                     return;
                 }
                 self.refresh_style_projection();
+                continue;
+            }
+            if let Some(ActiveProjection::Projected(view, warp)) = self.projection.active() {
+                let warp = self.gpu.projected_view.as_ref().unwrap_or(warp);
+                let pitch = self.projected_pitch(view);
+                if !self.gpu.drapes || self.projected_more(warp, pitch) == self.gpu.larger {
+                    return;
+                }
+                // This asked for the same view before, so it is valid.
+                self.show_projected(&view.clone(), pitch).expect("previously validated projected view");
                 continue;
             }
             let reach = self.ground_reach();
@@ -399,7 +660,7 @@ impl Renderer {
     }
 
     /// The view and the camera of a globe, or of a transition.
-    fn globe(&self) -> Option<(&View, &Rc<crate::reproject::Warp>)> {
+    fn globe(&self) -> Option<(&View, &Rc<Warp>)> {
         match self.projection.active() {
             Some(ActiveProjection::Globe { view, warp }) if warp.globeness() > 0. => Some((view, warp)),
             _ => None,
@@ -408,15 +669,21 @@ impl Renderer {
 
     /// The height in meters at which the camera of a globe looks, and how far the ground sinks below that and rises
     /// above it, as parts of the camera's height. The heights are those of the last grid.
-    pub(crate) fn globe_relief(&self, view: &View, warp: &crate::reproject::Warp) -> (f64, [f64; 2]) {
+    pub(crate) fn globe_relief(&self, view: &View, warp: &Warp) -> (f64, [f64; 2]) {
+        if warp.globeness() == 0. {
+            return (0., [0.; 2]);
+        }
+        self.relief_of(view, &super::bent::Eye::new(view, warp))
+    }
+
+    fn relief_of(&self, view: &View, eye: &super::bent::Eye) -> (f64, [f64; 2]) {
         let (grid, far) = self.gpu.ground();
-        let shows = self.gpu_view && self.lifts_ground() && warp.globeness() > 0.;
-        let Some(grid) = grid.filter(|_| shows) else {
+        let Some(grid) = grid.filter(|_| self.gpu_view && self.lifts_ground()) else {
             return (0., [0.; 2]);
         };
         let lat = view.center[1].clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT);
         let focus = grid.sample([crate::tile::mercator_x(view.center[0]), crate::tile::mercator_y(lat)]);
-        let altitude = super::bent::Eye::new(view, warp).altitude();
+        let altitude = eye.altitude();
         let ranges = std::iter::once(grid.range).chain(far.map(|(grid, _)| grid.range));
         let [down, up] =
             ranges.fold([0_f64; 2], |[down, up], [low, high]| [down.max(focus - low), up.max(high - focus)]);
@@ -425,12 +692,7 @@ impl Renderer {
 
     /// The Mercator view with the tiles of a globe, which is `level` for ground without heights. This notes the relief
     /// that it is for.
-    pub(crate) fn over_relief(
-        &mut self,
-        view: &View,
-        warp: &crate::reproject::Warp,
-        level: Option<View>,
-    ) -> Option<View> {
+    pub(crate) fn over_relief(&mut self, view: &View, warp: &Warp, level: Option<View>) -> Option<View> {
         let (focus, relief) = self.globe_relief(view, warp);
         self.gpu.globe_relief = relief;
         let mut level = level?;

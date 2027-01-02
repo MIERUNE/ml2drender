@@ -46,7 +46,12 @@ pub(crate) struct Eye {
 
 impl Eye {
     pub(crate) fn new(view: &View, warp: &crate::reproject::Warp) -> Self {
-        let (_, radius, distance, _) = crate::reproject::Warp::globe_projection(view, warp.globeness(), 0.);
+        Self::tilted(view, warp.globeness(), warp.tilt().map_or([0., 1.], |t| t.0))
+    }
+
+    /// The same with the sine and the cosine of the pitch.
+    pub(super) fn tilted(view: &View, globeness: f64, pitch: [f64; 2]) -> Self {
+        let (_, radius, distance, _) = crate::reproject::Warp::globe_projection(view, globeness, 0.);
         let ratio = view.pixel_ratio;
         let world = 512. * 2f64.powf(view.zoom) * ratio;
         let lat = view.center[1].clamp(-crate::tile::MAX_LAT, crate::tile::MAX_LAT);
@@ -56,12 +61,12 @@ impl Eye {
             center: [mercator_x(view.center[0]), crate::tile::mercator_y(lat)],
             lat: [sin, cos],
             turn: [turn_sin, turn_cos],
-            pitch: warp.tilt().map_or([0., 1.], |t| t.0),
+            pitch,
             half: [view.width, view.height].map(|n| (f64::from(n) * ratio).round() / 2.),
             radius: radius * ratio,
             distance: distance * ratio,
             world,
-            globeness: if warp.globeness() >= 0.9999 { 1. } else { warp.globeness() },
+            globeness: if globeness >= 0.9999 { 1. } else { globeness },
             ratio,
         }
     }
@@ -81,14 +86,24 @@ impl Eye {
         [x * c - y * s, x * s + y * c]
     }
 
-    fn round(&self, m: [f64; 2], height: f64) -> V {
-        let lng = (m[0] - self.center[0]) * TAU;
-        let t = (1. - 2. * m[1]) * TAU / 2.;
-        let (sin, cos) = (t.tanh(), 1. / t.cosh());
+    /// What all points of a column of a grid share: its longitude as a part of the world, and the sine and cosine of the
+    /// angle from the center.
+    fn column(&self, x: f64) -> V {
+        let (sin, cos) = ((x - self.center[0]) * TAU).sin_cos();
+        [x, sin, cos]
+    }
+
+    /// The same for a row: its part of the world, and the sine and cosine of the latitude.
+    fn row(&self, y: f64) -> V {
+        let t = (1. - 2. * y) * TAU / 2.;
+        [y, t.tanh(), 1. / t.cosh()]
+    }
+
+    fn round(&self, [_, sin_lng, cos_lng]: V, [_, sin, cos]: V, height: f64) -> V {
         let [sin_c, cos_c] = self.lat;
         let grow = 1. + height / EARTH;
-        let [x, y] = self.turned(cos * lng.sin() * grow, (sin * cos_c - cos * sin_c * lng.cos()) * grow);
-        [x, y, (sin * sin_c + cos * cos_c * lng.cos()) * grow - 1.].map(|v| v * self.radius)
+        let [x, y] = self.turned(cos * sin_lng * grow, (sin * cos_c - cos * sin_c * cos_lng) * grow);
+        [x, y, (sin * sin_c + cos * cos_c * cos_lng) * grow - 1.].map(|v| v * self.radius)
     }
 
     fn flat(&self, m: [f64; 2], height: f64) -> V {
@@ -98,11 +113,16 @@ impl Eye {
 
     /// Where a point (world = 1) at a height in meters is.
     fn at(&self, m: [f64; 2], height: f64) -> V {
-        let round = self.round(m, height);
+        self.meet(self.column(m[0]), self.row(m[1]), height)
+    }
+
+    /// The same where a column and a row meet.
+    fn meet(&self, column: V, row: V, height: f64) -> V {
+        let round = self.round(column, row, height);
         if self.globeness == 1. {
             return round;
         }
-        let flat = self.flat(m, height);
+        let flat = self.flat([column[0], row[0]], height);
         std::array::from_fn(|i| flat[i] + (round[i] - flat[i]) * self.globeness)
     }
 
@@ -206,6 +226,30 @@ impl Eye {
         points
     }
 
+    /// By how many pixels the picture of a globe without heights, as the camera shows it, has to be larger than the
+    /// view on the left, at the top, on the right and at the bottom to have all ground between two heights in meters.
+    /// It cannot have what is behind its horizon.
+    pub(super) fn more(&self, heights: [f64; 2], focus: f64) -> [f64; 4] {
+        let [sin, cos] = self.pitch;
+        let camera = [0., -self.distance * sin, self.distance * cos];
+        let mut more = [0_f64; 4];
+        for m in self.shown(heights, focus) {
+            let p = self.at(m, 0.);
+            let way: V = std::array::from_fn(|i| camera[i] - p[i]);
+            let [east, north, up] = self.round(self.column(m[0]), self.row(m[1]), 0.);
+            let behind = self.globeness > 0.2 && dot(way, [east, north, up + self.radius]) <= 0.;
+            let ([x, y], w) = self.project(p, 0.);
+            if behind || w < self.distance * 0.01 {
+                continue;
+            }
+            for (most, over) in more.iter_mut().zip([-x, -y, x - 2. * self.half[0], y - 2. * self.half[1]]) {
+                // Level ground needs nothing.
+                *most = most.max((over - 1e-3).ceil());
+            }
+        }
+        more
+    }
+
     /// The height of the camera above a level that is where it looks at, in meters.
     pub(crate) fn altitude(&self) -> f64 {
         self.distance * self.pitch[1] / self.meter()
@@ -277,8 +321,47 @@ pub(crate) struct Bent {
     margin: [f64; 2],
     heights: [f64; 2],
     pub(super) reach: Reach,
-    /// Software drapes the output-sized, already pitched picture.
-    pitched_picture: bool,
+    /// For the picture of the CPU, which is already tilted: how many more output pixels than the view it has on the
+    /// left, at the top, on the right and at the bottom.
+    tilted: Option<[f64; 4]>,
+}
+
+#[cfg(feature = "cpu")]
+/// Finds what is right above or below the ground at sea level, which is what the picture has there.
+pub(super) struct Places {
+    middle: f64,
+    /// The point of the picture with the center of the view.
+    center: [f64; 2],
+    /// The camera and, for the distance of the center, the way from there to the middle of the row. Both are only
+    /// northwards and up, since a row only changes the way to the side.
+    from: [f64; 2],
+    way: [f64; 2],
+    radius: f64,
+    distance: f64,
+    pitch: [f64; 2],
+}
+
+#[cfg(feature = "cpu")]
+impl super::software::Places for Places {
+    fn places<const N: usize>(&self, x: usize, near: &[f32], [xs, ys]: &mut [[f32; N]; 2]) {
+        let Self { center, from, way, radius, distance, pitch: [sin, cos], .. } = *self;
+        let first = x as f64 + 0.5 - self.middle;
+        let (per_radius, least) = (1. / radius, distance * 0.01);
+        for (i, ((near, to_x), to_y)) in near.iter().zip(xs).zip(ys).enumerate() {
+            let far = 1. / f64::from(*near);
+            let p = [(first + i as f64) * far, from[0] + way[0] * far, from[1] + way[1] * far];
+            // Scale the place to the radius of the globe. Near the center of the view, that is the difference of two
+            // large numbers, so only compute how far the scale is from 1.
+            let t = (2. * p[2] + dot(p, p) * per_radius) * per_radius;
+            let s = (1. + t).sqrt();
+            let e = -t / (s * (1. + s));
+            let [px, py, pz] = [p[0] + p[0] * e, p[1] + p[1] * e, p[2] + (p[2] + radius) * e];
+            let w = distance + py * sin - pz * cos;
+            let scale = if w > least { distance / w } else { f64::NAN };
+            *to_x = (center[0] + px * scale) as f32;
+            *to_y = (center[1] - (py * cos + pz * sin) * scale) as f32;
+        }
+    }
 }
 
 impl std::fmt::Debug for Bent {
@@ -293,23 +376,23 @@ impl Bent {
     /// `None` if one picture cannot have all that the camera shows, which is only so far above a tilted globe that
     /// heights are hardly to be seen.
     pub(super) fn new(eye: Eye, near: &Arc<HeightField>, far: Option<&Far>) -> Option<Self> {
-        Self::with_picture(eye, near, far, false)
+        Self::with_picture(eye, near, far, None)
     }
 
     pub(super) fn with_picture(
         eye: Eye,
         near: &Arc<HeightField>,
         far: Option<&Far>,
-        pitched_picture: bool,
+        tilted: Option<[f64; 4]>,
     ) -> Option<Self> {
         let focus = near.sample(eye.center);
         let ranges = std::iter::once(near.range).chain(far.map(|(grid, _)| grid.range));
         let heights = ranges.fold([0_f64; 2], |[low, high], [lo, hi]| [low.min(lo), high.max(hi)]);
         let reach =
-            if pitched_picture { Reach { margin: [0.; 2], corners: Vec::new() } } else { eye.reach(heights, focus)? };
+            if tilted.is_some() { Reach { margin: [0.; 2], corners: Vec::new() } } else { eye.reach(heights, focus)? };
         let above = 3. * (eye.half[1] + reach.margin[1]);
         let (near, far, margin) = (Arc::clone(near), far.cloned(), reach.margin);
-        Some(Self { eye, near, far, focus, above, margin, heights, reach, pitched_picture })
+        Some(Self { eye, near, far, focus, above, margin, heights, reach, tilted })
     }
 
     /// Whether `new` makes the same of these.
@@ -322,8 +405,9 @@ impl Bent {
     }
 
     #[cfg(feature = "cpu")]
-    pub(super) fn has_pitched_picture(&self) -> bool {
-        self.pitched_picture
+    /// `more` of a picture that is already tilted.
+    pub(super) fn tilted(&self) -> Option<[f64; 4]> {
+        self.tilted
     }
 
     /// The height of the camera's aim in radii of the globe.
@@ -461,19 +545,18 @@ impl Bent {
 
     /// The pixel in the picture of the ground.
     pub(crate) fn in_picture(&self, m: [f64; 2]) -> [f64; 2] {
-        if self.pitched_picture {
-            return self.eye.project(self.eye.at(m, 0.), 0.).0;
+        if let Some([left, top, ..]) = self.tilted {
+            let [x, y] = self.eye.project(self.eye.at(m, 0.), 0.).0;
+            return [x + left, y + top];
         }
         let [x, y, z] = self.eye.at(m, 0.);
         let s = self.above / (self.above - z);
         [self.eye.half[0] + self.margin[0] + x * s, self.eye.half[1] + self.margin[1] - y * s]
     }
 
-    /// Stream clipped vertices to the software rasterizer. The source picture
-    /// has the same pitch at sea level. Carry its homogeneous coordinates
-    /// through clipping and perspective interpolation, including at transitions.
-    #[cfg(feature = "cpu")]
-    pub(super) fn triangles(&self, mut emit: impl FnMut([f32; 3], [f64; 5])) {
+    /// The triangles of the ground for the camera, whose corners are the pixels from the middle of the view to the
+    /// right and down and the distance, the same at sea level, where the picture shows them, and the light.
+    fn surface(&self, mut emit: impl FnMut([[f64; 7]; 3])) {
         let eye = &self.eye;
         let [sin, cos] = eye.pitch;
         let camera = |[x, y, z]: V, focus: f64| {
@@ -482,21 +565,58 @@ impl Bent {
         };
         let grids = std::iter::once((&self.near, None)).chain(self.far.as_ref().map(|(g, skip)| (g, Some(*skip))));
         for (grid, skip) in grids {
-            let point = |x, y| {
-                let mut m = grid.point(x, y);
-                m[0] = m[0].clamp(eye.center[0] - 0.5, eye.center[0] + 0.5);
-                let [u, v, w] = camera(eye.at(m, grid.z(x, y)), self.lift());
-                let [a, b, c] = camera(eye.at(m, 0.), 0.);
-                let span = EARTH * TAU / ((0.5 - m[1]) * TAU).cosh();
-                let [dx, dy] = grid.cells().map(|step| step * span);
+            let clamped = |x: f64| x.clamp(eye.center[0] - 0.5, eye.center[0] + 0.5);
+            let columns: Vec<V> = (0..grid.size[0]).map(|x| eye.column(clamped(grid.point(x, 0)[0]))).collect();
+            let rows: Vec<V> = (0..grid.size[1]).map(|y| eye.row(grid.point(0, y)[1])).collect();
+            let point = |x: usize, y: usize| {
+                let (column, row) = (columns[x], rows[y]);
+                let [u, v, w] = camera(eye.meet(column, row, grid.z(x, y)), self.lift());
+                let [a, b, c] = camera(eye.meet(column, row, 0.), 0.);
+                let [dx, dy] = grid.cells().map(|step| step * EARTH * TAU * row[2]);
                 [u, v, w, a, b, c, grid.light(x, y, dx, dy)]
             };
-            grid.triangles(skip, point, |tri| {
-                super::camera::project(tri, eye.half, eye.distance, false, |pos, [_, _, w, u, v, q, light]| {
-                    emit(pos, [u * eye.distance / w, v * eye.distance / w, q / w, light / w, 1. / w]);
-                });
-            });
+            grid.triangles(skip, point, &mut emit);
         }
+    }
+
+    #[cfg(feature = "cpu")]
+    /// Stream clipped vertices to the software rasterizer. The source picture
+    /// has the same pitch at sea level. Carry its homogeneous coordinates
+    /// through clipping and perspective interpolation, including at transitions.
+    pub(super) fn triangles(&self, mut emit: impl FnMut([f32; 3], [f64; 5])) {
+        let eye = &self.eye;
+        self.surface(|tri| {
+            super::camera::project(tri, eye.half, eye.distance, false, |pos, [_, _, w, u, v, q, light]| {
+                emit(pos, [u * eye.distance / w, v * eye.distance / w, q / w, light / w, 1. / w]);
+            });
+        });
+    }
+
+    /// By how many pixels the picture of the globe without heights, as the camera shows it, has to be larger than the
+    /// view on the left, at the top, on the right and at the bottom for all the ground that shows. It cannot have what
+    /// is behind its horizon.
+    pub(super) fn more(&self) -> [f64; 4] {
+        let mut beyond = super::terrain::Beyond::new(self.eye.half, self.eye.distance);
+        self.surface(|tri| beyond.add(tri.map(|[x, y, w, a, b, q, _]| [x, y, w, a, b, q])));
+        beyond.more()
+    }
+
+    #[cfg(feature = "cpu")]
+    /// The places in the picture of the pixels of a row, unless the globe is in its transition.
+    pub(super) fn places(&self, y: f64) -> Option<Places> {
+        let eye = &self.eye;
+        let ([sin, cos], d) = (eye.pitch, eye.distance);
+        let [left, top, ..] = self.tilted.filter(|_| eye.globeness == 1.)?;
+        let [from, way] = eye.ray([eye.half[0], y], self.lift());
+        Some(Places {
+            middle: eye.half[0],
+            center: [eye.half[0] + left, eye.half[1] + top],
+            from: [from[1], from[2]],
+            way: [way[1], way[2]].map(|v| v * d),
+            radius: eye.radius,
+            distance: d,
+            pitch: [sin, cos],
+        })
     }
 
     /// Runs of the indices of the blocks that may show.
@@ -572,7 +692,7 @@ impl Bent {
         let rows: [V; 3] =
             [std::array::from_fn(|i| e[i] * c + n[i] * s), std::array::from_fn(|i| n[i] * c - e[i] * s), u];
         let mut out: Vec<f64> = Vec::with_capacity(NUMBERS);
-        for (row, offset) in rows.iter().zip(eye.round(middle, 0.)) {
+        for (row, offset) in rows.iter().zip(eye.round(eye.column(middle[0]), eye.row(middle[1]), 0.)) {
             out.extend(row.map(|v| v * eye.radius * g));
             out.push(offset * g);
         }
