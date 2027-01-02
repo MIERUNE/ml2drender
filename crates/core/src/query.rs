@@ -445,7 +445,6 @@ impl FeatureIndex {
     }
 
     /// The hits of a layer whose features have no tiles.
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn batch_layer(&mut self, layer: &Layer, clip: [usize; 4], hits: batch::BatchHits) {
         self.begin_layer(layer, clip);
         self.active().batch = Some(hits);

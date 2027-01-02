@@ -781,7 +781,6 @@ impl Warp {
         Ok((warp, camera))
     }
 
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn canonical_crs(&self, projjson: &str) -> Result<&str, Error> {
         if let Some(cached) = self.canonical_crs.get() {
             return Ok(cached.as_str());
@@ -1211,13 +1210,11 @@ impl Warp {
         self.crs_to_screen(self.world_to_crs(p))
     }
 
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn middle(&self) -> [f64; 2] {
         [f64::midpoint(self.bbox[0], self.bbox[2]), f64::midpoint(self.bbox[1], self.bbox[3])]
     }
 
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
-    #[cfg_attr(not(any(feature = "cpu-extrusion", feature = "gpu-prototype")), allow(dead_code))]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);

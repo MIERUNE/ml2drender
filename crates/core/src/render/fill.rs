@@ -7,6 +7,7 @@ use super::{
     line_segment, mvt, num, outside_clip, outside_clip_padded, pattern, raster, signed_area, subset_in_tile,
 };
 
+mod batch;
 mod build;
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod building_paint;
@@ -30,6 +31,7 @@ mod tests;
 mod tile;
 
 use crate::hash::HashMap;
+pub(crate) use batch::{draw_batch, validate_batch};
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 pub(super) use buildings::RoofShape;
 #[cfg(feature = "cpu-extrusion")]

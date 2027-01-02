@@ -516,6 +516,15 @@ fn other_views_and_paint_are_refused_by_name() {
     let pretty_crs = serde_json::to_string_pretty(&reformatted_crs).unwrap();
     r.set_projected_view(&ProjectedView { projjson: pretty_crs, ..camera(CENTER, 1., 0.) }).unwrap();
     assert!(reasons(&mut gpu, &mut r).is_empty());
+    // The same projected batch answers identical ordered hits on CPU and WebGPU.
+    r.enable_feature_queries();
+    let _ = r.render().unwrap();
+    let cpu_idx = r.take_feature_index().unwrap();
+    let _ = r.gpu_frame().unwrap();
+    let gpu_idx = r.take_feature_index().unwrap();
+    for q in [r#"{"bounds":[0,0,128,128]}"#, r#"{"bounds":[60,60,68,68]}"#] {
+        assert_eq!(cpu_idx.query_json(q).unwrap(), gpu_idx.query_json(q).unwrap());
+    }
     let other =
         ProjectedView { projjson: test_crs::geographic(), bbox: [139., 35., 140., 36.], ..camera(CENTER, 1., 0.) };
     r.set_projected_view(&other).unwrap();

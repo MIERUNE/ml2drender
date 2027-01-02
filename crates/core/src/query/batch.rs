@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 /// How far lines reach from their center in device pixels.
 #[derive(Clone)]
-#[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 pub(crate) enum Reach {
     Same(f32),
     /// By slot of the chunk, and at least the largest one.
@@ -23,7 +22,8 @@ pub(crate) enum Reach {
 /// What a frame showed of a batch.
 pub(crate) struct BatchHits {
     pub(crate) rows: Rows,
-    pub(crate) shown: Parts<bool>,
+    /// Per-slot filter visibility; `None` means every live row is shown.
+    pub(crate) shown: Option<Parts<bool>>,
     /// Of all features, also those that are not shown.
     pub(crate) grid: Arc<Grid>,
     pub(crate) place: Placement,
@@ -67,7 +67,8 @@ impl BatchHits {
             let slot = near.as_ref().map_or(count - 1 - i, |near| near[i] as usize);
             let row = &**self.rows.get(slot);
             let b = row.bounds();
-            if b[0] > east || b[2] < west || b[1] > north || b[3] < south || !*self.shown.get(slot) {
+            let visible = self.shown.as_ref().map_or_else(|| row.is_live(), |s| *s.get(slot));
+            if b[0] > east || b[2] < west || b[1] > north || b[3] < south || !visible {
                 continue;
             }
             if !self.touches(row, slot, bounds) {

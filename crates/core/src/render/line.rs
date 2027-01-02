@@ -1,6 +1,7 @@
 //! Line layers: port of MapLibre's `LineBucket.addLine` geometry and the `line` shader.
 
 mod atlas;
+mod batch;
 mod cpu;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;
@@ -21,6 +22,7 @@ pub(super) use atlas::Dash;
 use atlas::{DashEntry, Gradient};
 #[cfg(test)]
 use atlas::{LINE_ATLAS_WIDTH, make_dash};
+pub(crate) use batch::{draw_batch, validate_batch};
 pub(crate) use cpu::draw;
 pub(crate) use query::intersects;
 pub(super) use query::query;

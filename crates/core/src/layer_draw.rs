@@ -170,58 +170,65 @@ impl Renderer {
                 #[cfg(feature = "scene-capture")]
                 let capture = offscreen.is_none();
                 let dest = offscreen.as_mut().unwrap_or(&mut *main);
-                let resolved = frame.get(self, name, src);
-                self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
-                    LayerType::Heatmap => {
-                        let Some(draw) = full.as_mut() else { return };
-                        if let Some(hm) = render::heatmap::draw_heatmap(dest, layer, lctx, tiles) {
-                            #[cfg(feature = "scene-capture")]
-                            if let Some(scene) = draw.scene.as_deref_mut().filter(|_| capture)
-                                && hm.has_alpha()
-                            {
-                                scene.require_raster(i);
-                            }
-                            draw.heatmaps.push(hm);
-                        }
-                    }
-                    _ => {
-                        #[cfg(feature = "cpu-extrusion")]
-                        let partial = full.is_none();
-                        #[cfg(feature = "scene-capture")]
-                        let mut scene = None;
-                        let (index, pad) = match full.as_mut() {
-                            Some(draw) => {
+                if let Some(batch) = src.batch() {
+                    let index = full
+                        .as_mut()
+                        .and_then(|draw| draw.index.as_deref_mut().and_then(|idx| (!idx.skip(i)).then_some(idx)));
+                    self.draw_batch_layer(dest, layer, lctx, batch, index);
+                } else {
+                    let resolved = frame.get(self, name, src);
+                    self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| match layer.layer_type() {
+                        LayerType::Heatmap => {
+                            let Some(draw) = full.as_mut() else { return };
+                            if let Some(hm) = render::heatmap::draw_heatmap(dest, layer, lctx, tiles) {
                                 #[cfg(feature = "scene-capture")]
+                                if let Some(scene) = draw.scene.as_deref_mut().filter(|_| capture)
+                                    && hm.has_alpha()
                                 {
-                                    scene = draw.scene.as_deref_mut().filter(|_| capture);
+                                    scene.require_raster(i);
                                 }
-                                let index =
-                                    draw.index.as_deref_mut().and_then(|index| (!index.skip(i)).then_some(index));
-                                (index, draw.padding.get_mut(i).map(render::PaintPadHint::Observe))
+                                draw.heatmaps.push(hm);
                             }
-                            None => (None, clip_pad.map(render::PaintPadHint::Clip)),
-                        };
-                        self.draw_vector_layer(
-                            dest,
-                            layer,
-                            lctx,
-                            src,
-                            tiles,
-                            if opaque { render::Pass::Translucent } else { render::Pass::All },
-                            index,
-                            pad,
+                        }
+                        _ => {
                             #[cfg(feature = "cpu-extrusion")]
-                            partial,
+                            let partial = full.is_none();
                             #[cfg(feature = "scene-capture")]
-                            scene,
-                        );
+                            let mut scene = None;
+                            let (index, pad) = match full.as_mut() {
+                                Some(draw) => {
+                                    #[cfg(feature = "scene-capture")]
+                                    {
+                                        scene = draw.scene.as_deref_mut().filter(|_| capture);
+                                    }
+                                    let index =
+                                        draw.index.as_deref_mut().and_then(|index| (!index.skip(i)).then_some(index));
+                                    (index, draw.padding.get_mut(i).map(render::PaintPadHint::Observe))
+                                }
+                                None => (None, clip_pad.map(render::PaintPadHint::Clip)),
+                            };
+                            self.draw_vector_layer(
+                                dest,
+                                layer,
+                                lctx,
+                                src,
+                                tiles,
+                                if opaque { render::Pass::Translucent } else { render::Pass::All },
+                                index,
+                                pad,
+                                #[cfg(feature = "cpu-extrusion")]
+                                partial,
+                                #[cfg(feature = "scene-capture")]
+                                scene,
+                            );
+                        }
+                    });
+                    if let Some(draw) = full.as_ref()
+                        && let Some(&(last, rounded)) = draw.last_bucket_use.get(&(name, layer.bucket_id))
+                        && last == i
+                    {
+                        Self::release_buckets(src, layer, lctx, rounded);
                     }
-                });
-                if let Some(draw) = full.as_ref()
-                    && let Some(&(last, rounded)) = draw.last_bucket_use.get(&(name, layer.bucket_id))
-                    && last == i
-                {
-                    Self::release_buckets(src, layer, lctx, rounded);
                 }
                 if let Some(off) = &offscreen {
                     #[cfg(feature = "scene-capture")]
@@ -290,6 +297,22 @@ impl Renderer {
                 #[cfg(feature = "scene-capture")]
                 scene,
             ),
+            _ => {}
+        }
+    }
+
+    fn draw_batch_layer(
+        &self,
+        target: &mut render::raster::Target,
+        layer: &style::Layer,
+        ctx: &render::Ctx,
+        batch: &crate::batch::Batch,
+        index: Option<&mut FeatureIndex>,
+    ) {
+        let Ok(place) = self.batch_placement(batch) else { return };
+        match layer.layer_type() {
+            LayerType::Fill => render::fill::draw_batch(target, layer, ctx, batch, place, index),
+            LayerType::Line => render::line::draw_batch(target, layer, ctx, batch, place, index),
             _ => {}
         }
     }

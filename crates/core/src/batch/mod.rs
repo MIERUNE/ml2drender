@@ -304,7 +304,6 @@ impl Batch {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn canonical_crs(&self) -> &str {
         &self.canonical_crs
     }
@@ -316,19 +315,22 @@ impl Batch {
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn rows(&self) -> &Rows {
         &self.rows
     }
 
     #[inline]
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn logs(&self) -> &[ChangeLog<usize>] {
         &self.logs
     }
 
+    /// Return the spatial grid only if it was already built by an earlier query.
+    #[inline]
+    pub(crate) fn grid_if_built(&self) -> Option<&Arc<Grid>> {
+        self.grid.get()
+    }
+
     /// Build the spatial grid on first query and reuse it across subsequent queries and edits.
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn grid(&self) -> &Arc<Grid> {
         self.grid.get_or_init(|| Arc::new(Grid::new(self.rows.iter().map(|row| row.bounds()))))
     }
@@ -415,7 +417,6 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn new(warp: &Warp, origin: P) -> Result<Self, Error> {
         let b = warp.pixels_to_crs();
         // The pixels of one unit to the east and one to the south.
@@ -484,7 +485,82 @@ struct Import {
 }
 
 impl Renderer {
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
+    /// Attach projected features to a GeoJSON source for direct CPU and WebGPU rendering.
+    /// Each feature has a unique string or safe integer ID. Coordinates use the
+    /// projected view's CRS (east, north). Returns the revision for the next edit.
+    pub fn set_batch(&mut self, source: &str, projjson: &str, features: &J) -> Result<u32, Error> {
+        self.install_batch(source, projjson, parse_rows(features)?)
+    }
+
+    /// Replace existing IDs in place, append new ones and remove IDs. All
+    /// validation precedes mutation. A stale revision requires a fresh snapshot.
+    pub fn edit_batch(&mut self, source: &str, base: u32, upsert: &J, remove: &J) -> Result<u32, Error> {
+        self.patch_batch(source, base, parse_rows(upsert)?, remove)
+    }
+
+    /// Read a snapshot or a revision-checked patch. A host can also send
+    /// begin, append*, commit for one source. Intermediate revisions are zero.
+    /// Dropping a renderer or interrupting the sequence discards staged rows.
+    #[doc(hidden)]
+    pub fn batch_json(&mut self, json: &[u8]) -> Result<u32, Error> {
+        self.apply_batch_json(json)
+    }
+
+    /// Show the GeoJSON tiles of `source` again.
+    pub fn remove_batch(&mut self, source: &str) {
+        self.batch_state.retain_import(|id| id != source);
+        let mut removed = false;
+        if let Some(src) = self.sources.get_mut(source)
+            && matches!(src.storage, SourceStorage::Batch(_))
+        {
+            src.storage = SourceStorage::empty_geojson();
+            removed = true;
+        }
+        #[cfg(feature = "gpu-prototype")]
+        self.gpu.batches.retain_meshes(|id| id != source);
+        if removed {
+            self.invalidate_frame();
+        }
+    }
+
+    pub(crate) fn batch_placement(&self, batch: &Batch) -> Result<Placement, Error> {
+        if self.pitch > 0.0 {
+            return Err(Error::Unsupported("untiled features with pitch".into()));
+        }
+        let Some(crate::ActiveProjection::Projected(view, warp)) = self.projection.active() else {
+            return Err(Error::Unsupported("untiled features outside of their CRS".into()));
+        };
+        if warp.canonical_crs(&view.projjson)? != batch.canonical_crs() {
+            return Err(Error::Unsupported("untiled features outside of their CRS".into()));
+        }
+        Placement::new(warp, warp.middle())
+    }
+
+    /// Validate all visible batch-backed layers before CPU drawing so unsupported CRS, layer
+    /// types, or paint/layout properties fail explicitly rather than silently dropping features.
+    pub(crate) fn validate_batch_layers(&self) -> Result<(), Error> {
+        if !self.sources.values().any(|s| s.batch().is_some()) {
+            return Ok(());
+        }
+        let ctx = self.ctx();
+        let eval = self.eval_context(self.transform.zoom);
+        for layer in &self.style.layers {
+            if !self.draws_layer(layer) || layer.is_hidden(&eval) {
+                continue;
+            }
+            let Some(batch) = layer.source().and_then(|s| self.sources.get(s)).and_then(|s| s.batch()) else {
+                continue;
+            };
+            self.batch_placement(batch)?;
+            match layer.layer_type() {
+                crate::LayerType::Fill => crate::render::fill::validate_batch(layer, &ctx)?,
+                crate::LayerType::Line => crate::render::line::validate_batch(layer, &ctx, self.queries_enabled)?,
+                _ => return Err(Error::Unsupported("untiled features of this layer type".into())),
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn install_batch(&mut self, source: &str, projjson: &str, rows: Vec<Arc<Row>>) -> Result<u32, Error> {
         let Some(src) = self.sources.get(source) else {
             return Err(Error::Style(format!("expected a GeoJSON source for untiled features: {source}")));
@@ -505,10 +581,10 @@ impl Renderer {
         self.sources.get_mut(source).unwrap().storage = SourceStorage::Batch(Box::new(batch));
         #[cfg(feature = "gpu-prototype")]
         self.gpu.batches.retain_meshes(|id| id != source);
+        self.invalidate_frame();
         Ok(revision)
     }
 
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn patch_batch(
         &mut self,
         source: &str,
@@ -541,10 +617,10 @@ impl Renderer {
         let batch = self.sources.get_mut(source).and_then(|s| s.batch_mut()).unwrap();
         batch.edit(rows, &removed);
         batch.revision = revision;
+        self.invalidate_frame();
         Ok(revision)
     }
 
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
     pub(crate) fn apply_batch_json(&mut self, json: &[u8]) -> Result<u32, Error> {
         // Take before decoding so even a malformed part aborts the import.
         let pending = self.batch_state.importing.take();
@@ -583,18 +659,6 @@ impl Renderer {
         }
     }
 
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
-    pub(crate) fn remove_batch(&mut self, source: &str) {
-        self.batch_state.retain_import(|id| id != source);
-        if let Some(src) = self.sources.get_mut(source)
-            && matches!(src.storage, SourceStorage::Batch(_))
-        {
-            src.storage = SourceStorage::empty_geojson();
-        }
-        #[cfg(feature = "gpu-prototype")]
-        self.gpu.batches.retain_meshes(|id| id != source);
-    }
-
     // An ID can be reused by a new source. Its predecessor's pending import and
     // GPU meshes must not reappear when that happens.
     pub(crate) fn retain_batches(&mut self, keep: impl Fn(&str) -> bool) {
@@ -604,13 +668,12 @@ impl Renderer {
     }
 
     #[cfg(test)]
-    #[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
+    #[allow(dead_code)]
     pub(crate) fn batch_revision(&self, source: &str) -> u32 {
         self.sources[source].batch().expect("batch in source").revision()
     }
 }
 
-#[cfg_attr(not(feature = "gpu-prototype"), allow(dead_code))]
 pub(crate) fn parse_rows(features: &J) -> Result<Vec<Arc<Row>>, Error> {
     let features = features.as_array().ok_or_else(|| Error::Style("expected an array of features".into()))?;
     features.iter().map(|feature| Row::parse(feature).map(Arc::new)).collect()
@@ -892,5 +955,298 @@ mod tests {
         let rev = r.apply_batch_json(&commit).unwrap();
         assert!(rev > 0);
         assert_eq!(r.sources["s"].batch().unwrap().revision(), rev);
+    }
+
+    fn epsg6677_crs() -> String {
+        crate::projection::test_crs::projected(
+            "Transverse Mercator",
+            crate::projection::test_crs::WGS84,
+            &[
+                ("Latitude of natural origin", 36.0),
+                ("Longitude of natural origin", 139.83333333333334),
+                ("Scale factor at natural origin", 0.9999),
+                ("False easting", 0.0),
+                ("False northing", 0.0),
+            ],
+        )
+    }
+
+    fn projected_view(
+        crs: &str,
+        bbox: [f64; 4],
+        size: u32,
+        pixel_ratio: f64,
+        bearing: f64,
+    ) -> crate::reproject::ProjectedView {
+        let mut v = crate::reproject::ProjectedView::fit(crs, bbox, size, pixel_ratio, 0);
+        v.bearing = bearing;
+        v
+    }
+
+    #[test]
+    fn cpu_batch_fill_and_line_match_fresh_render_after_edits_and_picking() {
+        let crs = epsg6677_crs();
+        // Two parcels sharing a corner at (0, 0) plus a road line.
+        let make_features = |shared: [f64; 2]| {
+            json!([
+                {
+                    "type": "Feature",
+                    "id": 1,
+                    "properties": { "kind": "a", "color": "#2a7" },
+                    "geometry": { "type": "Polygon", "coordinates": [[[-30., -30.], [shared[0], -30.], shared, [-30., shared[1]], [-30., -30.]]] }
+                },
+                {
+                    "type": "Feature",
+                    "id": 2,
+                    "properties": { "kind": "b", "color": "#36c" },
+                    "geometry": { "type": "Polygon", "coordinates": [[shared, [30., shared[1]], [30., 30.], [shared[0], 30.], shared]] }
+                },
+                {
+                    "type": "Feature",
+                    "id": 3,
+                    "properties": { "kind": "road", "width": 3.0 },
+                    "geometry": { "type": "LineString", "coordinates": [[-40., -10.], shared, [40., 15.]] }
+                }
+            ])
+        };
+        let style = json!({
+            "version": 8,
+            "sources": { "parcels": { "type": "geojson", "data": { "type": "FeatureCollection", "features": [] } } },
+            "layers": [
+                { "id": "bg", "type": "background", "paint": { "background-color": "#f8f8f5" } },
+                {
+                    "id": "parcel-fill",
+                    "type": "fill",
+                    "source": "parcels",
+                    "filter": ["==", ["geometry-type"], "Polygon"],
+                    "paint": { "fill-color": ["get", "color"], "fill-opacity": 0.65, "fill-outline-color": "#111" }
+                },
+                {
+                    "id": "parcel-line",
+                    "type": "line",
+                    "source": "parcels",
+                    "filter": ["==", ["geometry-type"], "LineString"],
+                    "layout": { "line-join": "round", "line-cap": "round" },
+                    "paint": { "line-color": "#c22", "line-width": ["get", "width"], "line-opacity": 0.85 }
+                }
+            ]
+        })
+        .to_string();
+
+        for (bearing, dpr) in [(0.0, 1.0), (23.0, 2.0), (0.0, 3.125)] {
+            let view = projected_view(&crs, [-50., -50., 50., 50.], 96, dpr, bearing);
+            // 1) Query-free render must NOT build the spatial grid.
+            let mut no_query = Renderer::new(&style, View::tile(0, 0, 0, 96)).unwrap();
+            no_query.set_projected_view(&view).unwrap();
+            no_query.set_batch("parcels", &crs, &make_features([0., 0.])).unwrap();
+            let px_no_query = no_query.render().unwrap();
+            assert!(
+                !no_query.sources["parcels"].batch().unwrap().is_grid_built(),
+                "query-free draw must not build grid"
+            );
+
+            // 2) Queryable render + edit + undo must match fresh render in pixels and ordered hits.
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 96)).unwrap();
+            r.set_projected_view(&view).unwrap();
+            r.enable_feature_queries();
+            let rev1 = r.set_batch("parcels", &crs, &make_features([0., 0.])).unwrap();
+            let px1 = r.render().unwrap();
+            assert_eq!(px1, px_no_query, "queryable and query-free pixels must match (bearing={bearing}, dpr={dpr})");
+            assert!(r.sources["parcels"].batch().unwrap().is_grid_built());
+            let _ = r.take_feature_index();
+
+            let moved = make_features([8.25, -6.5]);
+            let rev2 = r.edit_batch("parcels", rev1, &moved, &json!([])).unwrap();
+            let px_moved = r.render().unwrap();
+            assert_ne!(px_moved, px1, "moving shared vertex must change pixels");
+            let idx_moved = r.take_feature_index().unwrap();
+
+            let mut fresh = Renderer::new(&style, View::tile(0, 0, 0, 96)).unwrap();
+            fresh.set_projected_view(&view).unwrap();
+            fresh.enable_feature_queries();
+            fresh.set_batch("parcels", &crs, &moved).unwrap();
+            let px_fresh = fresh.render().unwrap();
+            let idx_fresh = fresh.take_feature_index().unwrap();
+            assert_eq!(px_moved, px_fresh, "edited CPU batch must match fresh render (bearing={bearing}, dpr={dpr})");
+            for b in [[0., 0., 96., 96.], [44., 44., 52., 52.], [20., 60., 36., 76.]] {
+                let q = json!({ "bounds": b }).to_string();
+                assert_eq!(idx_moved.query_json(&q).unwrap(), idx_fresh.query_json(&q).unwrap());
+            }
+
+            // Undo back to [0, 0] matches initial pixels exactly.
+            let _rev3 = r.edit_batch("parcels", rev2, &make_features([0., 0.]), &json!([])).unwrap();
+            let px_undo = r.render().unwrap();
+            assert_eq!(px_undo, px1, "undo must restore byte-identical pixels");
+        }
+    }
+
+    #[test]
+    fn cpu_batch_interleaves_with_tiled_layers_and_translucent_blending() {
+        let crs = epsg6677_crs();
+        let view = projected_view(&crs, [-100., -100., 100., 100.], 64, 1.0, 0.0);
+        // Bottom tiled polygon covers the whole view (in lng/lat around origin 139.83333333, 36.0).
+        let tiled_bg = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": 10,
+                "properties": { "src": "tiled-bottom" },
+                "geometry": { "type": "Polygon", "coordinates": [[[139.82, 35.99], [139.85, 35.99], [139.85, 36.01], [139.82, 36.01], [139.82, 35.99]]] }
+            }]
+        });
+        // Top tiled line crosses the middle horizontally.
+        let tiled_top = json!({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "id": 20,
+                "properties": { "src": "tiled-top" },
+                "geometry": { "type": "LineString", "coordinates": [[139.82, 36.0], [139.85, 36.0]] }
+            }]
+        });
+        let batch_poly = json!([{
+            "type": "Feature",
+            "id": 1,
+            "properties": { "src": "batch-mid" },
+            "geometry": { "type": "Polygon", "coordinates": [[[-60., -60.], [60., -60.], [60., 60.], [-60., 60.], [-60., -60.]]] }
+        }]);
+        let style = json!({
+            "version": 8,
+            "sources": {
+                "tile-bottom": { "type": "geojson", "data": tiled_bg },
+                "batch-mid": { "type": "geojson", "data": { "type": "FeatureCollection", "features": [] } },
+                "tile-top": { "type": "geojson", "data": tiled_top }
+            },
+            "layers": [
+                { "id": "bottom", "type": "fill", "source": "tile-bottom", "paint": { "fill-color": "#0000ff", "fill-opacity": 1.0 } },
+                { "id": "mid", "type": "fill", "source": "batch-mid", "paint": { "fill-color": "#ff0000", "fill-opacity": 0.5 } },
+                { "id": "top", "type": "line", "source": "tile-top", "paint": { "line-color": "#00ff00", "line-width": 4.0, "line-opacity": 1.0 } }
+            ]
+        })
+        .to_string();
+
+        let mut r = Renderer::new(&style, View::tile(0, 0, 0, 64)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        r.enable_feature_queries();
+        r.set_batch("batch-mid", &crs, &batch_poly).unwrap();
+        let rgba = r.render().unwrap();
+        let px = |x: usize, y: usize| {
+            let o = (y * 64 + x) * 4;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+        // Corner (2, 2): only bottom blue tiled fill.
+        assert_eq!(px(2, 2), [0, 0, 255, 255]);
+        // Inside mid batch fill but away from top line (20, 20): red(0.5) over blue(1.0) -> purple.
+        let mid_px = px(20, 20);
+        assert!(mid_px[0] > 100 && mid_px[2] > 100 && mid_px[1] < 10, "expected blended purple, got {mid_px:?}");
+        // Center (32, 32): top green tiled line overwrites mid batch fill.
+        let top_px = px(32, 32);
+        assert!(top_px[1] > 200 && top_px[0] < 30, "expected top green line, got {top_px:?}");
+
+        // Query at center must return top -> mid -> bottom in reverse draw order.
+        let idx = r.take_feature_index().unwrap();
+        let hits: Vec<J> = serde_json::from_str(&idx.query_json(r#"{"bounds":[32,32,32,32]}"#).unwrap()).unwrap();
+        let layers: Vec<&str> = hits.iter().map(|h| h["layer"].as_str().unwrap()).collect();
+        assert_eq!(layers, vec!["top", "mid", "bottom"]);
+    }
+
+    #[test]
+    fn cpu_batch_refuses_unsupported_crs_layers_and_paint_explicitly() {
+        let crs = epsg6677_crs();
+        let view = projected_view(&crs, [-50., -50., 50., 50.], 64, 1.0, 0.0);
+        let sq = json!([sample_square(1, 0., 0.)]);
+        let make_renderer = |layer: J| {
+            let style = json!({
+                "version": 8,
+                "sources": { "s": { "type": "geojson", "data": { "type": "FeatureCollection", "features": [] } } },
+                "layers": [layer]
+            })
+            .to_string();
+            let mut r = Renderer::new(&style, View::tile(0, 0, 0, 64)).unwrap();
+            r.set_batch("s", &crs, &sq).unwrap();
+            r
+        };
+
+        // 1. Mercator view (no projected view) -> explicit error.
+        let mut r = make_renderer(json!({"id":"f","type":"fill","source":"s","paint":{"fill-color":"#f00"}}));
+        assert!(matches!(r.render(), Err(Error::Unsupported(_))));
+
+        // 2. Different CRS -> explicit error.
+        let other = projected_view(&crate::projection::test_crs::geographic(), [139., 35., 140., 36.], 64, 1.0, 0.0);
+        r.set_projected_view(&other).unwrap();
+        assert!(matches!(r.render(), Err(Error::Unsupported(_))));
+
+        // 3. Matching CRS succeeds.
+        r.set_projected_view(&view).unwrap();
+        assert!(r.render().is_ok());
+
+        // 4. Unsupported layer type (circle) -> explicit error.
+        let mut r = make_renderer(json!({"id":"c","type":"circle","source":"s","paint":{"circle-radius":4}}));
+        r.set_projected_view(&view).unwrap();
+        assert!(matches!(r.render(), Err(Error::Unsupported(_))));
+
+        // 5. Unsupported paint/layout on fill & line -> explicit errors.
+        for layer in [
+            json!({"id":"f","type":"fill","source":"s","paint":{"fill-translate":[2,0]}}),
+            json!({"id":"f","type":"fill","source":"s","layout":{"fill-sort-key":1}}),
+            json!({"id":"l","type":"line","source":"s","paint":{"line-dasharray":[2,2]}}),
+            json!({"id":"l","type":"line","source":"s","paint":{"line-translate":[2,0]}}),
+            json!({"id":"l","type":"line","source":"s","layout":{"line-sort-key":1}}),
+        ] {
+            let mut r = make_renderer(layer);
+            r.set_projected_view(&view).unwrap();
+            assert!(matches!(r.render(), Err(Error::Unsupported(_))));
+        }
+
+        // 6. line-offset with queries -> explicit error (allowed without queries).
+        let mut r = make_renderer(json!({"id":"l","type":"line","source":"s","paint":{"line-offset":2.0}}));
+        r.set_projected_view(&view).unwrap();
+        assert!(r.render().is_ok());
+        r.enable_feature_queries();
+        assert!(matches!(r.render(), Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn cpu_batch_single_edit_in_large_collection_keeps_untouched_rows_and_matches_fresh() {
+        let crs = epsg6677_crs();
+        let view = projected_view(&crs, [-20., -20., 60., 60.], 64, 1.0, 0.0);
+        let style = json!({
+            "version": 8,
+            "sources": { "s": { "type": "geojson", "data": { "type": "FeatureCollection", "features": [] } } },
+            "layers": [{ "id": "f", "type": "fill", "source": "s", "paint": { "fill-color": "#38a", "fill-opacity": 0.8 } }]
+        })
+        .to_string();
+
+        // 4,096 features spread far across the CRS; only a handful intersect the viewport.
+        let mut all: Vec<J> =
+            (0..4096).map(|i| sample_square(i + 1, (i % 64) as f64 * 40.0, (i / 64) as f64 * 40.0)).collect();
+        let mut r = Renderer::new(&style, View::tile(0, 0, 0, 64)).unwrap();
+        r.set_projected_view(&view).unwrap();
+        r.enable_feature_queries();
+        let rev = r.set_batch("s", &crs, &json!(all)).unwrap();
+        let untouched_ptr = Arc::as_ptr(r.sources["s"].batch().unwrap().rows().get(4095));
+        let _ = r.render().unwrap();
+        let _ = r.take_feature_index();
+
+        // Move only feature #1.
+        let edited = sample_square(1, 15.0, 15.0);
+        all[0] = edited.clone();
+        r.edit_batch("s", rev, &json!([edited]), &json!([])).unwrap();
+        // Untouched rows remain shared without re-parsing or copying.
+        assert_eq!(Arc::as_ptr(r.sources["s"].batch().unwrap().rows().get(4095)), untouched_ptr);
+
+        let px = r.render().unwrap();
+        let idx = r.take_feature_index().unwrap();
+
+        let mut fresh = Renderer::new(&style, View::tile(0, 0, 0, 64)).unwrap();
+        fresh.set_projected_view(&view).unwrap();
+        fresh.enable_feature_queries();
+        fresh.set_batch("s", &crs, &json!(all)).unwrap();
+        assert_eq!(px, fresh.render().unwrap());
+        let fresh_idx = fresh.take_feature_index().unwrap();
+        assert_eq!(
+            idx.query_json(r#"{"bounds":[0,0,64,64]}"#).unwrap(),
+            fresh_idx.query_json(r#"{"bounds":[0,0,64,64]}"#).unwrap()
+        );
     }
 }

@@ -339,7 +339,7 @@ impl Batches {
         };
         let hits = query.then(|| BatchHits {
             rows: mesh.rows.clone(),
-            shown: mesh.shown.clone(),
+            shown: Some(mesh.shown.clone()),
             grid: Arc::clone(batch.grid()),
             place: gpu_place.place,
             reach: (*ty == LayerType::Line).then(|| mesh.reach.clone()),

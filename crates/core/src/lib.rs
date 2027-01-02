@@ -1976,6 +1976,7 @@ impl Renderer {
         if !self.frame_needs().is_empty() {
             return Err(Error::NotReady);
         }
+        self.validate_batch_layers()?;
         self.change_pixels(Change::EndFade);
         self.fades = None;
         self.raster_fades = None;
@@ -2066,6 +2067,7 @@ impl Renderer {
         if interrupt.is_some_and(|stop| stop()) {
             return Ok(None);
         }
+        self.validate_batch_layers()?;
         let pending = self.frame_needs();
         let glyph_only = pending.glyph_only;
         self.preview = !pending.is_empty();
