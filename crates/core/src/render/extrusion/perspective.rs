@@ -616,6 +616,9 @@ impl Canvas<'_> {
     }
 }
 
+/// Calls back with each run of pixels of a shape: its row, its first column and the one after its last.
+type Runs<'a> = &'a dyn Fn(&mut dyn FnMut(usize, usize, usize));
+
 /// A corner: the output pixel, one over the distance, and how far up the wall it is over that distance.
 type Corner = [f64; 4];
 
@@ -676,7 +679,7 @@ pub(super) fn draw(
         let colors = if layered { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
         Canvas { target, colors, alpha: 255 }
     });
-    let mut sink = Sink { canvas, index };
+    let mut sink = Sink { canvas, index, scan: raster::Scan::default() };
     let (mut outline, mut clipped, mut placed) = (Outline::default(), Vec::new(), None);
     let mut origins = PatternOrigins::default();
     buildings.visit(|i, building| {
@@ -711,7 +714,7 @@ pub(super) fn draw(
             let outer = &outline.ground[..footprint.ring_lens[0]];
             let roof = block.sloped_roof(outer, tile, footprint.points[0]);
             if building.is_area() {
-                block.draw_roof(&mut sink, outer, &outline, triangles, roof.as_ref());
+                block.draw_roof(&mut sink, &footprint, &outline, triangles, roof.as_ref());
             }
             if building.height > building.base {
                 block.draw_walls(&mut sink, &footprint, &outline.ground, roof.as_ref(), tile, to_screen, &mut origins);
@@ -815,6 +818,7 @@ impl<'a> Scene<'a> {
 struct Sink<'a> {
     canvas: Option<Canvas<'a>>,
     index: Option<&'a mut crate::FeatureIndex>,
+    scan: raster::Scan,
 }
 
 impl<'a> Sink<'a> {
@@ -915,12 +919,13 @@ impl<'a> Block<'a> {
     fn draw_roof(
         &self,
         sink: &mut Sink,
-        outer: &[Point],
+        footprint: &Footprint,
         outline: &Outline,
         triangles: &[[u32; 3]],
         sloped: Option<&(Roof, Creases)>,
     ) {
         let &Self { scene, building, .. } = self;
+        let outer = &outline.ground[..footprint.ring_lens[0]];
         // What a camera below a roof would see of it does not show.
         if scene.tilt.is_none() && self.top <= scene.near {
             return;
@@ -966,6 +971,15 @@ impl<'a> Block<'a> {
             }
         } else if let Some(shadow) = self.flat_roof_shadow(outer) {
             self.shade_flat_roof(canvas, setups, &shadow);
+        } else if let Some(edges) = footprint.outline {
+            let fill = |y, from, to, _| canvas.put_run(y, from, to, depth, self.sunlit);
+            if !sink.scan.runs(scene.clip, &outline.top, edges, fill) {
+                for tri in footprint.triangulate() {
+                    if let Some(setup) = raster::Setup::new(scene.clip, tri.map(|i| outline.top[i as usize])) {
+                        setup.runs(|y, from, to| canvas.put_run(y, from, to, depth, self.sunlit));
+                    }
+                }
+            }
         } else {
             for setup in setups {
                 setup.runs(|y, from, to| canvas.put_run(y, from, to, depth, self.sunlit));
@@ -1400,7 +1414,7 @@ impl<'a> Wall<'a> {
                 let share = if top > scene.near { 1. } else { (bottom - scene.near) / (bottom - top) };
                 [top.max(scene.near), share]
             };
-            return self.panel(sink, [a, b], [upper; 2]);
+            return self.panel(sink, [a, b], [upper; 2], true);
         };
         // The wall ends at the roof, which can bend above it.
         let mut cuts = creases.cuts(a, b);
@@ -1423,15 +1437,15 @@ impl<'a> Wall<'a> {
         for q in cuts.into_iter().map(|t| mix(a, b, t)).chain([b]) {
             let end = rim(q);
             if start[1] > 0. || end[1] > 0. {
-                self.panel(sink, [p, q], [start, end]);
+                self.panel(sink, [p, q], [start, end], false);
             }
             (p, start) = (q, end);
         }
     }
 
     /// A part of the wall from its base. `upper` has the distance of its two upper corners, or their height with a
-    /// tilt, and how much of the whole height that is.
-    fn panel(&mut self, sink: &mut Sink, [a, b]: [Point; 2], [upper_a, upper_b]: [[f64; 2]; 2]) {
+    /// tilt, and how much of the whole height that is. `level` is whether it ends at a level roof.
+    fn panel(&mut self, sink: &mut Sink, [a, b]: [Point; 2], [upper_a, upper_b]: [[f64; 2]; 2], level: bool) {
         let &Block { scene, building, bottom, .. } = self.block;
         if let Some(tilt) = scene.tilt {
             let corner = |[x, y]: Point, [z, up]: [f64; 2]| [x, y, z * scene.px_per_m, up];
@@ -1446,55 +1460,62 @@ impl<'a> Wall<'a> {
         };
         let foot = [bottom, 0.];
         let quad = [corner(a, foot), corner(b, foot), corner(b, upper_b), corner(a, upper_a)];
-        self.fill(sink, &quad, [1. / bottom, 1. / upper_a[0].min(upper_b[0])]);
+        let range = [1. / bottom, 1. / upper_a[0].min(upper_b[0])];
+        // Below a level roof, the whole wall is one plane with parallel edges.
+        if level && sink.index.is_none() {
+            if let Some(canvas) = &mut sink.canvas
+                && let Some(setup) = raster::Setup::quad(scene.clip, quad.map(|c| [c[0], c[1]]))
+            {
+                let [a, _, c, d] = quad;
+                self.fill_runs(canvas, &|f| setup.runs_dyn(f), [2, 3].map(|k| plane(&[d, c, a], k)), range);
+            }
+            return;
+        }
+        self.fill(sink, &quad, range);
     }
 
     fn fill(&mut self, sink: &mut Sink, corners: &[Corner], range: [f64; 2]) {
-        let scene = self.block.scene;
-        let [from, to] = self.colors;
         for tri in fan(corners) {
-            let Some((canvas, setup)) = sink.face(scene.clip, tri) else { continue };
-            let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
-            if let Some(texture) = self.texture {
-                self.fill_pattern(canvas, &setup, texture, [depth, rise], range);
-            } else if self.shadows.is_some() || scene.wall_ao != 0. {
-                self.fill_shaded(canvas, &setup, [depth, rise], range);
-            } else if from == to {
-                let color = round(from);
-                setup.runs_dyn(&mut |y, left, right| {
-                    let start = depth[1] * (y as f64 + 0.5) + depth[2];
-                    canvas.put_plane(y, left, right, [depth[0], start], range, color);
-                });
-            } else {
-                let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-                setup.runs_dyn(&mut |y, left, right| {
-                    let [d, r] = [depth, rise].map(|p| p[1] * (y as f64 + 0.5) + p[2]);
-                    canvas.put_row(
-                        y,
-                        [left, right],
-                        |cx| (depth[0] * cx + d).clamp(range[0], range[1]),
-                        |cx, q| {
-                            let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
-                            round([from[0] + delta[0] * v, from[1] + delta[1] * v, from[2] + delta[2] * v])
-                        },
-                    );
-                });
-            }
+            let Some((canvas, setup)) = sink.face(self.block.scene.clip, tri) else { continue };
+            self.fill_runs(canvas, &|f| setup.runs_dyn(f), [2, 3].map(|k| plane(&tri, k)), range);
         }
     }
 
-    fn fill_shaded(
-        &mut self,
-        canvas: &mut Canvas,
-        setup: &raster::Setup,
-        [depth, rise]: [[f64; 3]; 2],
-        range: [f64; 2],
-    ) {
+    fn fill_runs(&mut self, canvas: &mut Canvas, runs: Runs, [depth, rise]: [[f64; 3]; 2], range: [f64; 2]) {
+        let [from, to] = self.colors;
+        if let Some(texture) = self.texture {
+            self.fill_pattern(canvas, runs, texture, [depth, rise], range);
+        } else if self.shadows.is_some() || self.block.scene.wall_ao != 0. {
+            self.fill_shaded(canvas, runs, [depth, rise], range);
+        } else if from == to {
+            let color = round(from);
+            runs(&mut |y, left, right| {
+                let start = depth[1] * (y as f64 + 0.5) + depth[2];
+                canvas.put_plane(y, left, right, [depth[0], start], range, color);
+            });
+        } else {
+            let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            runs(&mut |y, left, right| {
+                let [d, r] = [depth, rise].map(|p| p[1] * (y as f64 + 0.5) + p[2]);
+                canvas.put_row(
+                    y,
+                    [left, right],
+                    |cx| (depth[0] * cx + d).clamp(range[0], range[1]),
+                    |cx, q| {
+                        let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
+                        round([from[0] + delta[0] * v, from[1] + delta[1] * v, from[2] + delta[2] * v])
+                    },
+                );
+            });
+        }
+    }
+
+    fn fill_shaded(&mut self, canvas: &mut Canvas, runs: Runs, [depth, rise]: [[f64; 3]; 2], range: [f64; 2]) {
         let &Block { scene, building, .. } = self.block;
         let [from, to] = self.colors;
         let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let h_span = building.height - building.base;
-        setup.runs_dyn(&mut |y, left, right| {
+        runs(&mut |y, left, right| {
             let cy = y as f64 + 0.5;
             let [d, r] = [depth, rise].map(|p| p[1] * cy + p[2]);
             canvas.put_row(
@@ -1515,7 +1536,7 @@ impl<'a> Wall<'a> {
     fn fill_pattern(
         &mut self,
         canvas: &mut Canvas,
-        setup: &raster::Setup,
+        runs: Runs,
         texture: &super::Pattern,
         [depth, rise]: [[f64; 3]; 2],
         range: [f64; 2],
@@ -1524,7 +1545,7 @@ impl<'a> Wall<'a> {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let [low, high] = self.gradient;
         let h_span = building.height - building.base;
-        setup.runs_dyn(&mut |y, left, right| {
+        runs(&mut |y, left, right| {
             for x in left..right {
                 let pixel = [x as f64 + 0.5, y as f64 + 0.5];
                 let q = side(depth, pixel).clamp(range[0], range[1]);

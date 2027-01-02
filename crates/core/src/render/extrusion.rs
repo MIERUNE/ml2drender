@@ -242,6 +242,31 @@ fn tile_to_screen<'a>(layer: &Layer, ctx: &'a Ctx, tile: &super::RenderTile) -> 
     }
 }
 
+/// The part of a tile, in tile units, with the footprints that show in `view` of output pixels.
+/// `None` where the output is not affine.
+fn tile_part(layer: &Layer, ctx: &Ctx, tile: &super::RenderTile, [x0, y0, x1, y1]: [f64; 4]) -> Option<[f64; 4]> {
+    if ctx.transform.is_projected() {
+        return None;
+    }
+    let to_screen = tile_to_screen(layer, ctx, tile);
+    let [o, u, v] = [[0., 0.], [super::EXTENT, 0.], [0., super::EXTENT]].map(to_screen);
+    let [u, v] = [u, v].map(|p| [0, 1].map(|k| (p[k] - o[k]) / super::EXTENT));
+    let area = u[0] * v[1] - u[1] * v[0];
+    let mut part = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for [x, y] in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+        let (x, y) = (x - o[0], y - o[1]);
+        let p = [(x * v[1] - y * v[0]) / area, (y * u[0] - x * u[1]) / area];
+        part = [part[0].min(p[0]), part[1].min(p[1]), part[2].max(p[0]), part[3].max(p[1])];
+    }
+    part.iter().all(|v| v.is_finite()).then_some(part)
+}
+
+/// The whole output with `pad` pixels around it.
+fn padded_view(ctx: &Ctx, pad: f64) -> [f64; 4] {
+    let [w, h] = ctx.transform.pixel_size().map(|v| v as f64);
+    [-pad, -pad, w + pad, h + pad]
+}
+
 /// Whether a projected output has no place for some of the points.
 fn off_map(ctx: &Ctx, points: &[[f64; 2]]) -> bool {
     ctx.transform.is_projected() && points.iter().flatten().any(|v| !v.is_finite())
@@ -312,7 +337,9 @@ pub(crate) fn query(
     if !m_per_px.is_finite() {
         return;
     }
-    let buildings = Buildings::new(layer, ctx, tiles);
+    let view = padded_view(ctx, 1.);
+    let buildings =
+        Buildings::new(layer, ctx, tiles, |tile| tile_part(layer, ctx, tile, view).filter(|_| tilt.is_none()), false);
     if perspective {
         let light = LightParams::eval(ctx.light, ctx);
         return perspective::draw(
@@ -456,7 +483,21 @@ pub fn draw_fill_extrusion(
     if ctx.transform.warp().is_some_and(|w| w.is_globe()) || tiles.is_empty() {
         return;
     }
-    let buildings = Buildings::new(layer, ctx, tiles);
+    let ground = Occlusion::ground(layer, ctx);
+    let (ao_intensity, ao_radius_m) = (ground.intensity as f32, ground.radius);
+    let mut light = LightParams::eval(ctx.light, ctx);
+    let has_ao = ao_intensity > 0.0 && ao_radius_m > 0.0;
+    // Seen from above its center, a building leans outwards, so one whose footprint is out of view never
+    // shows. It can still darken the ground.
+    let pad = match (perspective, light.casts_shadows() || has_ao) {
+        (true, false) => Some(1.),
+        (false, _) => Some(MAX_PAD_PX as f64),
+        (true, true) => None,
+    };
+    // A level roof in plain light needs nothing but its edges.
+    let outlines = pad == Some(1.) && tilt.is_none() && !ctx.transform.is_projected() && index.is_none();
+    let view = pad.filter(|_| tilt.is_none()).map(|pad| padded_view(ctx, pad));
+    let buildings = Buildings::new(layer, ctx, tiles, |tile| tile_part(layer, ctx, tile, view?), outlines);
     let opacity = buildings.uniform_opacity();
     if opacity == Some(0.) {
         if perspective
@@ -467,17 +508,13 @@ pub fn draw_fill_extrusion(
         }
         return;
     }
-    let ground = Occlusion::ground(layer, ctx);
-
-    let mut light = LightParams::eval(ctx.light, ctx);
     // A uniform opacity scales the light once. Otherwise each ray tracks its casters' weights.
     light.shadow_intensity *= opacity.unwrap_or(1.);
     let m_per_px = meters_per_pixel(ctx);
     if !m_per_px.is_finite() {
         return;
     }
-    let (ao_intensity, ao_radius_m) = (ground.intensity as f32, ground.radius);
-    let ao_radius_px = if ao_intensity > 0.0 && ao_radius_m > 0.0 { (ao_radius_m / m_per_px) as f32 } else { 0.0 };
+    let ao_radius_px = if has_ao { (ao_radius_m / m_per_px) as f32 } else { 0.0 };
     let ao = field::Ao { intensity: if ao_radius_px > 0.0 { ao_intensity } else { 0.0 }, radius_m: ao_radius_m };
 
     let [x0, y0, x1, y1] = target.clip;
