@@ -574,6 +574,9 @@ impl Canvas<'_> {
     }
 }
 
+/// Calls back with each run of pixels of a shape: its row, its first column and the one after its last.
+type Runs<'a> = &'a dyn Fn(&mut dyn FnMut(usize, usize, usize));
+
 /// A corner: the output pixel, one over the distance, and how far up the wall it is over that distance.
 type Corner = [f64; 4];
 
@@ -659,6 +662,7 @@ pub(super) fn draw(
     let eye_m = tilt.map_or(f64::INFINITY, |t| focal * t.cos / px_per_m);
     let (mut screen, mut base_pts, mut top_pts, mut placed) = (Vec::new(), Vec::new(), Vec::new(), None);
 
+    let mut scan = raster::Scan::default();
     let mut wall_origins = crate::hash::HashMap::default();
     buildings.visit(|i, building| {
         let alpha = if opacity.is_some() { 255 } else { (building.opacity * 255.).round().max(1.) as u8 };
@@ -1009,6 +1013,20 @@ pub(super) fn draw(
                         });
                     }
                 } else if let Some(canvas) = &mut canvas {
+                    let mut spare = Vec::new();
+                    let triangles = match footprint.outline {
+                        Some(edges) => {
+                            if scan.runs(clip, &top_pts, edges, |y, from, to, _| {
+                                canvas.put_run(y, from, to, depth, sunlit)
+                            }) {
+                                &[]
+                            } else {
+                                spare.extend(footprint.triangulate());
+                                spare.as_slice()
+                            }
+                        }
+                        None => triangles,
+                    };
                     for triangle in triangles {
                         let Some(setup) = raster::Setup::new(clip, triangle.map(|i| top_pts[i as usize])) else {
                             continue;
@@ -1144,146 +1162,160 @@ pub(super) fn draw(
                         let [x, y] = at(p, w);
                         [x, y, 1. / w, up / w]
                     };
+                    let mut shade_runs = |runs: Runs, [depth, rise]: [[f64; 3]; 2], range: [f64; 2]| {
+                        let Some(canvas) = &mut canvas else { return };
+                        let opaque = canvas.colors.is_empty();
+                        let no_cull = !canvas.target.cull;
+                        if let Some(texture) = wall_pattern.as_ref().or(pattern.as_ref()) {
+                            let [lo, hi] = if gradient { [low, high] } else { [1.; 2] };
+                            runs(&mut |y, left, right| {
+                                for x in left..right {
+                                    let pixel = [x as f64 + 0.5, y as f64 + 0.5];
+                                    let q = side(depth, pixel).clamp(range[0], range[1]);
+                                    canvas.put_rgba(x, y, q as f32, || {
+                                        // Invert perspective at the actual depth, including
+                                        // clipped corners and the eaves of a shaped roof.
+                                        let p = ground(pixel, 1. / q);
+                                        let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (length * length))
+                                            .clamp(0., 1.);
+                                        let along = edge[0] + t * (edge[1] - edge[0]);
+                                        let v = (side(rise, pixel) / q).clamp(0., 1.);
+                                        let z = building.base + h_span * v;
+                                        let shade = light.pattern_light(facing, lo + (hi - lo) * v as f32, 0.);
+                                        pack(texture.wall(along, z, dim(shade, p, z as f32)))
+                                    });
+                                }
+                            });
+                        } else if plain && let Some(flat_rgb) = flat {
+                            runs(&mut |y, left, right| {
+                                let start = depth[1] * (y as f64 + 0.5) + depth[2];
+                                canvas.put_plane(y, left, right, [depth[0], start], range, flat_rgb);
+                            });
+                        } else if plain {
+                            let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+                            runs(&mut |y, left, right| {
+                                let cy = y as f64 + 0.5;
+                                let [d, r] = [depth, rise].map(|p| p[1] * cy + p[2]);
+                                if no_cull && opaque {
+                                    let row = y * canvas.target.w;
+                                    let depths = &mut canvas.target.depth[row + left..row + right];
+                                    let pixels = &mut canvas.target.px[row + left..row + right];
+                                    for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
+                                        let cx = (left + k) as f64 + 0.5;
+                                        let q = (depth[0] * cx + d).clamp(range[0], range[1]);
+                                        let qf = q as f32;
+                                        if qf >= *nearest {
+                                            let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
+                                            let [cr, cg, cb] = round([
+                                                from[0] + delta[0] * v,
+                                                from[1] + delta[1] * v,
+                                                from[2] + delta[2] * v,
+                                            ]);
+                                            *px = [cr, cg, cb, alpha];
+                                            *nearest = qf;
+                                        }
+                                    }
+                                } else if no_cull {
+                                    let row = y * canvas.target.w;
+                                    let crow = (y - y0) * (x1 - x0);
+                                    let depths = &mut canvas.target.depth[row + left..row + right];
+                                    let pixels = &mut canvas.colors[crow + left - x0..crow + right - x0];
+                                    for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
+                                        let cx = (left + k) as f64 + 0.5;
+                                        let q = (depth[0] * cx + d).clamp(range[0], range[1]);
+                                        let qf = q as f32;
+                                        if qf > *nearest || (qf == *nearest && px[3] == 0) {
+                                            let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
+                                            let [cr, cg, cb] = round([
+                                                from[0] + delta[0] * v,
+                                                from[1] + delta[1] * v,
+                                                from[2] + delta[2] * v,
+                                            ]);
+                                            *px = [cr, cg, cb, alpha];
+                                            *nearest = qf;
+                                        }
+                                    }
+                                } else {
+                                    for x in left..right {
+                                        let cx = x as f64 + 0.5;
+                                        let q = (depth[0] * cx + d).clamp(range[0], range[1]);
+                                        canvas.put(x, y, q as f32, || {
+                                            let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
+                                            round([
+                                                from[0] + delta[0] * v,
+                                                from[1] + delta[1] * v,
+                                                from[2] + delta[2] * v,
+                                            ])
+                                        });
+                                    }
+                                }
+                            });
+                        } else {
+                            let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+                            runs(&mut |y, left, right| {
+                                let cy = y as f64 + 0.5;
+                                let [d, r] = [depth, rise].map(|p| p[1] * cy + p[2]);
+                                if no_cull && opaque {
+                                    let row = y * canvas.target.w;
+                                    let depths = &mut canvas.target.depth[row + left..row + right];
+                                    let pixels = &mut canvas.target.px[row + left..row + right];
+                                    for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
+                                        let cx = (left + k) as f64 + 0.5;
+                                        let q = (depth[0] * cx + d).clamp(range[0], range[1]);
+                                        let qf = q as f32;
+                                        if qf >= *nearest {
+                                            let v = ((rise[0] * cx + r) / q).clamp(0., 1.);
+                                            let vf = v as f32;
+                                            let rgb = [
+                                                from[0] + delta[0] * vf,
+                                                from[1] + delta[1] * vf,
+                                                from[2] + delta[2] * vf,
+                                            ];
+                                            let z = building.base + h_span * v;
+                                            let [cr, cg, cb] = round(dim(rgb, ground([cx, cy], 1. / q), z as f32));
+                                            *px = [cr, cg, cb, alpha];
+                                            *nearest = qf;
+                                        }
+                                    }
+                                } else {
+                                    for x in left..right {
+                                        let cx = x as f64 + 0.5;
+                                        let q = (depth[0] * cx + d).clamp(range[0], range[1]);
+                                        canvas.put(x, y, q as f32, || {
+                                            let v = ((rise[0] * cx + r) / q).clamp(0., 1.);
+                                            let vf = v as f32;
+                                            let rgb = [
+                                                from[0] + delta[0] * vf,
+                                                from[1] + delta[1] * vf,
+                                                from[2] + delta[2] * vf,
+                                            ];
+                                            let z = building.base + h_span * v;
+                                            round(dim(rgb, ground([cx, cy], 1. / q), z as f32))
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    };
+                    let level = roof.is_none() && tilt.is_none();
                     let mut draw_panel_quad = |corners: &[Corner], range: [f64; 2]| {
+                        // Below a level roof, the whole wall is one plane with parallel edges.
+                        if level
+                            && index.is_none()
+                            && let &[a, b, c, d] = corners
+                        {
+                            if let Some(setup) = raster::Setup::quad(clip, [a, b, c, d].map(|c| [c[0], c[1]])) {
+                                let planes = [2, 3].map(|k| plane(&[d, c, a], k));
+                                shade_runs(&|f| setup.runs_dyn(f), planes, range);
+                            }
+                            return;
+                        }
                         for tri in fan(corners) {
                             if let Some(hits) = &mut index {
                                 hits.building_face(tri.map(|[x, y, z, _]| [x, y, z]));
                             }
-                            let Some(canvas) = &mut canvas else { continue };
-                            let opaque = canvas.colors.is_empty();
-                            let no_cull = !canvas.target.cull;
                             let Some(setup) = raster::Setup::new(clip, tri.map(|c| [c[0], c[1]])) else { continue };
-                            let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
-                            if let Some(texture) = wall_pattern.as_ref().or(pattern.as_ref()) {
-                                let [lo, hi] = if gradient { [low, high] } else { [1.; 2] };
-                                setup.runs_dyn(&mut |y, left, right| {
-                                    for x in left..right {
-                                        let pixel = [x as f64 + 0.5, y as f64 + 0.5];
-                                        let q = side(depth, pixel).clamp(range[0], range[1]);
-                                        canvas.put_rgba(x, y, q as f32, || {
-                                            // Invert perspective at the actual depth, including
-                                            // clipped corners and the eaves of a shaped roof.
-                                            let p = ground(pixel, 1. / q);
-                                            let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (length * length))
-                                                .clamp(0., 1.);
-                                            let along = edge[0] + t * (edge[1] - edge[0]);
-                                            let v = (side(rise, pixel) / q).clamp(0., 1.);
-                                            let z = building.base + h_span * v;
-                                            let shade = light.pattern_light(facing, lo + (hi - lo) * v as f32, 0.);
-                                            pack(texture.wall(along, z, dim(shade, p, z as f32)))
-                                        });
-                                    }
-                                });
-                            } else if plain && let Some(flat_rgb) = flat {
-                                setup.runs_dyn(&mut |y, left, right| {
-                                    let start = depth[1] * (y as f64 + 0.5) + depth[2];
-                                    canvas.put_plane(y, left, right, [depth[0], start], range, flat_rgb);
-                                });
-                            } else if plain {
-                                let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-                                setup.runs_dyn(&mut |y, left, right| {
-                                    let cy = y as f64 + 0.5;
-                                    let [d, r] = [depth, rise].map(|p| p[1] * cy + p[2]);
-                                    if no_cull && opaque {
-                                        let row = y * canvas.target.w;
-                                        let depths = &mut canvas.target.depth[row + left..row + right];
-                                        let pixels = &mut canvas.target.px[row + left..row + right];
-                                        for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
-                                            let cx = (left + k) as f64 + 0.5;
-                                            let q = (depth[0] * cx + d).clamp(range[0], range[1]);
-                                            let qf = q as f32;
-                                            if qf >= *nearest {
-                                                let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
-                                                let [cr, cg, cb] = round([
-                                                    from[0] + delta[0] * v,
-                                                    from[1] + delta[1] * v,
-                                                    from[2] + delta[2] * v,
-                                                ]);
-                                                *px = [cr, cg, cb, alpha];
-                                                *nearest = qf;
-                                            }
-                                        }
-                                    } else if no_cull {
-                                        let row = y * canvas.target.w;
-                                        let crow = (y - y0) * (x1 - x0);
-                                        let depths = &mut canvas.target.depth[row + left..row + right];
-                                        let pixels = &mut canvas.colors[crow + left - x0..crow + right - x0];
-                                        for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
-                                            let cx = (left + k) as f64 + 0.5;
-                                            let q = (depth[0] * cx + d).clamp(range[0], range[1]);
-                                            let qf = q as f32;
-                                            if qf > *nearest || (qf == *nearest && px[3] == 0) {
-                                                let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
-                                                let [cr, cg, cb] = round([
-                                                    from[0] + delta[0] * v,
-                                                    from[1] + delta[1] * v,
-                                                    from[2] + delta[2] * v,
-                                                ]);
-                                                *px = [cr, cg, cb, alpha];
-                                                *nearest = qf;
-                                            }
-                                        }
-                                    } else {
-                                        for x in left..right {
-                                            let cx = x as f64 + 0.5;
-                                            let q = (depth[0] * cx + d).clamp(range[0], range[1]);
-                                            canvas.put(x, y, q as f32, || {
-                                                let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
-                                                round([
-                                                    from[0] + delta[0] * v,
-                                                    from[1] + delta[1] * v,
-                                                    from[2] + delta[2] * v,
-                                                ])
-                                            });
-                                        }
-                                    }
-                                });
-                            } else {
-                                let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-                                setup.runs_dyn(&mut |y, left, right| {
-                                    let cy = y as f64 + 0.5;
-                                    let [d, r] = [depth, rise].map(|p| p[1] * cy + p[2]);
-                                    if no_cull && opaque {
-                                        let row = y * canvas.target.w;
-                                        let depths = &mut canvas.target.depth[row + left..row + right];
-                                        let pixels = &mut canvas.target.px[row + left..row + right];
-                                        for (k, (px, nearest)) in pixels.iter_mut().zip(depths.iter_mut()).enumerate() {
-                                            let cx = (left + k) as f64 + 0.5;
-                                            let q = (depth[0] * cx + d).clamp(range[0], range[1]);
-                                            let qf = q as f32;
-                                            if qf >= *nearest {
-                                                let v = ((rise[0] * cx + r) / q).clamp(0., 1.);
-                                                let vf = v as f32;
-                                                let rgb = [
-                                                    from[0] + delta[0] * vf,
-                                                    from[1] + delta[1] * vf,
-                                                    from[2] + delta[2] * vf,
-                                                ];
-                                                let z = building.base + h_span * v;
-                                                let [cr, cg, cb] = round(dim(rgb, ground([cx, cy], 1. / q), z as f32));
-                                                *px = [cr, cg, cb, alpha];
-                                                *nearest = qf;
-                                            }
-                                        }
-                                    } else {
-                                        for x in left..right {
-                                            let cx = x as f64 + 0.5;
-                                            let q = (depth[0] * cx + d).clamp(range[0], range[1]);
-                                            canvas.put(x, y, q as f32, || {
-                                                let v = ((rise[0] * cx + r) / q).clamp(0., 1.);
-                                                let vf = v as f32;
-                                                let rgb = [
-                                                    from[0] + delta[0] * vf,
-                                                    from[1] + delta[1] * vf,
-                                                    from[2] + delta[2] * vf,
-                                                ];
-                                                let z = building.base + h_span * v;
-                                                round(dim(rgb, ground([cx, cy], 1. / q), z as f32))
-                                            });
-                                        }
-                                    }
-                                });
-                            }
+                            shade_runs(&|f| setup.runs_dyn(f), [2, 3].map(|k| plane(&tri, k)), range);
                         }
                     };
                     // The height of a wall at its two ends, and how much of the whole height that is.

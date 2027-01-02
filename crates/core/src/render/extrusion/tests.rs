@@ -1891,6 +1891,31 @@ fn perspective_shows_walls_and_the_nearest_surface_in_any_order() {
     assert!(shades.len() > 10, "so does one that runs east");
 }
 
+#[test]
+fn plain_buildings_match_the_path_with_shadows_at_every_edge() {
+    let draw = |shape: &serde_json::Value, opacity: f64, shadow: f64, view: View| {
+        let mut style = town(0.);
+        style["light"]["shadow-intensity"] = json!(shadow);
+        style["layers"][1]["layout"]["fill-extrusion-roof-shape"] = shape.clone();
+        let paint = style["layers"][1]["paint"].as_object_mut().unwrap();
+        paint.retain(|name, _| !name.contains("ambient-occlusion"));
+        paint["fill-extrusion-opacity"] = json!(opacity);
+        render_geojson(style, view)
+    };
+    for shape in [json!("flat"), json!(["get", "shape"])] {
+        for opacity in [0.7, 1.] {
+            for (center, bearing) in [([0., 0.], 0.), ([0.0021, 0.0013], 31.), ([-0.0045, 0.003], 200.)] {
+                // Small enough to cut buildings on all sides and to leave others out of view.
+                let view = || View { width: 171, height: 123, ..camera_view(center, bearing) };
+                let plain = draw(&shape, opacity, 0., view());
+                assert!(plain.as_chunks::<4>().0.iter().any(|p| p != &plain[..4]));
+                // Too weak to change a color, but it keeps every building and its triangles.
+                assert!(plain == draw(&shape, opacity, 1e-9, view()), "{shape} {opacity} {center:?} {bearing}");
+            }
+        }
+    }
+}
+
 fn tilted(style: &serde_json::Value, view: View, pitch: f64) -> Vec<u8> {
     let mut r = Renderer::new(&style.to_string(), view).unwrap();
     assert!(r.set_pitch(pitch));
