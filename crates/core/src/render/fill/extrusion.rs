@@ -754,11 +754,8 @@ fn build_mesh(
                             };
                             match normal {
                                 None => {
-                                    let lit = std::array::from_fn(|i| {
-                                        let [x, y, _] = tri[i];
-                                        let n = profile.smooth_normal([x, y], meter);
-                                        (world(lifted[i]), light.incidence(n))
-                                    });
+                                    let normals = profile.corner_normals(tri, meter);
+                                    let lit = std::array::from_fn(|i| (world(lifted[i]), light.incidence(normals[i])));
                                     camera.clip_triangle(lit, &mut write);
                                 }
                                 Some(n) => {
@@ -770,13 +767,7 @@ fn build_mesh(
                             return;
                         }
                         let (n_lo, n_hi) = match normal {
-                            None => {
-                                let normals = std::array::from_fn(|i| {
-                                    let [x, y, _] = tri[i];
-                                    profile.smooth_normal([x, y], meter)
-                                });
-                                pack_curved_normals(normals)
-                            }
+                            None => pack_curved_normals(profile.corner_normals(tri, meter)),
                             Some(n) => pack_planar_normal(n),
                         };
                         let words = [roof_rgba, n_lo, n_hi];

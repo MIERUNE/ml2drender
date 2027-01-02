@@ -144,9 +144,10 @@ pub(crate) fn globe_extrusions(
                     let color = u32::from_le_bytes([r, g, b, byte(opacity)]);
                     let mut emit = |tri: [Vertex; 3]| {
                         cut(tri, grid, &mut buffers, |tri| {
-                            let vertices = tri.map(|[x, y, h]| {
-                                let n = normal.unwrap_or_else(|| profile.smooth_normal([x, y], meter));
-                                let [e, s, u] = n.map(|v| (v * 127.).round() as i8 as u8);
+                            let normals = normal.map_or_else(|| profile.corner_normals(tri, meter), |n| [n; 3]);
+                            let vertices: [_; 3] = std::array::from_fn(|i| {
+                                let [x, y, h] = tri[i];
+                                let [e, s, u] = normals[i].map(|v| (v * 127.).round() as i8 as u8);
                                 let (grad, ao) = shade(h);
                                 let [near, far] = reach.map_or(0, |reach| reach.at([x, y])).to_le_bytes();
                                 [

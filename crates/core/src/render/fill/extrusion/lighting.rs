@@ -11,7 +11,10 @@ pub(crate) struct ExtrusionLight {
     direction: Vertex,
     ambient: Vertex,
     direct: Vertex,
+    /// How much of the sunlight a shadow takes away.
     pub(crate) shadow: f64,
+    /// How much of the light of the ground is ambient, and how much is sunlight.
+    ground: [f64; 2],
 }
 
 impl ExtrusionLight {
@@ -19,13 +22,15 @@ impl ExtrusionLight {
         let parsed = SceneLight::eval(light, ctx);
         // Normals and shadow offsets share the same north-up coordinates.
         // The executor turns the whole mask with the map.
-        let direction =
-            SunDirection::new(parsed.map_azimuth_rad(ctx), parsed.polar_deg.clamp(0., 88.).to_radians()).vector(1.);
+        let direction = SunDirection::new(parsed.map_azimuth_rad(ctx), parsed.polar_rad()).vector(1.);
         let intensity = f64::from(parsed.intensity);
         let ambient = parsed.ambient();
         let color = parsed.color.map(f64::from);
         let shadow = f64::from(parsed.shadow_intensity);
+        // One darkness for all channels. They only differ with an ambient light of another color than the sun.
+        let ground = parsed.ground_shares().map(|[r, g, b]| f64::from(0.2126 * r + 0.7152 * g + 0.0722 * b));
         Self {
+            ground,
             radius: parsed.radius,
             intensity: parsed.intensity,
             explicit_ambient: ambient.is_some(),
@@ -106,6 +111,16 @@ impl ExtrusionLight {
         ([x, y, z, self.intensity], self.ambient.map(|v| v as f32), self.direct.map(|v| v as f32))
     }
 
+    /// How dark a shadow makes the ground.
+    pub(crate) fn ground_shadow(&self) -> f64 {
+        self.shadow * self.ground[1]
+    }
+
+    /// How dark occlusion of this strength makes the ground. It adds to that of a shadow.
+    pub(crate) fn ground_occlusion(&self, strength: f64) -> f64 {
+        strength * self.ground[0]
+    }
+
     /// Where a point casts its shadow, for each unit of its height.
     pub(crate) fn sun(&self) -> [f64; 2] {
         if self.shadow > 0. {
@@ -117,8 +132,8 @@ impl ExtrusionLight {
     }
 }
 
-// Units of a tile on the flat map, before rotation and draping. The GPU takes
-// the maximum darkness so overlaps and shared edges never stack.
+// Units of a tile on the flat map, before rotation and draping. Shadows and contacts each
+// take their maximum darkness, so that overlaps and shared edges never stack.
 #[derive(Default)]
 pub(crate) struct Effects {
     pub(crate) shadows: Vec<[u32; 4]>,

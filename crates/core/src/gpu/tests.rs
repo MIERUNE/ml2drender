@@ -1373,6 +1373,63 @@ fn software_views_leave_out_buildings_without_their_image() {
     }
 }
 
+/// Flat maps draw buildings tile by tile, and a map on a grid of heights draws meshes. Level ground shows the same.
+#[test]
+#[cfg(feature = "cpu-extrusion")]
+fn buildings_on_level_ground_look_like_those_of_a_flat_map() {
+    let square = [[-4., -3.], [4., -3.], [4., 3.], [-4., 3.]];
+    // The middle of this one does not see all of its edges.
+    let bent = [[-4., -4.], [4., -4.], [4., -1.6], [-1.6, -1.6], [-1.6, 4.], [-4., 4.]];
+    let view = View { center: [0.044, 0.044], zoom: 15.5, width: 384, height: 384, ..view() };
+    let mut shares = Vec::new();
+    let plain_light = json!({});
+    let shadow = json!({"shadow-intensity":0.6});
+    let sky = json!({"shadow-intensity":0.8,"intensity":0.7,"ambient-intensity":0.2,"position":[1.15,120,50]});
+    for (ring, shape, light, occlusion) in [
+        (&square[..], "flat", &shadow, 0.),
+        (&square, "flat", &sky, 0.),
+        (&square, "flat", &plain_light, 0.9),
+        // Here a shadow and the occlusion by walls overlap.
+        (&square, "gabled", &shadow, 0.9),
+        (&square, "round", &plain_light, 0.),
+        (&square, "dome", &plain_light, 0.),
+        (&bent, "dome", &plain_light, 0.),
+        (&bent, "pyramidal", &plain_light, 0.),
+    ] {
+        let features: Vec<_> = (0..9)
+            .map(|i| {
+                let [x, y] = [i % 3, i / 3].map(|k| 0.044 + (f64::from(k) - 1.) * 2e-3);
+                parcel(i as usize, &ring.iter().map(|p| [x + p[0] * 1e-4, y + p[1] * 1e-4]).collect::<Vec<_>>())
+            })
+            .collect();
+        let layers = [
+            json!({"id":"ground","type":"background","paint":{"background-color":"#eee"}}),
+            json!({"id":"b","type":"fill-extrusion","source":"s","layout":{"fill-extrusion-roof-shape":shape},"paint":{
+                "fill-extrusion-color":"#c0a080","fill-extrusion-height":90,
+                "fill-extrusion-ambient-occlusion-ground-radius":40,
+                "fill-extrusion-ambient-occlusion-ground-intensity":occlusion}}),
+        ];
+        let mut style: J = serde_json::from_str(&document(&features, &layers)).unwrap();
+        style["light"] = light.clone();
+        let draw = |grid: bool| {
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            if grid {
+                r.set_terrain([-1., -1., 1., 1.], [2, 2], vec![0.; 4]).unwrap();
+            }
+            r.render_at_pitch(50.).unwrap()
+        };
+        let (flat, mesh) = (draw(false), draw(true));
+        let apart = |p: &[u8; 4], q: &[u8; 4]| p.iter().zip(q).any(|(a, b)| a.abs_diff(*b) > 12);
+        let pixels = |p: &[u8]| p.as_chunks::<4>().0.to_vec();
+        let far = pixels(&flat).iter().zip(&pixels(&mesh)).filter(|(p, q)| apart(p, q)).count();
+        let plain = pixels(&flat).iter().filter(|p| **p != [238, 238, 238, 255]).count();
+        assert!(plain > 12_000, "{plain}");
+        shares.push((far as f64 / plain as f64, shape, light, occlusion));
+    }
+    // Only the smooth edges of the shadows and roofs may differ.
+    assert!(shares.iter().all(|(share, ..)| *share < 0.03), "{shares:#?}");
+}
+
 #[test]
 fn walls_in_two_tiles_have_one_pattern_on_a_globe() {
     let edge = 360. / 4096.;

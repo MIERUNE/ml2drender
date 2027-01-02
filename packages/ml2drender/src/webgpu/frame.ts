@@ -45,7 +45,10 @@ export interface Header {
     /** The shift of a shadow in units of a tile, for each meter of height. */
     sun?: [number, number];
     contacts?: number;
+    /** How much sunlight a shadow takes away, and how dark that makes the ground. */
     shadow?: number;
+    groundShadow?: number;
+    /** How dark occlusion makes the ground next to a wall, and how far it reaches in units of a tile. */
     ao?: [number, number];
     perspective?: [number, number, number, number];
     light?: { dir: [number, number, number, number]; ambient: [number, number, number, number]; direct: [number, number, number, number]; gradient: number; explicitAmbient: boolean };

@@ -737,7 +737,7 @@ export class Executor {
         data[at + 21] = d.pattern.rise!;
       }
       if (d.ao) {
-        data[at + 12] = d.shadow!;
+        data[at + 12] = d.groundShadow!;
         data.set(d.ao, at + 13);
         data[at + 15] = 0;
         data.set(d.sun!, at + 16);
@@ -919,12 +919,12 @@ export class Executor {
       this.#msaa?.release();
     }
     // The layers have independent contact radii and intensities, but
-    // all contribute to one max mask, composited once before the buildings.
+    // all contribute to the same mask, composited once before the buildings.
     if (effectIndex < 0) this.#effects?.release();
     const effectLayers = (part: number) => draws.slice(effectIndex, effectEnd).map((d, i) => ({
       offset: (part * draws.length + effectIndex + i) * 256, vertices: this.#meshes.get(d.mesh)!.buffers.vertex!,
       rows: d.pieces[0]![1], contacts: d.contacts ?? 0, mesh: d.mesh,
-      transform: [...this.#within(d.toScreen, parts[part]!), ...this.#turnedWithin(d.rotation!, parts[part]!, width, height)], shadow: d.shadow!, sun: d.sun!, ao: d.ao!,
+      transform: [...this.#within(d.toScreen, parts[part]!), ...this.#turnedWithin(d.rotation!, parts[part]!, width, height)], shadow: d.groundShadow!, sun: d.sun!, ao: d.ao!,
       place: [parts[part]!.scale, d.tilt],
     }));
     if (effectIndex >= 0) {

@@ -268,8 +268,9 @@ pub(super) fn eval_pitched_roof(
             let nu = (du / frame.half_u).clamp(-1.0, 1.0);
             let h_frac = (1.0 - nu * nu).max(0.0).sqrt() as f32;
             let z = eaves + rise * h_frac;
-            let dz_du_m = -(nu as f32 * rise) / ((frame.half_u * m_per_px) as f32 * h_frac.max(0.18));
-            let n = normalize3([-frame.u[0] as f32 * dz_du_m, -frame.u[1] as f32 * dz_du_m, 1.0]);
+            // The gradient times `h_frac`, which is 0 at the eaves, where the surface is vertical.
+            let slope = nu as f32 * rise / (frame.half_u * m_per_px) as f32;
+            let n = normalize3([frame.u[0] as f32 * slope, frame.u[1] as f32 * slope, h_frac]);
             (z, n)
         }
         RoofShape::Hipped | RoofShape::HalfHipped | RoofShape::Mansard => {
@@ -339,8 +340,9 @@ pub(super) fn eval_pitched_roof(
             let tf = t as f32;
             let h_frac = (1.0 - tf * tf).max(0.0).sqrt();
             let z = eaves + rise * h_frac;
-            let slope_factor = (rise * tf) / (h_frac.max(0.22) * m_per_px as f32);
-            let n = normalize3([grad_t[0] as f32 * slope_factor, grad_t[1] as f32 * slope_factor, 1.0]);
+            // The gradient times `h_frac`, as above.
+            let slope = rise * tf / m_per_px as f32;
+            let n = normalize3([grad_t[0] as f32 * slope, grad_t[1] as f32 * slope, h_frac]);
             (z, n)
         }
         RoofShape::Flat => (eaves + rise, [0.0, 0.0, 1.0]),

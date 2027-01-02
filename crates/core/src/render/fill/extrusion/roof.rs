@@ -13,7 +13,7 @@ enum Profile {
     Gambrel,
     Hip { aspect: f64, end: f64, mansard: bool },
     Round,
-    Dome { rectangular: bool },
+    Dome,
 }
 
 pub(super) struct Roof {
@@ -117,14 +117,10 @@ impl Roof {
                     }
                 }
                 if shape == RoofShape::Dome {
-                    // Retain a hemisphere over an elliptical footprint. For a
-                    // rectangle, taper smoothly all the way to its four edges
-                    // instead of cutting a circle through a coarse mesh.
-                    let rectangular = ring.iter().any(|&p| {
-                        let [u, v] = axes.map(|a| side(a, p));
-                        u * u + v * v > 1.05
-                    });
-                    Profile::Dome { rectangular }
+                    // The four faces of the box meet along its diagonals, as the wedges of a radial footprint do.
+                    cut(1., -1., 0.);
+                    cut(1., 1., 0.);
+                    Profile::Dome
                 } else {
                     Profile::Round
                 }
@@ -139,12 +135,12 @@ impl Roof {
     }
 
     pub(super) fn curved(&self) -> bool {
-        matches!(self.profile, Profile::Round | Profile::Dome { .. })
+        matches!(self.profile, Profile::Round | Profile::Dome)
     }
 
     // Analytic normal of the height field. Scale (-dh/dx, -dh/dy, 1)
     // by the normalized height to avoid division by zero at the eaves.
-    pub(super) fn smooth_normal(&self, p: Point, units_per_meter: f64) -> Vertex {
+    fn smooth_normal(&self, p: Point, units_per_meter: f64) -> Vertex {
         let [u, v] = self.uv(p);
         if let Some((t, [gx, gy])) = self.radial.as_ref().and_then(|r| r.eval(p)) {
             let slope = self.rise * units_per_meter * t;
@@ -154,23 +150,21 @@ impl Roof {
         }
         let (du, dv, z) = match self.profile {
             Profile::Round => (u, 0., (1. - u * u).sqrt()),
-            Profile::Dome { rectangular: false } => (u, v, (1. - u * u - v * v).max(0.).sqrt()),
-            Profile::Dome { rectangular: true } => {
-                let (a, b) = (1. - u * u, 1. - v * v);
-                if a.max(b) < 1e-10 {
-                    // The derivative depends on the path at a corner. Use
-                    // the diagonal limit for every triangle meeting there.
-                    (u, v, 1.)
-                } else {
-                    (u * b, v * a, (a * b).sqrt())
-                }
-            }
+            Profile::Dome if u.abs() >= v.abs() => (u, 0., (1. - u * u).sqrt()),
+            Profile::Dome => (0., v, (1. - v * v).sqrt()),
             _ => unreachable!("only curved roofs have smooth normals"),
         };
         let slope = |i: usize| self.rise * units_per_meter * (du * self.axes[0][i] + dv * self.axes[1][i]);
         let (x, y) = (slope(0), slope(1));
         let len = (x * x + y * y + z * z).sqrt();
         [x / len, y / len, z / len]
+    }
+
+    /// The normals at the corners of a part of a curved roof from `triangles`.
+    pub(super) fn corner_normals(&self, tri: [Vertex; 3], units_per_meter: f64) -> [Vertex; 3] {
+        // A dome has a crease between its faces. Take the side on which the triangle is.
+        let middle = [0, 1].map(|k| (tri[0][k] + tri[1][k] + tri[2][k]) / 3.);
+        tri.map(|[x, y, _]| self.smooth_normal(mix([x, y], middle, 1e-3), units_per_meter))
     }
 
     fn vertex(&self, p: Point) -> Vertex {
@@ -196,8 +190,7 @@ impl Roof {
                 if mansard { broken(r) } else { 1. - r }
             }
             Profile::Round => (1. - u * u).max(0.).sqrt(),
-            Profile::Dome { rectangular: true } => ((1. - u * u) * (1. - v * v)).sqrt(),
-            Profile::Dome { rectangular: false } => (1. - u * u - v * v).max(0.).sqrt(),
+            Profile::Dome => (1. - u.abs().max(v.abs()).powi(2)).sqrt(),
         };
         [p[0], p[1], self.top - self.rise * (1. - h)]
     }

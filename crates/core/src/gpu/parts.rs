@@ -485,8 +485,9 @@ impl<'a> Changes<'a> {
             if let Some(Ground { contacts, ao: [ao, radius], .. }) = ground {
                 // Lengths on the ground in units of the tile.
                 draw["contacts"] = json!(contacts);
-                draw["ao"] = json!([ao, radius * view.meter]);
+                draw["ao"] = json!([light.ground_occlusion(ao), radius * view.meter]);
                 draw["shadow"] = json!(light.shadow);
+                draw["groundShadow"] = json!(light.ground_shadow());
                 draw["sun"] = json!(light.sun().map(|v| v * view.meter));
                 if scene.ctx.globe.is_some() {
                     draw["tilt"] = json!(scene.tilt);
