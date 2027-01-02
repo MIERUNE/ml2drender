@@ -5,7 +5,7 @@ use crate::{
     hash::{HashMap, HashSet},
     tile::TileId,
 };
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, sync::Arc};
 
 // Match feature-state ID equivalence without allocating a decimal string for
 // every numeric ID. "7" aliases 7, while "07", "+7" and "-0" remain distinct.
@@ -206,7 +206,7 @@ impl GeoJsonIndex {
             }
             next = i + 1;
         }
-        self.hidden = Some(Rc::new(hidden));
+        self.hidden = Some(Arc::new(hidden));
     }
 
     /// The bounds of every feature, unless there are more than `limit`. Clusters depend on the zoom

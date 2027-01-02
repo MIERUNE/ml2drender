@@ -108,6 +108,52 @@ impl BitSet {
     }
 }
 
+/// The index of the mask each pixel belongs to, row by row. Up to 255 masks take one byte per pixel,
+/// a quarter of the picture the map is made for.
+#[derive(Clone, Debug)]
+pub(crate) enum Owners {
+    Bytes(Vec<u8>),
+    Words(Vec<u32>),
+}
+
+impl Owners {
+    /// A map of `len` pixels without a mask, for the indexes below `count`.
+    fn new(len: usize, count: usize) -> Self {
+        // The largest value means no mask.
+        if count <= u8::MAX as usize { Self::Bytes(vec![u8::MAX; len]) } else { Self::Words(vec![u32::MAX; len]) }
+    }
+
+    fn fill(&mut self, range: Range<usize>, id: u32) {
+        match self {
+            Self::Bytes(map) => map[range].fill(id as u8),
+            Self::Words(map) => map[range].fill(id),
+        }
+    }
+
+    #[inline(always)]
+    fn is(&self, i: usize, id: u32) -> bool {
+        match self {
+            Self::Bytes(map) => map[i] == id as u8,
+            Self::Words(map) => map[i] == id,
+        }
+    }
+
+    fn contains(&self, range: Range<usize>, id: u32) -> bool {
+        match self {
+            Self::Bytes(map) => map[range].contains(&(id as u8)),
+            Self::Words(map) => map[range].contains(&id),
+        }
+    }
+
+    fn for_each(&self, id: u32, f: impl FnMut(usize)) {
+        let len = match self {
+            Self::Bytes(map) => map.len(),
+            Self::Words(map) => map.len(),
+        };
+        (0..len).filter(|&i| self.is(i, id)).for_each(f);
+    }
+}
+
 /// Pixel coverage mask (like the stencil clip of a tile).
 #[derive(Clone, Debug)]
 pub struct Mask {
@@ -132,13 +178,13 @@ enum Coverage {
     Pixels(Arc<BitSet>),
     /// The pixels whose entry in a row-major map shared by disjoint masks is this one's index.
     // Presented fill indexes can outlive the renderer and move to the host thread.
-    Owner(Arc<Vec<u32>>, u32),
+    Owner(Arc<Owners>, u32),
 }
 
 impl Mask {
     /// Dense projected masks already share a complete tile ownership map.
     #[cfg(feature = "gpu-prototype")]
-    pub(crate) fn owners(&self) -> Option<&[u32]> {
+    pub(crate) fn owners(&self) -> Option<&Owners> {
         match &self.coverage {
             Coverage::Owner(map, _) => Some(map),
             _ => None,
@@ -285,16 +331,16 @@ impl Mask {
         count: usize,
         visit: impl FnOnce(&mut dyn FnMut(usize, usize, usize, usize, u32)),
     ) -> Vec<Mask> {
-        let dense_masks = |pixels: Vec<u32>| {
-            let owners = Arc::new(pixels);
+        let dense_masks = |owners: Owners| {
+            let owners = Arc::new(owners);
             (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Arc::clone(&owners), i) }).collect()
         };
         if count.saturating_mul(size_of::<Range<usize>>()) >= w.saturating_mul(size_of::<u32>()) {
-            let mut pixels = vec![u32::MAX; w * h];
+            let mut pixels = Owners::new(w * h, count);
             visit(&mut |y0, y1, x0, x1, id| {
                 if id != u32::MAX && x0 < x1 {
                     for y in y0..y1 {
-                        pixels[y * w + x0..y * w + x1].fill(id);
+                        pixels.fill(y * w + x0..y * w + x1, id);
                     }
                 }
             });
@@ -302,7 +348,7 @@ impl Mask {
         }
         let mut rows: Vec<Vec<Range<usize>>> = (0..count).map(|_| Vec::new()).collect();
         let mut bounds = vec![[usize::MAX, usize::MAX, 0usize, 0usize]; count];
-        let mut dense: Option<Vec<u32>> = None;
+        let mut dense: Option<Owners> = None;
         let mut max_y = 0usize;
         let mut emit = |y0: usize, y1: usize, x0: usize, x1: usize, id: u32| {
             if id == u32::MAX || x0 >= x1 || y0 >= y1 {
@@ -310,7 +356,7 @@ impl Mask {
             }
             if let Some(pixels) = &mut dense {
                 for y in y0..y1 {
-                    pixels[y * w + x0..y * w + x1].fill(id);
+                    pixels.fill(y * w + x0..y * w + x1, id);
                 }
                 return;
             }
@@ -334,7 +380,7 @@ impl Mask {
                 } else if run.end == x0 {
                     run.end = x1;
                 } else {
-                    let mut pixels = vec![u32::MAX; w * h];
+                    let mut pixels = Owners::new(w * h, count);
                     for (t_idx, tile) in rows.iter().enumerate() {
                         if tile.is_empty() {
                             continue;
@@ -344,12 +390,12 @@ impl Mask {
                         for (r, span) in tile[tb[1]..hi].iter().enumerate() {
                             if !span.is_empty() {
                                 let row = tb[1] + r;
-                                pixels[row * w + span.start..row * w + span.end].fill(t_idx as u32);
+                                pixels.fill(row * w + span.start..row * w + span.end, t_idx as u32);
                             }
                         }
                     }
                     for row in y..y1 {
-                        pixels[row * w + x0..row * w + x1].fill(id);
+                        pixels.fill(row * w + x0..row * w + x1, id);
                     }
                     dense = Some(pixels);
                     return;
@@ -394,7 +440,7 @@ impl Mask {
     #[cfg(test)]
     pub fn from_owners(w: usize, h: usize, count: usize, mut owners: impl Iterator<Item = u32>) -> Vec<Mask> {
         let dense = |pixels: Vec<u32>| {
-            let owners = Arc::new(pixels);
+            let owners = Arc::new(Owners::Words(pixels));
             (0..count as u32).map(|i| Mask { w, h, coverage: Coverage::Owner(Arc::clone(&owners), i) }).collect()
         };
         // Projected tile borders can curve. Store row intervals only when
@@ -461,7 +507,7 @@ impl Mask {
                 l < r && t < b && spans[t..b].iter().any(|span| span.start.max(l) < span.end.min(r))
             }
             Coverage::Pixels(bits) => (y0..y1).any(|r| bits.any_in_range(rows(r))),
-            Coverage::Owner(owners, i) => (y0..y1).any(|r| owners[rows(r)].contains(i)),
+            Coverage::Owner(owners, i) => (y0..y1).any(|r| owners.contains(rows(r), *i)),
         }
     }
 
@@ -472,7 +518,7 @@ impl Mask {
             Coverage::Rectangle { x: xs, y: ys } => x >= xs[0] && x < xs[1] && y >= ys[0] && y < ys[1],
             Coverage::Rows { rows, .. } => rows[y].contains(&x),
             Coverage::Pixels(bits) => bits.get(y * self.w + x),
-            Coverage::Owner(owners, i) => owners[y * self.w + x] == *i,
+            Coverage::Owner(owners, i) => owners.is(y * self.w + x, *i),
         }
     }
 
@@ -488,11 +534,7 @@ impl Mask {
             }
             Coverage::Owner(owners, i) => {
                 let mut bits = BitSet::zeroed(self.w * self.h);
-                for (idx, o) in owners.iter().enumerate() {
-                    if o == i {
-                        bits.set(idx);
-                    }
-                }
+                owners.for_each(*i, |idx| bits.set(idx));
                 self.coverage = Coverage::Pixels(Arc::new(bits));
             }
             Coverage::Pixels(_) => {}
@@ -513,11 +555,7 @@ impl Mask {
             }
             Coverage::Pixels(other) => bits.difference_with(other),
             Coverage::Owner(owners, i) => {
-                for (idx, o) in owners.iter().enumerate() {
-                    if o == i {
-                        bits.clear(idx);
-                    }
-                }
+                owners.for_each(*i, |idx| bits.clear(idx));
             }
         }
     }
@@ -639,5 +677,61 @@ mod tests {
         assert_eq!(clip, bbox);
         assert!(std::ptr::eq(mask.unwrap(), &quad));
         assert!(quad.draw_clip([0, 0, 64, 5]).is_none());
+    }
+
+    use proptest::prelude::*;
+
+    /// A picture's size, how many masks share it, and a seed for the blocks of each row band.
+    fn blocks() -> impl Strategy<Value = (usize, usize, usize, Vec<(usize, usize, usize, u32)>)> {
+        // 255 masks are the most that take one byte per pixel.
+        let count = prop_oneof![1..6usize, 250..260usize];
+        (1..80usize, 1..24usize, count).prop_flat_map(|(w, h, count)| {
+            // No mask, the first and the last one are likelier than by chance.
+            let id = prop_oneof![Just(u32::MAX), Just(0), Just(count as u32 - 1), 0..count as u32];
+            let block = (0..h, 1..5usize, 1..30usize, id);
+            (Just(w), Just(h), Just(count), proptest::collection::vec(block, 0..40))
+        })
+    }
+
+    proptest! {
+        /// Masks sharing a map answer as the index of each pixel does, however many they are.
+        #[test]
+        fn owner_blocks_match_pixels((w, h, count, blocks) in blocks()) {
+            let mut pixels = vec![u32::MAX; w * h];
+            let mut ends = vec![0; h];
+            let masks = Mask::from_owner_blocks(w, h, count, |emit| {
+                for &(y0, rows, len, id) in &blocks {
+                    let y1 = (y0 + rows).min(h);
+                    // Blocks go from left to right in every row, as the callers make them.
+                    let x0 = *ends[y0..y1].iter().max().unwrap();
+                    let x1 = (x0 + len).min(w);
+                    ends[y0..y1].fill(x1);
+                    (y0..y1).for_each(|y| pixels[y * w + x0..y * w + x1].fill(id));
+                    emit(y0, y1, x0, x1, id);
+                }
+            });
+            prop_assert_eq!(masks.len(), count);
+            let all = Mask::from_quad(w, h, [[0., 0.], [w as f64, 0.], [w as f64, h as f64], [0., h as f64]]);
+            for (id, mask) in masks.iter().enumerate() {
+                // A mask without pixels has no size.
+                let owned = |x: usize, y: usize| pixels[y * w + x] == id as u32;
+                let any = pixels.contains(&(id as u32));
+                let area = [w / 3, h / 3, w, h];
+                let inside = (area[1]..h).any(|y| (area[0]..w).any(|x| owned(x, y)));
+                prop_assert_eq!(mask.has_pixel_inside(area), inside);
+                if !any {
+                    prop_assert!(!mask.has_pixel_inside([0, 0, w, h]));
+                    continue;
+                }
+                let (mut rest, mut own) = (all.clone(), mask.clone());
+                rest.subtract(mask);
+                own.subtract(&Mask::from_quad(w, h, [[0., 0.], [1., 0.], [1., h as f64], [0., h as f64]]));
+                for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                    prop_assert_eq!(mask.get(x, y), owned(x, y));
+                    prop_assert_eq!(rest.get(x, y), !owned(x, y));
+                    prop_assert_eq!(own.get(x, y), owned(x, y) && x > 0);
+                }
+            }
+        }
     }
 }

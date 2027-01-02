@@ -2,7 +2,7 @@
 //! Read the declarations first, then convert each feature with the compiled
 //! options, without retaining a JSON tree alongside the spatial index.
 
-use super::{CompiledSource, Error, HashMap, J, Rc, edits};
+use super::{Arc, CompiledSource, Error, HashMap, J, edits};
 use crate::{geojson, source::Data};
 use serde_core::de::{DeserializeSeed, Deserializer, Error as _, IgnoredAny, MapAccess, Visitor};
 use serde_json::Map;
@@ -128,7 +128,7 @@ impl<'de> Visitor<'de> for Object<'_, '_> {
                             let mut keep = config.filter(script_check);
                             let rows = geojson::Rows { builder: Some((&mut builder, &mut keep)), checked: *checked };
                             let valid = map.next_value_seed(rows)?;
-                            *index = Rc::new(builder.finish());
+                            *index = Arc::new(builder.finish());
                             valid
                         } else {
                             map.next_value_seed(geojson::Rows { builder: None, checked: *checked })?

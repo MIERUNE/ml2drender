@@ -6,12 +6,12 @@ use crate::render::raster_layer::ParentFade;
 use crate::source::{Data, Source};
 use crate::style;
 use crate::tile::{RenderTile, TileId};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub(crate) struct ActiveRasterFade {
     parent_id: TileId,
-    parent_tex: Rc<image::Texture>,
+    parent_tex: Arc<image::Texture>,
     started_ms: f64,
     end_ms: f64,
 }
@@ -125,7 +125,7 @@ impl RasterFades {
                     self.pending = true;
                     out.insert(
                         data_id,
-                        ParentFade { parent_id: fade.parent_id, tex: Rc::clone(&fade.parent_tex), t: t as f32 },
+                        ParentFade { parent_id: fade.parent_id, tex: Arc::clone(&fade.parent_tex), t: t as f32 },
                     );
                 } else {
                     self.active.remove(&key);
@@ -140,7 +140,7 @@ impl RasterFades {
                 if !history.visible.contains(&(p, tile.wrap)) {
                     return None;
                 }
-                Some((p, Rc::clone(src.raster_texture(&p)?)))
+                Some((p, Arc::clone(src.raster_texture(&p)?)))
             }) {
                 // A reversal starts at the current mixture, even if a child
                 // comes back before it has finished fading out.
@@ -156,7 +156,7 @@ impl RasterFades {
                     key,
                     ActiveRasterFade {
                         parent_id,
-                        parent_tex: Rc::clone(&parent_tex),
+                        parent_tex: Arc::clone(&parent_tex),
                         started_ms,
                         end_ms: started_ms + duration_ms,
                     },
@@ -201,7 +201,7 @@ impl RasterFades {
             let weight = (1. - (now_ms - d.started_ms) / duration_ms).clamp(0., 1.);
             src.stamp_used(child, clock);
             resolved.push((d.tile, child));
-            out.insert(child, ParentFade { parent_id: d.parent, tex: Rc::clone(tex), t: weight as f32 });
+            out.insert(child, ParentFade { parent_id: d.parent, tex: Arc::clone(tex), t: weight as f32 });
             self.pending = true;
             true
         });

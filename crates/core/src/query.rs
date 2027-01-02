@@ -42,11 +42,11 @@ pub(super) fn needs_properties(ty: &crate::LayerType) -> bool {
 }
 
 // Opt in before decoding. A query can read attributes unused by any style expression.
-pub(super) fn retain_properties(reqs: &mut Rc<HashMap<String, LayerRequirements>>) -> bool {
+pub(super) fn retain_properties(reqs: &mut Arc<HashMap<String, LayerRequirements>>) -> bool {
     if !reqs.values().any(|r| r.keys != PropertyKeys::All) {
         return false;
     }
-    for req in Rc::make_mut(reqs).values_mut() {
+    for req in Arc::make_mut(reqs).values_mut() {
         req.keys = PropertyKeys::All;
     }
     true

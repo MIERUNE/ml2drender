@@ -10,8 +10,7 @@ mod query;
 mod tests;
 
 use super::{
-    BucketFeature, Ctx, EXTENT, Layer, PaintPadHint, PaintScan, Rc, Rgba, TileFeatures, Value, color, dummy_tile, ex,
-    num,
+    BucketFeature, Ctx, EXTENT, Layer, PaintPadHint, PaintScan, Rgba, TileFeatures, Value, color, dummy_tile, ex, num,
 };
 pub(crate) use cpu::draw;
 use paint::{CircleDisk, CirclePaint, pad_px};
@@ -308,7 +307,7 @@ fn visit_circles(
             paint_from(&row)
         } else {
             let scan = scan.get_or_insert_with(|| {
-                let plan = layer.circle_plan.get_or_init(|| Rc::new(layer.property_plan(KEYS)));
+                let plan = layer.circle_plan.get_or_init(|| std::sync::Arc::new(layer.property_plan(KEYS)));
                 PaintScan::new(ctx, layer, plan, &env)
             });
             paint_from(scan.evaluate(f))

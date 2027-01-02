@@ -515,6 +515,12 @@ pub extern "C" fn renderer_reuse_projected_views(r: u32, enabled: u32) {
     })
 }
 
+/// See `Renderer::claim_output`. Call it before allocating the PROJJSON of a projected view.
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_claim_output(r: u32, width: u32, height: u32, pixel_ratio: f64) {
+    with_renderer(r, |renderer| renderer.claim_output(width, height, pixel_ratio));
+}
+
 /// Renders a box of a projected CRS instead of a Mercator camera (see
 /// `Renderer::set_projected_view`). Returns 1, or 0 with an error message in the output buffer.
 #[unsafe(no_mangle)]

@@ -57,7 +57,7 @@ pub(crate) struct TileJson {
 impl TileJson {
     // The VM resolves style overrides. Integer zoom bounds and density
     // variants belong to the renderer's tile grid.
-    pub(crate) fn resolve(source: &TiledSource, doc: Option<&J>) -> (Self, Option<Rc<str>>) {
+    pub(crate) fn resolve(source: &TiledSource, doc: Option<&J>) -> (Self, Option<Arc<str>>) {
         let meta = source.tile_json(doc);
         let grid = Self {
             encoding: meta.dem_encoding(),
@@ -70,7 +70,7 @@ impl TileJson {
             sparse: meta.sparse,
             bounds: meta.bounds,
         };
-        (grid, meta.attribution.map(Rc::from))
+        (grid, meta.attribution.map(Arc::from))
     }
 }
 
@@ -183,7 +183,7 @@ pub(crate) fn geojson_index(data: &J, src: &J) -> geojson::GeoJsonIndex {
 
 #[derive(Clone)]
 pub(crate) enum PendingConfig {
-    TileJson(Rc<TiledSource>),
+    TileJson(Arc<TiledSource>),
     GeoJson(Box<GeoJsonConfig>),
 }
 
@@ -200,7 +200,7 @@ impl PendingConfig {
         &self,
         bytes: Option<&[u8]>,
         check: &(dyn Fn(&str) -> bool + Sync),
-        attribution: &mut Option<Rc<str>>,
+        attribution: &mut Option<Arc<str>>,
     ) -> (Data, Option<&'static str>) {
         let invalid = bytes.map(|_| "it is not valid JSON");
         match self {
@@ -209,11 +209,11 @@ impl PendingConfig {
                     return (Data::Failed, invalid);
                 };
                 // An API can answer with a JSON error message. It has no features.
-                (Data::GeoJson { index: Rc::new(index), inline: None }, (!known).then_some("it has no GeoJSON type"))
+                (Data::GeoJson { index: Arc::new(index), inline: None }, (!known).then_some("it has no GeoJSON type"))
             }
             Self::TileJson(overrides) => {
                 let Some(doc) = bytes.and_then(|b| serde_json::from_slice::<J>(b).ok()) else {
-                    *attribution = overrides.tile_json(None).attribution.map(Rc::from);
+                    *attribution = overrides.tile_json(None).attribution.map(Arc::from);
                     return (Data::Failed, invalid);
                 };
                 let (tiles, resolved) = TileJson::resolve(overrides, Some(&doc));
@@ -233,23 +233,23 @@ pub(crate) enum Data {
     Failed,
     Tiled(TileJson),
     GeoJson {
-        index: Rc<geojson::GeoJsonIndex>,
+        index: Arc<geojson::GeoJsonIndex>,
         // Retain the compiled filter and cluster options for inline replacements.
         // URL-backed sources keep the existing request lifecycle.
-        inline: Option<Rc<GeoJsonConfig>>,
+        inline: Option<Arc<GeoJsonConfig>>,
     },
     /// Image source: URL, corner coordinates (tl, tr, br, bl) and the decoded image.
     Image {
         url: String,
         coordinates: [[f64; 2]; 4],
-        texture: Option<Option<Rc<image::Texture>>>,
+        texture: Option<Option<Arc<image::Texture>>>,
     },
 }
 
 #[derive(Clone)]
 pub(crate) enum TileData {
     Vector(Arc<mvt::CachedLayers>),
-    Raster(Rc<image::Texture>),
+    Raster(Arc<image::Texture>),
     Dem(Rc<render::dem::SharedDem>),
 }
 
@@ -274,11 +274,11 @@ pub(crate) struct LayerRequirements {
 
 #[derive(Clone)]
 pub(crate) struct CompiledSource {
-    pub(crate) attribution: Option<Rc<str>>,
+    pub(crate) attribution: Option<Arc<str>>,
     pub(crate) kind: SourceKind,
     pub(crate) dem_factors: [f64; 4],
     pub(crate) data: Data,
-    pub(crate) requirements: Rc<HashMap<String, LayerRequirements>>,
+    pub(crate) requirements: Arc<HashMap<String, LayerRequirements>>,
 }
 
 // A missing entry in a layer map reads the property named "undefined".
@@ -293,8 +293,8 @@ impl CompiledSource {
         let (data, attribution) = match source.url.take() {
             // Even with inline templates, the TileJSON can supply other fields.
             Some(url) if !url.is_empty() => {
-                let attribution = source.tile_json(None).attribution.map(Rc::from);
-                (Data::Pending(url, PendingConfig::TileJson(Rc::new(source))), attribution)
+                let attribution = source.tile_json(None).attribution.map(Arc::from);
+                (Data::Pending(url, PendingConfig::TileJson(Arc::new(source))), attribution)
             }
             _ => {
                 let (tiles, attribution) = TileJson::resolve(&source, None);
@@ -325,7 +325,7 @@ impl CompiledSource {
             VmSource::Raster(src) => return Self::tiled(SourceKind::Raster, src),
             VmSource::RasterDem(src) => return Self::tiled(SourceKind::RasterDem, src),
             VmSource::GeoJson(mut src) => {
-                attribution = src.options.attribution.take().map(Rc::from);
+                attribution = src.options.attribution.take().map(Arc::from);
                 let mut config = GeoJsonConfig::from_options(src.options, identity_proj);
                 if cfg!(feature = "gpu-prototype") {
                     config.options.height_mode = mode;
@@ -333,8 +333,8 @@ impl CompiledSource {
                 let data = match src.data {
                     J::String(url) => Data::Pending(url, PendingConfig::GeoJson(Box::new(config))),
                     data => Data::GeoJson {
-                        index: Rc::new(config.build(data, script_check, true)),
-                        inline: Some(Rc::new(config)),
+                        index: Arc::new(config.build(data, script_check, true)),
+                        inline: Some(Arc::new(config)),
                     },
                 };
                 (SourceKind::GeoJson, data)
@@ -431,7 +431,7 @@ pub(crate) enum SourceStorage {
         /// Whether tiles keep every source layer, not only the style's (once exported).
         all_layers: bool,
         /// Zoom bounds and property reads by MVT layer.
-        requirements: Rc<HashMap<String, LayerRequirements>>,
+        requirements: Arc<HashMap<String, LayerRequirements>>,
     },
     GeoJson {
         /// The draws that needed each canonical tile.
@@ -454,7 +454,7 @@ pub(crate) enum SourceStorage {
 }
 
 pub(crate) struct Source {
-    pub(crate) attribution: Option<Rc<str>>,
+    pub(crate) attribution: Option<Arc<str>>,
     #[cfg(feature = "render-tests")]
     pub(crate) paused_cover: Option<Vec<crate::tile::RenderTile>>,
     pub(crate) kind: SourceKind,
@@ -561,7 +561,7 @@ impl Source {
     }
 
     /// Only a decoded raster can be drawn or participate in a crossfade.
-    pub(crate) fn raster_texture(&self, id: &TileId) -> Option<&Rc<image::Texture>> {
+    pub(crate) fn raster_texture(&self, id: &TileId) -> Option<&Arc<image::Texture>> {
         match self.tile(id)?.as_ref()? {
             TileData::Raster(tex) => Some(tex),
             _ => None,
@@ -627,7 +627,7 @@ impl Source {
     }
 
     #[inline]
-    pub(crate) fn requirements(&self) -> Option<&Rc<HashMap<String, LayerRequirements>>> {
+    pub(crate) fn requirements(&self) -> Option<&Arc<HashMap<String, LayerRequirements>>> {
         match &self.storage {
             SourceStorage::Vector { requirements, .. } => Some(requirements),
             _ => None,
@@ -635,7 +635,7 @@ impl Source {
     }
 
     #[inline]
-    pub(crate) fn requirements_mut(&mut self) -> Option<&mut Rc<HashMap<String, LayerRequirements>>> {
+    pub(crate) fn requirements_mut(&mut self) -> Option<&mut Arc<HashMap<String, LayerRequirements>>> {
         match &mut self.storage {
             SourceStorage::Vector { requirements, .. } => Some(requirements),
             _ => None,
@@ -695,7 +695,7 @@ impl Source {
         max_dirty_changes: usize,
     ) -> (geojson::Dirty, Vec<(TileId, usize)>, bool) {
         let Data::GeoJson { index, .. } = &mut self.data else { unreachable!() };
-        let index = Rc::make_mut(index);
+        let index = Arc::make_mut(index);
         let dirty = index.commit_update(update);
         let mut patched: Vec<(TileId, usize)> = Vec::new();
         // The edited features of each patched tile, as a range of `patched`.
@@ -1488,7 +1488,7 @@ mod tests {
         .to_string();
         let mut r = crate::Renderer::new(&style, crate::View::tile(0, 0, 0, 256)).unwrap();
         let big_tex =
-            || Rc::new(crate::image::Texture::from_premultiplied(64, 64, vec![[255, 0, 0, 255]; 64 * 64], false));
+            || Arc::new(crate::image::Texture::from_premultiplied(64, 64, vec![[255, 0, 0, 255]; 64 * 64], false));
         // Insert 4 tiles total (well under MAX_CACHED_TILES=8 per source), 16 KiB each = 64 KiB.
         let ids = [
             ("r1", TileId { z: 2, x: 0, y: 0 }, 1u64),

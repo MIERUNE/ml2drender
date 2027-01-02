@@ -8,16 +8,16 @@ use crate::hash::HashMap;
 use crate::{Error, J};
 use serde_json::Map;
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Property of the style's root that hosts pass their source filters in. It is not part of the style specification.
 pub(crate) const PROPERTY: &str = "ml2drender:source-filters";
 
-type BySource = HashMap<String, Rc<SourceFilter>>;
+type BySource = HashMap<String, Arc<SourceFilter>>;
 
 #[derive(Clone)]
 pub(crate) struct SourceFilters {
-    by_id: Option<Rc<BySource>>,
+    by_id: Option<Arc<BySource>>,
     pub defaults: GlobalState,
 }
 
@@ -40,7 +40,7 @@ impl SourceFilter {
 }
 
 impl SourceFilters {
-    pub fn get(&self, id: &str) -> Option<&Rc<SourceFilter>> {
+    pub fn get(&self, id: &str) -> Option<&Arc<SourceFilter>> {
         self.by_id.as_ref()?.get(id)
     }
 
@@ -90,7 +90,7 @@ impl SourceFilters {
                 }
                 Ok((
                     id,
-                    Rc::new(SourceFilter {
+                    Arc::new(SourceFilter {
                         index,
                         state_keys: compiled.global_state_keys(),
                         properties: compiled.property_keys(),
@@ -99,7 +99,7 @@ impl SourceFilters {
                 ))
             })
             .collect::<Result<HashMap<_, _>, _>>()?;
-        Ok(Self { by_id: (!filters.is_empty()).then(|| Rc::new(filters)), defaults })
+        Ok(Self { by_id: (!filters.is_empty()).then(|| Arc::new(filters)), defaults })
     }
 }
 
