@@ -1633,7 +1633,6 @@ impl Warp {
     }
 
     /// The requested center, even when the tile cover is centered in another world.
-    #[cfg(feature = "cpu-extrusion")]
     pub(crate) fn globe_center(&self) -> Option<[f64; 2]> {
         self.is_globe().then(|| self.proj.center())
     }
