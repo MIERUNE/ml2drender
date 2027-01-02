@@ -186,8 +186,17 @@ impl Style {
         #[cfg(feature = "font-faces")]
         let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
         // The style VM reads the transitions of layer paint, but not those of `sky` and `light`.
-        let atmosphere_timing = ["/sky/atmosphere-blend-transition", "/light/position-transition"]
-            .map(|path| json.pointer(path).map(crate::render::atmosphere::parse_timing).unwrap_or_default());
+        let atmosphere_timing = [
+            "/sky/atmosphere-blend-transition",
+            "/light/position-transition",
+            "/sky/sky-color-transition",
+            "/sky/horizon-color-transition",
+            "/sky/fog-color-transition",
+            "/sky/fog-ground-blend-transition",
+            "/sky/horizon-fog-blend-transition",
+            "/sky/sky-horizon-blend-transition",
+        ]
+        .map(|path| json.pointer(path).map(crate::render::atmosphere::parse_timing).unwrap_or_default());
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
         let (parsed, editor) = if editable {
             ex::style::Style::parse_lenient_with_editor(json)

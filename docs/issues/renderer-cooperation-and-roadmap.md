@@ -14,15 +14,18 @@ This issue tracks the cost and correctness of using style evaluation in ml2drend
 
 ### Decide which findings block publication
 
-For strict sessions, **accept unknown root fields** and keep any lint warning advisory. The [reference checks](../measurements/map-session/validation.md#declaration-checks) accepted a root `id` in all three sample styles. Rejecting every `UnknownProperty` would exclude them. Use the declaration scope supplied by the VM. A dotted root key can look like a nested field in a formatted diagnostic path.
+A session decides as follows on every path. Independent renders with `MapRenderer` stay lenient.
 
-| Case | Proposed session behavior |
+| Case | Session behavior |
 | --- | --- |
-| Extra field in `transition`, GeoJSON, image or video | Reject the field when the VM can identify its scope. |
-| Extra vector or raster field | Allow TileJSON extensions. Check raster DEM separately because the reference validator rejects the tested field and the VM currently omits that warning. |
-| Numeric `promoteId`, reversed source zoom bounds or non-object state entry | Accept with advisory lint findings. Reject a `promoteId` map containing a non-string value. |
-| Unrecognized source type such as `wat` | Reject if the host does not support it. A valid video declaration can also yield `Source::Unsupported`, so check the actual kind. |
+| Unknown root field | Accept. Published styles often carry fields such as `id`. |
+| Extra field in `transition`, GeoJSON, image or video | Reject. |
+| Extra vector, raster or raster DEM field | Accept. TileJSON can add fields and the style specification leaves all three open (`*`). The reference validator still rejects the raster DEM case. |
+| Numeric `promoteId`, reversed source zoom bounds or non-object state entry | Accept. Reject a `promoteId` map containing a non-string value. |
+| Source type outside the style specification, such as `wat` | Reject. A valid video source is accepted with an `unsupported` diagnostic. |
 | VM error or invalid inline geometry | Reject before publication. Preserve the [overlay exception](../map-sessions.md#scoped-overlays) for a layer awaiting its local source. Continue checking that layer's expressions. |
+
+The VM lists the known fields and reports others only from `lint`. The renderer runs `lint` on a document holding just the `transition` or the field names of one source. This skips the layers and the inline data, and a dotted root key cannot be mistaken for a nested field. `edits::check_source` holds the source rules, so adding a source by an edit and checking a whole style give the same answer.
 
 ### Prioritize reuse of compiled layers
 
@@ -32,7 +35,7 @@ GeoJSON expressions can compile three times on a full load. After validating the
 
 ### Verify each path
 
-Extend [`checkValidation`](../../packages/ml2drender/tests/session.ts) in Wasm and Node with the cases above. Exercise initial submission, successful incremental application, [fallback after an edit fails](../../packages/ml2drender/src/session.ts) and forced replacement. Compare outcomes and public diagnostic paths. A rejected update must preserve the applied style, camera, presented queries and any valid pending fallback. Check recovery with a valid update and compare settled pixels with a fresh session.
+[`checkDeclarationScope`](../../packages/ml2drender/tests/session.ts) runs the cases above in Wasm and Node as an initial submission, as an edit from two different styles, as a forced replacement and in an overlay. It compares outcomes and diagnostics, and checks that a rejected update keeps the presented frame and a valid submission waiting behind it.
 
 Count filter and cluster expression compilations separately during validation and renderer construction. Test a large inline collection for copies and peak Wasm memory. A data-only edit with unchanged options should compile no source expressions.
 

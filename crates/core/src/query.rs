@@ -1,4 +1,6 @@
 //! Immutable picking data, detached from the renderer and the tile cache.
+#[cfg(feature = "gpu-prototype")]
+pub(crate) mod batch;
 pub(crate) mod deferred;
 #[cfg(feature = "gpu-prototype")]
 mod extrusion;
@@ -276,6 +278,9 @@ pub(crate) struct LayerIndex {
     info: LayerInfo,
     #[cfg(feature = "gpu-prototype")]
     buildings: Vec<extrusion::Placement>,
+    /// Of features without tiles, instead of records.
+    #[cfg(feature = "gpu-prototype")]
+    batch: Option<batch::BatchHits>,
     records: Vec<Record>,
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
@@ -313,6 +318,8 @@ impl LayerIndex {
             },
             #[cfg(feature = "gpu-prototype")]
             buildings: Vec::new(),
+            #[cfg(feature = "gpu-prototype")]
+            batch: None,
             records: Vec::new(),
             shapes: Vec::new(),
             edges: Vec::new(),
@@ -331,7 +338,7 @@ impl LayerIndex {
 
     pub(crate) fn is_empty(&self) -> bool {
         #[cfg(feature = "gpu-prototype")]
-        if !self.buildings.is_empty() {
+        if !self.buildings.is_empty() || self.batch.is_some() {
             return false;
         }
         self.records.is_empty() && self.delta.as_ref().is_none_or(|d| d.base.records.is_empty())
@@ -434,6 +441,14 @@ impl FeatureIndex {
         self.finish();
         self.clip = clip.map(|v| v as f64);
         self.building = Some(LayerIndex::new(layer));
+    }
+
+    /// The hits of a layer whose features have no tiles.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn batch_layer(&mut self, layer: &Layer, clip: [usize; 4], hits: batch::BatchHits) {
+        self.begin_layer(layer, clip);
+        self.active().batch = Some(hits);
+        self.finish();
     }
 
     /// The layer that was begun last is in pixels of the view and not in those of the picture of the ground.
@@ -631,6 +646,13 @@ impl FeatureIndex {
             } else {
                 bounds
             };
+            #[cfg(feature = "gpu-prototype")]
+            if let Some(batch) = &layer.batch {
+                batch.query(&layer.info, bounds, filter.as_ref(), |hit| {
+                    hits.serialize_element(hit).map_err(json_error)
+                })?;
+                continue;
+            }
             let origin = self.vector_origin;
             let (clip, bounds) = if origin == [0, 0] || layer.info.kind == "symbol" {
                 (self.clip, bounds)

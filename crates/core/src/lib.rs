@@ -594,6 +594,9 @@ impl FrameOutput {
     }
 }
 
+/// How far the camera of the CPU renderer tilts, in degrees. Closer to 90 the ground is too thin to show a map.
+pub const MAX_PITCH: f64 = 85.;
+
 pub struct Renderer {
     queries_enabled: bool,
     feature_index: Option<Box<FeatureIndex>>,
@@ -925,6 +928,8 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_state.retain_sources(|id| retained_sources.contains(id));
+        #[cfg(feature = "gpu-prototype")]
+        self.retain_gpu_batches(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
                 Some(src) => {
@@ -1047,10 +1052,10 @@ impl Renderer {
         }
     }
 
-    /// Tilt the camera by 0 to 60 degrees towards what is at the top of the view. Call this before `needs`, since a
+    /// Tilt the camera by 0 to 85 degrees towards what is at the top of the view. Call this before `needs`, since a
     /// tilted view shows more. Map tiles and projected views do not tilt. Return whether `pitch` is in that range.
     pub fn set_pitch(&mut self, pitch: f64) -> bool {
-        let valid = (0.0..=60.).contains(&pitch);
+        let valid = (0.0..=MAX_PITCH).contains(&pitch);
         if valid && pitch != self.pitch {
             self.pitch = pitch;
             self.refresh_style_projection();
@@ -2258,6 +2263,9 @@ impl Renderer {
                 if apply_boundary_aa {
                     wp.apply_boundary_aa(o);
                 }
+                if let Some((sky, view)) = self.sky(t.zoom) {
+                    sky.draw(o, &view, wp);
+                }
                 self.draw_atmosphere(o, wp, t.zoom);
             }
             _ => render::heatmap::reapply(target, &full.heatmaps),
@@ -2479,6 +2487,22 @@ impl Renderer {
                 })
             });
         let mut boundary_aa_done = false;
+        // Kept pixels of the layers before `start` already have the fog.
+        let mut fog = draw_warp.and_then(|_| self.fog(&visible, t.zoom)).filter(|(before, ..)| *before > start);
+        let mut draw_fog = |i: usize,
+                            target: &mut render::raster::Target,
+                            out: &mut Option<render::raster::Target>,
+                            full: &mut layer_draw::FullDraw| {
+            if let Some((_, sky, view, opacity)) = fog.take_if(|(before, ..)| *before == i)
+                && let (Some(wp), Some(o)) = (draw_warp, out)
+            {
+                if full.warped_pending {
+                    wp.composite(target, t, o);
+                    full.warped_pending = false;
+                }
+                sky.draw_fog(o, &view, wp, opacity);
+            }
+        };
         // Only layers drawn in the opaque pass need distinct depths. A cleared
         // background, if present, is removed from this count at index zero.
         let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
@@ -2528,6 +2552,7 @@ impl Renderer {
                 wp.apply_boundary_aa(o);
                 boundary_aa_done = true;
             }
+            draw_fog(i, &mut target, &mut out, &mut full);
             if let Some(base) = &mut pan
                 && i == base.stop
                 && base.pixels.is_empty()
@@ -2606,6 +2631,7 @@ impl Renderer {
         }
         target.occ = Vec::new();
         target.cull = false;
+        draw_fog(self.style.layers.len(), &mut target, &mut out, &mut full);
         self.finish_frame_surfaces(
             &mut target,
             &mut out,
