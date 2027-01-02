@@ -177,6 +177,75 @@ impl FeatureIndex {
     }
 }
 
+fn panic_error(label: &str, panic: Box<dyn std::any::Any + Send>) -> Error {
+    let message =
+        panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
+    Error::from_reason(format!("{label} panicked: {}", message.unwrap_or_default()))
+}
+
+fn compile_style_core(style: &str, fixed: bool) -> Result<ml2drender::CompiledStyle> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if fixed { ml2drender::CompiledStyle::compile_fixed(style) } else { ml2drender::CompiledStyle::compile(style) }
+    }))
+    .map_err(|p| panic_error("style compiler", p))?
+    .map_err(error)
+}
+
+/// A parsed and compiled style, immutable and safe to share across renderers on libuv's thread pool.
+#[napi]
+pub struct CompiledStyle {
+    /// `None` once disposed. Live renderers keep their own `Arc` clones of the compiled style.
+    inner: Option<Arc<ml2drender::CompiledStyle>>,
+}
+
+impl CompiledStyle {
+    fn shared(&self) -> Result<&Arc<ml2drender::CompiledStyle>> {
+        self.inner.as_ref().ok_or_else(|| Error::from_reason("CompiledStyle has been disposed"))
+    }
+}
+
+#[napi]
+impl CompiledStyle {
+    /// Parse and compile a style JSON string synchronously.
+    /// A `fixed` style takes less time and memory, but rejects layer edits.
+    #[napi(constructor)]
+    pub fn new(style: String, fixed: Option<bool>) -> Result<Self> {
+        let compiled = compile_style_core(&style, fixed == Some(true))?;
+        Ok(Self { inner: Some(Arc::new(compiled)) })
+    }
+
+    /// Free the compiled style handle now rather than waiting for V8 garbage collection.
+    /// Renderers already created from this style remain valid.
+    #[napi]
+    pub fn dispose(&mut self) {
+        self.inner = None;
+    }
+}
+
+pub struct CompileStyleTask {
+    style: String,
+    fixed: bool,
+}
+
+impl Task for CompileStyleTask {
+    type Output = ml2drender::CompiledStyle;
+    type JsValue = CompiledStyle;
+
+    fn compute(&mut self) -> Result<Self::Output> {
+        compile_style_core(&self.style, self.fixed)
+    }
+
+    fn resolve(&mut self, _: Env, output: Self::Output) -> Result<Self::JsValue> {
+        Ok(CompiledStyle { inner: Some(Arc::new(output)) })
+    }
+}
+
+/// Parse and compile a style JSON string on libuv's thread pool.
+#[napi(ts_return_type = "Promise<CompiledStyle>")]
+pub fn compile_style(style: String, fixed: Option<bool>) -> AsyncTask<CompileStyleTask> {
+    AsyncTask::new(CompileStyleTask { style, fixed: fixed == Some(true) })
+}
+
 type Shared = Arc<Mutex<IsolatedRenderer>>;
 
 /// Runs `f` on the renderer, turning a panic into an error (it must not unwind out of a
@@ -184,11 +253,8 @@ type Shared = Arc<Mutex<IsolatedRenderer>>;
 /// whose operation failed.
 fn with<T>(shared: &Shared, f: impl FnOnce(&mut IsolatedRenderer) -> T) -> Result<T> {
     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut guard))).map_err(|panic| {
-        let message =
-            panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
-        Error::from_reason(format!("renderer panicked: {}", message.unwrap_or_default()))
-    })
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut guard)))
+        .map_err(|panic| panic_error("renderer", panic))
 }
 
 /// Calls must not overlap on one renderer (the host queues them); the mutex only makes an
@@ -213,6 +279,17 @@ impl Renderer {
     pub fn new(style: String, fixed: Option<bool>) -> Result<Self> {
         let new = if fixed == Some(true) { IsolatedRenderer::new_fixed } else { IsolatedRenderer::new };
         let renderer = new(&style).map_err(error)?;
+        Ok(Renderer { inner: Some(Arc::new(Mutex::new(renderer))) })
+    }
+
+    /// Start a renderer from a shared `CompiledStyle` without recompiling it.
+    /// The renderer remains valid even if `style.dispose()` is called later.
+    #[napi(factory)]
+    pub fn from_style(style: &CompiledStyle) -> Result<Self> {
+        let compiled = style.shared()?;
+        let renderer =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| IsolatedRenderer::from_style(compiled)))
+                .map_err(|panic| panic_error("renderer", panic))?;
         Ok(Renderer { inner: Some(Arc::new(Mutex::new(renderer))) })
     }
 
