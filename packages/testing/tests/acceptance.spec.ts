@@ -115,6 +115,94 @@ for (const mode of ['settled', 'none'] as const) {
   });
 }
 
+test('settled fetches each tile, sprite and remote GeoJSON only once', async ({ page }) => {
+  const counts = new Map<string, number>();
+  const duplicates: string[] = [];
+  await page.route('**/*', async (route) => {
+    const url = route.request().url();
+    const { pathname } = new URL(url);
+    if (pathname === '/points.geojson') {
+      const seen = (counts.get(url) ?? 0) + 1;
+      counts.set(url, seen);
+      if (seen > 1) {
+        duplicates.push(url);
+        return route.fulfill({ status: 500, body: 'duplicate request' });
+      }
+      return route.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify({
+          type: 'FeatureCollection',
+          features: [{ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [13.425, 52.496] } }],
+        }),
+      });
+    }
+    if (pathname.startsWith('/tiles/') || pathname.startsWith('/sprites/') || pathname.startsWith('/font/') || pathname === '/style.json') {
+      const seen = (counts.get(url) ?? 0) + 1;
+      counts.set(url, seen);
+      if (seen > 1) {
+        duplicates.push(url);
+        return route.fulfill({ status: 500, body: 'duplicate request' });
+      }
+    }
+    return route.fallback();
+  });
+
+  await page.goto('/app.html');
+  await page.waitForFunction(() => window.events?.includes('idle'));
+  await change(page, () => {
+    window.map.addSource('remote-points', { type: 'geojson', data: `${location.origin}/points.geojson` });
+    window.map.addLayer({ id: 'remote-points', type: 'circle', source: 'remote-points', paint: { 'circle-radius': 24, 'circle-color': '#ff0066' } });
+  });
+
+  const paintedRemotePoint = await page.evaluate(() => {
+    const canvas = window.map.getCanvas();
+    const { data } = canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] > 240 && data[i + 1] < 20 && data[i + 2] > 90 && data[i + 2] < 120) return true;
+    }
+    return false;
+  });
+  expect(paintedRemotePoint).toBe(true);
+  expect(duplicates).toEqual([]);
+  expect([...counts.keys()].some((url) => url.includes('/tiles/'))).toBe(true);
+  expect([...counts.keys()].some((url) => url.includes('/sprites/bright-v9.json'))).toBe(true);
+  expect([...counts.keys()].some((url) => url.includes('/sprites/bright-v9.png'))).toBe(true);
+  expect([...counts.keys()].some((url) => url.endsWith('/points.geojson'))).toBe(true);
+});
+
+test('settled calls custom addProtocol handler only once per URL', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: SIZE });
+  const check = await installInContext(context, { mode: 'settled', protocols: ['mock'] });
+  const page = await context.newPage();
+  await page.goto('/app.html');
+  await page.waitForFunction(() => window.events?.includes('idle'));
+  const calls = await page.evaluate(async () => {
+    const moduleUrl = '/maplibre-gl/maplibre-gl.mjs';
+    const gl = await import(moduleUrl) as {
+      addProtocol(scheme: string, handler: (req: { url: string }) => Promise<{ data: ArrayBuffer }>): void;
+      removeProtocol(scheme: string): void;
+    };
+    const seen: Record<string, number> = {};
+    gl.addProtocol('mock', async ({ url }) => {
+      seen[url] = (seen[url] ?? 0) + 1;
+      const real = url.replace(/^mock:\/\//, `${location.origin}/`);
+      const response = await fetch(real);
+      return { data: await response.arrayBuffer() };
+    });
+    await new Promise<void>((resolve) => {
+      window.map.once('idle', () => resolve());
+      window.map.addSource('proto', { type: 'vector', tiles: ['mock://tiles/{z}-{x}-{y}.mvt'], maxzoom: 14 });
+      window.map.addLayer({ id: 'proto-water', type: 'fill', source: 'proto', 'source-layer': 'water', paint: { 'fill-color': '#00ccff' } });
+    });
+    gl.removeProtocol('mock');
+    return seen;
+  });
+  check();
+  await context.close();
+  expect(Object.keys(calls).length).toBeGreaterThan(0);
+  expect(Object.values(calls).every((count) => count === 1)).toBe(true);
+});
+
 test('settled wraps Thai labels at word boundaries', async ({ page }) => {
   // GL JS can supply a single glyph per code point for this name, without combined glyphs.
   const text = 'โรงพยาบาลนครนายก';
