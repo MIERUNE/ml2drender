@@ -227,12 +227,12 @@ Concurrent requests for the same URL on one renderer share a download. Pass the 
 
 Try `overlapGlyphs: true` if a vector tile often arrives before a slower source such as hillshade. A custom `loadGlyphs` runs once all tiles with labels have arrived. While that batch is in flight, a TileJSON response can [start dependent tile requests](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#tilejson-arriving-during-a-custom-glyph-batch). It has no effect when the host returns all tiles in one response. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
 
-Renderers with `cache.ttlMs: 0` share one WASM instance per module and effective memory limit. WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
+Renderers with `cache.ttlMs: 0` share one WASM instance per module and effective memory limit. WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory grows with the number of distinct tiles in flight, by up to [about 1 MiB for each dense 512 px tile](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/concurrent-draws.md). If it reaches `memoryLimit`, the instance stops and every draw on it fails. A host that can receive bursts should limit that number itself. In that measurement, a limit of 32 kept Wasm memory below 40 MiB without slowing the whole set. Choose a lower one where memory is tight:
 
 ```ts
 import pLimit from 'p-limit';
 
-const limit = pLimit(2); // one limit for every renderer of the module
+const limit = pLimit(32); // one limit for every renderer of the module
 const image = await limit(() => renderer.renderTile({ z, x, y }));
 ```
 
