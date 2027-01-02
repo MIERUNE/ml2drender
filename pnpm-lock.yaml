@@ -235,12 +235,12 @@ importers:
       '@ml2d/react':
         specifier: workspace:*
         version: link:../../packages/react
-      '@ml2d/svelte':
-        specifier: workspace:*
-        version: link:../../packages/svelte
       '@ml2d/render':
         specifier: workspace:*
         version: link:../../packages/ml2drender
+      '@ml2d/svelte':
+        specifier: workspace:*
+        version: link:../../packages/svelte
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -312,12 +312,12 @@ importers:
 
   examples/svelte:
     dependencies:
-      '@ml2d/svelte':
-        specifier: workspace:*
-        version: link:../../packages/svelte
       '@ml2d/render':
         specifier: workspace:*
         version: link:../../packages/ml2drender
+      '@ml2d/svelte':
+        specifier: workspace:*
+        version: link:../../packages/svelte
       svelte:
         specifier: 5.63.0
         version: 5.63.0
@@ -353,6 +353,18 @@ importers:
         specifier: 8.3.7
         version: 8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1)
 
+  packages/edit:
+    devDependencies:
+      '@ml2d/render':
+        specifier: workspace:*
+        version: link:../ml2drender
+      '@types/node':
+        specifier: 24.19.2
+        version: 24.19.2
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+
   packages/ml2drender:
     dependencies:
       '@mapbox/tiny-sdf':
@@ -369,8 +381,11 @@ importers:
         specifier: 6.0.3
         version: 6.0.3
 
-  packages/projection:
+  packages/ml2drender-node:
     devDependencies:
+      '@maplibre/maplibre-gl-style-spec':
+        specifier: 26.4.4
+        version: 26.4.4
       '@types/node':
         specifier: 24.19.2
         version: 24.19.2
@@ -378,11 +393,8 @@ importers:
         specifier: 6.0.3
         version: 6.0.3
 
-  packages/ml2drender-node:
+  packages/projection:
     devDependencies:
-      '@maplibre/maplibre-gl-style-spec':
-        specifier: 26.4.4
-        version: 26.4.4
       '@types/node':
         specifier: 24.19.2
         version: 24.19.2
