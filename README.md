@@ -181,7 +181,7 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2d/render`; `@ml2d/render-node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
 | `cache.clock` | `performance.now` | Current time in milliseconds, for resource ages and retry delays. It is separate from the `nowMs` of a render. Inject one to test expiration. |
 | `cache.reuseStyle` | `false` without an explicit cache | Wasm only. Reuse up to four compiled styles per instance within an estimated 32 MiB, including exact JSON keys and inline GeoJSON indexes. An explicit cache enables this within its own budget. Set `false` to opt out for a particular renderer. |
-| `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
+| `cache.shared` | none | Wasm only. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. Defaults `cache.ttlMs` to `0`; a positive `ttlMs` is rejected. |
 | `shared.preloadGlyphs(glyphs, { font, codepoints }, pbf, wasm?, memoryLimit?)` | | Add characters to a cache from `createCache()` before text needs them. Pass the same module and memory limit as the renderer. For a browser map on the main thread, that is `512 * 1024 * 1024` unless you set another. Characters absent from the PBF count as missing from the font. |
 | `cache.reuseSprites` | `true` | Wasm only, with `cache.shared`. Set `false` when the loader serves request-specific images under a fixed sprite URL. |
 | `overlapGlyphs` | Web Mercator `renderTile` without `margin` | Wasm only. In blocking draws, start glyph requests while slower sources are loading. `true` applies it to every blocking draw, `false` to none. Progressive `MapSession` views do this automatically. |
@@ -204,7 +204,7 @@ import { createCache, MapRenderer } from '@ml2d/render';
 const shared = createCache({ styleBytes: 32 << 20, glyphBytes: 8 << 20, spriteBytes: 8 << 20, maxAgeMs: 300_000 });
 
 async function render(tile: Parameters<MapRenderer['renderTile']>[0]) {
-  const renderer = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0, shared } });
+  const renderer = await MapRenderer.init(style, { wasm, cache: { shared } });
   try {
     return await renderer.renderTile(tile);
   } finally {
@@ -381,7 +381,7 @@ pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
 #### Draw on a canvas in the browser
 
-`attachMapCanvas` from `@ml2d/render` replaces the drawing loop above. It also adds pan, zoom and rotation
+`attachMapCanvas` from `@ml2d/render/browser` replaces the drawing loop above. It also adds pan, zoom and rotation
 by pointer, touch, wheel and keyboard. Your application still owns the view and submits every change.
 The canvas batches nearby resource arrivals during loading. A new camera or style bypasses
 that delay so the next draw can start its downloads promptly. If you implement your own
@@ -390,7 +390,8 @@ for resource updates and retries.
 Give the canvas a size in CSS.
 
 ```ts
-import { attachMapCanvas, createMapSession, type View } from '@ml2d/render';
+import { createMapSession, type View } from '@ml2d/render';
+import { attachMapCanvas } from '@ml2d/render/browser';
 
 const session = createMapSession();
 let view: View = { center: [139.7, 35.7], zoom: 9, width: 1, height: 1 };
@@ -476,7 +477,7 @@ A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draw
 the same canvas. The session needs `queryable: true` to find features.
 
 ```ts
-import { attachMapPicking } from '@ml2d/render';
+import { attachMapPicking, createBrowserMap } from '@ml2d/render/browser';
 
 const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12, queryable: true });
 const detach = attachMapPicking(map.session, canvas, {
@@ -606,7 +607,8 @@ package keeps its standalone Wasm module with no host imports.
 
 ```ts
 // In the worker module
-import { createMapSession, serveWorkerSession } from '@ml2d/render';
+import { createMapSession } from '@ml2d/render';
+import { serveWorkerSession } from '@ml2d/render/browser';
 
 const wasm = await WebAssembly.compileStreaming(fetch('/ml2drender-interruptible.wasm'));
 serveWorkerSession(self, host => createMapSession({ ...host, wasm, progressive: true }));
@@ -615,7 +617,7 @@ self.postMessage('ready');
 
 ```ts
 // In the application
-import { createWorkerSession } from '@ml2d/render';
+import { createWorkerSession } from '@ml2d/render/browser';
 
 const worker = new Worker(new URL('./map.worker.ts', import.meta.url), { type: 'module' });
 await new Promise<void>((resolve, reject) => {

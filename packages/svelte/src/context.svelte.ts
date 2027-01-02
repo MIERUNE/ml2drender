@@ -1,9 +1,11 @@
 import type {
-  MapCanvasProjection, MapOverlay, MapPickingOptions, MapPointerEvent, MapSnapshot, MercatorMotionOptions, OverlayCollector, PresentedMap, RevisionToken,
-  StyleSpecification, SubmitOutcome, View, WorkerPresentedMap,
+  MapOverlay, MapSnapshot, MercatorMotionOptions, OverlayCollector, PresentedMap, RevisionToken,
+  StyleSpecification, SubmitOutcome, View,
 } from '@ml2d/render';
 import { isIndexedCollection } from '@ml2d/render';
-import type { BrowserSession, BrowserSessionOptions } from '@ml2d/render/browser';
+import type {
+  BrowserSession, BrowserSessionOptions, MapCanvasProjection, MapPickingOptions, MapPointerEvent, WorkerPresentedMap,
+} from '@ml2d/render/browser';
 import { getContext, setContext, type Snippet } from 'svelte';
 
 /** The camera an application owns. `<Map>` adds the measured size. */

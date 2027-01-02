@@ -4,9 +4,12 @@ import assert from 'node:assert/strict';
 import { checkProjectedSession } from './projected-session.ts';
 import { readFileSync } from 'node:fs';
 import {
-  MapRenderer, createCanvasPresenter, createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession,
-  type MapOverlay, type ResourceFailure, type StyleSpecification, type View, type WorkerPresentedMap,
+  MapRenderer, createMapSession, getFrameUpdate,
+  type MapOverlay, type ResourceFailure, type StyleSpecification, type View,
 } from '../src/index.ts';
+import {
+  createCanvasPresenter, createWorkerSession, serveWorkerSession, type WorkerPresentedMap,
+} from '../src/browser-entry.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 

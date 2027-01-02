@@ -1,8 +1,8 @@
 <script lang="ts">
   import {
-    type Crs, type MapCanvasProjection, type MapSnapshot, type StyleSpecification,
+    type Crs, type MapSnapshot, type StyleSpecification,
   } from '@ml2d/render';
-  import { createBrowserSession } from '@ml2d/render/browser';
+  import { createBrowserSession, type MapCanvasProjection } from '@ml2d/render/browser';
   import { Map, Marker, Overlay, type Camera, type OverlayProps } from '../src/index.ts';
   import type { HarnessState, HarnessStats } from './types.ts';
 

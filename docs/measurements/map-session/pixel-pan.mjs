@@ -1,5 +1,6 @@
 // Browser replay. Serve this module with the package TypeScript stripped to JS.
-import { attachMapCanvas, createMapSession, getFrameUpdate } from '../../../packages/ml2drender/src/index.ts';
+import { createMapSession, getFrameUpdate } from '../../../packages/ml2drender/src/index.ts';
+import { attachMapCanvas } from '../../../packages/ml2drender/src/browser-entry.ts';
 
 const style = {
   version: 8,

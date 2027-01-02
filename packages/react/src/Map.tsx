@@ -1,10 +1,10 @@
 import {
-  createOverlayCollector, type MapCanvasController, type MapCanvasProjection,
-  type MapPickingOptions, type MapPointerEvent, type MapSnapshot, type SubmitOutcome, type View, type ViewportSize,
+  createOverlayCollector, type MapSnapshot, type SubmitOutcome, type View,
 } from '@ml2d/render';
 import {
   createBrowserSession, createInvalidLog, mountFrameworkMapHost, sameCrs,
-  type BrowserSession, type BrowserSessionOptions,
+  type BrowserSession, type BrowserSessionOptions, type MapCanvasController, type MapCanvasProjection,
+  type MapPickingOptions, type MapPointerEvent, type ViewportSize,
 } from '@ml2d/render/browser';
 import {
   useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type Ref,
