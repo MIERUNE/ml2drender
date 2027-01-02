@@ -281,7 +281,7 @@ pub(crate) struct LayerIndex {
     buildings: Vec<extrusion::Placement>,
     /// Of features without tiles, instead of records.
     #[cfg(feature = "gpu-prototype")]
-    batch: Option<batch::BatchHits>,
+    batch: Option<crate::batch::BatchHits>,
     records: Vec<Record>,
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
@@ -446,7 +446,7 @@ impl FeatureIndex {
 
     /// The hits of a layer whose features have no tiles.
     #[cfg(feature = "gpu-prototype")]
-    pub(crate) fn batch_layer(&mut self, layer: &Layer, clip: [usize; 4], hits: batch::BatchHits) {
+    pub(crate) fn batch_layer(&mut self, layer: &Layer, clip: [usize; 4], hits: crate::batch::BatchHits) {
         self.begin_layer(layer, clip);
         self.active().batch = Some(hits);
         self.finish();

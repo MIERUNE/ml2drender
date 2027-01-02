@@ -435,6 +435,8 @@ impl VectorCache {
 /// combinations are unrepresentable and non-vector sources do not carry unused hash maps or DEM
 /// parameters.
 pub(crate) enum SourceStorage {
+    #[cfg(feature = "gpu-prototype")]
+    Batch(Box<crate::batch::Batch>),
     Vector {
         tiled: TileCache,
         vector: VectorCache,
@@ -504,6 +506,26 @@ impl Source {
         }
     }
 
+    fn geojson_storage() -> SourceStorage {
+        SourceStorage::GeoJson {
+            last_used: Default::default(),
+            vector: VectorCache::default(),
+            geojson_tile_rows: Default::default(),
+        }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn batch(&self) -> Option<&crate::batch::Batch> {
+        if let SourceStorage::Batch(batch) = &self.storage { Some(batch) } else { None }
+    }
+
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn remove_batch(&mut self) {
+        if self.batch().is_some() {
+            self.storage = Self::geojson_storage();
+        }
+    }
+
     pub(crate) fn from_compiled(def: CompiledSource) -> Self {
         let origin = match &def.data {
             Data::Pending(url, config) => Some((url.clone(), config.clone())),
@@ -517,11 +539,7 @@ impl Source {
                 all_layers: false,
                 requirements: def.requirements,
             },
-            SourceKind::GeoJson => SourceStorage::GeoJson {
-                last_used: Default::default(),
-                vector: VectorCache::default(),
-                geojson_tile_rows: Default::default(),
-            },
+            SourceKind::GeoJson => Self::geojson_storage(),
             SourceKind::Raster => SourceStorage::Raster { tiled: TileCache::default() },
             SourceKind::RasterDem => SourceStorage::RasterDem {
                 tiled: TileCache::default(),
@@ -549,6 +567,8 @@ impl Source {
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
             SourceStorage::GeoJson { .. } | SourceStorage::None => None,
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -559,6 +579,8 @@ impl Source {
             | SourceStorage::Raster { tiled }
             | SourceStorage::RasterDem { tiled, .. } => Some(tiled),
             SourceStorage::GeoJson { .. } | SourceStorage::None => None,
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -585,6 +607,8 @@ impl Source {
         match &self.storage {
             SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
             SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -593,6 +617,8 @@ impl Source {
         match &mut self.storage {
             SourceStorage::Vector { vector, .. } | SourceStorage::GeoJson { vector, .. } => Some(vector),
             SourceStorage::Raster { .. } | SourceStorage::RasterDem { .. } | SourceStorage::None => None,
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -662,6 +688,8 @@ impl Source {
             | SourceStorage::RasterDem { tiled, .. } => Some(&tiled.last_used),
             SourceStorage::GeoJson { last_used, .. } => Some(last_used),
             SourceStorage::None => None,
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => None,
         }
     }
 
@@ -786,6 +814,12 @@ impl Source {
         if !same_kind {
             return Self::from_compiled(def);
         }
+        // A compatible style keeps the committed rows and replaces the base
+        // definition used when the host detaches the batch.
+        #[cfg(feature = "gpu-prototype")]
+        if matches!(old.storage, SourceStorage::Batch(_)) {
+            return Self { storage: old.storage, ..Self::from_compiled(def) };
+        }
         let can_reuse_tiles = def.kind != SourceKind::Vector
             || old.all_layers()
             || old.requirements().is_some_and(|req| requirements_cover(req, &def.requirements));
@@ -874,6 +908,8 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::None => {}
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => {}
         }
     }
 
@@ -890,6 +926,8 @@ impl Source {
             }
             SourceStorage::RasterDem { dem_tiles, .. } => dem_tiles.get_mut().clear(),
             SourceStorage::Raster { .. } | SourceStorage::None => {}
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => {}
         }
     }
 
@@ -930,6 +968,8 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::Raster { .. } | SourceStorage::None => {}
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => {}
         }
     }
 
@@ -1005,6 +1045,8 @@ impl Source {
                 dem_tiles.get_mut().clear();
             }
             SourceStorage::None => {}
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => {}
         }
     }
 
@@ -1071,6 +1113,8 @@ impl Source {
                 }
             }
             SourceStorage::None => {}
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => {}
         }
     }
 }
@@ -1185,6 +1229,8 @@ impl Source {
                 tiles + slopes
             }
             SourceStorage::None => 0,
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => 0,
         }
     }
 
@@ -1218,6 +1264,8 @@ impl Source {
                 }
             }
             SourceStorage::None => {}
+            #[cfg(feature = "gpu-prototype")]
+            SourceStorage::Batch(_) => {}
         }
     }
 
