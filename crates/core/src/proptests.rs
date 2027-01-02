@@ -1,5 +1,6 @@
 //! Property tests grouped by the invariant under test.
 
+mod bands;
 mod delivery;
 mod drawn_once;
 mod reuse;

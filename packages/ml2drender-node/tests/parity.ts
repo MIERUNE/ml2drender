@@ -182,6 +182,25 @@ const longlat = { type: 'GeographicCRS', datum: { ellipsoid: { semi_major_axis: 
     const sized = { bbox: box.bbox, width: 23, height: 45 };
     assert.deepEqual(await projected.renderEncoded(sized, { jpeg: 120 }), await (await projected.render(sized)).toJpeg(100));
   }
+  // Large pictures are encoded while they are drawn. That leaves a PNG in several chunks.
+  const large = { ...view, width: 1500, height: 2000 };
+  const files = [];
+  for (const r of renderers) {
+    for (const map of [r, r.projected(crs)]) {
+      const image = await map.renderView(large);
+      const png = Buffer.from(await map.renderEncoded(large, 'png'));
+      assert.ok(png.indexOf('IDAT') !== png.lastIndexOf('IDAT'));
+      const lossy = Buffer.from(await map.renderEncoded(large, { webp: 79.5 }));
+      assert.ok(lossy.equals(await image.toWebp(80)));
+      for (const format of ['webp', { jpeg: 80 }] as const) {
+        const whole = format === 'webp' ? await image.toWebp() : await image.toJpeg(80);
+        assert.ok(Buffer.from(await map.renderEncoded(large, format)).equals(whole));
+      }
+      files.push([png, lossy]);
+    }
+  }
+  const half = files.length / 2;
+  for (let i = 0; i < half; i++) for (const k of [0, 1]) assert.ok(files[i][k].equals(files[i + half][k]));
 }
 const boxSizes = JSON.parse(readFileSync(new URL('../../../crates/core/tests/box-sizes.json', import.meta.url), 'utf8'));
 for (const r of renderers) {

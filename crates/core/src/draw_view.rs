@@ -66,7 +66,7 @@ impl<'a> DrawView<'a> {
                     buf.clear();
                     buf.extend_from_slice(pixels);
                     let mut target = Target::from_pixels(ow, oh, buf);
-                    target.occ = depth;
+                    target.occ = depth.into();
                     return target;
                 }
                 return Target::from_pixels(ow, oh, pixels.to_vec());
@@ -75,7 +75,7 @@ impl<'a> DrawView<'a> {
             if let Some(FrameSpace { mut pixels, depth, .. }) = reserved {
                 pixels.resize(ow * oh, clear);
                 let mut target = Target::from_pixels(ow, oh, pixels);
-                target.occ = depth;
+                target.occ = depth.into();
                 target
             } else {
                 Target::cleared(ow, oh, clear)

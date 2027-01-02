@@ -10,6 +10,7 @@ type Exports = {
   memory: WebAssembly.Memory;
   renderer_prepare_base(h: number): number;
   renderer_render(h: number, t: number): number;
+  renderer_render_still(h: number, t: number, quality: number): number;
   encode_png: Encode;
   encode_webp: Encode;
 };
@@ -42,6 +43,13 @@ function observe(renderer: MapRenderer) {
       renderer_render(handle, ticket) {
         const start = performance.now();
         const result = w.renderer_render(handle, ticket);
+        current.getStore()?.record('final render (includes symbols)', start);
+        return result;
+      },
+      // Encodes large pictures as well.
+      renderer_render_still(handle, ticket, quality) {
+        const start = performance.now();
+        const result = w.renderer_render_still(handle, ticket, quality);
         current.getStore()?.record('final render (includes symbols)', start);
         return result;
       },

@@ -427,6 +427,25 @@ final class RenderTests: XCTestCase {
         await assertThrows({ try await invalid.render(box) }, renderFailed)
     }
 
+    func testLargePicturesAreEncodedWhileDrawn() async throws {
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
+        let view = View(center: LngLat(140, 37), zoom: 5, width: 1500, height: 2000)
+        let image = try await renderer.renderView(view)
+        let png = try await renderer.renderEncoded(view, format: .png)
+        // The chunks differ from those of a picture encoded at once.
+        let first = png.range(of: Data("IDAT".utf8))
+        XCTAssertNotNil(first)
+        XCTAssertNotEqual(first, png.range(of: Data("IDAT".utf8), options: .backwards))
+        let lossy = try await renderer.renderEncoded(view, format: .lossyWebp(quality: 79.5))
+        let whole = try await image.webpData(quality: 80)
+        XCTAssertEqual(lossy, whole)
+        let jpeg = try await renderer.renderEncoded(view, format: .jpeg(quality: 80))
+        let wholeJpeg = try await image.jpegData(quality: 80)
+        XCTAssertEqual(jpeg, wholeJpeg)
+        let again = try await renderer.renderView(view)
+        XCTAssertEqual(again.data, image.data)
+    }
+
     func testProjected() async throws {
         // Longitude/latitude: the point is in the middle of 130..150 E, 32..42 N.
         let datum: [String: Any] = ["ellipsoid": ["semi_major_axis": 6378137, "inverse_flattening": 298.257223563]]

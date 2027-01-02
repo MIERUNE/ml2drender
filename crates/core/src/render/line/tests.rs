@@ -650,7 +650,7 @@ fn draw_world(paths: Vec<Vec<[i32; 2]>>, ty: GeomType, draws: usize) -> Vec<[u8;
             #[cfg(feature = "scene-capture")]
             None,
         );
-        px = target.px;
+        px = target.px.data;
     }
     px
 }

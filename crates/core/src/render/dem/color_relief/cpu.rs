@@ -96,7 +96,7 @@ pub(in crate::render::dem) fn draw_direct<'a>(
         use crate::render::v128::*;
         (f32x4_splat(hoist(0.5_f32.next_down())), i32x4_splat(hoist(255)), u32x4_splat(dst.layer as u32))
     };
-    for row in 0..inner_h {
+    for row in dst.inner_rows(m, inner_h) {
         let y = m + row;
         warp.fill_inner_world_row(y, &mut row_world);
         let row_base = y * dst.w + m;

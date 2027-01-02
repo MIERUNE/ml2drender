@@ -352,6 +352,7 @@ pub(crate) fn query(
             buildings.uniform_opacity(),
             None,
             tilt,
+            None,
         );
     }
     visit_roofs(layer, ctx, tiles, &buildings, clip.map(|v| v as f64), m_per_px, Some(index), |_, _, _, _| {});
@@ -463,8 +464,26 @@ fn visit_roofs<'a>(
     });
 }
 
+/// Rows of a picture of width `w` that are drawn at a time.
+fn band_rows(w: usize) -> usize {
+    #[cfg(test)]
+    if let Some(rows) = tests::BAND_ROWS.get() {
+        return rows;
+    }
+    const PIXELS: usize = 1 << 20;
+    (PIXELS / w).max(64)
+}
+
+/// What the bands of a picture share of a layer, which does not depend on the rows they show.
+pub(crate) struct Held {
+    buildings: Buildings,
+    spans: perspective::Spans,
+}
+
 /// Draw a `fill-extrusion` layer with ground AO and directional shadows. Map tiles look at
 /// every roof from straight above, so that separate tiles meet. Other views have a `perspective`.
+/// With `shared_depth`, other layers of buildings read the depths that this one leaves.
+#[expect(clippy::too_many_arguments)]
 pub fn draw_fill_extrusion(
     target: &mut Target,
     layer: &Layer,
@@ -472,7 +491,9 @@ pub fn draw_fill_extrusion(
     tiles: &[TileFeatures],
     perspective: bool,
     partial: bool,
+    shared_depth: bool,
     mut index: Option<&mut crate::FeatureIndex>,
+    held: Option<&mut Option<Held>>,
 ) {
     if let Some(hits) = &mut index {
         hits.begin_layer(layer, target.clip);
@@ -497,7 +518,14 @@ pub fn draw_fill_extrusion(
     // A level roof in plain light needs nothing but its edges.
     let outlines = pad == Some(1.) && tilt.is_none() && !ctx.transform.is_projected() && index.is_none();
     let view = pad.filter(|_| tilt.is_none()).map(|pad| padded_view(ctx, pad));
-    let buildings = Buildings::new(layer, ctx, tiles, |tile| tile_part(layer, ctx, tile, view?), outlines);
+    let new = || Held {
+        buildings: Buildings::new(layer, ctx, tiles, |tile| tile_part(layer, ctx, tile, view?), outlines),
+        spans: perspective::Spans::default(),
+    };
+    let in_bands = held.is_some();
+    let mut own = None;
+    let Held { buildings, spans } = held.unwrap_or(&mut own).get_or_insert_with(new);
+    let buildings = &*buildings;
     let opacity = buildings.uniform_opacity();
     if opacity == Some(0.) {
         if perspective
@@ -521,10 +549,9 @@ pub fn draw_fill_extrusion(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let extrusions =
-        Extrusions { layer, ctx, tiles, buildings: &buildings, light: &light, opacity, m_per_px, ao, ao_radius_px };
+    let extrusions = Extrusions { layer, ctx, tiles, buildings, light: &light, opacity, m_per_px, ao, ao_radius_px };
     if perspective {
-        extrusions.draw_perspective(target, tilt.as_ref(), partial, index);
+        extrusions.draw_perspective(target, tilt.as_ref(), partial, shared_depth, index, (spans, in_bands));
     } else {
         extrusions.draw_tile(target, index);
     }
@@ -552,7 +579,9 @@ impl Extrusions<'_> {
         target: &mut Target,
         tilt: Option<&perspective::BuildingCamera>,
         partial: bool,
+        shared_depth: bool,
         mut index: Option<&mut crate::FeatureIndex>,
+        (spans, in_bands): (&mut perspective::Spans, bool),
     ) {
         let &Self { layer, ctx, tiles, buildings, light, opacity, m_per_px, .. } = self;
         let [x0, y0, x1, y1] = target.clip;
@@ -571,20 +600,51 @@ impl Extrusions<'_> {
         let field = field.flatten();
         // Without a shadow, only the ground needs the field.
         let seen = field.as_ref().filter(|_| casts_shadows).map(|(f, g)| (f, g));
+        // Opaque buildings leave less ground to darken.
+        let patterned = layer.paint_properties().is_set(Paint::FillExtrusionPattern);
+        let opaque = opacity == Some(1.) && !patterned;
+        // Each band of rows reuses the same colors and depths, so a large picture does not need them for every
+        // pixel.
+        let whole = target.clip;
+        let rows = band_rows(target.w);
+        let banded = y1 - y0 > rows;
+        // A wall across tiles takes its pattern from the first building with the same edge. A taller one can reach
+        // bands without that one, so find the origins for the whole picture.
+        if banded && index.is_some() || patterned && (banded || in_bands) && spans.is_empty() {
+            // The margin is the same on all sides.
+            let all = if in_bands { [x0, x0, x1, target.h - x0] } else { whole };
+            let output = match index.take() {
+                Some(hits) => perspective::Output::Hits(all, hits),
+                None => perspective::Output::Plan(all),
+            };
+            perspective::draw(output, layer, ctx, tiles, buildings, light, opacity, seen, tilt, Some(&mut *spans));
+        }
         let mut surfaces = |target: &mut Target| {
             let output = perspective::Output::Frame(target, index.take());
-            perspective::draw(output, layer, ctx, tiles, buildings, light, opacity, seen, tilt);
+            let spans = (banded || in_bands).then_some(&mut *spans);
+            perspective::draw(output, layer, ctx, tiles, buildings, light, opacity, seen, tilt, spans);
         };
-        // Opaque buildings leave less ground to darken.
-        let opaque = opacity == Some(1.) && !layer.paint_properties().is_set(Paint::FillExtrusionPattern);
-        if opaque {
-            surfaces(target);
+        for top in (y0..y1).step_by(rows) {
+            let end = top.saturating_add(rows).min(y1);
+            target.clip = [x0, top, x1, end];
+            if banded && !shared_depth {
+                target.depth.clear();
+                target.depth.resize((end - top) * target.w, 0.);
+                target.depth_top = top;
+            }
+            if opaque {
+                surfaces(target);
+            }
+            if let Some((field, grid)) = &field {
+                shade_ground(target, field, grid, light, tilt, opaque);
+            }
+            if !opaque {
+                surfaces(target);
+            }
         }
-        if let Some((field, grid)) = &field {
-            shade_ground(target, field, grid, light, tilt, opaque);
-        }
-        if !opaque {
-            surfaces(target);
+        target.clip = whole;
+        if banded && !shared_depth {
+            target.depth = Vec::new();
         }
     }
 
@@ -826,7 +886,8 @@ fn shade_ground(
     if !target.cull && opaque {
         for y in y0..y1 {
             let row = y * target.w;
-            let depths = &target.depth[row + x0..row + x1];
+            let deep = target.depth_row(y);
+            let depths = &target.depth[deep + x0..deep + x1];
             let mut i = 0;
             while i < depths.len() {
                 while i < depths.len() && depths[i] > 0.0 {
@@ -845,9 +906,10 @@ fn shade_ground(
     }
     for y in y0..y1 {
         let row = y * target.w;
+        let deep = if opaque { target.depth_row(y) } else { 0 };
         let mut x = x0;
         while x < x1 {
-            let shown = |x: usize| target.visible(row + x) && !(opaque && target.depth[row + x] > 0.0);
+            let shown = |x: usize| target.visible(row + x) && !(opaque && target.depth[deep + x] > 0.0);
             let from = x;
             let show = shown(x);
             while x < x1 && shown(x) == show {

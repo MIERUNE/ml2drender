@@ -311,6 +311,26 @@ pub unsafe extern "C" fn ml2d_renderer_render(r: *mut Renderer, oldest: u64) -> 
     bytes_result(|| r.render_retaining(oldest))
 }
 
+/// Like `ml2d_renderer_render`, for a PNG, or a lossy WebP if `quality` is at most 100. A large picture is encoded while
+/// it is drawn, to never hold all of its pixels. `encoded` tells whether the result is the file instead of pixels.
+///
+/// # Safety
+/// `r` must be a live renderer and `encoded` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ml2d_renderer_render_still(
+    r: *mut Renderer,
+    oldest: u64,
+    quality: u32,
+    encoded: *mut bool,
+) -> Ml2dBytes {
+    let r = unsafe { &mut *r };
+    bytes_result(|| {
+        let (bytes, file) = r.render_still(oldest, ml2d_render::RowFormat::from_quality(quality))?.into_bytes();
+        unsafe { encoded.write(file) };
+        Ok(bytes)
+    })
+}
+
 /// The export source's tile (`Renderer::export_tile`), keeping the tiles of renders with tickets
 /// from `oldest` on. Call when `needs` is empty.
 ///

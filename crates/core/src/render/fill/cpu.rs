@@ -59,7 +59,8 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
 ) {
     // Reading `occ` while drawing needs it out of the target, so its culling is applied here instead.
     let (w, layer_index) = (target.w, target.layer);
-    let occ = if outline_hidden && pass == Pass::Translucent { std::mem::take(&mut target.occ) } else { Vec::new() };
+    let occ =
+        if outline_hidden && pass == Pass::Translucent { std::mem::take(&mut target.occ) } else { Default::default() };
     let cull = target.cull;
     target.cull = cull && occ.is_empty();
     let below = |i: usize| occ[i] < layer_index || !cull && occ[i] != layer_index;

@@ -20,12 +20,96 @@ pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
 #[cfg(feature = "gpu-prototype")]
 pub(crate) use mask::Owners;
 pub use mask::{BitSet, Mask};
-#[cfg(any(test, feature = "gpu-prototype"))]
-#[cfg(any(feature = "cpu", test))]
+#[cfg(all(test, feature = "gpu-prototype"))]
+pub use scan::for_each_pixel_in;
+#[cfg(test)]
 pub use scan::for_each_run;
+#[cfg(all(feature = "cpu", feature = "gpu-prototype"))]
+pub use scan::for_each_run_in;
 pub(super) use scan::{QuadSetup, RowPlane, Setup, solid_ring, triangle_setup};
 pub use scan::{Scan, convex_quad, for_each_pixel, line, smoothstep, triangle, varying_gradients};
 pub(crate) use scan::{edge_cut, triangle_with_blend};
+
+/// Values of consecutive pixels, addressed by their place in the whole picture. A band of a picture holds
+/// only its own rows, which start at `base`.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq))]
+pub struct Rows<T> {
+    pub data: Vec<T>,
+    pub base: usize,
+}
+
+impl<T> From<Vec<T>> for Rows<T> {
+    fn from(data: Vec<T>) -> Self {
+        Self { data, base: 0 }
+    }
+}
+
+impl<T> Rows<T> {
+    /// The end of the last row, counted from the top of the picture.
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        self.base + self.data.len()
+    }
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+    #[inline(always)]
+    pub fn get_mut(&mut self, i: usize) -> Option<&mut T> {
+        self.data.get_mut(i.wrapping_sub(self.base))
+    }
+}
+
+impl<T> std::ops::Index<usize> for Rows<T> {
+    type Output = T;
+    #[inline(always)]
+    fn index(&self, i: usize) -> &T {
+        &self.data[i.wrapping_sub(self.base)]
+    }
+}
+impl<T> std::ops::IndexMut<usize> for Rows<T> {
+    #[inline(always)]
+    fn index_mut(&mut self, i: usize) -> &mut T {
+        &mut self.data[i.wrapping_sub(self.base)]
+    }
+}
+impl<T> std::ops::Index<Range<usize>> for Rows<T> {
+    type Output = [T];
+    #[inline(always)]
+    fn index(&self, r: Range<usize>) -> &[T] {
+        &self.data[r.start.wrapping_sub(self.base)..r.end.wrapping_sub(self.base)]
+    }
+}
+impl<T> std::ops::IndexMut<Range<usize>> for Rows<T> {
+    #[inline(always)]
+    fn index_mut(&mut self, r: Range<usize>) -> &mut [T] {
+        &mut self.data[r.start.wrapping_sub(self.base)..r.end.wrapping_sub(self.base)]
+    }
+}
+
+/// Tests compare and edit whole pictures, whose rows start at zero.
+#[cfg(test)]
+impl<T> std::ops::Deref for Rows<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Vec<T> {
+        assert_eq!(self.base, 0);
+        &self.data
+    }
+}
+#[cfg(test)]
+impl<T> std::ops::DerefMut for Rows<T> {
+    fn deref_mut(&mut self) -> &mut Vec<T> {
+        assert_eq!(self.base, 0);
+        &mut self.data
+    }
+}
+#[cfg(test)]
+impl<T> FromIterator<T> for Rows<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
 
 /// Row-major RGBA8 framebuffer, top row first. Only the active clip is drawable
 /// and premultiplied. Pixels outside it may already contain straight RGBA.
@@ -34,15 +118,17 @@ pub struct Target {
     pub(crate) overdraw: bool,
     pub w: usize,
     pub h: usize,
-    pub px: Vec<[u8; 4]>,
+    pub px: Rows<[u8; 4]>,
     /// When non-empty, pixels written by MapLibre's opaque pass (opaque backgrounds and fill
     /// interiors), which depth-test-free layers drawn later (heatmaps) end up on top of.
     pub opaque: BitSet,
     /// When non-empty, the topmost opaque-pass layer (`layer` value, 0 = none) of each pixel,
     /// standing in for the depth buffer: layers below it skip the pixel, which it overwrites.
-    pub occ: Vec<u8>,
+    pub occ: Rows<u8>,
     /// One over the distance from the camera to the nearest extrusion. Empty until a layer needs it.
     pub depth: Vec<f32>,
+    /// The row of the image that `depth` starts at.
+    pub depth_top: usize,
     /// Depth of this layer, shared by layers with the same opaque occluders.
     pub layer: u8,
     /// Whether `occ` can hide anything from the layers being drawn.
@@ -85,27 +171,53 @@ impl Target {
         Self::cleared(w, h, [0; 4])
     }
 
+    /// Where row `y` starts in `depth`.
+    #[inline(always)]
+    pub(super) fn depth_row(&self, y: usize) -> usize {
+        (y - self.depth_top) * self.w
+    }
+
     pub fn cleared(w: usize, h: usize, pixel: [u8; 4]) -> Target {
         Self::from_pixels(w, h, vec![pixel; w * h])
     }
 
     pub(crate) fn from_pixels(w: usize, h: usize, px: Vec<[u8; 4]>) -> Target {
         debug_assert_eq!(px.len(), w * h);
+        Self::band(w, h, 0, px)
+    }
+
+    /// The rows of a `w` by `h` picture that start at row `top` and that `px` holds. Only these are drawn.
+    pub(crate) fn band(w: usize, h: usize, top: usize, px: Vec<[u8; 4]>) -> Target {
+        let bottom = top + px.len() / w.max(1);
         let memo = ([0; 4], [0; 4], blend_pixel([0; 4], [0.0; 4]));
         Target {
             #[cfg(feature = "render-tests")]
             overdraw: false,
             w,
             h,
-            px,
+            px: Rows { data: px, base: top * w },
             opaque: BitSet::default(),
-            occ: Vec::new(),
+            occ: Rows::default(),
             depth: Vec::new(),
+            depth_top: 0,
             layer: 0,
             cull: false,
-            clip: [0, 0, w, h],
+            clip: [0, top, w, bottom],
             memo,
         }
+    }
+
+    /// The part of `run` in the rows that are drawn.
+    #[inline]
+    pub(super) fn within(&self, run: Range<usize>) -> Range<usize> {
+        let (start, end) = (run.start.max(self.clip[1] * self.w), run.end.min(self.clip[3] * self.w));
+        start..end.max(start)
+    }
+
+    /// The drawn rows of the `inner_h` rows that start at `margin`, counted from there.
+    pub(super) fn inner_rows(&self, margin: usize, inner_h: usize) -> Range<usize> {
+        let (start, end) = (self.clip[1].max(margin) - margin, self.clip[3].min(margin + inner_h).max(margin) - margin);
+        start..end.max(start)
     }
 
     #[inline]
@@ -378,7 +490,7 @@ impl Target {
     pub(crate) fn finish_clip(&mut self, opaque: bool) {
         // Source-over and the supported blends preserve an opaque backdrop.
         if opaque {
-            debug_assert!(self.px.iter().all(|p| p[3] == 255));
+            debug_assert!(self.px.data.iter().all(|p| p[3] == 255));
             return;
         }
         let [x0, y0, x1, y1] = self.clip;
@@ -402,8 +514,8 @@ impl Target {
     }
 
     pub(crate) fn into_straight(mut self) -> Vec<[u8; 4]> {
-        unpremultiply_slice(&mut self.px);
-        self.px
+        unpremultiply_slice(&mut self.px.data);
+        self.px.data
     }
 }
 
@@ -635,7 +747,7 @@ mod tests {
             let original = draw(0);
             let moved = draw(60);
             assert_ne!(original[90 * 80 + 49][3], 0);
-            assert!(original[60 * 80..] == moved[..52 * 80]);
+            assert!(original.data[60 * 80..] == moved.data[..52 * 80]);
         }
     }
 
@@ -755,7 +867,7 @@ mod tests {
             tail.fill([7, 37, 99, 128]);
             let mut expected = t.px.clone();
             unpremultiply(&mut expected);
-            assert_eq!(t.into_unpremultiplied(), expected.into_flattened());
+            assert_eq!(t.into_unpremultiplied(), expected.data.into_flattened());
         }
     }
 
@@ -1031,7 +1143,7 @@ mod tests {
             let mut t = Target::new(8, 1);
             t.layer = 2;
             t.cull = cull;
-            t.occ = vec![0, 3, 1, 2, 5, 2, 0, 9];
+            t.occ = vec![0, 3, 1, 2, 5, 2, 0, 9].into();
             t.opaque = BitSet::zeroed(8);
             let c = [0.125, 0.75, 0.5, 1.0];
             let mut expected = t.px.clone();
@@ -1042,7 +1154,7 @@ mod tests {
             }
             t.replace_run(1..7, opaque_pixel(c).unwrap());
             assert_eq!(t.px, expected);
-            assert_eq!(t.occ, [0, 3, 1, 2, 5, 2, 0, 9]);
+            assert_eq!(t.occ.data, [0, 3, 1, 2, 5, 2, 0, 9]);
             assert!(!t.opaque.any());
         }
     }
@@ -1051,7 +1163,7 @@ mod tests {
     fn hidden_clip_respects_depth_ties_and_single_pixel_holes() {
         let mut target = Target::new(43, 7);
         let clip = [2, 1, 41, 6];
-        target.occ = vec![0; 43 * 7];
+        target.occ = vec![0; 43 * 7].into();
         for y in 1..6 {
             target.occ[y * 43 + 2..y * 43 + 41].fill(255);
         }
@@ -1081,7 +1193,7 @@ mod tests {
         for (cull, occ, opaque) in [(false, false, false), (true, true, true), (false, true, true)] {
             let mut a = Target::new(8, 1);
             if occ {
-                a.occ = vec![0, 3, 1, 2, 5, 2, 0, 9];
+                a.occ = vec![0, 3, 1, 2, 5, 2, 0, 9].into();
             }
             if opaque {
                 a.opaque = BitSet::zeroed(8);

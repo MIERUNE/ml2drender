@@ -514,7 +514,8 @@ impl Renderer {
                     *v && Some(i) > lowest && matches!(l.layer_type(), LayerType::Background | LayerType::Fill)
                 });
         if occlusion {
-            target.occ.resize(target.w * target.h, 0);
+            target.occ.data.resize(target.px.data.len(), 0);
+            target.occ.base = target.px.base;
             // The first opaque layer can overwrite whole runs, including
             // pixels previously covered at the same depth.
             target.cull = false;
@@ -558,7 +559,7 @@ impl Renderer {
                 depth -= u8::from(opaque_drawn[i]);
             }
             if !target.cull {
-                target.occ = Vec::new();
+                target.occ = Default::default();
             }
         }
         opaque_drawn

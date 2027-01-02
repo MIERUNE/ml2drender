@@ -44,7 +44,7 @@ pub(crate) fn collision_debug(
         let corner = |u: f32, v: f32| [u * x, v * y, u, v, 1.];
         let [a, b, c, d] = [corner(0., 0.), corner(1., 0.), corner(0., 1.), corner(1., 1.)];
         Picture {
-            pixels: Pixels::Image(Arc::new(Texture::from_premultiplied(w, h, target.px, false)), 0),
+            pixels: Pixels::Image(Arc::new(Texture::from_premultiplied(w, h, target.px.data, false)), 0),
             nearest: true,
             vertices: vec![a, b, c, c, b, d],
             place: [0.; 2],

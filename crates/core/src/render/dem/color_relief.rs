@@ -171,7 +171,7 @@ mod tests {
                     f32x4_splat(0.5_f32.next_down()),
                     &k,
                 );
-                assert_eq!(target.px, els.map(|el| raster::opaque_pixel(ramp.interpolate(el)).unwrap()));
+                assert_eq!(target.px.data, els.map(|el| raster::opaque_pixel(ramp.interpolate(el)).unwrap()));
             }
         }
     }
@@ -218,7 +218,7 @@ mod tests {
                     let mut target = Target::new(4, 1);
                     ramp.store_opaque_el4(&mut target, 0, el, &mut last, f32x4_splat(0.5f32.next_down()), &k);
                     let expected = expected.map(|c| raster::opaque_pixel(c).unwrap());
-                    proptest::prop_assert_eq!(&target.px[..], &expected[..], "{:?}", els);
+                    proptest::prop_assert_eq!(&target.px.data[..], &expected[..], "{:?}", els);
                 } else {
                     let channels = ramp.shade_el4::<false>(el, &mut last, &k).c.map(x4::lanes);
                     let actual: [Rgba; 4] = std::array::from_fn(|i| channels.map(|c| c[i]));

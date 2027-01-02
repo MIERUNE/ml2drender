@@ -316,18 +316,23 @@ async def _render_encoded(
     feature_state: Sequence[FeatureState] | None,
 ) -> bytes:
     encode = _encoder(format)
-    match target:
-        case Tile():
-            image = await renderer.render_tile(target, global_state=global_state, feature_state=feature_state)
-        case View():
-            image = await renderer.render_view(target, global_state=global_state, feature_state=feature_state)
-        case LngLatBox() if isinstance(renderer, MapRenderer):
-            image = await renderer.render(target, global_state=global_state, feature_state=feature_state)
-        case ProjectedBox() if isinstance(renderer, ProjectedRenderer):
-            image = await renderer.render(target, global_state=global_state, feature_state=feature_state)
-        case _:
-            raise TypeError("expected a tile, view or box in the renderer's CRS")
-    return await encode(image)
+    map_renderer = renderer if isinstance(renderer, MapRenderer) else renderer._renderer
+    view = renderer._target(target)
+    state = _core_state(global_state, feature_state)
+    drawn = await map_renderer._pool.run(view, None, state, _still(format))
+    if drawn.encoded:
+        return drawn.data
+    return await encode(RenderedImage(*_pixels(view.width, view.height, view.pixel_ratio), drawn.data))
+
+
+def _still(format: ImageFormat) -> int | None:
+    """The quality of formats that can be written while the map is drawn. PNG has none, which the core takes as above
+    100."""
+    if format == "png":
+        return 101
+    if isinstance(format, dict) and "webp" in format:
+        return min(100, max(0, _round(format["webp"])))
+    return None
 
 
 def _core_state(
@@ -644,8 +649,18 @@ class MapRenderer:
         Mercator views, too. Raises ``TypeError`` if ``crs.projjson`` is not a dict."""
         return ProjectedRenderer(self, crs)
 
+    def _target(self, target: Tile | View | LngLatBox | ProjectedBox) -> _CoreView:
+        match target:
+            case Tile():
+                return _core_view(_tile_view(target), True)
+            case View():
+                return _core_view(target, False)
+            case LngLatBox():
+                return _core_view(_fit_lng_lat(target), False)
+        raise TypeError("expected a tile, view or box in the renderer's CRS")
+
     async def _draw(self, view: _CoreView | _CoreBox, state: _CoreState) -> RenderedImage:
-        data, attributions = await self._pool.run(view, None, state)
+        data, attributions, _ = await self._pool.run(view, None, state)
         width, height = _pixels(view.width, view.height, view.pixel_ratio)
         return RenderedImage(width, height, data, tuple(Attribution(*entry) for entry in attributions))
 
@@ -711,11 +726,21 @@ class ProjectedRenderer:
     ) -> RenderedImage:
         """Fetch required resources and return a new RGBA image of ``box.bbox`` (CRS units). Raises
         ``RuntimeError`` for a CRS the renderer does not support."""
+        return await self._renderer._draw(self._core_box(box), _core_state(global_state, feature_state))
+
+    def _target(self, target: Tile | View | LngLatBox | ProjectedBox) -> _CoreBox:
+        match target:
+            case Tile():
+                return self._tile_box(target)
+            case View():
+                return self._view_box(target)
+            case ProjectedBox():
+                return self._core_box(target)
+        raise TypeError("expected a tile, view or box in the renderer's CRS")
+
+    def _core_box(self, box: ProjectedBox) -> _CoreBox:
         width, height = box._css_size()
-        return await self._renderer._draw(
-            _core_box(self._projjson, box.bbox, width, height, box.pixel_ratio, box.margin),
-            _core_state(global_state, feature_state),
-        )
+        return _core_box(self._projjson, box.bbox, width, height, box.pixel_ratio, box.margin)
 
     def _tile_box(self, tile: Tile) -> _CoreBox:
         if not _int(tile.tile_size) or tile.tile_size < 1:
@@ -755,6 +780,9 @@ class ProjectedRenderer:
         degrees, a tile of the grid's first level (tile 0/0/0 of a :class:`TileMatrixSet`) 512 CSS pixels wide at
         zoom 0, turned around ``center`` by ``bearing``. Raises ``TypeError`` without a ``tile_matrix_set`` and
         ``ValueError`` for a center outside the CRS or a zoom that produces an empty or non-finite box."""
+        return await self._renderer._draw(self._view_box(view), _core_state(global_state, feature_state))
+
+    def _view_box(self, view: View) -> _CoreBox:
         lng, lat = view.center
         if view.pitch != 0:
             raise ValueError("projected views require pitch 0")
@@ -771,7 +799,7 @@ class ProjectedRenderer:
         # At extreme zooms the two projected edges can round to the same coordinate.
         if bbox[0] >= bbox[2] or bbox[1] >= bbox[3]:
             raise ValueError("zoom is out of range")
-        box = _core_box(
+        return _core_box(
             self._projjson,
             bbox,
             view.width,
@@ -780,7 +808,6 @@ class ProjectedRenderer:
             view.margin,
             bearing=view.bearing,
         )
-        return await self._renderer._draw(box, _core_state(global_state, feature_state))
 
     async def get_tile(self, tile: SourceTile) -> bytes:
         """Fetch the data of ``tile.source`` and return it in tile ``z/x/y`` of the CRS's grid, for MapLibre GL JS
@@ -796,7 +823,7 @@ class ProjectedRenderer:
         if not isinstance(tile.source, str) or not tile.source:
             raise TypeError("source must be a source id")
         box = _core_box(self._projjson, self._tile(tile.z, tile.x, tile.y)[0], 512, 512, 1.0, 0)
-        data, _ = await self._renderer._pool.run(box, tile.source)
+        data = (await self._renderer._pool.run(box, tile.source)).data
         return data
 
     def to_style(self, tiles: Callable[[str], str]) -> dict[str, Any]:

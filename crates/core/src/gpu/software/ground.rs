@@ -2,15 +2,15 @@
 //!
 //! The triangles of the ground only leave their depth. Every pixel then looks up the map once, however many triangles
 //! cover it, and these are so small that the work of each would count.
-use super::{Camera, Pixel, sample};
-use crate::render::raster::for_each_run;
+use super::{Camera, Map, Pixel, Strip, sample};
+use crate::render::raster::for_each_run_in;
 
 /// Pixels at a time.
 const RUN: usize = 64;
 
 /// The ground as far as it has been drawn.
 pub(super) struct Ground {
-    size: [usize; 2],
+    strip: Strip,
     /// The inverse of the distance from the camera, which is 1 in the center of the view. Zero without ground.
     near: Vec<f32>,
     /// The light times that, if it counts.
@@ -18,9 +18,9 @@ pub(super) struct Ground {
 }
 
 impl Ground {
-    pub(super) fn new(size: [usize; 2], lit: bool) -> Self {
-        let n = size[0] * size[1];
-        Self { size, near: vec![0.; n], light: vec![0.; if lit { n } else { 0 }] }
+    pub(super) fn new(strip: Strip, lit: bool) -> Self {
+        let n = strip.len();
+        Self { strip, near: vec![0.; n], light: vec![0.; if lit { n } else { 0 }] }
     }
 
     /// A triangle of `Camera::ground_vertices`.
@@ -44,9 +44,9 @@ impl Ground {
         let [n0, nx, ny] = along(near);
         let lit = !self.light.is_empty();
         let [l0, lx, ly] = if lit { along([0, 1, 2].map(|i| v[i][3] * near[i])) } else { [0.; 3] };
-        let [w, h] = self.size;
-        for_each_run(w, h, p, |y, x0, x1| {
-            let row = y * w + x0..y * w + x1;
+        let strip = self.strip;
+        for_each_run_in(strip.clip(), p, |y, x0, x1| {
+            let row = strip.start(y) + x0..strip.start(y) + x1;
             let (dx, dy) = (x0 as f64 + 0.5 - p[0][0], y as f64 + 0.5 - p[0][1]);
             let (n, step) = ((n0 + nx * dx + ny * dy) as f32, nx as f32);
             if !lit {
@@ -127,19 +127,18 @@ impl Ground {
     pub(super) fn paint<P: Places>(
         mut self,
         rows: impl Fn(f64) -> P,
-        map: &[Pixel],
-        picture: [usize; 2],
+        map: Map,
         bare: Option<Pixel>,
         strength: f64,
         output: &mut [Pixel],
     ) -> Vec<f32> {
-        let [w, h] = self.size;
+        let w = self.strip.w;
         let mut at = [[0f32; RUN]; 2];
-        for y in 0..h {
+        for y in self.strip.top..self.strip.bottom {
             let row = rows(y as f64 + 0.5);
             for x in (0..w).step_by(RUN) {
                 let n = RUN.min(w - x);
-                let run = y * w + x..y * w + x + n;
+                let run = self.strip.start(y) + x..self.strip.start(y) + x + n;
                 let near = &mut self.near[run.clone()];
                 if near.iter().all(|n| *n <= 0.) {
                     near.fill(f32::INFINITY);
@@ -148,11 +147,11 @@ impl Ground {
                 row.places(x, near, &mut at);
                 let out = &mut output[run.clone()];
                 #[cfg(simd)]
-                paint_look_up_simd(map, picture, bare, near, &at, out);
+                paint_look_up_simd(map, bare, near, &at, out);
                 #[cfg(not(simd))]
                 for (i, out) in out.iter_mut().enumerate() {
                     if near[i] > 0. {
-                        paint_one(map, picture, bare, &mut near[i], [at[0][i], at[1][i]], out);
+                        paint_one(map, bare, &mut near[i], [at[0][i], at[1][i]], out);
                     }
                 }
                 if !self.light.is_empty() {
@@ -236,16 +235,10 @@ impl Ground {
 }
 
 #[cfg(simd)]
-fn paint_look_up_simd(
-    map: &[Pixel],
-    [w, h]: [usize; 2],
-    bare: Option<Pixel>,
-    near: &mut [f32],
-    at: &[[f32; RUN]; 2],
-    out: &mut [Pixel],
-) {
+fn paint_look_up_simd(map: Map, bare: Option<Pixel>, near: &mut [f32], at: &[[f32; RUN]; 2], out: &mut [Pixel]) {
     let n = out.len();
     let full = n / 4 * 4;
+    let Map { pixels: texels, top: first, size: [w, h] } = map;
     if full > 0 && w >= 2 && h >= 2 {
         let (wf, hf) = (w as f32, h as f32);
         let (w_in, h_in) = (w - 1, h - 1);
@@ -276,15 +269,15 @@ fn paint_look_up_simd(
                             fast = false;
                             break;
                         }
-                        idx[k] = j * w + i;
+                        idx[k] = (j - first) * w + i;
                         uf[k] = left - i as f32;
                         vf[k] = top - j as f32;
                     }
                     if fast {
-                        let a = [map[idx[0]], map[idx[1]], map[idx[2]], map[idx[3]]];
-                        let b = [map[idx[0] + 1], map[idx[1] + 1], map[idx[2] + 1], map[idx[3] + 1]];
-                        let c = [map[idx[0] + w], map[idx[1] + w], map[idx[2] + w], map[idx[3] + w]];
-                        let d = [map[idx[0] + w + 1], map[idx[1] + w + 1], map[idx[2] + w + 1], map[idx[3] + w + 1]];
+                        let a = idx.map(|i| texels[i]);
+                        let b = idx.map(|i| texels[i + 1]);
+                        let c = idx.map(|i| texels[i + w]);
+                        let d = idx.map(|i| texels[i + w + 1]);
                         let pa = u32x4::from_slice(simd, &a.map(u32::from_le_bytes));
                         let pb = u32x4::from_slice(simd, &b.map(u32::from_le_bytes));
                         let pc = u32x4::from_slice(simd, &c.map(u32::from_le_bytes));
@@ -315,7 +308,7 @@ fn paint_look_up_simd(
                 }
                 for i in base..base + 4 {
                     if near[i] > 0. {
-                        paint_one(map, [w, h], bare, &mut near[i], [at[0][i], at[1][i]], &mut out[i]);
+                        paint_one(map, bare, &mut near[i], [at[0][i], at[1][i]], &mut out[i]);
                     }
                 }
             }
@@ -324,15 +317,15 @@ fn paint_look_up_simd(
     let start = if w >= 2 && h >= 2 { full } else { 0 };
     for i in start..n {
         if near[i] > 0. {
-            paint_one(map, [w, h], bare, &mut near[i], [at[0][i], at[1][i]], &mut out[i]);
+            paint_one(map, bare, &mut near[i], [at[0][i], at[1][i]], &mut out[i]);
         }
     }
 }
 
 /// Without a color there is no ground.
 #[inline]
-fn paint_one(map: &[Pixel], picture: [usize; 2], bare: Option<Pixel>, near: &mut f32, at: [f32; 2], out: &mut Pixel) {
-    match look_up(map, picture, at).or(bare) {
+fn paint_one(map: Map, bare: Option<Pixel>, near: &mut f32, at: [f32; 2], out: &mut Pixel) {
+    match look_up(map, at).or(bare) {
         Some(pixel) => *out = pixel,
         None => *near = 0.,
     }
@@ -340,7 +333,8 @@ fn paint_one(map: &[Pixel], picture: [usize; 2], bare: Option<Pixel>, near: &mut
 
 /// `None` outside the picture.
 #[inline]
-fn look_up(map: &[Pixel], [w, h]: [usize; 2], [x, y]: [f32; 2]) -> Option<Pixel> {
+fn look_up(map: Map, [x, y]: [f32; 2]) -> Option<Pixel> {
+    let [w, h] = map.size;
     // Also without a place.
     if !(x >= 0. && y >= 0. && x < w as f32 && y < h as f32) {
         return None;
@@ -348,16 +342,16 @@ fn look_up(map: &[Pixel], [w, h]: [usize; 2], [x, y]: [f32; 2]) -> Option<Pixel>
     let (left, top) = ((x - 0.5).max(0.), (y - 0.5).max(0.));
     let (i, j) = (left as usize, top as usize);
     if i + 1 >= w || j + 1 >= h {
-        return Some(sample(map, [w, h], [x, y].map(f64::from)));
+        return Some(sample(map, [x, y].map(f64::from)));
     }
-    let (upper, lower) = (&map[j * w + i..][..2], &map[(j + 1) * w + i..][..2]);
+    let (upper, lower) = (&map.row(j)[i..][..2], &map.row(j + 1)[i..][..2]);
     let [a, b, c, d] = [upper[0], upper[1], lower[0], lower[1]];
     // Most of a map has one color.
     if a == b && c == d && a == c {
         return Some(a);
     }
     if [a, b, c, d].iter().any(|p| p[3] < 255) {
-        return Some(sample(map, [w, h], [x, y].map(f64::from)));
+        return Some(sample(map, [x, y].map(f64::from)));
     }
     let (u, v) = (left - i as f32, top - j as f32);
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
@@ -487,9 +481,10 @@ mod tests {
                 [x.wrapping_mul(5), y.wrapping_mul(7), (x ^ y).wrapping_mul(3), 255]
             })
             .collect();
+        let map = Map { pixels: &map, top: 0, size: [w, h] };
         let t = Transform::new([10., 45.], 12., 15., w as f64, h as f64, 1.);
         let drape = Camera::new(&t, 45., None, false).drape();
-        let mut ground = Ground::new([w, h], true);
+        let mut ground = Ground::new(Strip::whole([w, h]), true);
         let tri = |pts: [[f32; 4]; 3]| pts.map(|v| v.map(f32::to_bits));
         ground.add(tri([[0., 0., 0.85, 0.8], [w as f32, 0., 0.8, 1.2], [0., h as f32, 0.7, 0.9]]));
         ground.add(tri([[w as f32, 0., 0.8, 1.2], [w as f32, h as f32, 0.65, 1.1], [0., h as f32, 0.7, 0.9]]));
@@ -508,7 +503,7 @@ mod tests {
                     let k = y * w + x + i;
                     let near = ground.near[k];
                     if near > 0. {
-                        let mut px = look_up(&map, [w, h], [at[0][i], at[1][i]]).unwrap_or([9, 8, 7, 255]);
+                        let mut px = look_up(map, [at[0][i], at[1][i]]).unwrap_or([9, 8, 7, 255]);
                         let scale = 1. + (ground.light[k] / near - 1.) * strength as f32;
                         for c in &mut px[..3] {
                             *c = (f32::from(*c) * scale + 0.5) as u8;
@@ -520,8 +515,7 @@ mod tests {
             }
         }
         let mut actual = vec![[12, 34, 56, 255]; w * h];
-        let actual_depth =
-            ground.paint(|y| drape.row(center, y), &map, [w, h], Some([9, 8, 7, 255]), strength, &mut actual);
+        let actual_depth = ground.paint(|y| drape.row(center, y), map, Some([9, 8, 7, 255]), strength, &mut actual);
         assert_eq!(actual, expected);
         assert_eq!(actual_depth, expected_depth);
     }
@@ -542,7 +536,7 @@ mod tests {
         let [w, h] = [190, 150];
         let mut most = [f64::NEG_INFINITY; 4];
         for tri in triangles.as_chunks::<3>().0 {
-            let mut ground = Ground::new([w, h], false);
+            let mut ground = Ground::new(Strip::whole([w, h]), false);
             ground.add_lit(*tri);
             let y = tri.map(|p| p[1].clamp(0., h as f32) as usize);
             let [first, last] = [y.into_iter().min().unwrap(), y.into_iter().max().unwrap().min(h - 1)];
@@ -612,22 +606,59 @@ mod tests {
             let picture = [190. + more[0] + more[2], 150. + more[1] + more[3]].map(|n| n as usize);
             prop_assume!(picture[0] * picture[1] < 4 << 20);
             let bent = globe(view, pitch, height, phase, more);
-            let size = [190, 150];
+            let strip = Strip::whole([190, 150]);
             let wave = |v: usize| (128. + 100. * (v as f64 * 0.1).sin()) as u8;
             let map: Vec<Pixel> = (0..picture[0] * picture[1])
                 .map(|i| [wave(i % picture[0]), wave(i / picture[0]), 128, 255]).collect();
-            let draw = |draw: fn(&Bent, [usize; 2], &[Pixel], [usize; 2], f64, &mut [Pixel], &mut Vec<f32>)| {
+            let map = Map { pixels: &map, top: 0, size: picture };
+            let draw = |draw: fn(&Bent, Strip, Map, f64, &mut [Pixel], &mut Vec<f32>)| {
                 let (mut pixels, mut depth) = (vec![[0; 4]; 190 * 150], vec![f32::INFINITY; 190 * 150]);
-                draw(&bent, size, &map, picture, 0.5, &mut pixels, &mut depth);
+                draw(&bent, strip, map, 0.5, &mut pixels, &mut depth);
                 (pixels, depth)
             };
             let (fast, near) = draw(super::super::globe_terrain);
-            let (plain, far) = draw(|a, b, c, d, e, f, g| super::super::transition_terrain(a, b, c, d, e, f, g));
+            let (plain, far) = draw(|a, b, c, d, e, f| super::super::transition_terrain(a, b, c, d, e, f));
             let differs = |i: &usize| {
                 fast[*i].iter().zip(plain[*i]).any(|(a, b)| a.abs_diff(b) > 2) || (near[*i] - far[*i]).abs() > 1e-4
             };
             let count = (0..190 * 150).filter(differs).count();
             prop_assert!(count <= 200, "{count} pixels");
+        }
+
+        /// Bands of a globe have all rows of the picture that they look up, also for hills that are high for it and
+        /// for few large triangles.
+        #[test]
+        fn bands_of_a_globe_keep_what_they_look_up(
+            (view, pitch, height, phase) in views(),
+            (globeness, side) in (prop_oneof![2 => Just(1.), 1 => 0.1..0.9], prop_oneof![Just(3usize), Just(9), Just(97)]),
+            rows in 20usize..60,
+        ) {
+            let eye = Eye::tilted(&view, globeness, pitch.to_radians().sin_cos().into());
+            let center = [crate::tile::mercator_x(view.center[0]), crate::tile::mercator_y(view.center[1])];
+            let step = (1200. / (512. * 2f64.powf(view.zoom))).min(0.9) / (side - 1) as f64;
+            let origin = center.map(|c| (c - step * (side / 2) as f64).clamp(0., 1. - step * (side - 1) as f64));
+            let heights = (0..side * side).map(|i| (height / eye.meter() * (i as f64 * 1.7 + phase).sin()) as f32);
+            let grid = Arc::new(HeightField::on([origin, [step; 2]], [side; 2], heights.collect()));
+            let more = Bent::with_picture(eye.clone(), &grid, None, Some([0.; 4])).unwrap().more().map(|n| n.min(600.));
+            let bent = Bent::with_picture(eye, &grid, None, Some(more)).unwrap();
+            let picture = [190. + more[0] + more[2], 150. + more[1] + more[3]].map(|n| n as usize);
+            let map: Vec<Pixel> = (0..picture[0] * picture[1])
+                .map(|i| [(i % picture[0]) as u8, (i / picture[0]) as u8, (i / 7) as u8, 255]).collect();
+            let draw = |strip: Strip, map: Map| {
+                let n = 190 * (strip.bottom - strip.top);
+                let (mut pixels, mut depth) = (vec![[0; 4]; n], vec![f32::INFINITY; n]);
+                super::super::globe_terrain(&bent, strip, map, 0.5, &mut pixels, &mut depth);
+                (pixels, depth)
+            };
+            let (whole, far) = draw(Strip::whole([190, 150]), Map { pixels: &map, top: 0, size: picture });
+            let needs = super::super::bands::ground_reach(&bent, rows, [190, 150], picture[1]).rows(75. + more[1], None);
+            for (i, [first, last]) in needs.into_iter().enumerate() {
+                let (top, bottom) = (i * rows, ((i + 1) * rows).min(150));
+                let first = first.min(last);
+                let kept = Map { pixels: &map[first * picture[0]..last * picture[0]], top: first, size: picture };
+                let (pixels, depth) = draw(Strip { w: 190, top, bottom }, kept);
+                prop_assert!(pixels == whole[top * 190..bottom * 190] && depth == far[top * 190..bottom * 190]);
+            }
         }
     }
 
@@ -662,6 +693,7 @@ mod proptests {
                     [r, g, b, if opaque { 255 } else { a }]
                 })
                 .collect();
+            let map = Map { pixels: &map, top: 0, size };
             let mut out = vec![[9; 4]; places.len()];
             let mut at = [[0.; RUN]; 2];
             for (i, &(_, x, y)) in places.iter().enumerate() {
@@ -669,11 +701,11 @@ mod proptests {
             }
             let mut near: Vec<f32> = places.iter().map(|p| p.0).collect();
             let color = |&(near, x, y): &(f32, f32, f32)| {
-                if near > 0. { look_up(&map, size, [x, y]).or(bare) } else { None }
+                if near > 0. { look_up(map, [x, y]).or(bare) } else { None }
             };
             let expected: Vec<Pixel> = places.iter().map(|p| color(p).unwrap_or([9; 4])).collect();
             let ground: Vec<f32> = places.iter().map(|p| if color(p).is_some() { p.0 } else { 0. }).collect();
-            paint_look_up_simd(&map, size, bare, &mut near, &at, &mut out);
+            paint_look_up_simd(map, bare, &mut near, &at, &mut out);
             prop_assert_eq!(near, ground);
             prop_assert_eq!(out, expected);
         }
@@ -685,7 +717,7 @@ mod proptests {
             lit in any::<bool>(),
         ) {
             let [w, h] = [37, 11];
-            let mut ground = Ground::new([w, h], lit);
+            let mut ground = Ground::new(Strip::whole([w, h]), lit);
             let (mut nearest, mut light) = (ground.near.clone(), ground.light.clone());
             for face in faces {
                 let v = face.map(|(x, y, z, l)| [x, y, z, l]);
@@ -699,7 +731,7 @@ mod proptests {
                 };
                 let near = v.map(|v| (1. - v[2]) / Camera::NEAR);
                 let planes = [plane(near), plane([0, 1, 2].map(|i| v[i][3] * near[i]))];
-                for_each_run(w, h, v.map(|v| [v[0], v[1]]), |y, x0, x1| {
+                for_each_run_in([0, 0, w, h], v.map(|v| [v[0], v[1]]), |y, x0, x1| {
                     let (dx, dy) = (x0 as f64 + 0.5 - v[0][0], y as f64 + 0.5 - v[0][1]);
                     for x in x0..x1 {
                         let [n, l] =
