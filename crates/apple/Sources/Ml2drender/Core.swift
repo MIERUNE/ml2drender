@@ -39,12 +39,31 @@ struct CoreView {
     var tiled: Bool
 }
 
+/// An immutable, thread-safe compiled style handle, freed with the last reference.
+final class StyleHandle: @unchecked Sendable {
+    fileprivate let handle: OpaquePointer
+
+    init(style: String) throws {
+        guard let handle = withUTF8(style, { ml2d_style_compile($0, $1) }) else {
+            throw Ml2drenderError.renderFailed(lastError())
+        }
+        self.handle = handle
+    }
+
+    deinit { ml2d_style_free(handle) }
+}
+
 /// A renderer of the core, freed with the last reference.
 final class Core {
     private let handle: OpaquePointer
 
     init(style: String) throws {
         guard let handle = withUTF8(style, { ml2d_renderer_new($0, $1) }) else { throw Ml2drenderError.renderFailed(lastError()) }
+        self.handle = handle
+    }
+
+    init(compiled: StyleHandle) throws {
+        guard let handle = ml2d_renderer_from_style(compiled.handle) else { throw Ml2drenderError.renderFailed(lastError()) }
         self.handle = handle
     }
 

@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 typedef struct Ml2dRenderer Ml2dRenderer;
+typedef struct Ml2dCompiledStyle Ml2dCompiledStyle;
 
 // Owned bytes; free with ml2d_bytes_free. A null ptr is an error: see ml2d_last_error.
 typedef struct {
@@ -25,8 +26,14 @@ typedef struct {
 } Ml2dEpsgCodes;
 Ml2dEpsgCodes ml2d_epsg_codes(void);
 
+// A parsed and compiled style (JSON text), immutable and safe to share across threads, or NULL on error.
+Ml2dCompiledStyle *ml2d_style_compile(const uint8_t *style, size_t len);
+void ml2d_style_free(Ml2dCompiledStyle *s);
+
 // A renderer of the style (JSON text), or NULL on error. Set a view before needs.
 Ml2dRenderer *ml2d_renderer_new(const uint8_t *style, size_t len);
+// A renderer initialized from a compiled style (which may be freed independently of live renderers), or NULL on error.
+Ml2dRenderer *ml2d_renderer_from_style(const Ml2dCompiledStyle *s);
 void ml2d_renderer_free(Ml2dRenderer *r);
 
 // Set tilt in degrees before setting a view. Returns false outside 0 through 85.
