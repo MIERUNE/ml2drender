@@ -291,6 +291,24 @@ pub(super) fn can_multisample(style: &Value) -> bool {
 /// are absolute so a second render on the same renderer starts at sample one.
 pub(super) fn multisample(r: &mut Renderer, style: &Value, ratio: f64) -> Result<Vec<u8>, ml2d_render::Error> {
     let mut sums = Vec::<u16>::new();
+    each_sample(r, style, ratio, |r| {
+        let pixels = r.render()?;
+        sums.resize(pixels.len(), 0);
+        for (sum, v) in sums.iter_mut().zip(pixels) {
+            *sum += u16::from(v);
+        }
+        Ok(())
+    })?;
+    Ok(sums.into_iter().map(|sum| ((sum + 2) / 4) as u8).collect())
+}
+
+/// Call `draw` for each of the four samples.
+pub(super) fn each_sample(
+    r: &mut Renderer,
+    style: &Value,
+    ratio: f64,
+    mut draw: impl FnMut(&mut Renderer) -> Result<(), ml2d_render::Error>,
+) -> Result<(), ml2d_render::Error> {
     for (x, y) in [(1, 3), (-3, 1), (3, -1), (-1, -3)] {
         let unit = 1. / (8. * ratio);
         let fills = style["layers"].as_array().unwrap().iter().filter(|l| l["type"] == "fill");
@@ -299,13 +317,9 @@ pub(super) fn multisample(r: &mut Renderer, style: &Value, ratio: f64) -> Result
             property: "fill-translate",
             value: json!([x as f64 * unit, y as f64 * unit]),
         }))?;
-        let pixels = r.render()?;
-        sums.resize(pixels.len(), 0);
-        for (sum, v) in sums.iter_mut().zip(pixels) {
-            *sum += u16::from(v);
-        }
+        draw(r)?;
     }
-    Ok(sums.into_iter().map(|sum| ((sum + 2) / 4) as u8).collect())
+    Ok(())
 }
 
 #[cfg(test)]
