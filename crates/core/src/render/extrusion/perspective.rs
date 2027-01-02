@@ -38,7 +38,7 @@ pub(super) struct BuildingCamera {
     focal: f64,
     near: f64,
     /// The steepness at the end of the map.
-    end: f64,
+    pub(super) end: f64,
 }
 
 impl BuildingCamera {
@@ -88,7 +88,7 @@ impl BuildingCamera {
     }
 
     /// The place at a distance `w` that shows at an output position, and its height.
-    fn place(&self, p: Point, w: f64) -> (Point, f64) {
+    pub(super) fn place(&self, p: Point, w: f64) -> (Point, f64) {
         let ([x, y], z) = (self.aside(p).map(|v| v * w / self.focal), self.focal - w);
         (self.around_middle([x, y * self.pitch.cos + z * self.pitch.sin]), z * self.pitch.cos - y * self.pitch.sin)
     }
@@ -115,12 +115,24 @@ impl BuildingCamera {
         self.roll == [0., 1.]
     }
 
-    /// The ground below all that can show: what shows in the output and the way from there to the camera.
-    pub(super) fn receivers(&self, [w, h]: [f64; 2]) -> Vec<Point> {
-        let view = [[0., 0.], [w, 0.], [w, h], [0., h]];
-        let shown = crate::projection::below_horizon(view, self.end, |p| self.steepness(p));
-        let corners: Vec<_> = shown.into_iter().map(|p| self.ground(p).0).collect();
-        crate::projection::with_foot(&corners, self.foot())
+    /// The ground below all that can show in a part of the output, up to `height` in output pixels.
+    pub(super) fn receivers(&self, [x0, y0, x1, y1]: [usize; 4], height: f64) -> Vec<Point> {
+        let [left, top, right, bottom] = [x0, y0, x1, y1].map(|v| v as f64);
+        let corners = [[left, top], [right, top], [right, bottom], [left, bottom]];
+        let Tilt { sin, cos } = self.pitch;
+        // How far a line of sight is from the camera where it comes down to the height, as a share of its way to the
+        // ground. Heights on the sphere and on the map differ by a thousandth.
+        let above = (1. - 1.01 * height / (self.focal * cos)).max(0.);
+        // Above the end of the map, a line of sight can still meet high buildings before it.
+        let seen = crate::projection::below_horizon(corners, self.end, |p| self.steepness(p));
+        let below = corners.into_iter().chain(seen).flat_map(|p| {
+            let [x, y] = self.aside(p);
+            // The way on the ground from below the camera, times the steepness.
+            let ahead = [x * cos, (y * cos - self.focal * sin) * cos];
+            let far = self.steepness(p).max(self.end).recip();
+            [far, far * above].map(|k| self.around_middle([ahead[0] * k, self.focal * sin + ahead[1] * k]))
+        });
+        crate::projection::hull(below.collect())
     }
 
     /// Whether a part of the output can show what stands from `low` to `high` on a footprint.

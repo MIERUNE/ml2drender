@@ -862,6 +862,28 @@ pub(crate) fn with_foot(corners: &[[f64; 2]], foot: [f64; 2]) -> Vec<[f64; 2]> {
     out
 }
 
+/// The corners of the smallest convex shape around points, clockwise if y points down.
+#[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
+pub(crate) fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    let side = |points: &mut dyn Iterator<Item = &[f64; 2]>| {
+        let mut out: Vec<[f64; 2]> = Vec::new();
+        for &p in points {
+            while let [.., a, b] = out[..]
+                && (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) <= 1e-6
+            {
+                out.pop();
+            }
+            out.push(p);
+        }
+        out.pop();
+        out
+    };
+    let mut out = side(&mut points.iter());
+    out.extend(side(&mut points.iter().rev()));
+    out
+}
+
 /// Rotation about the camera's horizontal axis. Each projection supplies
 /// its own scale and origin, and applies bearing and roll separately.
 #[derive(Clone, Copy, Debug)]
@@ -1564,5 +1586,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
+    #[test]
+    fn a_hull_goes_around_the_points_clockwise() {
+        let points = vec![[2., 2.], [0., 0.], [4., 0.], [2., 0.], [4., 4.], [1., 3.], [0., 4.], [0., 0.]];
+        assert_eq!(hull(points), [[0., 0.], [4., 0.], [4., 4.], [0., 4.]]);
     }
 }
