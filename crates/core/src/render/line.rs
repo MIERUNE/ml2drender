@@ -1,6 +1,8 @@
 //! Line layers: port of MapLibre's `LineBucket.addLine` geometry and the `line` shader.
 
 mod atlas;
+mod batch;
+pub(crate) use batch::draw_batch;
 mod cpu;
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod gpu;

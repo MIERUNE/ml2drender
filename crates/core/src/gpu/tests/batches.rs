@@ -751,3 +751,38 @@ fn replacing_a_wide_batch_restores_local_precision_without_a_query_grid() {
     assert!(!in_pixels(&reference).is_empty());
     assert_eq!(in_pixels(&gpu), in_pixels(&reference));
 }
+
+#[test]
+fn cpu_and_gpu_order_tile_and_batch_hits_after_edits() {
+    let p = CENTER;
+    let parcel = |dx: f64| {
+        let x = p[0] + dx;
+        json!({"type":"Feature","id":1,"properties":{"kind":0},"geometry":{"type":"Polygon","coordinates":
+            [[[x-60.,p[1]-60.],[x+60.,p[1]-60.],[x+60.,p[1]+60.],[x-60.,p[1]+60.],[x-60.,p[1]-60.]]]}})
+    };
+    let view = camera(p, 1., 0.);
+    let mut r = start(&[parcel(0.)], &layers(), &view);
+    let mut revision = r.batch_revision("batch");
+    for dx in [0., 40., 0.] {
+        revision = r.edit_batch("batch", revision, &json!([parcel(dx)]), &json!([])).unwrap();
+        let pixels = r.render().unwrap();
+        let cpu = r.take_feature_index().unwrap();
+        let mut fresh = start(&[parcel(dx)], &layers(), &view);
+        assert!(pixels == fresh.render().unwrap());
+        r.gpu_frame().unwrap();
+        let gpu = r.take_feature_index().unwrap();
+        for x in [195, 235, 256, 315, 355] {
+            let bounds = [x, 256, x + 2, 258];
+            let cpu_hits = hits(&cpu, bounds);
+            let gpu_hits = hits(&gpu, bounds);
+            let ids = |h: &[J]| h.iter().map(|v| (v["layer"].clone(), v["id"].clone())).collect::<Vec<_>>();
+            assert_eq!(ids(&cpu_hits), ids(&gpu_hits), "{dx} {x}");
+            if x == 195 && dx == 0. {
+                assert_eq!(
+                    cpu_hits.iter().map(|h| h["layer"].as_str().unwrap()).collect::<Vec<_>>(),
+                    ["above", "thin", "lines", "areas", "below"]
+                );
+            }
+        }
+    }
+}

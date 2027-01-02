@@ -8,16 +8,30 @@ status: stable
 
 A prototype drew polygons and lines in the coordinates of a projected CRS without cutting them into tiles. With 100,000 polygons in view, a pan prepared no new vertices and moving one polygon sent 740 bytes. The same view took 213–217 ms per pan through tiles. This answers the first check of [source abstraction](../issues/source-abstraction.md#prototypes). The original results below describe an earlier experiment. The current example and tests exercise the follow-up implementation.
 
+## CPU replay
+
+The Rust entry points are `Renderer::set_batch`, `edit_batch` and `remove_batch`. On standard Wasm, `renderer_batch` accepts the same JSON snapshots, streamed parts and revisioned edits as `renderer_gpu_batch`. It returns a four-byte little-endian revision in the output buffer on success. An attached batch replaces the visible geometry of a GeoJSON source until detached. An empty FeatureCollection avoids retaining an unused base dataset.
+
+```sh
+pnpm build:wasm
+node scripts/bench-cpu-batch.mjs packages/ml2drender/wasm/ml2drender_wasm.wasm 100000
+cargo test -p ml2d-render --lib batch::tests
+```
+
+The replay streams squares in EPSG:6677 in pages of 1,024, draws a 512 × 512 view, moves and recolors one square, then checks every output byte against a fresh renderer. The reported linear memory is the size reached by that Wasm instance. It excludes the JS heap and concurrent requests. The Rust tests also cover picking on the displayed frame, a rotated view and 600 dpi output at a fixed logical size.
+
+Both paths support solid fills and lines. They reject patterns, dashes, gradients, translated layers, sort keys, rounded fill corners and line offsets with picking. The CPU reports unsupported visible layers as render errors. The GPU frame lists skipped layers. The browser comparison checks pixel differences and ordered hits across camera changes and edits.
+
 ## Replay the projected batch experiment
 
-The current path is opt-in under `gpu-prototype`. It uses ordered chunks of 4,096 slots, a grid for picking and camera-relative integer coordinates in the shader. A snapshot returns a revision. A patch names that revision, replaces features in place, appends new IDs and removes old ones. A stale or malformed patch fails before any changes take effect. The host can resynchronize with a full snapshot. Frame preparation still visits chunks. Moving far enough to change the origin, growing a buffer or compacting deleted slots can require larger writes.
+The WebGPU path is opt-in under `gpu-prototype`. It uses ordered chunks of 4,096 slots, a grid for picking and camera-relative integer coordinates in the shader. A snapshot returns a revision. A patch names that revision, replaces features in place, appends new IDs and removes old ones. A stale or malformed patch fails before any changes take effect. The host can resynchronize with a full snapshot. Frame preparation still visits chunks. Moving far enough to change the origin, growing a buffer or compacting deleted slots can require larger writes.
 
 Run these commands from the repository root. The browser test uses Chrome with WebGPU.
 
 ```sh
-cargo run --locked -p ml2drender --profile native --features gpu-prototype --example measure_batch -- batch 40000
+cargo run --locked -p ml2d-render --profile native --features gpu-prototype --example measure_batch -- batch 40000
 target/native/examples/measure_batch tiled 40000
-cargo test -p ml2drender --features gpu-prototype --lib gpu::tests::batches
+cargo test -p ml2d-render --features gpu-prototype --lib gpu::tests::batches
 pnpm --filter demo-webgpu-prototype build:wasm
 node docs/measurements/untiled-memory.mjs 40000 128
 pnpm --filter demo-webgpu-prototype test:batch

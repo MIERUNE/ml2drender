@@ -19,31 +19,19 @@ impl BatchHits {
         if filter.is_some_and(|f| f.dependencies().contains(D::GEOMETRY)) {
             return Err(Error::Unsupported("a query filter that reads the geometry of untiled features".into()));
         }
-        let [l, t, r, b] = bounds;
-        let corners = [[l, t], [r, t], [r, b], [l, b]].map(|p| self.place.locate(p));
         let most = |reach: &Reach| match reach {
             Reach::Same(reach) => *reach,
             Reach::Each { most, .. } => *most,
         };
         let widest = self.reach.iter().flatten().map(most).fold(0., f32::max);
-        let pad = f64::from(widest) / self.place.to_screen[0].min(self.place.to_screen[1]);
-        let range = |k: usize, sign: f64, origin: f64| {
-            let values = corners.map(|c| c[k] * sign);
-            let [low, high] = [
-                values.iter().copied().fold(f64::INFINITY, f64::min),
-                values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            ];
-            [origin + low - pad, origin + high + pad]
-        };
-        let ([west, east], [south, north]) = (range(0, 1., self.place.origin[0]), range(1, -1., self.place.origin[1]));
+        let area = self.place.crs_bounds(bounds, f64::from(widest));
         let grid = self.grid.get_or_init(|| Grid::new(self.rows.iter().map(|row| row.bounds())));
-        let near = grid.candidates([west, south, east, north]);
+        let near = grid.candidates(area);
         let count = near.as_ref().map_or(self.rows.len(), Vec::len);
         for i in 0..count {
             let slot = near.as_ref().map_or(count - 1 - i, |near| near[i] as usize);
             let row = &**self.rows.get(slot);
-            let b = row.bounds();
-            if b[0] > east || b[2] < west || b[1] > north || b[3] < south || !*self.shown.get(slot) {
+            if !row.overlaps(area, 0.) || !*self.shown.get(slot) {
                 continue;
             }
             if !self.touches(row, slot, bounds) {
