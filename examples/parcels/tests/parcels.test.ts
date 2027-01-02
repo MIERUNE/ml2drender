@@ -329,8 +329,8 @@ try {
   assert.deepEqual(step10.frame.image.data, step6.frame.image.data, 'Redone image must match committed image');
 
   // --- Step 11: Independent CPU print export (96 / 300 / 600 dpi) parity ---
-  const committedStyle = editor.buildCommittedStyle();
-  const print96 = await exportPrintCpu(committedStyle, JAPAN_ZONE_IX, baseView, 96, {
+  const committedMap = editor.committedMap();
+  const print96 = await exportPrintCpu(committedMap, JAPAN_ZONE_IX, baseView, 96, {
     wasm,
     loadGlyphs: loadParcelGlyphs,
   });
@@ -341,11 +341,11 @@ try {
     'Independent 96 dpi CPU render must match presented MapSession pixel-for-pixel',
   );
 
-  const print300 = await exportPrintCpu(committedStyle, JAPAN_ZONE_IX, baseView, 300, {
+  const print300 = await exportPrintCpu(committedMap, JAPAN_ZONE_IX, baseView, 300, {
     wasm,
     loadGlyphs: loadParcelGlyphs,
   });
-  const print600 = await exportPrintCpu(committedStyle, JAPAN_ZONE_IX, baseView, 600, {
+  const print600 = await exportPrintCpu(committedMap, JAPAN_ZONE_IX, baseView, 600, {
     wasm,
     loadGlyphs: loadParcelGlyphs,
   });
@@ -396,7 +396,7 @@ try {
   const printSession = makeSession();
   try {
     const hiView: View = { ...baseView, pixelRatio: 300 / 96 };
-    const hiRes = await applyAndPresent(printSession, { style: committedStyle, crs: JAPAN_ZONE_IX, view: hiView });
+    const hiRes = await applyAndPresent(printSession, { ...committedMap, crs: JAPAN_ZONE_IX, view: hiView });
     assert.deepEqual(
       hiRes.frame.image.data,
       print300.image.data,

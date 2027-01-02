@@ -13,6 +13,8 @@ path = "src/main.rs"
 [features]
 font-faces = ["ml2d-render/font-faces", "word-breaks"]
 word-breaks = ["ml2d-render/word-breaks"]
+# Render tests on WebGPU (examples/webgpu-prototype/tests/render-tests.ts).
+gpu = ["ml2d-render/gpu-prototype"]
 # The WASM render tests without SIMD, for CI.
 scalar = []
 

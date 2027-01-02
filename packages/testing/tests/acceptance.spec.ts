@@ -37,6 +37,8 @@ const pictures: Record<string, () => void> = {
   'initial load': () => { window.map.triggerRepaint(); },
   'jump': () => { window.map.jumpTo({ center: [window.center[0] + 0.004, window.center[1]], zoom: 15.2 }); },
   'padding with bearing': () => { window.map.jumpTo({ bearing: 20, padding: { left: 200, top: 0, right: 0, bottom: 0 } }); },
+  'pitch with bearing': () => { window.map.jumpTo({ pitch: 40, bearing: 20 }); },
+  'max pitch': () => { window.map.jumpTo({ pitch: 60, bearing: 15 }); },
   'layer add and paint edit': () => {
     window.map.addSource('pin', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
     window.map.addLayer({ id: 'pin', type: 'circle', source: 'pin', paint: { 'circle-radius': 40, 'circle-color': 'red' } });
@@ -61,7 +63,18 @@ const pictures: Record<string, () => void> = {
 };
 
 const unsupported: Record<string, [action: () => void, message: RegExp]> = {
-  'pitch': [() => { window.map.setPitch(40); }, /A pitched map/],
+  'steep pitch': [() => {
+    window.map.setMaxPitch(85);
+    window.map.setPitch(65);
+  }, /pitched past 60 degrees/],
+  'pitched asymmetric padding': [() => {
+    window.map.jumpTo({ pitch: 40, padding: { left: 200, top: 0, right: 0, bottom: 0 } });
+  }, /pitched map with asymmetric padding/],
+  'pitched fov': [() => {
+    window.map.setPitch(40);
+    window.map.setVerticalFieldOfView(50);
+  }, /pitched map with setVerticalFieldOfView/],
+  'roll': [() => { window.map.setRoll(15); }, /A rolled map/],
   'fill-extrusion': [() => {
     window.map.addLayer({ id: 'buildings', type: 'fill-extrusion', source: 'maplibre', 'source-layer': 'building', paint: { 'fill-extrusion-height': 20 } });
   }, /fill-extrusion layer 'buildings'/],
@@ -127,7 +140,9 @@ for (const [name, action] of Object.entries(pictures)) {
       await close();
       return png;
     }));
-    expect(differentPixels(webgl, settled)).toBeLessThanOrEqual(ALLOWED * SIZE.width * SIZE.height);
+    // Tilted fill edges round slightly differently between software and GPU rasterizers (~0.03–0.06% on dense Berlin).
+    const allowed = name.includes('pitch') ? 0.001 : ALLOWED;
+    expect(differentPixels(webgl, settled)).toBeLessThanOrEqual(allowed * SIZE.width * SIZE.height);
   });
 }
 

@@ -557,3 +557,38 @@ test('patch derives stable keys once and rejects attempts to rename an existing 
   assert.throws(() => base.patch({ upsert: [{ ...site(1, 2), id }] }), /key/);
   assert.throws(() => base.patch({ upsert: [site(7, 1), site('7', 2)] }), /Duplicate/);
 });
+
+test('projected sources keep revisioned edits across worker transfer, pans and undo', async () => {
+  const { invalidateBatches, syncBatches } = await import('../src/projected-batches.ts');
+  const from = new Map(), to = new Map();
+  const core = {}, commands = [];
+  const initial = FeatureSet.from(Array.from({ length: 2050 }, (_, id) => line(id, 0)));
+  function line(id, x) {
+    return { type: 'Feature', id, properties: {}, geometry: { type: 'LineString', coordinates: [[x, 0], [x, 1]] } };
+  }
+  function draw(set) {
+    const { snapshot, detached } = detachSources({
+      style: { sources: { land: { type: 'geojson', data: initial.data } } },
+      projectedBatches: { land: { projjson: {}, data: set.data } },
+    });
+    const wire = encodeSources(from, snapshot, detached);
+    const received = structuredClone(snapshot);
+    attachSources(to, received, structuredClone(wire.sources));
+    wire.sent();
+    const sent = commands.length;
+    syncBatches(core, received.projectedBatches, json => commands.push(JSON.parse(json)));
+    return commands.slice(sent);
+  }
+  const first = draw(initial);
+  assert.deepEqual(first.map(c => c.part), ['begin', 'append', 'append', 'append', 'commit']);
+  assert.deepEqual(first.slice(1, 4).map(c => c.features.length), [1024, 1024, 2]);
+  assert.deepEqual(draw(initial), []);
+  invalidateBatches(core, [{ type: 'update-source-data', id: 'labels' }]);
+  const moved = initial.update(line(77, 1));
+  assert.deepEqual(draw(moved), [{ source: 'land', base: 5, upsert: [line(77, 1)], remove: [] }]);
+  assert.deepEqual(draw(initial), [{ source: 'land', base: 6, upsert: [line(77, 0)], remove: [] }]);
+  invalidateBatches(core, [{ type: 'remove-source', id: 'land' }]);
+  assert.deepEqual(draw(initial), first);
+  syncBatches(core, undefined, json => commands.push(JSON.parse(json)));
+  assert.deepEqual(commands.at(-1), { source: 'land', part: 'detach' });
+});

@@ -1,3 +1,5 @@
+import { createBrowserSession } from '../../../packages/ml2drender/src/browser-entry.ts';
+import { FeatureSet, MapRenderer, type StyleSpecification } from '../../../packages/ml2drender/src/index.ts';
 import { withText } from '../../../packages/ml2drender/src/wasm-memory.ts';
 import { Core, loadCore, type View } from '../src/core.ts';
 import { Executor } from '../src/executor.ts';
@@ -33,6 +35,17 @@ function shape(id: number): F {
   return { type: 'Feature', id, properties: { kind: id % 3 }, geometry: id % 4 ? { type: 'Polygon', coordinates: [ring(r), ring(r / 3).reverse()] }
     : { type: 'LineString', coordinates: ring(r).slice(1) } };
 }
+// Both features own a copy of the top endpoint of the shared boundary.
+function parcels(dx: number): F[] {
+  const [x, y] = [HOME[0]!, HOME[1]!];
+  const d = 0.0003;
+  return [-1, 1].map((side, i) => {
+    const a = [x, y - d];
+    return { type: 'Feature', id: COUNT + 1 + i, properties: { kind: i }, geometry: {
+      type: 'Polygon', coordinates: [[a, [x + side * d, y - d], [x + side * d, y + d], [x + dx, y + d], a]],
+    } };
+  });
+}
 const project = ({ geometry, ...f }: F): F => ({
   ...f,
   geometry: geometry.type === 'Polygon'
@@ -52,7 +65,38 @@ const style = (data: F[]) => ({ version: 8, sources: {
   { id: 'above', type: 'line', source: 't', paint: { 'line-width': 5, 'line-color': '#222' } },
 ] });
 
+// Exercise the public declaration as well as the renderer protocol below.
+async function checkSession() {
+  const module = await WebAssembly.compileStreaming(fetch('/ml2drender_wasm.wasm'));
+  const map = createBrowserSession({ wasm: module, execution: 'main', renderer: 'webgpu', queryable: true });
+  const base = style([]) as StyleSpecification;
+  const print = await MapRenderer.init(base, { wasm: module });
+  const grid = { projjson: crs, tileMatrixSet: { origin: [-262144, 262144] as [number, number], extentAtZoom0: 524288 } };
+  const view = { center: [HOME[0]!, HOME[1]!] as [number, number], zoom: 12, width: 512, height: 512 };
+  const initial = FeatureSet.from(parcels(0).map(project));
+  const moved = parcels(.0002).map(project).reduce((set, f) => set.update(f), initial);
+  try {
+    for (const set of [initial, moved, initial]) {
+      const projectedBatches = { b: { projjson: crs, data: set.data } };
+      const applied = await map.submit({ style: base, crs: grid, view, projectedBatches });
+      if (applied.status !== 'applied') throw new Error(JSON.stringify(applied));
+      const frame = await map.render();
+      if (frame?.renderer !== 'webgpu') throw new Error(frame?.fallback ?? 'Missing WebGPU frame');
+      const cpu = await print.projected(grid).renderView(view, { projectedBatches });
+      const pixels = await frame.readImage();
+      if (differ(pixels.data, cpu.data).far >= 64) throw new Error('Browser session differs from CPU print');
+      if (!map.presentFrame(frame, () => {})) throw new Error('Could not present batch');
+      const hits = await map.presented.getSnapshot()!.queryRenderedFeatures([207, 256]);
+      if (!hits.features.some(f => f.id === COUNT + 1)) throw new Error('Missing parcel hit');
+    }
+  } finally {
+    map.dispose();
+    print.dispose();
+  }
+}
+
 export async function compare() {
+  await checkSession();
   let all = Array.from({ length: COUNT }, (_, i) => shape(i));
   const view: View = { center: [0, 0], zoom: 0, width: 512, height: 512 };
   const batch = new Core(wasm, style([]), view), tiled = new Core(wasm, style(all), view);
@@ -74,32 +118,56 @@ export async function compare() {
     if (error !== interrupted) throw error;
   }
   const [e, t] = await Promise.all([0, 1].map(() => Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement)));
+  let revision = base;
+  let beforeDrag: Uint8Array | undefined;
   const out = [];
   for (const [name, dx, unit, bearing, ratio] of [['first', 0, 1, 0, 1], ['pan', 31.7, 1, 0, 1], ['zoom', 31.7, 0.23, 0, 1], ['turn', 0, 0.7, 37, 1],
-    ['dense', 0, 0.7, 37, 2], ['edit', 0, 0.7, 37, 2]] as const) {
+    ['dense', 0, 0.7, 37, 2], ['edit', 0, 0.7, 37, 2], ['drag', 0, 0.7, 37, 2], ['undo', 0, 0.7, 37, 2]] as const) {
     let fresh = tiled;
     if (name === 'edit') {
-      const now = [shape(5), shape(COUNT)];
-      batch.batch({ source: 'b', base, upsert: now.map(project), remove: [7] });
+      const now = [shape(5), shape(COUNT), ...parcels(0)];
+      revision = batch.batch({ source: 'b', base, upsert: now.map(project), remove: [7] });
       let stale = false;
       try { batch.batch({ source: 'b', base, remove: [5] }); }
       catch (error) { stale = String(error).includes('stale batch revision'); }
       if (!stale) throw new Error('An out-of-date edit was accepted');
-      all = all.map(f => f.id === 5 ? now[0]! : f).filter(f => f.id !== 7).concat(now[1]!);
+      all = all.map(f => f.id === 5 ? now[0]! : f).filter(f => f.id !== 7).concat(now.slice(1));
+      fresh = new Core(wasm, style(all), view);
+    } else if (name === 'drag' || name === 'undo') {
+      const pair = parcels(name === 'drag' ? 0.0002 : 0);
+      revision = batch.batch({ source: 'b', base: revision, upsert: pair.map(project) });
+      all = all.slice(0, -2).concat(pair);
       fresh = new Core(wasm, style(all), view);
     }
     const [x, y] = forward(HOME), half = 256 * unit;
     for (const core of [batch, fresh]) core.setProjectedView(crs, [x + dx - half, y - half, x + dx + half, y + half], { ...view, bearing, pixelRatio: ratio });
     const cpu = fresh.render();
+    const direct = batch.render();
+    if (name === 'edit') beforeDrag = direct.bytes;
+    if (name === 'drag' || name === 'undo') {
+      const unchanged = beforeDrag!.every((v, i) => v === direct.bytes[i]);
+      if (unchanged !== (name === 'undo')) throw new Error(`Unexpected parcel pixels after ${name}`);
+    }
     // The first queued frame contains all geometry. The immediate frame
     // needs those uploads even though the queued frame is never presented.
     if (name === 'first') e!.prepare(batch.gpuFrame());
     e!.presentFrom(batch);
     const drawn = await e!.pixels();
-    if (name === 'edit') {
+    for (let y = 8; y < view.height; y += 24) {
+      for (let x = 8; x < view.width; x += 24) {
+        const a = direct.hits.at(x, y), b = e!.hits(x, y);
+        if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`Ordered hits differ at ${name} (${x}, ${y})`);
+      }
+    }
+    if (fresh !== tiled) {
       const rebuilt = new Core(wasm, style([]), view);
       rebuilt.batch({ source: 'b', crs: JSON.stringify(crs), features: projected() });
       rebuilt.setProjectedView(crs, [x + dx - half, y - half, x + dx + half, y + half], { ...view, bearing, pixelRatio: ratio });
+      const rebuiltCpu = rebuilt.render();
+      if (rebuiltCpu.bytes.length !== direct.bytes.length || rebuiltCpu.bytes.some((v, i) => v !== direct.bytes[i])) {
+        throw new Error('Sparse CPU edit differs from a rebuilt batch');
+      }
+      rebuiltCpu.hits.free();
       const check = await Executor.create(document.querySelector('canvas')!.cloneNode() as HTMLCanvasElement);
       check.prepare(rebuilt.gpuFrame());
       check.present();
@@ -117,8 +185,9 @@ export async function compare() {
       baseline = differ(await t!.pixels(), cpu.bytes);
     }
     if (e!.skipped.length) throw new Error(JSON.stringify(e!.skipped));
-    out.push({ name, uploaded: e!.uploaded, batch: differ(drawn, cpu.bytes), tiled: baseline, skipped: e!.skipped });
+    out.push({ name, uploaded: e!.uploaded, batch: differ(drawn, cpu.bytes), direct: differ(drawn, direct.bytes), tiled: baseline, skipped: e!.skipped });
     cpu.hits.free();
+    direct.hits.free();
     if (fresh !== tiled) fresh.free();
   }
   e!.destroy();
@@ -129,7 +198,7 @@ export async function compare() {
   return out;
 }
 
-function differ(a: Uint8Array, b: Uint8Array) {
+function differ(a: ArrayLike<number>, b: ArrayLike<number>) {
   if (!a.length || a.length !== b.length) throw new Error('Unexpected image dimensions');
   let [some, far, max, ink] = [0, 0, 0, 0];
   for (let i = 0; i < a.length; i += 4) {

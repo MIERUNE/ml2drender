@@ -23,6 +23,17 @@ pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 
 The tests named `stages of a change` report times and check only that the changes run, with few features and repeats. Run `MEASURE=1 node --test --test-name-pattern='stages of a change' tests/drag.test.ts` in this directory to measure among up to 100,000 features.
 
+### GL JS render tests
+
+With the repository fixtures, run the upstream render tests on WebGPU from this directory:
+
+```sh
+cargo build --release -p ml2d-cli --features gpu
+node tests/render-tests.ts            # or a part of the test IDs as a filter
+```
+
+The command line renderer applies the style and the operations of each test and writes its frame. Chrome draws the frames, and the command line renderer compares the pictures with the references and limits of `pnpm test:render`. The report is in `target/test-report/render-webgpu/`. `crates/cli/tests/known-failures-webgpu.json` lists the tests that fail only on WebGPU, with a reason and a [kind](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/render-quality.md). Other failures make the command fail. Results depend on the GPU, and the list is for Apple GPUs.
+
 ### Berlin building pan benchmark
 
 With the repository fixtures and prototype Wasm built, run `node bench-berlin.mjs` from this directory. It uses local Chrome, or the executable specified by `CHROME`. Four Berlin streets tiles supply the building footprints. Heights are synthesized from OSM IDs as in `scripts/bench.ts`. The view is 1024 × 1024 at zoom 15 with zero pitch.
@@ -106,7 +117,7 @@ The layers on the ground are painted into up to three pictures as large as the v
 
 ### Camera and elevation input
 
-Set `View.pitch` in degrees from 0 (straight down) to 60. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. The tiles are those of the ground in view, so a building beyond its far edge is missing even if its roof would show.
+Set `View.pitch` in degrees from 0 (straight down) to 85, or to 60 with terrain, elevated lines or an explicit PROJJSON. Set `View.bearing` in degrees clockwise from north. The camera targets the sampled ground elevation at the viewport center. A map-anchored light turns with the map. A viewport-anchored light keeps its screen azimuth. The prototype clips triangles at the near plane before perspective division. The tiles are those of the ground in view, so a building beyond its far edge is missing even if its roof would show.
 
 ```ts
 core.setTerrain({

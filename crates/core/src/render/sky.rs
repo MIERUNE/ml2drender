@@ -137,10 +137,49 @@ impl Sky {
         shows.then_some(at)
     }
 
-    /// Whether the sky shows in an output of this size.
+    /// What the shader of the sky reads (`Sky` in map-shaders.ts), or `None` if it does not show.
     #[cfg(feature = "gpu-prototype")]
-    pub(crate) fn shows(&self, size: [usize; 2], view: &View, warp: &Warp) -> bool {
-        self.above(&Camera::new(view, warp, size), size).is_some()
+    pub(crate) fn gpu_sky(&self, size: [usize; 2], view: &View, warp: &Warp) -> Option<Vec<f64>> {
+        let camera = Camera::new(view, warp, size);
+        let _ = self.above(&camera, size)?;
+        let center = camera.globe().map(|v| v / camera.radius);
+        let to_center = center[1].hypot(center[2]);
+        let altitude = above_air(to_center - 1.);
+        let mut numbers = size.map(|n| n as f64).to_vec();
+        numbers.extend(camera.roll);
+        numbers.extend(self.sky.iter().chain(&self.horizon).map(|&v| f64::from(v)));
+        numbers.extend([center[1], center[2], (1. / to_center).min(1.).asin(), camera.globeness]);
+        let blend = self.sky_horizon_blend * camera.size[1] / 2. * camera.ratio;
+        numbers.extend([camera.horizon(), camera.distance, camera.ratio, blend]);
+        numbers.extend([(1. - altitude) * (1. - self.atmosphere_blend * altitude), AIR]);
+        Some(numbers)
+    }
+
+    /// What the shader of the fog reads (`fog` in pictures.ts).
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn gpu_fog(&self, size: [usize; 2], view: &View, warp: &Warp, opacity: f64) -> Vec<f32> {
+        let camera = Camera::new(view, warp, size);
+        let far = camera.far();
+        let away = camera.distance / camera.radius;
+        let limb = (away * (away + 2. * camera.pitch[1])).max(0.).sqrt();
+        let (near, end) = if away < limb { (away, limb) } else { (limb, 2. * limb) };
+        let blend = self.sky_horizon_blend * camera.size[1] / 2. * camera.ratio;
+        let linear = |c: Rgba| c.map(|v| v.powf(2.2));
+        let mut numbers = [linear(self.fog), linear(self.horizon), self.sky].concat();
+        numbers.extend(
+            [
+                self.fog_ground_blend,
+                self.horizon_fog_blend,
+                opacity,
+                far / (far - camera.distance),
+                near,
+                1. - near / end,
+                blend,
+                camera.horizon() * camera.ratio,
+            ]
+            .map(|v| v as f32),
+        );
+        numbers
     }
 
     /// Paint the sky under what is there.
@@ -344,6 +383,60 @@ impl Sky {
                 _ => ramp.as_ref().map_or(self.fog, |r| r.sample(share)),
             }
         };
+
+        // On a flat map with roll, the depth follows from `den`, which is linear along each row. Only the part of the row
+        // where `0 < den < den_max`, or `flat_depth > ground`, has fog.
+        if t == 0. {
+            let ([rsin, rcos], [cx, cy], inv_ratio) = (camera.roll, camera.middle, 1. / camera.ratio);
+            let sin_over_d = sin / camera.distance;
+            let k_depth = far / (far - camera.distance);
+            let inv_cos = 1. / cos;
+            // `flat_depth(distance * cos / den) = k_depth * (1 - den / cos) > ground` iff `den < den_max`.
+            let den_max = cos * (1. - ground / k_depth);
+            let step = rsin * inv_ratio * sin_over_d;
+            for y in y0..y1 {
+                let dy = (y as f64 + 0.5 - cy) * inv_ratio;
+                // den(x) = base + (x + 0.5 - cx) * step
+                let base = cos + dy * rcos * sin_over_d;
+                let (mut rx0, mut rx1) = (x0, x1);
+                if step == 0. {
+                    if !(base > 0. && base < den_max) {
+                        continue;
+                    }
+                } else {
+                    let t_zero = cx - base / step - 0.5;
+                    let t_max = cx + (den_max - base) / step - 0.5;
+                    let (lo, hi) = if step > 0. { (t_zero, t_max) } else { (t_max, t_zero) };
+                    rx0 = rx0.max((lo.floor() as i64 + 1).clamp(x0 as i64, x1 as i64) as usize);
+                    rx1 = rx1.min((hi.ceil() as i64).clamp(x0 as i64, x1 as i64) as usize);
+                }
+                if rx0 >= rx1 {
+                    continue;
+                }
+                let row_off = y * w + rx0;
+                let pixels = &mut target.px[row_off..row_off + (rx1 - rx0)];
+                let depths = if has_depth { &target.depth[row_off..row_off + (rx1 - rx0)] } else { &[] };
+                let world = warp.pixel_world_row(y, rx0, rx1);
+                for (dx, (px, p)) in pixels.iter_mut().zip(world).enumerate() {
+                    if !p[0].is_finite() || (has_depth && depths[dx] > 0.) {
+                        continue;
+                    }
+                    let den = base + ((rx0 + dx) as f64 + 0.5 - cx) * step;
+                    if den <= 0. {
+                        continue;
+                    }
+                    let depth = k_depth * (1. - den * inv_cos);
+                    if depth <= ground {
+                        continue;
+                    }
+                    let color = fog_color(depth);
+                    let share = (((depth - ground) * inv_ground).clamp(0., 1.).powi(2) * opacity) as f32;
+                    let rest = 1. - color[3] * share;
+                    *px = std::array::from_fn(|k| (color[k] * share * 255. + f32::from(px[k]) * rest).round() as u8);
+                }
+            }
+            return;
+        }
 
         // Pure globe: compute distance `to` directly via camera ray / unit-sphere intersection,
         // avoiding `pixel_world()` mesh interpolation, `mercator_lat` (`exp` + `atan`), and `sin_cos`.
@@ -585,6 +678,7 @@ fn blend_fog_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     fn draw_sky_reference(sky: &Sky, target: &mut Target, view: &View, warp: &Warp) {
         let (w, size) = (target.w, [target.w, target.h]);
@@ -783,6 +877,43 @@ mod tests {
                 worst.3,
                 worst.4
             );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn fog_of_rolled_flat_maps_matches_the_reference(
+            (zoom, pitch, bearing) in (2.0..18f64, 1.0..85f64, -180.0..180f64),
+            roll in prop_oneof![4 => -180.0..180f64, 1 => Just(90.), 1 => Just(180.), 1 => Just(1e-9)],
+            (ground, blend) in (prop_oneof![4 => 0.0..0.95f64, 1 => Just(0.)], 0.0..1f64),
+            (ratio, with_depth) in (prop::sample::select(vec![1., 2.]), any::<bool>()),
+        ) {
+            let sky = Sky {
+                sky: [0.1, 0.4, 0.9, 1.],
+                horizon: [0.9, 0.7, 0.5, 1.],
+                fog: [0.6, 0.7, 0.85, 0.9],
+                fog_ground_blend: ground,
+                horizon_fog_blend: blend,
+                sky_horizon_blend: 0.5,
+                atmosphere_blend: 0.5,
+            };
+            let size = View::tile(0, 0, 0, 64);
+            let view = View { center: [20., 35.], zoom, bearing, width: 64, height: 48, pixel_ratio: ratio, tiled: false, ..size };
+            let [w, h] = [64., 48.].map(|n| (n * ratio) as usize);
+            let (warp, _) = Warp::new_rolled_globe(&view, 0., pitch, roll, [0.; 4]);
+            let draw = |draw: &dyn Fn(&mut Target)| {
+                let mut target = Target::new(w, h);
+                target.px = (0..w * h).map(|i| [(i % 251) as u8, (i % 83) as u8, 120, 255]).collect();
+                if with_depth {
+                    target.depth = (0..w * h).map(|i| if i % 11 == 0 { 0.5 } else { 0. }).collect();
+                }
+                draw(&mut target);
+                target.px
+            };
+            let fast = draw(&|t| sky.draw_fog(t, &view, &warp, 0.85));
+            let plain = draw(&|t| draw_fog_reference(&sky, t, &view, &warp, 0.85));
+            let worst = fast.as_flattened().iter().zip(plain.as_flattened()).map(|(a, b)| a.abs_diff(*b)).max();
+            prop_assert!(worst <= Some(1), "{worst:?}");
         }
     }
 }

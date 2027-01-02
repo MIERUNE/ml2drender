@@ -129,7 +129,7 @@ impl Shapes for FillBucket {
     ) {
         let warp = ctx.transform.warp().unwrap();
         let tr = ctx.translate(layer, "fill", &tf.tile);
-        let lp = FillLayerPaint::new(layer, ctx, std::slice::from_ref(tf), Pass::All).unwrap();
+        let lp = FillLayerPaint::new(layer, ctx, Some(tf.tile), Pass::All).unwrap();
         let pattern = lp.has_pattern.then(|| pattern::TilePattern::new(ctx, &tf.tile));
         let tile = fill_tile(ctx, tf, |_| self.clone(), tr, clip, None, pattern);
         let mut screen = Vec::new();
@@ -138,7 +138,8 @@ impl Shapes for FillBucket {
         for (slot, (feature, polygons)) in self.groups.iter().enumerate() {
             let (mut base, mesh) = out.start();
             let size = if lp.has_pattern {
-                let Some(fill) = lp.feature(layer, ctx, tf, &self.features[*feature], &mut None, Pass::All) else {
+                let Some(fill) = lp.feature(layer, ctx, &tf.tile, &self.features[*feature], &mut None, Pass::All)
+                else {
                     continue;
                 };
                 fill.paint.pattern_size()
@@ -408,20 +409,7 @@ pub(crate) fn prepare_batch<'h>(
     held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
 ) -> Result<Vec<TileShapes>, Error> {
     use ex::style::Paint;
-    let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} of untiled features")));
     let paint = |key| ctx.paint(layer, key, None, &dummy_tile());
-    if layer.paint_properties().is_set(Paint::FillPattern) {
-        return unsupported("patterns");
-    }
-    if super::paint::rounding(layer).is_some() {
-        return unsupported("rounded corners");
-    }
-    if layer.layout_properties().is_set(ex::style::Layout::FillSortKey) {
-        return unsupported("sort keys");
-    }
-    if ctx.translate(layer, "fill", &dummy_tile()) != [0.; 2] {
-        return unsupported("fill-translate");
-    }
     let mut shapes = batch_shapes(layer, ctx, mesh.chunks().map(BatchFill), place, shared, held)?;
     // The rules of `FillLayerPaint`.
     let opaque = layer.paint(Paint::FillColor).is_constant()
@@ -448,7 +436,9 @@ pub(crate) fn prepare<'a>(
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
 ) -> Result<Vec<TileShapes>, Error> {
-    let Some(lp) = FillLayerPaint::new(layer, ctx, tiles, Pass::All) else { return Ok(Vec::new()) };
+    let Some(lp) = FillLayerPaint::new(layer, ctx, tiles.first().map(|tf| tf.tile), Pass::All) else {
+        return Ok(Vec::new());
+    };
     let outline = match (lp.antialias, lp.outline_hidden) {
         (false, _) => Outline::None,
         (true, true) => Outline::Outside,

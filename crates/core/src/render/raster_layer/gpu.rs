@@ -133,17 +133,6 @@ impl RasterParams {
         (pictures, clips)
     }
 
-    /// The triangles of a quad, one picture for each level of the texture that they need.
-    /// The level of a texture in the middle of a tile on a globe, of which it shows a part of this
-    /// side, and whether to read single texels.
-    fn level_on(&self, ctx: &Ctx, tile: &RenderTile, texture: &Texture, part: f64) -> (usize, bool) {
-        let side = ctx.tile_px(tile) * ctx.transform.pixel_ratio;
-        let (w, h) = texture.size();
-        let lambda = (w.max(h) as f64 * part / side).log2() as f32;
-        let (level, filter) = texture.level_index(self.mag, Filter::Linear, lambda);
-        (level, filter == Filter::Nearest)
-    }
-
     /// An image on a globe, cut into a mesh that stays while the camera moves.
     pub(crate) fn picture_on(&self, ctx: &Ctx, globe: &GlobeCamera, quad: &Quad, texture: &Arc<Texture>) -> Picture {
         let (low, high) = quad.corners.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(low, high), p| {
@@ -163,20 +152,20 @@ impl RasterParams {
             let [a, b, c, d] = [corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1)];
             vertices.extend([b, a, c, b, c, d]);
         }
-        let (level, nearest) = self.level_on(ctx, &tile, texture, 1. / side);
-        let mut numbers = globe.numbers(&tile, [0.; 2]);
+        let shift = globe.raster_shift(ctx);
+        let mut numbers = globe.numbers(&tile, shift);
         // An image of the world may go on beyond its edge.
         numbers[27] = 1.;
         globe.set_end(&mut numbers, &tile, [low[0], high[0]]);
         Picture {
-            pixels: Pixels::Image(Arc::clone(texture), level),
-            nearest,
+            pixels: Pixels::all_levels(texture),
+            nearest: self.mag == Filter::Nearest,
             vertices,
             place: [0.; 2],
             under: None,
             owner: None,
             globe: Some(numbers),
-            flat: Some(placement(ctx, &tile, [0.; 2])),
+            flat: Some(placement(ctx, &tile, shift)),
         }
     }
 
@@ -191,21 +180,22 @@ impl RasterParams {
     ) -> Vec<Picture> {
         let (w, h) = texture.size();
         if ctx.globe.is_some() || ctx.transform.is_projected() {
-            let (level, nearest) = self.level_on(ctx, &quad.tile, texture, 1.);
+            // The level differs between the middle and the edge of a globe, and with the distance of a tilted map.
+            let nearest = self.mag == Filter::Nearest;
+            let shift = ctx.globe.map_or([0.; 2], |globe| globe.raster_shift(ctx));
             return vec![Picture {
                 under: fade.and_then(|fade| {
                     let [scale, x, y] = fade.part(&quad.tile.canonical)?;
-                    let (level, nearest) = self.level_on(ctx, &quad.tile, &fade.tex, scale);
                     let place = [scale as f32, x as f32, y as f32, fade.t];
-                    Some(Under { pixels: Pixels::Image(Arc::clone(&fade.tex), level), nearest, place })
+                    Some(Under { pixels: Pixels::all_levels(&fade.tex), nearest, place })
                 }),
-                pixels: Pixels::Image(Arc::clone(texture), level),
+                pixels: Pixels::all_levels(texture),
                 nearest,
                 vertices: Vec::new(),
                 place: [0.; 2],
                 owner,
-                globe: ctx.globe.map(|globe| globe.numbers(&quad.tile, [0.; 2])),
-                flat: ctx.globe.map(|_| placement(ctx, &quad.tile, [0.; 2])),
+                globe: ctx.globe.map(|globe| globe.numbers(&quad.tile, shift)),
+                flat: ctx.globe.map(|_| placement(ctx, &quad.tile, shift)),
             }];
         }
         let (g, vertices) = quad.vertices(ctx);
