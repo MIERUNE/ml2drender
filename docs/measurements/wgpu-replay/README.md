@@ -4,7 +4,7 @@ A Rust host reads the private frame from `Renderer::gpu_frame` and runs the brow
 
 On 2027-01-02, the 512 × 512 fixture on Apple M4 Pro (Metal) ran six frames. The host applied the color update in frame 1 without drawing it, then changed the line width, changed opacity twice and drew the final frame again. Payload sizes were 812, 4, 16, 16, 4 and 0 bytes. Four of the five images matched a fresh CPU render after premultiplication in all 262,144 pixels. In the translucent frame 552 pixels differed by at most one level per channel. The test accepts one level of rounding per channel. A missing scale in word 26 of the view uniform initially changed 1,776 pixels. Even a full-resolution view needs a scale of one.
 
-Run from the repository root on a Mac with a Metal device and Node with TypeScript support.
+To reproduce the measurement, use [the measured revision](https://github.com/MIERUNE/ml2drender/commit/a16a47d5b) on a Mac with a Metal device and Node with TypeScript support. Run the command at the repository root. The standalone workspace locks `ml-style-vm` at 0.2.4. Later renderer sources that require 0.2.5 (including [#935](https://github.com/MIERUNE/ml2drender/pull/935)) also need a compatible replay lockfile.
 
 ```sh
 CARGO_TARGET_DIR=target/replay cargo run --locked --manifest-path docs/measurements/wgpu-replay/Cargo.toml
