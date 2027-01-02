@@ -77,7 +77,7 @@ Use WebGL for those tests. Keep a few tests on WebGL in any case: with this pack
 - **Screenshots** are close to WebGL but not identical. Create the baselines in the mode that you compare in.
 - **Label fades** are off in both modes. Paint transitions are not: each `setPaintProperty` takes 300 ms unless the style has `"transition": { "duration": 0 }`.
 - **Animations** are not painted. The canvas keeps the last settled picture while the map moves. If the map moves from the start, `load` fires with a blank canvas.
-- **Requests**: `settled` fetches the style's tiles, sprites and other sources a second time, apart from fonts. This matters for tests that count requests or answer each one once. It follows sources that the app refreshes or replaces, but not tiles that expire.
+- **Requests**: `settled` reuses the responses that GL JS fetches for tiles, sprites, remote GeoJSON, custom protocols and fonts, so each resource is requested once (matching WebGL and working with request-counting and one-shot `page.route` mocks). If a page's Content Security Policy blocks `blob:` workers, worker-fetched tiles fall back to a second fetch. It follows sources that the app refreshes or replaces, but not tiles that expire.
 - **Word wrapping** in Thai, Lao, Khmer and Burmese uses the browser's `Intl.Segmenter` when available. Labels that GL JS draws with multiple characters in a single glyph still require WebGL.
 - **Characters drawn with local fonts**, such as Japanese by default, are slightly softer than in WebGL.
 - **Debug overlays** (`showTileBoundaries`, `showCollisionBoxes`) are not painted.

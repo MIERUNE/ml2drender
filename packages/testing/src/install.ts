@@ -88,12 +88,23 @@ interface Installed {
   handlers: Map<string, ProtocolHandler>;
 }
 
+type CachedResponse = { ok: true; data: Uint8Array } | { ok: false } | { aborted: true };
+
+interface ResourceTap {
+  get(url: string): Promise<CachedResponse> | undefined;
+  record(url: string, entry: Promise<CachedResponse>): void;
+  clear(url: string, entry: Promise<CachedResponse>): void;
+  rawFetch: typeof fetch;
+}
+
+const MAX_CAPTURED_ENTRIES = 512;
+
 /**
  * The latest `install` decides about new maps. The page can hold two copies of this module (Vite
  * bundles the one a test imports, but not the one of a setup file), so they share this.
  */
 const shared = ((globalThis as { [key: symbol]: unknown })[Symbol.for('@ml2d/testing')] ??= {}) as
-  { current?: Installed; unpatch?: () => void };
+  { current?: Installed; unpatch?: () => void; tap?: ResourceTap };
 
 /**
  * Take over every map the page creates from now on. Call it before the app creates one.
@@ -106,10 +117,43 @@ export function install({ mode = 'settled', wasm, protocols = [] }: InstallOptio
   const previous = shared.current;
   let compiled: Promise<WebAssembly.Module> | undefined;
   const handlers = new Map(previous?.handlers);
-  shared.current = { mode, handlers, compile: () => compiled ??= WebAssembly.compileStreaming(fetch(wasm!)) };
   shared.unpatch ??= patch();
+  shared.current = {
+    mode,
+    handlers,
+    compile: () => compiled ??= WebAssembly.compileStreaming((shared.tap?.rawFetch ?? fetch)(wasm!)),
+  };
   const unwatch = protocols.map((scheme) =>
-    watch(scheme, (_, value) => { if (typeof value === 'function') handlers.set(scheme, value as ProtocolHandler); }));
+    watch(scheme, (owner, value) => {
+      if (typeof value !== 'function') return;
+      const raw = value as ProtocolHandler;
+      handlers.set(scheme, raw);
+      const wrapped: ProtocolHandler = async (request, controller) => {
+        const url = (request as { url?: unknown } | undefined)?.url;
+        const tap = shared.tap;
+        if (!tap || typeof url !== 'string' || !url.startsWith(`${scheme}://`) || shared.current?.mode !== 'settled') {
+          return raw(request, controller);
+        }
+        let resolve!: (result: CachedResponse) => void;
+        const entry = new Promise<CachedResponse>((r) => { resolve = r; });
+        tap.record(url, entry);
+        try {
+          const result = await raw(request, controller);
+          const bytes = protocolBytes(result?.data);
+          resolve(bytes ? { ok: true, data: bytes } : { ok: false });
+          return result;
+        } catch (error) {
+          if (controller?.signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+            tap.clear(url, entry);
+            resolve({ aborted: true });
+          } else {
+            resolve({ ok: false });
+          }
+          throw error;
+        }
+      };
+      Object.defineProperty(owner, scheme, { value: wrapped, writable: true, configurable: true, enumerable: true });
+    }));
 
   return () => {
     for (const stop of unwatch) stop();
@@ -119,6 +163,66 @@ export function install({ mode = 'settled', wasm, protocols = [] }: InstallOptio
       shared.unpatch = undefined;
     }
   };
+}
+
+/** Copy protocol payload bytes before GL JS transfers any underlying ArrayBuffer to a worker. */
+function protocolBytes(data: unknown): Uint8Array | undefined {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+  if (typeof data === 'string') return encoder.encode(data);
+  return data !== undefined && data !== null ? encoder.encode(JSON.stringify(data)) : undefined;
+}
+
+/** Script injected at the front of a worker to forward its GET fetch responses back to the page. */
+function workerTapScript(baseHref: string): string {
+  return `(() => {
+    const base = ${JSON.stringify(baseHref)};
+    const origFetch = self.fetch.bind(self);
+    let port;
+    let nextId = 1;
+    const queued = [];
+    const send = (msg, transfer) => {
+      if (port) port.postMessage(msg, transfer);
+      else queued.push([msg, transfer]);
+    };
+    self.addEventListener('message', (e) => {
+      if (e.data && e.data.__ml2dTestingPort) {
+        port = e.data.__ml2dTestingPort;
+        e.stopImmediatePropagation();
+        port.postMessage({ type: 'ready' });
+        for (const [msg, transfer] of queued.splice(0)) port.postMessage(msg, transfer);
+      }
+    }, true);
+    self.fetch = function(input, init) {
+      const req = input instanceof Request ? input : null;
+      const method = ((init && init.method) || (req && req.method) || 'GET').toUpperCase();
+      const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : req && req.url;
+      let url;
+      if (method === 'GET' && raw) {
+        try { url = new URL(raw, base).href; } catch {}
+      }
+      const signal = (init && init.signal) || (req && req.signal);
+      const id = url ? nextId++ : 0;
+      if (id) send({ type: 'start', id, url });
+      const promise = origFetch(input, init);
+      if (id) {
+        promise.then((res) => {
+          if (!res.ok) { send({ type: 'done', id, ok: false }); return; }
+          if (res.type === 'opaque') { send({ type: 'abort', id }); return; }
+          let clone;
+          try { clone = res.clone(); } catch { send({ type: 'abort', id }); return; }
+          clone.arrayBuffer().then(
+            (buf) => send({ type: 'done', id, ok: true, buf }, [buf]),
+            () => send({ type: 'abort', id }),
+          );
+        }, (err) => {
+          if ((signal && signal.aborted) || (err && err.name === 'AbortError')) send({ type: 'abort', id });
+          else send({ type: 'done', id, ok: false });
+        });
+      }
+      return promise;
+    };
+  })();`;
 }
 
 /**
@@ -142,8 +246,120 @@ function watch(name: string, seen: (owner: object, value: unknown) => void): () 
   };
 }
 
-/** Give maps a context that does nothing, and find each map by the context it was given. */
+/** Give maps a context that does nothing, capture GL JS fetches, and find each map by the context it was given. */
 function patch(): () => void {
+  const captured = new Map<string, Promise<CachedResponse>>();
+  const record = (url: string, entry: Promise<CachedResponse>) => {
+    captured.delete(url);
+    captured.set(url, entry);
+    if (captured.size > MAX_CAPTURED_ENTRIES) captured.delete(captured.keys().next().value!);
+  };
+  const clear = (url: string, entry: Promise<CachedResponse>) => {
+    if (captured.get(url) === entry) captured.delete(url);
+  };
+
+  const origFetch = globalThis.fetch;
+  const rawFetch: typeof fetch = (input, init) => origFetch.call(globalThis, input, init);
+  shared.tap = { get: (url) => captured.get(url), record, clear, rawFetch };
+
+  globalThis.fetch = function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    const promise = origFetch.call(this, input, init);
+    if (shared.current?.mode !== 'settled') return promise;
+    const req = input instanceof Request ? input : undefined;
+    const method = (init?.method ?? req?.method ?? 'GET').toUpperCase();
+    if (method !== 'GET') return promise;
+    const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : req?.url;
+    if (!rawUrl) return promise;
+    let url: string;
+    try { url = new URL(rawUrl, location.href).href; } catch { return promise; }
+    const signal = init?.signal ?? req?.signal;
+    let entry!: Promise<CachedResponse>;
+    entry = promise.then(async (response): Promise<CachedResponse> => {
+      if (!response.ok) return { ok: false };
+      if (response.type === 'opaque') { clear(url, entry); return { aborted: true }; }
+      try {
+        return { ok: true, data: new Uint8Array(await response.clone().arrayBuffer()) };
+      } catch {
+        clear(url, entry);
+        return { aborted: true };
+      }
+    }, (error: unknown): CachedResponse => {
+      if (signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+        clear(url, entry);
+        return { aborted: true };
+      }
+      return { ok: false };
+    });
+    record(url, entry);
+    return promise;
+  };
+
+  const OrigWorker = globalThis.Worker;
+  if (typeof OrigWorker === 'function') {
+    const PatchedWorker = function Worker(this: unknown, scriptURL: string | URL, options?: WorkerOptions) {
+      if (shared.current?.mode !== 'settled') return new OrigWorker(scriptURL, options);
+      let target: string;
+      try { target = new URL(String(scriptURL), location.href).href; } catch { return new OrigWorker(scriptURL, options); }
+      const setup = workerTapScript(location.href);
+      const blobUrls: string[] = [];
+      let entryUrl: string;
+      if (options?.type === 'module') {
+        const setupUrl = URL.createObjectURL(new Blob([setup], { type: 'text/javascript' }));
+        entryUrl = URL.createObjectURL(new Blob([`import ${JSON.stringify(setupUrl)};\nimport ${JSON.stringify(target)};\n`], { type: 'text/javascript' }));
+        blobUrls.push(setupUrl, entryUrl);
+      } else {
+        entryUrl = URL.createObjectURL(new Blob([`${setup}\nimportScripts(${JSON.stringify(target)});\n`], { type: 'text/javascript' }));
+        blobUrls.push(entryUrl);
+      }
+      let worker: Worker;
+      try {
+        worker = new OrigWorker(entryUrl, options);
+      } catch {
+        for (const url of blobUrls) URL.revokeObjectURL(url);
+        return new OrigWorker(scriptURL, options);
+      }
+      const channel = new MessageChannel();
+      const pending = new Map<number, { url: string; entry: Promise<CachedResponse>; resolve: (value: CachedResponse) => void }>();
+      const revoke = () => { for (const url of blobUrls.splice(0)) URL.revokeObjectURL(url); };
+      const abortAll = () => {
+        revoke();
+        for (const item of pending.values()) {
+          clear(item.url, item.entry);
+          item.resolve({ aborted: true });
+        }
+        pending.clear();
+        channel.port1.close();
+      };
+      worker.addEventListener('error', revoke, { once: true });
+      const terminate = worker.terminate.bind(worker);
+      worker.terminate = () => { abortAll(); terminate(); };
+      channel.port1.onmessage = ({ data: msg }: MessageEvent<{ type: string; id?: number; url?: string; ok?: boolean; buf?: ArrayBuffer }>) => {
+        if (msg.type === 'ready') { revoke(); return; }
+        if (msg.type === 'start' && msg.id && msg.url) {
+          let resolve!: (value: CachedResponse) => void;
+          const entry = new Promise<CachedResponse>((r) => { resolve = r; });
+          pending.set(msg.id, { url: msg.url, entry, resolve });
+          record(msg.url, entry);
+        } else if (msg.type === 'done' && msg.id) {
+          const item = pending.get(msg.id);
+          if (!item) return;
+          pending.delete(msg.id);
+          item.resolve(msg.ok ? { ok: true, data: msg.buf ? new Uint8Array(msg.buf) : new Uint8Array() } : { ok: false });
+        } else if (msg.type === 'abort' && msg.id) {
+          const item = pending.get(msg.id);
+          if (!item) return;
+          pending.delete(msg.id);
+          clear(item.url, item.entry);
+          item.resolve({ aborted: true });
+        }
+      };
+      worker.postMessage({ __ml2dTestingPort: channel.port2 }, [channel.port2]);
+      return worker;
+    } as unknown as typeof Worker;
+    PatchedWorker.prototype = OrigWorker.prototype;
+    globalThis.Worker = PatchedWorker;
+  }
+
   const contexts = new Map<object, { installed: Installed; attached: boolean }>();
   const taken = new WeakMap<HTMLCanvasElement, object>();
   const getContext = HTMLCanvasElement.prototype.getContext as (this: HTMLCanvasElement, type: string, attributes?: unknown) => unknown;
@@ -183,6 +399,10 @@ function patch(): () => void {
   });
   return () => {
     HTMLCanvasElement.prototype.getContext = getContext as typeof HTMLCanvasElement.prototype.getContext;
+    globalThis.fetch = origFetch;
+    if (typeof OrigWorker === 'function') globalThis.Worker = OrigWorker;
+    captured.clear();
+    shared.tap = undefined;
     unwatch();
   };
 }
@@ -488,17 +708,25 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
     const { url, ...init } = await map._requestManager.transformRequest(original, type);
     // GL JS looks a protocol up by the scheme as it is written.
     const scheme = /^([a-z][a-z\d+.-]*):\/\//i.exec(url)?.[1];
+    const method = (init.method ?? 'GET').toUpperCase();
+    const isCustomScheme = scheme !== undefined && !/^(https?|file|blob)$/i.test(scheme);
+    const cacheKey = isCustomScheme
+      ? url
+      : (() => { try { return new URL(url, location.href).href; } catch { return url; } })();
+    if (method === 'GET') {
+      const cached = await shared.tap?.get(cacheKey);
+      if (cached && !('aborted' in cached)) return cached.ok ? cached.data : undefined;
+    }
     const handler = scheme === undefined ? undefined : handlers.get(scheme);
     if (handler) {
       const json = type === 'Source' || type === 'SpriteJSON';
       const { data } = await handler({ url, ...init, type: json ? 'json' : 'arrayBuffer' }, new AbortController());
-      if (data instanceof ArrayBuffer) return new Uint8Array(data);
-      if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      return data ? encoder.encode(typeof data === 'string' ? data : JSON.stringify(data)) : undefined;
+      return protocolBytes(data);
     }
-    const response = await fetch(url, init).catch((error: unknown) => {
+    const fetchFn = shared.tap?.rawFetch ?? fetch;
+    const response = await fetchFn(url, init).catch((error: unknown) => {
       // The browser does not know the scheme, so the app has registered it.
-      if (scheme && !/^(https?|file|blob)$/i.test(scheme)) fail(`the map uses ${scheme}:// URLs. Add '${scheme}' to the protocols option.`);
+      if (isCustomScheme) fail(`the map uses ${scheme}:// URLs. Add '${scheme}' to the protocols option.`);
       throw error;
     });
     return response.ok ? new Uint8Array(await response.arrayBuffer()) : undefined;
@@ -547,11 +775,11 @@ function paintSettled(map: GLMap & Internals, { compile, handlers }: Installed):
 
     if (w.renderer_needs(handle)) {
       needed.clear();
+      // Wait for GL JS to finish its own fetches so ml2drender can reuse them instead of fetching twice.
+      if (!ready) return;
       for (const url of decoder.decode(output(w)).split('\n')) {
         needed.add(url);
-        // These come from GL JS, which has them once it has loaded.
-        const late = url.startsWith(GLYPHS) || url.startsWith(IMAGES);
-        if (!requested.has(url) && (ready || !late)) void load(w, url, style);
+        if (!requested.has(url)) void load(w, url, style);
       }
       return;
     }
