@@ -81,6 +81,7 @@ mod native {
     lanes!(u32x4_le(a: u32x4, b: u32x4) => a.simd_le(b).to_vector());
     lanes!(u32x4_gt(a: u32x4, b: u32x4) => a.simd_gt(b).to_vector());
     lanes!(u32x4_ge(a: u32x4, b: u32x4) => a.simd_ge(b).to_vector());
+    #[cfg(any(test, feature = "cpu-extrusion", not(target_arch = "x86_64")))]
     lanes!(u8x16_swizzle(a: u8x16, b: u8x16) => a.swizzle_dyn_precise(b));
     lanes!(u8x16_sub_sat(a: u8x16, b: u8x16) => a.saturating_sub(b));
     lanes!(u16x8_extend_low_u8x16(a: u8x16) => a.widen().0);
@@ -114,6 +115,7 @@ mod native {
     pub(crate) fn f64x2(a: f64, b: f64) -> v128 {
         u64x2(a.to_bits(), b.to_bits())
     }
+    #[cfg(any(test, feature = "cpu-extrusion", not(target_arch = "x86_64")))]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn u8x16(
