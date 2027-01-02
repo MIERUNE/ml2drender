@@ -1,36 +1,11 @@
 // The package against real WebGL.
-import { type Browser, expect, type Page } from '@playwright/test';
-import { installInContext, test } from '@ml2d/testing/playwright';
-import type { Map as GLMap } from 'maplibre-gl';
-import pixelmatch from 'pixelmatch';
-import { PNG } from 'pngjs';
-
-declare global {
-  interface Window { map: GLMap; center: [number, number]; events: string[]; hits: number }
-}
-
-const SIZE = { width: 900, height: 600 };
-// The defaults of GL JS's own render tests.
-const THRESHOLD = 0.1285;
-const ALLOWED = 0.00025;
-
-async function open(browser: Browser, mode: 'webgl' | 'settled' | 'none') {
-  const context = await browser.newContext({ viewport: SIZE });
-  const check = mode === 'webgl' ? () => {} : await installInContext(context, { mode });
-  const page = await context.newPage();
-  await page.goto('/app.html');
-  await page.waitForFunction(() => window.events?.includes('idle'));
-  return { page, check, close: () => context.close() };
-}
+import { expect, type Page } from '@playwright/test';
+import { test } from '@ml2d/testing/playwright';
+import { differentPixels, MAX_DIFFERENT, open } from './page.ts';
 
 /** Changes the map and waits until it has settled. */
 async function change(page: Page, action: () => void) {
   await page.evaluate(`new Promise((resolve) => { window.map.once('idle', resolve); (${action})(); })`);
-}
-
-function differentPixels(left: Buffer, right: Buffer): number {
-  const [a, b] = [PNG.sync.read(left), PNG.sync.read(right)];
-  return pixelmatch(a.data, b.data, undefined, a.width, a.height, { threshold: THRESHOLD });
 }
 
 const pictures: Record<string, () => void> = {
@@ -50,6 +25,36 @@ const pictures: Record<string, () => void> = {
     window.map.addImage('square', { width: 40, height: 40, data });
     window.map.addSource('icon', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
     window.map.addLayer({ id: 'icon', type: 'symbol', source: 'icon', layout: { 'icon-image': 'square', 'icon-allow-overlap': true } });
+  },
+  'setSprite': () => { window.map.setSprite(`${location.origin}/sprites/basic-v9`); },
+  'sprite images updated and removed': () => {
+    const { map } = window;
+    for (const [i, id] of map.listImages().entries()) {
+      if (i % 3 === 0) map.removeImage(id);
+      if (i % 3 !== 1) continue;
+      const { data: { width, height }, pixelRatio } = map.getImage(id);
+      const data = new Uint8Array(width * height * 4);
+      for (let at = 0; at < data.length; at += 4) data.set([200, 0, 90, 255], at);
+      map.updateImage(id, { width, height, data });
+      if (pixelRatio !== 1) throw new Error('the fixture has pixel ratio 1');
+    }
+    // `updateImage` alone does not draw a frame.
+    map.triggerRepaint();
+  },
+  // The sprite stays the one of the first pixel ratio. The fixtures have no other. Tiles that GL JS loaded
+  // before keep sharp icon edges until they load again.
+  'setPixelRatio': () => {
+    window.map.setPixelRatio(2);
+    window.map.refreshTiles('maplibre');
+  },
+  'setMissingStyleImageResolver': () => {
+    const { map } = window;
+    map.setMissingStyleImageResolver(async (id) => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      map.addImage(id, { width: 20, height: 20, data: new Uint8Array(20 * 20 * 4).fill(200) });
+    });
+    map.addSource('icon', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
+    map.addLayer({ id: 'icon', type: 'symbol', source: 'icon', layout: { 'icon-image': 'unknown', 'icon-allow-overlap': true } });
   },
   'setGlyphs': () => { window.map.setGlyphs(`${location.origin}/font2/{fontstack}/{range}.pbf`); },
   'setFeatureState': () => {
@@ -78,6 +83,13 @@ const unsupported: Record<string, [action: () => void, message: RegExp]> = {
   'fill-extrusion': [() => {
     window.map.addLayer({ id: 'buildings', type: 'fill-extrusion', source: 'maplibre', 'source-layer': 'building', paint: { 'fill-extrusion-height': 20 } });
   }, /fill-extrusion layer 'buildings'/],
+  // GL JS 6 draws no icon here. ml2drender, which has the image, would.
+  'image added on styleimagemissing': [() => {
+    const { map } = window;
+    map.on('styleimagemissing', ({ id }) => { map.addImage(id, { width: 20, height: 20, data: new Uint8Array(20 * 20 * 4).fill(200) }); });
+    map.addSource('icon', { type: 'geojson', data: { type: 'Point', coordinates: window.center } });
+    map.addLayer({ id: 'icon', type: 'symbol', source: 'icon', layout: { 'icon-image': 'unknown', 'icon-allow-overlap': true } });
+  }, /image 'unknown' was added after a tile had asked for it/],
   'terrain': [() => {
     window.map.addSource('dem', { type: 'raster-dem', tiles: ['/dem/{z}/{x}/{y}.png'], tileSize: 256 });
     window.map.setTerrain({ source: 'dem' });
@@ -141,8 +153,8 @@ for (const [name, action] of Object.entries(pictures)) {
       return png;
     }));
     // Tilted fill edges round slightly differently between software and GPU rasterizers (~0.03–0.06% on dense Berlin).
-    const allowed = name.includes('pitch') ? 0.001 : ALLOWED;
-    expect(differentPixels(webgl, settled)).toBeLessThanOrEqual(allowed * SIZE.width * SIZE.height);
+    const allowed = name.includes('pitch') ? 4 * MAX_DIFFERENT : MAX_DIFFERENT;
+    expect(differentPixels(webgl, settled)).toBeLessThanOrEqual(allowed);
   });
 }
 
@@ -154,3 +166,11 @@ for (const [name, [action, message]] of Object.entries(unsupported)) {
     await close();
   });
 }
+
+test('settled: the sprite is requested once', async ({ page }) => {
+  const requests: string[] = [];
+  page.on('request', (request) => { if (request.url().includes('/sprites/')) requests.push(new URL(request.url()).pathname); });
+  await page.goto('/app.html');
+  await page.waitForFunction(() => window.events?.includes('idle'));
+  expect(requests.sort()).toEqual(['/sprites/bright-v9.json', '/sprites/bright-v9.png']);
+});
