@@ -367,33 +367,12 @@ fn view_corners(t: &Transform) -> Vec<[f64; 2]> {
     vec![[x, y], [w - x, y], [w - x, h - y], [x, h - y]]
 }
 
-/// The corners of the smallest convex shape around points, clockwise if y points down.
-fn hull(mut points: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
-    points.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
-    let side = |points: &mut dyn Iterator<Item = &[f64; 2]>| {
-        let mut out: Vec<[f64; 2]> = Vec::new();
-        for &p in points {
-            while let [.., a, b] = out[..]
-                && (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) <= 1e-6
-            {
-                out.pop();
-            }
-            out.push(p);
-        }
-        out.pop();
-        out
-    };
-    let mut out = side(&mut points.iter());
-    out.extend(side(&mut points.iter().rev()));
-    out
-}
-
 /// The flat map from above, with all that a tilted camera shows of it. Its size comes in steps, so that it does not
 /// change with every pitch.
 pub(crate) fn from_above(flat: &Transform, pitch: f64) -> Transform {
     const STEP: f64 = 64.;
     let camera = Camera::new(flat, pitch, None, false);
-    let corners = hull(camera.shown(0.).to_vec());
+    let corners = crate::projection::hull(camera.shown(0.).to_vec());
     let half = flat.pixel_size().map(|size| size as f64 / 2.);
     let margin = [0, 1].map(|i| {
         let most = corners.iter().fold(0_f64, |most, p| most.max(p[i].abs() - half[i]));
@@ -580,7 +559,7 @@ impl Renderer {
         let camera = Camera::new(t, self.pitch, near.map(|grid| &**grid), false).with_far(far);
         let [down, up] = relief_steps(&camera, near, self.gpu.ground().1);
         let points = [up, -down].into_iter().flat_map(|z| camera.shown(z * camera.altitude()));
-        let mut corners = hull(points.collect());
+        let mut corners = crate::projection::hull(points.collect());
         let half = [0, 1].map(|i| t.pixel_size()[i] as f64 / 2. - t.ground_margin()[i]);
         let margin = [0, 1].map(|i| corners.iter().fold(0_f64, |most, p| most.max(p[i].abs() - half[i])).ceil());
         if margin == [0.; 2] {
@@ -924,12 +903,6 @@ mod tests {
         // A large view has larger cells.
         let large = Lattice::around(&Transform::new([0., 0.], 12., 45., 4000., 3000., 1.), None).unwrap();
         assert!(large.size().iter().all(|n| *n <= 513));
-    }
-
-    #[test]
-    fn a_hull_goes_around_the_points_clockwise() {
-        let points = vec![[2., 2.], [0., 0.], [4., 0.], [2., 0.], [4., 4.], [1., 3.], [0., 4.], [0., 0.]];
-        assert_eq!(hull(points), [[0., 0.], [4., 0.], [4., 4.], [0., 4.]]);
     }
 
     /// A view with a pitch of 60 degrees, and what it shows of level ground.

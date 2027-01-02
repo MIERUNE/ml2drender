@@ -1931,6 +1931,44 @@ fn a_tilt_finds_the_places_that_it_shows() {
     tilt.check();
 }
 
+proptest::proptest! {
+    #![proptest_config(crate::proptests::cases(256))]
+
+    /// The shadows of a part of a picture have to cover all that it can show.
+    #[test]
+    fn a_part_of_a_tilt_knows_the_ground_below_all_that_it_shows(
+        pitch in 1f64..85.,
+        roll in proptest::sample::select(vec![0., 0., 20., 90., 200.]),
+        clip in [0usize..200, 0usize..100, 1usize..200, 1usize..100],
+        // From almost nothing to beyond the camera.
+        height in proptest::prop_oneof![0f64..30., 0f64..400.],
+        places in proptest::collection::vec([0f64..=1., 0f64..=1., 0f64..=1.], 20),
+    ) {
+        let level = crate::tile::Transform::new([0., 0.], 15., 0., 200., 100., 1.);
+        let tilt = perspective::BuildingCamera::new(&level, pitch.to_radians().sin_cos().into(), roll);
+        let clip = [clip[0], clip[1], (clip[0] + clip[2]).min(200), (clip[1] + clip[3]).min(100)];
+        let ground = tilt.receivers(clip, height);
+        for [u, v, z] in places {
+            let p = [[clip[0], clip[2]], [clip[1], clip[3]]].map(|ends| ends.map(|v| v as f64));
+            let p = [p[0][0] + u * (p[0][1] - p[0][0]), p[1][0] + v * (p[1][1] - p[1][0])];
+            // The height along a line of sight changes evenly from that of the camera.
+            let camera = tilt.place(p, 0.).1;
+            let fall = camera - tilt.place(p, 1.).1;
+            let w = (camera - z * height.min(camera)) / fall;
+            // Lines that end beyond the map can still meet high buildings before.
+            if fall <= 0. || w > camera / tilt.end {
+                continue;
+            }
+            let place = tilt.place(p, w).0;
+            let inside = ground.iter().zip(ground.iter().cycle().skip(1)).all(|(a, b)| {
+                let way = [b[0] - a[0], b[1] - a[1]];
+                way[0] * (place[1] - a[1]) - way[1] * (place[0] - a[0]) >= -1e-3 * way[0].hypot(way[1])
+            });
+            proptest::prop_assert!(ground.len() > 2 && inside, "{place:?} {ground:?}");
+        }
+    }
+}
+
 #[test]
 fn a_tilted_building_stands_on_its_fill() {
     let rect = || rect_feature(0.0001, -0.0003, 0.0006, 0.0002, json!({"h": 0.001, "c": "#000"}));

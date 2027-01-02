@@ -590,7 +590,7 @@ impl Extrusions<'_> {
             // A roof or wall hides the ground nearer to the center of the view, which can be outside a partial clip.
             field::field(layer, ctx, tiles, buildings, light, &self.ao, m_per_px, partial, |height| {
                 if let Some(tilt) = tilt {
-                    return tilt.receivers([target.w, target.h].map(|v| v as f64));
+                    return tilt.receivers(target.clip, height / m_per_px);
                 }
                 let [l, t, r, b] = perspective::hidden_margin(ctx, target.clip, height / m_per_px).map(|v| v as f64);
                 let (x, y) = ([x0 as f64 - l, x1 as f64 + r], [y0 as f64 - t, y1 as f64 + b]);
