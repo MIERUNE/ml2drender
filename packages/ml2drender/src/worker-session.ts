@@ -1271,7 +1271,7 @@ export function serveWorkerSession(
               fallback,
               attributions: frame.attributions,
               isLoading: frame.isLoading,
-              isFading: frame.image.isFading,
+              isFading: frame.needsRedraw, // `image` of a WebGPU frame would read the picture back.
               needsRedraw: frame.needsRedraw,
               update,
               camera: frameCamera(frame),
