@@ -9,8 +9,9 @@ import { capture, captureStyle, planEdits, sameValue } from './snapshot.ts';
 import { captureImages, equalImages, type ImageSet, type MapImage } from './images.ts';
 import {
   disabled, FrameQuery, type ClusterFeature, type ClusterLeavesOptions, type FeatureQueryOptions,
-  type FeatureQueryResult, type QueryGeometry, type SourceQueryOptions, type SourceQueryResult, type SourceTarget,
+  type FeatureQueryResult, type QueryGeometry, type QueryPoint, type SourceQueryOptions, type SourceQueryResult, type SourceTarget,
 } from './query.ts';
+import { vertexSearch, type VertexCandidate, type VertexQueryOptions } from './nearest-vertices.ts';
 import { checkBatches, type ProjectedBatches } from './projected-batches.ts';
 import { name, type FailedOverlay, type MapOverlay, OverlayError, localName, composeState, composeStyle, recoverOverlays, validateBase, validateOverlays } from './overlays.ts';
 
@@ -138,6 +139,12 @@ export interface PresentedMap extends CrsScreenTransform {
    * Line hits include dash gaps and use round ends and joins for every line style.
    * Throws if queryable was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): FeatureQueryResult;
+  /** Vertices of `projectedBatches` features near a point, nearest first, with the coordinates as submitted.
+   * Features that share a corner each appear. Only features drawn in this frame within the search box are
+   * found, so search your own coordinates to include hidden ones.
+   * Throws if queryable was off, the frame was replaced, or a named source has no batch.
+   * @experimental */
+  nearestVertices(point: QueryPoint, options?: VertexQueryOptions): VertexCandidate[];
   /** Query features from loaded tiles of a vector or GeoJSON source for this displayed frame,
    * independently of layer visibility, paint opacity, or symbol placement.
    * Vector sources require `options.sourceLayer`. Throws if queryable was off, the frame was
@@ -500,6 +507,7 @@ function presentation(frame: DisplayFrame, camera: ScreenCamera, query?: FrameQu
     project: ([lng, lat]) => camera.project(lng, lat),
     unproject: ([x, y]) => camera.unproject(x, y),
     queryRenderedFeatures: query?.query ?? disabled,
+    nearestVertices: query?.nearest ?? disabled,
     querySourceFeatures: query?.querySource ?? disabled,
     getClusterExpansionZoom: query?.clusterExpansionZoom ?? disabled,
     getClusterChildren: query?.clusterChildren ?? disabled,
@@ -1004,6 +1012,7 @@ export function createSession(
         });
       }
       active.loading = result.isLoading;
+      const { camera } = result;
       const frame = softwareFrame(backend, active.view, view, result, active.revision, ticket);
       if (result.bitmap) bitmaps.add(ticket, result.bitmap);
       let query: FrameQuery | undefined;
@@ -1011,7 +1020,8 @@ export function createSession(
         if (displayed && ticket <= displayed.sequence) {
           result.index.dispose();
         } else {
-          query = new FrameQuery(result.index, frame, active.view, composed, pendingQueries);
+          query = new FrameQuery(result.index, frame, active.view, composed, pendingQueries, hits => vertexSearch(
+            active.input.projectedBatches, active.style, composed, camera.crsToScreen ?? noCrs, hits));
         }
       }
       frames.set(frame, { camera: result.camera, query });

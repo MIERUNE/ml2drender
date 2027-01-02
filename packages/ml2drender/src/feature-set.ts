@@ -114,12 +114,17 @@ function reserve(counter: Lineage, id: Id) {
   else counter.next = id + 1;
 }
 
+// Received collections have no index of IDs. Edits share the other blocks, so keep the IDs per block.
+const blockIds = new WeakMap<Chunk, Map<Id, number>>();
+
 // Keep the wire format and renderer edits out of the public class.
 export let diffFeatures: (next: FeatureSet, before: FeatureSet) => Change;
 type BatchSink = (batches: Iterable<unknown[]>) => void;
 export let transferFeatures: (next: FeatureSet, before?: FeatureSet, send?: BatchSink) => FeatureTransfer;
 export let receiveFeatures: (wire: FeatureTransfer, before?: FeatureSet) => Collection;
 export let receivedJson: (set: FeatureSet) => string | undefined;
+/** Like `get`, and also reads collections received by a worker. */
+export let findFeature: (set: FeatureSet, id: Id) => Readonly<IndexedFeature> | undefined;
 
 /**
  * An immutable, ordered GeoJSON collection for editing by stable ID.
@@ -133,6 +138,7 @@ export class FeatureSet {
     transferFeatures = (next, before, send) => next.#transfer(before, send);
     receiveFeatures = FeatureSet.#receive;
     receivedJson = set => set.#receivedJson();
+    findFeature = (set, id) => set.#editableIndex ? set.get(id) : set.#scan(key(id));
   }
 
   readonly #chunks: Chunk[];
@@ -226,6 +232,19 @@ export class FeatureSet {
     if (tag === undefined) return;
     const i = this.#positions.get(tag)!;
     return [i, this.#chunks[i].rows.findIndex(row => key(row.id) === id)];
+  }
+
+  #scan(id: Id): IndexedFeature | undefined {
+    for (const chunk of this.#chunks) {
+      let ids = blockIds.get(chunk);
+      if (!ids) {
+        // Read the IDs without opening the block for edits.
+        const rows: IndexedFeature[] = chunk.json ? JSON.parse(chunk.json) : chunk.rows;
+        blockIds.set(chunk, ids = new Map(rows.map((row, i) => [key(row.id), i])));
+      }
+      const at = ids.get(id);
+      if (at !== undefined) return chunk.rows[at];
+    }
   }
 
   #locate(id: Id): [number, number] {

@@ -11,8 +11,9 @@ import {
   attachSources, detachSources, encodeSources, sameSources, type DetachedSource, type KnownSources, type SentSource, type SourceBatches,
 } from './source-transfer.ts';
 import type { MapOverlay } from './overlays.ts';
+import type { VertexCandidate, VertexQueryOptions } from './nearest-vertices.ts';
 import type {
-  ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry,
+  ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry, QueryPoint,
   SourceQueryOptions, SourceQueryResult, SourceTarget,
 } from './query.ts';
 import {
@@ -57,6 +58,12 @@ export interface WorkerPresentedMap extends CrsScreenTransform {
   /** Query rendered features on this displayed frame inside the worker.
    * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): Promise<FeatureQueryResult>;
+  /** Vertices of `projectedBatches` features near a point, nearest first, with the coordinates as submitted.
+   * Features that share a corner each appear. Only features drawn in this frame within the search box are
+   * found, so search your own coordinates to include hidden ones.
+   * Rejects if queryable was off, the frame was replaced, or a named source has no batch.
+   * @experimental */
+  nearestVertices(point: QueryPoint, options?: VertexQueryOptions): Promise<VertexCandidate[]>;
   /** Query features from loaded tiles of a vector or GeoJSON source on this displayed frame inside the worker.
    * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
   querySourceFeatures(source: SourceTarget, options?: SourceQueryOptions): Promise<SourceQueryResult>;
@@ -276,6 +283,13 @@ type HostMessage =
       readonly sequence: number;
       readonly geometry?: QueryGeometry;
       readonly options?: FeatureQueryOptions;
+    }
+  | {
+      readonly type: 'nearestVertices';
+      readonly id: number;
+      readonly sequence: number;
+      readonly point: QueryPoint;
+      readonly options?: VertexQueryOptions;
     }
   | {
       readonly type: 'querySource';
@@ -683,6 +697,10 @@ export function createWorkerSession(
       async queryRenderedFeatures(geometry, queryOptions) {
         ensureActive();
         return rpc<FeatureQueryResult>(id => send({ type: 'query', id, sequence, geometry, options: queryOptions }));
+      },
+      async nearestVertices(point, queryOptions) {
+        ensureActive();
+        return rpc<VertexCandidate[]>(id => send({ type: 'nearestVertices', id, sequence, point, options: queryOptions }));
       },
       async querySourceFeatures(source, queryOptions) {
         ensureActive();
@@ -1304,6 +1322,7 @@ export function serveWorkerSession(
         return;
       }
       case 'query':
+      case 'nearestVertices':
       case 'querySource':
       case 'clusterExpansionZoom':
       case 'clusterChildren':
@@ -1317,6 +1336,7 @@ export function serveWorkerSession(
           let value: unknown;
           switch (msg.type) {
             case 'query': value = cur.queryRenderedFeatures(msg.geometry, msg.options); break;
+            case 'nearestVertices': value = cur.nearestVertices(msg.point, msg.options); break;
             case 'querySource': value = cur.querySourceFeatures(msg.source, msg.options); break;
             case 'clusterExpansionZoom': value = cur.getClusterExpansionZoom(msg.source, msg.clusterId); break;
             case 'clusterChildren': value = cur.getClusterChildren(msg.source, msg.clusterId); break;
