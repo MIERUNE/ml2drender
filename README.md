@@ -417,6 +417,19 @@ the new `data` or an earlier value for undo. `submitView` keeps the batch. Omitt
 from a full submission or the next independent render restores the source's style data.
 The WebGPU and CPU paths use the same coordinates, including on CPU fallback.
 
+To grab or snap to a vertex, ask the displayed frame of a session with `queryable`.
+In a worker session the answer is a promise. This function is experimental.
+
+```ts
+const map = session.presented.getSnapshot();
+const near = await map?.nearestVertices([x, y], { radius: 8, sources: ['parcels'] });
+// [{ source, id, path, vertex, xy, distance }, …], nearest first
+```
+
+`xy` holds the coordinates you submitted, and every feature that shares a corner is listed.
+Only features drawn near the point are found. Search your own coordinates to snap to
+hidden ones. Your application decides which candidate wins.
+
 Only solid fill and line layers are supported. Keep point labels in separate geographic
 sources. PROJJSON must match the view, including datum metadata. A mismatch is an
 error. To use another CRS, convert coordinates in the host or explicitly supply the

@@ -25,6 +25,7 @@ import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
 import { syncImages, type ImageSet } from '../../ml2drender/src/images.ts';
 
 export type { ProjectedBatch, ProjectedBatches } from '../../ml2drender/src/projected-batches.ts';
+export type { VertexCandidate, VertexQueryOptions } from '../../ml2drender/src/nearest-vertices.ts';
 export { FeatureSet } from '../../ml2drender/src/feature-set.ts';
 export { getFrameUpdate, type FrameUpdate } from '../../ml2drender/src/frame-update.ts';
 export type { MapImage } from '../../ml2drender/src/images.ts';

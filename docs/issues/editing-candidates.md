@@ -10,7 +10,7 @@ What must the public API add so that an editor outside the renderer can grab and
 
 ## Where the code stands
 
-Checked at `69b6afe81`.
+Checked at `8ecdba2e6`, with `nearestVertices` added.
 
 | Need | Today | Gap |
 | --- | --- | --- |
@@ -18,43 +18,39 @@ Checked at `69b6afe81`.
 | Screen to CRS units | `crsToScreen` and `screenToCrs` of the presented frame | None |
 | CRS units to longitude and latitude | `project` and `unproject` of `ProjectedRenderer`, one point per call | Bulk import calls into Wasm for every point |
 | Features under the pointer | `queryRenderedFeatures` | Returned geometry can be clipped and rounded by tiles, so look up the original by ID |
-| Edits of several features with a base revision | [Batches](../measurements/untiled-batches.md) in `crates/core/src/gpu/batch.rs` | Behind `gpu-prototype` and not connected to `MapSession` |
-| Vertices and edges near a point | None | An optional query on the presented frame. An editor can also search the original coordinates itself |
+| Edits of several features | `projectedBatches` of a `MapSession` snapshot, on WebGPU and the CPU, for solid fills and lines | Points and labels |
+| Vertices near a point | `nearestVertices` of the presented frame, experimental | None for visible features. An editor searches the original coordinates itself for hidden ones |
+| Edges near a point | None | The closest point on each nearby segment |
 
-## Proposed query
-
-A sketch, not an existing API.
+## The vertex query
 
 ```ts
 presented.nearestVertices(point, { radius: 8, sources: ['parcels'], exclude: [draggedId] });
-// [{ source, id, path, vertex, xy, distance, revision }]
+// [{ source, id, path, vertex, xy, distance }]
 ```
 
-`point`, `radius` and `distance` are in CSS pixels and `xy` is in CRS units. `path` and `vertex` locate the vertex in the original geometry. Order the results by distance and break ties by a fixed rule, so that equal inputs give equal answers. Vertices of different features at the same coordinates all appear, which lets an editor find a shared corner. The editor decides whether to move them together.
+`point`, `radius` and `distance` are in CSS pixels and `xy` is in CRS units. `path` and `vertex` locate the vertex in the original geometry. Results are ordered by distance and then by source, ID, path and vertex, so that equal inputs give equal answers. The `revision` of the presented frame tells which submission they describe. Vertices of different features at the same coordinates all appear, which lets an editor find a shared corner. The editor decides whether to move them together.
 
 The [thin editing libraries](../decisions/0010-interactive-editing.md#proposed-decision) of all platforms build on this query, so it lives in the renderer. Browsers need it first. Node.js and Python do not expose it as public API.
 
-Add edges after vertices. Each needs the index of the segment and the closest point on it. An editor can derive intersections, extensions and right angles from these.
+Edges would come next. Each needs the index of the segment and the closest point on it. An editor can derive intersections, extensions and right angles from these.
 
-Limit the query to batches. Tiled sources hold clipped and rounded paths and cannot give the original vertex, so report them as unsupported instead of returning an approximation.
+The query is limited to `projectedBatches`. Tiled sources hold clipped and rounded paths and cannot give the original vertex, so naming one is an error instead of an approximate answer.
 
 The query is optional and covers the visible features of the presented frame. For hidden layers and for data that is not drawn, an editor searches the original coordinates with `crsToScreen` and `screenToCrs`, and adds an index when the scan becomes too slow. Both ways follow [ADR 0010](../decisions/0010-interactive-editing.md#proposed-decision).
 
 ## Open questions
 
-- **Without a GPU.** Can the batch data leave `gpu-prototype` so that CPU sessions accept the same edits and answer the same queries, even while they [draw the source through tiles](../decisions/0008-source-access.md#coordinate-spaces)?
 - **Moving single vertices.** How much does a drag gain when it sends the moved vertices instead of whole features? Measure it from JavaScript to the presented frame.
 - **The Worker.** A query to a map in a Worker is asynchronous. Does a snap that arrives one frame late disturb a drag?
 - **Features not loaded.** How does an editor tell that there is no candidate from data that is missing?
-- **Features with many vertices.** Measure a long coastline before choosing an index.
+- **Features with many vertices.** The query scans every vertex of each feature it hits. One ring of 50,000 vertices took about 50 ms per query in Node.js on a busy machine, against 0.1 ms or less for 100,000 parcels of four corners. A drag on such a feature needs an index, either here or in the editing library.
 - **The dragged feature.** Replacing one feature in place keeps its position in the layer order. Compare this with hiding it and drawing a preview from a small source, including translucent fills that overlap.
 
 ## Order of work
 
-1. Accept batches in `MapSession`, with the fallback for views and layers that cannot draw them.
-2. Add the vertex query.
-3. Build the [shared vertex example](../decisions/0010-interactive-editing.md#before-adoption) under `examples/`.
-4. Add only what the example shows to be missing. Edge candidates and moving, adding and removing single vertices through `MapSession` are the likely next steps.
+1. Use the query in the [parcel example](../../examples/parcels/README.md) and complete the checks of [ADR 0010](../decisions/0010-interactive-editing.md#before-adoption) with it.
+2. Add only what the example shows to be missing. Edge candidates and moving, adding and removing single vertices through `MapSession` are the likely next steps.
 
 ## Checks
 

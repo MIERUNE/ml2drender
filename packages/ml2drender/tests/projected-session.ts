@@ -214,6 +214,7 @@ export async function checkProjectedSession(
     await checkOffsetLine(session, init);
     await checkMinzoom(session, init);
     await checkProjectedBatches(session, init);
+    await checkNearestVertices(session);
   } finally {
     renderer.dispose();
     session.dispose();
@@ -286,4 +287,119 @@ export async function checkProjectedBatches(session: MapSession | WorkerMapSessi
   } finally {
     renderer.dispose();
   }
+}
+
+/** Compare the candidates with a scan of all submitted vertices, across cameras, edits and frames. */
+export async function checkNearestVertices(session: MapSession | WorkerMapSession) {
+  const grid = {
+    projjson: epsg(6677),
+    tileMatrixSet: { origin: [-2097152, 2097152] as [number, number], extentAtZoom0: 4194304 },
+  };
+  const view: View = { center: [139.7667, 35.6824], zoom: 16, width: 512, height: 320, pixelRatio: 1.25, bearing: 23 };
+  const style: StyleSpecification = {
+    version: 8, sources: { lots: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } } },
+    layers: [
+      { id: 'lots', source: 'lots', type: 'fill', paint: { 'fill-color': '#369' } },
+      { id: 'edge', source: 'lots', type: 'line', paint: { 'line-width': 2 } },
+    ],
+  };
+  type Input = Parameters<typeof FeatureSet.from>[0] extends Iterable<infer T> ? T : never;
+  const show = async (data: FeatureSet['data'], changes: object = {}) => {
+    const projectedBatches = { lots: { projjson: grid.projjson, data } };
+    assert.equal((await session.submit({ style, crs: grid, view, projectedBatches, ...changes })).status, 'applied');
+    const frame = (await session.render())!;
+    assert.ok(session.presentFrame(frame, () => {}));
+    return session.presented.getSnapshot()!;
+  };
+  const shared = [-6032.123456789, -35230.987654321] as const;
+  const lot = (id: number, xy: readonly [number, number]): Input => {
+    const x = shared[0] + (id === 1 ? -15 : 15);
+    return { type: 'Feature', id, properties: {}, geometry: { type: 'Polygon', coordinates: [
+      [[...xy], [x, shared[1] + 10], [x, shared[1] - 10], [shared[0], shared[1] - 10], [...xy]],
+    ] } };
+  };
+  const lots = FeatureSet.from([lot(2, shared), lot(1, shared)]);
+  const first = await show(lots.data);
+  const pixel = first.crsToScreen(shared)!;
+  const found = await first.nearestVertices(pixel);
+  // Both owners of the corner, in a fixed order, with the exact coordinates. The closing position is left out.
+  const corner = (id: number) => ({ source: 'lots', id, path: 0, vertex: 0, xy: [...shared], distance: 0 });
+  assert.deepEqual(found, [corner(1), corner(2)]);
+  found[0].xy[0] = 0;
+  assert.deepEqual(await first.nearestVertices(pixel, { sources: ['lots'], exclude: [2] }), [corner(1)]);
+  assert.deepEqual(await first.nearestVertices([pixel[0] + 4, pixel[1] + 4], { radius: 5 }), []);
+  await assert.rejects(async () => first.nearestVertices(pixel, { sources: ['other'] }), /no projected batch/);
+  await assert.rejects(async () => first.nearestVertices(pixel, { radius: -1 }), /radius/);
+  await assert.rejects(async () => first.nearestVertices([NaN, 0]), /finite point/);
+
+  // The answer describes the displayed frame until the edit is displayed.
+  const moved = [shared[0] + 3.125, shared[1] + 2.0625] as const;
+  const edited = lots.update(lot(1, moved)).update(lot(2, moved));
+  const projectedBatches = { lots: { projjson: grid.projjson, data: edited.data } };
+  assert.equal((await session.submit({ style, crs: grid, view, projectedBatches })).status, 'applied');
+  const next = (await session.render())!;
+  assert.deepEqual(await first.nearestVertices(pixel), [corner(1), corner(2)]);
+  assert.ok(session.presentFrame(next, () => {}));
+  await assert.rejects(async () => first.nearestVertices(pixel), /expired|active/);
+  const second = session.presented.getSnapshot()!;
+  assert.deepEqual(await second.nearestVertices(pixel), []);
+  const at = second.crsToScreen(moved)!;
+  assert.deepEqual((await second.nearestVertices(at)).map(v => [v.id, v.xy]), [[1, [...moved]], [2, [...moved]]]);
+
+  // A layer filter hides a feature from the query. An overlay renames the base layers inside the renderer.
+  const overlays = [{ scope: 'top', style: { sources: {}, layers: [] } }];
+  const filtered = { ...style, layers: [{ ...style.layers[0], filter: ['==', ['id'], 1] }] } as StyleSpecification;
+  for (const changes of [{ style: filtered }, { style: filtered, overlays }]) {
+    const map = await show(edited.data, changes);
+    assert.deepEqual((await map.nearestVertices(at)).map(v => [v.source, v.id]), [['lots', 1]]);
+  }
+
+  // An overlay can be the only one to draw the batch.
+  const borrowed = [{ scope: 'top', baseSources: ['lots'], style: { sources: {}, layers: style.layers } }];
+  const over = await show(edited.data, { style: { ...style, layers: [] }, overlays: borrowed });
+  assert.deepEqual((await over.nearestVertices(at)).map(v => [v.source, v.id]), [['lots', 1], ['lots', 2]]);
+
+  // Paths count through the parts. A plain collection with string IDs works like a FeatureSet.
+  const [x, y] = shared;
+  const square = (dx: number, size: number) =>
+    [[x + dx, y], [x + dx + size, y], [x + dx + size, y + size], [x + dx, y + size], [x + dx, y]];
+  const parts = await show({ type: 'FeatureCollection', features: [
+    { type: 'Feature', id: '07', properties: null, geometry: { type: 'MultiPolygon', coordinates: [[square(-40, 9)], [square(0, 9)]] } },
+    { type: 'Feature', id: 'road', properties: null, geometry: { type: 'MultiLineString', coordinates: [[[x - 30, y], [x - 20, y]], [[x + 20, y], [x + 9, y + 9]]] } },
+  ] });
+  const near = await parts.nearestVertices(parts.crsToScreen([x + 9, y + 9])!, { radius: 1 });
+  assert.deepEqual(near.map(v => [v.id, v.path, v.vertex]), [['07', 1, 2], ['road', 1, 1]]);
+
+  const row = (id: number, dx = 0): Input => {
+    const east = x + (id % 27 - 13) * 1.5 + dx, north = y + (Math.floor(id / 27) - 9) * 1.5;
+    return { type: 'Feature', id, properties: {}, geometry: { type: 'LineString', coordinates: [[east, north], [east + 1, north]] } };
+  };
+  let rows = FeatureSet.from(Array.from({ length: 513 }, (_, id) => row(id)));
+  let compared = 0;
+  for (const [step, bearing] of [17, -48, 91].entries()) {
+    if (step) rows = rows.update(row(250 + step, 0.4));
+    const map = await show(rows.data, { view: { ...view, bearing, zoom: view.zoom - step / 2 } });
+    const [px, py] = map.crsToScreen(shared)!;
+    for (const dx of [-3, 0, 5]) {
+      const expected: string[] = [];
+      for (const { id, geometry } of rows.features()) {
+        assert.ok(geometry?.type === 'LineString');
+        (geometry.coordinates as number[][]).forEach((p, vertex) => {
+          const [a, b] = map.crsToScreen([p[0], p[1]])!;
+          if (Math.hypot(a - px - dx, b - py) <= 8) expected.push(`${id}/${vertex}`);
+        });
+      }
+      const actual = await map.nearestVertices([px + dx, py]);
+      assert.ok(actual.every((v, i) => !i || actual[i - 1].distance <= v.distance));
+      assert.deepEqual(actual.map(v => `${v.id}/${v.vertex}`).sort(), expected.sort());
+      compared += expected.length;
+    }
+  }
+  assert.ok(compared > 50, String(compared));
+
+  assert.equal((await session.submit({ style, crs: grid, view })).status, 'applied');
+  const plain = (await session.render())!;
+  assert.ok(session.presentFrame(plain, () => {}));
+  assert.deepEqual(await session.presented.getSnapshot()!.nearestVertices(pixel), []);
+  await assert.rejects(async () => session.presented.getSnapshot()!.nearestVertices(pixel, { sources: ['lots'] }), /no projected batch/);
 }
