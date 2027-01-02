@@ -101,6 +101,7 @@
     {view}
     {projection}
     createSession={current.plain ? undefined : createSession}
+    sessionOptions={current.webgpu ? { renderer: 'webgpu', execution: current.webgpu } : undefined}
     onViewChange={current.still ? undefined : next => { if (!current.locked) view = next; }}
     onSubmit={current.plain ? undefined : outcome => stats.outcomes.push(outcome)}
     canvasStyle="width: 400px; height: 300px;"
