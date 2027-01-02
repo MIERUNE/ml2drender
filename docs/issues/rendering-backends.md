@@ -140,7 +140,37 @@ Start with the ground as an image from the CPU renderer, and add buildings and t
 
 The [WebGPU prototype](../../examples/webgpu-prototype/README.md#buildings-and-terrain) evaluates `fill-extrusion` and builds roof and wall triangles. Export still needs geometry in local meters before projection, joined tile pieces, a terrain mesh from DEM tiles and a GLB writer. The export does not test reuse of GPU buffers while zoom or pitch changes, so it does not replace a GPU prototype.
 
+### Feature IDs and properties
+
+Write each map feature and its properties with the two extensions that [3D Tiles 1.1](https://docs.ogc.org/cs/22-025r4/22-025r4.html) uses, so that a picked building still has its attributes:
+
+- [`EXT_mesh_features`](https://github.com/CesiumGS/glTF/tree/3d-tiles-next/extensions/2.0/Vendor/EXT_mesh_features) gives every vertex a feature ID in `_FEATURE_ID_0`.
+- [`EXT_structural_metadata`](https://github.com/CesiumGS/glTF/tree/3d-tiles-next/extensions/2.0/Vendor/EXT_structural_metadata) stores typed columns in a property table. The feature ID is the row number.
+
+Both specifications still say "Draft", and their Khronos pull requests ([#2082](https://github.com/KhronosGroup/glTF/pull/2082), [#2151](https://github.com/KhronosGroup/glTF/pull/2151)) were open on 2027-01-03. List them in `extensionsUsed` and leave them out of `extensionsRequired`, so that readers without support still show the meshes.
+
+Start with buildings. Use one class and one table per source layer, shared by every style layer that draws it. Map properties as follows:
+
+| Source data | Output |
+| --- | --- |
+| Row number | `UNSIGNED_SHORT` padded to 4 bytes, or `FLOAT` for more than 65,536 rows. `FLOAT` is exact up to 2^24, and `UNSIGNED_INT` is not allowed for vertex attributes. Split larger tables. |
+| Source feature ID | A separate column, when present. MVT IDs are 64-bit integers, and GeoJSON IDs can be strings. |
+| Property name such as `name:ja` | Property IDs allow only ASCII letters, digits and `_`, and cannot start with a digit. Generate a unique ID and keep the original in `name`. |
+| Numbers, strings, booleans | `SCALAR`, `STRING` and `BOOLEAN` columns |
+| Key with mixed types, arrays or objects | `STRING`, with arrays and objects as JSON |
+| Value missing from some features | A `noData` value that does not occur in the column. `BOOLEAN` has no `noData`, so use an `ENUM` with a third value. |
+
+Joining decides what counts as one feature. `export_vector` ignores source IDs and can merge touching buildings with equal properties, which would then share a row. Settle the [open check on joining](#join-tile-pieces-for-export) before promising one row per source feature.
+
+Features drawn into the ground image have no vertices of their own. `EXT_mesh_features` can also read IDs from a texture, but a texel in one ID texture names one feature, so overlapping features need a rule or several textures. Leave this until buildings work. Labels exported as points could use the same tables.
+
+glTF has no field for a map CRS. Return the local origin and its CRS alongside the file, so that the host can place it on a globe or write a 3D Tiles `tileset.json`. Tilesets stay outside the first version.
+
+### Checking a first version
+
 To check a first version, open an area with buildings across a tile edge in Blender. Confirm the heights, scale, orientation, wall normals and alignment between the ground image and the meshes.
+
+Then run the [3D Tiles validator](https://github.com/CesiumGS/3d-tiles-validator) on the GLB with `--tileContentFile`, which checks both extensions. Pick a building in CesiumJS and compare its properties with the source, including a Japanese property name, a missing value and a building joined from two tiles. Record the file size with and without the property table.
 
 ## Height and occlusion
 
