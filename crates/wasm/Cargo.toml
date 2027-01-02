@@ -17,7 +17,7 @@ cpu-extrusion = ["cpu", "ml2d-render/cpu-extrusion"]
 gpu-prototype = ["ml2d-render/gpu-prototype"]
 interruptible = ["cpu"]
 font-faces = ["ml2d-render/font-faces"]
-default = ["cpu", "extra-encoders"]
+default = ["cpu", "cpu-extrusion", "extra-encoders"]
 extra-encoders = []
 
 [dependencies]
