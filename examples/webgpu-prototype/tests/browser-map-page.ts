@@ -160,6 +160,28 @@ const tests = {
     const after = await compare(renderer => renderer === 'webgpu');
     return { during, after, devices: devices.length };
   },
+  /** Report an error of the current device, as WebGPU does after a call has returned. With `execution: 'main'`. */
+  async fail(kind: 'memory' | 'validation') {
+    const error = kind === 'memory' ? new GPUOutOfMemoryError('a test') : new GPUValidationError('a test');
+    devices.at(-1)!.dispatchEvent(new GPUUncapturedErrorEvent('uncapturederror', { error }));
+    return { ...await compare(renderer => renderer === 'cpu'), devices: devices.length };
+  },
+  /** Wait for a frame by WebGPU. */
+  async recover() {
+    return { ...await compare(renderer => renderer === 'webgpu'), devices: devices.length };
+  },
+  /** Lose the device, and wait until there is another, which can come before the CPU has drawn. */
+  async replace() {
+    const before = devices.length;
+    devices.at(-1)!.destroy();
+    for (const end = Date.now() + 3000; devices.length === before && Date.now() < end;) await wait(5);
+    return devices.length - before;
+  },
+  /** Let the clock of the page jump ahead. */
+  later(ms: number) {
+    const now = performance.now.bind(performance);
+    performance.now = () => now() + ms;
+  },
   async lag(count: number) {
     const result: Record<string, number[]> = {};
     for (const { map, canvas } of maps) {
