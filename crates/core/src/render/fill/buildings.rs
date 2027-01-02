@@ -1,9 +1,9 @@
 //! The buildings of a `fill-extrusion` layer before the camera and the light apply: footprints in
 //! tile units, heights in metres and unlit colors.
+use super::building_paint::BuildingPaint;
 use super::*;
 use crate::expression::Value;
 use crate::expression::style::{Layout, Paint};
-use crate::render::opaque_rgb;
 use crate::sprite::StyleImage;
 
 /// How a roof rises above its walls.
@@ -92,14 +92,17 @@ pub(in crate::render) struct Building<'a> {
     bucket: &'a FillBucket,
     polygons: &'a [FillPolygon],
     triangles: &'a [u32],
+    outlines: &'a [[u32; 2]],
 }
 
 /// One polygon, its outer ring first. Not clipped to the tile.
 pub(in crate::render) struct Footprint<'a> {
     pub(in crate::render) points: &'a [[f64; 2]],
     pub(in crate::render) ring_lens: &'a [usize],
-    /// Indices into `points`.
+    /// Indices into `points`. Empty if `outline` is enough, until `triangulate`.
     pub(in crate::render) triangles: &'a [u32],
+    /// For `raster::Scan`, if `Buildings::new` was to prefer it.
+    pub(in crate::render) outline: Option<&'a [[u32; 2]]>,
 }
 
 // Clip one triangle in tile x/y and metres above ground, before projection. Only the original ring edges become walls, never the cut edges.
@@ -176,6 +179,13 @@ pub(in crate::render) fn clip_wall(c: [f64; 3], d: [f64; 3], foot: f64) -> Optio
 }
 
 impl Footprint<'_> {
+    /// The triangles of a footprint that came with an outline only.
+    pub(in crate::render) fn triangulate(&self) -> Vec<[u32; 3]> {
+        let (mut earcut, mut holes, mut indices) = (None, Vec::new(), Vec::new());
+        let triangles = FillPolygon::triangulate(self.points, self.ring_lens, &mut earcut, &mut holes, &mut indices);
+        triangles.as_chunks::<3>().0.to_vec()
+    }
+
     /// Keep the complete buffered ring for the roof profile and for real
     /// wall edges. Only triangles owned by this tile may cover the map.
     pub(in crate::render) fn roof_triangles<'a>(
@@ -216,6 +226,12 @@ impl Building<'_> {
             points: &self.bucket.points[p.points.clone()],
             ring_lens: &self.bucket.ring_lens[p.ring_lens.clone()],
             triangles: p.triangles.get().map_or(&[], |range| &self.triangles[range.clone()]),
+            outline: p
+                .outline
+                .get()
+                .filter(|_| p.triangles.get().is_none())
+                .map(|o| o.edges(self.outlines))
+                .filter(|edges| !edges.is_empty()),
         })
     }
 }
@@ -243,16 +259,20 @@ struct Evaluated {
 }
 
 impl Buildings {
-    pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Self {
+    /// `needed` is the part of a tile, in tile units, outside of which a footprint cannot matter.
+    /// `None` keeps the whole tile.
+    /// With `prefer_outlines`, a footprint inside its tile with a level roof of one color has an outline instead
+    /// of triangles where possible.
+    pub(in crate::render) fn new(
+        layer: &Layer,
+        ctx: &Ctx,
+        tiles: &[TileFeatures],
+        needed: impl Fn(&RenderTile) -> Option<[f64; 4]>,
+        prefer_outlines: bool,
+    ) -> Self {
         let paint_set = |key| layer.paint_properties().is_set(key);
         let layout_set = |key| layer.layout_properties().is_set(key);
         let patterned = paint_set(Paint::FillExtrusionPattern);
-        let has_base =
-            paint_set(Paint::FillExtrusionBase) || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionBase);
-        let has_color = paint_set(Paint::FillExtrusionColor)
-            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionColor);
-        let has_roof_color = paint_set(Paint::FillExtrusionRoofColor)
-            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionRoofColor);
         let has_roof_height = paint_set(Paint::FillExtrusionRoofHeight)
             || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionRoofHeight);
         let has_roof_shape = layout_set(Layout::FillExtrusionRoofShape);
@@ -263,39 +283,10 @@ impl Buildings {
         let dummy = dummy_tile();
         let paint_const =
             |key: Paint| layer.paint(key).is_feature_constant() && !ctx.has_paint_transition_key(layer.index, key);
-        let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
-
-        let const_opacity = paint_const(Paint::FillExtrusionOpacity)
-            .then(|| num(&ctx.paint(layer, Paint::FillExtrusionOpacity, None, &dummy)).clamp(0., 1.) as f32);
-        if const_opacity == Some(0.) {
+        let Some(buildings) = BuildingPaint::<[u8; 3]>::new(layer, ctx) else {
             return Self { buckets: Vec::new(), all: Vec::new() };
-        }
-        let const_height = paint_const(Paint::FillExtrusionHeight)
-            .then(|| num(&ctx.paint(layer, Paint::FillExtrusionHeight, None, &dummy)).max(0.));
-        if let Some(h) = const_height
-            && !h.is_finite()
-        {
-            return Self { buckets: Vec::new(), all: Vec::new() };
-        }
-        let const_base = if !has_base {
-            Some(0.0)
-        } else if paint_const(Paint::FillExtrusionBase) {
-            Some(num(&ctx.paint(layer, Paint::FillExtrusionBase, None, &dummy)).max(0.))
-        } else {
-            None
         };
-        let const_wall = (!has_color || paint_const(Paint::FillExtrusionColor))
-            .then(|| rgb(&ctx.paint(layer, Paint::FillExtrusionColor, None, &dummy)).unwrap_or_default());
-        let const_roof = if !has_roof_color {
-            const_wall
-        } else if paint_const(Paint::FillExtrusionRoofColor) {
-            match rgb(&ctx.paint(layer, Paint::FillExtrusionRoofColor, None, &dummy)) {
-                Some(c) => Some(c),
-                None => const_wall,
-            }
-        } else {
-            None
-        };
+        let const_opacity = buildings.opacity.map(|o| o as f32);
         let const_shape = if !has_roof_shape {
             Some(RoofShape::Flat)
         } else if layer.layout(Layout::FillExtrusionRoofShape).is_feature_constant() {
@@ -322,23 +313,32 @@ impl Buildings {
         };
 
         let (mut earcut, mut holes, mut scratch) = (None, Vec::new(), Vec::new());
+        let (mut edges, mut rings) = (Vec::new(), RingCheck::default());
         let mut out = Self { buckets: Vec::with_capacity(tiles.len()), all: Vec::new() };
         for (tile, tf) in tiles.iter().enumerate() {
             let bucket = fill_bucket_for_tile(layer, ctx, tf, rounding);
-            let mut triangles = bucket.triangles.borrow_mut();
+            // A varying opacity picks the compositor, so look at all of them in every view.
+            let needed = const_opacity.and_then(|_| needed(&tf.tile));
+            let unneeded = |p: &FillPolygon| {
+                needed.is_some_and(|[l, t, r, b]| {
+                    let [x0, y0, x1, y1] = p.bounds.map(f64::from);
+                    x1 < l || y1 < t || x0 > r || y0 > b
+                })
+            };
+            let (mut triangles, mut outlines) = (bucket.triangles.borrow_mut(), bucket.outline.borrow_mut());
             for &(index, ref polygons) in &bucket.groups {
+                if bucket.polygons[polygons.clone()].iter().all(unneeded) {
+                    continue;
+                }
                 let feature = &bucket.features[index];
                 let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
                 let layout = |key| ctx.eval(layer.layout(key), Some(feature), &tf.tile, ctx.transform.zoom);
-                let opacity =
-                    const_opacity.unwrap_or_else(|| num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.) as f32);
+                let opacity = const_opacity
+                    .unwrap_or_else(|| building_paint::opacity(&paint(Paint::FillExtrusionOpacity)) as f32);
                 if opacity <= 0. {
                     continue;
                 }
-                let height = const_height.unwrap_or_else(|| num(&paint(Paint::FillExtrusionHeight)).max(0.));
-                if !height.is_finite() {
-                    continue;
-                }
+                let Some(height) = buildings.height(paint) else { continue };
                 let pattern = if patterned {
                     let value = ctx.eval_paint(
                         layer,
@@ -355,16 +355,31 @@ impl Buildings {
                 } else {
                     None
                 };
-                let base = const_base.unwrap_or_else(|| num(&paint(Paint::FillExtrusionBase)).max(0.)).min(height);
-                let wall = const_wall.unwrap_or_else(|| rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default());
-                let roof = const_roof.unwrap_or_else(|| {
-                    has_roof_color.then(|| rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall)
-                });
+                let (base, wall, roof) = buildings.surfaces(height, paint);
                 if feature.ty == GeomType::Polygon {
-                    for p in &bucket.polygons[polygons.clone()] {
+                    for p in bucket.polygons[polygons.clone()].iter().filter(|p| !unneeded(p)) {
                         let points = &bucket.points[p.points.clone()];
-                        let rings = &bucket.ring_lens[p.ring_lens.clone()];
-                        p.ensure_triangles(points, rings, &mut triangles, &mut earcut, &mut holes, &mut scratch);
+                        let ring_lens = &bucket.ring_lens[p.ring_lens.clone()];
+                        if prefer_outlines
+                            && pattern.is_none()
+                            && const_shape == Some(RoofShape::Flat)
+                            && p.bounds.iter().all(|v| (0.0..=EXTENT as f32).contains(v))
+                            && p.boundary_lazy(
+                                points,
+                                ring_lens,
+                                &mut outlines,
+                                &mut triangles,
+                                &mut earcut,
+                                &mut holes,
+                                &mut scratch,
+                                &mut edges,
+                                &mut rings,
+                            )
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        p.ensure_triangles(points, ring_lens, &mut triangles, &mut earcut, &mut holes, &mut scratch);
                     }
                 }
                 out.all.push(Evaluated {
@@ -390,7 +405,7 @@ impl Buildings {
                     }),
                 });
             }
-            drop(triangles);
+            drop((triangles, outlines));
             out.buckets.push(bucket);
         }
         out
@@ -406,7 +421,7 @@ impl Buildings {
     pub(in crate::render) fn visit(&self, mut f: impl FnMut(usize, &Building)) {
         for group in self.all.chunk_by(|a, b| a.tile == b.tile) {
             let bucket = &*self.buckets[group[0].tile];
-            let triangles = bucket.triangles.borrow();
+            let (triangles, outlines) = (bucket.triangles.borrow(), bucket.outline.borrow());
             for b in group {
                 let building = Building {
                     feature: &bucket.features[b.feature],
@@ -422,6 +437,7 @@ impl Buildings {
                     bucket,
                     polygons: &bucket.polygons[b.polygons.clone()],
                     triangles: &triangles,
+                    outlines: &outlines,
                 };
                 f(b.tile, &building);
             }

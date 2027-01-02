@@ -515,6 +515,12 @@ pub extern "C" fn renderer_reuse_projected_views(r: u32, enabled: u32) {
     })
 }
 
+/// See `Renderer::claim_output`. Call it before allocating the PROJJSON of a projected view.
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_claim_output(r: u32, width: u32, height: u32, pixel_ratio: f64) {
+    with_renderer(r, |renderer| renderer.claim_output(width, height, pixel_ratio));
+}
+
 /// Renders a box of a projected CRS instead of a Mercator camera (see
 /// `Renderer::set_projected_view`). Returns 1, or 0 with an error message in the output buffer.
 #[unsafe(no_mangle)]
@@ -1036,6 +1042,16 @@ fn gpu_frame(result: Result<ml2drender::GpuFrame, ml2drender::Error>) -> u32 {
     set_out(list);
     GPU_FRAME.with(|f| *f.borrow_mut() = Some(frame));
     1
+}
+
+/// Features without tiles from JSON. A snapshot `{source, crs, features}` returns
+/// a revision. Pass it as `base` in the next edit `{source, base, upsert, remove}`.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
+    with_inputs([(ptr, len)], |[json]| {
+        with_renderer(r, |renderer| encoded(renderer.gpu_batch_json(json).map(|rev| rev.to_le_bytes().to_vec())))
+    })
 }
 
 /// Prepare a frame for the WebGPU prototype (see `Renderer::gpu_frame`), listed in pieces. On success, take

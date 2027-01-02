@@ -508,6 +508,8 @@ export class WasmBackend implements Backend {
       return;
     }
     const { bbox, bearing, width, height, pixelRatio, margin, tiled } = view;
+    // The PROJJSON must not land in the memory of the last picture, which the next one can use.
+    w.renderer_claim_output?.(handle, width, height, pixelRatio);
     const ok = withBytes(w, projjsonBytes ?? encoder.encode(view.projjson), (ptr, len) =>
       w.renderer_set_projected_view(handle, ptr, len, ...bbox, bearing, width, height, pixelRatio, margin, Number(tiled)));
     check(w, ok);

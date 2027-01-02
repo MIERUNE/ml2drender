@@ -117,11 +117,13 @@ One batch of fills and lines drew on the WebGPU path in a projected CRS, with ed
 - **Keep data, mesh and placement apart.** A camera move then changes only the placement, and a pan uploads no vertices.
 - **Edits are cheap, and already were in Web Mercator.** Moving one of 100,000 polygons sent 740 bytes against 680 through tiles. In a projected view the tiled path sent 88 MB.
 
-Before merging such a path, work through these in order.
+The [second prototype](../measurements/untiled-batches.md#replay-the-projected-batch-experiment) shares the fill and line preparation code and splits meshes into ordered chunks. It extends the private frame with a camera-relative anchor. A hit grid follows edits and the renderer rejects a stale base revision. The browser test compares edits against a fresh snapshot with tiled layers above and below.
 
-1. Share the detection of changes and the evaluation of paint with tiles instead of keeping two copies.
-2. Give a wide collection several origins. At 30 km from a single one the error reaches 0.125 px at a close zoom.
-3. Avoid sending the whole mesh again after many features have moved.
+Open questions for wider use follow.
+
+1. Measure the remaining cost of visiting every chunk for sparse edits.
+2. Measure precision for wide collections with camera-relative integer coordinates.
+3. Measure scattered edits that force many chunks to grow or move the origin.
 4. Measure a drag in a browser from input to presentation. The results so far cover only the preparation of a frame.
 5. Draw points, then labels, whose layout and placement depend most on tiles.
 

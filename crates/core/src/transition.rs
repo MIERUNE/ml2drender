@@ -259,17 +259,34 @@ fn interpolate_value(from: Value, to: Value, t: f64) -> Value {
     }
 }
 
-/// Root properties of the globe atmosphere that transition.
+/// Root properties of the sky that transition.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum AtmosphereKey {
     /// `sky.atmosphere-blend`
     Blend,
     /// `light.position`, in spherical coordinates as in GL JS
     Sun,
+    /// The other properties of `sky`
+    SkyColor,
+    HorizonColor,
+    FogColor,
+    FogGroundBlend,
+    HorizonFogBlend,
+    SkyHorizonBlend,
 }
 
 impl AtmosphereKey {
-    pub(crate) const ALL: [Self; 2] = [Self::Blend, Self::Sun];
+    pub(crate) const COUNT: usize = Self::ALL.len();
+    pub(crate) const ALL: [Self; 8] = [
+        Self::Blend,
+        Self::Sun,
+        Self::SkyColor,
+        Self::HorizonColor,
+        Self::FogColor,
+        Self::FogGroundBlend,
+        Self::HorizonFogBlend,
+        Self::SkyHorizonBlend,
+    ];
 }
 
 /// Whether `key` changes the color of a fill, line or circle, but never where it paints or
@@ -293,7 +310,7 @@ pub(crate) fn recolors(key: Paint) -> bool {
 pub(crate) struct PaintTransitions {
     active: HashMap<(usize, Paint), ActiveTransition>,
     layers: HashSet<usize>,
-    atmosphere: [Option<ActiveTransition>; 2],
+    atmosphere: [Option<ActiveTransition>; AtmosphereKey::COUNT],
     // The atmosphere of a replaced style without a successor, until it has faded out.
     departing: Option<Rc<Atmosphere>>,
     now_ms: f64,
@@ -387,12 +404,12 @@ impl PaintTransitions {
             return;
         }
         for key in AtmosphereKey::ALL {
-            // GL JS replaces a missing sky by one with a blend of zero. The sun of a missing
-            // atmosphere is not visible, so it takes its new position at once.
+            // GL JS replaces a missing sky by one with a blend of zero. The sun and the colors of a missing
+            // sky are not visible, so they take their new values at once.
             let value = |sky: Option<&Rc<Atmosphere>>| match (sky, key) {
                 (Some(sky), _) => Some(sky.property(key)),
                 (None, AtmosphereKey::Blend) => Some(Value::Number(0.0).into()),
-                (None, AtmosphereKey::Sun) => None,
+                (None, _) => None,
             };
             let (Some(from), Some(to)) = (value(old), value(new)) else { continue };
             if unchanged(&from, &to) {

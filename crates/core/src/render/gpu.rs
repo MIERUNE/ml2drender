@@ -616,6 +616,7 @@ pub(crate) struct TileShapes {
     /// Tile units to output pixels: turn `p` by the angle with this cosine and sine, then `p * xy + zw`.
     pub(crate) turn: [f64; 2],
     pub(crate) to_screen: [f64; 4],
+    pub(crate) anchor: Option<[i32; 2]>,
     /// Whether the vertices are output pixels of a projected camera.
     pub(crate) projected: bool,
     pub(crate) revision: Revision,
@@ -996,20 +997,44 @@ fn moved_hits(held: &HeldShades, new: &Shades, reach: &[usize]) -> Option<Vec<us
     }
 }
 
-/// What the consumer holds of some shapes, and how they changed since. Nothing here depends on how the
-/// features were cut into tiles.
+/// What expressions read, for the channels that follow the zoom and for those that stay at the integer zoom.
+struct Environments<'a> {
+    exact: Environment<'a>,
+    floor: Environment<'a>,
+}
+
+impl<'a> Environments<'a> {
+    fn new(ctx: &Ctx<'a>, lookup: &'a (dyn Fn(&str) -> bool + Sync)) -> Self {
+        let at = |zoom| ctx.eval_environment(zoom).with_image_lookup(lookup);
+        Self { exact: at(ctx.transform.zoom), floor: at(ctx.transform.zoom.floor()) }
+    }
+
+    fn of(&self, channel: Channel) -> &Environment<'a> {
+        if matches!(channel, Channel::DashWidth | Channel::Dash) { &self.floor } else { &self.exact }
+    }
+}
+
+fn painters<'a, 's>(
+    layer: &'a Layer,
+    ctx: &'a Ctx<'a>,
+    envs: &Environments<'a>,
+    shared: &'a Shared<'s>,
+) -> Vec<Painter<'a, 's>> {
+    (channels(layer, Some(ctx)).iter().zip(&layer.gpu_plans))
+        .map(|(&keys, slot)| Painter::new(layer, ctx, envs.of(keys.0), slot, shared, keys))
+        .collect()
+}
+
+/// What the consumer holds of some shapes, and what happened to them since.
 struct Known<'h> {
-    /// Only if its slots mean the same place in the drawing order.
+    /// `None` if it cannot be compared with the shapes.
     held: Option<&'h HeldTile>,
     /// The slots whose features changed. `None` if any may have.
     changed: Option<Vec<usize>>,
 }
 
-/// The inputs and the values of each channel, and whether it is a color.
-type Painted = Vec<(PaintInputs, Shades, bool)>;
-
 impl<'h> Known<'h> {
-    fn new<S: Shapes>(shapes: &S, held: Option<&'h HeldTile>, grid: Grid, channels: &[Keys]) -> Self {
+    fn new<S: Shapes>(shapes: &S, held: Option<&'h HeldTile>, grid: Grid, painters: &[Painter]) -> Self {
         let changed = match held.map(|h| shapes.log().since(h.revision)) {
             Some(Changes::Unchanged) => Some(Vec::new()),
             Some(Changes::Updated(slots)) => Some(slots),
@@ -1020,13 +1045,12 @@ impl<'h> Known<'h> {
             h.kind == S::KIND
                 && h.grid == grid
                 && h.layout.slots == shapes.slots()
-                && h.channels.len() == channels.len()
-                && h.channels.iter().zip(channels).all(|(hc, (ch, _))| hc.color == ch.is_color())
+                && h.channels.len() == painters.len()
+                && h.channels.iter().zip(painters).all(|(held, new)| held.color == new.channel.is_color())
         });
         Self { held, changed }
     }
 
-    /// The slots that differ, or everything if that is less work.
     fn geometry<S: Shapes>(&self, shapes: &S, scratch: &mut S::Scratch, editable: bool) -> Geometry {
         let count = shapes.slots();
         let slots = self.held.and_then(|held| match self.changed.as_deref() {
@@ -1041,22 +1065,24 @@ impl<'h> Known<'h> {
         slots.unwrap_or_else(|| rebuilt(shapes, scratch, self.held, editable))
     }
 
-    /// The values of each channel, and the slots whose hits changed. Those are `None` if any may have.
+    /// The values of all channels, and the slots whose hits changed. `None` if any may have.
+    #[allow(clippy::type_complexity)]
     fn paint<'a>(
-        self,
-        shapes: &impl Shapes,
+        &self,
         painters: &mut [Painter<'a, '_>],
+        shapes: &impl Shapes,
         tile: &RenderTile,
-        env_of: impl Fn(Channel) -> &'a Environment<'a>,
-    ) -> Result<(Painted, Option<Vec<usize>>), Error> {
+        envs: &'a Environments<'a>,
+    ) -> Result<(Vec<(PaintInputs, Shades, bool)>, Option<Vec<usize>>), Error> {
         let known = self.held.zip(self.changed.as_deref());
-        let mut hits = self.changed.clone();
         let mut shades = Vec::with_capacity(painters.len());
+        let mut hits = self.changed.clone();
         for (i, painter) in painters.iter_mut().enumerate() {
-            let (ctx, shared, channel) = (painter.ctx, painter.shared, painter.channel);
-            let inputs = painter.plan.map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, ctx, channel, shared));
+            let channel = painter.channel;
+            let inputs = (painter.plan)
+                .map_or(PaintInputs::Unknown, |plan| PaintInputs::new(plan, painter.ctx, channel, painter.shared));
             let known = known.map(|(held, changed)| (&held.channels[i], changed));
-            let new = painter.paint(shapes, tile, &inputs, env_of(channel), known)?;
+            let new = painter.paint(shapes, tile, &inputs, envs.of(channel), known)?;
             let reach = channel.reach();
             if !reach.is_empty() {
                 let moved = known.and_then(|(held, _)| moved_hits(held, &new, reach));
@@ -1082,15 +1108,8 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
     let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} in {}", layer.id())));
     let names = ctx.images.names();
     let lookup = |name: &str| names.contains(name);
-    let env = ctx.eval_environment(ctx.transform.zoom).with_image_lookup(&lookup);
-    let floor_env = ctx.eval_environment(ctx.transform.zoom.floor()).with_image_lookup(&lookup);
-    let env_of = |channel| if matches!(channel, Channel::DashWidth | Channel::Dash) { &floor_env } else { &env };
-    let channels = channels(layer, Some(ctx));
-    let mut painters: Vec<_> = channels
-        .iter()
-        .zip(&layer.gpu_plans)
-        .map(|(&keys, slot)| Painter::new(layer, ctx, env_of(keys.0), slot, shared, keys))
-        .collect();
+    let envs = Environments::new(ctx, &lookup);
+    let mut painters = painters(layer, ctx, &envs, shared);
     let mut scratch = S::Scratch::default();
     let mut out = Vec::new();
     let bends = S::bends(layer) && ctx.transform.warp().is_some_and(|warp| warp.shows_plain_tiles());
@@ -1119,7 +1138,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         let held = held(tf.tile).filter(|h| !projected && !h.projected && h.layout.editable() == editable);
         let source = shapes;
         let shapes = &*source;
-        let known = Known::new(shapes, held, grid, channels);
+        let known = Known::new(shapes, held, grid, &painters);
         let stride = if projected && S::KIND == "fill" && layer.paint_properties().is_set(Paint::FillPattern) {
             5
         } else {
@@ -1145,7 +1164,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         } else {
             known.geometry(shapes, &mut scratch, editable)
         };
-        let (shades, hits) = known.paint(shapes, &mut painters, &tf.tile, env_of)?;
+        let (shades, hits) = known.paint(&mut painters, shapes, &tf.tile, &envs)?;
         let (turn, to_screen) =
             if projected || bend.is_some() { ([1., 0.], [1., 1., 0., 0.]) } else { placement(ctx, &tf.tile, shift) };
         out.push(TileShapes {
@@ -1162,6 +1181,7 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
             owned,
             turn,
             to_screen,
+            anchor: None,
             projected,
             revision: shapes.log().now(),
             geometry,
@@ -1177,6 +1197,54 @@ pub(crate) fn tile_shapes<'h, S: Shapes>(
         return unsupported("too many patterns");
     }
     Ok(out)
+}
+
+/// Like `tile_shapes`, for chunks of features that no tile cuts. A camera that moves changes only `place`, also in
+/// a projected CRS.
+pub(crate) fn batch_shapes<'h, S: Shapes>(
+    layer: &Layer,
+    ctx: &Ctx,
+    chunks: impl Iterator<Item = S>,
+    (place, clip): (&crate::gpu::batch::Placement, [usize; 4]),
+    shared: &Shared,
+    held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
+) -> Result<Vec<TileShapes>, Error> {
+    let names = ctx.images.names();
+    let lookup = |name: &str| names.contains(name);
+    let envs = Environments::new(ctx, &lookup);
+    let mut painters = painters(layer, ctx, &envs, shared);
+    let grid = Grid { cells: 1, ..Grid::default() };
+    let mut scratch = S::Scratch::default();
+    let [sx, sy, x, y] = place.to_screen;
+    let prepare = |(i, shapes): (usize, S)| {
+        let tile = crate::gpu::batch::chunk_tile(i);
+        let known = Known::new(&shapes, held(tile).filter(|h| h.layout.editable()), grid, &painters);
+        let geometry = known.geometry(&shapes, &mut scratch, true);
+        let (channels, _) = known.paint(&mut painters, &shapes, &dummy_tile(), &envs)?;
+        Ok(TileShapes {
+            kind: S::KIND,
+            grid,
+            globe: None,
+            stride: S::STRIDE,
+            indexed: S::INDEXED,
+            tile,
+            clip,
+            owned: false,
+            turn: place.turn,
+            to_screen: [sx * place.unit, sy * place.unit, x, y],
+            anchor: Some(place.anchor),
+            projected: false,
+            revision: shapes.log().now(),
+            geometry,
+            channels,
+            outline: Outline::None,
+            repeat: None,
+            intensity: None,
+            on_ground: None,
+            features: None,
+        })
+    };
+    chunks.enumerate().map(prepare).collect()
 }
 
 /// How a tile that is moved by `tr` maps to the output: `TileShapes::turn` and `TileShapes::to_screen`.

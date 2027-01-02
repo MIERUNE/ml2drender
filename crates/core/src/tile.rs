@@ -284,8 +284,16 @@ impl Transform {
 
     /// Leave out the tiles at `z` outside a convex shape in the world, whose corners go around it clockwise.
     pub(crate) fn retain_shown(&self, z: i32, corners: &[[f64; 2]], tiles: &mut Vec<(i32, i32, i32)>) {
+        let shows = Self::shows_tiles(corners);
         let count = 2f64.powi(z);
         let side = self.world_size / count;
+        tiles.retain(|&(x, y, wrap)| {
+            shows([(f64::from(wrap) * count + f64::from(x)) * side, f64::from(y) * side], side)
+        });
+    }
+
+    /// Tells whether a square reaches into such a shape, from its top left corner and its side.
+    pub(crate) fn shows_tiles(corners: &[[f64; 2]]) -> impl Fn([f64; 2], f64) -> bool {
         let edges: Vec<_> = (0..corners.len())
             .map(|i| {
                 let ([x, y], [u, v]) = (corners[i], corners[(i + 1) % corners.len()]);
@@ -297,14 +305,13 @@ impl Transform {
                 (n, corners.iter().copied().max_by(|a, b| far(a).total_cmp(&far(b))).expect("corners"))
             }))
             .collect();
-        tiles.retain(|&(x, y, wrap)| {
-            let corner = [(f64::from(wrap) * count + f64::from(x)) * side, f64::from(y) * side];
+        move |corner, side| {
             // Rasters are moved by up to a pixel.
             edges.iter().all(|([a, b], [u, v])| {
                 let near = |i: usize, n: f64| if n > 0. { corner[i] } else { corner[i] + side };
                 (near(0, *a) - u) * a + (near(1, *b) - v) * b < 1.
             })
-        });
+        }
     }
 
     /// Extend coverage without constraining the camera again or shifting its pixel grid.

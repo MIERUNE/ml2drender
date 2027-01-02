@@ -2,6 +2,7 @@ use super::*;
 use crate::View;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod batches;
 mod outlines;
 mod projected;
 

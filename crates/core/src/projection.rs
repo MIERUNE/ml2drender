@@ -95,7 +95,7 @@ impl Projection {
     /// The least third value of `flat_inverse` where the map shows.
     pub(crate) fn flat_end(&self) -> f64 {
         match &self.0 {
-            Method::Globe(Globe { tilt: Some(tilt), dist, .. }) => dist * map_end([tilt.sin, tilt.cos]),
+            Method::Globe(g) => g.tilt.map_or(0., |tilt| g.dist * g.map_end(&tilt)),
             _ => 0.0,
         }
     }
@@ -754,21 +754,43 @@ struct Globe {
     tilt: Option<Tilt>,
 }
 
-/// How steeply a camera of this pitch (as its sine and cosine) looks down where the flat map ends, which is somewhat
-/// below the horizon (`getMercatorHorizon`). It is the sine of the angle, over the cosine of that from the middle.
-pub(crate) fn map_end([sin, cos]: [f64; 2]) -> f64 {
+/// The radius that GL JS measures altitudes with, in meters.
+pub(crate) const EARTH_RADIUS_M: f64 = 6_371_008.8;
+
+/// The altitude in meters of a camera at a distance of `focal` from the ground in the middle of the view, for a world
+/// of a given size. Both lengths are in the same unit, and `y` is the Mercator position of the middle.
+pub(crate) fn altitude(cos: f64, focal: f64, world_size: f64, y: f64) -> f64 {
+    let meters = EARTH_RADIUS_M * 2. * PI * crate::tile::mercator_lat(y).to_radians().cos() / world_size;
+    cos * focal * meters
+}
+
+/// How steeply a camera of this pitch (as its sine and cosine) looks down at the horizon that GL JS assumes, which is
+/// somewhat below the real one (`getMercatorHorizon`). It is the sine of the angle, over the cosine of that from the
+/// middle of the view.
+pub(crate) fn horizon_steepness([sin, cos]: [f64; 2]) -> f64 {
     const LAST_ANGLE: f64 = 89.25 * PI / 180.0;
     (0.15 * cos).max(cos - sin * (LAST_ANGLE - sin.atan2(cos)).tan())
 }
 
+/// The distance of the farthest ground along the axis of a camera, in units of that of the middle of the view
+/// (`calculateNearFarZ`). `top` is the angle from there to the top of the view.
+pub(crate) fn far(pitch: [f64; 2], altitude: f64, top: f64) -> f64 {
+    let ([sin, cos], angle) = (pitch, pitch[0].atan2(pitch[1]));
+    // GL JS shows at least what would lie 100 meters below the camera.
+    let ground = (100. / altitude).max(1.);
+    let reach = |up: f64| up.sin() * ground / (PI / 2. - angle - up).clamp(0.01, PI - 0.01).sin();
+    let horizon = ((cos - horizon_steepness(pitch)) / sin.max(1e-12)).atan().max(0.75f64.to_radians());
+    (sin * reach(top).min(reach(horizon)) + ground) * 1.01
+}
+
+/// The steepness, as of `horizon_steepness`, where the flat map ends for a camera at an altitude in meters.
+pub(crate) fn map_end(pitch: [f64; 2], altitude: f64) -> f64 {
+    pitch[1] / far(pitch, altitude, PI / 2.)
+}
+
 /// The corners of the part of a view, whose own corners are given in order, that shows the flat map. `steepness` is that
 /// of `map_end` at a point, and has to be linear.
-pub(crate) fn below_horizon(
-    corners: [[f64; 2]; 4],
-    pitch: [f64; 2],
-    steepness: impl Fn([f64; 2]) -> f64,
-) -> Vec<[f64; 2]> {
-    let end = map_end(pitch);
+pub(crate) fn below_horizon(corners: [[f64; 2]; 4], end: f64, steepness: impl Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
     let mut shown = Vec::with_capacity(5);
     for (i, &p) in corners.iter().enumerate() {
         let q = corners[(i + 1) % 4];
@@ -782,6 +804,29 @@ pub(crate) fn below_horizon(
         }
     }
     shown
+}
+
+/// Extend a convex shape, whose corners go around it clockwise with y down, to the place below the camera. What stands
+/// in between can show above the ground in view.
+pub(crate) fn with_foot(corners: &[[f64; 2]], foot: [f64; 2]) -> Vec<[f64; 2]> {
+    let n = corners.len();
+    // The foot goes between the ends of the edges that it is beyond, in place of the corner between two.
+    let edge = |i: usize| {
+        let (a, b) = (corners[i], corners[(i + 1) % n]);
+        (b[0] - a[0]) * (foot[1] - a[1]) - (b[1] - a[1]) * (foot[0] - a[0]) < 0.
+    };
+    let beyond: Vec<bool> = (0..n).map(edge).collect();
+    let mut out = Vec::with_capacity(n + 1);
+    for i in 0..n {
+        let before = beyond[(i + n - 1) % n];
+        if !(before && beyond[i]) {
+            out.push(corners[i]);
+        }
+        if beyond[i] && !before {
+            out.push(foot);
+        }
+    }
+    out
 }
 
 /// The camera turned around the center of the view, away from straight down.
@@ -831,11 +876,14 @@ impl Globe {
         self
     }
 
-    /// How far a point must be in front of the camera. Nothing closer shows: for a pitch of up to 60 degrees, the ground
-    /// in view is at least 0.6 times as far away as the center, or with a roll still farther than this unless the view
-    /// is 15 times as wide as it is high.
+    fn map_end(&self, tilt: &Tilt) -> f64 {
+        map_end([tilt.sin, tilt.cos], tilt.cos * self.dist * EARTH_RADIUS_M / self.radius)
+    }
+
+    /// How far a point must be in front of the camera. No ground in view is closer, whatever the pitch and the roll,
+    /// unless the view is 14 times as wide as it is high.
     fn least_w(&self) -> f64 {
-        if self.tilt.is_some() { 0.1 * self.dist } else { 1e-12 }
+        self.tilt.map_or(1e-12, |tilt| (0.2 * tilt.cos).min(0.1) * self.dist)
     }
 
     /// `(xy, w, z)` in front of the division by w, from a point relative to the center of the view.
@@ -1166,7 +1214,7 @@ impl Globe {
             if let Some(tilt) = &self.tilt {
                 // Where the ray meets the flat map.
                 let [dx, dy, dz] = tilt.ray(xy, self.dist);
-                if -dz <= self.dist * map_end([tilt.sin, tilt.cos]) {
+                if -dz <= self.dist * self.map_end(tilt) {
                     return [f64::NAN; 2];
                 }
                 let (t, back) = (self.dist * tilt.cos / -dz, self.dist * tilt.sin);

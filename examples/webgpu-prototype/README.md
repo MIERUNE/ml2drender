@@ -29,6 +29,25 @@ Each backend has a separate Wasm instance. After an initial frame and five warmu
 
 `loadCore(url, memoryLimit)` lets Wasm memory grow up to 512 MiB by default. Pass a limit in bytes to override it. GPU buffers and JavaScript allocations have separate budgets.
 
+## Untiled features in a projected view
+
+The prototype can draw fill and line layers directly from projected coordinates. Start with an empty GeoJSON source, set the projected view with the same PROJJSON, and pass an array or synchronous iterable of features with unique string or safe integer IDs. Coordinates are east and north in the units of the CRS. Each successful call returns the revision for the next edit.
+
+```ts
+let base = core.batch({ source: 'parcels', crs: JSON.stringify(crs), features });
+executor.presentFrom(core);
+base = core.batch({ source: 'parcels', base, upsert: [changedParcel], remove: [7] });
+executor.presentFrom(core);
+```
+
+For large snapshots, supply a generator to avoid holding all the input objects in JavaScript. The bridge sends 256 features per page and commits once. If the iterator throws or a page is invalid, the previous revision stays active. While replacing a live batch the renderer holds both sets of rows until commit.
+
+`presentFrom(core)` drains queued writes, uploads from Wasm synchronously and presents the frame. The payload is valid only during the upload callback. For deferred presentation, `executor.prepare(core.gpuFrame())` keeps an independent copy until `executor.present()`.
+
+A replacement retains the drawing order of an existing ID. An insertion goes at the end. IDs share feature-state keys, so 7 and "7" refer to one feature. A stale revision or duplicate ID rejects the whole edit. Resend the current snapshot to recover. This path feeds WebGPU frames only. CPU rendering still reads the ordinary source, so the prototype does not switch to batches automatically in a browser map.
+
+Run `pnpm --filter demo-webgpu-prototype test:batch` after building the WebGPU Wasm. The [measurements](../../docs/measurements/untiled-batches.md) compare the payloads of a batch and ordinary projected tiles.
+
 ## Buildings and terrain
 
 With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Compare roof profiles at a fixed camera angle, change the ridge direction and rise, or adjust shadows and ambient occlusion (AO). The orange tower keeps a flat roof so you can compare rounded corners with the surrounding pitched roofs. Change bearing while tilted and point at a building, blue transit stop, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and four synthetic elevation tiles.

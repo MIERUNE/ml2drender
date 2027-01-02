@@ -2,6 +2,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { sameInputs } from '../../../packages/ml2drender/src/webgpu/frame-inputs.ts';
 import { PassState } from '../../../packages/ml2drender/src/webgpu/pass-state.ts';
+import { parseParts } from '../../../packages/ml2drender/src/webgpu/frame.ts';
+
+test('borrowed GPU writes use their part of Wasm memory even in reverse upload order', () => {
+  const memory = new ArrayBuffer(128);
+  const words = new DataView(memory);
+  // Header, then three separate pieces in a different order in memory.
+  [64, 8, 120, 8, 80, 4, 96, 12].forEach((n, i) => words.setUint32(4 + 4 * i, n, true));
+  words.setUint32(64, 4, true);
+  new Uint8Array(memory, 68, 4).set(new TextEncoder().encode('{}  '));
+  const [header, payload] = parseParts(new Uint8Array(memory, 4, 32));
+  assert.deepEqual(header, {});
+  assert.equal(payload.byteLength, 24);
+  for (const [start, end, offset] of [[16, 24, 100], [8, 12, 80], [0, 8, 120]] as const) {
+    const bytes = payload.subarray(start, end);
+    assert.equal(bytes.buffer, memory);
+    assert.equal(bytes.byteOffset, offset);
+    assert.equal(bytes.length, end - start);
+  }
+  assert.throws(() => payload.subarray(4, 12), /crosses/);
+  assert.throws(() => payload.subarray(22, 26), RangeError);
+  assert.throws(() => parseParts(new Uint8Array(memory, 4, 31)), /Invalid/);
+});
 
 test('cache inputs compare nested frame values and preserve draw order', () => {
   const frame = [

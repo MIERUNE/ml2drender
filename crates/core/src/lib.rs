@@ -419,6 +419,14 @@ struct OutputSpace {
     // needs() and consumed by one draw.
     space: Option<std::cell::OnceCell<FrameSpace>>,
     last_frame_used_depth: bool,
+    /// The pixels of the last picture, if it was handed over and its memory is free again.
+    handed_over: usize,
+}
+
+/// The pixels of a picture `size` CSS pixels large.
+fn output_len([width, height]: [u32; 2], pixel_ratio: f64) -> usize {
+    let pixels = |css: u32| (css as f64 * pixel_ratio).round() as usize;
+    pixels(width).saturating_mul(pixels(height))
 }
 
 impl OutputSpace {
@@ -446,6 +454,14 @@ impl OutputSpace {
         self.last_frame_used_depth = used;
     }
 
+    fn claim(&mut self, len: usize) {
+        if self.space.as_ref().and_then(std::cell::OnceCell::get).is_some_and(|v| v.pixels.capacity() != len) {
+            self.disarm();
+        }
+        self.arm();
+        self.reserve(len);
+    }
+
     fn reserve(&self, len: usize) {
         const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
         let Some(space) = &self.space else { return };
@@ -454,7 +470,11 @@ impl OutputSpace {
             // Allocate largest first. A smaller depth allocation can split
             // the one free block large enough for the color buffer.
             let Some(reservation) = OutputReservation::acquire() else { return buffers };
-            if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
+            // The heap already has room for another picture like the last one.
+            if len == 0
+                || (len > MAX_BYTES / 4 && len != self.handed_over)
+                || buffers.pixels.try_reserve_exact(len).is_err()
+            {
                 return buffers;
             }
             buffers.reservation = Some(reservation);
@@ -593,6 +613,9 @@ impl FrameOutput {
         }
     }
 }
+
+/// How far the camera of the CPU renderer tilts, in degrees. Closer to 90 the ground is too thin to show a map.
+pub const MAX_PITCH: f64 = 85.;
 
 pub struct Renderer {
     queries_enabled: bool,
@@ -925,6 +948,8 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_state.retain_sources(|id| retained_sources.contains(id));
+        #[cfg(feature = "gpu-prototype")]
+        self.retain_gpu_batches(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
                 Some(src) => {
@@ -1027,7 +1052,7 @@ impl Renderer {
 
     fn replace_projection(&mut self, next: Option<ActiveProjection>) {
         let transition = self.projection.replace(next);
-        if transition.touched_projection {
+        if transition.touched_projection && self.output_len() != self.output_space.handed_over {
             self.output_space.disarm();
         }
         if let Some((crs_key, keep_shared)) = transition.drop_globe {
@@ -1047,10 +1072,10 @@ impl Renderer {
         }
     }
 
-    /// Tilt the camera by 0 to 60 degrees towards what is at the top of the view. Call this before `needs`, since a
+    /// Tilt the camera by 0 to 85 degrees towards what is at the top of the view. Call this before `needs`, since a
     /// tilted view shows more. Map tiles and projected views do not tilt. Return whether `pitch` is in that range.
     pub fn set_pitch(&mut self, pitch: f64) -> bool {
-        let valid = (0.0..=60.).contains(&pitch);
+        let valid = (0.0..=MAX_PITCH).contains(&pitch);
         if valid && pitch != self.pitch {
             self.pitch = pitch;
             self.refresh_style_projection();
@@ -1279,6 +1304,10 @@ impl Renderer {
                 self.output_space.disarm();
             }
         }
+        // The lazy reservation is enough for a tile, which needs no warp.
+        if !(tiled && view.tiled) || self.projection.is_active() {
+            self.claim_output(view.width, view.height, view.pixel_ratio);
+        }
         let same_pan_params = prev_view.is_some_and(|pv| {
             self.keep_buckets
                 && !self.projection.is_active()
@@ -1489,6 +1518,7 @@ impl Renderer {
             return Ok(());
         }
         let tiled = self.tiled();
+        self.claim_output(view.width, view.height, view.pixel_ratio);
         let cached = self.projection.take_suspended(view, pitch);
         let (next, mercator) = if let Some((v, warp, camera)) = cached {
             (ActiveProjection::Projected(v, warp), Some(camera))
@@ -2258,6 +2288,9 @@ impl Renderer {
                 if apply_boundary_aa {
                     wp.apply_boundary_aa(o);
                 }
+                if let Some((sky, view)) = self.sky(t.zoom) {
+                    sky.draw(o, &view, wp);
+                }
                 self.draw_atmosphere(o, wp, t.zoom);
             }
             _ => render::heatmap::reapply(target, &full.heatmaps),
@@ -2479,6 +2512,22 @@ impl Renderer {
                 })
             });
         let mut boundary_aa_done = false;
+        // Kept pixels of the layers before `start` already have the fog.
+        let mut fog = draw_warp.and_then(|_| self.fog(&visible, t.zoom)).filter(|(before, ..)| *before > start);
+        let mut draw_fog = |i: usize,
+                            target: &mut render::raster::Target,
+                            out: &mut Option<render::raster::Target>,
+                            full: &mut layer_draw::FullDraw| {
+            if let Some((_, sky, view, opacity)) = fog.take_if(|(before, ..)| *before == i)
+                && let (Some(wp), Some(o)) = (draw_warp, out)
+            {
+                if full.warped_pending {
+                    wp.composite(target, t, o);
+                    full.warped_pending = false;
+                }
+                sky.draw_fog(o, &view, wp, opacity);
+            }
+        };
         // Only layers drawn in the opaque pass need distinct depths. A cleared
         // background, if present, is removed from this count at index zero.
         let mut opaque_above = opaque_drawn.iter().filter(|&&drawn| drawn).count();
@@ -2528,6 +2577,7 @@ impl Renderer {
                 wp.apply_boundary_aa(o);
                 boundary_aa_done = true;
             }
+            draw_fog(i, &mut target, &mut out, &mut full);
             if let Some(base) = &mut pan
                 && i == base.stop
                 && base.pixels.is_empty()
@@ -2606,6 +2656,7 @@ impl Renderer {
         }
         target.occ = Vec::new();
         target.cull = false;
+        draw_fog(self.style.layers.len(), &mut target, &mut out, &mut full);
         self.finish_frame_surfaces(
             &mut target,
             &mut out,
@@ -2650,6 +2701,10 @@ impl Renderer {
         self.keep_hit_inputs(hit_inputs);
         self.kept.save_backgrounds(pan, fade_background);
         self.output_space.record_depth(used_depth);
+        self.output_space.handed_over = match &rgba {
+            FrameOutput::Owned(bytes) => bytes.len() / 4,
+            FrameOutput::Retained(..) => 0,
+        };
         self.store_feature_index(index);
         #[cfg(feature = "scene-capture")]
         {
