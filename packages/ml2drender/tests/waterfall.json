@@ -1,0 +1,74 @@
+{
+  "renderTile, ttlMs: 0, 1 at a time": {
+    "stages": 12,
+    "ms": 1276,
+    "requests": 40,
+    "repeated": 15
+  },
+  "renderTile, ttlMs: 0, 4 at a time": {
+    "stages": 3,
+    "ms": 328,
+    "requests": 25,
+    "repeated": 0
+  },
+  "renderTile, kept, 1 at a time": {
+    "stages": 9,
+    "ms": 1040,
+    "requests": 25,
+    "repeated": 0
+  },
+  "renderTile, kept, 4 at a time": {
+    "stages": 3,
+    "ms": 328,
+    "requests": 25,
+    "repeated": 0
+  },
+  "renderView, ttlMs: 0, 1 at a time": {
+    "stages": 12,
+    "ms": 2240,
+    "requests": 100,
+    "repeated": 75
+  },
+  "renderView, ttlMs: 0, 4 at a time": {
+    "stages": 3,
+    "ms": 560,
+    "requests": 25,
+    "repeated": 0
+  },
+  "renderView, kept, 1 at a time": {
+    "stages": 3,
+    "ms": 560,
+    "requests": 25,
+    "repeated": 0
+  },
+  "renderView, kept, 4 at a time": {
+    "stages": 3,
+    "ms": 560,
+    "requests": 25,
+    "repeated": 0
+  },
+  "projected, ttlMs: 0, 1 at a time": {
+    "stages": 12,
+    "ms": 2040,
+    "requests": 100,
+    "repeated": 50
+  },
+  "projected, ttlMs: 0, 4 at a time": {
+    "stages": 3,
+    "ms": 560,
+    "requests": 50,
+    "repeated": 0
+  },
+  "projected, kept, 1 at a time": {
+    "stages": 9,
+    "ms": 1310,
+    "requests": 50,
+    "repeated": 0
+  },
+  "projected, kept, 4 at a time": {
+    "stages": 3,
+    "ms": 560,
+    "requests": 50,
+    "repeated": 0
+  }
+}
