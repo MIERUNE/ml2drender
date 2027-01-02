@@ -95,7 +95,7 @@ WebGPU frames name `sky` in `skipped` when it would show. Views with terrain do 
 
 Fast paths that assume an affine view, such as moving kept pixels when panning, must switch off when the view is tilted.
 
-**Size of the standard build.** Users who never tilt a map download this code too. Since 2027-01-01 the standard build may take such features as long as the Wasm module stays reasonably small and flat maps keep their output and speed. Consider a Cargo feature, a separate module or a plugin when one feature adds more than 10% to the gzipped module, or when the total passes 2.5 MB. By that rule the tilted camera stays in the standard build.
+**Size of the standard build.** Users who never tilt a map download this code too. Since 2027-01-01 the standard build may take such features as long as the Wasm module stays reasonably small and flat maps keep their output. [AGENTS.md](../../AGENTS.md) sets how much slower flat maps may become, and for what. Consider a Cargo feature, a separate module or a plugin when one feature adds more than 10% to the gzipped module, or when the total passes 2.5 MB. By that rule the tilted camera stays in the standard build.
 
 At `4ddb5c60`, built with the options of `pnpm build:wasm` and compressed with `gzip -9`:
 
