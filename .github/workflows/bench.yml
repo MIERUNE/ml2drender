@@ -47,27 +47,13 @@ jobs:
       - run: pnpm install --frozen-lockfile --filter ./packages/ml2drender --filter ./examples/browser
       - run: pnpm build:wasm
       - run: node --test scripts/bench-report.test.ts scripts/render-fixtures.test.ts
+      # Bases from before buildings joined the default build need the feature.
       # By path, because crates can have other names in the base.
       - name: Build the PR base
         working-directory: ../base
         run: |
           rustup target add wasm32-unknown-unknown
-          cargo rustc --manifest-path crates/wasm/Cargo.toml --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base" -- -C link-arg=--compress-relocations
-      # The default build draws no buildings: their cases use a second module of each side.
-      - name: Build both sides with buildings
-        shell: bash
-        run: |
-          build() {
-            (cd "$1" && cargo rustc --manifest-path crates/wasm/Cargo.toml --features cpu-extrusion --target wasm32-unknown-unknown --profile wasm --target-dir "$2" -- -C link-arg=--compress-relocations)
-          }
-          # Keep the default modules, which these builds would overwrite.
-          for target in target target/base; do
-            cp "$target/wasm32-unknown-unknown/wasm/ml2drender_wasm.wasm" "$target/default.wasm"
-          done
-          build . "$PWD/target" & pr=$!
-          build ../base "$PWD/target/base" & base=$!
-          wait "$pr"
-          wait "$base"
+          cargo rustc --manifest-path crates/wasm/Cargo.toml --features cpu-extrusion --target wasm32-unknown-unknown --profile wasm --target-dir "$GITHUB_WORKSPACE/target/base" -- -C link-arg=--compress-relocations
       - name: Benchmark (Wasm)
         id: bench
         continue-on-error: true
@@ -78,7 +64,7 @@ jobs:
           echo "Proposed merge \`$(short .)\` against base \`$(short ../base)\`" | tee bench.md
           echo >> bench.md
           # Confirm time regressions with 15 fresh pairs before applying the same threshold.
-          node scripts/bench.ts "base=../base:target/base/default.wasm:target/base/$wasm" "pr=.:target/default.wasm:target/$wasm" --paired --thread-cpu --retry-samples 15 | tee -a bench.md
+          node scripts/bench.ts "base=../base:target/base/$wasm" "pr=.:target/$wasm" --paired --thread-cpu --retry-samples 15 | tee -a bench.md
       - name: Replay progressive loading and camera motion in Chrome
         timeout-minutes: 3
         run: node examples/browser/replay/run-experience.mjs --markdown | tee -a "$GITHUB_STEP_SUMMARY"
