@@ -29,6 +29,8 @@ Ml2dEpsgCodes ml2d_epsg_codes(void);
 Ml2dRenderer *ml2d_renderer_new(const uint8_t *style, size_t len);
 void ml2d_renderer_free(Ml2dRenderer *r);
 
+// Set tilt in degrees before setting a view. Returns false outside 0 through 85.
+bool ml2d_renderer_set_pitch(Ml2dRenderer *r, double pitch);
 // A Web Mercator camera, keeping the resources the renderer has; tiled for a tile of the grid.
 void ml2d_renderer_set_view(Ml2dRenderer *r, double lng, double lat, double zoom, double bearing, uint32_t width,
                             uint32_t height, double pixel_ratio, uint32_t margin, bool tiled);

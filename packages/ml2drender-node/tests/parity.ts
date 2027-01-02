@@ -302,6 +302,8 @@ const ortho = {
 const grid = { origin: [-5_000_000, 5_000_000] as [number, number], extentAtZoom0: 10_000_000 };
 type R = WasmRenderer | NodeRenderer;
 const cases: [string, (r: R) => Promise<unknown>][] = [
+  ['steep renderView', (r) => r.renderView({ center: [0, 40], zoom: 2.5, pitch: 85, width: 300, height: 200 })],
+  ['tilted renderView', (r) => r.renderView({ center: [0, 40], zoom: 2.5, pitch: 45, bearing: 30, width: 300, height: 200 })],
   ['renderView', (r) => r.renderView({ center: [0, 40], zoom: 2.5, bearing: 30, width: 300, height: 200, pixelRatio: 1.5, margin: 8 })],
   ['renderView with globalState and featureState', (r) => r.renderView({ center: [0, 40], zoom: 2.5, width: 128, height: 128 }, { globalState: { bg: '#224466' }, featureState: [{ source: 'g', id: 2, state: { color: '#00ff00' } }] })],
   ['renderView back to default state', (r) => r.renderView({ center: [0, 40], zoom: 2.5, width: 128, height: 128 })],

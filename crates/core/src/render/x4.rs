@@ -291,59 +291,22 @@ pub(super) fn row_with<const N: usize>(
 #[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), inline)]
 #[cfg_attr(not(all(target_arch = "wasm32", target_feature = "simd128")), inline(never))]
 pub(crate) fn blend(t: &mut Target, i: usize, c: [v128; 4], draw: v128) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let pixels = (&mut t.px[i..i + 4]).try_into().unwrap();
+    #[cfg(target_arch = "wasm32")]
     {
         use fearless_simd::{SimdInto, WasmSimd128};
-
         let simd = WasmSimd128::assume_supported();
-        let pixels = (&mut t.px[i..i + 4]).try_into().unwrap();
-        let (zero, one) = (f32x4_splat(0.0), f32x4_splat(1.0));
-        let color = c.map(|v| f32x4_clamp01(v, zero, one).simd_into(simd));
+        let color = c.map(|v| super::simd::clamp01(simd, v.simd_into(simd)));
         super::simd::blend(simd, pixels, color, draw.simd_into(simd));
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
-        let zero = f32x4_splat(0.0);
-        let one = f32x4_splat(1.0);
-        let f255 = f32x4_splat(255.0);
-        let bias = f32x4_splat(0.5_f32.next_down());
-        let dst = t.px[i..i + 4].as_mut_ptr() as *mut v128;
-        let a = f32x4_clamp01(c[3], zero, one);
-        let r = f32x4_clamp01(c[0], zero, one);
-        let g = f32x4_clamp01(c[1], zero, one);
-        let b = f32x4_clamp01(c[2], zero, one);
-        if u32x4_all_true(v128_or(f32x4_ge(a, one), v128_not(draw))) {
-            let to_u8 = |val: v128| i32x4_trunc_sat_f32x4(f32x4_add(val, bias));
-            let out = v128_or(
-                v128_or(to_u8(f32x4_mul(r, f255)), u32x4_shl(to_u8(f32x4_mul(g, f255)), 8)),
-                v128_or(u32x4_shl(to_u8(f32x4_mul(b, f255)), 16), u32x4_splat(0xff00_0000)),
-            );
-            let final_px = if u32x4_all_true(draw) {
-                out
-            } else {
-                let orig = unsafe { v128_load(dst as *const v128) };
-                v128_bitselect(out, orig, draw)
-            };
-            unsafe { v128_store(dst, final_px) };
-            return;
-        }
-        let max255 = i32x4_splat(255);
-        let mask255 = u32x4_splat(255);
-        let orig = unsafe { v128_load(dst as *const v128) };
-        let inv = f32x4_sub(one, a);
-        let ch = |src: v128, dst_bits: v128| {
-            let dst = f32x4_convert_u32x4(dst_bits);
-            i32x4_min(
-                i32x4_trunc_sat_f32x4(f32x4_add(f32x4_add(f32x4_mul(src, f255), f32x4_mul(dst, inv)), bias)),
-                max255,
-            )
-        };
-        let b0 = ch(r, v128_and(orig, mask255));
-        let b1 = ch(g, v128_and(u32x4_shr(orig, 8), mask255));
-        let b2 = ch(b, v128_and(u32x4_shr(orig, 16), mask255));
-        let b3 = ch(a, u32x4_shr(orig, 24));
-        let out = v128_or(v128_or(b0, u32x4_shl(b1, 8)), v128_or(u32x4_shl(b2, 16), u32x4_shl(b3, 24)));
-        unsafe { v128_store(dst, v128_bitselect(out, orig, draw)) };
+        use fearless_simd::{self as fs, prelude::*};
+        fs::dispatch!(fs::Level::baseline(), simd => {
+            let color = c.map(|v| super::simd::clamp01(simd, fs::f32x4::from_slice(simd, &lanes(v))));
+            let keep = fs::u32x4::from_slice(simd, &draw.0).simd_ne(0);
+            super::simd::blend(simd, pixels, color, keep);
+        });
     }
 }
 

@@ -22,6 +22,16 @@ const style: StyleSpecification = {
 const view = { center: [0.5, 0.4] as [number, number], zoom: 9, width: 512, height: 512 };
 const memory = (r: MapRenderer) => (r as unknown as { backend: { wasm: { memory: WebAssembly.Memory } } }).backend.wasm.memory;
 
+{
+  const renderer = await MapRenderer.init(style, { wasm });
+  const flat = (await renderer.renderView(view)).data;
+  assert.notDeepEqual((await renderer.renderView({ ...view, pitch: 85 })).data, flat);
+  assert.deepEqual((await renderer.renderView(view)).data, flat);
+  for (const pitch of [-1, 86, NaN, Infinity]) {
+    await assert.rejects(renderer.renderView({ ...view, pitch }), /pitch/);
+  }
+}
+
 const first = await MapRenderer.init(style, { wasm, cache: { ttlMs: 0 } });
 const expected = (await first.renderView(view)).data;
 // The first render can peak lower than the ones after it (8.1 vs 8.8 MiB here since deferred fill

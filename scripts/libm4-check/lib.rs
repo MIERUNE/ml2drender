@@ -2,7 +2,7 @@
 //! (compiler_builtins' libm on wasm32). Each export returns the number of mismatching results;
 //! `first(i)` holds the first mismatch: argument bits, tag, result, expected.
 
-#[path = "../../crates/core/src/render/v128.rs"]
+#[path = "../../crates/core/src/render/simd/lanes.rs"]
 #[allow(dead_code)]
 mod v128;
 
