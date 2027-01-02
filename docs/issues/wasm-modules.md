@@ -102,6 +102,47 @@ Try a 2D wind barbs layer between a fill and its labels. This exercises a reason
 
 Compare the command format with the [rendering backend experiments](rendering-backends.md). Keep Rust bucket layouts private. A layer that needs arbitrary pixel shading may need a different interface. Decide whether to expose a public plugin API after testing a second use case.
 
+### Two ways to write one
+
+1. **One implementation for both backends.** The layer returns shapes and the renderer paints them on the CPU and on WebGPU. This suits marks such as wind barbs.
+2. **An implementation per backend.** The CPU one writes pixels itself and the WebGPU one brings WGSL. This suits effects that depend on the color below or on each pixel's place, and code tuned by hand. Writing only one of the two is fine. The other backend then leaves the layer out and reports it by name, or uses shapes if the author supplies them too.
+
+The style looks the same either way: a type name and its properties. The renderer does not run WGSL on the CPU.
+
+### First trial
+
+The `custom-layers` Cargo feature, which no published build enables, draws [wind barbs](../../examples/custom-layer) from one geometry format. The layer exists in Rust and in TypeScript. The Rust file is linked into the core tests and also compiles to a Wasm module of its own. Both draw the same picture ([checks and cost](../measurements/custom-layer.md)).
+
+- **Extending the style.** A host declares a namespaced type such as `com.example:wind-barbs` with typed paint properties in the style's root. Layers of that type take `source`, `filter`, zoom range and visibility like any layer. Core evaluates the properties, so the code of a layer receives plain numbers and colors and never an expression.
+- **No callback while drawing.** Geometry is one more resource. `needs()` returns a URL with a digest of the input, the host builds the shapes and hands them to `provide()`. This suits asynchronous code, Node worker threads and Python, and keeps the core Sans-IO. An edit changes the digest, so old geometry cannot be reused.
+- **One shape.** A convex polygon of up to four corners, given as offsets in CSS pixels from a point in tile units. It covers strokes, triangles and boxes. Its offsets can turn with the local north of a rotated or projected map. Edge softness comes from four distances that are linear on the screen. The CPU computes them per pixel and WebGPU interpolates them, with [the same picture](../measurements/custom-layer.md#webgpu) on flat, rotated and tilted maps and on a globe.
+
+The trial leaves these open:
+
+- On terrain, WebGPU lists the layer as skipped. It also sends the corners of every shape again when the camera moves. Sending them once per tile, as circles do, would make pans free.
+- Input is limited to points. Hatching, the likely second use, needs polygons and shapes whose corners each have a place on the map.
+- Hits, layer edits and layer opacity do not know custom layers yet. An edit to one, or a pan that shows one, redraws the whole picture, because nothing is known about how far a layer paints.
+- Built geometry is kept until the renderer goes. It needs the limits that tiles have.
+- Every `needs()` and every draw evaluates the properties again to find the digest. A revision of the tile and the state would be cheaper.
+- Expressions cannot gain functions. Start with macros that expand into existing expressions when a style compiles: they need no calls while drawing and give every backend the same values.
+
+### Writing pixels on the CPU
+
+In the second trial, an application that links the renderer registers a painter for a type. The [example](../../examples/custom-layer/glow.rs) draws lights that add up where they overlap, which shapes cannot express. It has a plain version that visits every pixel and a tuned one with the same output. The tuned one took less time than a `circle` layer at the same points ([timings](../measurements/custom-layer.md#painters)).
+
+- **What a painter gets.** The premultiplied pixels of each row, the rectangle to stay within, the screen positions of the visible points, and their evaluated properties in one array per property. It can ask where the pixels of a row are on the map, in flat, rotated and projected views.
+- **Hidden pixels.** The renderer draws opaque fills before the layers below them, so a pixel can already show a layer from above. A painter can skip such pixels and say that it does. For any other painter the renderer saves and restores them.
+- **Any part of the picture.** Redraws after an edit ask for a part, and [large pictures](../measurements/picture-bands.md) are drawn in bands of rows. A painter must produce the same pixel whichever part is asked for.
+
+Open points:
+
+- Wasm and JavaScript cannot share the pixel buffer cheaply. Try letting them return an RGBA image through `needs()` and `provide()`, drawn without reading the color below.
+- Input is limited to points, and work done per tile cannot be kept between draws yet.
+- Tilted views and globes go through the same code but have no tests.
+- The WebGPU half: WGSL that can call the renderer's own functions for projection, fog and terrain.
+
+Authors can generate WGSL from [Slang](https://shader-slang.org/slang/user-guide/targets.html) if they like. The renderer only needs to accept WGSL.
+
 ## Could SVG and glTF be optional output backends?
 
 Try loading each exporter on its first request. Share registration and lifetime management with custom layers. A layer contributes drawing commands, while an exporter consumes batches at the [stage that fits its output](rendering-backends.md#where-to-separate-drawing-from-preparation).

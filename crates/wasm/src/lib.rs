@@ -805,6 +805,22 @@ pub extern "C" fn renderer_provide(
     })
 }
 
+/// Writes the input of a custom layer that `renderer_needs` asked for by this URL to the output buffer.
+/// Returns 0 if the URL is another resource.
+#[cfg(feature = "custom-layers")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_custom_layer_input(r: u32, url_ptr: *const u8, url_len: usize) -> u32 {
+    with_inputs([(url_ptr, url_len)], |[url]| {
+        with_renderer(r, |renderer| match renderer.custom_layer_input(&String::from_utf8_lossy(url)) {
+            Some(input) => {
+                set_out(input);
+                1
+            }
+            None => 0,
+        })
+    })
+}
+
 /// Bitmask of host-decoded pixel demand for `url`: bit 0 = raster tile or image source
 /// (`Renderer::wants_pixels`), bit 1 = elevation tile (`Renderer::wants_dem_pixels`, simple
 /// lossless `VP8L` WebP only).

@@ -674,7 +674,7 @@ impl BucketFeature {
 impl TileFeatures<'_> {
     /// Circle and heatmap layers draw each vertex once in its owning tile.
     /// Round before testing ownership, just as for the full scaled geometry.
-    pub(super) fn points_in_tile(&self, index: usize) -> impl Iterator<Item = [f64; 2]> {
+    pub(crate) fn points_in_tile(&self, index: usize) -> impl Iterator<Item = [f64; 2]> {
         let scale = EXTENT / self.layer.extent as f64;
         self.layer.features[index]
             .geometry

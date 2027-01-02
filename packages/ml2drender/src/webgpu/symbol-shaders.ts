@@ -46,6 +46,42 @@ struct View { transform: vec4f, pixel: vec2f, size: vec2f }
 `;
 export const CIRCLE = circle();
 
+/** Convex shapes of four corners in pixels. The same coverage as `draw_convex` in crates/core/src/custom_layer.rs: the
+ * product of two strips, each between opposite edges, from distances that are linear on the screen. */
+export const SHAPE = `
+struct View { transform: vec4f, pixel: vec2f, size: vec2f }
+@group(0) @binding(0) var<uniform> view: View;
+struct Quad {
+  @builtin(position) position: vec4f,
+  /** Distances inside the edges, plus one half. */
+  @location(0) @interpolate(linear) inside: vec4f,
+  @location(1) @interpolate(flat) color: vec4f,
+}
+/** In the pixels of the output, which can be smaller than those of the corners. */
+fn own(p: vec2f) -> vec2f { return ((p * view.transform.xy + view.transform.zw) * vec2f(1, -1) + 1) / 2 * view.size; }
+@vertex fn vs(@builtin(vertex_index) i: u32, @location(0) ab: vec4f, @location(1) cd: vec4f, @location(2) color: vec4f) -> Quad {
+  let q = array(own(ab.xy), own(ab.zw), own(cd.xy), own(cd.zw));
+  let m = q[2] - q[0];
+  let n = q[3] - q[1];
+  let area = m.x * n.y - m.y * n.x;
+  if (area == 0) { return Quad(vec4f(0, 0, 0, 1), vec4f(), vec4f()); }
+  let corner = vec2f(vec2u(0x32u >> i, 0x2cu >> i) & vec2u(1));
+  let at = mix(min(min(q[0], q[1]), min(q[2], q[3])) - 1, max(max(q[0], q[1]), max(q[2], q[3])) + 1, corner);
+  var inside: vec4f;
+  for (var k = 0u; k < 4; k++) {
+    let d = q[(k + 1) % 4] - q[k];
+    let length = length(d);
+    let p = at - q[k];
+    inside[k] = select(1.0, 0.5 + (d.x * p.y - d.y * p.x) * sign(area) / max(length, 1e-9), length > 1e-4);
+  }
+  return Quad(vec4f((at / view.size * 2 - 1) * vec2f(1, -1), 0, 1), inside, color);
+}
+@fragment fn fs(q: Quad) -> @location(0) vec4f {
+  let d = saturate(q.inside);
+  return q.color * (max(d.x + d.z - 1, 0) * max(d.y + d.w - 1, 0));
+}
+`;
+
 // Relief::place and Relief::hides, with the heights that the grids of the ground have.
 const LIFT = (depth: string) => `
 @group(2) @binding(0) var<storage, read> nearGround: array<vec4u>;

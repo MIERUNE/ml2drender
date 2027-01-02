@@ -103,6 +103,8 @@ impl CompiledStyle {
             Self::check_document(&json, |_| true)?;
         }
         let source_filters = source_filters::SourceFilters::take(&mut json)?;
+        #[cfg(feature = "custom-layers")]
+        let custom_layers = crate::custom_layer::take(&mut json)?;
         let mut sources = HashMap::default();
         let mut promote_ids: HashMap<String, PromoteId> = HashMap::default();
         // Moved out of the style, which keeps only what layers need; raw source JSON and inline
@@ -174,7 +176,11 @@ impl CompiledStyle {
             if let Some(src) = sources.get_mut(id) {
                 let max_zoom = layers.iter().map(|l| l.max_zoom()).fold(f64::NEG_INFINITY, f64::max);
                 let queryable = layers.iter().any(|l| query::needs_properties(l.layer_type()));
+                #[cfg(feature = "custom-layers")]
+                let custom: Vec<_> = layers.iter().filter_map(|l| custom_layers.get(l.id())).collect();
                 let mut keys = PropertyKeys::for_layers(layers);
+                #[cfg(feature = "custom-layers")]
+                custom.iter().for_each(|c| c.include_properties(&mut keys));
                 if let Some(filter) = style.source_filters.get(id) {
                     filter.include_properties(&mut keys);
                 }
@@ -188,6 +194,13 @@ impl CompiledStyle {
         }
         style.promote_ids = Arc::new(promote_ids);
         style.identity_proj = identity_proj;
+        #[cfg(feature = "custom-layers")]
+        {
+            for layer in &mut style.layers {
+                layer.custom = custom_layers.contains_key(layer.id());
+            }
+            style.custom_layers = Arc::new(custom_layers);
+        }
         Ok(Self { style: Arc::new(style), sources })
     }
 }

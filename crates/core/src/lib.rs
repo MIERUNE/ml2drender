@@ -17,7 +17,15 @@ mod cache_profile;
 #[path = "../examples/support/camera.rs"]
 mod camera;
 mod compiled_style;
+// Examples in the tests use the names that applications see.
+#[cfg(all(test, feature = "custom-layers"))]
+extern crate self as ml2d_render;
+#[cfg(feature = "custom-layers")]
+mod custom_layer;
 pub use compiled_style::CompiledStyle;
+#[cfg(feature = "custom-layers")]
+#[doc(hidden)]
+pub use custom_layer::{Canvas, CustomPainter, CustomPoints, CustomValues};
 mod delivery;
 #[cfg(test)]
 use delivery::is_simple_lossless_webp;
@@ -686,6 +694,8 @@ pub struct Renderer {
     /// Resources arriving through `provide_part`.
     parts: HashMap<String, Partial>,
     failures: failures::Failures,
+    #[cfg(feature = "custom-layers")]
+    custom_geometry: custom_layer::CustomGeometry,
     /// `render::bucket_inputs` of the style.
     bucket_inputs: HashMap<usize, render::BucketInputs>,
     /// The collision grid of the last placement, cleared and reused by the next.
@@ -865,6 +875,8 @@ impl Renderer {
             glyphs,
             parts: Default::default(),
             failures: Default::default(),
+            #[cfg(feature = "custom-layers")]
+            custom_geometry: Default::default(),
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,
