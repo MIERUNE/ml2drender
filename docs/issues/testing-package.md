@@ -24,7 +24,7 @@ Checked at `6ccf335b8` in [`packages/testing/src/install.ts`](../../packages/tes
 
 ### Remaining integration gaps
 
-1. **Duplicate network requests in `settled` mode.** Today `settled` fetches tiles, sprites, and remote GeoJSON a second time inside `ml2d-render` (only glyphs are bridged from GL JS). This breaks application tests that assert exact request counts or install one-shot route mocks in Playwright. Capture or share the raw response bytes fetched by GL JS (or intercept `fetch` / custom protocols once in the init script) so each resource URL is fetched once per test.
+1. **Duplicate network requests in `settled` mode.** Today `settled` fetches tiles, sprites, and remote GeoJSON a second time inside `ml2d-render` (only glyphs are bridged from GL JS). This breaks application tests that assert exact request counts or install one-shot route mocks in Playwright. Because GL JS fetches vector tiles in its own worker rather than on the page thread, wrapping `fetch` on the page alone is not enough; prototype how to share fetched responses or decoded tile payloads from GL JS without duplicating requests.
 2. **MLT vector tiles.** `install.ts` currently rejects vector sources with `encoding === 'mlt'`. Check whether MLT decoding is in the standard Wasm build and whether GL JS passes enough metadata to forward MLT tiles directly; keep failing explicitly if not.
 3. **Explicitly unsupported GL JS features stay hard failures.** `terrain`, `fill-extrusion` (until enabled in standard Wasm), `custom` layers (deck.gl / three.js), `canvas` / `video` sources, `font-faces`, `addProjection`, WebGL-drawn images, and non-default `crossSourceCollisions` / `zoomLevelsToOverscale` must continue failing tests by name rather than painting a silently wrong screenshot.
 4. **GL JS version tracking and diagnostic clarity.** Because `install.ts` hooks GL JS 6.22+ internals (`Object.prototype.painter`, `imageManager`, `_crossSourceCollisions`, `_zoomLevelsToOverscale`), upstream refactors can break the shim. Weekly `testing.yml` runs against the latest GL JS release (aged 7 days) already catch breakage; document the supported GL JS range, failure modes, and version-pin guidance before publishing.
@@ -33,8 +33,8 @@ Checked at `6ccf335b8` in [`packages/testing/src/install.ts`](../../packages/tes
 
 1. **Enable pitched maps (`0..=85°`) and `sky` / fog in `settled` mode.** Forward `pitch` in `install.ts`, add pitched screenshot comparison tests against SwiftShader in `packages/testing/tests/`, and update `packages/testing/README.md`.
 2. **Sync runtime image updates.** Wire `updateImage` / `removeImage` to `renderer_sync_images` so apps that dynamically mutate icons or sprites do not fail `settled` mode.
-3. **Eliminate duplicate fetches in `settled` mode.** Prototype a shared in-page response cache between GL JS and `ml2d-render` in `install.ts`, and add Playwright tests that count requests and use one-shot `page.route` handlers.
-4. **Publish readiness check.** Audit package exports (`@ml2d/testing`, `./playwright`, `./vitest`), TypeScript declarations, tarball install test (matching `packages/ml2drender/tests/installed.ts`), CSP/route-mock ergonomics, and GL JS compatibility error messages before removing `private: true`.
+3. **Eliminate duplicate fetches in `settled` mode.** Prototype how to reuse resources fetched by GL JS (including tiles fetched in GL JS's worker) in `install.ts`, and add Playwright tests that count requests and use one-shot `page.route` handlers.
+4. **Real-app trial and publish readiness check.** Exercise `@ml2d/testing` on a real MapLibre GL JS application, and audit package exports (`@ml2d/testing`, `./playwright`, `./vitest`), TypeScript declarations, tarball install test (matching `packages/ml2drender/tests/installed.ts`), CSP/route-mock ergonomics, and GL JS compatibility error messages before removing `private: true`.
 
 ## Alternative not taken
 
