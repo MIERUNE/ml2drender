@@ -1,0 +1,17 @@
+[package]
+name = "wgpu-replay"
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+# This native measurement must not add wgpu to any product build.
+[workspace]
+
+[dependencies]
+ml2drender = { path = "../../../crates/core", features = ["gpu-prototype"] }
+pollster = "1"
+serde_json = "1"
+wgpu = { version = "31", default-features = false, features = ["std", "metal", "wgsl"] }
+
+[profile.dev]
+debug = 0

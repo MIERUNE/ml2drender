@@ -6,6 +6,7 @@ use super::{
     meters_per_pixel, raster,
 };
 use crate::expression::style::Paint;
+use crate::projection::Tilt;
 use crate::render::fill::{Building, Buildings, Footprint, on_boundary};
 use crate::render::light::Occlusion;
 use crate::render::roof::{Space, crossings, mix, side};
@@ -28,9 +29,8 @@ pub(super) fn hidden_margin(ctx: &Ctx, clip: [usize; 4], height_px: f64) -> [usi
 
 /// A camera that is tilted around the center of the view. Places on the ground are those of the level map, in
 /// output pixels, and so are heights.
-pub(super) struct Tilt {
-    sin: f64,
-    cos: f64,
+pub(super) struct BuildingCamera {
+    pitch: Tilt,
     /// The sine and cosine of the roll.
     roll: [f64; 2],
     center: Point,
@@ -41,7 +41,7 @@ pub(super) struct Tilt {
     end: f64,
 }
 
-impl Tilt {
+impl BuildingCamera {
     pub(super) fn new(level: &crate::tile::Transform, [sin, cos]: [f64; 2], roll_deg: f64) -> Self {
         let height = level.viewport_height_px();
         let center = level.pixel_size().map(|v| v as f64 * 0.5);
@@ -54,7 +54,7 @@ impl Tilt {
             level.center[1] / level.world_size,
         );
         let end = crate::projection::map_end([sin, cos], altitude);
-        Self { sin, cos, roll, center, focal, near: height / 50., end }
+        Self { pitch: Tilt { sin, cos }, roll, center, focal, near: height / 50., end }
     }
 
     /// A position on the screen from its middle, to the right of the camera and towards its feet.
@@ -76,33 +76,33 @@ impl Tilt {
 
     /// The place on the ground below the camera.
     fn foot(&self) -> Point {
-        self.around_middle([0., self.focal * self.sin])
+        self.around_middle([0., self.focal * self.pitch.sin])
     }
 
     /// To the right and down from the middle of the output, and away from the camera.
     fn turn(&self, p: Point, z: f64) -> [f64; 3] {
         let [x, y] = self.aside(p);
-        let w = self.focal - y * self.sin - z * self.cos;
-        let [x, y] = self.on_screen([x, y * self.cos - z * self.sin]);
+        let [y, w] = self.pitch.turn(y, z, self.focal);
+        let [x, y] = self.on_screen([x, y]);
         [x, y, w]
     }
 
     /// The place at a distance `w` that shows at an output position, and its height.
     fn place(&self, p: Point, w: f64) -> (Point, f64) {
         let ([x, y], z) = (self.aside(p).map(|v| v * w / self.focal), self.focal - w);
-        (self.around_middle([x, y * self.cos + z * self.sin]), z * self.cos - y * self.sin)
+        (self.around_middle([x, y * self.pitch.cos + z * self.pitch.sin]), z * self.pitch.cos - y * self.pitch.sin)
     }
 
     /// The place on the ground that shows at an output position, and how far the next pixel is from there.
     pub(super) fn ground(&self, p: Point) -> (Point, f64) {
         let [x, y] = self.aside(p);
-        let s = self.focal * self.cos / (self.focal * self.cos + y * self.sin);
-        (self.around_middle([x * s, y * s / self.cos]), s)
+        let s = self.focal * self.pitch.cos / (self.focal * self.pitch.cos + y * self.pitch.sin);
+        (self.around_middle([x * s, y * s / self.pitch.cos]), s)
     }
 
     /// How steeply the camera looks down at an output position, as for `map_end`.
     fn steepness(&self, p: Point) -> f64 {
-        self.cos + self.aside(p)[1] * self.sin / self.focal
+        self.pitch.cos + self.aside(p)[1] * self.pitch.sin / self.focal
     }
 
     /// Whether an output position is below the end of the map.
@@ -175,7 +175,7 @@ impl Tilt {
 }
 
 #[cfg(test)]
-impl Tilt {
+impl BuildingCamera {
     pub(super) fn check(&self) {
         let near = |a: Point, b: Point| assert!((0..2).all(|k| (a[k] - b[k]).abs() < 1e-6), "{a:?} {b:?}");
         for (p, z) in [([10., 20.], 0.), ([200., 290.], 35.), (self.center, 0.), ([440., 5.], 120.)] {
@@ -587,6 +587,9 @@ impl Canvas<'_> {
     }
 }
 
+/// Calls back with each run of pixels of a shape: its row, its first column and the one after its last.
+type Runs<'a> = &'a dyn Fn(&mut dyn FnMut(usize, usize, usize));
+
 /// A corner: the output pixel, one over the distance, and how far up the wall it is over that distance.
 type Corner = [f64; 4];
 
@@ -628,7 +631,7 @@ pub(super) fn draw(
     light: &LightParams,
     opacity: Option<f32>,
     shadows: Option<(&Field, &Grid)>,
-    tilt: Option<&Tilt>,
+    tilt: Option<&BuildingCamera>,
 ) {
     let (clip, target, index) = match output {
         Output::Frame(t, i) => (t.clip, Some(t), i),
@@ -647,7 +650,7 @@ pub(super) fn draw(
         let colors = if layered { vec![[0; 4]; (x1 - x0) * (y1 - y0)] } else { Vec::new() };
         Canvas { target, colors, alpha: 255 }
     });
-    let mut sink = Sink { canvas, index };
+    let mut sink = Sink { canvas, index, scan: raster::Scan::default() };
     let (mut outline, mut clipped, mut placed) = (Outline::default(), Vec::new(), None);
     let mut origins = PatternOrigins::default();
     buildings.visit(|i, building| {
@@ -682,7 +685,7 @@ pub(super) fn draw(
             let outer = &outline.ground[..footprint.ring_lens[0]];
             let roof = block.sloped_roof(outer, tile, footprint.points[0]);
             if building.is_area() {
-                block.draw_roof(&mut sink, outer, &outline, triangles, roof.as_ref());
+                block.draw_roof(&mut sink, &footprint, &outline, triangles, roof.as_ref());
             }
             if building.height > building.base {
                 block.draw_walls(&mut sink, &footprint, &outline.ground, roof.as_ref(), tile, to_screen, &mut origins);
@@ -706,7 +709,7 @@ struct Scene<'a> {
     /// None if it differs between the buildings.
     opacity: Option<f32>,
     shadows: Option<(&'a Field, &'a Grid)>,
-    tilt: Option<&'a Tilt>,
+    tilt: Option<&'a BuildingCamera>,
     patterned: bool,
     gradient: bool,
     wall_ao: f32,
@@ -730,7 +733,7 @@ impl<'a> Scene<'a> {
         light: &'a LightParams,
         opacity: Option<f32>,
         shadows: Option<(&'a Field, &'a Grid)>,
-        tilt: Option<&'a Tilt>,
+        tilt: Option<&'a BuildingCamera>,
     ) -> Self {
         let center = ctx.transform.pixel_size().map(|v| v as f64 * 0.5);
         let height_px = ctx.transform.viewport_height_px();
@@ -756,7 +759,7 @@ impl<'a> Scene<'a> {
             // GL JS measures heights on the mean sphere.
             px_per_m: super::EARTH_CIRCUMFERENCE_M / (std::f64::consts::TAU * 6_371_008.8) / m_per_px,
             m_per_px,
-            eye: tilt.map_or(center, Tilt::foot),
+            eye: tilt.map_or(center, BuildingCamera::foot),
         }
     }
 
@@ -786,6 +789,7 @@ impl<'a> Scene<'a> {
 struct Sink<'a> {
     canvas: Option<Canvas<'a>>,
     index: Option<&'a mut crate::FeatureIndex>,
+    scan: raster::Scan,
 }
 
 impl<'a> Sink<'a> {
@@ -886,12 +890,13 @@ impl<'a> Block<'a> {
     fn draw_roof(
         &self,
         sink: &mut Sink,
-        outer: &[Point],
+        footprint: &Footprint,
         outline: &Outline,
         triangles: &[[u32; 3]],
         sloped: Option<&(Roof, Creases)>,
     ) {
         let &Self { scene, building, .. } = self;
+        let outer = &outline.ground[..footprint.ring_lens[0]];
         // What a camera below a roof would see of it does not show.
         if scene.tilt.is_none() && self.top <= scene.near {
             return;
@@ -905,7 +910,7 @@ impl<'a> Block<'a> {
             return;
         }
         if let Some(tilt) = scene.tilt {
-            if building.height < scene.focal * tilt.cos / scene.px_per_m {
+            if building.height < scene.focal * tilt.pitch.cos / scene.px_per_m {
                 self.draw_tilted_roof(sink, tilt, outer, &outline.ground, triangles);
             }
             return;
@@ -937,6 +942,15 @@ impl<'a> Block<'a> {
             }
         } else if let Some(shadow) = self.flat_roof_shadow(outer) {
             self.shade_flat_roof(canvas, setups, &shadow);
+        } else if let Some(edges) = footprint.outline {
+            let fill = |y, from, to, _| canvas.put_run(y, from, to, depth, self.sunlit);
+            if !sink.scan.runs(scene.clip, &outline.top, edges, fill) {
+                for tri in footprint.triangulate() {
+                    if let Some(setup) = raster::Setup::new(scene.clip, tri.map(|i| outline.top[i as usize])) {
+                        setup.runs(|y, from, to| canvas.put_run(y, from, to, depth, self.sunlit));
+                    }
+                }
+            }
         } else {
             for setup in setups {
                 setup.runs(|y, from, to| canvas.put_run(y, from, to, depth, self.sunlit));
@@ -979,7 +993,7 @@ impl<'a> Block<'a> {
     fn draw_tilted_roof(
         &self,
         sink: &mut Sink,
-        tilt: &Tilt,
+        tilt: &BuildingCamera,
         outer: &[Point],
         ground: &[Point],
         triangles: &[[u32; 3]],
@@ -1371,7 +1385,7 @@ impl<'a> Wall<'a> {
                 let share = if top > scene.near { 1. } else { (bottom - scene.near) / (bottom - top) };
                 [top.max(scene.near), share]
             };
-            return self.panel(sink, [a, b], [upper; 2]);
+            return self.panel(sink, [a, b], [upper; 2], true);
         };
         // The wall ends at the roof, which can bend above it.
         let mut cuts = creases.cuts(a, b);
@@ -1394,15 +1408,15 @@ impl<'a> Wall<'a> {
         for q in cuts.into_iter().map(|t| mix(a, b, t)).chain([b]) {
             let end = rim(q);
             if start[1] > 0. || end[1] > 0. {
-                self.panel(sink, [p, q], [start, end]);
+                self.panel(sink, [p, q], [start, end], false);
             }
             (p, start) = (q, end);
         }
     }
 
     /// A part of the wall from its base. `upper` has the distance of its two upper corners, or their height with a
-    /// tilt, and how much of the whole height that is.
-    fn panel(&mut self, sink: &mut Sink, [a, b]: [Point; 2], [upper_a, upper_b]: [[f64; 2]; 2]) {
+    /// tilt, and how much of the whole height that is. `level` is whether it ends at a level roof.
+    fn panel(&mut self, sink: &mut Sink, [a, b]: [Point; 2], [upper_a, upper_b]: [[f64; 2]; 2], level: bool) {
         let &Block { scene, building, bottom, .. } = self.block;
         if let Some(tilt) = scene.tilt {
             let corner = |[x, y]: Point, [z, up]: [f64; 2]| [x, y, z * scene.px_per_m, up];
@@ -1417,55 +1431,62 @@ impl<'a> Wall<'a> {
         };
         let foot = [bottom, 0.];
         let quad = [corner(a, foot), corner(b, foot), corner(b, upper_b), corner(a, upper_a)];
-        self.fill(sink, &quad, [1. / bottom, 1. / upper_a[0].min(upper_b[0])]);
+        let range = [1. / bottom, 1. / upper_a[0].min(upper_b[0])];
+        // Below a level roof, the whole wall is one plane with parallel edges.
+        if level && sink.index.is_none() {
+            if let Some(canvas) = &mut sink.canvas
+                && let Some(setup) = raster::Setup::quad(scene.clip, quad.map(|c| [c[0], c[1]]))
+            {
+                let [a, _, c, d] = quad;
+                self.fill_runs(canvas, &|f| setup.runs_dyn(f), [2, 3].map(|k| plane(&[d, c, a], k)), range);
+            }
+            return;
+        }
+        self.fill(sink, &quad, range);
     }
 
     fn fill(&mut self, sink: &mut Sink, corners: &[Corner], range: [f64; 2]) {
-        let scene = self.block.scene;
-        let [from, to] = self.colors;
         for tri in fan(corners) {
-            let Some((canvas, setup)) = sink.face(scene.clip, tri) else { continue };
-            let (depth, rise) = (plane(&tri, 2), plane(&tri, 3));
-            if let Some(texture) = self.texture {
-                self.fill_pattern(canvas, &setup, texture, [depth, rise], range);
-            } else if self.shadows.is_some() || scene.wall_ao != 0. {
-                self.fill_shaded(canvas, &setup, [depth, rise], range);
-            } else if from == to {
-                let color = round(from);
-                setup.runs_dyn(&mut |y, left, right| {
-                    let start = depth[1] * (y as f64 + 0.5) + depth[2];
-                    canvas.put_plane(y, left, right, [depth[0], start], range, color);
-                });
-            } else {
-                let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-                setup.runs_dyn(&mut |y, left, right| {
-                    let [d, r] = [depth, rise].map(|p| p[1] * (y as f64 + 0.5) + p[2]);
-                    canvas.put_row(
-                        y,
-                        [left, right],
-                        |cx| (depth[0] * cx + d).clamp(range[0], range[1]),
-                        |cx, q| {
-                            let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
-                            round([from[0] + delta[0] * v, from[1] + delta[1] * v, from[2] + delta[2] * v])
-                        },
-                    );
-                });
-            }
+            let Some((canvas, setup)) = sink.face(self.block.scene.clip, tri) else { continue };
+            self.fill_runs(canvas, &|f| setup.runs_dyn(f), [2, 3].map(|k| plane(&tri, k)), range);
         }
     }
 
-    fn fill_shaded(
-        &mut self,
-        canvas: &mut Canvas,
-        setup: &raster::Setup,
-        [depth, rise]: [[f64; 3]; 2],
-        range: [f64; 2],
-    ) {
+    fn fill_runs(&mut self, canvas: &mut Canvas, runs: Runs, [depth, rise]: [[f64; 3]; 2], range: [f64; 2]) {
+        let [from, to] = self.colors;
+        if let Some(texture) = self.texture {
+            self.fill_pattern(canvas, runs, texture, [depth, rise], range);
+        } else if self.shadows.is_some() || self.block.scene.wall_ao != 0. {
+            self.fill_shaded(canvas, runs, [depth, rise], range);
+        } else if from == to {
+            let color = round(from);
+            runs(&mut |y, left, right| {
+                let start = depth[1] * (y as f64 + 0.5) + depth[2];
+                canvas.put_plane(y, left, right, [depth[0], start], range, color);
+            });
+        } else {
+            let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+            runs(&mut |y, left, right| {
+                let [d, r] = [depth, rise].map(|p| p[1] * (y as f64 + 0.5) + p[2]);
+                canvas.put_row(
+                    y,
+                    [left, right],
+                    |cx| (depth[0] * cx + d).clamp(range[0], range[1]),
+                    |cx, q| {
+                        let v = ((rise[0] * cx + r) / q).clamp(0., 1.) as f32;
+                        round([from[0] + delta[0] * v, from[1] + delta[1] * v, from[2] + delta[2] * v])
+                    },
+                );
+            });
+        }
+    }
+
+    fn fill_shaded(&mut self, canvas: &mut Canvas, runs: Runs, [depth, rise]: [[f64; 3]; 2], range: [f64; 2]) {
         let &Block { scene, building, .. } = self.block;
         let [from, to] = self.colors;
         let delta = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let h_span = building.height - building.base;
-        setup.runs_dyn(&mut |y, left, right| {
+        runs(&mut |y, left, right| {
             let cy = y as f64 + 0.5;
             let [d, r] = [depth, rise].map(|p| p[1] * cy + p[2]);
             canvas.put_row(
@@ -1486,7 +1507,7 @@ impl<'a> Wall<'a> {
     fn fill_pattern(
         &mut self,
         canvas: &mut Canvas,
-        setup: &raster::Setup,
+        runs: Runs,
         texture: &super::Pattern,
         [depth, rise]: [[f64; 3]; 2],
         range: [f64; 2],
@@ -1495,7 +1516,7 @@ impl<'a> Wall<'a> {
         let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
         let [low, high] = self.gradient;
         let h_span = building.height - building.base;
-        setup.runs_dyn(&mut |y, left, right| {
+        runs(&mut |y, left, right| {
             for x in left..right {
                 let pixel = [x as f64 + 0.5, y as f64 + 0.5];
                 let q = side(depth, pixel).clamp(range[0], range[1]);

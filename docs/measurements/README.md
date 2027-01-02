@@ -41,6 +41,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Session validation and compilation costs](map-session/validation.md)
 - [Feature state transfers in MapSession](map-session/feature-state.md)
 - [Unchanged feature state](feature-state-resend.md)
+- [Native Metal replay of WebGPU fills and lines](wgpu-replay/README.md)
 - [Browser maps on CPU and WebGPU](browser-map-webgpu.md)
 - [Building style evaluation on WebGPU pans](building-styles.md)
 - [Querying a displayed frame](feature-queries.md)
@@ -76,6 +77,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 ## Globe and projections
 
+- [Standard Wasm size, building layers and zoom costs](standard-build.md)
 - [CPU Mercator and globe views with shared camera pitch](tilted-camera.md)
 - [Projected views during pans and overlapping requests](projected-views.md)
 - [World and perspective projections against PROJ 9.9](world-projections.md)

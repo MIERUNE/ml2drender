@@ -225,7 +225,14 @@ enum Part {
     /// Whether they face the camera of a map with terrain.
     Circles(Vec<CircleRow>, bool),
     /// How the view shows them, unless they are already in pixels, plus `[wall_ao, wall_radius, gradient]`.
-    Buildings(Surface, Option<camera::Tilt>, Option<Ground>, [f64; 3], Option<SurfacePatch>, Option<Box<Patterned>>),
+    Buildings(
+        Surface,
+        Option<camera::TileCamera>,
+        Option<Ground>,
+        [f64; 3],
+        Option<SurfacePatch>,
+        Option<Box<Patterned>>,
+    ),
     GlobeBuildings(Box<render::GlobeBuildings>),
     Background([f32; 4]),
     /// The color of a globe that does not fill the view.
@@ -483,7 +490,8 @@ fn update(
     let count = if held.color {
         match &new {
             Shades::Slots(changes) => changes.iter().fold(held.translucent, |count, &(slot, shade)| {
-                count + usize::from(translucent(&shade)) - usize::from(translucent(&held.shades[slot]))
+                let before = held.shades.get(slot).is_some_and(translucent);
+                count + usize::from(translucent(&shade)) - usize::from(before)
             }),
             Shades::All(values) | Shades::Palette(_, values, _) => values.iter().filter(|v| translucent(v)).count(),
         }
@@ -494,8 +502,14 @@ fn update(
     let same_format = packed == held.packed;
     let stride = if packed { 4 } else { 16 };
     held.translucent = count;
+    // Slots that were added need larger buffers.
+    let fits = match &held.classes {
+        None => held.shades.len() >= slots,
+        Some((Rule::Shared, _)) => true,
+        Some((Rule::Classes(_), of)) => of.len() >= slots,
+    };
     match new {
-        Shades::Slots(mut changed) if same_format => {
+        Shades::Slots(mut changed) if same_format && fits => {
             changed.sort_unstable_by_key(|&(slot, _)| slot);
             let mut dirty = Vec::new();
             for (slot, shade) in changed {
@@ -516,7 +530,7 @@ fn update(
                 out.shades(id, k, start, &held.shades[start..end], packed);
             }
         }
-        Shades::Palette(rule, shades, Classes::Slots(mut changed)) if same_format => {
+        Shades::Palette(rule, shades, Classes::Slots(mut changed)) if same_format && fits => {
             if !matches!(rule, Rule::Shared) {
                 let (old, of) = held.classes.as_mut().expect("some classes are held");
                 changed.sort_unstable_by_key(|&(slot, _)| slot);
@@ -548,7 +562,7 @@ fn update(
             let new = complete(PaintInputs::Unknown, all, held.color, Some(held));
             let old_mode = class_mode(&held.classes);
             let new_mode = class_mode(&new.classes);
-            if new_mode != old_mode {
+            if new_mode != old_mode || new_mode == CLASS_INDEXED && !fits {
                 resizes.push(Resize::Classes {
                     mesh: id,
                     channel: k,
@@ -680,17 +694,25 @@ fn complete(inputs: PaintInputs, new: Shades, color: bool, held: Option<&HeldSha
         Shades::Palette(rule, shades, Classes::All(of)) => (shades, Some((rule, of))),
         Shades::Palette(rule, shades, Classes::Slots(changed)) => {
             let mut of = held.and_then(|held| held.classes.as_ref()).expect("some classes are held").1.clone();
-            changed.into_iter().for_each(|(slot, class)| of[slot] = class);
+            changed.into_iter().for_each(|(slot, class)| set(&mut of, slot, class));
             (shades, Some((rule, of)))
         }
         Shades::Slots(changed) => {
             let mut shades = held.expect("some values are held").shades.clone();
-            changed.into_iter().for_each(|(slot, shade)| shades[slot] = shade);
+            changed.into_iter().for_each(|(slot, shade)| set(&mut shades, slot, shade));
             (shades, None)
         }
     };
     let translucent = if color { shades.iter().filter(|v| translucent(v)).count() } else { 0 };
     HeldShades { inputs, shades, classes, color, translucent, packed: color && translucent == 0 }
+}
+
+/// Set the value of a slot, which can be one that was added.
+fn set<T: Copy + Default>(all: &mut Vec<T>, slot: usize, value: T) {
+    if slot >= all.len() {
+        all.resize(slot + 1, T::default());
+    }
+    all[slot] = value;
 }
 
 /// Which value each slot has: that of its class, or its own.
@@ -2113,7 +2135,7 @@ impl Renderer {
                         let [vertices, indices] = at.map(|v| v as usize);
                         out.words(id, "vertex", vertices * shapes.stride, &mesh.vertices);
                         out.words(id, "index", indices, &mesh.indices);
-                        held.hashes[slot] = hash;
+                        set(&mut held.hashes, slot, hash);
                     }
                     let slots = held.layout.slots;
                     for (k, (held, (inputs, new, _packed))) in held.channels.iter_mut().zip(shapes.channels).enumerate()
@@ -2411,7 +2433,9 @@ fn layer_hits(
             {
                 let mut replaced = replaced.cloned().unwrap_or_default();
                 replaced.extend(changed.iter().copied());
-                if replaced.len() <= MAX_QUERY_DELTA {
+                // Features that move together are replaced together each time, but should not slow down
+                // edits of others later.
+                if replaced.len() <= MAX_QUERY_DELTA.max(changed.len() * 2) {
                     let mut subset: Vec<_> = replaced.iter().copied().collect();
                     subset.sort_unstable_by_key(|(tile, i)| (order.iter().position(|t| t == tile), *i));
                     index.begin_delta_layer(layer, clip, base, order, replaced);

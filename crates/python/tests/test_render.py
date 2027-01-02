@@ -59,6 +59,17 @@ def two_sources(first, second):
 
 
 class RenderTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pitch(self):
+        renderer = ml2drender.MapRenderer(STYLE, load)
+        view = ml2drender.View((140, 36), 4, 96, 96)
+        flat = (await renderer.render_view(view)).data
+        tilted = (await renderer.render_view(ml2drender.View((140, 36), 4, 96, 96, pitch=85))).data
+        self.assertNotEqual(flat, tilted)
+        self.assertEqual(flat, (await renderer.render_view(view)).data)
+        for pitch in (-1, 86, math.nan):
+            with self.assertRaisesRegex(ValueError, "pitch"):
+                await renderer.render_view(ml2drender.View((140, 36), 4, 96, 96, pitch=pitch))
+
     async def test_xyz_latitude_rounding(self):
         # A one-ULP change in center latitude can change the rectangle's antialiasing.
         fixture = Path(__file__).resolve().parents[2] / "core/tests/tile-rounding.json"
@@ -621,6 +632,8 @@ class RenderTest(unittest.IsolatedAsyncioTestCase):
         }
         renderer = ml2drender.MapRenderer(STYLE, load)
         crs = renderer.projected(ml2drender.Crs(longlat))
+        with self.assertRaisesRegex(ValueError, "pitch"):
+            await crs.render_view(ml2drender.View((140, 37), 4, 96, 96, pitch=1))
         box = ml2drender.ProjectedBox((130, 32, 150, 42), 64, pixel_ratio=2)
 
         def at(image, x, y):

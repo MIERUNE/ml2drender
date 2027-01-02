@@ -54,8 +54,10 @@ impl Renderer {
         pixel_ratio: f64,
         margin: u32,
         tiled: bool,
+        pitch: f64,
     ) {
         let center = [lng, lat];
+        self.core().set_pitch(pitch);
         self.core().set_view(ml2drender::View { center, zoom, bearing, width, height, pixel_ratio, margin, tiled });
     }
 

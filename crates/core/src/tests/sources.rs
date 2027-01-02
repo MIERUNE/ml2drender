@@ -701,7 +701,7 @@ fn compiled_style_keeps_requests_and_export_selection_independent() {
     let mut a = Renderer::from_style(&style, view);
     let mut b = Renderer::from_style(&style, view);
     drop(style);
-    assert!(Rc::ptr_eq(&a.style, &b.style));
+    assert!(Arc::ptr_eq(&a.style, &b.style));
     assert_eq!(a.needs()[0].url, "/v");
     a.provide("/v", None);
     a.set_export_source(Some("v")).unwrap();

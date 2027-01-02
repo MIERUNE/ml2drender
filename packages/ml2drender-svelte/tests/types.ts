@@ -19,6 +19,7 @@ export interface HarnessState {
   still: boolean;
   /** Leave the session and its outcomes to the defaults. */
   plain: boolean;
+  webgpu?: 'main' | 'worker';
   retain: boolean;
   markerLng: number;
 }

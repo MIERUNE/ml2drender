@@ -67,6 +67,23 @@ actor Calls {
 }
 
 final class RenderTests: XCTestCase {
+    func testPitch() async throws {
+        let renderer = try MapRenderer(style: style, loadResource: loadPoints)
+        let view = View(center: LngLat(140, 36), zoom: 4, width: 96, height: 96)
+        var tilted = view
+        tilted.pitch = 85
+        let flat = try await renderer.renderView(view)
+        let result = try await renderer.renderView(tilted)
+        let again = try await renderer.renderView(view)
+        XCTAssertNotEqual(result.data, flat.data)
+        XCTAssertEqual(again.data, flat.data)
+        for pitch in [-1.0, 86, .nan] {
+            var invalid = view
+            invalid.pitch = pitch
+            await assertThrows({ try await renderer.renderView(invalid) }, invalidArgument)
+        }
+    }
+
     func testAttributionsBelongToEachImage() async throws {
         var object = styleObject
         let html = "<b>© 地図</b>"
@@ -416,6 +433,8 @@ final class RenderTests: XCTestCase {
         let longlat = json(["type": "GeographicCRS", "datum": datum])
         let renderer = try MapRenderer(style: style, loadResource: loadPoints)
         let crs = try renderer.projected(Crs(projjson: longlat))
+        let tilted = View(center: LngLat(140, 37), zoom: 4, width: 96, height: 96, pitch: 1)
+        await assertThrows({ try await crs.renderView(tilted) }, invalidArgument)
         let box = ProjectedBox(minX: 130, minY: 32, maxX: 150, maxY: 42, size: 64, pixelRatio: 2)
         var image = try await crs.render(box)
         let encoded = try await crs.renderEncoded(box, format: .jpeg(quality: 79.5))

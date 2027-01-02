@@ -150,6 +150,9 @@ pub(crate) fn feature_layer_paint_pad_px(
     f: &crate::mvt::Feature,
     transitioning: bool,
 ) -> Result<Option<f64>, ()> {
+    if f.is_vacant() {
+        return Ok(None);
+    }
     if transitioning || extent == 0 {
         return Err(());
     }

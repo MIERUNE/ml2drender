@@ -21,6 +21,8 @@ pnpm --filter demo-webgpu-prototype dev    # drag a corner of the blue parcel
 pnpm --filter demo-webgpu-prototype test   # needs Chrome with WebGPU
 ```
 
+The tests named `stages of a change` report times and check only that the changes run, with few features and repeats. Run `MEASURE=1 node --test --test-name-pattern='stages of a change' tests/drag.test.ts` in this directory to measure among up to 100,000 features.
+
 ### Berlin building pan benchmark
 
 With the repository fixtures and prototype Wasm built, run `node bench-berlin.mjs` from this directory. It uses local Chrome, or the executable specified by `CHROME`. Four Berlin streets tiles supply the building footprints. Heights are synthesized from OSM IDs as in `scripts/bench.ts`. The view is 1024 × 1024 at zoom 15 with zero pitch.
@@ -521,7 +523,7 @@ A transition mixes the globe with a flat map, which has two edges that the globe
 
 The CPU used to draw copies of the world beyond that end again on the near side of the globe, over what belongs there, and hits had them too. Both now end where the flat map does. In transition the hits of fills come from the same cells as the picture on the GPU. The picture of the CPU still has small faults in transition: fills that go behind the horizon near a pole can reach too far, and the area next to a pole has holes.
 
-`node --test --test-name-pattern='globe' tests/drag.test.ts` compares each layer and the atmosphere with the CPU from zoom 0.5 to 8.7, also in transition where both draw something, and moves one of 2,000 polygons or circles. The two renderers approximate curves differently, so the test counts pixels whose color is nowhere in the other picture within one pixel. The hits agree at 4,096 places in every view, except in transition: at two of them for a translated fill, and at up to 65 where the CPU's own picture is wrong near a pole. A test in `crates/core/src/tests/globe.rs` compares those hits with the ground instead. The CPU draws no buildings with perspective, so those of a globe are compared at zoom 16.3 with the tilted flat map, where the globe is flat to a fraction of a pixel, and at zoom 2 with their own hits. A unit test compares their places and what the horizon hides with plain vectors.
+`node --test --test-name-pattern='globe' tests/globe.test.ts tests/drag.test.ts` compares each layer and the atmosphere with the CPU from zoom 0.5 to 8.7, also in transition where both draw something, and moves one of 2,000 polygons or circles. The two renderers approximate curves differently, so the test counts pixels whose color is nowhere in the other picture within one pixel. The hits agree at 4,096 places in every view, except in transition: at two of them for a translated fill, and at up to 65 where the CPU's own picture is wrong near a pole. A test in `crates/core/src/tests/globe.rs` compares those hits with the ground instead. The CPU draws no buildings with perspective, so those of a globe are compared at zoom 16.3 with the tilted flat map, where the globe is flat to a fraction of a pixel, and at zoom 2 with their own hits. A unit test compares their places and what the horizon hides with plain vectors.
 
 | Upload among 2,000 features on a globe | `fill` | `line` | `circle` |
 | --- | ---: | ---: | ---: |
@@ -686,7 +688,7 @@ The table is from commit `f570fbcb`, where a new color or opacity also dropped t
 | | after | 29.5–30.1 | 30.3–30.8 |
 | Nothing | after | 2.1–2.3 | 2.7 |
 
-Commit `aa4ef003`, measured above as after, still laid out all labels of a tile for one edited point. Now only the labels of the edited features are laid out again, and take the places of the old ones. The tile is still laid out again if a feature gains or loses a label, gets another `symbol-sort-key`, or was the only one that could make a flag of the whole tile true, for labels along lines, and while labels fade. Edits of every kind of point label matched a new renderer in pixels, places and flags. Milliseconds to apply a change among 100,000 points and draw it, before and after, in two alternating runs of 21 changes each.
+Commit `aa4ef003`, measured above as after, still laid out all labels of a tile for one edited point. Now only the labels of the edited features are laid out again, and take the places of the old ones. At that commit, a feature that gained or lost a label still made it lay out the whole tile, which is [no longer so](../../docs/measurements/browser-map-webgpu.md#other-edits). The tile is still laid out again if a feature gets another `symbol-sort-key`, or was the only one that could make a flag of the whole tile true, for labels along lines, and while labels fade. Edits of every kind of point label matched a new renderer in pixels, places and flags. Milliseconds to apply a change among 100,000 points and draw it, before and after, in two alternating runs of 21 changes each.
 
 | Change | | Prepare for the GPU | Draw on the CPU |
 | --- | --- | ---: | ---: |

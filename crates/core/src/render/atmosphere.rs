@@ -15,7 +15,6 @@ pub(crate) struct Atmosphere {
     light: Option<RootProperties<Light>>,
     // By AtmosphereKey.
     timing: [PaintTransition; AtmosphereKey::COUNT],
-    rays: RefCell<RayCache>,
 }
 
 const EARTH: f32 = 6_371_000.;
@@ -72,7 +71,7 @@ impl Atmosphere {
         light: Option<RootProperties<Light>>,
         timing: [PaintTransition; AtmosphereKey::COUNT],
     ) -> Self {
-        Self { sky, light, timing, rays: RefCell::default() }
+        Self { sky, light, timing }
     }
 
     pub(crate) fn timing(&self, key: AtmosphereKey) -> PaintTransition {
@@ -180,6 +179,7 @@ impl Atmosphere {
     #[expect(clippy::too_many_arguments)]
     pub fn draw(
         &self,
+        rays: &RefCell<RayCache>,
         target: &mut Target,
         view: &View,
         warp: &Warp,
@@ -191,7 +191,7 @@ impl Atmosphere {
         let Some(Air { camera, focal, sun, blend, tilt, roll }) = self.air(view, warp, env, transitions, departing)
         else {
             if retain {
-                *self.rays.borrow_mut() = RayCache::default();
+                *rays.borrow_mut() = RayCache::default();
             }
             return;
         };
@@ -207,7 +207,7 @@ impl Atmosphere {
             }
             return;
         }
-        let mut cache = retain.then(|| self.rays.borrow_mut());
+        let mut cache = retain.then(|| rays.borrow_mut());
         RayCache::draw(cache.as_deref_mut(), target, camera, focal, sun, blend);
     }
 }
@@ -523,7 +523,7 @@ impl Chords {
 }
 
 #[derive(Default)]
-struct RayCache {
+pub(crate) struct RayCache {
     key: Option<RayKey>,
     storage: Storage,
     table: Option<Arc<DensityTable>>,
@@ -998,8 +998,7 @@ mod tests {
         let first = renderer.render().unwrap();
         // Full-width rows would exhaust the index. Skipping the outer
         // spans leaves room for both limbs and unused blocks at the end.
-        let sky = style.style.atmosphere.as_ref().unwrap();
-        let rays = sky.rays.borrow();
+        let rays = renderer.atmosphere_rays.borrow();
         let Storage::Sparse(cache) = &rays.storage else { panic!() };
         assert!(cache.blocks[0].seen != 0 && cache.blocks.last().unwrap().seen == 0);
         assert!(cache.samples.colors.len() < cache.samples.limit);
@@ -1355,7 +1354,7 @@ mod tests {
                 renderer.set_global_state_json(Some(&state)).unwrap();
             }
             assert!(live.render().unwrap() == reference.render().unwrap());
-            let rays = live.style.atmosphere.as_ref().unwrap().rays.borrow();
+            let rays = live.atmosphere_rays.borrow();
             assert_eq!(matches!(&rays.storage, Storage::Chords(c) if c.valid.any()), opacity == 1.);
         }
         // Sustained motion bypasses the endpoint cache until the camera settles.
@@ -1364,7 +1363,7 @@ mod tests {
                 renderer.set_view(View { zoom, ..view });
             }
             assert!(live.render().unwrap() == reference.render().unwrap());
-            let rays = live.style.atmosphere.as_ref().unwrap().rays.borrow();
+            let rays = live.atmosphere_rays.borrow();
             assert_eq!(matches!(&rays.storage, Storage::Chords(c) if c.valid.any()), reuse);
         }
     }
@@ -1395,20 +1394,18 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let sky = style.style.atmosphere.as_ref().unwrap();
         let view = View { width: 125, height: 93, tiled: false, ..View::tile(0, 0, 0, 512) };
         let mut once = Renderer::from_style(&style, view);
         once.set_keep_buckets(false);
         let first = once.render().unwrap();
-        assert!(sky.rays.borrow().key.is_none());
+        assert!(once.atmosphere_rays.borrow().key.is_none());
         let mut live = Renderer::from_style(&style, view);
         assert!(first == live.render().unwrap());
-        let rays = sky.rays.borrow();
+        let rays = live.atmosphere_rays.borrow();
         let Storage::Sparse(cache) = &rays.storage else { panic!() };
         assert!(!cache.blocks.is_empty());
         assert!(!cache.samples.colors.is_empty());
-        // Any attempt to update this sky through the other renderer would
-        // now require an exclusive borrow, even if it drew the same pixels.
+        // Another renderer sharing the compiled style has its own ray cache.
         once.set_view(View { zoom: 1., ..view });
         once.render().unwrap();
         drop(rays);

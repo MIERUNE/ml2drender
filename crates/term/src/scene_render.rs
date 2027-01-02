@@ -1105,7 +1105,7 @@ fn draw_dot_segment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::term::braille::write_diff;
+    use crate::braille::write_diff;
     use ml2drender::{Renderer, View};
 
     #[test]

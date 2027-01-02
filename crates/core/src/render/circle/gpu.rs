@@ -7,6 +7,7 @@ use crate::render::{
 };
 use crate::tile::RenderTile;
 use ex::style::Paint;
+use std::rc::Rc;
 
 struct Circle;
 

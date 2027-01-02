@@ -13,12 +13,16 @@ pub(crate) struct Spots {
 impl Spots {
     fn new(instances: &[SymbolInstance]) -> Self {
         let mut spots = Self { anchors: vec![[0.; 2]; instances.len()], reach: 0. };
-        spots.update(0, instances);
+        spots.replace(0..instances.len(), instances);
         spots
     }
 
-    /// Read the instances from `start` on again. The reach never shrinks.
-    pub(super) fn update(&mut self, start: usize, instances: &[SymbolInstance]) {
+    /// Exchange the labels in `range` for `instances`. The reach never shrinks.
+    pub(super) fn replace(&mut self, range: std::ops::Range<usize>, instances: &[SymbolInstance]) {
+        let start = range.start;
+        if range.len() != instances.len() {
+            self.anchors.splice(range, std::iter::repeat_n([0.; 2], instances.len()));
+        }
         for (spot, inst) in self.anchors[start..].iter_mut().zip(instances) {
             let reach = reach(inst);
             *spot = if reach.is_some() { inst.anchor.map(|v| v as f32) } else { [f32::NAN; 2] };

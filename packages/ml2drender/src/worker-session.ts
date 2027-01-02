@@ -40,7 +40,7 @@ export interface WorkerPresentedMap {
   readonly revision: number;
   readonly sequence: number;
   /** The requested view with defaults filled in. */
-  readonly view: Required<ReadonlyView>;
+  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
   /** Source credits for this frame, in first visible layer order. Treat `html` as untrusted. */
   readonly attributions: readonly Attribution[];
   /** Whether resources were missing when this frame was drawn. It stays true after a failed download. */
@@ -163,7 +163,7 @@ interface WireUpdate {
 interface WireFrame {
   readonly revision: number;
   readonly sequence: number;
-  readonly view: Required<ReadonlyView>;
+  readonly view: Required<Omit<ReadonlyView, 'pitch'>>;
   readonly width: number;
   readonly height: number;
   /** The pixels, unless there is a `bitmap`. */

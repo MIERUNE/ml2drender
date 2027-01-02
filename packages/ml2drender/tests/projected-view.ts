@@ -31,6 +31,7 @@ const style: StyleSpecification = {
 };
 
 const renderer = await MapRenderer.init(style, { wasm });
+await assert.rejects(renderer.projected(crs).renderView({ center, zoom, pitch: 30, width: 256, height: 128 }), /pitch/);
 const image = await renderer.projected(crs).renderView({ center, zoom, width: 256, height: 128 });
 const alpha = (px: number, py: number) => image.data[(py * image.width + px) * 4 + 3];
 assert.deepEqual([image.width, image.height], [256, 128]);

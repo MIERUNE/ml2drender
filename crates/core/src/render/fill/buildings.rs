@@ -97,6 +97,7 @@ pub(in crate::render) struct Building<'a> {
     bucket: &'a FillBucket,
     polygons: &'a [FillPolygon],
     triangles: &'a [u32],
+    outlines: &'a [[u32; 2]],
 }
 
 #[cfg(feature = "cpu-extrusion")]
@@ -104,8 +105,10 @@ pub(in crate::render) struct Building<'a> {
 pub(in crate::render) struct Footprint<'a> {
     pub(in crate::render) points: &'a [[f64; 2]],
     pub(in crate::render) ring_lens: &'a [usize],
-    /// Indices into `points`.
+    /// Indices into `points`. Empty if `outline` is enough, until `triangulate`.
     pub(in crate::render) triangles: &'a [u32],
+    /// For `raster::Scan`, if `Buildings::new` was to prefer it.
+    pub(in crate::render) outline: Option<&'a [[u32; 2]]>,
 }
 
 // Clip one triangle in tile x/y and metres above ground, before projection. Only the original ring edges become walls, never the cut edges.
@@ -183,6 +186,13 @@ pub(in crate::render) fn clip_wall(c: [f64; 3], d: [f64; 3], foot: f64) -> Optio
 
 #[cfg(feature = "cpu-extrusion")]
 impl Footprint<'_> {
+    /// The triangles of a footprint that came with an outline only.
+    pub(in crate::render) fn triangulate(&self) -> Vec<[u32; 3]> {
+        let (mut earcut, mut holes, mut indices) = (None, Vec::new(), Vec::new());
+        let triangles = FillPolygon::triangulate(self.points, self.ring_lens, &mut earcut, &mut holes, &mut indices);
+        triangles.as_chunks::<3>().0.to_vec()
+    }
+
     /// Keep the complete buffered ring for the roof profile and for real
     /// wall edges. Only triangles owned by this tile may cover the map.
     pub(in crate::render) fn roof_triangles<'a>(
@@ -224,6 +234,12 @@ impl Building<'_> {
             points: &self.bucket.points[p.points.clone()],
             ring_lens: &self.bucket.ring_lens[p.ring_lens.clone()],
             triangles: p.triangles.get().map_or(&[], |range| &self.triangles[range.clone()]),
+            outline: p
+                .outline
+                .get()
+                .filter(|_| p.triangles.get().is_none())
+                .map(|o| o.edges(self.outlines))
+                .filter(|edges| !edges.is_empty()),
         })
     }
 }
@@ -254,7 +270,17 @@ struct Evaluated {
 
 #[cfg(feature = "cpu-extrusion")]
 impl Buildings {
-    pub(in crate::render) fn new(layer: &Layer, ctx: &Ctx, tiles: &[TileFeatures]) -> Self {
+    /// `needed` is the part of a tile, in tile units, outside of which a footprint cannot matter.
+    /// `None` keeps the whole tile.
+    /// With `prefer_outlines`, a footprint inside its tile with a level roof of one color has an outline instead
+    /// of triangles where possible.
+    pub(in crate::render) fn new(
+        layer: &Layer,
+        ctx: &Ctx,
+        tiles: &[TileFeatures],
+        needed: impl Fn(&RenderTile) -> Option<[f64; 4]>,
+        prefer_outlines: bool,
+    ) -> Self {
         let paint_set = |key| layer.paint_properties().is_set(key);
         let layout_set = |key| layer.layout_properties().is_set(key);
         let patterned = paint_set(Paint::FillExtrusionPattern);
@@ -298,11 +324,23 @@ impl Buildings {
         };
 
         let (mut earcut, mut holes, mut scratch) = (None, Vec::new(), Vec::new());
+        let (mut edges, mut rings) = (Vec::new(), RingCheck::default());
         let mut out = Self { buckets: Vec::with_capacity(tiles.len()), all: Vec::new() };
         for (tile, tf) in tiles.iter().enumerate() {
             let bucket = fill_bucket_for_tile(layer, ctx, tf, rounding);
-            let mut triangles = bucket.triangles.borrow_mut();
+            // A varying opacity picks the compositor, so look at all of them in every view.
+            let needed = const_opacity.and_then(|_| needed(&tf.tile));
+            let unneeded = |p: &FillPolygon| {
+                needed.is_some_and(|[l, t, r, b]| {
+                    let [x0, y0, x1, y1] = p.bounds.map(f64::from);
+                    x1 < l || y1 < t || x0 > r || y0 > b
+                })
+            };
+            let (mut triangles, mut outlines) = (bucket.triangles.borrow_mut(), bucket.outline.borrow_mut());
             for &(index, ref polygons) in &bucket.groups {
+                if bucket.polygons[polygons.clone()].iter().all(unneeded) {
+                    continue;
+                }
                 let feature = &bucket.features[index];
                 let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
                 let layout = |key| ctx.eval(layer.layout(key), Some(feature), &tf.tile, ctx.transform.zoom);
@@ -330,10 +368,29 @@ impl Buildings {
                 };
                 let (base, wall, roof) = buildings.surfaces(height, paint);
                 if feature.ty == GeomType::Polygon {
-                    for p in &bucket.polygons[polygons.clone()] {
+                    for p in bucket.polygons[polygons.clone()].iter().filter(|p| !unneeded(p)) {
                         let points = &bucket.points[p.points.clone()];
-                        let rings = &bucket.ring_lens[p.ring_lens.clone()];
-                        p.ensure_triangles(points, rings, &mut triangles, &mut earcut, &mut holes, &mut scratch);
+                        let ring_lens = &bucket.ring_lens[p.ring_lens.clone()];
+                        if prefer_outlines
+                            && pattern.is_none()
+                            && const_shape == Some(RoofShape::Flat)
+                            && p.bounds.iter().all(|v| (0.0..=EXTENT as f32).contains(v))
+                            && p.boundary_lazy(
+                                points,
+                                ring_lens,
+                                &mut outlines,
+                                &mut triangles,
+                                &mut earcut,
+                                &mut holes,
+                                &mut scratch,
+                                &mut edges,
+                                &mut rings,
+                            )
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        p.ensure_triangles(points, ring_lens, &mut triangles, &mut earcut, &mut holes, &mut scratch);
                     }
                 }
                 out.all.push(Evaluated {
@@ -359,7 +416,7 @@ impl Buildings {
                     }),
                 });
             }
-            drop(triangles);
+            drop((triangles, outlines));
             out.buckets.push(bucket);
         }
         out
@@ -375,7 +432,7 @@ impl Buildings {
     pub(in crate::render) fn visit(&self, mut f: impl FnMut(usize, &Building)) {
         for group in self.all.chunk_by(|a, b| a.tile == b.tile) {
             let bucket = &*self.buckets[group[0].tile];
-            let triangles = bucket.triangles.borrow();
+            let (triangles, outlines) = (bucket.triangles.borrow(), bucket.outline.borrow());
             for b in group {
                 let building = Building {
                     feature: &bucket.features[b.feature],
@@ -391,6 +448,7 @@ impl Buildings {
                     bucket,
                     polygons: &bucket.polygons[b.polygons.clone()],
                     triangles: &triangles,
+                    outlines: &outlines,
                 };
                 f(b.tile, &building);
             }

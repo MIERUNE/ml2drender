@@ -353,7 +353,7 @@ pub(crate) fn draw(
             } else {
                 &[Paint::FillOpacity, Paint::FillColor]
             };
-            let plan = layer.fill_plan.get_or_init(|| Rc::new(layer.property_plan(keys.iter().copied())));
+            let plan = layer.fill_plan.get_or_init(|| std::sync::Arc::new(layer.property_plan(keys.iter().copied())));
             fill_scan = Some(PaintScan::new(ctx, layer, plan, &env));
         }
         let shared = [(first, 0..tile.bucket.polygons.len())];

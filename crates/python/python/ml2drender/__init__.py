@@ -45,7 +45,8 @@ class View:
     CRS: tile 0/0/0 of its grid) is ``512 * 2**zoom`` CSS pixels wide. ``bearing`` is degrees clockwise from north (in
     a CRS: from its y axis) of the direction that is up. The image is ``width`` x ``height`` CSS pixels (positive
     integers), times ``pixel_ratio`` in pixels. ``margin`` CSS pixels are drawn around it and cropped, so that labels
-    near the edge are placed as in a larger map.
+    near the edge are placed as in a larger map. ``pitch`` tilts a still image from 0 to 85 degrees.
+    Projected views require zero pitch.
     """
 
     center: tuple[float, float]
@@ -55,6 +56,7 @@ class View:
     bearing: float = 0.0
     pixel_ratio: float = 1.0
     margin: int = 0
+    pitch: float = 0.0
 
     @property
     def pixels(self) -> tuple[int, int]:
@@ -406,7 +408,11 @@ def _core_view(view: View, tiled: bool) -> _CoreView:
         if not math.isfinite(value):
             raise ValueError(f"{name} must be finite")
     width, height, pixel_ratio = _size(view.width, view.height, view.pixel_ratio)
-    return _CoreView(lng, lat, view.zoom, view.bearing, width, height, pixel_ratio, _margin(view.margin), tiled)
+    if not 0 <= view.pitch <= 85:
+        raise ValueError("pitch must be between 0 and 85")
+    return _CoreView(
+        lng, lat, view.zoom, view.bearing, width, height, pixel_ratio, _margin(view.margin), tiled, view.pitch
+    )
 
 
 def _core_box(
@@ -716,6 +722,8 @@ class ProjectedRenderer:
         zoom 0, turned around ``center`` by ``bearing``. Raises ``TypeError`` without a ``tile_matrix_set`` and
         ``ValueError`` for a center outside the CRS or a zoom that produces an empty or non-finite box."""
         lng, lat = view.center
+        if view.pitch != 0:
+            raise ValueError("projected views require pitch 0")
         if not all(math.isfinite(v) for v in (lng, lat, view.zoom, view.bearing)):
             raise ValueError("center, zoom and bearing must be finite")
         x, y = _native.project(self._projjson, lng, lat)

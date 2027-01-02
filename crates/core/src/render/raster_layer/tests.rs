@@ -228,7 +228,7 @@ fn parent_fade_simd_matches_scalar() {
         Texture::from_premultiplied(8, 8, px, false)
     };
     let child_tex = mk_tex(13);
-    let parent_tex = std::rc::Rc::new(mk_tex(97));
+    let parent_tex = std::sync::Arc::new(mk_tex(97));
     let k = crate::render::x4::K::new();
     let params_list = [
         RasterParams::default_paint(),
@@ -247,7 +247,8 @@ fn parent_fade_simd_matches_scalar() {
         let neutral = params.neutral_color();
         let shade4 = simd::Shade::new(params, neutral);
         for t in [0.0f32, 0.25, 0.63, 0.99] {
-            let fade = ParentFade { tex: std::rc::Rc::clone(&parent_tex), parent_id: TileId { z: 2, x: 1, y: 1 }, t };
+            let fade =
+                ParentFade { tex: std::sync::Arc::clone(&parent_tex), parent_id: TileId { z: 2, x: 1, y: 1 }, t };
             let [scale, ox, oy] = fade.part(&TileId { z: 4, x: 5, y: 6 }).unwrap();
             let fade4 = simd::Fade::new(ox as f32, oy as f32, scale as f32, t);
             let us = [0.05f32, 0.31, 0.67, 0.94];
@@ -355,13 +356,12 @@ fn neutral_scanlines_match_generic_quad_with_masks_and_occlusion() {
 fn projected_raster_selects_child_and_parent_mips_along_the_tilt() {
     use crate::render::gpu::picture::Pixels;
     use crate::reproject::{ProjectedView, Warp};
-    use std::rc::Rc;
 
     // All three probes are inside one tile. Its parent has half the
     // resolution on the ground, including where both use linear filtering.
     let view = ProjectedView::fit(&ml2d_projection::test_crs::geographic(), [40., 19., 60., 39.], 128, 1., 0);
     let (warp, _) = Warp::for_camera(&view, None, 55.).unwrap();
-    let texture = || Rc::new(Texture::from_premultiplied(512, 512, vec![[255; 4]; 512 * 512], true));
+    let texture = || std::sync::Arc::new(Texture::from_premultiplied(512, 512, vec![[255; 4]; 512 * 512], true));
     let tile = TileId { z: 1, x: 1, y: 0 };
     let child = texture();
     let fade = ParentFade { tex: texture(), parent_id: tile.parent_at(0), t: 0.5 };

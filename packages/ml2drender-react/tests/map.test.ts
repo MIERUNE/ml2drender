@@ -267,6 +267,18 @@ test('without onViewChange the page keeps its scrolling', async () => {
   assert.deepEqual(await canvas(), { takesWheel: false, touchAction: 'auto', tabIndex: -1 });
 });
 
+test('sessionOptions requests WebGPU and still draws a globe on the CPU', async () => {
+  await set({ mounted: false });
+  const execution = process.env.EXECUTION === 'main' ? 'main' : 'worker';
+  const module = page.waitForRequest(request => new URL(request.url()).pathname.endsWith('/ml2drender_webgpu.wasm'), { timeout: 5000 });
+  await Promise.all([
+    module,
+    set({ mounted: true, plain: true, webgpu: execution, base: 'globe', overlays: [{ id: 'red', order: 1 }] }),
+  ]);
+  await color('#ff0000', ...AREA);
+  assert.deepEqual(errors, []);
+});
+
 test('by default an invalid overlay is logged once and leaves the others alone', async () => {
   await set({ mounted: false });
   await set({ mounted: true, plain: true, overlays: [{ id: 'red', order: 1 }] });
