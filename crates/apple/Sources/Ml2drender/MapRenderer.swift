@@ -41,15 +41,18 @@ public struct View: Sendable, Hashable {
     public var width: Int
     public var height: Int
     public var bearing: Double
+    /// Camera tilt from 0 through 85 degrees. Projected views require zero.
+    public var pitch: Double
     public var pixelRatio: Double
     public var margin: Int
 
-    public init(center: LngLat, zoom: Double, width: Int, height: Int, bearing: Double = 0, pixelRatio: Double = 1, margin: Int = 0) {
+    public init(center: LngLat, zoom: Double, width: Int, height: Int, bearing: Double = 0, pitch: Double = 0, pixelRatio: Double = 1, margin: Int = 0) {
         self.center = center
         self.zoom = zoom
         self.width = width
         self.height = height
         self.bearing = bearing
+        self.pitch = pitch
         self.pixelRatio = pixelRatio
         self.margin = margin
     }
@@ -341,10 +344,11 @@ private func coreView(_ view: View, tiled: Bool) throws -> CoreView {
     where !value.isFinite {
         throw invalid("\(name) must be finite")
     }
+    guard (0...85).contains(view.pitch) else { throw invalid("pitch must be between 0 and 85") }
     try checkSize(view.width, view.height, view.pixelRatio)
     try checkMargin(view.margin)
     return CoreView(
-        lng: view.center.lng, lat: view.center.lat, zoom: view.zoom, bearing: view.bearing, width: view.width,
+        lng: view.center.lng, lat: view.center.lat, zoom: view.zoom, bearing: view.bearing, pitch: view.pitch, width: view.width,
         height: view.height, pixelRatio: view.pixelRatio, margin: view.margin, tiled: tiled
     )
 }
@@ -842,6 +846,7 @@ public struct ProjectedRenderer: Sendable {
     /// `center` by `bearing`. Throws ``Ml2drenderError/invalidArgument(_:)`` without a `tileMatrixSet` and for a
     /// center outside the CRS.
     public func renderView(_ view: View, globalState: Data? = nil, featureState: Data? = nil) async throws -> RenderedImage {
+        guard view.pitch == 0 else { throw invalid("projected views require pitch 0") }
         guard [view.center.lng, view.center.lat, view.zoom, view.bearing].allSatisfy(\.isFinite) else {
             throw invalid("center, zoom and bearing must be finite")
         }

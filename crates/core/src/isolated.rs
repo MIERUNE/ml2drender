@@ -43,6 +43,7 @@ impl IsolatedRenderer {
 
     forward! {
         set_view(view: View);
+        set_pitch(pitch: f64) -> bool;
         set_projected_view(view: &ProjectedView) -> Result<(), Error>;
         set_export_source(source: Option<&str>) -> Result<(), Error>;
         set_global_state_json(json: Option<&str>) -> Result<(), Error>;

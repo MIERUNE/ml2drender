@@ -14,7 +14,7 @@ export type MapCanvasProjection = 'mercator' | GlobeProjection;
  * {@link DisplaySession}, and {@link WorkerMapSession}.
  */
 export interface MapCanvasSession {
-  readonly presented: { getSnapshot(): { readonly view: Required<ReadonlyView> } | undefined };
+  readonly presented: { getSnapshot(): { readonly view: Required<Omit<ReadonlyView, 'pitch'>> } | undefined };
   /** Pass the new revision when publishing a camera or style to bypass resource batching. */
   subscribe(invalidate: (revision?: number) => void): () => void;
   render(nowMs?: number, hints?: RenderHints): Promise<DisplayFrame | undefined>;
