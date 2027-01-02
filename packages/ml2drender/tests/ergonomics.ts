@@ -1005,7 +1005,7 @@ console.log('ok: session routing, host clock and progressive resource ownership'
 
 // 1. Layer edits (paint, layout, filter, zoom-range, atomic rollback, ttlMs: 0 replay).
 {
-  const r = await MapRenderer.init(polygonStyle, { wasm, cache: { ttlMs: Infinity } });
+  const r = await ContinuousRenderer.init(polygonStyle, { wasm, cache: { ttlMs: Infinity } });
   const initial = await r.renderView(view);
   assert.equal(initial.isLoading, false);
   assert.equal(initial.isFading, false);
@@ -1042,7 +1042,7 @@ console.log('ok: session routing, host clock and progressive resource ownership'
   await assert.rejects(setLayerZoomRange(r, 'fill', Number.NaN, null), RangeError);
 
   // Edits persist even across fresh cores when ttlMs is 0.
-  const zeroTtl = await MapRenderer.init(polygonStyle, { wasm, cache: { ttlMs: 0 } });
+  const zeroTtl = await ContinuousRenderer.init(polygonStyle, { wasm, cache: { ttlMs: 0 } });
   await setPaintProperty(zeroTtl, 'fill', 'fill-color', '#0000ff');
   assert.deepEqual(centerPixel((await zeroTtl.renderView(view)).data, 64), [0, 0, 255, 255]);
 
@@ -1067,7 +1067,7 @@ console.log('ok: layer edits, rollback, and ttlMs=0 replay');
       },
     } };
   });
-  const r = await MapRenderer.init(polygonStyle, { wasm, cache: { ttlMs: 100, reuseStyle: true } })
+  const r = await ContinuousRenderer.init(polygonStyle, { wasm, cache: { ttlMs: 100, reuseStyle: true } })
     .finally(() => spy.mock.restore());
   let now = 1;
   const clock = mock.method(performance, 'now', () => now);

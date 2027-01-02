@@ -93,7 +93,7 @@ interface NativeRenderer {
 }
 
 interface Binding extends CameraMath {
-  Renderer: new (style: string) => NativeRenderer;
+  Renderer: new (style: string, fixed?: boolean) => NativeRenderer;
   validateOverlay(style: string): void;
   validateStyle(style: string): void;
   /** Box (4 numbers), height over width, CRS units per CSS pixel at zoom 0. */
@@ -172,13 +172,14 @@ class NativeBackend implements Backend {
   readonly #clock: () => number;
   readonly #tiles: TileRetention;
   readonly #queryable: boolean;
+  readonly #fixed: boolean;
   readonly #glJsBreaks: boolean;
   readonly sourceFilters?: string;
   /** The reused core (none with a TTL of 0). */
   #core: Core | undefined;
   #ticket = 0;
 
-  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, glJsBreaks: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
+  constructor(style: string, snapshot: StyleSnapshot, loadResource: NonNullable<InitOptions['loadResource']>, ttlMs: number, tiles: TileRetention, clock: () => number, queryable: boolean, glJsBreaks: boolean, fixed: boolean, sourceFilters?: string, onResourceError?: InitOptions['onResourceError']) {
     this.#style = style;
     this.snapshot = snapshot;
     this.#loadResource = loadResource;
@@ -187,6 +188,7 @@ class NativeBackend implements Backend {
     this.#clock = clock;
     this.#tiles = tiles;
     this.#queryable = queryable;
+    this.#fixed = fixed;
     this.#glJsBreaks = glJsBreaks;
     this.sourceFilters = sourceFilters;
   }
@@ -463,7 +465,7 @@ class NativeBackend implements Backend {
   }
 
   #createNative(style: string): NativeRenderer {
-    const native = new binding.Renderer(style);
+    const native = new binding.Renderer(style, this.#fixed);
     if (this.#queryable) native.enableFeatureQueries();
     if (this.#glJsBreaks) native.setGlJsLineBreaks(true);
     if (this.#ttlMs === 0 || this.#tiles !== 'lru') {
@@ -544,7 +546,7 @@ function createBackend(style: StyleSpecification, options: InitOptions, session?
   const filters = sourceFiltersJson(options);
   const { queryable = false } = session ?? {};
   const prepared = prepareStyle(style, filters, session ? 'session' : undefined);
-  return new NativeBackend(...prepared, options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), filters, options.onResourceError);
+  return new NativeBackend(...prepared, options.loadResource ?? fetchResource, ttlMs, cacheTiles(options), cacheClock(options), queryable, glJsLineBreaks(options), !session, filters, options.onResourceError);
 }
 
 /** Create a declarative map session. The first submission initializes the renderer. */

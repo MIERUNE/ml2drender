@@ -22,11 +22,30 @@ These profiles use [`0e686809`](https://github.com/MIERUNE/ml2drender/commit/0e6
 
 ## Dropped prototypes
 
-Three prototypes were measured against an unchanged build and dropped.
+Two prototypes were measured against an unchanged build and dropped.
 
 - **Skip the end cuts on rows away from both ends of a thin segment** (`rasterize_segment`). Pixels matched in 198 views, but drawing only the line layers changed by −1.9% in Liberty and −0.5% in VersaTiles over 120 pairs, with the prototype faster in just 68 and 63 of them. Whole views showed no gain. Earlier attempts to shade these rows four pixels at a time (#332, #334, #705) were closed as well.
 - **Read one- and two-byte tag indices directly in `tinymvt`'s selective decoder.** Scanning tags is the largest single part of delivery in Liberty. Decoding real tiles took 0.7–5.2% less time, which is under 0.3% of a Liberty render. It can go along with another `tinymvt` change.
-- **Avoid the layer declarations that `LayerEditor` stores for later edits** (ml-style-vm 0.2.4). Reusing one buffer gave no consistent gain. Leaving them out entirely would save about 3.3 ms in Americana and 0.1–0.4 ms in the other four styles, and only when a style is compiled. Building them on the first edit instead means keeping the parsed style in memory or parsing it again. Reusing a `CompiledStyle` already avoids this cost for later images.
+
+## Skipping what only edits need
+
+A third idea was dropped at first, because building the layer declarations of `LayerEditor` on the first edit would mean keeping the parsed style or parsing it again. Renderers of independent images never edit layers, though, so since 2027-01-02 they compile their styles without an editor (`CompiledStyle::compile_fixed`). Sessions still keep one.
+
+On Wasm, a new `MapRenderer` with `ttlMs: 0` per 512 px tile took this much less CPU time. The tiles are eight z14 tiles of central Tokyo from OpenFreeMap, without sprites. Americana was pointed at the same tiles.
+
+| Style | Pairs | Median CPU time | Paired change |
+| --- | ---: | ---: | ---: |
+| OpenFreeMap Liberty | 831 | 12.1 → 12.0 ms | −1.6% |
+| OpenFreeMap Bright | 404 | 20.7 → 20.5 ms | −1.4% |
+| Americana | 338 | 30.9 → 27.8 ms | −9.9% |
+
+The saving is a fixed time per style, so cheaper tiles gain more: on eight others, where Liberty takes 6.5 ms, the changes were −3.0%, −2.5% and −11.1%. Pixels matched, and the module grew by 75 bytes compressed. Renderers that reuse a compiled style gain this only on the first image.
+
+To repeat the comparison, run `pnpm build:wasm` in a checkout from before the change and in one with it.
+
+```sh
+node docs/measurements/first-static-render.ts <before> <after> https://tiles.openfreemap.org/styles/liberty
+```
 
 ## Other changes to leave alone
 

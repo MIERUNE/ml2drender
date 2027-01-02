@@ -73,6 +73,10 @@ impl Source {
     }
 }
 
+fn not_editable() -> Error {
+    Error::Style("layers cannot be edited: invalid declarations or a style compiled for drawing only".into())
+}
+
 pub(crate) fn invalid_source(id: &str) -> Error {
     Error::Style(format!("invalid or unsupported source {id:?}"))
 }
@@ -513,12 +517,7 @@ impl Renderer {
 
     fn apply_declarations(&mut self, edits: &[LayerEdit<'_>]) -> Result<(), Error> {
         if edits.is_empty() {
-            return self
-                .style
-                .editor
-                .as_ref()
-                .map(|_| ())
-                .ok_or_else(|| Error::Style("invalid layer declarations".into()));
+            return self.style.editor.as_ref().map(|_| ()).ok_or_else(not_editable);
         }
         self.settle_hits();
         // A failed or empty batch must leave the shared style attached.
@@ -531,7 +530,7 @@ impl Renderer {
         {
             return Err(Error::Style("style identity space exhausted".into()));
         }
-        let editor = style.editor.as_mut().ok_or_else(|| Error::Style("invalid layer declarations".into()))?;
+        let editor = style.editor.as_mut().ok_or_else(not_editable)?;
         let changes = editor.apply_edits(edits.iter().cloned()).map_err(Error::StyleDiagnostics)?;
         let membership = !changes.inserted().is_empty() || !changes.removed().is_empty();
         let moved = changes.order_changed();
@@ -1141,6 +1140,22 @@ mod tests {
             {"id":"b","ref":"a","paint":{"fill-color":"blue"}},
             {"id":"border","type":"line","source":"s","paint":{"line-width":2}}
         ]})
+    }
+
+    #[test]
+    fn fixed_styles_draw_alike_and_reject_only_layer_edits() {
+        let doc = example();
+        let view = View { tiled: false, ..View::tile(0, 0, 0, 128) };
+        let expected = Renderer::new(&doc.to_string(), view).unwrap().render().unwrap();
+        let mut r = Renderer::new_fixed(&doc.to_string(), view).unwrap();
+        assert!(r.render().unwrap() == expected);
+        for edits in ["[]", r#"[{"type":"paint","id":"a","property":"fill-color","value":"green"}]"#] {
+            assert!(r.apply_layer_edits_json(edits).unwrap_err().to_string().contains("cannot be edited"), "{edits}");
+        }
+        assert!(r.render().unwrap() == expected);
+        r.set_style(&doc.to_string()).unwrap();
+        r.set_paint_property("b", "fill-color", "green").unwrap();
+        assert!(r.render().unwrap() != expected);
     }
 
     #[test]

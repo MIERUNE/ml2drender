@@ -94,6 +94,39 @@ test('a lost device shows the map on the CPU until there is another', async t =>
   await page.close();
 });
 
+test('devices lost long after each other are all replaced', async () => {
+  const { page, errors, run } = await open();
+  same(await run('open', 'main'));
+  // More often than a machine that loses them one after the other may.
+  for (let i = 0; i < 5; i++) {
+    await run('later', 61_000);
+    assert.equal(await run('replace'), 1, `loss ${i}`);
+    same(await run('move', 340 + i, 320));
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('a GPU out of memory gets another try, and other errors do not', async () => {
+  const { page, run } = await open();
+  same(await run('open', 'main'));
+  const full = await run('fail', 'memory');
+  assert.match(full.fallback!, /reported an error/);
+  same(full, 'cpu', 0);
+  assert.equal(full.devices, 1, 'there is time before the next device');
+  const again = await run('recover');
+  same(again);
+  assert.equal(again.devices, 2);
+  same(await run('move', 350, 320));
+  const wrong = await run('fail', 'validation');
+  same(wrong, 'cpu', 0);
+  await new Promise(resolve => setTimeout(resolve, 6000));
+  const moved = await run('move', 340, 310);
+  same(moved, 'cpu', 0);
+  assert.match(moved.fallback!, /reported an error/);
+  await page.close();
+});
+
 test('a browser without WebGPU shows the map on the CPU', async () => {
   const { page, run } = await open(async page => { await page.addInitScript(() => { Object.defineProperty(navigator, 'gpu', { value: undefined }); }); });
   const state = await run('open', 'main');

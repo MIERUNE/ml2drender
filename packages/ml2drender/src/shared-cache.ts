@@ -25,7 +25,7 @@ export interface CacheOptions {
   maxAgeMs?: number;
 }
 
-interface Entry { handle: number; bytes: number }
+interface Entry { handle: number; bytes: number; fixed: boolean }
 
 /** @internal */
 export class Styles {

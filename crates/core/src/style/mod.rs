@@ -120,6 +120,7 @@ fn state_reader(index: usize, layer: &Layer) -> Option<StateReader> {
 
 #[derive(Clone)]
 pub struct Style {
+    /// `None` if the declarations are ambiguous or the style is compiled for drawing only.
     pub(crate) editor: Option<ex::style::LayerEditor>,
     pub sprites: Vec<crate::sprite::SpriteSpec>,
     pub glyphs: Option<String>,
@@ -173,13 +174,26 @@ impl Style {
     }
 
     pub(crate) fn parse_with_filters(json: J, filters: serde_json::Map<String, J>) -> Result<Self, crate::Error> {
+        Self::parse_using(json, filters, true)
+    }
+
+    /// Skip the declarations kept for later edits. Layers compile as in [`Self::parse_with_filters`].
+    pub(crate) fn parse_fixed(json: J, filters: serde_json::Map<String, J>) -> Result<Self, crate::Error> {
+        Self::parse_using(json, filters, false)
+    }
+
+    fn parse_using(json: J, filters: serde_json::Map<String, J>, editable: bool) -> Result<Self, crate::Error> {
         #[cfg(feature = "font-faces")]
         let font_faces = crate::symbol::opentype::FontFaces::parse(&json["font-faces"]).map(Rc::new);
         // The style VM reads the transitions of layer paint, but not those of `sky` and `light`.
         let atmosphere_timing = ["/sky/atmosphere-blend-transition", "/light/position-transition"]
             .map(|path| json.pointer(path).map(crate::render::atmosphere::parse_timing).unwrap_or_default());
         // Keep lenient rendering of malformed styles without exposing ambiguous edits.
-        let (parsed, editor) = ex::style::Style::parse_lenient_with_editor(json);
+        let (parsed, editor) = if editable {
+            ex::style::Style::parse_lenient_with_editor(json)
+        } else {
+            (ex::style::Style::parse_lenient(json), None)
+        };
         let parts = parsed.into_parts();
         let source_filters = SourceFilters::compile(filters, parts.global_state)?;
         #[cfg(feature = "cpu-extrusion")]

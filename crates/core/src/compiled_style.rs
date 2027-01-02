@@ -21,6 +21,9 @@ pub struct CompiledStyle {
     pub(crate) sources: HashMap<String, CompiledSource>,
 }
 
+/// Passed as a pointer so that every caller shares one copy of [`CompiledStyle::compile_using`].
+pub(crate) type Parse = fn(J, serde_json::Map<String, J>) -> Result<style::Style, Error>;
+
 impl CompiledStyle {
     /// Check a session overlay in its own namespace before mixing it with the
     /// base. The session suspends layers waiting for a local source. All other
@@ -63,7 +66,13 @@ impl CompiledStyle {
     /// `ml2drender:source-filters`. A layer then draws the features passing both its own filter and its source's, also
     /// after layer edits. Exported tiles are not filtered.
     pub fn compile(style_json: &str) -> Result<Self, Error> {
-        Self::compile_using(style_json, false, style::Style::parse_with_filters)
+        Self::compile_using(style_json, false, style::Style::parse_with_filters as Parse)
+    }
+
+    /// Like [`compile`](Self::compile) for a style whose layers are never edited, which takes less time and
+    /// memory. Layer edits on its renderers fail. They can still replace the whole style.
+    pub fn compile_fixed(style_json: &str) -> Result<Self, Error> {
+        Self::compile_using(style_json, false, style::Style::parse_fixed as Parse)
     }
 
     /// Snapshot host glyphs before running inline source filters. A change of

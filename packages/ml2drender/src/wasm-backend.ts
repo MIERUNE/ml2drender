@@ -66,6 +66,8 @@ export interface BackendSettings {
   onArrival?: () => void;
   /** Draws with WebGPU if it can, or says why not. */
   painter?: GpuPainter | string;
+  /** Independent images never edit layers. Their styles skip what only edits need. */
+  fixed: boolean;
 }
 
 /** The core in WASM, with resources fetched once for overlapping renders. */
@@ -741,13 +743,13 @@ export class WasmBackend implements Backend {
     const scope = this.settings.shared?.acquire(w, this.settings.clock());
     let handle: number;
     if (style instanceof Uint8Array) {
-      handle = withBytes(w, style, (ptr, len) => create(ptr, len, ...args));
+      handle = withBytes(w, style, (ptr, len) => create(ptr, len, ...args, +this.settings.fixed));
     } else {
       // A local font table belongs to just this renderer. Composed overlays
       // that could not be replayed as edits must also stay out of shared storage.
       const reusable = this.settings.reuseStyle && !this.snapshot.composed && !(scope && isLocalStyle(style));
-      const cached = reusable ? cachedStyle(w, style, this.snapshot.baseLayerCount, scope?.styles) : undefined;
-      const id = cached ?? compileHandle(this.wasm, style);
+      const cached = reusable ? cachedStyle(w, style, this.snapshot.baseLayerCount, scope?.styles, this.settings.fixed) : undefined;
+      const id = cached ?? compileHandle(this.wasm, style, this.settings.fixed);
       // A normal failure returns zero. On a trap the whole instance is discarded
       // and even freeing a temporary handle would call into a broken allocator.
       handle = this.wasm.renderer_from_style(id, ...args);

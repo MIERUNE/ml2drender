@@ -37,7 +37,7 @@ impl Renderer {
 impl Renderer {
     #[new]
     fn new(py: Python<'_>, style: &str) -> PyResult<Self> {
-        let core = py.detach(|| IsolatedRenderer::new(style)).map_err(error)?;
+        let core = py.detach(|| IsolatedRenderer::new_fixed(style)).map_err(error)?;
         Ok(Renderer(Mutex::new(core)))
     }
 

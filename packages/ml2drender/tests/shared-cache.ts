@@ -3,6 +3,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createCache, createMapSession, type SharedCache, type InitOptions, MapRenderer, type StyleSpecification } from '../src/index.ts';
+import { Styles } from '../src/shared-cache.ts';
+import { cachedStyle, sharedWasm } from '../src/wasm-bridge.ts';
+import { wasmLimit } from '../src/wasm-memory.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 
@@ -300,3 +303,22 @@ assert.deepEqual(requests, []);
 ahead.dispose();
 await assert.rejects(ahead.preloadGlyphs(template, latin, letters, wasm), /disposed/);
 console.log('ok: preloaded glyphs, missing ones, their limit and clear');
+
+// An independent image compiles its style without what edits need. A session sharing the cache
+// needs an editable one, which images can then use too. Look at the handles: a session whose edit
+// fails replaces the whole style, so its pixels would not show the mistake.
+{
+  const w = await sharedWasm(wasm, wasmLimit(wasm));
+  const scope = new Styles();
+  const json = JSON.stringify(base);
+  const handle = (fixed: boolean) => cachedStyle(w, json, 1, scope, fixed)!;
+  const image = handle(true);
+  assert.equal(handle(true), image);
+  const editable = handle(false);
+  assert.notEqual(editable, image, 'a session does not take a style without edit support');
+  assert.equal(handle(false), editable);
+  assert.equal(handle(true), editable, 'an image takes the editable style');
+  assert.equal(scope.entries.size, 1);
+  w.style_free(editable);
+}
+console.log('ok: images and sessions share editable styles only');

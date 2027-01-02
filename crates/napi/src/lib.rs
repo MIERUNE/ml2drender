@@ -207,9 +207,11 @@ impl Renderer {
 #[napi]
 impl Renderer {
     /// The host points it at a view (`set_view` or `set_projected_view`) before the first `needs`.
+    /// A `fixed` style takes less time to compile, but rejects layer edits.
     #[napi(constructor)]
-    pub fn new(style: String) -> Result<Self> {
-        let renderer = IsolatedRenderer::new(&style).map_err(error)?;
+    pub fn new(style: String, fixed: Option<bool>) -> Result<Self> {
+        let new = if fixed == Some(true) { IsolatedRenderer::new_fixed } else { IsolatedRenderer::new };
+        let renderer = new(&style).map_err(error)?;
         Ok(Renderer { inner: Some(Arc::new(Mutex::new(renderer))) })
     }
 

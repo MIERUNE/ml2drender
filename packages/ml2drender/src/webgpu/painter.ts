@@ -5,6 +5,8 @@ import { Executor } from './executor.ts';
 const MODULE_URL = () => new URL('../../wasm/ml2drender_webgpu.wasm', import.meta.url).href;
 /** Waits before asking for a new device. A machine that keeps losing it stays on the CPU. */
 const RETRY_MS = [0, 5000, 30_000];
+/** A device that has worked for so long starts the waits over. A map can stay open for days. */
+const STEADY_MS = 60_000;
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
@@ -23,12 +25,15 @@ export async function createPainter(invalidate: () => void, module?: WebAssembly
 
   async function open() {
     let failed = false;
+    const opened = performance.now();
     const next: Executor = await Executor.create(canvas, error => {
       // The picture may be incomplete, and the same frame would fail again.
       console.error(error.message);
       if (failed || executor !== next) return;
       failed = true;
       stop(next, `WebGPU reported an error: ${error.message}`);
+      // Except that memory can become free, such as what this device held for earlier views. Give it time.
+      if (error instanceof GPUOutOfMemoryError) retry(opened, 1);
     });
     if (disposed) return next.destroy();
     if (!next.reaches(canvas)) {
@@ -39,7 +44,7 @@ export async function createPainter(invalidate: () => void, module?: WebAssembly
     void next.lost.then(({ message: text }) => {
       if (executor !== next) return;
       stop(next, `The GPU device was lost. ${text}`.trim());
-      retry();
+      retry(opened);
     });
   }
 
@@ -50,7 +55,10 @@ export async function createPainter(invalidate: () => void, module?: WebAssembly
     if (!disposed) invalidate();
   }
 
-  function retry() {
+  /** Ask for another device, after at least the wait number `from`. `opened` is when the last one came, if it did. */
+  function retry(opened = Infinity, from = 0) {
+    if (performance.now() - opened >= STEADY_MS) losses = 0;
+    losses = Math.max(losses, from);
     const wait = RETRY_MS[losses++];
     if (disposed || wait === undefined) return;
     timer = setTimeout(() => {
