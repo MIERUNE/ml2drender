@@ -34,6 +34,7 @@ export interface WasmExports extends CacheExports, MemoryExports {
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_reuse_projected_views?(handle: number, enabled: number): void;
   renderer_set_ticket(handle: number, ticket: number): void;
+  renderer_end_ticket(handle: number, ticket: number): void;
   renderer_trim_tiles(handle: number, keepParent: number): void;
   renderer_set_keep_buckets(handle: number, keep: number): void;
   renderer_set_glyph_cache(handle: number, cache: number): void;

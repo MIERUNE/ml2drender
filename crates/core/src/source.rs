@@ -364,8 +364,8 @@ pub(crate) struct TileCache {
     pub(crate) other_density: HashMap<TileId, Option<TileData>>,
     /// Expired tiles, likewise used until replaced. May name tiles that are no longer kept.
     pub(crate) stale_tiles: hash::HashSet<TileId>,
-    /// The latest `Renderer::clock` each data tile was needed or provided at.
-    pub(crate) last_used: std::cell::RefCell<HashMap<TileId, u64>>,
+    /// The draws that needed each data tile, including tiles still to arrive.
+    pub(crate) last_used: std::cell::RefCell<HashMap<TileId, Uses>>,
 }
 
 impl TileCache {
@@ -380,8 +380,9 @@ impl TileCache {
         self.stale_tiles = self.tiles.keys().chain(self.other_density.keys()).copied().collect();
     }
 
-    fn evict(&mut self, keep_since: u64) -> hash::HashSet<TileId> {
-        let evicted = evict_old(self.last_used.get_mut(), keep_since);
+    fn evict(&mut self, live: LiveTickets) -> hash::HashSet<TileId> {
+        let (tiles, other) = (&self.tiles, &self.other_density);
+        let evicted = evict_old(self.last_used.get_mut(), live, |id| tiles.contains_key(id) || other.contains_key(id));
         if !evicted.is_empty() {
             self.tiles.retain(|id, _| !evicted.contains(id));
             self.other_density.retain(|id, _| !evicted.contains(id));
@@ -426,15 +427,15 @@ pub(crate) enum SourceStorage {
         tiled: TileCache,
         vector: VectorCache,
         /// A hot parent can supply many distinct overzoom children. Age those slices separately.
-        slice_last_used: std::cell::RefCell<HashMap<(TileId, TileId), u64>>,
+        slice_last_used: std::cell::RefCell<HashMap<(TileId, TileId), Uses>>,
         /// Whether tiles keep every source layer, not only the style's (once exported).
         all_layers: bool,
         /// Zoom bounds and property reads by MVT layer.
         requirements: Rc<HashMap<String, LayerRequirements>>,
     },
     GeoJson {
-        /// The latest `Renderer::clock` each canonical tile was needed at.
-        last_used: std::cell::RefCell<HashMap<TileId, u64>>,
+        /// The draws that needed each canonical tile.
+        last_used: std::cell::RefCell<HashMap<TileId, Uses>>,
         vector: VectorCache,
         /// Per-tile `(world, row)` ordinal tables for large edited GeoJSON tiles (enabling O(log N)
         /// in-place tile patching without adding any memory to static or cold renders).
@@ -642,7 +643,7 @@ impl Source {
     }
 
     #[inline]
-    pub(crate) fn last_used(&self) -> Option<&std::cell::RefCell<HashMap<TileId, u64>>> {
+    pub(crate) fn last_used(&self) -> Option<&std::cell::RefCell<HashMap<TileId, Uses>>> {
         match &self.storage {
             SourceStorage::Vector { tiled, .. }
             | SourceStorage::Raster { tiled }
@@ -743,7 +744,7 @@ impl Source {
     }
 
     #[cfg(test)]
-    pub(crate) fn slice_last_used(&self) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId), u64>>> {
+    pub(crate) fn slice_last_used(&self) -> Option<&std::cell::RefCell<HashMap<(TileId, TileId), Uses>>> {
         match &self.storage {
             SourceStorage::Vector { slice_last_used, .. } => Some(slice_last_used),
             _ => None,
@@ -966,8 +967,8 @@ impl Source {
                     slice_last_used
                         .get_mut()
                         .iter()
-                        .filter(|&(&(id, _), &ticket)| {
-                            ticket == clock && matches!(tiled.tiles.get(&id), Some(Some(TileData::Vector(_))))
+                        .filter(|&(&(id, _), uses)| {
+                            uses.contains(clock) && matches!(tiled.tiles.get(&id), Some(Some(TileData::Vector(_))))
                         })
                         .map(|(&(id, _), _)| id)
                         .min()
@@ -995,19 +996,19 @@ impl Source {
         }
     }
 
-    /// Evict least recently used tiles and overzoom slices older than `keep_since` beyond
+    /// Evict least recently used tiles and overzoom slices that no `live` draw needs beyond
     /// `MAX_CACHED_TILES`, together with all derived caches built from them.
-    pub(crate) fn evict(&mut self, keep_since: u64) {
+    pub(crate) fn evict(&mut self, live: LiveTickets) {
         match &mut self.storage {
             SourceStorage::Vector { tiled, vector, slice_last_used, .. } => {
-                let evicted = tiled.evict(keep_since);
+                let evicted = tiled.evict(live);
                 let slices = slice_last_used.get_mut();
                 if !evicted.is_empty() {
                     slices.retain(|(data, _), _| !evicted.contains(data));
                 }
                 // A child can own a full set of geometry buckets even when
                 // every child uses the same cached parent tile.
-                let expired = evict_old(slices, keep_since);
+                let expired = evict_old(slices, live, |_| true);
                 #[cfg(test)]
                 cache_profile::record(|c| c.tile_evictions += evicted.len());
                 if evicted.is_empty() && expired.is_empty() {
@@ -1025,7 +1026,7 @@ impl Source {
                 });
             }
             SourceStorage::GeoJson { last_used, vector, geojson_tile_rows } => {
-                let evicted = evict_old(last_used.get_mut(), keep_since);
+                let evicted = evict_old(last_used.get_mut(), live, |_| true);
                 #[cfg(test)]
                 cache_profile::record(|c| c.tile_evictions += evicted.len());
                 if evicted.is_empty() {
@@ -1043,12 +1044,12 @@ impl Source {
                 });
             }
             SourceStorage::Raster { tiled } => {
-                let _evicted = tiled.evict(keep_since);
+                let _evicted = tiled.evict(live);
                 #[cfg(test)]
                 cache_profile::record(|c| c.tile_evictions += _evicted.len());
             }
             SourceStorage::RasterDem { tiled, dem_tiles, .. } => {
-                let evicted = tiled.evict(keep_since);
+                let evicted = tiled.evict(live);
                 #[cfg(test)]
                 cache_profile::record(|c| c.tile_evictions += evicted.len());
                 if !evicted.is_empty() {
@@ -1062,10 +1063,45 @@ impl Source {
     }
 }
 
-/// Records that `id` is needed at `clock`: the latest clock wins, whatever the call order.
-pub(crate) fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, u64>, id: K, clock: u64) {
-    let t = last_used.entry(id).or_insert(clock);
-    *t = (*t).max(clock);
+/// The tickets (`Renderer::clock`) of the draws that needed a tile.
+#[derive(Debug)]
+pub(crate) struct Uses {
+    /// The latest one orders tiles for eviction.
+    last: u64,
+    /// Earlier ones, which may outlive `last`. Eviction drops those that ended.
+    earlier: Vec<u64>,
+}
+
+impl Uses {
+    fn contains(&self, ticket: u64) -> bool {
+        self.last == ticket || self.earlier.contains(&ticket)
+    }
+
+    fn live(&self, live: LiveTickets) -> bool {
+        live.contains(self.last) || self.earlier.iter().any(|&t| live.contains(t))
+    }
+}
+
+/// Draws that may still need their tiles: tickets from `since` on, except those that `ended`.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveTickets<'a> {
+    pub(crate) since: u64,
+    pub(crate) ended: &'a hash::HashSet<u64>,
+}
+
+impl LiveTickets<'_> {
+    fn contains(self, ticket: u64) -> bool {
+        ticket >= self.since && !self.ended.contains(&ticket)
+    }
+}
+
+/// Records that the draw at `clock` needs `id`, whatever the call order.
+pub(crate) fn stamp<K: Eq + std::hash::Hash>(last_used: &mut HashMap<K, Uses>, id: K, clock: u64) {
+    let uses = last_used.entry(id).or_insert(Uses { last: clock, earlier: Vec::new() });
+    if !uses.contains(clock) {
+        uses.earlier.push(clock.min(uses.last));
+        uses.last = clock.max(uses.last);
+    }
 }
 
 /// Global byte budget for retained decoded tiles and derived layer buckets across all sources.
@@ -1140,32 +1176,32 @@ impl Source {
         }
     }
 
-    /// Append all entries older than `keep_since` that can be evicted to shed memory.
-    pub(crate) fn evictable_entries(&self, keep_since: u64, src_idx: usize, out: &mut Vec<EvictCandidate>) {
+    /// Append all entries that no `live` draw needs, which can be evicted to shed memory.
+    pub(crate) fn evictable_entries(&self, live: LiveTickets, src_idx: usize, out: &mut Vec<EvictCandidate>) {
         match &self.storage {
             SourceStorage::Vector { tiled, slice_last_used, .. } => {
-                for (&id, &clock) in tiled.last_used.borrow().iter() {
-                    if clock < keep_since {
-                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Data(id) });
+                for (&id, uses) in tiled.last_used.borrow().iter() {
+                    if !uses.live(live) {
+                        out.push(EvictCandidate { clock: uses.last, src_idx, entry: EvictEntry::Data(id) });
                     }
                 }
-                for (&(data, tile), &clock) in slice_last_used.borrow().iter() {
-                    if clock < keep_since {
-                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Slice(data, tile) });
+                for (&(data, tile), uses) in slice_last_used.borrow().iter() {
+                    if !uses.live(live) {
+                        out.push(EvictCandidate { clock: uses.last, src_idx, entry: EvictEntry::Slice(data, tile) });
                     }
                 }
             }
             SourceStorage::GeoJson { last_used, .. } => {
-                for (&id, &clock) in last_used.borrow().iter() {
-                    if clock < keep_since {
-                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::GeoJson(id) });
+                for (&id, uses) in last_used.borrow().iter() {
+                    if !uses.live(live) {
+                        out.push(EvictCandidate { clock: uses.last, src_idx, entry: EvictEntry::GeoJson(id) });
                     }
                 }
             }
             SourceStorage::Raster { tiled } | SourceStorage::RasterDem { tiled, .. } => {
-                for (&id, &clock) in tiled.last_used.borrow().iter() {
-                    if clock < keep_since {
-                        out.push(EvictCandidate { clock, src_idx, entry: EvictEntry::Data(id) });
+                for (&id, uses) in tiled.last_used.borrow().iter() {
+                    if !uses.live(live) {
+                        out.push(EvictCandidate { clock: uses.last, src_idx, entry: EvictEntry::Data(id) });
                     }
                 }
             }
@@ -1296,17 +1332,27 @@ impl Source {
 
 pub(crate) const MAX_CACHED_TILES: usize = 8;
 
+/// Forgets and returns the least recently used entries beyond `MAX_CACHED_TILES` that no `live`
+/// draw needs. Entries not `loaded` only record who waits for a tile, and do not count.
 pub(crate) fn evict_old<K: Copy + Ord + std::hash::Hash>(
-    last_used: &mut HashMap<K, u64>,
-    keep_since: u64,
+    last_used: &mut HashMap<K, Uses>,
+    live: LiveTickets,
+    loaded: impl Fn(&K) -> bool,
 ) -> hash::HashSet<K> {
-    if last_used.len() <= MAX_CACHED_TILES {
+    let mut count = 0;
+    last_used.retain(|id, uses| {
+        uses.earlier.retain(|&t| live.contains(t));
+        let loaded = loaded(id);
+        count += usize::from(loaded);
+        loaded || uses.live(live)
+    });
+    if count <= MAX_CACHED_TILES {
         return Default::default();
     }
-    let excess = last_used.len() - MAX_CACHED_TILES;
-    let mut old: Vec<_> = last_used.iter().filter(|&(_, &t)| t < keep_since).map(|(&id, &t)| (t, id)).collect();
+    let mut old: Vec<_> =
+        last_used.iter().filter(|(_, uses)| !uses.live(live)).map(|(&id, uses)| (uses.last, id)).collect();
     crate::sort_cold_by(&mut old, Ord::cmp);
-    let evicted: hash::HashSet<_> = old.into_iter().take(excess).map(|(_, id)| id).collect();
+    let evicted: hash::HashSet<_> = old.into_iter().take(count - MAX_CACHED_TILES).map(|(_, id)| id).collect();
     last_used.retain(|id, _| !evicted.contains(id));
     evicted
 }
@@ -1451,7 +1497,7 @@ mod tests {
         for (name, id, clock) in ids {
             let tiled = r.sources.get_mut(name).unwrap().tiled_mut().unwrap();
             tiled.tiles.insert(id, Some(TileData::Raster(big_tex())));
-            tiled.last_used.get_mut().insert(id, clock);
+            stamp(tiled.last_used.get_mut(), id, clock);
         }
         assert_eq!(r.sources.values().map(Source::cached_bytes).sum::<usize>(), 4 * 16 * 1024);
 

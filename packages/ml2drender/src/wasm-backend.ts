@@ -725,7 +725,11 @@ export class WasmBackend implements Backend {
     } finally {
       downloads?.close();
       core.tickets.delete(ticket);
-      if (!released && !brokenInstances.has(w)) this.release(core);
+      if (!released && !brokenInstances.has(w)) {
+        // Draws still in progress need not keep this one's tiles.
+        w.renderer_end_ticket(core.handle, ticket);
+        this.release(core);
+      }
     }
   }
 

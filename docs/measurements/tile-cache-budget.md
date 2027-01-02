@@ -6,7 +6,7 @@ status: stable
 
 # Tile cache accounting and memory during overlapping renders
 
-An early request that stays open can protect tiles from later draws. In the 15-source stress test, finishing that request after three later draws instead of eleven reduced peak Wasm memory from 97.1 to 70.4 MiB at `17cae3e7`. Both runs reloaded five URLs. The [open issue](../issues/tile-cache-budget.md) separates this effect from memory held by idle tiles.
+One request that stays open [no longer keeps the tiles of later draws](#one-stalled-request). Before that change, in the 15-source stress test, finishing that request after three later draws instead of eleven reduced peak Wasm memory from 97.1 to 70.4 MiB at `17cae3e7`. Both runs reloaded five URLs. The [open issue](../issues/tile-cache-budget.md) separates this effect from memory held by idle tiles.
 
 ## Cache estimates
 
@@ -54,6 +54,19 @@ The same peaks and reload counts recurred in all five runs per case, reversing c
 
 The peak is the final Wasm linear memory size in 64 KiB pages. This memory can be reused but does not shrink. It includes allocations outside the 48 MiB tile budget. It cannot tell how many bytes are still live or how much JS, GPU or process memory was used. With 15 sources and 11 later draws at `17cae3e7`, the instance had already grown to 90.5 MiB before the first response arrived. It reached 96.8 MiB as the first draw finished and 97.1 MiB on the way back. Reducing the allowance for evictable tiles would leave the protected entries in place.
 
+## One stalled request
+
+The [replay](tile-cache-stalled-request.mjs) draws 161 different z14 tiles on one renderer with a cache, each from one of four dense vector tiles of the render fixtures, with 14 fill and line layers. It runs once in sequence and once with the first request open until the other 160 draws finish. The table compares [`4e937a96`](https://github.com/MIERUNE/ml2drender/commit/4e937a96) with the change that reports ended draws to the core, on arm64 macOS with Node 26.13.0 and Wasm built without LTO.
+
+| Linear memory, MiB | After 10 draws | After 40 | After 160 | ms per tile |
+| --- | ---: | ---: | ---: | ---: |
+| In sequence, before | 10.0 | 12.0 | 12.7 | 4.8–4.9 |
+| In sequence, after | 9.9 | 11.9 | 12.7 | 4.8–5.0 |
+| First request open, before | 10.2 | 30.1 | 108.7 | 4.7–4.9 |
+| First request open, after | 9.6 | 12.5 | 12.5 | 4.6–4.8 |
+
+Both builds requested each tile once, and every image of the stalled run equals the one drawn in sequence. Three runs of each gave the same memory.
+
 ## GeoJSON source indexing
 
 The [cluster replay from #811](https://github.com/MIERUNE/ml2drender/blob/17cae3e7aa966c6157b215598f1191dba7765892/docs/measurements/geojson-cluster-memory.mjs) uses fresh instances with a 256 MiB limit and samples linear memory just after loading and indexing each source, before drawing. This cost is separate from the derived tiles above. [`8cedbaa2`](https://github.com/MIERUNE/ml2drender/commit/8cedbaa215aaa1ed9a5d7622f0628a7b5f2900e5) already includes #807. The later build also includes #811.
@@ -82,6 +95,10 @@ git archive 17cae3e7 Cargo.toml Cargo.lock rust-toolchain.toml .cargo/config.tom
 cat docs/measurements/tile-cache-budget.rs >> "$snapshot/crates/core/src/source.rs"
 (cd "$snapshot" && cargo test --locked -p ml2drender --lib tile_budget_probe -- --nocapture --test-threads=1)
 ```
+
+### Stalled request
+
+Run `pnpm fixtures` and `pnpm build:wasm`, then `node docs/measurements/tile-cache-stalled-request.mjs`.
 
 ### Wasm replays
 
