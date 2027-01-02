@@ -828,3 +828,28 @@ fn fills_reach_the_pole_next_to_a_tilted_camera() {
         assert!(wrong < 30, "{wrong} at {lat} {zoom} {bearing} {pitch}");
     }
 }
+
+#[test]
+fn a_slight_tilt_does_not_move_the_offset_of_a_line() {
+    // At zoom 0 a globe splits its lines into short pieces. Those of a flat map stay whole.
+    let style = serde_json::json!({
+        "version": 8,
+        "sources": {"s": {"type": "geojson", "data": {"type": "LineString",
+            "coordinates": [[-15.4, 16.9], [-50.8, 37.3]]}}},
+        "layers": [{"id": "l", "type": "line", "source": "s", "layout": {"line-cap": "round"},
+            "paint": {"line-width": 12, "line-offset": 19}}],
+    });
+    let view = View {
+        center: [-33., 27.],
+        zoom: 0.34,
+        bearing: 0.,
+        width: 256,
+        height: 256,
+        pixel_ratio: 1.,
+        margin: 0,
+        tiled: false,
+    };
+    let [level, tilted] = [0., 0.01].map(|pitch| draw_tilted(&style, view, pitch).0);
+    let far = level.iter().zip(&tilted).filter(|(a, b)| a[3].abs_diff(b[3]) > 64).count();
+    assert!(level.iter().filter(|p| p[3] == 255).count() > 500 && far == 0, "{far}");
+}

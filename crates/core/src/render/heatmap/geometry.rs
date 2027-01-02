@@ -258,7 +258,7 @@ fn paths(ctx: &Ctx, tf: &TileFeatures, index: usize, area: bool) -> Vec<Vec<Poin
         let tile = EXTENT * (1u64 << z) as f64;
         let split = if warp.is_globe() {
             let granularity = if area { Granularity::Fill } else { Granularity::Line };
-            Split::Grid { cell: granularity.cell(z) / tile, unit: 1. / tile }
+            Split::Grid { cell: ctx.globe_cell(granularity, z) / tile, unit: 1. / tile }
         } else {
             Split::Even(PROJECTED_SEGMENT / tile)
         };

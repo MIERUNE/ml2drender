@@ -420,7 +420,7 @@ pub(super) fn edge_triangles(
     // and an edge with both ends off the map would lose what is on it in between.
     let tile = EXTENT * (1u64 << tf.tile.canonical.z) as f64;
     let split = if warp.is_globe() {
-        Split::Grid { cell: Granularity::Fill.cell(tf.tile.canonical.z) / tile, unit: 1.0 / tile }
+        Split::Grid { cell: ctx.globe_cell(Granularity::Fill, tf.tile.canonical.z) / tile, unit: 1.0 / tile }
     } else {
         Split::Even(PROJECTED_SEGMENT / tile)
     };

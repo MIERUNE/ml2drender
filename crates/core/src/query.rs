@@ -286,7 +286,7 @@ pub(crate) struct LayerIndex {
     shapes: Vec<Shape>,
     edges: Vec<[Point; 2]>,
     line_points: Vec<Point>,
-    plane: Option<line::Plane>,
+    ground: Option<line::Ground>,
     /// It faces the camera, unlike what is on the picture of the ground.
     #[cfg(feature = "gpu-prototype")]
     upright: bool,
@@ -325,7 +325,7 @@ impl LayerIndex {
             shapes: Vec::new(),
             edges: Vec::new(),
             line_points: Vec::new(),
-            plane: None,
+            ground: None,
             #[cfg(feature = "gpu-prototype")]
             upright: false,
             #[cfg(feature = "gpu-prototype")]

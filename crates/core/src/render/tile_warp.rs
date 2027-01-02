@@ -678,11 +678,20 @@ impl<'a> Ctx<'a> {
         };
         // A globe is split as MapLibre GL JS splits it, to draw the same chords.
         if warp.is_globe() {
-            let cell = granularity.cell(tile.canonical.z);
+            let cell = self.globe_cell(granularity, tile.canonical.z);
             return Some((project, f64::INFINITY, Split::Grid { cell, unit: 1.0 }));
         }
         let step = self.adaptive_step(tile);
         Some((project, warp.css_pixel(tile.overscaled_z as f64) * BEND_PX, Split::Even(step)))
+    }
+
+    /// `Granularity::cell` for the map that is drawn. A tilted flat map does not bend, and rounding the ends of short
+    /// pieces would turn them, and with them the offset of a line.
+    pub(super) fn globe_cell(&self, granularity: Granularity, z: u8) -> f64 {
+        match self.transform.warp() {
+            Some(warp) if warp.globeness() == 0. => f64::INFINITY,
+            _ => granularity.cell(z),
+        }
     }
 
     /// The bicubic that stands in for the projection over a tile and its buffer, if one is close enough.
