@@ -3,7 +3,7 @@
 use super::terrain::Draped;
 use super::{
     bent::{Bent, Eye},
-    camera::{Camera, Drape, TileCamera, project},
+    camera::{Camera, TileCamera, project},
     extrusion_triangles,
     relief::{Flat, Relief},
 };
@@ -11,10 +11,7 @@ use crate::{
     ActiveProjection, Error, FeatureIndex, LayerType, Renderer, View,
     layer_draw::{FullDraw, LayerPass},
     query::Plane,
-    render::{
-        self,
-        raster::{for_each_pixel, for_each_run},
-    },
+    render::{self, raster::for_each_run},
     reproject::Warp,
     sprite::StyleImage,
     style::Layer,
@@ -25,7 +22,7 @@ use std::{ops::Range, rc::Rc, sync::Arc};
 
 mod ground;
 use ground::Ground;
-pub(super) use ground::Row;
+pub(super) use ground::{Places, Row};
 
 type Point = [f32; 3];
 type Pixel = [u8; 4];
@@ -70,7 +67,7 @@ impl Renderer {
             return Err(Error::Unsupported("roll with terrain, elevated lines or the perspective of a globe".into()));
         }
         // Otherwise the flat map is drawn in perspective too, and laid on the ground or under what stands above it.
-        self.gpu.drapes = !projected && !direct;
+        self.gpu.drapes = !direct;
         self.tilt(pitch);
         // A preceding WebGPU frame may still have a much larger ground cover.
         self.forget_reach();
@@ -96,7 +93,7 @@ impl Renderer {
 
     fn software_frame(&mut self, pitch: f64, clock: Option<(u64, f64, f64)>) -> Result<(Vec<u8>, bool), Error> {
         let before = (self.pitch, self.gpu.drapes);
-        let result = self.software_camera_frame(pitch, clock);
+        let result = self.software_camera_frame(pitch, clock, before == (pitch, true));
         if self.gpu.drapes && before != (pitch, true) {
             self.gpu.drapes = before.1;
             self.tilt(before.0);
@@ -106,7 +103,13 @@ impl Renderer {
         result
     }
 
-    fn software_camera_frame(&mut self, pitch: f64, clock: Option<(u64, f64, f64)>) -> Result<(Vec<u8>, bool), Error> {
+    /// `prepared` is whether the host had the chance to fetch what this camera needs.
+    fn software_camera_frame(
+        &mut self,
+        pitch: f64,
+        clock: Option<(u64, f64, f64)>,
+        prepared: bool,
+    ) -> Result<(Vec<u8>, bool), Error> {
         let previous = self.pitch;
         // Keep ordinary Mercator on the shared patterned building and shadow path.
         if self.prepare_software_camera(pitch)? {
@@ -115,8 +118,12 @@ impl Renderer {
             return result;
         }
         let globe = self.active_warp().is_some_and(|w| w.globeness() > 0.);
-        if globe || self.gpu.draped.is_some() {
+        if self.active_warp().is_some() {
             self.settle_gpu_ground();
+            if !prepared && self.gpu.larger != [0.; 4] && !self.frame_needs().is_empty() {
+                // Draw the map as far as its tiles have been asked for.
+                self.forget_larger_picture();
+            }
         }
         let held = self.gpu.surface.take();
         self.gpu.surface = self.terrain_surface(held, self.gpu.host_grid.as_ref());
@@ -136,7 +143,9 @@ impl Renderer {
         if self.active_warp().is_some() && !raised && self.gpu.ground().0.is_none() {
             return self.software_pixels(clock);
         }
-        let [width, height] = self.active_warp().map_or_else(|| self.transform.pixel_size(), |warp| warp.size);
+        let picture = self.active_warp().map_or_else(|| self.transform.pixel_size(), |warp| warp.size);
+        let [left, top, right, bottom] = self.gpu.larger.map(|n| n as usize);
+        let [width, height] = [picture[0] - left - right, picture[1] - top - bottom];
         // Bound additional full-frame buffers before drawing the texture.
         // Color and depth take eight bytes per pixel, plus a possible mask
         // and translucent surface for raised geometry.
@@ -171,15 +180,16 @@ impl Renderer {
         let (mut bytes, pending) = flat?;
         let mut index = self.take_feature_index();
         let map = bytes.as_chunks_mut::<4>().0;
-        if map.len() != width * height {
+        if map.len() != picture[0] * picture[1] {
             return Err(Error::Unsupported("software map size differs from the viewport".into()));
         }
         let out = if let (Some(ActiveProjection::Globe { view, warp }), None) = (self.projection.active(), &draped) {
             let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
             let view = View { zoom, ..*view };
             let (near, far) = self.gpu.ground();
-            let mut pixels = map.to_vec();
-            let mut depth = vec![f32::INFINITY; map.len()];
+            let rows = map.chunks_exact(picture[0]).skip(top).take(height);
+            let mut pixels: Vec<Pixel> = rows.flat_map(|row| &row[left..left + width]).copied().collect();
+            let mut depth = vec![f32::INFINITY; pixels.len()];
             let mut globe = render::globe::GlobeCamera::new(&view, warp);
             let ground = globe_ground;
             if let Some(ground) = &ground {
@@ -188,7 +198,15 @@ impl Renderer {
             let camera = Camera::new(&globe.flat, pitch, near.map(Arc::as_ref), false)
                 .with_far(far.map(|(grid, cells)| (grid.as_ref(), *cells)));
             if let Some(ground) = ground {
-                globe_terrain(&ground, [width, height], map, self.gpu.ground_lighting, &mut pixels, &mut depth);
+                globe_terrain(
+                    &ground,
+                    [width, height],
+                    map,
+                    picture,
+                    self.gpu.ground_lighting,
+                    &mut pixels,
+                    &mut depth,
+                );
                 if let Some(idx) = index.as_deref_mut() {
                     idx.bent_terrain(ground, camera.drape());
                 }
@@ -198,6 +216,7 @@ impl Renderer {
             if raised {
                 // The ground picture is no longer sampled. Reuse it for the nearest
                 // translucent face, including when a roof and wall overlap.
+                let map = &mut map[..width * height];
                 map.fill([0; 4]);
                 let eval = self.eval_context(self.transform.zoom);
                 let mut ctx = self.ctx_for(&globe.flat);
@@ -257,6 +276,7 @@ impl Renderer {
             if let Some(idx) = index.as_deref_mut() {
                 idx.finish();
                 self.sort_hits(idx);
+                idx.show([width, height], &[picture]);
             }
             pixels
         } else {
@@ -280,7 +300,7 @@ impl Renderer {
         draped: Option<&Draped>,
         mut index: Option<&mut FeatureIndex>,
     ) -> Result<Vec<Pixel>, Error> {
-        let projected = self.active_warp().filter(|_| draped.is_none()).map(|w| self.transform.reprojected(w.clone()));
+        let projected = self.projected_view().map(|warp| self.transform.reprojected(Rc::clone(warp)));
         let t = draped.map(|d| &d.flat).or(projected.as_ref()).unwrap_or(&self.transform);
         let [w, h] = t.viewport_size.map(|css| (css * t.pixel_ratio).round() as usize);
         let picture = self.active_warp().map_or([w, h], |warp| warp.size);
@@ -290,7 +310,8 @@ impl Renderer {
         if camera.meter() == 0. {
             return Err(Error::Unsupported("3D geometry without a valid projected center".into()));
         }
-        let drape = draped.map_or(camera.drape(), |d| camera.drape().of_tilted(d.more));
+        let tilted = draped.map(|d| d.more).or(projected.as_ref().map(|_| self.gpu.larger));
+        let drape = tilted.map_or(camera.drape(), |more| camera.drape().of_tilted(more));
         let ctx = self.ctx_for(t);
         let eval = self.eval_context(self.transform.zoom);
         let light = render::ExtrusionLight::new(self.style.light.as_deref(), &ctx);
@@ -418,10 +439,11 @@ impl Renderer {
         if let Some(idx) = picks {
             idx.projected_terrain(triangles, Some(drape));
         }
+        let center = [w as f64 * 0.5, h as f64 * 0.5];
         let bare = if grid.is_some() { base } else { clear };
         let mut depth = ground.map_or_else(
             || vec![f32::INFINITY; if buildings.is_empty() && elevated.is_empty() { 0 } else { w * h }],
-            |ground| ground.paint(drape, map, picture, bare, strength, &mut output),
+            |ground| ground.paint(|y| drape.row(center, y), map, picture, Some(bare), strength, &mut output),
         );
         let [below, above] = self.standing_layers();
         self.draw_standing(below, [w, h], &mut output, index.as_deref_mut());
@@ -458,24 +480,30 @@ impl Renderer {
     }
 
     /// The ground of a globe as its picture is laid on it. The last one is used again for the same camera.
-    fn software_globe_ground(&self) -> Option<Arc<Bent>> {
+    pub(super) fn software_globe_ground(&self) -> Option<Arc<Bent>> {
         let Some(ActiveProjection::Globe { view, warp }) = self.projection.active() else { return None };
         let (near, far) = self.gpu.ground();
         let near = near.filter(|_| self.gpu.draped.is_none())?;
         let zoom = view.zoom.clamp(crate::tile::MIN_ZOOM, self.max_zoom);
         let eye = Eye::new(&View { zoom, ..*view }, warp);
         if let Some(Relief::Globe(old)) = self.gpu.lifted.as_ref().and_then(|warp| warp.relief())
-            && old.has_pitched_picture()
+            && old.tilted() == Some(self.gpu.larger)
             && old.is_of(&eye, near, far)
         {
             return Some(Arc::clone(old));
         }
-        Some(Arc::new(Bent::with_picture(eye, near, far, true).expect("output-sized picture")))
+        Some(Arc::new(Bent::with_picture(eye, near, far, Some(self.gpu.larger)).expect("tilted picture")))
+    }
+
+    /// A view in an explicit CRS, whose picture can be larger.
+    fn projected_view(&self) -> Option<&Rc<Warp>> {
+        let Some(ActiveProjection::Projected(_, warp)) = self.projection.active() else { return None };
+        Some(self.gpu.projected_view.as_ref().unwrap_or(warp))
     }
 
     /// The same as `software_lift` for a map in an explicit CRS.
     fn projected_lift(&self, pitch: f64) -> Option<Rc<Warp>> {
-        let Some(ActiveProjection::Projected(_, warp)) = self.projection.active() else { return None };
+        let warp = self.projected_view()?;
         let t = self.transform.reprojected(warp.clone());
         let near = self.gpu.ground().0?;
         let same = |r: &Relief| matches!(r, Relief::Flat(old) if old.is_of(&t, pitch, near, None));
@@ -802,11 +830,39 @@ fn software_globe_pick_budget_is_shared_across_tiles() {
     assert!(raster.reserve_triangle(&mut first));
 }
 
-/// Keep the original sky and horizon wherever the grid does not reach.
+/// Lay the picture on the ground of a globe, and leave the original sky and horizon wherever that does not reach.
 fn globe_terrain(
     ground: &Bent,
     [w, h]: [usize; 2],
     map: &[Pixel],
+    picture: [usize; 2],
+    lighting: f64,
+    output: &mut [Pixel],
+    depth: &mut Vec<f32>,
+) {
+    if ground.places(0.).is_none() {
+        return transition_terrain(ground, [w, h], map, picture, lighting, output, depth);
+    }
+    let mut surface = Ground::new([w, h], lighting > 0.);
+    let mut tri = [[0.; 4]; 3];
+    let mut n = 0;
+    ground.triangles(|[x, y, z], v| {
+        tri[n] = [x, y, z, (v[3] / v[4]) as f32];
+        n += 1;
+        if n == 3 {
+            surface.add_lit(tri);
+            n = 0;
+        }
+    });
+    *depth = surface.paint(|y| ground.places(y).expect("a whole globe"), map, picture, None, lighting, output);
+}
+
+/// The same between a flat map and a globe, where the place in the picture does not follow from the depth.
+fn transition_terrain(
+    ground: &Bent,
+    [w, h]: [usize; 2],
+    map: &[Pixel],
+    picture: [usize; 2],
     lighting: f64,
     output: &mut [Pixel],
     depth: &mut [f32],
@@ -814,8 +870,9 @@ fn globe_terrain(
     let mut points = [[0.; 3]; 3];
     let mut varying = [[0.; 5]; 3];
     let mut n = 0;
-    let (half_w, half_h) = (w as f64 * 0.5, h as f64 * 0.5);
-    let (wf, hf) = (w as f64, h as f64);
+    let [left, top, ..] = ground.tilted().unwrap_or_default();
+    let middle = [w as f64 * 0.5 + left, h as f64 * 0.5 + top];
+    let [wf, hf] = picture.map(|n| n as f64);
     let lit = lighting > 0.;
     ground.triangles(|p, v| {
         points[n] = p;
@@ -847,10 +904,10 @@ fn globe_terrain(
                 let zf = z as f32;
                 if zf < *d && cur[2] > 0. {
                     let inv_q = 1. / cur[2];
-                    let xy = [half_w + cur[0] * inv_q, half_h + cur[1] * inv_q];
+                    let xy = [middle[0] + cur[0] * inv_q, middle[1] + cur[1] * inv_q];
                     if xy[0] >= 0. && xy[0] < wf && xy[1] >= 0. && xy[1] < hf {
                         *d = zf;
-                        *out = sample(map, [w, h], xy);
+                        *out = sample(map, picture, xy);
                         if lit {
                             let scale = 1. + (cur[3] / cur[4] - 1.) * lighting;
                             for c in &mut out[..3] {
@@ -874,11 +931,11 @@ fn globe_terrain_leaves_depth_untouched_without_a_picture_sample() {
     let view = View { zoom: 11., tiled: false, ..View::tile(0, 0, 0, 128) };
     let (warp, _) = crate::reproject::Warp::new_tilted_globe(&view, 1., 45.);
     let hill = HeightField::new([-0.1, -0.1, 0.1, 0.1], [2, 3], vec![0., 0., 1500., 1500., 0., 0.]).unwrap();
-    let bent = Bent::with_picture(Eye::new(&view, &warp), &Arc::new(hill), None, true).unwrap();
+    let bent = Bent::with_picture(Eye::new(&view, &warp), &Arc::new(hill), None, Some([0.; 4])).unwrap();
     let map = vec![[255; 4]; 128 * 128];
     let mut output = vec![[0; 4]; map.len()];
     let mut depth = vec![f32::INFINITY; map.len()];
-    globe_terrain(&bent, [128, 128], &map, 0., &mut output, &mut depth);
+    globe_terrain(&bent, [128, 128], &map, [128, 128], 0., &mut output, &mut depth);
     assert!(output.contains(&[255; 4]));
     assert!(output.contains(&[0; 4]));
     // The source is opaque, so exactly the pixels with a sample must have depth.
@@ -981,12 +1038,8 @@ fn shade(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], p: [Point; 
     });
 }
 
-pub(super) fn rasterize(
-    size: [usize; 2],
-    depth: &mut [f32],
-    p: [Point; 3],
-    mut paint: impl FnMut(usize, f64, [f64; 3]),
-) {
+#[cfg(test)]
+fn rasterize(size: [usize; 2], depth: &mut [f32], p: [Point; 3], mut paint: impl FnMut(usize, f64, [f64; 3])) {
     rasterize_with_discard(size, depth, p, |i, z, b| {
         paint(i, z, b);
         true
@@ -994,13 +1047,14 @@ pub(super) fn rasterize(
 }
 
 // A discarded sample must leave both the color and the previous depth intact.
+#[cfg(test)]
 fn rasterize_with_discard(
     [w, h]: [usize; 2],
     depth: &mut [f32],
     p: [Point; 3],
     mut paint: impl FnMut(usize, f64, [f64; 3]) -> bool,
 ) {
-    for_each_pixel(w, h, p.map(|[x, y, _]| [x as f64, y as f64]), |x, y, b| {
+    crate::render::raster::for_each_pixel(w, h, p.map(|[x, y, _]| [x as f64, y as f64]), |x, y, b| {
         let i = y * w + x;
         let z = dot(b, p.map(|v| v[2] as f64));
         if (z as f32) < depth[i] && paint(i, z, b) {

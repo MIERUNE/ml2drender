@@ -353,12 +353,14 @@ pub(crate) struct Drape {
 
 impl Drape {
     /// For a picture of the flat map that is already tilted.
+    #[cfg(feature = "cpu")]
     pub(super) fn of_tilted(self, more: [f64; 4]) -> Self {
         Self { margin: [0.; 2], projected: true, more, ..self }
     }
 
     /// `map_point` for the pixels of a row, whose place is a quotient of two sums that are linear in the inverse of the
     /// distance.
+    #[cfg(feature = "cpu")]
     pub(super) fn row(self, center: [f64; 2], y: f64) -> super::software::Row {
         let [sin, cos, focal, _] = self.parameters;
         let v = (y - center[1]) / focal;
@@ -372,19 +374,24 @@ impl Drape {
         }
     }
 
-    pub(crate) fn map_point(self, center: [f64; 2], screen: [f64; 2], depth: f64) -> Option<[f64; 2]> {
+    /// The point of the picture that shows a place on the ground, which can be outside of it.
+    pub(super) fn place(self, center: [f64; 2], screen: [f64; 2], depth: f64) -> [f64; 2] {
         let [sin, cos, focal, near] = self.parameters;
         let w = near / (1. - depth);
         let u = (screen[0] - center[0]) * (w / focal) + center[0];
         let v = (screen[1] - center[1]) * (w / focal) * cos + (focal - w) * sin + center[1];
         // A PROJJSON ground picture already includes the camera pitch. Match DRAPE in executor.ts.
-        let p = if self.projected {
+        if self.projected {
             let plane = crate::query::Plane { center, focal, pitch: [sin, cos], roll: [0., 1.] };
             let [x, y] = plane.project([u, v]);
             [x + self.more[0], y + self.more[1]]
         } else {
             [u + self.margin[0], v + self.margin[1]]
-        };
+        }
+    }
+
+    pub(crate) fn map_point(self, center: [f64; 2], screen: [f64; 2], depth: f64) -> Option<[f64; 2]> {
+        let p = self.place(center, screen, depth);
         let size = |i: usize| (center[i] + self.margin[i]) * 2. + self.more[i] + self.more[i + 2];
         (0..2).all(|i| (0.0..size(i)).contains(&p[i])).then_some(p)
     }
@@ -438,6 +445,7 @@ impl GroundChange<'_> {
 
 impl<'a> Camera<'a> {
     /// The distance of the near plane, in focal lengths.
+    #[cfg(any(feature = "cpu", test))]
     pub(super) const NEAR: f64 = 0.01;
 
     pub(super) fn new(t: &'a Transform, pitch: f64, grid: Option<&'a HeightField>, tiled: bool) -> Self {
@@ -597,10 +605,15 @@ impl<'a> Camera<'a> {
     // Retain the original coordinates until projection-domain clipping is
     // complete. The near plane is a separate cut in eye space.
     fn clip_surface(&self, tri: [(Point, f64, Option<Point>); 3], mut emit: impl FnMut([f32; 3], f64)) {
-        let projected =
-            tri.map(|(p, value, eye)| eye.map(|[x, y, w]| [x, y, if self.tiled { p[2] } else { w }, value]));
+        let tri = tri.map(|(p, value, eye)| (p, value, eye.map(|[x, y, w]| [x, y, if self.tiled { p[2] } else { w }])));
+        self.clip_domain(tri, |tri| emit_clipped(tri, self.center, self.focal, self.tiled, &mut emit));
+    }
+
+    /// The part of a triangle for which the projection has a place, in eye space with the value.
+    fn clip_domain(&self, tri: [(Point, f64, Option<Point>); 3], mut emit: impl FnMut([[f64; 4]; 3])) {
+        let projected = tri.map(|(_, value, eye)| eye.map(|[x, y, w]| [x, y, w, value]));
         if let [Some(a), Some(b), Some(c)] = projected {
-            return emit_clipped([a, b, c], self.center, self.focal, self.tiled, emit);
+            return emit([a, b, c]);
         }
         if !self.t.is_projected() || self.tiled || projected.iter().all(Option::is_none) {
             return;
@@ -625,7 +638,7 @@ impl<'a> Camera<'a> {
             count += 1;
         }
         for i in 2..count {
-            emit_clipped([poly[0], poly[i - 1], poly[i]], self.center, self.focal, false, &mut emit);
+            emit([poly[0], poly[i - 1], poly[i]]);
         }
     }
 
@@ -741,6 +754,15 @@ impl<'a> Camera<'a> {
         if self.scale == 0. {
             return;
         }
+        self.ground_triangles(g, |tri| {
+            self.clip_surface(tri, |[x, y, z], light| {
+                emit([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
+            });
+        });
+    }
+
+    /// Those of the grids, each corner with its light and its place in eye space.
+    fn ground_triangles(&self, g: &HeightField, mut emit: impl FnMut([(Point, f64, Option<Point>); 3])) {
         let grids = std::iter::once((g, None)).chain(self.far.map(|(g, skip)| (g, Some(skip))));
         for (g, skip) in grids {
             let [dx, dy] = g.step.map(|step| step * self.span);
@@ -753,12 +775,24 @@ impl<'a> Camera<'a> {
                 // Project each grid node once, even when six triangles share it.
                 (pos, g.light(x, y, dx, dy), self.eye(pos))
             };
-            g.triangles(skip, point, |tri| {
-                self.clip_surface(tri, |[x, y, z], light| {
-                    emit([x.to_bits(), y.to_bits(), z.to_bits(), (light as f32).to_bits()]);
-                });
-            });
+            g.triangles(skip, point, &mut emit);
         }
+    }
+
+    /// By how many pixels the picture of the level map, as the camera shows it, has to be larger than the view on the
+    /// left, at the top, on the right and at the bottom for all the ground that shows.
+    pub(super) fn more(&self) -> [f64; 4] {
+        let Some(g) = self.grid.filter(|_| self.scale != 0.) else { return [0.; 4] };
+        let mut beyond = super::terrain::Beyond::new(self.center, self.focal);
+        self.ground_triangles(g, |tri| {
+            self.clip_domain(tri.map(|(p, _, eye)| (p, p[2], eye)), |tri| {
+                beyond.add(tri.map(|[x, y, w, height]| {
+                    let up = (height - self.focus_z) * self.scale;
+                    [x, y, w, x, y + up * self.pitch.sin, w + up * self.pitch.cos]
+                }));
+            });
+        });
+        beyond.more()
     }
 }
 
@@ -1101,6 +1135,7 @@ impl TileCamera {
 
     /// Near-plane clipping keeps the barycentric coordinates of the original
     /// triangle so newly introduced vertices also interpolate their colors.
+    #[cfg(feature = "cpu")]
     pub(super) fn shaded(&self, points: [[f32; 3]; 3], mut emit: impl FnMut([f32; 3], [f64; 3])) {
         let camera = std::array::from_fn(|i| {
             let [x, y, w] = self.transform(points[i].map(f64::from));

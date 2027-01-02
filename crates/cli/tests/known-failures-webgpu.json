@@ -1,0 +1,52 @@
+{
+  "known_failures": [
+    {
+      "kind": "intended",
+      "reason": "GL JS draws a heatmap above an opaque layer that follows it. WebGPU keeps the order of the layers.",
+      "ids": [
+        "combinations/heatmap-translucent--background-opaque",
+        "combinations/heatmap-translucent--fill-opaque"
+      ]
+    },
+    {
+      "kind": "intended",
+      "reason": "The overdraw inspector is a tool of GL JS and not a part of the style.",
+      "ids": [
+        "debug/overdraw",
+        "fill-layer-blend/overdraw-inspector"
+      ]
+    },
+    {
+      "kind": "ours",
+      "reason": "The pattern of a wall that lies on the edge between two tiles starts in the other tile. GL JS takes the tile that it draws first.",
+      "ids": [
+        "fill-extrusion-pattern/global-state"
+      ]
+    },
+    {
+      "kind": "ours",
+      "reason": "Single pixels along edges on a globe. The outline is that of the exact mesh, from which the references differ by rounding.",
+      "ids": [
+        "projection/globe/antimeridian-overdraw/geojson-crossing-z0",
+        "projection/globe/antimeridian-overdraw/wide-band-closeup",
+        "projection/globe/fill-planet-pole-top"
+      ]
+    },
+    {
+      "kind": "upstream-bug",
+      "reason": "GL JS lights buildings on a globe wrongly away from the middle of the view. It keeps the normals of walls pointing inward and mirrors the light to make up for it. Once both turn with the globe, sunny roofs and walls get dark. Both tests pass with its formula.",
+      "ids": [
+        "projection/globe/fill-extrusion",
+        "projection/globe/fill-extrusion-translate"
+      ]
+    },
+    {
+      "kind": "reference",
+      "reason": "The reference shows the building some pixels away. GL JS 6.22.0 on Chrome with ANGLE Metal draws it where we do: it differs from us by 79 and 3 pixels, and from the reference by 592 and 3,294.",
+      "ids": [
+        "projection/globe/fog-fill-extrusion",
+        "projection/globe/terrain/fill-extrusion-wall-base"
+      ]
+    }
+  ]
+}

@@ -63,6 +63,7 @@ The [conformance section](https://github.com/MIERUNE/ml2drender#conformance) giv
 Each known failure has a `kind`:
 
 - `ours`: something we lack or get wrong.
+- `intended`: we draw something else on purpose, although upstream is not wrong.
 - `upstream-bug`: GL JS or Native is wrong and we do not copy it. `upstream` names the bug.
 - `reference`: the image depends on the machine that drew it, or is out of date.
 - `unexplained`: nobody has found the cause yet.

@@ -194,7 +194,7 @@ The Rust decoders for [PNG](crates/png/docs/README.md#decoding-and-limits) and [
 
 Set the limit at initialization, for example `MapRenderer.init(style, { wasm, memoryLimit: 96 * 1024 * 1024 })`. `MapRenderer.init` and `createMapSession` default to 128 MiB. `createBrowserMap` and `createBrowserSession` default to 512 MiB, because a detailed map on a large HiDPI screen can need more than 128 MiB. Memory grows on demand, so a higher limit does not make a map use more. Live input buffers together can use up to half the limit. A single RGBA frame including margins must also fit in half the limit. Styles, caches and simultaneous renders share the instance's memory. Leave additional room for JavaScript, downloaded resources and other instances. See [Wasm memory limits](crates/wasm/README.md) for the host API and error handling.
 
-To draw many images of one style, keep a renderer and call it again. It reuses the style, sprites, glyphs and tiles until `cache.ttlMs`. If each request needs its own renderer, pass a shared cache. Without one, every renderer compiles the style and decodes the sprites and glyphs again. Sharing them cut the time for a 512 px tile by [23 to 54%](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/style-cache.md), depending on the style and not counting downloads.
+To draw many images of one style, keep a renderer and call it again. It reuses the style, sprites, glyphs and tiles until `cache.ttlMs`. If each request needs its own renderer, pass a shared cache. Without one, every renderer compiles the style and decodes the sprites and glyphs again. Sharing them cut the time for a 512 px tile by [23 to 54%](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/style-cache.md), depending on the style and not counting downloads. For 43 neighbouring tiles of Tokyo it also cut the downloads from [814 to 168 MB](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/short-lived-caches.md#without-a-service-that-cuts-out-characters), most of it glyph ranges.
 
 Create one cache per group of short-lived renderers that can safely reuse the same base styles and receive identical glyph and sprite bytes for a URL. Separate groups when credentials, data versions or virtual resources differ. The loader still owns I/O and response caching.
 
@@ -392,6 +392,37 @@ With `createBrowserSession`, the first projected frame also loads
 Wasm on the host for synchronous coordinate conversion. With a custom `createWorkerSession`,
 pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
+#### Draw untiled polygons and lines in the view CRS
+
+Pass `projectedBatches` by base GeoJSON source ID to `session.submit` or an independent
+projected render. The style still declares a GeoJSON source. Use an empty FeatureCollection
+if you have no geographic version to restore.
+
+```ts
+import { FeatureSet } from '@ml2d/render';
+
+// Each parcel has a unique string or safe integer ID and coordinates
+// in crs.projjson, ordered east, north.
+const parcels = FeatureSet.from(projectedParcels);
+const projectedBatches = { parcels: { projjson: crs.projjson, data: parcels.data } };
+await session.submit({ style, crs, view, projectedBatches });
+const paper = await renderer.projected(crs).renderView(
+  { ...view, pixelRatio: 600 / 96 }, { projectedBatches },
+);
+```
+
+The renderer subtracts a local origin in double precision before drawing. A plain
+FeatureCollection also works. Use `FeatureSet.update` for sparse edits and submit
+the new `data` or an earlier value for undo. `submitView` keeps the batch. Omitting it
+from a full submission or the next independent render restores the source's style data.
+The WebGPU and CPU paths use the same coordinates, including on CPU fallback.
+
+Only solid fill and line layers are supported. Keep point labels in separate geographic
+sources. PROJJSON must match the view, including datum metadata. A mismatch is an
+error. To use another CRS, convert coordinates in the host or explicitly supply the
+geographic source alone. See [the parcel example](examples/parcels) and
+[the rendering limits](docs/measurements/untiled-batches.md#cpu-replay).
+
 #### Draw on a canvas in the browser
 
 `attachMapCanvas` from `@ml2d/render/browser` replaces the drawing loop above. It also adds pan, zoom and rotation
@@ -478,9 +509,9 @@ const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12,
 map.session.presented.subscribe(frame => console.log(frame?.renderer, frame?.fallback));
 ```
 
-Edits, feature queries, `crs` and the other options work as on the CPU. The pictures agree except for small rounding differences at edges. Pans, zooms and edits of detailed maps on large screens [take less time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/browser-map-webgpu.md), while a map can use more memory and its first frame comes about 0.1 seconds later. The browser downloads a larger Wasm module (2.4 MB instead of 1.9 MB compressed) and no other module. Maps on the CPU do not load any of it.
+Edits, feature queries, `crs` and the other options work as on the CPU. The pictures agree except for small rounding differences at edges. Pans, zooms and edits of detailed maps on large screens [take less time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/browser-map-webgpu.md), while a map can use more memory and its first frame comes about 0.1 seconds later. The browser downloads `@ml2d/render/webgpu.wasm` (about 2.0 MB compressed), which omits the CPU rasterizer. Maps on the CPU do not load any of it.
 
-The CPU draws a frame that WebGPU cannot: in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, and for a style with `terrain`. `fallback` of the presented map then gives the reason. Buildings (`fill-extrusion`) appear with this module, although the standard one skips them.
+When WebGPU cannot draw a frame — in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, for a style with `terrain`, or for an unsupported layer — the standard CPU module (`@ml2d/render/renderer.wasm`) is loaded on demand to draw it, and `fallback` of the presented map gives the reason. Buildings (`fill-extrusion`) appear only with WebGPU, as the standard CPU module skips them.
 
 A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draws it. Reading `image` or calling `readImage()` copies the picture back from the GPU, which is slow, and works until a newer frame is presented. To supply the module yourself, pass `@ml2d/render/webgpu.wasm` as `wasm`.
 

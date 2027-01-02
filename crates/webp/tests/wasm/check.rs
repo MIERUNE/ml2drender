@@ -38,6 +38,22 @@ pub extern "C" fn lossy_parity() {
         stream.push_rows(&band).unwrap();
     }
     assert!(stream.finish().is_ok());
+    let mut lossless = webp::RowEncoder::start(2048, 2048, true).unwrap();
+    for _ in 0..64 {
+        lossless.push_rows(&band).unwrap();
+    }
+    assert!(lossless.finish().is_ok());
+    drop(band);
+
+    // An expanded RGBA copy of the alpha plane alone would exceed 8 MiB.
+    let mut transparent = webp::LossyRowEncoder::start(1536, 1536, false, 80).unwrap();
+    let band = vec![127; 1536 * 4 * 32];
+    for _ in 0..48 {
+        transparent.push_rows(&band).unwrap();
+    }
+    let encoded = transparent.finish().unwrap();
+    assert_eq!(&encoded[30..34], b"ALPH");
+    assert_eq!(encoded[38], 5); // VP8L with horizontal filtering
     drop(band);
 
     // A noisy image exercises multiple output chunks and wide coefficients

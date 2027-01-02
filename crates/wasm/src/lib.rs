@@ -625,12 +625,14 @@ pub extern "C" fn renderer_progressive_needs(r: u32) -> usize {
 }
 
 /// Prepare the base of a static tile waiting on glyphs.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_prepare_base(r: u32) -> u32 {
     with_renderer(r, |renderer| renderer.prepare_base() as u32)
 }
 
 /// Release only the pixels prepared by the failed or cancelled ticket.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_discard_base(r: u32, ticket: f64) {
     with_renderer(r, |renderer| {
@@ -870,6 +872,7 @@ pub extern "C" fn renderer_provide_part(
 
 /// Returns 1 with RGBA in the output buffer, or 0 with an error message. Keeps the tiles of
 /// tickets `oldest` and later (see `renderer_set_ticket`).
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render(r: u32, oldest: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -879,6 +882,7 @@ pub extern "C" fn renderer_render(r: u32, oldest: f64) -> u32 {
 }
 
 /// Render with symbol time measured in fade durations. A non-finite time disables fades.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render_frame(r: u32, oldest: f64, time: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -891,6 +895,7 @@ pub extern "C" fn renderer_render_frame(r: u32, oldest: f64, time: f64) -> u32 {
 /// `now_ms` is a monotonic timestamp in milliseconds (non-finite disables all fades);
 /// `symbol_fade_duration` is in milliseconds (`<= 0` or non-finite disables symbol fades
 /// while still allowing raster fades via `raster-fade-duration`).
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render_frame_ms(r: u32, oldest: f64, now_ms: f64, symbol_fade_duration: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -920,6 +925,7 @@ pub extern "C" fn renderer_render_interruptible(r: u32, oldest: f64, now_ms: f64
     })
 }
 
+#[cfg(feature = "cpu")]
 fn frame_output(result: Result<(FrameOutput, bool), ml2d_render::Error>) -> u32 {
     match result {
         Ok((rgba, pending)) => {
@@ -935,6 +941,7 @@ fn frame_output(result: Result<(FrameOutput, bool), ml2d_render::Error>) -> u32 
 
 /// See `Renderer::set_export_source`; an empty name is `None`. Returns 1, or 0 with an error
 /// message in the output buffer.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_set_export_source(r: u32, ptr: *const u8, len: usize) -> u32 {
     with_inputs([(ptr, len)], |[input]| {
@@ -1118,7 +1125,7 @@ pub extern "C" fn renderer_gpu_frame_pitched(r: u32, pitch: f64) -> u32 {
 }
 
 /// Software camera sharing the grid installed by renderer_gpu_terrain.
-#[cfg(feature = "gpu-prototype")]
+#[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_render_pitched(r: u32, pitch: f64, now: f64, fade: f64, lighting: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -1211,6 +1218,7 @@ pub extern "C" fn renderer_remove_image(r: u32, ptr: *const u8, len: usize) -> u
 
 /// Returns 1 with the export source's tile in the output buffer (see `Renderer::export_tile`), or 0
 /// with an error message.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_export_tile(r: u32, oldest: f64) -> u32 {
     with_renderer(r, |renderer| {
@@ -1261,6 +1269,7 @@ pub extern "C" fn encode_jpeg(ptr: *const u8, len: usize, width: u32, height: u3
 
 /// Pointer to `r`'s settled straight-RGBA pixels when clean and matching `width`×`height`,
 /// or null otherwise. Valid only while no mutating call runs on `r`.
+#[cfg(feature = "cpu")]
 #[unsafe(no_mangle)]
 pub extern "C" fn renderer_retained_rgba(r: u32, width: u32, height: u32) -> *const u8 {
     with_renderer(r, |renderer| match renderer.retained_rgba() {

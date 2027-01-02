@@ -226,10 +226,11 @@ export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer' | 'm
   execution?: 'worker' | 'main';
   /**
    * What draws the map. `'cpu'` (default) gives the same picture everywhere. `'webgpu'` draws flat maps
-   * and globes with the GPU and downloads a larger Wasm module. Where it cannot, such as in a browser without WebGPU,
-   * after the device is lost, or for a style with terrain or an unsupported layer, the CPU draws the frame. Read `renderer`
-   * and `fallback` of the presented map to see which one did and why. With `'webgpu'`, `wasm` must be the module
-   * `@ml2d/render/webgpu.wasm`. Buildings (`fill-extrusion`) show only with that module.
+   * and globes with the GPU using `@ml2d/render/webgpu.wasm`, which omits the CPU rasterizer. Where WebGPU cannot
+   * draw a frame, such as in a browser without WebGPU, after the device is lost, or for a style with terrain or an
+   * unsupported layer, the standard CPU module (`@ml2d/render/renderer.wasm`) is loaded on demand to draw it.
+   * Read `renderer` and `fallback` of the presented map to see which one did and why. With `'webgpu'`, `wasm` must
+   * be the module `@ml2d/render/webgpu.wasm`. Buildings (`fill-extrusion`) show only with WebGPU.
    * @experimental
    */
   renderer?: 'cpu' | 'webgpu';
@@ -322,11 +323,11 @@ export function createBrowserSession({ execution = 'worker', renderer = 'cpu', .
 export function createBrowserMap(options: BrowserMapOptions): BrowserMap {
   const {
     canvas, onViewChange, onSubmit,
-    style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, sourceVersions,
+    style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, projectedBatches, sourceVersions,
     projection, interactive, dragRotate, inertia, pixelPan, adaptivePixelRatio, doubleClickZoom, keyboard,
     reducedMotion, pixelRatio, now, scheduleFrame, cancelFrame, ResizeObserver, ...sessionOptions
   } = options;
-  let state: BrowserMapState = { style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, sourceVersions };
+  let state: BrowserMapState = { style, crs, center, zoom, bearing, overlays, images, slots, globalState, featureState, projectedBatches, sourceVersions };
   let size: ViewportSize | undefined;
   const session = createBrowserSession(sessionOptions);
 

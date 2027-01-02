@@ -10,6 +10,7 @@ import type { WasmBackend } from './wasm-backend.ts';
 import { packCodepoints, sharedWasm } from './wasm-bridge.ts';
 import { encoder, wasmLimit, withBytes } from './wasm-memory.ts';
 
+export type { ProjectedBatch, ProjectedBatches } from './projected-batches.ts';
 export { FeatureSet } from './feature-set.ts';
 export { isIndexedCollection } from './snapshot.ts';
 export { getFrameUpdate, type FrameUpdate } from './frame-update.ts';
@@ -245,12 +246,22 @@ export function createMapSession(options: SessionOptions = {}): MapSession {
     const gpu = await opening;
     const ttlMs = cacheTtl(options, options.cache?.shared ? 0 : undefined);
     const progressive = options.progressive ?? (ttlMs > 0 && cacheTiles(options) === 'lru');
+    const cpuFallback = typeof gpu === 'object'
+      ? () => createBackend(
+        style,
+        { ...options, wasm: undefined, localIdeographFontFamily, onResourceError },
+        {
+          queryable, reusePixelBuffer, retryPolicy, symbolFadeDuration: options.symbolFadeDuration, onError,
+          onArrival: invalidate, onInvalidate: progressive ? invalidate : undefined,
+        },
+      )
+      : undefined;
     return createBackend(
       style,
-      { ...options, ...(typeof gpu === 'object' && { wasm: gpu.module }), localIdeographFontFamily, onResourceError },
+      { ...options, ...(open && { wasm: typeof gpu === 'object' ? gpu.module : undefined }), localIdeographFontFamily, onResourceError },
       {
         queryable, reusePixelBuffer, retryPolicy, symbolFadeDuration: options.symbolFadeDuration, onError,
-        onArrival: invalidate, onInvalidate: progressive ? invalidate : undefined, painter: gpu,
+        onArrival: invalidate, onInvalidate: progressive ? invalidate : undefined, painter: gpu, cpuFallback,
       },
     );
   }, options, !!(options.cache?.shared || options.cache?.reuseStyle), error => {
