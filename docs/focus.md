@@ -43,11 +43,15 @@ Keep the two backends in agreement as well. The GL JS render tests run on WebGPU
 
 It is done when one style with buildings and terrain can be tilted, clicked and edited in a session on either backend, and CI notices when they drift apart.
 
-### 3. Room in the standard module
+### 3. A smaller standard module
 
-The standard Wasm module must stay within 2.5 MB after gzip, and a large picture within the 128 MiB of a serverless worker. It was 2.11 MB at `8ecdba2e6`. Buildings take it to about 2.26 MB, and a draft that also had terrain and roll measured 2.35 MB. Most of the remaining room is therefore spoken for.
+The standard Wasm module grows with the style specification, and that is accepted. It was 2.11 MB after gzip at `8ecdba2e6`. Buildings take it to about 2.26 MB, and a draft that also had terrain and roll measured 2.35 MB. Make up for it by removing bytes elsewhere, without slowing down flat maps or changing their pictures.
 
-Use that room for what the style specification asks of every map, such as layers, cameras and terrain. Start other data formats, outputs and extensions outside the standard module, behind a Cargo feature or in an [optional module](issues/wasm-modules.md), and move one in when its use justifies the bytes. Measure memory with buildings and shadows, since those pictures come closest to the limit.
+- Start from a fresh list of the [largest functions](measurements/wasm-functions.md). Look for code that the compiler repeats for each caller, and for cold code that is inlined into hot code.
+- Compiling everything for size is not an option. It saved a fifth of the bytes and made [every benchmark about 22% slower](measurements/integration/renderer-wasm-size.md#rendering-cost-of-size-optimization).
+- Start other data formats, outputs and extensions outside the standard module, behind a Cargo feature or in an [optional module](issues/wasm-modules.md). Move one in when its use justifies the bytes.
+
+A large picture must still fit in the 128 MiB of a serverless worker. Measure that with buildings and shadows, since those pictures come closest to the limit.
 
 ### 4. Browser tests without WebGL
 
