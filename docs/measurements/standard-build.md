@@ -15,13 +15,13 @@ Measured on 2027-01-02 on arm64 macOS with Node 26.13.0 and Rust 1.100.1. The so
 | Without `extra-encoders` | 4,995,875 | 1,930,477 | −55,471 |
 | Browser WebGPU with CPU building fallback | 6,755,518 | 2,615,889 | +629,941 |
 
-The standard build leaves 514,052 bytes under the 2,500,000 byte gzip budget. The [artifact check](https://github.com/MIERUNE/ml2drender/pull/943) found no GPU exports. The browser variant exceeds the standard budget by 115,889 bytes.
+The [artifact check](https://github.com/MIERUNE/ml2drender/pull/943) found no GPU exports.
 
 Removing optional encoders saved 2.8%. A separate encoder would also need a loader and an image transfer. The [projection experiment](../issues/wasm-modules.md#which-bytes-could-move) measured export removal on an earlier build. SVG and GLB writers live in the CLI and contribute no exports to this module.
 
 ## What changes when the CPU draws buildings?
 
-Enabling `cpu-extrusion` adds 6.7% compressed. It fits the budget, but styles with building layers can change substantially in appearance, time and memory. A decision about enabling it by default should account for those costs and any subsequent optimizations.
+Enabling `cpu-extrusion` adds 6.7% compressed. That is below the 10% at which [ADR 0009](../decisions/0009-pitched-views.md#alternatives-and-consequences) asks to consider a separate module, but styles with building layers can change substantially in appearance, time and memory. A decision about enabling it by default should account for those costs and any subsequent optimizations.
 
 The [comparison](standard-build.mjs) alternates zoom by 0.01, discards three warmup draws and reports the upper median of ten calls in milliseconds. The timings below span two runs on a shared development machine. They are sensitive to system load and compilation, so small differences should be treated as noise. The image comparison uses the last draw at the original zoom. Memory is the final size of Wasm linear memory in MiB. It excludes the JavaScript heap.
 

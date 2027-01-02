@@ -100,3 +100,6 @@ jobs:
         run: |
           echo "::error::A benchmark case is more than 10% slower, peak WASM memory grew by more than 10%, or the benchmark failed. See the job summary."
           exit 1
+      - name: Compare the size of the standard Wasm
+        if: ${{ !cancelled() }}
+        run: node scripts/check-standard-wasm.mjs target/default.wasm target/base/default.wasm

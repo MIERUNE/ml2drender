@@ -12,7 +12,7 @@ These tracks directly extend what sets ml2drender apart: a pure-Rust Sans-IO cor
 1. **Projected-CRS direct inputs and editing.** Remove the CRS → GeoJSON round-trip and Mercator tile resampling for business GIS workflows: [Source abstraction](source-abstraction.md), [Editing candidates](editing-candidates.md), and [Parcel editing API gaps](parcel-editing-api-gaps.md).
 2. **Resolution-independent vector output.** Emit editable SVG maps from the same style, projection, and label placement used for CPU raster output: [SVG export](svg-export.md).
 3. **GPU-free browser testing.** Close the remaining gaps in `@ml2d/testing` (pitched views, runtime image sync, single-fetch bridging) ahead of publication: [Browser testing without WebGL](testing-package.md).
-4. **Small serverless Wasm and multi-host efficiency.** Keep the standard Wasm binary within budget while loading optional capabilities on demand and sharing compiled styles across native workers: [Optional Wasm modules](wasm-modules.md), [Shared compiled styles](shared-compiled-styles.md), and [Tile cache budget](tile-cache-budget.md).
+4. **Small serverless Wasm and multi-host efficiency.** Keep the standard Wasm binary small while loading optional capabilities on demand and sharing compiled styles across native workers: [Optional Wasm modules](wasm-modules.md), [Shared compiled styles](shared-compiled-styles.md), and [Tile cache budget](tile-cache-budget.md).
 
 ## All open issues
 

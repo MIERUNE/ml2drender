@@ -95,7 +95,9 @@ WebGPU paints the sky and the fog in the same order, with the formulas of the CP
 
 Fast paths that assume an affine view, such as moving kept pixels when panning, must switch off when the view is tilted.
 
-**Size of the standard build.** Users who never tilt a map download this code too. Since 2027-01-01 the standard build may take such features as long as the Wasm module stays reasonably small and flat maps keep their output. [AGENTS.md](../../AGENTS.md) sets how much slower flat maps may become, and for what. Consider a Cargo feature, a separate module or a plugin when one feature adds more than 10% to the gzipped module, or when the total passes 2.5 MB. By that rule the tilted camera stays in the standard build.
+**Size of the standard build.** Users who never tilt a map download this code too. Since 2027-01-01 the standard build may take such features as long as their size is worth it and flat maps keep their output. [AGENTS.md](../../AGENTS.md) sets how much slower flat maps may become, and for what. Consider a Cargo feature, a separate module or a plugin when one feature adds more than 10% to the gzipped module. By that rule the tilted camera stays in the standard build.
+
+The total had a limit of 2.5 MB gzipped until 2027-01-03. No host required it: [Cloudflare Workers](https://developers.cloudflare.com/workers/platform/limits/#worker-size) limits a Worker to 64 MiB uncompressed and has no limit for the compressed size. What a larger module costs is startup, which Workers limits to one second, memory, and the download in browsers. Judge the total by those. They have not been measured on a deployed Worker yet.
 
 At `4ddb5c60`, built with the options of `pnpm build:wasm` and compressed with `gzip -9`:
 
@@ -105,11 +107,11 @@ At `4ddb5c60`, built with the options of `pnpm build:wasm` and compressed with `
 | With `cpu-extrusion` | 5,282,079 | 2,008,333 | +7.1% |
 | With `gpu-prototype`, which includes `cpu-extrusion` | 6,180,172 | 2,362,102 | +25.9% |
 
-Buildings fit the size limit. They stay behind `cpu-extrusion` for now because they would change the picture and the drawing time of existing styles with a building layer. Measure that before moving them.
+Buildings add less than 10%. They stay behind `cpu-extrusion` for now because they would change the picture and the drawing time of existing styles with a building layer. Measure that before moving them.
 
 ## Verification and limits
 
-The [standard Wasm check](../../scripts/check-standard-wasm.mjs) inspects the binary copied by `pnpm build:wasm`. It rejects WebGPU frame exports and a gzip size above 2,500,000 bytes. On 2027-01-02 the build at `684be683` measured 5,177,111 bytes raw and 1,985,948 bytes compressed at level 9.
+The [standard Wasm check](../../scripts/check-standard-wasm.mjs) inspects the binary copied by `pnpm build:wasm`. It rejects WebGPU frame exports. The [benchmark workflow](../../.github/workflows/bench.yml) also runs it against the base of a pull request and fails if the gzipped module grows by more than 10%. On 2027-01-02 the build at `684be683` measured 5,177,111 bytes raw and 1,985,948 bytes compressed at level 9.
 
 The [camera tests](../../crates/core/src/screen.rs) check projection, the return to flat tiles and picking. The [WebGPU tests](../../crates/core/src/gpu/tests.rs) check that tilted buildings, terrain and circles keep the picking data of the frame that was drawn.
 
