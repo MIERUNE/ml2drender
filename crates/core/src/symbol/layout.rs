@@ -565,10 +565,13 @@ impl<'a> BucketBuilder<'a> {
         }
         let keep_text = builder.keeps_text();
         bucket.features = features.into_iter().map(|s| BucketSymbol::from_feature(s, keep_text)).collect();
+        // `collect` reuses the allocation of the larger input rows.
+        bucket.features.shrink_to_fit();
         bucket.instances.shrink_to_fit();
         bucket.text.shrink_to_fit();
         bucket.icon.shrink_to_fit();
         bucket.line_vertices.shrink_to_fit();
+        bucket.quads.shrink_to_fit();
         bucket.sdf_icons = sdf_icons.unwrap_or(false);
         bucket
     }

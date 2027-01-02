@@ -576,8 +576,10 @@ impl<'a> Ctx<'a> {
         }
         let zoom = tf.tile.overscaled_z as f64;
         let canonical = Self::canonical(&tf.tile);
-        let mut out = Vec::new();
         let filter = layer.filter().map(AsRef::as_ref).filter(|_| layer.placement_filter().is_none());
+        // Without a condition every feature gets a row. Growing would hold old and new rows at once.
+        let all = layer.filter().is_none() && layer.source_filter.is_none() && raw_bounds.is_none();
+        let mut out = Vec::with_capacity(if all { tf.layer.features.len() } else { 0 });
         let sort_prop = sort_key_prop.map(|p| layer.layout(p)).filter(|p| !p.is_constant());
         let scale = EXTENT / tf.layer.extent as f64;
         let needs_geometry = self

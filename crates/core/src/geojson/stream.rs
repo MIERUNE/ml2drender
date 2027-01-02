@@ -1,80 +1,55 @@
 //! Reads a GeoJSON document without holding the JSON tree of its features.
 
-use super::{GFeature, GeoJsonIndex, Options, convert_feature, updates};
+use super::{GFeature, GeoJsonIndex, Names, Options, is_type, updates};
 use serde_core::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
-use serde_json::{Map, Value as J};
+use serde_json::Value as J;
 use std::fmt;
 mod row;
 pub(crate) use row::Rows;
 
-/// Converts the elements of `features` and returns the other members. Fails if the document is
+/// Reads an object into its features, and whether it has a GeoJSON type. Fails if the document is
 /// not an object or `features` is not an array.
 pub(super) struct Document<'a> {
-    pub features: &'a mut Vec<GFeature>,
     pub options: &'a Options,
-    pub keep: &'a mut dyn FnMut(&J) -> bool,
+    pub keep: &'a mut dyn FnMut(&J, &J) -> bool,
 }
 
 impl<'de> DeserializeSeed<'de> for Document<'_> {
-    type Value = J;
+    type Value = (Builder, bool);
 
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<J, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_map(self)
     }
 }
 
 impl<'de> Visitor<'de> for Document<'_> {
-    type Value = J;
+    type Value = (Builder, bool);
 
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a GeoJSON object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<J, A::Error> {
-        let mut rest = Map::new();
-        while let Some(key) = map.next_key::<String>()? {
-            if key == "features" {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let builder = || Builder::new(self.options.clone(), 0, false);
+        let mut features = builder();
+        let mut members = row::Members::default();
+        while let Some(key) = map.next_key_seed(row::Key)? {
+            if matches!(key, row::Field::Features) {
                 // The last one counts if the key repeats. The type can come later, so another
                 // kind of object may discard these features.
-                self.features.clear();
-                let tolerance = self.options.sq_tolerance();
-                let mut row = 0;
-                map.next_value_seed(Features(&mut |feature| {
-                    if (self.keep)(feature) {
-                        convert_feature(self.features, feature, &feature["geometry"], row, tolerance, self.options);
-                        row += 1;
-                    }
-                }))?;
+                features = builder();
+                let builder = Some((&mut features, &mut *self.keep));
+                map.next_value_seed(Rows { builder, checked: false })?;
             } else {
-                rest.insert(key, map.next_value()?);
+                members.read(key, &mut map)?;
             }
         }
-        Ok(J::Object(rest))
-    }
-}
-
-pub(crate) struct Features<'a>(pub &'a mut dyn FnMut(&J));
-
-impl<'de> DeserializeSeed<'de> for Features<'_> {
-    type Value = ();
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Features<'_> {
-    type Value = ();
-
-    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("an array of features")
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some(feature) = seq.next_element::<J>()? {
-            (self.0)(&feature);
+        let known = members.kind.as_str().is_some_and(is_type);
+        if members.kind != "FeatureCollection" {
+            features = builder();
+            members.add_to(&mut features);
         }
-        Ok(())
+        Ok((features, known))
     }
 }
 
@@ -104,6 +79,7 @@ impl<'de> Visitor<'de> for Count {
 
 pub(crate) struct Builder {
     features: Vec<GFeature>,
+    names: Names,
     options: Options,
     tolerance: f64,
     row: usize,
@@ -115,6 +91,7 @@ impl Builder {
     pub(crate) fn new(options: Options, count: usize, unfiltered: bool) -> Self {
         Self {
             features: if unfiltered { Vec::with_capacity(count) } else { Vec::new() },
+            names: Names::default(),
             tolerance: options.sq_tolerance(),
             editable: unfiltered && !options.generate_id && options.cluster.is_none(),
             options,
