@@ -77,22 +77,22 @@ Some frames still take longer. When 100 of 50,000 parcels moved, the 95th percen
 
 ## Globes
 
-Sessions drew globes on the CPU until the camera of the WebGPU frame, `project` and the hits agreed. They now use the GPU, also in the transition to a flat map. The scene has parcels with edges all over the world between 70 degrees south and north, at zoom 2.2, on the same canvas. Milliseconds from `map.update()` until the page has issued the drawing, as medians of 40 changes in two runs each. Other programs kept the machine busy, so compare the columns and not these numbers with the tables above.
+Sessions drew globes on the CPU until the camera of the WebGPU frame, `project` and the hits agreed. They now use the GPU, also in the transition to a flat map. The scene has parcels with edges all over the world between 70 degrees south and north, at zoom 2.2, on the same canvas. Milliseconds from `map.update()` until the page has issued the drawing, as the range of the medians of four runs. Other programs were running too, so compare the columns and not these numbers with the tables above.
 
 | Parcels | Change | CPU | WebGPU | CPU, complete | WebGPU, complete |
 | ---: | --- | ---: | ---: | ---: | ---: |
-| 50,000 | Pan | 335.6–335.9 | 7.5 | 337.0–339.3 | 13.6–17.1 |
-| | Zoom by 0.02 | 304.9–308.6 | 8.8–9.0 | | |
-| | Move a corner | 265.5–269.1 | 4.8–4.9 | 269.6–272.5 | 10.4–13.6 |
-| 2,000 | Pan | 55.8–57.5 | 7.4–7.5 | 59.8–62.2 | 12.9–13.0 |
-| | Zoom by 0.02 | 48.3–51.3 | 8.8–9.0 | | |
-| | Move a corner | 34.9–35.8 | 1.4 | 40.1–40.3 | 6.5 |
+| 50,000 | Pan | 287.2–293.3 | 6.4–6.6 | 287.7–292.7 | 12.3–15.8 |
+| | Zoom by 0.02 | 263.3–268.6 | 7.5–8.0 | | |
+| | Move a corner | 228.4–245.6 | 4.0–4.3 | 230.9–245.4 | 10.4–13.2 |
+| 2,000 | Pan | 47.0–54.4 | 6.4–7.6 | 54.1–58.3 | 11.3–13.3 |
+| | Zoom by 0.02 | 46.1–52.4 | 7.6–9.2 | | |
+| | Move a corner | 32.7–36.0 | 0.9–1.5 | 35.9–39.9 | 5.7–7.1 |
 
-With one edit for each display refresh, 50,000 parcels showed 60–61 frames per second instead of 4, and 2,000 parcels 61 instead of 28–29.
+With one edit for each display refresh, 50,000 parcels showed 60–61 frames per second instead of 4, and 2,000 parcels 60–61 instead of 29–33.
 
-- **Edits:** the first version took 35.6–35.8 ms for a corner of 50,000 parcels. The hits of a globe are bent for its camera, and an edit bent those of the whole tile again for the one feature it needed. [Only the changed features](../../crates/core/src/render/line/query.rs) are bent now, for the CPU as well. The tile needs more than 256 features, as [patches](fill-bucket-patches.md) do.
-- **The first edit:** it took 147–159 ms when it came 0.3 seconds after a zoom, because the worker was still building the hits of all 50,000 parcels. After a second it took 20–21 ms.
-- **Pans and zooms:** profiles show about 6 ms of each frame in `Warp::build`, whatever the number of parcels. It finds the place on the map of points all over the output, which the CPU needs to draw pixels and WebGPU only for the area and detail of the view. That is left as it is.
+- **Edits:** the first version took 35.6–35.8 ms for a corner of 50,000 parcels, when the one above took 4.8–4.9 on a busier machine. The hits of a globe are bent for its camera, and an edit bent those of the whole tile again for the one feature it needed. [Only the changed features](../../crates/core/src/render/line/query.rs) are bent now, for the CPU as well. The tile needs more than 256 features, as [patches](fill-bucket-patches.md) do.
+- **The first edit:** it took 127–131 ms when it came 0.3 seconds after a zoom, because the worker was still building the hits of all 50,000 parcels. After a second it took about 20 ms.
+- **Pans and zooms:** profiles of pans that took 7.5 ms show about 6 ms in `Warp::build`, whatever the number of parcels. It finds the place on the map of points all over the output, which the CPU needs to draw pixels and WebGPU only for the area and detail of the view. That is left as it is.
 
 ## Reading pictures back
 
