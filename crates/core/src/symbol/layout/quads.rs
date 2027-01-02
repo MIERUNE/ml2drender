@@ -165,28 +165,42 @@ pub(super) fn direct_point_glyph_quads(
     let built_in_y = (SHAPING_DEFAULT_OFFSET + shift_y) + text_offset[1];
     arena.push_from(metrics.len, |quads, _| {
         let mut x_raw = 0.0;
-        for slot in &buf[..metrics.len] {
-            // SAFETY: `buf[..metrics.len]` were initialized by `single_line_direct`.
-            let g = unsafe { slot.assume_init() };
-            let pixel_ratio = if g.double { 2.0 } else { 1.0 };
-            let gx = (x_raw - metrics.indent) + metrics.shift_x;
-            let half_advance = g.metrics.advance / 2.0;
-            let built_in_x = gx + half_advance + text_offset[0];
-            let rw = (g.bw + 2) as f64;
-            let rh = (g.bh + 2) as f64;
-            let x1 = (g.metrics.left - rect_buffer) - half_advance + built_in_x;
-            let y1 = (-g.metrics.top - rect_buffer) + built_in_y;
-            let x2 = x1 + rw / pixel_ratio;
-            let y2 = y1 + rh / pixel_ratio;
-            let quad = if !rotated {
+        if !rotated {
+            quads.extend(buf[..metrics.len].iter().map(|slot| {
+                // SAFETY: `buf[..metrics.len]` were initialized by `single_line_direct`.
+                let g = unsafe { slot.assume_init() };
+                let inv_ratio = if g.double { 0.5 } else { 1.0 };
+                let gx = (x_raw - metrics.indent) + metrics.shift_x;
+                let half_advance = g.metrics.advance * 0.5;
+                let built_in_x = gx + half_advance + text_offset[0];
+                let rw = (g.bw + 2) as f64;
+                let rh = (g.bh + 2) as f64;
+                let x1 = (g.metrics.left - rect_buffer) - half_advance + built_in_x;
+                let y1 = (-g.metrics.top - rect_buffer) + built_in_y;
+                let x2 = x1 + rw * inv_ratio;
+                let y2 = y1 + rh * inv_ratio;
+                x_raw += g.metrics.advance + spacing;
                 Quad::pack_axis_aligned(x1, y1, x2, y2, Tex::Glyph(Rc::clone(g)), [0.0, 0.0], 0)
-            } else {
+            }));
+        } else {
+            quads.extend(buf[..metrics.len].iter().map(|slot| {
+                // SAFETY: `buf[..metrics.len]` were initialized by `single_line_direct`.
+                let g = unsafe { slot.assume_init() };
+                let inv_ratio = if g.double { 0.5 } else { 1.0 };
+                let gx = (x_raw - metrics.indent) + metrics.shift_x;
+                let half_advance = g.metrics.advance * 0.5;
+                let built_in_x = gx + half_advance + text_offset[0];
+                let rw = (g.bw + 2) as f64;
+                let rh = (g.bh + 2) as f64;
+                let x1 = (g.metrics.left - rect_buffer) - half_advance + built_in_x;
+                let y1 = (-g.metrics.top - rect_buffer) + built_in_y;
+                let x2 = x1 + rw * inv_ratio;
+                let y2 = y1 + rh * inv_ratio;
+                x_raw += g.metrics.advance + spacing;
                 let mut corners = [[x1, y1], [x2, y1], [x1, y2], [x2, y2]];
                 rotate_quad_sincos(&mut corners, sin, cos);
                 Quad::pack(corners, Tex::Glyph(Rc::clone(g)), [0.0, 0.0], 0)
-            };
-            quads.push(quad);
-            x_raw += g.metrics.advance + spacing;
+            }));
         }
     })
 }
