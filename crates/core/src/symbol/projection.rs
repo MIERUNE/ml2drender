@@ -3,6 +3,7 @@
 
 use super::anchors::P;
 use super::layout::{PlacedSymbol, SymbolBucket};
+use super::placement::TilePlane;
 use super::shaping::{ONE_EM, Tex, WritingMode};
 use crate::hash::HashMap;
 use crate::render::{Ctx, EXTENT};
@@ -16,13 +17,11 @@ pub struct PlacedGlyph {
 
 pub struct LineProjector<'a> {
     bucket: &'a SymbolBucket,
-    origin: P,
-    scale: f64,
+    plane: TilePlane,
     to_tile: f64,
     transform: &'a crate::tile::Transform,
     translation: P,
     pitch_with_map_globe: bool,
-    quad: Option<crate::render::TileScreenQuad>,
 }
 
 /// `projectionCache`, per symbol.
@@ -69,21 +68,13 @@ fn line_intersection(a1: P, a2: P, b1: P, b2: P) -> Option<P> {
 impl<'a> LineProjector<'a> {
     /// `translation` in tile units.
     pub fn new_with_pitch(ctx: &'a Ctx<'a>, bucket: &'a SymbolBucket, translation: P, pitch_with_map: bool) -> Self {
-        let tile_px = ctx.tile_px(&bucket.tile);
-        let quad = ctx
-            .transform
-            .warp()
-            .filter(|w| !w.perspective_marks() && w.world_range(&bucket.tile).is_none())
-            .and_then(|_| ctx.tile_screen_quad(&bucket.tile));
         LineProjector {
             bucket,
-            origin: ctx.tile_origin(&bucket.tile),
-            scale: tile_px / EXTENT,
-            to_tile: EXTENT / tile_px,
+            plane: TilePlane::new(ctx, &bucket.tile),
+            to_tile: EXTENT / ctx.tile_px(&bucket.tile),
             transform: ctx.transform,
             translation,
             pitch_with_map_globe: pitch_with_map && ctx.transform.warp().is_some_and(|w| w.is_globe()),
-            quad,
         }
     }
 
@@ -102,18 +93,7 @@ impl<'a> LineProjector<'a> {
     /// Tile units (already translated) → screen CSS px.
     #[inline]
     fn tile_to_screen(&self, p: P) -> P {
-        let s = match self.quad {
-            Some(q)
-                if (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
-                    && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[1]) =>
-            {
-                q.eval(p)
-            }
-            _ => {
-                self.transform.world_to_screen([self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale])
-            }
-        };
-        [s[0] / self.transform.pixel_ratio, s[1] / self.transform.pixel_ratio]
+        self.plane.to_screen(self.transform, p)
     }
 
     /// Label plane point → screen CSS px (identity unless `pitch_with_map_globe`).
@@ -165,7 +145,7 @@ impl<'a> LineProjector<'a> {
     fn towards_camera(&self, from_tile: P, from: P, to: P) -> Option<P> {
         let warp = self.transform.warp()?;
         let [x, y] = [to[0] + self.translation[0], to[1] + self.translation[1]];
-        let world = [self.origin[0] + x * self.scale, self.origin[1] + y * self.scale];
+        let world = self.plane.world([x, y]);
         if !warp.behind_camera(world.map(|v| v / self.transform.world_size)) {
             return None;
         }

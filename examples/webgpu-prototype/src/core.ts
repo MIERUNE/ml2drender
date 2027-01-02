@@ -16,7 +16,7 @@ interface Exports extends MemoryExports {
   projection_forward(handle: number, lng: number, lat: number): number;
   projection_free(handle: number): void;
   xy_ptr(): number;
-  renderer_gpu_batch(handle: number, ptr: number, len: number): number;
+  renderer_batch(handle: number, ptr: number, len: number): number;
   renderer_enable_feature_queries(handle: number): void;
   renderer_apply_layer_edits(handle: number, ptr: number, len: number): number;
   renderer_glyph_needs(handle: number): number;
@@ -221,7 +221,7 @@ export class Core {
     }
   }
   #sendBatch(input: object) {
-    const [ok, out] = call(this.#w, JSON.stringify(input), (p, n) => this.#w.renderer_gpu_batch(this.#handle, p, n));
+    const [ok, out] = call(this.#w, JSON.stringify(input), (p, n) => this.#w.renderer_batch(this.#handle, p, n));
     if (!ok) throw new Error(text(out));
     return new DataView(out.buffer, out.byteOffset, out.length).getUint32(0, true);
   }

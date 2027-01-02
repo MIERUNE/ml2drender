@@ -10,7 +10,7 @@ A prototype drew polygons and lines in the coordinates of a projected CRS withou
 
 ## CPU replay
 
-The Rust entry points are `Renderer::set_batch`, `edit_batch` and `remove_batch`. On standard Wasm, `renderer_batch` accepts the same JSON snapshots, streamed parts and revisioned edits as `renderer_gpu_batch`. It returns a four-byte little-endian revision in the output buffer on success. An attached batch replaces the visible geometry of a GeoJSON source until detached. An empty FeatureCollection avoids retaining an unused base dataset.
+The Rust entry points are `Renderer::set_batch`, `edit_batch` and `remove_batch`. On standard Wasm, `renderer_batch` accepts JSON snapshots, streamed parts and revisioned edits. It returns a four-byte little-endian revision in the output buffer on success. An attached batch replaces the visible geometry of a GeoJSON source until detached. An empty FeatureCollection avoids retaining an unused base dataset.
 
 ```sh
 pnpm build:wasm

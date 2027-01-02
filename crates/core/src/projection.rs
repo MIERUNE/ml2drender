@@ -377,13 +377,7 @@ impl Projection {
         let mut flat = g.dist;
         let (gw, z) = if g.globeness >= 0.9999 && g.tilt.is_none() {
             let z = sinphi * g.sinph0 + cosphi * g.cosph0 * lam.cos();
-            let one_minus_z = if z > 0.9999 {
-                let s_dphi = (0.5 * (sinphi.asin() - g.phi_0)).sin();
-                let s_lam = (0.5 * lam).sin();
-                2.0 * (s_dphi * s_dphi + cosphi * g.cosph0 * s_lam * s_lam)
-            } else {
-                1.0 - z
-            };
+            let one_minus_z = g.below_center(lam, sinphi, cosphi, z);
             (g.dist + g.radius * one_minus_z, z)
         } else {
             let phi = crate::tile::mercator_lat(y).clamp(-90.0, 90.0).to_radians();
@@ -415,13 +409,7 @@ impl Projection {
         let lam = g.lam(lng);
         let (sinlam, coslam) = lam.fast_sin_cos();
         let z = sinphi * g.sinph0 + cosphi * g.cosph0 * coslam;
-        let one_minus_z = if z > 0.9999 {
-            let s_dphi = (0.5 * (sinphi.asin() - g.phi_0)).sin();
-            let s_lam = (0.5 * lam).sin();
-            2.0 * (s_dphi * s_dphi + cosphi * g.cosph0 * s_lam * s_lam)
-        } else {
-            1.0 - z
-        };
+        let one_minus_z = g.below_center(lam, sinphi, cosphi, z);
         if g.tilt.is_some() {
             let ([x, y], w, z) =
                 g.camera([cosphi * sinlam, sinphi * g.cosph0 - cosphi * g.sinph0 * coslam], one_minus_z);
@@ -1130,6 +1118,17 @@ impl Globe {
             })
     }
 
+    /// `1 - z` of a point of the unit sphere, which near the center is too small to subtract.
+    #[inline(always)]
+    fn below_center(&self, lam: f64, sinphi: f64, cosphi: f64, z: f64) -> f64 {
+        if z <= 0.9999 {
+            return 1.0 - z;
+        }
+        let s_dphi = (0.5 * (sinphi.asin() - self.phi_0)).sin();
+        let s_lam = (0.5 * lam).sin();
+        2.0 * (s_dphi * s_dphi + cosphi * self.cosph0 * s_lam * s_lam)
+    }
+
     #[inline]
     fn forward_pure_row(&self, lam: f64, sinphi: f64, cosphi: f64) -> ([f64; 2], f64) {
         let (sinlam, coslam) = lam.fast_sin_cos();
@@ -1137,13 +1136,7 @@ impl Globe {
         if self.tilt.is_none() && z < self.horizon_z - 1e-12 {
             return ([f64::NAN; 2], 0.);
         }
-        let one_minus_z = if z > 0.9999 {
-            let s_dphi = (0.5 * (sinphi.asin() - self.phi_0)).sin();
-            let s_lam = (0.5 * lam).sin();
-            2.0 * (s_dphi * s_dphi + cosphi * self.cosph0 * s_lam * s_lam)
-        } else {
-            1.0 - z
-        };
+        let one_minus_z = self.below_center(lam, sinphi, cosphi, z);
         if self.tilt.is_some() {
             let ([x, y], w, z) =
                 self.camera([cosphi * sinlam, sinphi * self.cosph0 - cosphi * self.sinph0 * coslam], one_minus_z);

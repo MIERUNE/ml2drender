@@ -422,33 +422,61 @@ pub struct CollisionDebug {
     pub collided: bool,
 }
 
-/// Per-tile projection for collision boxes (CSS px, shifted by the viewport padding).
-pub struct TileProjection {
-    screen_points: bool,
-    padding: f64,
+/// Where the points of a tile are on the map and on the screen.
+pub(super) struct TilePlane {
     origin: P,
     scale: f64,
-    transform: crate::tile::Transform,
     /// Certified screen-space quad over `[-SMOOTH_BUFFER, EXTENT + SMOOTH_BUFFER]` for smooth
     /// non-globe projected tiles that do not cross the antimeridian.
     quad: Option<crate::render::TileScreenQuad>,
 }
 
-impl TileProjection {
-    pub fn new(ctx: &Ctx, tile: &crate::tile::RenderTile, padding: f64) -> TileProjection {
+impl TilePlane {
+    pub(super) fn new(ctx: &Ctx, tile: &crate::tile::RenderTile) -> Self {
         let quad = ctx
             .transform
             .warp()
             .filter(|w| !w.perspective_marks() && w.world_range(tile).is_none())
             .and_then(|_| ctx.tile_screen_quad(tile));
-        TileProjection {
-            screen_points: false,
-            padding,
-            origin: ctx.tile_origin(tile),
-            scale: ctx.tile_px(tile) / EXTENT,
-            transform: ctx.transform.clone(),
-            quad,
-        }
+        Self { origin: ctx.tile_origin(tile), scale: ctx.tile_px(tile) / EXTENT, quad }
+    }
+
+    /// Tile units → world CSS px.
+    #[inline(always)]
+    pub(super) fn world(&self, p: P) -> P {
+        [self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale]
+    }
+
+    /// The quad, if it holds at this point.
+    #[inline(always)]
+    fn quad_at(&self, p: P) -> Option<&crate::render::TileScreenQuad> {
+        let held = -crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER;
+        self.quad.as_ref().filter(|_| held.contains(&p[0]) && held.contains(&p[1]))
+    }
+
+    /// Tile units → screen CSS px.
+    #[inline(always)]
+    pub(super) fn to_screen(&self, t: &Transform, p: P) -> P {
+        let s = match self.quad_at(p) {
+            Some(q) => q.eval(p),
+            None => t.world_to_screen(self.world(p)),
+        };
+        [s[0] / t.pixel_ratio, s[1] / t.pixel_ratio]
+    }
+}
+
+/// Per-tile projection for collision boxes (CSS px, shifted by the viewport padding).
+pub struct TileProjection {
+    screen_points: bool,
+    padding: f64,
+    plane: TilePlane,
+    transform: Transform,
+}
+
+impl TileProjection {
+    pub fn new(ctx: &Ctx, tile: &crate::tile::RenderTile, padding: f64) -> TileProjection {
+        let plane = TilePlane::new(ctx, tile);
+        TileProjection { screen_points: false, padding, plane, transform: ctx.transform.clone() }
     }
 
     pub(crate) fn for_bucket(ctx: &Ctx, bucket: &SymbolBucket, padding: f64) -> Self {
@@ -456,10 +484,8 @@ impl TileProjection {
             return Self {
                 screen_points: true,
                 padding,
-                origin: [0.; 2],
-                scale: 1.,
+                plane: TilePlane { origin: [0.; 2], scale: 1., quad: None },
                 transform: ctx.transform.clone(),
-                quad: None,
             };
         }
         Self::new(ctx, &bucket.tile, padding)
@@ -468,7 +494,7 @@ impl TileProjection {
     /// Tile units → world CSS px.
     #[inline(always)]
     fn world(&self, p: P) -> P {
-        [self.origin[0] + p[0] * self.scale, self.origin[1] + p[1] * self.scale]
+        self.plane.world(p)
     }
 
     /// Whether a tile point is on the map (see `Transform::in_domain`).
@@ -477,10 +503,7 @@ impl TileProjection {
         if self.screen_points {
             return true;
         }
-        if self.quad.is_some()
-            && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
-            && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[1])
-        {
+        if self.plane.quad_at(p).is_some() {
             return self.transform.warp().is_none_or(|w| w.within_branch(self.world(p)[0] / self.transform.world_size));
         }
         self.transform.in_domain(self.world(p))
@@ -492,17 +515,7 @@ impl TileProjection {
         if self.screen_points {
             return p.map(|v| v + self.padding);
         }
-        let s = match self.quad {
-            Some(q)
-                if (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
-                    && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[1]) =>
-            {
-                q.eval(p)
-            }
-            _ => self.transform.world_to_screen(self.world(p)),
-        };
-        let r = self.transform.pixel_ratio;
-        [s[0] / r + self.padding, s[1] / r + self.padding]
+        self.plane.to_screen(&self.transform, p).map(|v| v + self.padding)
     }
 
     /// On a globe: `(dist_ratio, perspective_ratio, occluded, pitched_correction)` at tile point `p`.
@@ -1205,11 +1218,11 @@ impl<'a> BucketPlacer<'a> {
         let ([x1, y1], [x2, y2]) = ([-proj.padding; 2], [t.width + proj.padding, t.height + proj.padding]);
         let corners = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]].map(|p| {
             let w = t.screen_to_world(p.map(|v| v * t.pixel_ratio));
-            [0, 1].map(|k| (w[k] - proj.origin[k]) / proj.scale)
+            [0, 1].map(|k| (w[k] - proj.plane.origin[k]) / proj.plane.scale)
         });
         let b = bounds(corners);
         // Two pixels more than needed, for rounding.
-        let reach = (spots.reach() * set.text_params.text_pixel_ratio + 2.) / proj.scale;
+        let reach = (spots.reach() * set.text_params.text_pixel_ratio + 2.) / proj.plane.scale;
         let [a, c] = [set.text_params.translation, set.icon_params.translation];
         let low = [0, 1].map(|k| (b[k] - reach - a[k].max(c[k])) as f32);
         let high = [0, 1].map(|k| (b[k + 2] + reach - a[k].min(c[k])) as f32);

@@ -1043,8 +1043,8 @@ export abstract class BaseMapRenderer {
   }
 
   /**
-   * Release the underlying renderer and its cached resources immediately (or as soon as any
-   * in-flight render finishes). Safe to call more than once.
+   * Release the underlying renderer and its cached resources. Renders still in progress fail, and so does
+   * every later one. Safe to call more than once.
    */
   dispose(): void {
     this.#backend.dispose();

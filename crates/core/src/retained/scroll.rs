@@ -47,7 +47,7 @@ impl Renderer {
         let ctx = self.ctx_for(t);
         let vis = self.eval_context(t.zoom);
         let mut reach = 0_f64;
-        for (i, layer) in self.style.layers.iter().enumerate() {
+        for layer in &self.style.layers {
             if layer.layer_type() != &LayerType::Circle || layer.source() != Some(source) || layer.is_hidden(&vis) {
                 continue;
             }
@@ -55,7 +55,7 @@ impl Renderer {
                 layer,
                 &ctx,
                 &render::dummy_tile(),
-                self.paint_transitions.has_layer(i),
+                self.paint_transitions.has_layer(layer.index),
             )?;
             reach = reach.max(pad + tr[0].abs().max(tr[1].abs()) * t.pixel_ratio);
         }
@@ -239,5 +239,27 @@ impl Renderer {
             }
         }
         self.finish_dirty_rects(rf, rects)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{LayerEdit, Renderer, View};
+    use serde_json::json;
+
+    #[test]
+    fn circles_that_still_grow_have_no_known_reach_after_another_layer_moves() {
+        let circles = |id: &str| json!({"id":id,"type":"circle","source":id,"paint":{"circle-radius":4}});
+        let source = json!({"type":"geojson","data":{"type":"Point","coordinates":[0,0]}});
+        let style = json!({"version":8,"transition":{"duration":300},"sources":{"a":source,"b":source},
+            "layers":[circles("a"),circles("b")]});
+        let mut r = Renderer::new(&style.to_string(), View::tile(0, 0, 0, 256)).unwrap();
+        r.render_frame_ms(0, Some(0.), 0.).unwrap();
+        r.set_paint_property("a", "circle-radius", json!(40)).unwrap();
+        for before in [None, Some("b")] {
+            r.apply_layer_edits([LayerEdit::move_layer("a", before)]).unwrap();
+            assert_eq!(r.circle_reach("a"), None);
+            assert!(r.circle_reach("b").is_some());
+        }
     }
 }

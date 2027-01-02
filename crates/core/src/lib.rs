@@ -1499,12 +1499,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// For hosts running overlapping renders on one renderer (each one's `set_view`, `needs`,
-    /// `provide` rounds interleaved with the others'): tiles needed or provided from now on are
-    /// kept for render `ticket`. Give each render an increasing ticket, set it before each of its
-    /// calls (after `set_view`, which advances the clock itself), and draw with
-    /// `render_retaining` the oldest ticket still in progress, so that no render drops tiles
-    /// another one still has to draw (which it would fetch again).
     /// With `false`, a render drops each fill and line bucket once the last layer using it is
     /// drawn, instead of keeping it for later renders: a renderer that draws one view needs less
     /// memory (WASM memory never shrinks, so its peak is what a host must fit).
@@ -1530,6 +1524,12 @@ impl Renderer {
         }
     }
 
+    /// For hosts running overlapping renders on one renderer (each one's `set_view`, `needs`,
+    /// `provide` rounds interleaved with the others'): tiles needed or provided from now on are
+    /// kept for render `ticket`. Give each render an increasing ticket, set it before each of its
+    /// calls (after `set_view`, which advances the clock itself), and draw with
+    /// `render_retaining` the oldest ticket still in progress, so that no render drops tiles
+    /// another one still has to draw (which it would fetch again).
     pub fn set_ticket(&mut self, ticket: u64) {
         self.clock = ticket;
     }
