@@ -530,11 +530,48 @@ mod tests {
         HeightField::on([origin, [step; 2]], [SIDE; 2], (0..SIDE * SIDE).map(|i| at(i) as f32).collect())
     }
 
+    /// Clip a projected screen-space triangle to `[0, w] × [0, h]`, keeping `(x, y, z)`.
+    fn clip_viewport(tri: [[f32; 4]; 3], [w, h]: [f64; 2]) -> ([[f64; 3]; 8], usize) {
+        let mut poly = [[0.; 3]; 8];
+        for (dst, src) in poly.iter_mut().zip(tri) {
+            *dst = [f64::from(src[0]), f64::from(src[1]), f64::from(src[2])];
+        }
+        let mut count = 3;
+        let sides: [fn([f64; 3], [f64; 2]) -> f64; 4] =
+            [|p, _| p[0], |p, _| p[1], |p, [w, _]| w - p[0], |p, [_, h]| h - p[1]];
+        for inside in sides {
+            let (before, corners) = (poly, count);
+            count = 0;
+            for k in 0..corners {
+                let (a, b) = (before[(k + corners - 1) % corners], before[k]);
+                let (from, to) = (inside(a, [w, h]), inside(b, [w, h]));
+                if (from >= 0.) != (to >= 0.) {
+                    let t = from / (from - to);
+                    poly[count] = std::array::from_fn(|n| a[n] + (b[n] - a[n]) * t);
+                    count += 1;
+                }
+                if to >= 0. {
+                    poly[count] = b;
+                    count += 1;
+                }
+            }
+        }
+        (poly, count)
+    }
+
     /// By how much the places that the pixels of triangles look up are outside the view on each side, also where others
-    /// are in front.
-    fn outside<P: Places>(triangles: &[[f32; 4]], rows: impl Fn(f64) -> P) -> [f64; 4] {
+    /// are in front. Returns `(pixels, viewport)` where `pixels` samples rasterized pixel centers and `viewport` also
+    /// includes corners of triangles clipped to the continuous `[0, w] × [0, h]` viewport (including the half-pixel rim
+    /// outside pixel centers).
+    fn outside<P: Places>(triangles: &[[f32; 4]], rows: impl Fn(f64) -> P) -> ([f64; 4], [f64; 4]) {
         let [w, h] = [190, 150];
-        let mut most = [f64::NEG_INFINITY; 4];
+        let mut pixels = [f64::NEG_INFINITY; 4];
+        let mut viewport = [f64::NEG_INFINITY; 4];
+        let record = |target: &mut [f64; 4], [x, y]: [f64; 2]| {
+            for (most, over) in target.iter_mut().zip([-x, -y, x - w as f64, y - h as f64]) {
+                *most = most.max(over);
+            }
+        };
         for tri in triangles.as_chunks::<3>().0 {
             let mut ground = Ground::new(Strip::whole([w, h]), false);
             ground.add_lit(*tri);
@@ -543,21 +580,30 @@ mod tests {
             for (i, near) in (first * w..(last + 1) * w).map(|i| (i, ground.near[i])).filter(|(_, near)| *near > 0.) {
                 let mut at = [[0.; 1]; 2];
                 rows((i / w) as f64 + 0.5).places(i % w, &[near], &mut at);
-                let [x, y] = at.map(|v| f64::from(v[0]));
-                for (most, over) in most.iter_mut().zip([-x, -y, x - w as f64, y - h as f64]) {
-                    *most = most.max(over);
+                let pt = at.map(|v| f64::from(v[0]));
+                record(&mut pixels, pt);
+                record(&mut viewport, pt);
+            }
+            let (poly, count) = clip_viewport(*tri, [w as f64, h as f64]);
+            for &[x, y, z] in &poly[..count] {
+                let near = ((1. - z) / Camera::NEAR) as f32;
+                if near > 0. {
+                    let mut at = [[0.; 1]; 2];
+                    let col = (x.floor().max(0.) as usize).min(w - 1);
+                    rows(y).places(col, &[near], &mut at);
+                    record(&mut viewport, at.map(|v| f64::from(v[0])));
                 }
             }
         }
-        most
+        (pixels, viewport)
     }
 
     /// The pixels at the edge look up places that are some pixels from those of the edge itself, and more in front of
     /// the camera.
-    fn check(more: [f64; 4], outside: [f64; 4]) -> Result<(), TestCaseError> {
-        for (more, outside) in more.into_iter().zip(outside) {
-            prop_assert!(outside <= more + 0.5, "{more} {outside}");
-            prop_assert!(more <= outside.max(0.) + 8. + 0.08 * more + 4., "{more} {outside}");
+    fn check(more: [f64; 4], (pixels, viewport): ([f64; 4], [f64; 4])) -> Result<(), TestCaseError> {
+        for (more, (pixels, viewport)) in more.into_iter().zip(pixels.into_iter().zip(viewport)) {
+            prop_assert!(pixels <= more + 0.5, "{more} {pixels}");
+            prop_assert!(more <= viewport.max(0.) + 8. + 0.08 * more + 4., "{more} {viewport}");
         }
         Ok(())
     }
@@ -593,6 +639,29 @@ mod tests {
             bent.triangles(|[x, y, z], _| triangles.push([x, y, z, 0.]));
             check(bent.more(), outside(&triangles, |y| bent.places(y).unwrap()))?;
         }
+    }
+
+    /// A steep hill peeking above the first pixel center (`y < 0.5`) still needs its sea-level margin in `more()`.
+    #[test]
+    fn globe_margin_covers_hill_peeking_above_first_pixel_center() {
+        let size = View::tile(0, 0, 0, 128);
+        let view = View {
+            center: [0., 0.],
+            zoom: 11.354487808051653,
+            bearing: -5.1229210929034865,
+            width: 190,
+            height: 150,
+            tiled: false,
+            ..size
+        };
+        let bent = globe(view, 50.426633325324005, 39.662190445547985, 0., [0.; 4]);
+        let mut triangles = Vec::new();
+        bent.triangles(|[x, y, z], _| triangles.push([x, y, z, 0.]));
+        check(bent.more(), outside(&triangles, |y| bent.places(y).unwrap())).unwrap();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: ProptestConfig::default().cases / 4, ..Default::default() })]
 
         /// The places that follow from the depth are those that every triangle carries along. It only carries them
         /// exactly from corner to corner, which shows for hills that are high for the globe, so these are at most 19 km.
