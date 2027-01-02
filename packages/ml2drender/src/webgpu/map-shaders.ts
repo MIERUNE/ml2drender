@@ -55,7 +55,8 @@ fn moved(p: vec2f, shift: vec2f) -> vec4f {
   if (g[6].w == 2 && (p.x < 0 || p.x > 8192)) { return vec4f(0, 0, -1e6, 1); }
   // Nor does what is beyond the end of the flat map. A cell on both sides of it ends there.
   let beyond = (g[7].x - p.x) * g[7].y;
-  if (beyond > g[7].z || (g[7].w != 0 && abs(p.y) >= 30000)) { return vec4f(0, 0, -1e6, 1); }
+  // A piece of a line can be an eighth longer than a cell.
+  if (beyond > g[7].z * 1.125 || (g[7].w != 0 && abs(p.y) >= 30000)) { return vec4f(0, 0, -1e6, 1); }
   // A pole of the flat map is its edge.
   var at = vec3f(0, sign(-p.y) - g[4].y, -g[4].z);
   var q = vec2f(select(p.x, g[7].x, beyond > 0), p.y);

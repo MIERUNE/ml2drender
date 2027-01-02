@@ -70,14 +70,56 @@ for (const execution of ['worker', 'main'] as const) describe(`drawn in ${execut
     // The CPU and the GPU round the soft edges of projected lines by a few steps.
     await check('plane CRS', await run('plane'), 15_000);
     await check('Mercator again', await run('back'));
-    const globe = await run('globe');
-    assert.match(globe.fallback!, /flat maps/);
-    assert.equal(globe.different, 0);
+    for (const zoom of [11, 11.3, 11.7, 12]) await check(`globe at zoom ${zoom}`, await run('globe', zoom), 400);
+    await check('edit on a globe', await run('globe', 11.3, 350), 400);
+    // Cuts of lines next to their corners must not show, whether at the edge of a tile or in it.
+    await check('globe beside a tile edge', await run('camera', 100, 11), 400);
+    await check('globe with more cells', await run('camera', 60, 10), 400);
     await check('flat again', await run('flat'));
     assert.deepEqual(await run('image'), { renderer: 'webgpu', bytes: 512 * 512 * 4, opaque: 255 });
     assert.deepEqual(errors, []);
     await page.close();
   });
+});
+
+const TRANSITION = ['interpolate', ['linear'], ['zoom'], 1, 'vertical-perspective', 5, 'mercator'];
+for (const execution of ['worker', 'main'] as const) test(`globes match the CPU and \`project\` in ${execution}`, async t => {
+  const { page, errors, run } = await open();
+  await run('open', execution);
+  const sky = { sky: { 'atmosphere-blend': 1 }, light: { position: [1.5, 60, 70] } };
+  for (const [name, ...args] of [
+    ['first', 'globe', { center: [10, 20], zoom: 2 }],
+    ['edit', 'globe', { center: [10, 20], zoom: 2 }, 3],
+    ['turn', 'globe', { center: [10, 20], zoom: 2, bearing: 40 }, 3],
+    ['small', 'globe', { center: [10, 20], zoom: 0 }],
+    ['antimeridian', 'globe', { center: [179, 0], zoom: 2 }],
+    ['pole', 'globe', { center: [0, 80], zoom: 2 }],
+    ['atmosphere', 'globe', { center: [10, 20], zoom: 1 }, 0, sky],
+    ['vertical perspective', 'vertical-perspective', { center: [-30, 40], zoom: 3 }],
+    ['begins to unroll', TRANSITION, { center: [10, 20], zoom: 1.5 }],
+    ['half unrolled', TRANSITION, { center: [10, 20], zoom: 3 }],
+    ['half unrolled at the antimeridian', TRANSITION, { center: [179, 0], zoom: 3 }],
+    ['almost flat', TRANSITION, { center: [10, 20], zoom: 4.9 }],
+    ['flat', TRANSITION, { center: [10, 20], zoom: 5 }],
+    ['identity', 'identity', { center: [10, 20], zoom: 2 }],
+  ] as const) {
+    const state = await run('world', ...args as unknown as Parameters<Tests['world']>);
+    t.diagnostic(`${name}: ${JSON.stringify(state)}`);
+    assert.equal(state.renderer, 'webgpu', state.fallback);
+    assert.ok(state.size && state.hits && state.colors > 10, name);
+    // Thin lines seen from the side differ in single pixels of their soft edges. Of a map in transition, the
+    // background of the CPU goes on beyond the edge.
+    assert.ok(state.elsewhere <= (name === 'begins to unroll' ? 3500 : 600), `${name}: ${state.elsewhere} pixels are elsewhere`);
+    // The air hides the color of one mark. Another is cut at the horizon, which moves its middle.
+    assert.ok(state.seen && state.astray <= (name === 'atmosphere' ? 1 : 0), `${name}: a mark is not where project puts it`);
+    assert.ok(state.off < 0.75 && state.back < 1e-6, `${name}: ${state.off} and ${state.back} pixels off`);
+  }
+  // Terrain is left to the CPU, whose clicks do not follow the ground.
+  const terrain = await run('terrain');
+  assert.match(terrain.fallback!, /terrain/);
+  assert.equal(terrain.different, 0);
+  assert.deepEqual(errors, []);
+  await page.close();
 });
 
 test('a lost device shows the map on the CPU until there is another', async t => {

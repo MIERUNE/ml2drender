@@ -225,9 +225,9 @@ export type BrowserSessionOptions = Omit<SessionOptions, 'reusePixelBuffer' | 'm
    * `'main'` draws on the calling thread, such as where workers are not allowed. Never chosen automatically. */
   execution?: 'worker' | 'main';
   /**
-   * What draws the map. `'cpu'` (default) gives the same picture everywhere. `'webgpu'` draws flat maps with the
-   * GPU and downloads a larger Wasm module. Where it cannot, such as in a browser without WebGPU, after the device
-   * is lost, or for a globe, a style with terrain or an unsupported layer, the CPU draws the frame. Read `renderer`
+   * What draws the map. `'cpu'` (default) gives the same picture everywhere. `'webgpu'` draws flat maps
+   * and globes with the GPU and downloads a larger Wasm module. Where it cannot, such as in a browser without WebGPU,
+   * after the device is lost, or for a style with terrain or an unsupported layer, the CPU draws the frame. Read `renderer`
    * and `fallback` of the presented map to see which one did and why. With `'webgpu'`, `wasm` must be the module
    * `@ml2d/render/webgpu.wasm`. Buildings (`fill-extrusion`) show only with that module.
    * @experimental
