@@ -17,6 +17,8 @@ mod cache_profile;
 #[path = "../examples/support/camera.rs"]
 mod camera;
 mod compiled_style;
+#[cfg(feature = "custom-layers")]
+mod custom_layer;
 pub use compiled_style::CompiledStyle;
 mod delivery;
 #[cfg(test)]
@@ -677,6 +679,8 @@ pub struct Renderer {
     /// Resources arriving through `provide_part`.
     parts: HashMap<String, Partial>,
     failures: failures::Failures,
+    #[cfg(feature = "custom-layers")]
+    custom_geometry: custom_layer::CustomGeometry,
     /// `render::bucket_inputs` of the style.
     bucket_inputs: HashMap<usize, render::BucketInputs>,
     /// The collision grid of the last placement, cleared and reused by the next.
@@ -854,6 +858,8 @@ impl Renderer {
             glyphs,
             parts: Default::default(),
             failures: Default::default(),
+            #[cfg(feature = "custom-layers")]
+            custom_geometry: Default::default(),
             bucket_inputs,
             queries_enabled: false,
             feature_index: None,

@@ -1696,6 +1696,8 @@ impl Renderer {
                         let pictures = pictures.into_iter().map(|p| (owner(&p), p)).collect();
                         tiles.push(((layer.index, render::dummy_tile()), Part::Pictures(kind, pictures, numbers)));
                     }
+                    #[cfg(feature = "custom-layers")]
+                    LayerInput::Custom(..) => return unsupported("custom layers"),
                     LayerInput::Unsupported => return unsupported("this layer type"),
                 }
                 Ok(())

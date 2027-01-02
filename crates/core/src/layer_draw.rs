@@ -44,9 +44,17 @@ pub(super) enum LayerInput<'a, 'p> {
     Background,
     Raster,
     Dem,
-    Symbols { placed: &'p symbol::fade::Placed, group: usize },
+    Symbols {
+        placed: &'p symbol::fade::Placed,
+        group: usize,
+    },
     Batch(&'a crate::batch::Batch),
-    Features { name: &'a str, src: &'a Source },
+    Features {
+        name: &'a str,
+        src: &'a Source,
+    },
+    #[cfg(feature = "custom-layers")]
+    Custom(&'a crate::custom_layer::CustomLayer, &'a str, &'a Source),
     Unsupported,
 }
 
@@ -56,6 +64,11 @@ impl Renderer {
         layer: &style::Layer,
         placed: Option<&'p symbol::fade::Placed>,
     ) -> Option<LayerInput<'a, 'p>> {
+        #[cfg(feature = "custom-layers")]
+        if let Some(custom) = self.style.custom_layers.get(layer.id()) {
+            let (name, src) = self.sources.get_key_value(layer.source()?)?;
+            return Some(LayerInput::Custom(custom, name, src));
+        }
         Some(match layer.layer_type() {
             LayerType::Background => LayerInput::Background,
             LayerType::Raster => LayerInput::Raster,
@@ -253,6 +266,14 @@ impl Renderer {
                     }
                     main.composite(off, layer_opacity as f32, blend);
                 }
+            }
+            #[cfg(feature = "custom-layers")]
+            LayerInput::Custom(custom, name, src) => {
+                let clip = main.clip;
+                let resolved = frame.get(self, name, src);
+                self.with_tiles(resolved, lctx, src, layer, (lw, lh, clip), |tiles| {
+                    self.draw_custom_layer(main, custom, layer, lctx, tiles);
+                });
             }
             LayerInput::Unsupported => {}
         }

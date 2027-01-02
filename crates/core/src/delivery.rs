@@ -372,6 +372,10 @@ impl Renderer {
                 _ => {}
             }
         }
+        #[cfg(feature = "custom-layers")]
+        if self.export.is_none() {
+            self.custom_layer_needs(&mut out);
+        }
         let only_fonts = out.is_empty();
         if self.export.is_none() && self.glyphs.store.external() {
             let mut glyphs = self.collect_glyph_needs_by_font(&mut out);
@@ -546,6 +550,10 @@ impl Renderer {
     }
 
     fn provide_resource(&mut self, url: &str, bytes: Option<&[u8]>, pixels: Option<image::Decoded<'_>>) {
+        #[cfg(feature = "custom-layers")]
+        if self.provide_custom_layer(url, bytes) {
+            return;
+        }
         // A complete response (including a failed download) supersedes the
         // prefix. A later request for the same URL starts at byte zero.
         self.parts.remove(url);

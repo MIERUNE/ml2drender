@@ -135,6 +135,9 @@ pub struct Style {
     pub(crate) promote_ids: Arc<HashMap<String, crate::PromoteId>>,
     pub(crate) identity_proj: bool,
     pub(crate) source_filters: SourceFilters,
+    /// By layer ID.
+    #[cfg(feature = "custom-layers")]
+    pub(crate) custom_layers: crate::custom_layer::CustomLayers,
     // Only layers that read global state or could not be fully compiled.
     pub state_readers: Vec<StateReader>,
     // (layer index, placement group), in drawing order.
@@ -239,6 +242,8 @@ impl Style {
             promote_ids: Default::default(),
             identity_proj: false,
             source_filters,
+            #[cfg(feature = "custom-layers")]
+            custom_layers: Default::default(),
             layers,
             state_readers,
             symbols,

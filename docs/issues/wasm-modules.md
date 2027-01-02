@@ -102,6 +102,29 @@ Try a 2D wind barbs layer between a fill and its labels. This exercises a reason
 
 Compare the command format with the [rendering backend experiments](rendering-backends.md). Keep Rust bucket layouts private. A layer that needs arbitrary pixel shading may need a different interface. Decide whether to expose a public plugin API after testing a second use case.
 
+### First trial
+
+The `custom-layers` Cargo feature, which no published build enables, draws [wind barbs](../../examples/custom-layer) from one geometry format. The layer exists in Rust and in TypeScript. The Rust file is linked into the core tests and also compiles to a Wasm module of its own. Both draw the same picture ([checks and cost](../measurements/custom-layer.md)).
+
+- **Extending the style.** A host declares a namespaced type such as `com.example:wind-barbs` with typed paint properties in the style's root. Layers of that type take `source`, `filter`, zoom range and visibility like any layer. Core evaluates the properties, so the code of a layer receives plain numbers and colors and never an expression.
+- **No callback while drawing.** Geometry is one more resource. `needs()` returns a URL with a digest of the input, the host builds the shapes and hands them to `provide()`. This suits asynchronous code, Node worker threads and Python, and keeps the core Sans-IO. An edit changes the digest, so old geometry cannot be reused.
+- **One shape.** A convex polygon of up to four corners, given as offsets in CSS pixels from a point in tile units. It covers strokes, triangles and boxes. Its offsets can turn with the local north of a rotated or projected map. Edge softness comes from four distances that are linear on the screen, which a fragment shader can interpolate as varyings.
+
+The trial leaves these open:
+
+- The CPU draws the layer. WebGPU lists it as skipped. Draw the same shapes there and compare the pictures.
+- Input is limited to points. Hatching, the likely second use, needs polygons and shapes whose corners each have a place on the map.
+- Hits, partial redraws of a map session, layer edits and layer opacity do not know custom layers yet.
+- Built geometry is kept until the renderer goes. It needs the limits that tiles have.
+- Every `needs()` and every draw evaluates the properties again to find the digest. A revision of the tile and the state would be cheaper.
+- Expressions cannot gain functions. Start with macros that expand into existing expressions when a style compiles: they need no calls while drawing and give every backend the same values.
+
+### Shading pixels
+
+Some layers need a color per pixel rather than shapes. A layer could bring WGSL for WebGPU and a function over a batch of pixels for the CPU, and a backend without its version would report the layer by name. Layers that only target browsers with a GPU could bring just WGSL.
+
+[Slang](https://shader-slang.org/slang/user-guide/targets.html) might produce both from one source. It emits WGSL, with support for WebGPU described as work in progress, and has [preliminary support for CPU code](https://github.com/shader-slang/slang/blob/master/docs/cpu-target.md) as C++ for compute shaders. Its documentation describes no direct Wasm output. Going through C++ and Clang is plausible and untested. The author of a layer would run these tools, so the renderer stays pure Rust. Try one shader both ways and compare pixels before choosing an interface around it.
+
 ## Could SVG and glTF be optional output backends?
 
 Try loading each exporter on its first request. Share registration and lifetime management with custom layers. A layer contributes drawing commands, while an exporter consumes batches at the [stage that fits its output](rendering-backends.md#where-to-separate-drawing-from-preparation).

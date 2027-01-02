@@ -17,6 +17,8 @@ gpu-prototype = []
 cpu-extrusion = []
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
+# Trial of layer types drawn from geometry that the host builds.
+custom-layers = []
 font-faces = [
     "dep:harfrust", "dep:skrifa", "dep:swash", "dep:woff2-patched", "dep:brotli-decompressor",
     "dep:unicode-properties", "dep:icu_segmenter",

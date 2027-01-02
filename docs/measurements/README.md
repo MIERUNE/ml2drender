@@ -56,6 +56,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 - [Native worker-pool scaling with shared compiled styles](shared-compiled-styles.md)
 - [Overlapping glyph requests with slow tiles](glyph-waterfall.md)
 - [Which draws should overlap glyph requests by default](overlap-default.md)
+- [A custom layer built outside the renderer](custom-layer.md)
 - [Caches for short-lived renderers on random city tiles](short-lived-caches.md)
 - [Timed paint replay in the GL JS render tests](timed-paint.md)
 - [Updating one point in an inline GeoJSON source](geojson-updates.md)
