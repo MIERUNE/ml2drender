@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import type { BaseMapRenderer } from '../src/api.ts';
-import type { MapSession, StyleSpecification, View, WorkerMapSession } from '../src/index.ts';
+import type { MapSession, StyleSpecification, View } from '../src/index.ts';
+import type { WorkerMapSession } from '../src/browser-entry.ts';
 
 const marker: [number, number] = [11, 50.5];
 const dots = (coordinates: [number, number]): StyleSpecification => ({

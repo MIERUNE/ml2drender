@@ -1,5 +1,5 @@
-import type { MercatorMotionOptions, OverlayCollector, PresentedMap, WorkerPresentedMap } from '@ml2d/render';
-import type { BrowserSession } from '@ml2d/render/browser';
+import type { MercatorMotionOptions, OverlayCollector, PresentedMap } from '@ml2d/render';
+import type { BrowserSession, WorkerPresentedMap } from '@ml2d/render/browser';
 import { createContext, use, useSyncExternalStore } from 'react';
 
 /** Feature queries of a map drawn in a worker are promises. */

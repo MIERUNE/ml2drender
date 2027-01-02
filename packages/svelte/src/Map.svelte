@@ -1,10 +1,10 @@
 <script lang="ts">
   import {
-    createOverlayCollector, type MapCanvasController, type View, type ViewportSize,
+    createOverlayCollector, type View,
   } from '@ml2d/render';
   import {
     createBrowserSession, createInvalidLog, mountFrameworkMapHost,
-    type BrowserSession, type FrameworkMapHost,
+    type BrowserSession, type FrameworkMapHost, type MapCanvasController, type ViewportSize,
   } from '@ml2d/render/browser';
   import { flushSync, untrack } from 'svelte';
   import {
