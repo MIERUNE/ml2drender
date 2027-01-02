@@ -18,19 +18,19 @@ The renderer already applies feature edits by ID, redraws what changed and answe
 
 | Layer | Owns | Does not own |
 | --- | --- | --- |
-| Renderer and map session | Drawing, accepting batches in the CRS of the view, applying edits, hits of the presented frame, conversion between screen and CRS | Edit modes, the search for vertices and edges, snapping rules, history |
-| Editing library | Finding vertices and edges near the pointer, handles and guides, moving, adding and removing vertices, choosing among snap candidates, drawing tools, the edit in progress | Source data, storage |
+| Renderer and map session | Drawing, accepting batches in the CRS of the view, applying edits, hits of the presented frame, conversion between screen and CRS, optional queries for nearby vertices and edges | Edit modes, snapping rules, history |
+| Editing library | Choosing among snap candidates, its own index where it needs one, handles and guides, moving, adding and removing vertices, drawing tools, the edit in progress | Source data, storage |
 | Application | Original coordinates and their CRS, feature IDs, undo history, validation rules, storage, access control, datum conversion | Renderer caches |
 
 To place a feature, ask whether it can be correct and fast without knowledge of the renderer's tiles, caches or presented frame. If it can, it belongs outside the renderer. Drawing [batches](../issues/source-abstraction.md) in the CRS of the view needs the renderer, and so does moving a few of their vertices without sending whole features.
 
-Finding vertices and edges near the pointer does not. The application already owns the original coordinates, and the presented frame converts between the screen and the CRS. An editor can search its own data, including layers that are hidden or filtered, and choose its own index. Reconsider a query in the renderer if a workflow appears in which only the renderer holds the exact coordinates.
+**The renderer may return nearby vertices and edges as a read-only query over the exact coordinates it holds.** Choosing among the candidates and all editing rules belong to the editing library, which may also keep its own index. The renderer has the coordinates and the camera of the presented frame, so its answers agree with the picture even when the application already holds newer data, and editors need not each write the same search. The query covers only what the frame draws. An editor that snaps to hidden layers, or to data the renderer was not given, searches the original coordinates itself.
 
 ### What crosses the boundary
 
 1. **Coordinates.** Longitude and latitude in the datum of the map remain the common form. An editor in a projected CRS converts directly between the screen and CRS units with `crsToScreen` and `screenToCrs` of the presented frame.
 2. **Edits.** An edit names the revision it was based on and can change several features at once. It applies completely or not at all. After a stale revision the host sends a new edit or a full snapshot.
-3. **Hits.** Answers describe the presented frame and identify features by stable ID, never by row position. They carry the revision of their source so that an editor can notice newer data. They are read-only. The renderer gets no second set of editing methods.
+3. **Hits and candidates.** Answers describe the presented frame and identify features by stable ID, never by row position. They carry the revision of their source so that an editor can notice newer data. They are read-only. The renderer gets no second set of editing methods.
 
 ### Handles and guides
 
@@ -53,7 +53,7 @@ Start with an application under `examples/`. Move what proves reusable into a pr
 - It imports only public entry points. A missing function is a gap in the public API, to be fixed there. Check this in CI.
 - Its code stays out of the renderer's Wasm module and JavaScript bundle.
 - It gets no special access. Another editor can be built on the same API.
-- It starts in TypeScript. Move a part to Rust when a measurement shows that JavaScript is too slow for it.
+- It starts in TypeScript. Move a part to Rust when a measurement of the whole drag, including data transfer and redraw, shows that JavaScript is too slow for it.
 
 Consider a separate repository when release schedules or maintainers diverge, or when the library supports another renderer.
 
@@ -61,7 +61,8 @@ Consider a separate repository when release schedules or maintainers diverge, or
 
 - **Editing in the core.** A renderer-owned undo stack would duplicate the application's history and could not cover a transaction that also changes external records. Editing tiled copies would lose precision and split one feature across tiles.
 - **Nothing but drawing in the renderer.** Each editor would repeat the camera and projection math, and could disagree with the picture about what is under the pointer.
-- **Finding vertices in the renderer.** An editor would need no index of its own. But every binding would carry an editing query, and its answers would be limited to what the renderer draws.
+- **Finding vertices only in the editing library.** The renderer would be smaller, but each editor would write the same search and would have to keep the coordinates of the presented frame next to its newer ones.
+- **Finding vertices only in the renderer.** An editor could not snap to hidden layers or to data that is not drawn.
 - **An editing library in Rust from the start.** Hosts in other languages could share it. Snapping and edit modes depend on pointer input and application data, so each change would cross the Wasm boundary before their shape is known.
 - **An editing library in its own repository from the start.** Every change to the unsettled API would need two releases.
 
