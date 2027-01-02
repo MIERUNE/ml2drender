@@ -2,7 +2,8 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { FilterSpecification, LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { planStructure, stringifyCapturedStyle, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
+import { checkBatches, type ProjectedBatches } from './projected-batches.ts';
+import { capture, planStructure, stringifyCapturedStyle, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
 import type { ImageSet } from './images.ts';
 
 /** A camera, of Web Mercator (`MapRenderer.renderView`) or of a CRS (`ProjectedRenderer.renderView`). */
@@ -221,6 +222,8 @@ function jpeg(quality: number): ImageFormat {
 
 /** Per-render state overrides (`["global-state", ...]` and `["feature-state", ...]`) and cancellation. */
 export interface RenderOptions {
+  /** Per-draw overrides for GeoJSON sources in a matching projected view. */
+  projectedBatches?: ProjectedBatches;
   /** Values for `["global-state", key]`; omitted keys fall back to the style's `state` defaults. */
   globalState?: Record<string, unknown>;
   /** Values for `["feature-state", key]` on matching features. */
@@ -425,6 +428,7 @@ export interface CoreBox {
 
 /** Direct renders own JSON strings. Sessions have already captured immutable inputs. */
 export interface CoreState {
+  projectedBatches?: ProjectedBatches;
   globalState: string | null;
   featureState: string | readonly FeatureState[] | null;
 }
@@ -762,7 +766,7 @@ function marginArg(value = 0): number {
   return margin;
 }
 
-type StateInput = Pick<RenderOptions, 'globalState'> & { featureState?: readonly FeatureState[] };
+type StateInput = Pick<RenderOptions, 'globalState' | 'projectedBatches'> & { featureState?: readonly FeatureState[] };
 
 export function validateState(options?: StateInput): void {
   if (options?.globalState !== undefined) {
@@ -794,9 +798,12 @@ export function validateState(options?: StateInput): void {
   }
 }
 
-export function coreState(options?: StateInput, mode: 'direct' | 'captured' = 'direct'): CoreState {
+export function coreState(options?: StateInput, mode: 'direct' | 'captured' = 'direct', projjson?: string): CoreState {
   validateState(options);
+  const batches = mode === 'direct' ? capture(options?.projectedBatches) as ProjectedBatches | undefined : undefined;
+  if (batches !== undefined) checkBatches(batches, projjson && JSON.parse(projjson));
   return {
+    ...(batches && { projectedBatches: batches }),
     globalState: options?.globalState === undefined ? null : JSON.stringify(options.globalState),
     featureState: options?.featureState === undefined ? null
       : mode === 'captured' ? options.featureState : JSON.stringify(options.featureState),
@@ -1088,7 +1095,7 @@ export abstract class BaseMapRenderer {
       }
       format = 'webp' in format ? webp(format.webp) : jpeg(format.jpeg);
     }
-    const state = coreState(options);
+    const state = coreState(options, 'direct', 'projjson' in view ? view.projjson : undefined);
     if (this.#backend.renderEncoded) return this.#backend.renderEncoded(view, format, state, options?.signal);
     const { bytes } = await this.#backend.render(view, state, options?.signal);
     const { width, height } = pixelSize(view);
@@ -1112,7 +1119,7 @@ export abstract class BaseMapRenderer {
       const { bbox, aspect } = tile(zxy);
       return { bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true };
     };
-    const render = (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
+    const render = (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options, 'direct', projjson), options?.signal);
     return {
       crs,
       render: async (box, options) => render(boxView(box), options),

@@ -3,7 +3,7 @@ import {
   type Crs,
   type GlyphLoader,
   type RenderedImage,
-  type StyleSpecification,
+  type MapSnapshot,
   type View,
 } from '../../../packages/ml2drender/src/index.ts';
 
@@ -24,7 +24,7 @@ export interface PrintExportResult {
  * changing style zoom, line-width proportions, or label placement.
  */
 export async function exportPrintCpu(
-  style: StyleSpecification,
+  { style, projectedBatches }: Pick<MapSnapshot, 'style' | 'projectedBatches'>,
   crs: Crs,
   screenView: View,
   dpi: number,
@@ -41,7 +41,7 @@ export async function exportPrintCpu(
     const image = await renderer.projected(crs).renderView({
       ...screenView,
       pixelRatio,
-    });
+    }, { projectedBatches });
     const renderMs = performance.now() - start;
     return {
       dpi,

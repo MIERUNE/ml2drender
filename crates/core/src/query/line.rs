@@ -183,7 +183,7 @@ impl Plane {
     }
 
     /// How much larger the map is at a place on the screen than in the middle of the view. Zero at the horizon.
-    fn scale(&self, [x, y]: Point) -> f64 {
+    pub(crate) fn scale(&self, [x, y]: Point) -> f64 {
         let [sin, cos] = self.pitch;
         1. + self.turned([x - self.center[0], y - self.center[1]])[1] * sin / cos / self.focal
     }

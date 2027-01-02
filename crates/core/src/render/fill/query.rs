@@ -169,8 +169,16 @@ pub(in crate::render) fn query(
 // Applying the same parity test to all rings subtracts holes.
 fn contains(edges: &[Edge], [x, y]: Point) -> bool {
     let mut inside = false;
-    for &[[ax, ay], [bx, by]] in edges {
-        if (ay > y) != (by > y) && x < ax + (y - ay) * (bx - ax) / (by - ay) {
+    for &[a, b] in edges {
+        if (a[1] > y) == (b[1] > y) {
+            continue;
+        }
+        // Start from the end nearer to the point, whichever way the edge goes. Two triangles that share an edge then
+        // agree about the point, even if an end close to the horizon is so far off the screen that rounding shows.
+        let distance = |p: Point| (p[1] - y).abs();
+        let swap = distance(b) < distance(a) || distance(b) == distance(a) && b[1] < a[1];
+        let ([ax, ay], [bx, by]) = if swap { (b, a) } else { (a, b) };
+        if x < ax + (y - ay) * (bx - ax) / (by - ay) {
             inside = !inside;
         }
     }

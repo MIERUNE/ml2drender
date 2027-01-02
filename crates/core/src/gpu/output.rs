@@ -1,10 +1,10 @@
 //! Which tile owns each pixel of a projected view.
-use super::{Cover, RenderTile, Writer};
-use crate::render::EXTENT;
+use super::{Cover, Numbers, RenderTile, Writer, header::GlobeTile};
 use crate::render::raster::Owners;
+use crate::render::{Ctx, EXTENT, gpu::placement};
 
 /// Curved tile boundaries use the exact output-pixel ownership of the software backend.
-pub(super) fn owners(out: &mut Writer, ctx: &crate::render::Ctx, tiles: &[RenderTile], w: usize, h: usize) -> Cover {
+pub(super) fn owners(out: &mut Writer, ctx: &Ctx, tiles: &[RenderTile], w: usize, h: usize) -> Cover {
     let start = out.len();
     let stride = w.next_multiple_of(2);
     let offset = out.payload.len();
@@ -72,7 +72,7 @@ const MAX_PIECES: usize = 64;
 /// tilted plane or terrain.
 ///
 /// Every edge has the same number of pieces, so that neighbors share the points of their common edge.
-pub(super) fn outlines(ctx: &crate::render::Ctx, tiles: &[RenderTile]) -> Option<Cover> {
+pub(super) fn outlines(ctx: &Ctx, tiles: &[RenderTile]) -> Option<Cover> {
     if tiles.is_empty() || !ctx.transform.warp()?.shows_plain_tiles() {
         return None;
     }
@@ -130,12 +130,12 @@ pub(super) fn outlines(ctx: &crate::render::Ctx, tiles: &[RenderTile]) -> Option
     Some(Cover::Quads(fans.collect()))
 }
 
-fn place(ctx: &crate::render::Ctx, tile: &RenderTile, p: [f64; 2]) -> [f64; 2] {
+fn place(ctx: &Ctx, tile: &RenderTile, p: [f64; 2]) -> [f64; 2] {
     ctx.transform.world_to_screen(ctx.tile_to_world(tile)(p))
 }
 
 /// Points around a tile, clockwise from its first corner, with `pieces` on each edge.
-fn edge_points(ctx: &crate::render::Ctx, tile: &RenderTile, pieces: usize) -> Vec<[f64; 2]> {
+fn edge_points(ctx: &Ctx, tile: &RenderTile, pieces: usize) -> Vec<[f64; 2]> {
     let corners = [[0., 0.], [EXTENT, 0.], [EXTENT, EXTENT], [0., EXTENT]];
     (0..4 * pieces)
         .map(|i| {
@@ -144,4 +144,24 @@ fn edge_points(ctx: &crate::render::Ctx, tile: &RenderTile, pieces: usize) -> Ve
             place(ctx, tile, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
         })
         .collect()
+}
+
+/// Where each tile of a flat map or a globe is. One of a higher zoom owns the pixels that it shares with its parents.
+pub(super) fn quads(ctx: &Ctx, cover: &[RenderTile]) -> Cover {
+    let mut order: Vec<usize> = (0..cover.len()).collect();
+    order.sort_by_key(|&i| cover[i].canonical.z);
+    let Some(globe) = ctx.globe else {
+        return Cover::Quads(order.into_iter().map(|i| (i + 1, ctx.tile_corners(&cover[i]))).collect());
+    };
+    let numbers = |i: usize| {
+        let (turn, to_screen) = placement(ctx, &cover[i], [0.; 2]);
+        let mut of = globe.numbers(&cover[i], [0.; 2]);
+        let tile = GlobeTile(i + 1, [], Numbers(of), turn, to_screen);
+        let mut other = to_screen;
+        let copy = globe.other_side(&mut of, turn, &mut other).then(|| GlobeTile(i + 1, [], Numbers(of), turn, other));
+        std::iter::once(tile).chain(copy)
+    };
+    let mut left = cover.to_vec();
+    globe.once(&mut left);
+    Cover::Globe(order.into_iter().filter(|&i| left.contains(&cover[i])).flat_map(numbers).collect())
 }

@@ -130,22 +130,30 @@ fn draw_tessellated(
                     && tile.keeps_width(values, dpr)
                     && let Some(painter) = style.thin_painter(values, layout, true, &tf.tile, tile.clip)
                 {
-                    let Some(globe) = &tile.globe else {
+                    if let Some(ground) = &tile.ground {
+                        let paths = tess.slice(fl).source_paths();
+                        if ground.hides(fl.bounds, painter.reach())
+                            || tile.draw_ground_paths(&painter, target, ground, paths, fl, &mut scratch.segments)
+                        {
+                            continue;
+                        }
+                    } else if let Some(globe) = &tile.globe {
+                        let (paths, LineScratch { segments, vertices, .. }) =
+                            (tess.slice(fl).source_paths(), &mut *scratch);
+                        if tile.draw_quad_paths(
+                            &painter,
+                            target,
+                            |p| globe.to_screen(p),
+                            paths,
+                            fl.is_polygon(),
+                            None,
+                            segments,
+                            vertices,
+                        ) {
+                            continue;
+                        }
+                    } else {
                         tile.draw_thin(&painter, target, geom, i, scratch);
-                        continue;
-                    };
-                    let (paths, LineScratch { segments, vertices, .. }) =
-                        (tess.slice(fl).source_paths(), &mut *scratch);
-                    if tile.draw_quad_paths(
-                        &painter,
-                        target,
-                        |p| globe.to_screen(p),
-                        paths,
-                        fl.is_polygon(),
-                        None,
-                        segments,
-                        vertices,
-                    ) {
                         continue;
                     }
                 }
