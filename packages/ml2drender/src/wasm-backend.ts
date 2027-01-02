@@ -7,6 +7,7 @@ import {
 import { projectedCamera } from './camera.ts';
 import { Arrivals, glyphPattern, overlapsByDefault } from './arrivals.ts';
 import { RenderDownloads } from './downloads.ts';
+import { invalidateBatches, syncBatches } from './projected-batches.ts';
 import { forgetFeatureState, syncFeatureState } from './feature-state.ts';
 import { clearUpdate, getUpdateToken, patchPixelBuffer, readUpdate, recordUpdate } from './frame-update.ts';
 import { HostImages } from './host-images.ts';
@@ -433,6 +434,7 @@ export class WasmBackend implements Backend {
       if (live) {
         live.lastGlobalState = undefined;
         forgetFeatureState(live);
+        invalidateBatches(live);
         this.resources.refreshNotifications(live);
       }
       this.releaseGlyphStyle();
@@ -474,6 +476,7 @@ export class WasmBackend implements Backend {
         // A deleted generation loses its selection even if the next draw
         // presents exactly the same snapshot of feature state.
         if (captured.some(e => e.type === 'remove-source')) forgetFeatureState(live);
+        invalidateBatches(live, captured);
         this.resources.refreshNotifications(live, captured);
       }
     });
@@ -707,6 +710,11 @@ export class WasmBackend implements Backend {
         throwIfAborted(signal);
         this.assertUsable();
         this.setView(core.handle, view, projjsonBytes);
+        syncBatches(core, state?.projectedBatches, json => {
+          if (!w.renderer_batch) throw new Error('This Wasm module does not support projected batches');
+          check(w, withText(w, json, (ptr, len) => w.renderer_batch!(core.handle, ptr, len)));
+          return withOutput(w, bytes => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0, true));
+        });
         if (state !== undefined) this.setState(core, state);
         if (source.length > 0 || core.hasExportSource) {
           if (!w.renderer_set_export_source) throw new Error('This WASM build does not support tile export');

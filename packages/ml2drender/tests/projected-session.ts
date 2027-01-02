@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { FeatureSet } from '../src/feature-set.ts';
 import type { BaseMapRenderer } from '../src/api.ts';
 import type { MapSession, StyleSpecification, View } from '../src/index.ts';
 import type { WorkerMapSession } from '../src/browser-entry.ts';
@@ -212,8 +213,77 @@ export async function checkProjectedSession(
 
     await checkOffsetLine(session, init);
     await checkMinzoom(session, init);
+    await checkProjectedBatches(session, init);
   } finally {
     renderer.dispose();
     session.dispose();
+  }
+}
+
+export async function checkProjectedBatches(session: MapSession | WorkerMapSession, init: Init, expectFallback = false) {
+  const style: StyleSpecification = {
+    version: 8,
+    sources: { land: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } } },
+    layers: [{ id: 'fill', source: 'land', type: 'fill', paint: { 'fill-color': '#f00' } }],
+  };
+  const grid = {
+    projjson: epsg(6677),
+    tileMatrixSet: { origin: [-262144, 262144] as [number, number], extentAtZoom0: 524288 },
+  };
+  const view: View = { center: [139.75, 35.68], zoom: 20, width: 128, height: 128, bearing: 17 };
+  const renderer = await init(style);
+  try {
+    const print = renderer.projected(grid);
+    const [x, y] = print.project(view.center)!;
+    const parcel = (dx: number) => ({
+      type: 'Feature' as const, id: 7, properties: {},
+      geometry: { type: 'Polygon' as const, coordinates: [[
+        [x + dx - .01, y - .01], [x + dx + .01, y - .01], [x + dx + .01, y + .01],
+        [x + dx - .01, y + .01], [x + dx - .01, y - .01],
+      ]] },
+    });
+    const before = FeatureSet.from([parcel(0)]);
+    const after = before.update(parcel(.04));
+    const options = (set: FeatureSet) => ({ projectedBatches: { land: { projjson: grid.projjson, data: set.data } } });
+    const submit = (set: FeatureSet) => session.submit({ style, crs: grid, view, ...options(set) });
+    const center = async () => (await session.presented.getSnapshot()!.queryRenderedFeatures([64, 64])).features.map(f => f.id);
+    const paint = async (set: FeatureSet, ids: number[]) => {
+      assert.equal((await submit(set)).status, 'applied');
+      const frame = (await session.render())!;
+      if (expectFallback) {
+        assert.equal(frame.renderer, 'cpu');
+        assert.ok(frame.fallback, 'Expected a reason for CPU fallback');
+      }
+      assert.deepEqual(frame.image.data, (await print.renderView(view, options(set))).data);
+      assert.ok(session.presentFrame(frame, () => {}));
+      assert.deepEqual(await center(), ids);
+      return frame.image.data;
+    };
+    const initial = await paint(before, [7]);
+    const paper = await print.renderView({ ...view, pixelRatio: 600 / 96 }, options(before));
+    assert.equal(paper.width, 800);
+    assert.equal(paper.data[4 * (400 * paper.width + 400) + 3], 255);
+    const [plain, full, encoded] = await Promise.all([
+      print.renderView(view), print.renderView(view, options(before)), print.renderEncoded(view, 'png', options(before)),
+    ]);
+    assert.deepEqual(full.data, initial);
+    assert.deepEqual(encoded, await full.toPng());
+    assert.ok(plain.data.every(v => !v));
+    assert.equal((await session.submit({ style, view, ...options(before) })).status, 'rejected');
+    await assert.rejects(renderer.projected(crs).renderView(view, options(before)), /CRS/);
+    assert.deepEqual(await center(), [7]);
+    assert.equal((await submit(after)).status, 'applied');
+    const moved = (await session.render())!;
+    assert.deepEqual(await center(), [7]);
+    assert.deepEqual(moved.image.data, (await print.renderView(view, options(after))).data);
+    assert.ok(session.presentFrame(moved, () => {}));
+    assert.deepEqual(await center(), []);
+    assert.deepEqual(await paint(before, [7]), initial);
+    assert.equal((await session.submitView({ ...view, bearing: 0 })).status, 'applied');
+    assert.deepEqual((await session.render())!.image.data, (await print.renderView({ ...view, bearing: 0 }, options(before))).data);
+    assert.equal((await session.submit({ style, view, crs: grid })).status, 'applied');
+    assert.deepEqual((await session.render())!.image.data, plain.data);
+  } finally {
+    renderer.dispose();
   }
 }

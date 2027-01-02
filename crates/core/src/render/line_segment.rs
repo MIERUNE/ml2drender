@@ -10,6 +10,9 @@
 use super::line::{EXTRUDE_SCALE, MAX_OFFSET_MITER_LENGTH};
 use super::raster::{self, Mask, Rgba, Target};
 
+mod ground;
+pub(super) use ground::Ground;
+
 /// Maximum outer radius (`halfwidth * dpr + 0.5`, in device pixels) handled by
 /// the segment rasterizer. Wider strokes use the 4-wide SIMD triangle pipeline.
 pub(super) const MAX_OUTSET_PX: f64 = 4.75;
@@ -248,6 +251,31 @@ impl Scratch {
 }
 
 impl Scratch {
+    /// Find the unit directions of the segments and drop points that do not move. `false` if nothing is left.
+    fn find_directions(&mut self, dashed: bool) -> bool {
+        self.dirs.clear();
+        let mut kept = 1;
+        for i in 1..self.pts.len() {
+            let (a, b) = (self.pts[kept - 1], self.pts[i]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let len2 = dx * dx + dy * dy;
+            if len2 > 1e-18 && len2.is_finite() {
+                let inv_len = 1.0 / len2.sqrt();
+                self.pts[kept] = b;
+                if dashed {
+                    self.distances[kept] = self.distances[i];
+                }
+                self.dirs.push([dx * inv_len, dy * inv_len]);
+                kept += 1;
+            } else if dashed {
+                // A collapsed step may still restart the dash at its far end.
+                self.distances[kept - 1][1] = self.distances[i][1];
+            }
+        }
+        self.pts.truncate(kept);
+        !self.dirs.is_empty()
+    }
+
     /// Move the line sideways as `Builder::add_line` and the vertex shader do. The shader reads its
     /// normals in steps of 1/63, which moves points by up to 1% of the offset. `dirs` follows that,
     /// but keeps pointing along the original segment where the offset line runs backwards.
@@ -650,33 +678,10 @@ impl PathPainter {
             return;
         }
 
-        // Compute segment unit directions, filtering out any zero-length degenerate steps.
-        scratch.dirs.clear();
-        let mut valid_pts = 1usize;
-        for i in 1..n_pts {
-            let a = scratch.pts[valid_pts - 1];
-            let b = scratch.pts[i];
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let len2 = dx * dx + dy * dy;
-            if len2 > 1e-18 && len2.is_finite() {
-                let inv_len = 1.0 / len2.sqrt();
-                scratch.pts[valid_pts] = b;
-                if dash.is_some() {
-                    scratch.distances[valid_pts] = scratch.distances[i];
-                }
-                scratch.dirs.push([dx * inv_len, dy * inv_len]);
-                valid_pts += 1;
-            } else if dash.is_some() {
-                // A collapsed step may still restart the dash at its far end.
-                scratch.distances[valid_pts - 1][1] = scratch.distances[i][1];
-            }
-        }
-        scratch.pts.truncate(valid_pts);
-        let seg_count = scratch.dirs.len();
-        if seg_count == 0 {
+        if !scratch.find_directions(dash.is_some()) {
             return;
         }
+        let seg_count = scratch.dirs.len();
         let closed = is_polygon && cut == [false; 2] && seg_count >= 3 && scratch.pts[0] == scratch.pts[seg_count];
         if self.shift.by != 0.0 {
             debug_assert!(dash.is_none(), "dashes are measured along the offset line");

@@ -31,6 +31,22 @@
         "projection/globe/antimeridian-overdraw/wide-band-closeup",
         "projection/globe/fill-planet-pole-top"
       ]
+    },
+    {
+      "kind": "upstream-bug",
+      "reason": "GL JS lights buildings on a globe wrongly away from the middle of the view. It keeps the normals of walls pointing inward and mirrors the light to make up for it. Once both turn with the globe, sunny roofs and walls get dark. Both tests pass with its formula.",
+      "ids": [
+        "projection/globe/fill-extrusion",
+        "projection/globe/fill-extrusion-translate"
+      ]
+    },
+    {
+      "kind": "reference",
+      "reason": "The reference shows the building some pixels away. GL JS 6.22.0 on Chrome with ANGLE Metal draws it where we do: it differs from us by 79 and 3 pixels, and from the reference by 592 and 3,294.",
+      "ids": [
+        "projection/globe/fog-fill-extrusion",
+        "projection/globe/terrain/fill-extrusion-wall-base"
+      ]
     }
   ]
 }

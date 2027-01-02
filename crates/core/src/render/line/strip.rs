@@ -96,6 +96,8 @@ pub(super) fn shifted_point(c: P, [ox, oy]: P, (sin, cos): (f64, f64), [tx, ty]:
 thread_local! {
     /// Draw also what the picture does not show, and every stroke as if it had a pattern: what tests compare with.
     pub(super) static KEEP_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Draw also thin strokes under a tilted camera from triangles.
+    pub(super) static TRIANGLES_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn keeps_hidden() -> bool {

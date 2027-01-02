@@ -8,7 +8,7 @@ use super::{
 use std::sync::Arc;
 
 /// The rows of the map that the bands of a view look up.
-struct Reach {
+pub(super) struct Reach {
     /// The rows of a band.
     step: usize,
     /// The rows of the view and those of the map.
@@ -72,22 +72,96 @@ impl Reach {
         }
     }
 
-    /// The rows from the middle of the map to rows to keep, with those that are mixed and room for rounding.
-    fn rows(self, middle: f64, own: bool) -> Vec<[usize; 2]> {
+    /// A triangle on a globe, with the places and the inverse distances of its corners. `row` is where a point of it
+    /// shows the map, which is bent between the corners. The parts that this adds are bent by less than a row.
+    fn add_bent(&mut self, w: f64, tri: [[f64; 3]; 3], row: &impl Fn([f64; 3]) -> f64, splits: usize) {
+        let span = |k: usize| {
+            let of = tri.map(|p| p[k]);
+            [of[0].min(of[1]).min(of[2]), of[0].max(of[1]).max(of[2])]
+        };
+        let ([left, right], [top, bottom]) = (span(0), span(1));
+        if right < 0. || left > w || bottom < 0. || top > self.heights[0] as f64 {
+            return;
+        }
+        let rows = tri.map(row);
+        let (lo, hi) = rows.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &r| (lo.min(r), hi.max(r)));
+        let small = right - left < 8. && bottom - top < 8. && hi - lo < 3.;
+        if small && rows.iter().all(|r| r.is_finite()) {
+            return self.add([0, 1, 2].map(|i| [tri[i][1], rows[i], 1.]));
+        }
+        let middles: [[f64; 3]; 3] =
+            std::array::from_fn(|i| std::array::from_fn(|k| (tri[i][k] + tri[(i + 1) % 3][k]) * 0.5));
+        let between = middles.map(row);
+        if rows.iter().chain(&between).all(|r| r.is_nan()) {
+            return;
+        }
+        if (0..3).all(|i| (between[i] - (rows[i] + rows[(i + 1) % 3]) * 0.5).abs() < 1.) {
+            return self.add([0, 1, 2].map(|i| [tri[i][1], rows[i], 1.]));
+        }
+        if splits == 0 {
+            // The place runs away in front of the camera, so this may show any row.
+            for way in [-1., 1.] {
+                self.add(tri.map(|p| [p[1], way, 0.]));
+            }
+            return;
+        }
+        let ([a, b, c], [ab, bc, ca]) = (tri, middles);
+        for part in [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]] {
+            self.add_bent(w, part, row, splits - 1);
+        }
+    }
+
+    /// The rows from the middle of the map to rows to keep, with those that are mixed and room for rounding. `own` is
+    /// the row of the map at the top of the view if that shows the map as it is, too.
+    pub(super) fn rows(self, middle: f64, own: Option<usize>) -> Vec<[usize; 2]> {
         let most = self.heights[1] as f64;
         let rows = |(i, &[lo, hi]): (usize, &[f64; 2])| {
             let mut rows = [usize::MAX, 0];
             if lo <= hi && middle + hi > -3. && middle + lo < most + 3. {
                 rows = [(middle + lo - 3.).clamp(0., most) as usize, (middle + hi + 4.).clamp(0., most) as usize];
             }
-            if own {
-                let [top, bottom] = self.band(i);
+            if let Some(first) = own {
+                let [top, bottom] = self.band(i).map(|y| y + first);
                 rows = [rows[0].min(top), rows[1].max(bottom)];
             }
             rows
         };
         self.places.iter().enumerate().map(rows).collect()
     }
+}
+
+impl GlobeScene {
+    /// The rows that each band of a view needs of a picture, of which the view begins at row `top`.
+    fn reach(&self, step: usize, [w, h]: [usize; 2], picture: usize, top: usize) -> Vec<[usize; 2]> {
+        let middle = top as f64 + h as f64 * 0.5;
+        let Some(ground) = &self.ground else {
+            return Reach::new(step, [h, picture]).rows(middle, Some(top));
+        };
+        ground_reach(ground, step, [w, h], picture).rows(middle, Some(top))
+    }
+}
+
+pub(super) fn ground_reach(ground: &Bent, step: usize, [w, h]: [usize; 2], picture: usize) -> Reach {
+    let mut reach = Reach::new(step, [h, picture]);
+    let middle = h as f64 * 0.5 + ground.tilted().unwrap_or_default()[1];
+    let whole = ground.places(0.).is_some();
+    let row = |[x, y, near]: [f64; 3]| ground.places(y).map_or(f64::NAN, |row| row.row(x, near) - middle);
+    let (mut corners, mut linear) = ([[0.; 3]; 3], [[0.; 3]; 3]);
+    let mut n = 0;
+    ground.triangles(|[x, y, z], v| {
+        corners[n] = [x, y, (1. - z) / Camera::NEAR as f32].map(f64::from);
+        linear[n] = [f64::from(y), v[1], v[2]];
+        n += 1;
+        if n == 3 {
+            n = 0;
+            if whole {
+                reach.add_bent(w as f64, corners, &row, 8);
+            } else {
+                reach.add(linear);
+            }
+        }
+    });
+    reach
 }
 
 impl Renderer {
@@ -140,7 +214,7 @@ impl Renderer {
                 }));
             });
         }
-        let needs = reach.rows(scene.drape.row(center, 0.).center[1], scene.direct);
+        let needs = reach.rows(scene.drape.row(center, 0.).center[1], scene.direct.then_some(0));
         self.windowed(
             scene.picture,
             [rows, h],
@@ -162,31 +236,19 @@ impl Renderer {
         rows: usize,
         sink: &mut dyn FnMut(&[Pixel]),
     ) -> Result<(), Error> {
-        let size @ [w, h] = self.active_warp().expect("a globe").size;
-        let mut reach = Reach::new(rows, [h, h]);
-        if let Some(ground) = &globe.ground {
-            let mut corners = [[0.; 3]; 3];
-            let mut n = 0;
-            ground.triangles(|p, v| {
-                corners[n] = [f64::from(p[1]), v[1], v[2]];
-                n += 1;
-                if n == 3 {
-                    n = 0;
-                    reach.add(corners);
-                }
-            });
-        }
-        let needs = reach.rows(h as f64 * 0.5, true);
+        let picture = self.active_warp().expect("a globe").size;
+        let [left, top, right, bottom] = self.gpu.larger.map(|n| n as usize);
+        let size @ [w, h] = [picture[0] - left - right, picture[1] - top - bottom];
+        let needs = globe.reach(rows, size, picture[1], top);
         let [below, above] = self.standing_layers();
         self.windowed(
-            size,
+            picture,
             [rows, h],
             needs,
             |_, _| {},
             |[top, bottom], map| {
                 let strip = Strip { w, top, bottom };
-                let pixels = map.pixels[(top - map.top) * w..][..strip.len()].to_vec();
-                let (mut pixels, mut depth) = globe.lay(strip, map, self, pixels);
+                let (mut pixels, mut depth) = globe.lay(strip, map, self);
                 self.draw_standing(below.clone(), size, strip, &mut pixels, None);
                 if raised {
                     let mut surface = vec![[0; 4]; strip.len()];

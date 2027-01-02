@@ -108,8 +108,7 @@ class VertexGrid {
  * - Does not own source data or undo history (those live in `ParcelStore`).
  * - Owns drag state, shared-vertex discovery, snap rules, spatial candidate indexing,
  *   and editor handle overlays.
- * - Converts CRS metres to GeoJSON lng/lat only for rendering, never writing
- *   round-tripped coordinates back into `ParcelStore`.
+ * - Keeps parcel rings in CRS metres. Only label and handle points use longitude and latitude.
  */
 export class ParcelEditor {
   readonly #store: ParcelStore;
@@ -277,21 +276,26 @@ export class ParcelEditor {
   buildSnapshot(view: View): MapSnapshot {
     const effective = this.effectiveParcels();
     this.#syncFeatureSets(effective);
-    const style = buildParcelStyle(this.#parcelFeatures.data, this.#labelFeatures.data);
+    const style = buildParcelStyle(this.#labelFeatures.data);
     const overlays = this.#buildHandleOverlay();
     return {
       style,
+      projectedBatches: { parcels: { projjson: this.#crs.projjson, data: this.#parcelFeatures.data } },
       crs: this.#crs,
       view,
       ...(overlays.length > 0 ? { overlays } : {}),
     };
   }
 
-  /** Build a plain style (no active editor handles) for independent CPU print export or fresh checks. */
-  buildCommittedStyle(): StyleSpecification {
-    const parcels = this.#buildParcelFeatureSet(this.#store.parcels);
-    const labels = this.#buildLabelFeatureSet(this.#store.parcels);
-    return buildParcelStyle(parcels.data, labels.data);
+  /** Print committed coordinates even while a drag preview is on screen. */
+  committedMap(): Pick<MapSnapshot, 'style' | 'projectedBatches'> {
+    const current = this.#renderedParcels === this.#store.parcels;
+    const parcels = current ? this.#parcelFeatures : this.#buildParcelFeatureSet(this.#store.parcels);
+    const labels = current ? this.#labelFeatures : this.#buildLabelFeatureSet(this.#store.parcels);
+    return {
+      style: buildParcelStyle(labels.data),
+      projectedBatches: { parcels: { projjson: this.#crs.projjson, data: parcels.data } },
+    };
   }
 
   #syncFeatureSets(nextParcels: readonly ParcelRecord[]): void {
@@ -318,7 +322,7 @@ export class ParcelEditor {
   }
 
   #toPolygonFeature(parcel: ParcelRecord) {
-    const coords = parcel.ring.map(xy => [...this.#transform.crsToLngLat(xy)]);
+    const coords = parcel.ring.map(xy => [...xy]);
     coords.push([...coords[0]]);
     return {
       type: 'Feature' as const,
@@ -397,14 +401,13 @@ export class ParcelEditor {
 }
 
 export function buildParcelStyle(
-  parcelData: Extract<StyleSpecification['sources'][string], { type: 'geojson' }>['data'],
   labelData: Extract<StyleSpecification['sources'][string], { type: 'geojson' }>['data'],
 ): StyleSpecification {
   return {
     version: 8,
     glyphs: '{fontstack}/{range}.pbf',
     sources: {
-      parcels: { type: 'geojson', data: parcelData, maxzoom: 18 },
+      parcels: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } },
       labels: { type: 'geojson', data: labelData, maxzoom: 18 },
     },
     layers: [

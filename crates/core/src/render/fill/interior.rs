@@ -33,11 +33,19 @@ pub(super) struct FillPainter<'p, 'a> {
     pub(super) opaque: Option<[u8; 4]>,
     pub(super) constant_opaque: bool,
     pub(super) is_projected: bool,
+    /// The camera of a tilted flat map, for the perspective of patterns.
+    pub(super) plane: Option<crate::query::Plane>,
     pub(super) index: Option<&'p mut crate::FeatureIndex>,
     #[cfg(feature = "scene-capture")]
     pub(super) scene: Option<&'p mut crate::Scene>,
     #[cfg(feature = "scene-capture")]
     pub(super) layer_index: usize,
+}
+
+/// The place in a pattern from what is interpolated with perspective: both multiplied by how near it is, and that.
+#[inline]
+fn divided([x, y, near]: &[f32; 3]) -> [f32; 2] {
+    [x / near, y / near]
 }
 
 impl FillPainter<'_, '_> {
@@ -81,10 +89,31 @@ impl FillPainter<'_, '_> {
             }
             return;
         }
+        let perspective = self.plane.and_then(|plane| {
+            let near = p.map(|p| plane.scale(p) as f32);
+            // Past the horizon a corner has no place on the ground.
+            near.iter()
+                .all(|near| *near > 0.)
+                .then(|| std::array::from_fn(|i| [v[i][0] * near[i], v[i][1] * near[i], near[i]]))
+        });
         if let FillPaint::Pattern { img, opacity, .. } = self.fill.paint
             && !img.sdf
         {
             let sampler = pattern::FillSampler::new(img, opacity);
+            if let Some(v) = perspective {
+                let mut shade = |v: &[f32; 3]| Some(sampler.shade(divided(v)));
+                cfg_select! {
+                    simd => {
+                        use crate::render::v128::f32x4_div;
+                        let simd = pattern::SimdFillSampler::new(&sampler);
+                        x4::triangle(self.target, Some(self.mask), p, v, &mut shade, &mut |[x, y, near], k| {
+                            simd.shade4(&[f32x4_div(*x, *near), f32x4_div(*y, *near)], k)
+                        });
+                    }
+                    _ => raster::triangle(self.target, Some(self.mask), p, v, &mut shade),
+                }
+                return;
+            }
             let mut shade = |v: &[f32; 2]| Some(sampler.shade(*v));
             cfg_select! {
                 simd => {
@@ -97,6 +126,10 @@ impl FillPainter<'_, '_> {
         }
         let g = raster::varying_gradients(p, v);
         let paint = self.fill.paint;
+        if let Some(v) = perspective {
+            raster::triangle(self.target, Some(self.mask), p, v, &mut |v| Some(paint.shade(divided(v), &g)));
+            return;
+        }
         raster::triangle(self.target, Some(self.mask), p, v, &mut |v: &[f32; 2]| Some(paint.shade(*v, &g)));
     }
 

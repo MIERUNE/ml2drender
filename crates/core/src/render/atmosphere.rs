@@ -196,7 +196,8 @@ impl Atmosphere {
         };
         // The cache relies on the symmetry of a camera that looks straight down.
         if let Some(axis) = air.tilt {
-            air.draw_tilted(target, axis);
+            // Not the middle of an output that has more on one side.
+            air.draw_tilted(target, axis, warp.crs_to_screen([0.; 2]).map(|v| v as f32));
             return;
         }
         let Air { camera, focal, sun, blend, .. } = air;
@@ -211,9 +212,8 @@ impl Air {
         turn(upright([x, y, -self.focal], self.roll), axis)
     }
 
-    fn draw_tilted(&self, target: &mut Target, axis: [f32; 2]) {
+    fn draw_tilted(&self, target: &mut Target, axis: [f32; 2], middle: [f32; 2]) {
         let ([x0, y0, x1, y1], w) = (target.clip, target.w);
-        let middle = [w, target.h].map(|n| n as f32 * 0.5);
         for y in y0..y1 {
             let row = &mut target.px[y * w..(y + 1) * w];
             let dy = middle[1] - y as f32 - 0.5;
@@ -1669,7 +1669,7 @@ mod tests {
                 target.clip = [x0, y0, x1, y1];
             }
             let [fast, plain] = &mut targets;
-            air.draw_tilted(fast, axis);
+            air.draw_tilted(fast, axis, [fast.w, fast.h].map(|n| n as f32 * 0.5));
             let seen = draw_tilted_plainly(&air, plain, axis);
             let pairs = fast.px.as_flattened().iter().zip(plain.px.as_flattened());
             (pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0), seen)
