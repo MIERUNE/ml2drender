@@ -38,7 +38,7 @@ impl LossyRowEncoder {
             pending: reserved(width as usize * 4 * 16).ok_or(Error::TooLarge)?,
             frame: [plane(16)?, plane(8)?, plane(8)?],
             border: 0,
-            coding: Coding::new(cols, (height as usize).div_ceil(16), quality)?,
+            coding: Coding::new(cols, (height as usize).div_ceil(16), quality, true)?,
         })
     }
 
