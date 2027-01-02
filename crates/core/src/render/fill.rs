@@ -9,6 +9,8 @@ use super::{
 
 mod build;
 #[cfg(feature = "cpu-extrusion")]
+mod building_paint;
+#[cfg(feature = "cpu-extrusion")]
 mod buildings;
 mod cap;
 mod cpu;
