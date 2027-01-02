@@ -3,7 +3,8 @@ use crate::{
     Attribution, Error, FeatureIndex, Renderer, Resource, ResourceFailure, ScreenCamera, View, reproject::ProjectedView,
 };
 
-/// A renderer built from JSON without externally shared style or cache handles.
+/// A standalone renderer whose renderer-owned state is private to this owner.
+/// It may be constructed from JSON or from a shared `Send + Sync` [`CompiledStyle`](crate::CompiledStyle).
 /// Access is exclusive, including for operations using interior mutability.
 pub struct IsolatedRenderer(Renderer);
 
@@ -24,6 +25,16 @@ macro_rules! forward {
     ($($name:ident($($arg:ident: $ty:ty),*) $(-> $result:ty)?;)*) => {
         $(
             pub fn $name(&mut self, $($arg: $ty),*) $(-> $result)? {
+                transferable(self.0.$name($(transferable($arg)),*))
+            }
+        )*
+    };
+}
+
+macro_rules! forward_ref {
+    ($($name:ident($($arg:ident: $ty:ty),*) $(-> $result:ty)?;)*) => {
+        $(
+            pub fn $name(&self, $($arg: $ty),*) $(-> $result)? {
                 transferable(self.0.$name($(transferable($arg)),*))
             }
         )*
@@ -73,10 +84,13 @@ impl IsolatedRenderer {
         take_failures_json() -> Option<String>;
         render_retaining(oldest: u64) -> Result<Vec<u8>, Error>;
         export_tile(oldest: u64) -> Result<Vec<u8>, Error>;
+        enable_feature_queries();
+        take_feature_index() -> Option<Box<FeatureIndex>>;
+    }
+
+    forward_ref! {
         attributions() -> Vec<Attribution<'_>>;
         attributions_json() -> String;
         screen_camera() -> Option<ScreenCamera>;
-        enable_feature_queries();
-        take_feature_index() -> Option<Box<FeatureIndex>>;
     }
 }

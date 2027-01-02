@@ -42,6 +42,7 @@ These tracks directly extend what sets ml2drender apart: a pure-Rust Sans-IO cor
 | [Layer grouping](layer-grouping.md) | Can adjacent layers share one opacity and keep correct overlap, picking and editing? | Fade a road casing and its inner stroke together with full redraws, and compare with an independent reference image. |
 | [Experimental style extensions](experimental-style-extensions.md) | Which experimental style-spec and extension features remain unimplemented, and which belong in core vs optional modules? | Prototype a pure-Rust MLT v1 decoder on existing MLT fixtures and measure Wasm size and decode cost; draft a minimal polygon-clipping parity test. |
 | [Shared compiled styles](shared-compiled-styles.md) | Should native hosts share one compiled style across worker threads? | Expose shared `CompiledStyle` handles in the Node, Python and Swift bindings (core `Send + Sync` and [native pool benchmark](../measurements/shared-compiled-styles.md) complete). |
+| [API simplification](api-simplification.md) | How should `CompiledStyle`, `InitOptions.cache`, JS root exports, and native FFI boundaries be simplified across bindings? | Unify `crates/apple` onto `IsolatedRenderer`, expose `CompiledStyle` across bindings, and streamline JS/TS `cache` and exports after `#954`. |
 
 ## Closed
 
