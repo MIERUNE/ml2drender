@@ -1,7 +1,7 @@
-//! Offline symbol workloads. Run with cargo run --locked --profile native -p ml2drender --example symbol_updates.
+//! Offline symbol workloads. Run with cargo run --locked --profile native -p ml2d-render --example symbol_updates.
 //! Compare the same example in both builds. Times include updates and rendering.
 //! Hashes cover the two RGBA reference frames, which every timed frame must match.
-use ml2drender::{Renderer, View, encode_png};
+use ml2d_render::{Renderer, View, encode_png};
 use serde_json::json;
 use std::time::Instant;
 #[expect(dead_code)]

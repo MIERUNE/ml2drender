@@ -1,4 +1,4 @@
-use ml2drender::{Renderer, View};
+use ml2d_render::{Renderer, View};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use wgpu::{self as gpu, util::DeviceExt};

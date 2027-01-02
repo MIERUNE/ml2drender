@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use ml2drender::{CompiledStyle, IsolatedRenderer};
+use ml2d_render::{CompiledStyle, IsolatedRenderer};
 
 #[test]
 fn standalone_renderer_moves_while_the_host_keeps_a_query_index() {

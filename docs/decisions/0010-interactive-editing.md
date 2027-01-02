@@ -47,7 +47,7 @@ Keep the original coordinates of vertices the user did not touch. Converting the
 
 ### The editing library lives in this repository
 
-Start with an application under `examples/`. Move what proves reusable into a private package such as `packages/ml2drender-edit`, and consider publishing it once its API settles. Developing it here lets one change cover both sides of the boundary.
+Start with an application under `examples/`. Move what proves reusable into a private package such as `packages/edit`, and consider publishing it once its API settles. Developing it here lets one change cover both sides of the boundary.
 
 - The editing package depends on the renderer. The renderer does not know about the editing package.
 - It imports only public entry points. A missing function is a gap in the public API, to be fixed there. Check this in CI.

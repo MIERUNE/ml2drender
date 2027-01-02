@@ -356,6 +356,19 @@ await session.submitView({ ...view, bearing: 30 }); // Keeps the grid.
 
 Use the drawing loop above. On the presented map, `project` and `unproject` convert between
 longitude/latitude and CSS pixels, and `queryRenderedFeatures` takes those same pixels.
+`screenToCrs` and `crsToScreen` convert between CSS pixels and the units of `crs` directly, such as
+meters, so that coordinates edited in that CRS need no detour through degrees. GeoJSON sources
+still take longitude and latitude.
+
+```ts
+const map = session.presented.getSnapshot();
+const xy = map?.screenToCrs([event.offsetX, event.offsetY]); // [x, y] in EPSG:32654
+```
+
+Here x points to the right and y up on a map without bearing, whatever axis order the CRS
+defines. In the Japanese plane rectangular CRS, x is thus the easting, which surveyors call Y.
+Both functions return `null` for a frame without an explicit `crs`.
+
 A center outside the CRS is rejected. To restore the style projection, submit a complete
 snapshot without `crs`.
 
@@ -837,7 +850,8 @@ Coordinates are CSS pixels from the top left of the displayed image. Size the im
 to `view.width` × `view.height`. The camera accounts for pixel ratio, cropped margin, bearing,
 zoom limits and the active projection. Mercator preserves explicit longitude wraps.
 An offscreen position can have valid coordinates. Hidden globe points and pixels beyond the globe
-return `null`. The explicit CRS API on `ProjectedRenderer` uses CRS units instead.
+return `null`. For a frame with an explicit CRS, `screenToCrs` and `crsToScreen` use CRS units
+instead, like `project` and `unproject` of `ProjectedRenderer`.
 
 The displayed map also has the `attributions` and `isLoading` of its frame. Use them for a credit line
 that matches the picture and for a loading indicator. See [source attribution](#source-attribution) before
@@ -1097,7 +1111,7 @@ The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts
 - **Node.js (Node-API):** [`@ml2d/render-node`](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
-- **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
+- **Rust:** the `ml2d-render` crate in [`crates/core`](https://github.com/MIERUNE/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
 
 ### Editing layers in Rust
 
@@ -1106,7 +1120,7 @@ renderer, even when other renderers share the same `CompiledStyle`. The renderer
 camera, feature state and unrelated buckets.
 
 ```rust
-use ml2drender::LayerEdit;
+use ml2d_render::LayerEdit;
 use serde_json::json;
 
 renderer.apply_layer_edits([
@@ -1209,8 +1223,8 @@ if a file fails or lacks a character, then the style's `glyphs` PBF endpoint if 
 The default build uses PBF glyphs only. To opt in, build from source.
 
 ```sh
-cargo build --release --locked -p ml2drender-cli --features font-faces
-cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
+cargo build --release --locked -p ml2d-cli --features font-faces
+cargo build --locked -p ml2d-wasm --target wasm32-unknown-unknown --profile wasm --features font-faces
 ```
 
 The `word-breaks` feature adds a dictionary that wraps long labels in Thai, Lao, Khmer and Burmese between words. The
@@ -1267,7 +1281,7 @@ the pinned fonts once after fetching fixtures. The download uses `curl` and `ar`
 
 ```sh
 uv run scripts/prepare-ideograph-fonts.py --download
-ML2D_IDEOGRAPHS=1 ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2drender-cli --features font-faces -- render-tests
+ML2D_IDEOGRAPHS=1 ML2D_VERIFY_REUSE=1 cargo run --release --locked -p ml2d-cli --features font-faces -- render-tests
 ```
 
 Known gaps include the following.
@@ -1357,7 +1371,7 @@ microseconds spent inside `render()`, excluding fixture loading and image
 comparison. Use these single samples to find expensive cases and confirm
 performance changes with repeated benchmarks.
 
-The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, [`ml2d-png`](crates/png/README.md) and [`ml2d-webp`](crates/webp/README.md), use `ml2d-*`.
+All crates are named `ml2d-*`. The renderer is `ml2d-render`, in `crates/core`, and its Rust path is `ml2d_render`. The product keeps the name ml2drender, as do the CLI binary, the Python and Swift packages and the Wasm file `ml2drender_wasm.wasm`.
 
 All npm packages use the `@ml2d` scope. The two renderer packages keep the directories `packages/ml2drender` and `packages/ml2drender-node`, because benchmarks compare checkouts by these paths and the upstream repository shares them.
 
@@ -1394,11 +1408,11 @@ ml2drender was written largely with AI coding agents, using the MapLibre GL JS i
 Use a release build. The first command isolates tile lookups. The next three run the same test executable against an offline snapshot in the format used by `scripts/bench.ts --omt`. Set `ML2D_OMT` to the directory containing `styles/americana.json` and `cache/`. The final command compares two WASM builds and needs the full snapshot, including the Liberty, Bright and Positron styles and the Tokyo and Berlin resources.
 
 ```sh
-cargo test --release -p ml2drender frame_tile_lookup_cost -- --ignored --nocapture
+cargo test --release -p ml2d-render frame_tile_lookup_cost -- --ignored --nocapture
 export ML2D_OMT=/path/to/snapshot
-ML2D_AA=1 cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
-cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
-ML2D_LABELS=1 cargo test --release -p ml2drender frame_tile_pairs -- --ignored --nocapture
+ML2D_AA=1 cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
+cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
+ML2D_LABELS=1 cargo test --release -p ml2d-render frame_tile_pairs -- --ignored --nocapture
 pnpm bench base=../base head=. --omt "$ML2D_OMT" --tiles 1 --filter americana --paired --thread-cpu --pixels
 ```
 

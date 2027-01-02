@@ -98,11 +98,11 @@ jobs:
       - name: Property tests
         run: |
           if [ "$EXPLORE" = true ]; then export PROPTEST_CASES=8192; else export PROPTEST_CASES=2048 PROPTEST_RNG_SEED=1; fi
-          cargo test --release --locked -p ml2drender proptests
+          cargo test --release --locked -p ml2d-render proptests
           cargo test --release --locked -p ml2d-png --tests proptests
           cargo test --release --locked -p ml2d-webp --tests proptests
           # Reused pixels depend on long sequences, so explore more of them.
-          if [ "$EXPLORE" = true ]; then PROPTEST_CASES=32768 cargo test --release --locked -p ml2drender proptests::reuse; fi
+          if [ "$EXPLORE" = true ]; then PROPTEST_CASES=32768 cargo test --release --locked -p ml2d-render proptests::reuse; fi
       - name: Check PNG allocation failures on wasm32
         run: node crates/png/tests/wasm/run.ts
       - name: Check WebP allocation failures on wasm32

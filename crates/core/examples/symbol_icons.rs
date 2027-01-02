@@ -1,6 +1,6 @@
 //! Time RGBA rendering of 4,096 GeoJSON icons on a 512 px tile.
 //!
-//! Run `cargo run --locked --profile native -p ml2drender --example symbol_icons`.
+//! Run `cargo run --locked --profile native -p ml2d-render --example symbol_icons`.
 //! Copy this example to the comparison checkout and repeat with both builds.
 //! Use `--release` in place of `--profile native` to check the non-LTO build.
 //! Each row reports the median of 31 renders. Rebuild clears tiles before
@@ -21,7 +21,7 @@
 //!
 //! Output hashes matched across variants. Cached timings are sensitive to
 //! the build profile. This workload excludes network, text and camera motion.
-use ml2drender::{CompiledStyle, Renderer, View, encode_png};
+use ml2d_render::{CompiledStyle, Renderer, View, encode_png};
 use serde_json::json;
 use std::time::Instant;
 
