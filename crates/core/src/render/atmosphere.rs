@@ -188,27 +188,59 @@ impl Atmosphere {
         departing: bool,
         retain: bool,
     ) {
-        let Some(Air { camera, focal, sun, blend, tilt, roll }) = self.air(view, warp, env, transitions, departing)
-        else {
+        let Some(air) = self.air(view, warp, env, transitions, departing) else {
             if retain {
                 *self.rays.borrow_mut() = RayCache::default();
             }
             return;
         };
         // The cache relies on the symmetry of a camera that looks straight down.
-        if let Some(axis) = tilt {
-            let ([x0, y0, x1, y1], w) = (target.clip, target.w);
-            let middle = [w, target.h].map(|n| n as f32 * 0.5);
-            for (y, x) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))) {
-                let ray = normalize([x as f32 + 0.5 - middle[0], middle[1] - y as f32 - 0.5, -focal]);
-                if let Some((rgba, _)) = integrate(camera, turn(upright(ray, roll), axis), sun, &[]) {
-                    screen(&mut target.px[y * w + x], rgba.map(|v| v * blend));
-                }
-            }
+        if let Some(axis) = air.tilt {
+            air.draw_tilted(target, axis);
             return;
         }
+        let Air { camera, focal, sun, blend, .. } = air;
         let mut cache = retain.then(|| self.rays.borrow_mut());
         RayCache::draw(cache.as_deref_mut(), target, camera, focal, sun, blend);
+    }
+}
+
+impl Air {
+    /// The ray through a place to the right of and above the middle of the screen.
+    fn tilted_ray(&self, axis: [f32; 2], x: f32, y: f32) -> Vec3 {
+        turn(upright([x, y, -self.focal], self.roll), axis)
+    }
+
+    fn draw_tilted(&self, target: &mut Target, axis: [f32; 2]) {
+        let ([x0, y0, x1, y1], w) = (target.clip, target.w);
+        let middle = [w, target.h].map(|n| n as f32 * 0.5);
+        for (y, row) in target.px.chunks_exact_mut(w).enumerate().take(y1).skip(y0) {
+            let dy = middle[1] - y as f32 - 0.5;
+            let mut sample = |x: usize| {
+                let ray = normalize(self.tilted_ray(axis, x as f32 + 0.5 - middle[0], dy));
+                let (rgba, ground) = integrate(self.camera, ray, self.sun, &[])?;
+                Some((rgba.map(|v| v * self.blend), ground))
+            };
+            // The angle between a ray and the center of the globe has one extremum along the row: where its
+            // derivative is zero. On either side it is monotone, so that equal endpoints cannot conceal a limb.
+            let nearest = self.tilted_ray(axis, 0., dy);
+            let along = turn(upright([1., 0., 0.], self.roll), axis);
+            let turning = middle[0] + along[2] * dot(nearest, nearest) / nearest[2];
+            let mid = ((turning - 0.5).ceil() as usize).clamp(x0, x1);
+            for range in [x0..mid, mid..x1] {
+                let Some(last) = range.clone().last() else { continue };
+                let mut left = sample(range.start);
+                for x in (range.start..last).step_by(SPAN) {
+                    let end = (x + SPAN).min(last);
+                    let right = sample(end);
+                    shade_span(&mut row[x..end], x, left, right, &mut sample);
+                    left = right;
+                }
+                if let Some((rgba, _)) = left {
+                    screen(&mut row[last], rgba);
+                }
+            }
+        }
     }
 }
 
@@ -955,6 +987,7 @@ fn integrate(camera: Vec3, ray: Vec3, sun: Vec3, table: &[[f32; 2]]) -> Sample {
 mod tests {
     use super::*;
     use crate::Renderer;
+    use proptest::{prelude::*, strategy::ValueTree};
     use serde_json::json;
 
     #[test]
@@ -1563,5 +1596,116 @@ mod tests {
                 assert_eq!(px, expected, "width {length}, pixel {i}");
             }
         }
+    }
+
+    /// Every pixel by itself.
+    fn draw_tilted_plainly(air: &Air, target: &mut Target, axis: [f32; 2]) -> [usize; 2] {
+        let [x0, y0, x1, y1] = target.clip;
+        let middle = [target.w, target.h].map(|n| n as f32 * 0.5);
+        let mut seen = [0; 2];
+        for (y, x) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))) {
+            let ray = normalize([x as f32 + 0.5 - middle[0], middle[1] - y as f32 - 0.5, -air.focal]);
+            if let Some((rgba, ground)) = integrate(air.camera, turn(upright(ray, air.roll), axis), air.sun, &[]) {
+                seen[usize::from(ground)] += 1;
+                screen(&mut target.px[y * target.w + x], rgba.map(|v| v * air.blend));
+            }
+        }
+        seen
+    }
+
+    #[derive(Debug, Clone)]
+    struct Tilted {
+        size: [usize; 2],
+        clip: [f32; 4],
+        /// Earth radii from the center of the globe, and the angle between that and the axis of the camera.
+        far: f32,
+        axis: f32,
+        roll: f32,
+        focal: f32,
+        sun: [f32; 2],
+        blend: f32,
+        alpha: u8,
+    }
+
+    impl Tilted {
+        /// The largest difference from `draw_tilted_plainly`, and how many pixels show the halo and the ground.
+        fn compare(&self) -> (u8, [usize; 2]) {
+            let [w, h] = self.size;
+            let axis: [f32; 2] = self.axis.to_radians().sin_cos().into();
+            let ((sa, ca), (sp, cp)) = (self.sun[0].sin_cos(), self.sun[1].sin_cos());
+            let air = Air {
+                camera: [0., 0., self.far * EARTH],
+                focal: self.focal * h as f32,
+                sun: normalize([ca * sp, sa * sp, cp]),
+                blend: self.blend,
+                tilt: Some(axis),
+                roll: self.roll.to_radians().sin_cos().into(),
+            };
+            // Only some of the pixels are opaque, so that spans of both kinds and mixed ones occur.
+            let px: Vec<_> = (0..w * h)
+                .map(|i| if i % w / 24 % 3 == 1 { [20, 40, 60, self.alpha] } else { [30, 90, 160, 255] })
+                .collect();
+            let [a, b, c, d] = self.clip;
+            let part = |a: f32, b: f32, n: usize| [a.min(b), a.max(b)].map(|v| (v * n as f32).round() as usize);
+            let ([x0, x1], [y0, y1]) = (part(a, b, w), part(c, d, h));
+            let mut targets = [0, 1].map(|_| Target::from_pixels(w, h, px.clone()));
+            for target in &mut targets {
+                target.clip = [x0, y0, x1, y1];
+            }
+            let [fast, plain] = &mut targets;
+            air.draw_tilted(fast, axis);
+            let seen = draw_tilted_plainly(&air, plain, axis);
+            let pairs = fast.px.as_flattened().iter().zip(plain.px.as_flattened());
+            (pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0), seen)
+        }
+    }
+
+    fn tilted() -> impl Strategy<Value = Tilted> {
+        let edge = |end: f32| prop_oneof![3 => Just(end), 1 => 0f32..=1.];
+        let angle = prop_oneof![1 => Just(0f32), 1 => Just(90.), 1 => Just(180.), 4 => -180f32..180.];
+        (
+            [1usize..200, 1usize..48],
+            (edge(0.), edge(1.), edge(0.), edge(1.)),
+            prop_oneof![1 => 1.02f32..1.3, 2 => 1.3f32..12.],
+            prop_oneof![1 => Just(0f32), 6 => 0f32..90.],
+            angle,
+            0.5f32..3.,
+            [-PI..PI, 0f32..PI],
+            prop_oneof![1 => Just(1f32), 1 => 0.01f32..1.],
+            prop_oneof![1 => Just(255u8), 1 => Just(0), 1 => any::<u8>()],
+        )
+            .prop_map(|(size, (a, b, c, d), far, axis, roll, focal, sun, blend, alpha)| Tilted {
+                size,
+                clip: [a, b, c, d],
+                far,
+                axis,
+                roll,
+                focal,
+                sun,
+                blend,
+                alpha,
+            })
+    }
+
+    proptest! {
+        #![proptest_config(crate::proptests::cases(256))]
+
+        /// A chord may be a quarter of a code away at its middle, which can round to the next one.
+        #[test]
+        fn tilted_spans_match_single_pixels(view in tilted()) {
+            let (worst, _) = view.compare();
+            prop_assert!(worst <= 1, "{worst}");
+        }
+    }
+
+    #[test]
+    fn tilted_views_show_the_halo_and_the_ground() {
+        let mut runner = proptest::test_runner::TestRunner::deterministic();
+        let mut shown = [0; 2];
+        for _ in 0..64 {
+            let (_, seen) = tilted().new_tree(&mut runner).unwrap().current().compare();
+            shown = [0, 1].map(|k| shown[k] + usize::from(seen[k] > 0));
+        }
+        assert!(shown.iter().all(|n| *n >= 16), "{shown:?}");
     }
 }
