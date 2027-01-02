@@ -15,7 +15,7 @@ The core crate's `gpu-prototype` feature enables an experimental software perspe
 ## Terrain and elevated lines
 
 1. Set a Web Mercator, globe or projected viewport without margins. Call `prepare_perspective()` before polling `needs()` to include a style's terrain source. A host can supply a regular elevation grid in meters with `set_terrain`.
-2. Supply resources until `needs()` is empty. Use `render_at_pitch(degrees)` for a still or `render_at_pitch_ms` for a sequence. Both accept 0 through 60 degrees.
+2. Supply resources until `needs()` is empty. Use `render_at_pitch(degrees)` for a still or `render_at_pitch_ms` for a sequence. Both accept 0 through 85 degrees on a flat Mercator map, and 0 through 60 degrees on globes and in projected views. Above 60 degrees, fog covers the terrain by its distance, and the sky shows behind it. The map and its terrain end where the map ends without terrain.
 3. For picking, enable feature queries before rendering and use point queries on the resulting index. The nearest visible roof, wall or elevated line occludes the ground.
 
 GeoJSON line sources can use `heightMode` of `absolute` (meters above sea level), `ground` (meters above the sampled ground), or `none` (ordinary lines). The elevated stroke uses the third coordinate, width, color, opacity, joins and caps. Dashes, patterns and gradients on raised lines remain open. Symbol filters using `pitch` or `distance-from-camera` are resolved at each candidate anchor, and CPU labels can be placed on terrain surfaces.

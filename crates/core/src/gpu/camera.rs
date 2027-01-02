@@ -565,10 +565,35 @@ impl<'a> Camera<'a> {
     pub(super) fn shown(&self, z: f64) -> [[f64; 2]; 4] {
         let [x, y] = self.center;
         let tan = self.pitch.sin / self.pitch.cos;
+        // The map ends somewhat below the horizon. In a steep view that is not at the top of the screen.
+        let end = self.farthest();
         [[-x, -y], [x, -y], [x, y], [-x, y]].map(|[u, v]| {
+            let v = if 1. + v * tan / self.focal < end { (end - 1.) * self.focal / tan } else { v };
             let w = (self.focal - z / self.pitch.cos) / (1. + v * tan / self.focal);
             [u * w / self.focal, (v * w / self.focal + z * self.pitch.sin) / self.pitch.cos]
         })
+    }
+
+    /// Where the map ends, as in `Warp` without terrain. This is zero at the horizon and the cosine of the pitch in the
+    /// center of the view.
+    fn end(&self) -> f64 {
+        if self.scale == 0. {
+            return 0.;
+        }
+        crate::projection::map_end([self.pitch.sin, self.pitch.cos], self.altitude() / self.scale)
+    }
+
+    /// The distance of the center divided by that of the end of the map.
+    pub(super) fn farthest(&self) -> f64 {
+        self.end() / self.pitch.cos
+    }
+
+    /// The distance of the center divided by that of level ground in a row of the output. Zero beyond the end of the map.
+    #[cfg(feature = "cpu")]
+    pub(super) fn level_rows(&self) -> impl Fn(usize) -> f64 + use<> {
+        let ([_, middle], tan, end) = (self.center, self.pitch.sin / self.pitch.cos, self.farthest());
+        let focal = self.focal;
+        move |y| Some(1. + (y as f64 + 0.5 - middle) * tan / focal).filter(|near| *near > end).unwrap_or(0.)
     }
 
     /// How far above the center a height in meters is.

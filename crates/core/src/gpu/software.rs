@@ -57,10 +57,12 @@ impl Renderer {
         let projected = matches!(self.projection.active(), Some(ActiveProjection::Projected(..)))
             || self.active_warp().is_some_and(|w| w.globeness() > 0.);
         let margin = self.active_warp().map_or(self.view.margin != 0, |w| w.margin != 0);
-        if !(0.0..=60.).contains(&pitch) || self.tiled() || self.transform.identity || margin {
-            return Err(Error::Unsupported(
-                "perspective requires a map viewport without margins and pitch in 0..=60".into(),
-            ));
+        // The air of a globe does not show with terrain yet.
+        let most = if projected { 60. } else { crate::MAX_PITCH };
+        if !(0.0..=most).contains(&pitch) || self.tiled() || self.transform.identity || margin {
+            return Err(Error::Unsupported(format!(
+                "perspective requires a map viewport without margins and pitch in 0..={most}"
+            )));
         }
         let direct = !projected && !self.lifts_ground() && !self.needs_software_surface(false);
         if !direct && self.turns_screen() {
@@ -293,6 +295,33 @@ impl Renderer {
         }
     }
 
+    /// The fog over the terrain of a flat map, and the sky behind it.
+    fn draw_air(&self, size: [usize; 2], camera: &Camera, depth: &[f32], output: &mut Vec<Pixel>) {
+        let zoom = self.transform.zoom;
+        let Some(warp) = self.active_warp() else { return };
+        let ground = camera.level_rows();
+        let (w, rows) = (size[0], |i: usize| i / size[0]);
+        let near = |i: usize| (1. - f64::from(depth[i])) / Camera::NEAR;
+        // Beyond the terrain the ground is level. Neither covers the sky, and the map ends where it does without terrain.
+        let end = camera.farthest();
+        let near = |i: usize| Some(near(i)).filter(|near| *near > end).unwrap_or_else(|| ground(rows(i)));
+        for (i, px) in output.iter_mut().enumerate() {
+            if near(i) <= 0. {
+                *px = [0; 4];
+            }
+        }
+        let eval = self.eval_context(zoom);
+        let visible: Vec<bool> = self.style.layers.iter().map(|layer| !layer.is_hidden(&eval)).collect();
+        if let Some((_, sky, view, opacity)) = self.fog(&visible, zoom) {
+            sky.draw_terrain_fog(output, (0..depth.len()).map(near), size, (&view, warp), opacity);
+        }
+        if let Some((sky, view)) = self.sky(zoom) {
+            let mut target = render::raster::Target::from_pixels(w, size[1], std::mem::take(output));
+            sky.draw(&mut target, &view, warp);
+            *output = target.px;
+        }
+    }
+
     fn perspective(
         &self,
         pitch: f64,
@@ -445,6 +474,9 @@ impl Renderer {
             || vec![f32::INFINITY; if buildings.is_empty() && elevated.is_empty() { 0 } else { w * h }],
             |ground| ground.paint(|y| drape.row(center, y), map, picture, Some(bare), strength, &mut output),
         );
+        if pitch > 60. && draped.is_some() {
+            self.draw_air([w, h], &camera, &depth, &mut output);
+        }
         let [below, above] = self.standing_layers();
         self.draw_standing(below, [w, h], &mut output, index.as_deref_mut());
         // Blend exactly once against the ground, even if a farther translucent

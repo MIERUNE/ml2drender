@@ -314,6 +314,44 @@ impl Sky {
         opacity * mix(1., (1. - high) * (1. - self.atmosphere_blend * high), t)
     }
 
+    /// Paint the fog over the terrain of a flat map. `near` is the distance of the middle of the view divided by that of
+    /// the ground in each pixel, and not above zero where there is none.
+    #[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
+    pub(crate) fn draw_terrain_fog(
+        &self,
+        pixels: &mut [[u8; 4]],
+        near: impl Iterator<Item = f64>,
+        size: [usize; 2],
+        (view, warp): (&View, &Warp),
+        opacity: f64,
+    ) {
+        let camera = Camera::new(view, warp, size);
+        let far = camera.far();
+        let most = far / (far - camera.distance);
+        let linear = |c: Rgba| c.map(|v| v.powf(2.2));
+        let ramp = FogRamp::new(linear(self.fog), linear(self.horizon));
+        let ground = self.fog_ground_blend;
+        for (px, near) in pixels.iter_mut().zip(near) {
+            let depth = most * (1. - near);
+            if near <= 0. || depth <= ground {
+                continue;
+            }
+            let share = if self.horizon_fog_blend < 1. {
+                smoothstep(self.horizon_fog_blend as f32, 1., depth as f32)
+            } else {
+                0.
+            };
+            let color = match share {
+                0. => self.fog,
+                1. => self.horizon,
+                _ => ramp.sample(share),
+            };
+            let share = (((depth - ground) / (1. - ground)).clamp(0., 1.).powi(2) * opacity) as f32;
+            let rest = 1. - color[3] * share;
+            *px = std::array::from_fn(|k| (color[k] * share * 255. + f32::from(px[k]) * rest).round() as u8);
+        }
+    }
+
     /// Paint the fog over the ground, but not over buildings in front of it.
     pub(crate) fn draw_fog(&self, target: &mut Target, view: &View, warp: &Warp, opacity: f64) {
         let (w, [x0, y0, x1, y1]) = (target.w, target.clip);
