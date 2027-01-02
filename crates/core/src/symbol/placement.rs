@@ -424,6 +424,7 @@ pub struct CollisionDebug {
 
 /// Per-tile projection for collision boxes (CSS px, shifted by the viewport padding).
 pub struct TileProjection {
+    screen_points: bool,
     padding: f64,
     origin: P,
     scale: f64,
@@ -441,12 +442,27 @@ impl TileProjection {
             .filter(|w| !w.perspective_marks() && w.world_range(tile).is_none())
             .and_then(|_| ctx.tile_screen_quad(tile));
         TileProjection {
+            screen_points: false,
             padding,
             origin: ctx.tile_origin(tile),
             scale: ctx.tile_px(tile) / EXTENT,
             transform: ctx.transform.clone(),
             quad,
         }
+    }
+
+    pub(crate) fn for_bucket(ctx: &Ctx, bucket: &SymbolBucket, padding: f64) -> Self {
+        if bucket.screen_points {
+            return Self {
+                screen_points: true,
+                padding,
+                origin: [0.; 2],
+                scale: 1.,
+                transform: ctx.transform.clone(),
+                quad: None,
+            };
+        }
+        Self::new(ctx, &bucket.tile, padding)
     }
 
     /// Tile units → world CSS px.
@@ -458,6 +474,9 @@ impl TileProjection {
     /// Whether a tile point is on the map (see `Transform::in_domain`).
     #[inline(always)]
     pub fn in_domain(&self, p: P) -> bool {
+        if self.screen_points {
+            return true;
+        }
         if self.quad.is_some()
             && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
             && (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[1])
@@ -470,6 +489,9 @@ impl TileProjection {
     /// Tile units → CSS px of the collision grid.
     #[inline(always)]
     pub fn project(&self, p: P) -> P {
+        if self.screen_points {
+            return p.map(|v| v + self.padding);
+        }
         let s = match self.quad {
             Some(q)
                 if (-crate::render::SMOOTH_BUFFER..=EXTENT + crate::render::SMOOTH_BUFFER).contains(&p[0])
@@ -1164,7 +1186,7 @@ impl<'a> BucketPlacer<'a> {
             owned,
             tiled,
             viewport_y: (res.z_order == "viewport-y").then(std::cell::OnceCell::new),
-            proj: TileProjection::new(ctx, &bucket.tile, viewport_padding(tiled)),
+            proj: TileProjection::for_bucket(ctx, bucket, viewport_padding(tiled)),
             // Only read in these cases.
             has_variable_anchors: (tiled || settings.debug)
                 && bucket.instances.iter().any(|i| !i.anchor_offsets.is_empty()),
@@ -1232,14 +1254,14 @@ impl<'a> BucketPlacer<'a> {
                 variable_layout_shift(anchor, b.width(), b.height(), offset.map(f64::from), scale)
             })
         };
-        let text = inst.text_box.as_ref().map(|b| self.project_box(b, &self.settings.text_params, shift(b)));
+        let text = inst.text_box.as_ref().map(|b| self.project_box(inst, b, &self.settings.text_params, shift(b)));
         let icon = inst.icon_box.as_ref().map(|b| {
             let s = if self.settings.has_icon_text_fit && self.settings.icon_mode == Overlap::Never {
                 shift(b)
             } else {
                 None
             };
-            self.project_box(b, &self.settings.icon_params, s)
+            self.project_box(inst, b, &self.settings.icon_params, s)
         });
         [text, icon]
     }
@@ -1261,17 +1283,17 @@ impl<'a> BucketPlacer<'a> {
         if !inst.anchor_offsets.is_empty() || inst.vertical_text_box.is_some() || inst.vertical_icon_box.is_some() {
             let icons = [&inst.icon_box, &inst.vertical_icon_box];
             for b in icons.into_iter().flatten() {
-                add(self.project_box(b, &self.settings.icon_params, None));
+                add(self.project_box(inst, b, &self.settings.icon_params, None));
             }
             let scale = f64::from(inst.text_box_scale);
             for text in [&inst.text_box, &inst.vertical_text_box].into_iter().flatten() {
-                add(self.project_box(text, &self.settings.text_params, None));
+                add(self.project_box(inst, text, &self.settings.text_params, None));
                 for &(anchor, offset) in &inst.anchor_offsets {
                     let s =
                         Some(variable_layout_shift(anchor, text.width(), text.height(), offset.map(f64::from), scale));
-                    add(self.project_box(text, &self.settings.text_params, s));
+                    add(self.project_box(inst, text, &self.settings.text_params, s));
                     for b in icons.into_iter().flatten() {
-                        add(self.project_box(b, &self.settings.icon_params, s));
+                        add(self.project_box(inst, b, &self.settings.icon_params, s));
                     }
                 }
             }
@@ -1329,13 +1351,22 @@ impl<'a> BucketPlacer<'a> {
     }
 
     /// `getProjectedCollisionBoundaries` at pitch 0 (with globe perspective & pitch-with-map).
-    fn project_box(&self, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> [f64; 4] {
-        self.project_box_with_status(b, p, shift).0
+    fn project_box(&self, inst: &SymbolInstance, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> [f64; 4] {
+        self.box_at(self.anchor(inst, b), b, p, shift).0
     }
 
     /// Returns `(aabb, occluded, perspective_ratio)`.
+    #[cfg(test)]
     fn project_box_with_status(&self, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool, f64) {
-        let anchor = [f64::from(b.anchor[0]) + p.translation[0], f64::from(b.anchor[1]) + p.translation[1]];
+        self.box_at(b.anchor_f64(), b, p, shift)
+    }
+
+    fn anchor(&self, inst: &SymbolInstance, b: &CollisionBox) -> P {
+        if self.bucket.screen_points { inst.anchor } else { b.anchor_f64() }
+    }
+
+    fn box_at(&self, at: P, b: &CollisionBox, p: &BoxParams, shift: Option<P>) -> ([f64; 4], bool, f64) {
+        let anchor = [at[0] + p.translation[0], at[1] + p.translation[1]];
         let mut persp_ratio = 1.0;
         if let Some((dist_ratio, ratio, occluded, pitched_corr)) = self.proj.globe_perspective(anchor) {
             if occluded {
@@ -1361,7 +1392,11 @@ impl<'a> BucketPlacer<'a> {
         }
         // `_projectCollisionBox` with the screen direction of the tile's x axis.
         let east = self.proj.project([anchor[0] + 1.0, anchor[1]]);
-        let axis = (east[1] - pt[1]).atan2(east[0] - pt[0]).sin_cos();
+        let axis = if self.bucket.screen_points {
+            (-self.ctx.transform.heading_rad()).sin_cos()
+        } else {
+            (east[1] - pt[1]).atan2(east[0] - pt[0]).sin_cos()
+        };
         (bounds(box_outline(b, m, pt, turned_axes(axis), axis, shift)), false, persp_ratio)
     }
 
@@ -1408,6 +1443,7 @@ impl<'a> BucketPlacer<'a> {
     /// `placeCollisionBox` at pitch 0. Returns (box, placeable, occluded).
     fn place_box(
         &self,
+        inst: &SymbolInstance,
         index: &CollisionIndex,
         b: &CollisionBox,
         mode: Overlap,
@@ -1415,7 +1451,7 @@ impl<'a> BucketPlacer<'a> {
         shift: Option<P>,
     ) -> ([f64; 4], bool, bool) {
         const PERSPECTIVE_RATIO_CUTOFF: f64 = 0.6;
-        let (bx, occluded, persp_ratio) = self.project_box_with_status(b, p, shift);
+        let (bx, occluded, persp_ratio) = self.box_at(self.anchor(inst, b), b, p, shift);
         #[cfg(feature = "label-reports")]
         {
             use super::trace::Reason;
@@ -1442,7 +1478,7 @@ impl<'a> BucketPlacer<'a> {
     fn place_text(
         &self,
         index: &CollisionIndex,
-        _inst: &SymbolInstance,
+        inst: &SymbolInstance,
         b: &CollisionBox,
         mode: Overlap,
         shift: Option<P>,
@@ -1450,24 +1486,24 @@ impl<'a> BucketPlacer<'a> {
         #[cfg(feature = "label-reports")]
         index.grid.trace.set_icon(false);
         #[cfg(feature = "scene-capture")]
-        if let (Some(cells), Some(text)) = (self.ctx.cells, &_inst.cells) {
-            return self.place_cells(index, b, mode, shift, cells, text);
+        if let (Some(cells), Some(text)) = (self.ctx.cells, &inst.cells) {
+            return self.place_cells(index, (self.anchor(inst, b), b), mode, shift, cells, text);
         }
-        self.place_box(index, b, mode, &self.settings.text_params, shift)
+        self.place_box(inst, index, b, mode, &self.settings.text_params, shift)
     }
 
     #[cfg(feature = "scene-capture")]
     fn place_cells(
         &self,
         index: &CollisionIndex,
-        b: &CollisionBox,
+        (anchor, b): (P, &CollisionBox),
         mode: Overlap,
         shift: Option<P>,
         cells: &crate::scene::TextCells,
         text: &crate::scene::CellText,
     ) -> ([f64; 4], bool, bool) {
         let p = &self.settings.text_params;
-        let at = [f64::from(b.anchor[0]) + p.translation[0], f64::from(b.anchor[1]) + p.translation[1]];
+        let at = [anchor[0] + p.translation[0], anchor[1] + p.translation[1]];
         // Perspective hides labels near the limb but does not scale cells.
         let occluded = self.proj.globe_perspective(at).is_some_and(|(_, ratio, hidden, _)| hidden || ratio < 0.6);
         let pt = self.proj.project(at);
@@ -1503,10 +1539,19 @@ impl<'a> BucketPlacer<'a> {
 
     /// `canPlaceAtVariableAnchor`: in a tile view, a label crosses the tile border only at its first
     /// anchor, if it does without the anchor's shift too, in the first pass.
-    fn can_place_at(&self, ts: Option<&TileState>, b: &CollisionBox, first: bool, shift: P) -> bool {
+    fn can_place_at(
+        &self,
+        inst: &SymbolInstance,
+        ts: Option<&TileState>,
+        b: &CollisionBox,
+        first: bool,
+        shift: P,
+    ) -> bool {
         let Some(ts) = ts else { return true };
         if ts.populate {
-            if first && intersects_edges(self.project_box(b, &self.settings.text_params, None), ts.borders).flags != 0 {
+            if first
+                && intersects_edges(self.project_box(inst, b, &self.settings.text_params, None), ts.borders).flags != 0
+            {
                 return true;
             }
             // Only the most important labels try their other anchors now.
@@ -1514,7 +1559,7 @@ impl<'a> BucketPlacer<'a> {
                 return false;
             }
         }
-        intersects_edges(self.project_box(b, &self.settings.text_params, Some(shift)), ts.borders).flags == 0
+        intersects_edges(self.project_box(inst, b, &self.settings.text_params, Some(shift)), ts.borders).flags == 0
     }
 
     /// Places instance `i` (`placeSymbol`). Returns whether its text or icon shows.
@@ -1587,12 +1632,12 @@ impl<'a> BucketPlacer<'a> {
                             let s = variable_layout_shift(anchor, width, height, offset, scale);
                             // The first anchor by its type, as Native compares it (a repeated anchor
                             // counts as the first too).
-                            if !self.can_place_at(ts, text_box, anchor == inst.anchor_offsets[0].0, s) {
+                            if !self.can_place_at(inst, ts, text_box, anchor == inst.anchor_offsets[0].0, s) {
                                 continue;
                             }
                             let r = self.place_text(index, inst, text_box, mode, Some(s));
                             if let Some(ib) = icon_box
-                                && !self.place_box(index, ib, mode, &self.settings.icon_params, Some(s)).1
+                                && !self.place_box(inst, index, ib, mode, &self.settings.icon_params, Some(s)).1
                             {
                                 continue;
                             }
@@ -1686,7 +1731,7 @@ impl<'a> BucketPlacer<'a> {
         if let Some(icon_box) = &inst.icon_box {
             let b = if placed_vertical { inst.vertical_icon_box.as_ref().unwrap_or(icon_box) } else { icon_box };
             let s = if self.settings.has_icon_text_fit { shift } else { None };
-            placed_icon = Some(self.place_box(index, b, icon_mode, &self.settings.icon_params, s));
+            placed_icon = Some(self.place_box(inst, index, b, icon_mode, &self.settings.icon_params, s));
         }
         let mut place_icon = placed_icon.is_some_and(|p| p.1);
         let icon_occluded = placed_icon.is_some_and(|p| p.2);
@@ -1772,7 +1817,7 @@ impl<'a> BucketPlacer<'a> {
                 // Where no variable anchor fits, GL JS shows the unshifted box (`placedFakeGlyphBox`).
                 let b = placed_text
                     .filter(|p| p.1 || inst.anchor_offsets.is_empty())
-                    .map_or_else(|| self.project_box(text_box, &self.settings.text_params, None), |p| p.0);
+                    .map_or_else(|| self.project_box(inst, text_box, &self.settings.text_params, None), |p| p.0);
                 let unused = self.has_variable_anchors && !inst.anchor_offsets.is_empty() && out.variable.is_none();
                 d.text = Some((screen(b), unused));
             }
@@ -1791,6 +1836,7 @@ impl<'a> BucketPlacer<'a> {
 
 /// `getSortedSymbolIndexes`: by rotated anchor y, then feature index (descending).
 pub fn sorted_symbol_indexes(bucket: &SymbolBucket, angle: f64) -> Rc<[usize]> {
+    let angle = if bucket.screen_points { 0. } else { angle };
     let key = angle.to_bits();
     if let Some((bearing, order)) = bucket.viewport_order.borrow().as_ref()
         && *bearing == key
@@ -1941,6 +1987,7 @@ mod tests {
         let mut bucket = Rc::new(SymbolBucket {
             id: 0,
             glyph_layer: None,
+            screen_points: false,
             tile,
             features: vec![],
             instances: vec![],
@@ -2090,6 +2137,7 @@ mod tests {
         let bucket = SymbolBucket {
             id: 0,
             glyph_layer: None,
+            screen_points: false,
             tile,
             features: Vec::new(),
             instances: Vec::new(),
@@ -2221,6 +2269,7 @@ mod tests {
             Rc::new(SymbolBucket {
                 id,
                 glyph_layer: None,
+                screen_points: false,
                 tile,
                 features: Vec::new(),
                 instances: Vec::new(),

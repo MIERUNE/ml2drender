@@ -392,7 +392,7 @@ With `createBrowserSession`, the first projected frame also loads
 Wasm on the host for synchronous coordinate conversion. With a custom `createWorkerSession`,
 pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
-#### Draw untiled polygons and lines in the view CRS
+#### Draw untiled points, lines and polygons in the view CRS
 
 Pass `projectedBatches` by base GeoJSON source ID to `session.submit` or an independent
 projected render. The style still declares a GeoJSON source. Use an empty FeatureCollection
@@ -417,8 +417,9 @@ the new `data` or an earlier value for undo. `submitView` keeps the batch. Omitt
 from a full submission or the next independent render restores the source's style data.
 The WebGPU and CPU paths use the same coordinates, including on CPU fallback.
 
-Only solid fill and line layers are supported. Keep point labels in separate geographic
-sources. PROJJSON must match the view, including datum metadata. A mismatch is an
+Use solid fills and lines for paths. `Point` and `MultiPoint` support circles and
+point-placed symbols. Labels compete for space with tiled labels. Supply explicit
+point anchors for polygon labels. PROJJSON must match the view, including datum metadata. A mismatch is an
 error. To use another CRS, convert coordinates in the host or explicitly supply the
 geographic source alone. See [the parcel example](examples/parcels) and
 [the rendering limits](docs/measurements/untiled-batches.md#cpu-replay).

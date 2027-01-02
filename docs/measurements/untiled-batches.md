@@ -20,7 +20,11 @@ cargo test -p ml2d-render --lib batch::tests
 
 The replay streams squares in EPSG:6677 in pages of 1,024, draws a 512 × 512 view, moves and recolors one square, then checks every output byte against a fresh renderer. The reported linear memory is the size reached by that Wasm instance. It excludes the JS heap and concurrent requests. The Rust tests also cover picking on the displayed frame, a rotated view and 600 dpi output at a fixed logical size.
 
-Both paths support solid fills and lines. They reject patterns, dashes, gradients, translated layers, sort keys, rounded fill corners and line offsets with picking. The CPU reports unsupported visible layers as render errors. The GPU frame lists skipped layers. The browser comparison checks pixel differences and ordered hits across camera changes and edits.
+Both paths support solid fills, lines, circles and point symbols. They reject patterns, dashes, gradients, translated layers, fill, line and circle sort keys, rounded fill corners and line offsets with picking.
+
+Circles and point symbols use explicit `Point` or `MultiPoint` anchors. Layout runs on projected coordinates in CSS pixels. Batch and tiled labels share glyph requests and collision placement. A hit returns the original coordinates of the entire feature. Line placement and automatic polygon anchors are outside this path. Glyph collection scans the batch and placement runs at each view, so the polygon transfer figures below do not describe label costs.
+
+The CPU reports unsupported visible layers as render errors. The GPU frame lists skipped layers. The browser comparison checks pixel differences and ordered hits across camera changes and edits.
 
 ## Replay the projected batch experiment
 
@@ -141,4 +145,4 @@ The CPU render tests were not run, since the drawing code of the CPU renderer di
 - **Wide data needs several origins.** GPU positions are `f32`, so the error grows with the distance from the origin.
 - **Many moved features.** After 64 features have outgrown their place in the buffers, the whole mesh is sent again, about 74 MB at 100,000 polygons.
 - **Refused with a reason.** These are a CRS other than that of the view, sort keys, patterns, dashes, gradients, translation, rounded corners, a view that is both turned and stretched, `line-offset` with queries on, and filters that read the geometry.
-- **Not tried.** Points, labels, and drawing through `MapSession`.
+- **Original experiment.** The [parcel example](../../examples/parcels) now exercises point labels through `MapSession`.
