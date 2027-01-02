@@ -45,7 +45,7 @@ This issue is closed. [ADR 0004](../decisions/0004-reactivity.md) was accepted o
 ## Checks from before acceptance
 
 - **Symbol fade continuity across `setStyle` (`#345` remainder — implemented in `#547`)**: `set_compiled_style` now preserves compatible `symbol::fade::Fades` via `Fades::remap` when sprite, glyph, projection, source and symbol layout compatibility hold, retiring fades on incompatible changes and always calling `invalidate_frame()` so stale placement boxes never leak into `FeatureIndex` (`set_style_preserves_compatible_symbol_fades_without_stale_queries`).
-- **Session validation (#347).** Keep root extensions such as `id` admissible. Check the [scope-specific policy](renderer-cooperation-and-roadmap.md#decide-which-findings-block-publication) for nested fields and unsupported source types in both bindings.
+- **Session validation (#347).** Done. Both bindings follow the [same policy](renderer-cooperation-and-roadmap.md#decide-which-findings-block-publication) for nested fields and source types, and root extensions such as `id` stay admissible.
 
 The session changes in #345, #347 and #348 addressed partial delivery, strict validation and in-place refresh. Test cache expiry with a controlled cache clock while holding animation time fixed. Advancing animation time alone must leave cache freshness schedules unchanged.
 

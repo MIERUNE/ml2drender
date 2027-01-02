@@ -32,8 +32,9 @@ impl CompiledStyle {
         Self::check(style_json, |code| code != expression::style::DiagnosticCode::UnknownSource)
     }
 
-    /// Reject every declaration that [`compile`](Self::compile) would skip or replace with a default.
-    /// Warnings do not reject the style.
+    /// Reject every declaration that [`compile`](Self::compile) would skip or replace with a default,
+    /// source types outside the style specification, and unknown fields in `transition` and in GeoJSON, image and
+    /// video sources. Unknown fields at the root and in tiled sources, and other warnings, do not reject the style.
     pub fn validate(style_json: &str) -> Result<(), Error> {
         Self::check(style_json, |_| true)
     }
@@ -57,7 +58,13 @@ impl CompiledStyle {
         if !errors.is_empty() {
             return Err(Error::StyleDiagnostics(errors.into()));
         }
-        Ok(())
+        // Sources are checked one by one, as in an edit. The root itself allows unknown fields.
+        match document.get("transition") {
+            Some(transition) => edits::check_known_fields(
+                serde_json::json!({"version": 8, "sources": {}, "layers": [], "transition": transition}),
+            ),
+            None => Ok(()),
+        }
     }
 
     /// Compile the style once without fetching any resources.

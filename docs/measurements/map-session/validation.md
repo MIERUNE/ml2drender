@@ -24,6 +24,12 @@ Each test submitted the same target to three fresh sessions. The first started e
 
 All three local 175-layer styles (Streets, Gray and Dark) contained a root `id` and passed the reference validator. The source tests used no referencing layers. Applying a declaration says nothing about the renderer's ability to draw that source.
 
+### After closing the nested sections
+
+On 2027-01-02 sessions began rejecting unknown source types and extra fields in `transition`, GeoJSON, image and video, following the [decided policy](../../issues/renderer-cooperation-and-roadmap.md#decide-which-findings-block-publication). The same probe ran on a change to `1332d581c` with VM 0.2.4 and Node 26.13.0. All 16 targets still agreed across the three histories. Raster DEM is the only remaining difference from the reference validator.
+
+`validate_style` then checked 1,845 styles with the Wasm before and after: 1,840 upstream test styles, four public styles and the browser demo's style. Only four results changed, all upstream tests whose source has the runtime-only type `canvas`. Medians went from 0.97 to 0.98 ms for OpenFreeMap Liberty and from 50.5 to 51.9 ms for 20,000 inline points, both close to the noise, and from 0.08 to 0.19 ms for 50 GeoJSON sources. The Wasm grew from 5,125,930 to 5,140,436 bytes, or from 1,949,321 to 1,956,044 bytes with `gzip -9`.
+
 ## Cost of two separate calls
 
 The probe preloaded UTF-8 JSON into Wasm memory and alternated the order of `validate_style` and `style_compile`. Times are medians of 200 calls per export after 40 warmups. Each call includes JSON parsing. Handle disposal, input transfer, resource loading and drawing were outside the timer.
