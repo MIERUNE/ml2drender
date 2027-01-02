@@ -1,6 +1,7 @@
 use crate::{CompiledStyle, Data, Renderer, View, geojson::GeoJsonIndex};
 use serde_json::{Value as J, json};
 use std::rc::Rc;
+use std::sync::Arc;
 
 fn view() -> View {
     View { tiled: false, ..View::tile(0, 0, 0, 128) }
@@ -23,7 +24,7 @@ fn update(id: &str, data: J) -> J {
     json!({"type":"update-source-data","id":id,"data":data})
 }
 
-fn index<'a>(r: &'a Renderer, id: &str) -> &'a Rc<GeoJsonIndex> {
+fn index<'a>(r: &'a Renderer, id: &str) -> &'a Arc<GeoJsonIndex> {
     let Data::GeoJson { index, .. } = &r.sources[id].data else { panic!() };
     index
 }
@@ -46,9 +47,9 @@ fn data_only_keeps_the_shared_style_and_unrelated_meshes() {
     assert!(!base.is_empty() && !meshes("tool", &r).is_empty());
     let empty = json!({"type":"FeatureCollection","features":[]});
     r.apply_layer_edits_json(&patch(0, json!([update("tool", empty.clone())]))).unwrap();
-    assert!(Rc::ptr_eq(&r.style, &compiled.style));
-    assert!(Rc::ptr_eq(index(&r, "base"), index(&sibling, "base")));
-    assert!(!Rc::ptr_eq(index(&r, "tool"), index(&sibling, "tool")));
+    assert!(Arc::ptr_eq(&r.style, &compiled.style));
+    assert!(Arc::ptr_eq(index(&r, "base"), index(&sibling, "base")));
+    assert!(!Arc::ptr_eq(index(&r, "tool"), index(&sibling, "tool")));
     assert!(r.sources["tool"].vector_layers().unwrap().borrow().is_empty());
     assert!(r.sources["tool"].buckets().unwrap().borrow().is_empty());
     let now = r.render().unwrap();
@@ -85,7 +86,7 @@ fn mixed_batches_reject_before_publishing_data_or_declarations() {
     ] {
         assert!(r.apply_layer_edits_json(&patch(0, json!([good, paint, bad]))).is_err());
         assert_eq!(r.style_revision, 0);
-        assert!(Rc::ptr_eq(&old, index(&r, "tool")));
+        assert!(Arc::ptr_eq(&old, index(&r, "tool")));
         assert!(r.render().unwrap() == before);
     }
     let accepted = patch(0, json!([good,paint,{"type":"move-layer","id":"base"}]));
@@ -238,7 +239,7 @@ fn mount_and_unmount_retain_all_384_unrelated_groups() {
         }
         assert_eq!(r.bucket_inputs.len(), r.style.layers.len());
         assert!(r.bucket_inputs == crate::render::bucket_inputs(&r.style.layers));
-        assert!(Rc::ptr_eq(&original_index, index(&r, "base")));
+        assert!(Arc::ptr_eq(&original_index, index(&r, "base")));
         assert!(
             r.style
                 .layers
@@ -321,8 +322,8 @@ fn rejected_membership_patches_preserve_revision_generations_and_data() {
         let edits = json!([source, add, update("base", json!({"type":"FeatureCollection","features":[]})), bad]);
         assert!(r.apply_layer_edits_json(&patch(0, edits)).is_err());
         assert_eq!(r.style_revision, 0);
-        assert!(Rc::ptr_eq(&r.style, &compiled.style));
-        assert!(Rc::ptr_eq(&old_index, index(&r, "base")));
+        assert!(Arc::ptr_eq(&r.style, &compiled.style));
+        assert!(Arc::ptr_eq(&old_index, index(&r, "base")));
         assert!(!r.sources.contains_key("new"));
         assert!(r.render().unwrap() == before);
     }
@@ -394,7 +395,7 @@ fn staged_tile_sources_publish_with_their_consumers_and_retire_together() {
     assert!(r.needs().iter().any(|req| req.url.starts_with("test://raster/")));
     r.apply_layer_edits_json(&patch(3, json!([remove,{"type":"remove-layer","id":"tile"}]))).unwrap();
     assert!(r.needs().is_empty());
-    assert!(Rc::ptr_eq(&base, index(&r, "base")));
+    assert!(Arc::ptr_eq(&base, index(&r, "base")));
     assert!(r.render().unwrap() == original);
 }
 

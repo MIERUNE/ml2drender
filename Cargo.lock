@@ -608,9 +608,9 @@ dependencies = [
 
 [[package]]
 name = "ml-style-vm"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc043b61c2865fbbebe0d2ed90f40f36d8c5870ce6afa8daa44a9d61b9f62d99"
+checksum = "05320affa7a36b0dadfee1c9b91ee28cd43c1024e92435b7d9e416ccb3dc765e"
 dependencies = [
  "crc32fast",
  "foldhash",
@@ -709,11 +709,10 @@ name = "ml2drender-cli"
 version = "0.0.0"
 dependencies = [
  "ml2drender",
+ "ml2drender-term",
  "png",
  "serde",
  "serde_json",
- "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]
@@ -733,6 +732,16 @@ dependencies = [
  "ml2d-epsg",
  "ml2drender",
  "pyo3",
+]
+
+[[package]]
+name = "ml2drender-term"
+version = "0.0.0"
+dependencies = [
+ "ml2drender",
+ "serde_json",
+ "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

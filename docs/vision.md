@@ -49,6 +49,6 @@ The [draft on source access](decisions/0008-source-access.md) examines how to ke
 
 ## Where the application takes over
 
-A query can identify a road, but its returned geometry can be clipped or rounded during tiling. Use a stable source and feature ID to look up the original record for editing. The application owns snapping, topology, undo, storage, access control and page layout, including legends and PDF pages.
+A query can identify a road, but its returned geometry can be clipped or rounded during tiling. Use a stable source and feature ID to look up the original record for editing. The application and its editing tools own snapping rules, topology, undo, storage, access control and page layout, including legends and PDF pages. [Draft ADR 0010](decisions/0010-interactive-editing.md) proposes what the renderer should report to support them.
 
 The host supplies I/O, byte caching and scheduling. The renderer supports [specific projection methods](../README.md#projected-coordinate-reference-systems) and performs no datum transformation. The application must arrange any required datum conversion before rendering.

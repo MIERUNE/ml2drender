@@ -1,9 +1,9 @@
 //! The buildings of a `fill-extrusion` layer before the camera and the light apply: footprints in
 //! tile units, heights in metres and unlit colors.
+use super::building_paint::BuildingPaint;
 use super::*;
 use crate::expression::Value;
 use crate::expression::style::{Layout, Paint};
-use crate::render::opaque_rgb;
 use crate::sprite::StyleImage;
 
 /// How a roof rises above its walls.
@@ -273,12 +273,6 @@ impl Buildings {
         let paint_set = |key| layer.paint_properties().is_set(key);
         let layout_set = |key| layer.layout_properties().is_set(key);
         let patterned = paint_set(Paint::FillExtrusionPattern);
-        let has_base =
-            paint_set(Paint::FillExtrusionBase) || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionBase);
-        let has_color = paint_set(Paint::FillExtrusionColor)
-            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionColor);
-        let has_roof_color = paint_set(Paint::FillExtrusionRoofColor)
-            || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionRoofColor);
         let has_roof_height = paint_set(Paint::FillExtrusionRoofHeight)
             || ctx.has_paint_transition_key(layer.index, Paint::FillExtrusionRoofHeight);
         let has_roof_shape = layout_set(Layout::FillExtrusionRoofShape);
@@ -289,39 +283,10 @@ impl Buildings {
         let dummy = dummy_tile();
         let paint_const =
             |key: Paint| layer.paint(key).is_feature_constant() && !ctx.has_paint_transition_key(layer.index, key);
-        let rgb = |v: &Value| opaque_rgb(v).map(|c| c.map(|c| (c * 255.).round() as u8));
-
-        let const_opacity = paint_const(Paint::FillExtrusionOpacity)
-            .then(|| num(&ctx.paint(layer, Paint::FillExtrusionOpacity, None, &dummy)).clamp(0., 1.) as f32);
-        if const_opacity == Some(0.) {
+        let Some(buildings) = BuildingPaint::<[u8; 3]>::new(layer, ctx) else {
             return Self { buckets: Vec::new(), all: Vec::new() };
-        }
-        let const_height = paint_const(Paint::FillExtrusionHeight)
-            .then(|| num(&ctx.paint(layer, Paint::FillExtrusionHeight, None, &dummy)).max(0.));
-        if let Some(h) = const_height
-            && !h.is_finite()
-        {
-            return Self { buckets: Vec::new(), all: Vec::new() };
-        }
-        let const_base = if !has_base {
-            Some(0.0)
-        } else if paint_const(Paint::FillExtrusionBase) {
-            Some(num(&ctx.paint(layer, Paint::FillExtrusionBase, None, &dummy)).max(0.))
-        } else {
-            None
         };
-        let const_wall = (!has_color || paint_const(Paint::FillExtrusionColor))
-            .then(|| rgb(&ctx.paint(layer, Paint::FillExtrusionColor, None, &dummy)).unwrap_or_default());
-        let const_roof = if !has_roof_color {
-            const_wall
-        } else if paint_const(Paint::FillExtrusionRoofColor) {
-            match rgb(&ctx.paint(layer, Paint::FillExtrusionRoofColor, None, &dummy)) {
-                Some(c) => Some(c),
-                None => const_wall,
-            }
-        } else {
-            None
-        };
+        let const_opacity = buildings.opacity.map(|o| o as f32);
         let const_shape = if !has_roof_shape {
             Some(RoofShape::Flat)
         } else if layer.layout(Layout::FillExtrusionRoofShape).is_feature_constant() {
@@ -368,15 +333,12 @@ impl Buildings {
                 let feature = &bucket.features[index];
                 let paint = |key| ctx.paint(layer, key, Some(feature), &tf.tile);
                 let layout = |key| ctx.eval(layer.layout(key), Some(feature), &tf.tile, ctx.transform.zoom);
-                let opacity =
-                    const_opacity.unwrap_or_else(|| num(&paint(Paint::FillExtrusionOpacity)).clamp(0., 1.) as f32);
+                let opacity = const_opacity
+                    .unwrap_or_else(|| building_paint::opacity(&paint(Paint::FillExtrusionOpacity)) as f32);
                 if opacity <= 0. {
                     continue;
                 }
-                let height = const_height.unwrap_or_else(|| num(&paint(Paint::FillExtrusionHeight)).max(0.));
-                if !height.is_finite() {
-                    continue;
-                }
+                let Some(height) = buildings.height(paint) else { continue };
                 let pattern = if patterned {
                     let value = ctx.eval_paint(
                         layer,
@@ -393,11 +355,7 @@ impl Buildings {
                 } else {
                     None
                 };
-                let base = const_base.unwrap_or_else(|| num(&paint(Paint::FillExtrusionBase)).max(0.)).min(height);
-                let wall = const_wall.unwrap_or_else(|| rgb(&paint(Paint::FillExtrusionColor)).unwrap_or_default());
-                let roof = const_roof.unwrap_or_else(|| {
-                    has_roof_color.then(|| rgb(&paint(Paint::FillExtrusionRoofColor))).flatten().unwrap_or(wall)
-                });
+                let (base, wall, roof) = buildings.surfaces(height, paint);
                 if feature.ty == GeomType::Polygon {
                     for p in bucket.polygons[polygons.clone()].iter().filter(|p| !unneeded(p)) {
                         let points = &bucket.points[p.points.clone()];

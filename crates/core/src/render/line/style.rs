@@ -202,9 +202,13 @@ impl<'a> LineStyle<'a> {
             let v = ctx.eval(pattern_prop, None, &dummy_tile(), floor_zoom);
             pattern::image_name(&v).and_then(|n| ctx.images.get(n))
         });
-        let width = layer.paint(Paint::LineWidth);
-        let const_floor_width = (!transitioning && width.is_feature_constant())
-            .then(|| num(&ctx.eval_paint(layer, width, None, &dummy_tile(), floor_zoom)));
+        // Only dash and pattern spacing needs a second width. At whole zooms
+        // dash_width already uses the width evaluated for the stroke.
+        let const_floor_width = (floor_zoom != ctx.transform.zoom
+            && !transitioning
+            && (has_pattern || props.is_set(Paint::LineDasharray))
+            && layer.paint(Paint::LineWidth).is_feature_constant())
+        .then(|| num(&ctx.eval_paint(layer, layer.paint(Paint::LineWidth), None, &dummy_tile(), floor_zoom)));
         let can_thin = !counting_fragments && !has_gradient && !has_pattern && dpr > 0.0 && dpr.is_finite();
         Self {
             layer,
@@ -365,6 +369,34 @@ impl<'a> LineStyle<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_fractional_dashes_and_patterns_need_a_separate_width() {
+        use crate::{Renderer, View};
+        use serde_json::json;
+
+        let mut style = json!({
+            "version": 8,
+            "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": []}}},
+            "layers": [{"id": "l", "type": "line", "source": "s", "paint": {
+                "line-width": ["interpolate", ["linear"], ["zoom"], 2, 2, 3, 6]
+            }}]
+        });
+        let widths = |style: &serde_json::Value, zoom| {
+            let view = View { zoom, tiled: false, ..View::tile(0, 0, 0, 512) };
+            let r = Renderer::new(&style.to_string(), view).unwrap();
+            let ctx = r.ctx();
+            let line = LineStyle::new(&r.style.layers[0], &ctx, false);
+            (line.paint(None, &dummy_tile()).unwrap().width, line.const_floor_width)
+        };
+        assert_eq!(widths(&style, 2.5), (4., None));
+        let mut patterned = style.clone();
+        patterned["layers"][0]["paint"]["line-pattern"] = json!("stripe");
+        assert_eq!(widths(&patterned, 2.5), (4., Some(2.)));
+        style["layers"][0]["paint"]["line-dasharray"] = json!([3, 2]);
+        assert_eq!(widths(&style, 2.), (2., None));
+        assert_eq!(widths(&style, 2.5), (4., Some(2.)));
+    }
 
     #[test]
     fn dash_scale_uses_the_integer_camera_zoom_and_canonical_tile() {

@@ -40,6 +40,21 @@ Keep built-in decoders for formats such as MVT in the core. A host adapter can t
 
 A source may narrow a request using spatial bounds or [style dependencies](0003-style-evaluation-boundary.md) when it can preserve every contributor, and must widen it when uncertain. The renderer keeps projection, seam handling, clipping, final filtering, draw order, placement and [hit testing of the presented frame](0004-reactivity.md) uniform. Arrival order must never determine paint order. Associate responses with their request and source revision. Represent edits as immutable snapshots or revision-tagged patches with old and new bounds. [Spatial invalidation](../issues/spatial-invalidation.md) tracks how consumers use them. Distinguish incomplete coverage, confirmed absence and failure to acquire.
 
+### Coordinate spaces
+
+Draw vector data from two coordinate spaces.
+
+| Input | Space while drawing |
+| --- | --- |
+| XYZ tiles and GeoJSON cut into tiles | Web Mercator |
+| Batches | The CRS of the output |
+
+Convert vector data in any other CRS to longitude and latitude on import and use the tiled path. Do the same with a batch when the output has another CRS or the backend cannot draw it. The fallback rounds coordinates as any tiled GeoJSON does. Subdivide long edges before converting them, because a straight line in one CRS can be a curve in another.
+
+Batches state their CRS because a parcel edge is straight in the CRS it was surveyed in, and because a pan then moves the placement and no vertices. Do not add conversion between arbitrary CRSs to the drawing code. A third space, such as another tile grid, needs a real input first. Rasters in other grids remain an [open question](../issues/source-abstraction.md#prototypes).
+
+Longitude and latitude here mean those of the datum of the map, whichever it is. The renderer does not turn them into WGS 84.
+
 ## Alternatives and consequences
 
 - **XYZ tiles for everything.** An editing layer would have to invent tile identities, and rounding to tile coordinates could move its geometry.

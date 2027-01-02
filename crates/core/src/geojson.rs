@@ -5,7 +5,6 @@ use crate::expression::{Object, Properties, Value};
 use crate::mvt::{Feature, GeomType, Geometry, Layer};
 use serde_json::Value as J;
 use std::borrow::Cow;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// Whether `name` is the `type` of a GeoJSON object.
@@ -149,13 +148,13 @@ impl Bounds {
 
 #[derive(Clone)]
 pub struct GeoJsonIndex {
-    features: Rc<Parts>,
-    bounds: Rc<[Vec<Bounds>; 3]>,
-    chunks: Rc<[Vec<Bounds>; 3]>,
+    features: Arc<Parts>,
+    bounds: Arc<[Vec<Bounds>; 3]>,
+    chunks: Arc<[Vec<Bounds>; 3]>,
     options: Options,
     cluster: Option<Arc<crate::supercluster::ClusterIndex>>,
     // Only features with no center-world geometry need a separately retained ID.
-    hidden: Option<Rc<Vec<(usize, updates::Id)>>>,
+    hidden: Option<Arc<Vec<(usize, updates::Id)>>>,
     edits: Option<Box<updates::Rows>>,
 }
 
@@ -409,15 +408,15 @@ impl GeoJsonIndex {
             Arc::new(crate::supercluster::ClusterIndex::new(points, o))
         });
         let bounds: [Vec<Bounds>; 3] = std::array::from_fn(|i| features[i].iter().map(Bounds::new).collect());
-        let chunks = Rc::new(std::array::from_fn(|i| {
+        let chunks = Arc::new(std::array::from_fn(|i| {
             bounds[i]
                 .chunks(BOUNDS_CHUNK)
                 .map(|chunk| chunk.iter().copied().reduce(Bounds::union).expect("nonempty chunk"))
                 .collect()
         }));
         GeoJsonIndex {
-            features: Rc::new(features),
-            bounds: Rc::new(bounds),
+            features: Arc::new(features),
+            bounds: Arc::new(bounds),
             chunks,
             options,
             cluster,

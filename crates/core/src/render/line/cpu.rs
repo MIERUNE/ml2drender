@@ -82,7 +82,7 @@ pub(crate) fn draw(
         }
         // Start on the first drawable tile and reuse the scan at this paint zoom.
         if !style.shared_paint && !style.transitioning && scan.is_none() {
-            let plan = layer.line_plan.get_or_init(|| Rc::new(layer.property_plan(PAINT_KEYS)));
+            let plan = layer.line_plan.get_or_init(|| std::sync::Arc::new(layer.property_plan(PAINT_KEYS)));
             scan = Some(crate::render::PaintScan::new(ctx, layer, plan, &env));
         }
         let stroke_clip = StrokeClip::new(&style, &tile, pad_hint.as_ref());
