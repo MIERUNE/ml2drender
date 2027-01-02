@@ -6,7 +6,7 @@
     "build:wasm": "pnpm -w build:wasm:webgpu && mkdir -p public && cp ../../packages/ml2drender/wasm/ml2drender_webgpu.wasm public/ml2drender_wasm.wasm",
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/executor.test.ts tests/terrain.test.ts tests/ground-effects.test.ts tests/drag.test.ts tests/batch.test.ts tests/browser-map.test.ts",
+    "test": "node --test tests/executor.test.ts tests/terrain.test.ts tests/ground-effects.test.ts tests/globe.test.ts tests/drag.test.ts tests/batch.test.ts tests/browser-map.test.ts",
     "test:batch": "node --test tests/batch.test.ts",
     "test:map": "node --test tests/browser-map.test.ts"
   },
