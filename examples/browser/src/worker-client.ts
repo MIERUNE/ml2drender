@@ -1,4 +1,4 @@
-import type { Crs, SourceTile, Tile } from '@ml2drender/wasm';
+import type { Crs, SourceTile, Tile } from '@ml2d/render';
 import type { StyleSpecification } from 'maplibre-gl';
 import type { ContinuousView, GlyphOptions, TileImage, WorkerModule, WorkerRequest, WorkerResponse } from './render-worker';
 

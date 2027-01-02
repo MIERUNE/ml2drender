@@ -188,7 +188,7 @@ importers:
       '@codemirror/theme-one-dark':
         specifier: 6.1.3
         version: 6.1.3
-      '@ml2drender/wasm':
+      '@ml2d/render':
         specifier: workspace:*
         version: link:../../packages/ml2drender
       codemirror:
@@ -216,7 +216,7 @@ importers:
 
   examples/cloudflare-workers:
     dependencies:
-      '@ml2drender/wasm':
+      '@ml2d/render':
         specifier: workspace:*
         version: link:../../packages/ml2drender
     devDependencies:
@@ -232,13 +232,13 @@ importers:
 
   examples/places:
     dependencies:
-      '@ml2drender/react':
+      '@ml2d/react':
         specifier: workspace:*
-        version: link:../../packages/ml2drender-react
-      '@ml2drender/svelte':
+        version: link:../../packages/react
+      '@ml2d/svelte':
         specifier: workspace:*
-        version: link:../../packages/ml2drender-svelte
-      '@ml2drender/wasm':
+        version: link:../../packages/svelte
+      '@ml2d/render':
         specifier: workspace:*
         version: link:../../packages/ml2drender
       react:
@@ -281,10 +281,10 @@ importers:
 
   examples/react:
     dependencies:
-      '@ml2drender/react':
+      '@ml2d/react':
         specifier: workspace:*
-        version: link:../../packages/ml2drender-react
-      '@ml2drender/wasm':
+        version: link:../../packages/react
+      '@ml2d/render':
         specifier: workspace:*
         version: link:../../packages/ml2drender
       react:
@@ -312,10 +312,10 @@ importers:
 
   examples/svelte:
     dependencies:
-      '@ml2drender/svelte':
+      '@ml2d/svelte':
         specifier: workspace:*
-        version: link:../../packages/ml2drender-svelte
-      '@ml2drender/wasm':
+        version: link:../../packages/svelte
+      '@ml2d/render':
         specifier: workspace:*
         version: link:../../packages/ml2drender
       svelte:
@@ -369,7 +369,7 @@ importers:
         specifier: 6.0.3
         version: 6.0.3
 
-  packages/ml2drender-epsg:
+  packages/projection:
     devDependencies:
       '@types/node':
         specifier: 24.19.2
@@ -390,9 +390,9 @@ importers:
         specifier: 6.0.3
         version: 6.0.3
 
-  packages/ml2drender-react:
+  packages/react:
     devDependencies:
-      '@ml2drender/wasm':
+      '@ml2d/render':
         specifier: workspace:*
         version: link:../ml2drender
       '@types/node':
@@ -420,9 +420,9 @@ importers:
         specifier: 8.3.7
         version: 8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1)
 
-  packages/ml2drender-svelte:
+  packages/svelte:
     devDependencies:
-      '@ml2drender/wasm':
+      '@ml2d/render':
         specifier: workspace:*
         version: link:../ml2drender
       '@sveltejs/package':
@@ -450,9 +450,9 @@ importers:
         specifier: 8.3.7
         version: 8.3.7(@types/node@24.19.2)(esbuild@0.28.2)(yaml@2.9.1)
 
-  packages/ml2drender-testing:
+  packages/testing:
     dependencies:
-      '@ml2drender/wasm':
+      '@ml2d/render':
         specifier: workspace:*
         version: link:../ml2drender
     devDependencies:

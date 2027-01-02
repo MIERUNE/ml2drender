@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { View } from '@ml2drender/wasm';
+import type { View } from '@ml2d/render';
 import type { ContinuousView } from '../src/render-worker.ts';
 import { continuousView } from '../src/continuous.ts';
 

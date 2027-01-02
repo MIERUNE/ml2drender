@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { createMapSession, getFrameUpdate } from '@ml2drender/wasm';
+import { createMapSession, getFrameUpdate } from '@ml2d/render';
 import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 import { canvasPresenter } from '../src/paint-frame.ts';
 

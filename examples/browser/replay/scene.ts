@@ -1,4 +1,4 @@
-import { MapRenderer, type StyleSpecification } from '@ml2drender/wasm';
+import { MapRenderer, type StyleSpecification } from '@ml2d/render';
 import { type ContinuousOptions, ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 import { markers, center } from './trajectory.ts';
 

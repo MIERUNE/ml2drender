@@ -1,5 +1,5 @@
 /**
- * The ml2drender renderer as a native Node.js addon (Node-API), with the API of `@ml2drender/wasm`.
+ * The ml2drender renderer as a native Node.js addon (Node-API), with the API of `@ml2d/render`.
  *
  * A {@link MapRenderer} draws views of a style, fetching the resources they need (or loading them through
  * `loadResource`). The work (decoding, drawing, encoding) runs on libuv's thread pool, so the JavaScript thread
@@ -106,7 +106,7 @@ interface Binding extends CameraMath {
 }
 
 /** The npm package with the addon for this platform. */
-const target = `@ml2drender/node-${process.platform}-${process.arch}${process.platform === 'linux' ? '-gnu' : ''}`;
+const target = `@ml2d/render-node-${process.platform}-${process.arch}${process.platform === 'linux' ? '-gnu' : ''}`;
 
 function load(): Binding {
   const require = createRequire(import.meta.url);
@@ -119,7 +119,7 @@ function load(): Binding {
   try {
     return require(target);
   } catch (error) {
-    throw new Error(`@ml2drender/node: no prebuilt addon for this platform (${target}). Use the WebAssembly package @ml2drender/wasm instead.`, { cause: error });
+    throw new Error(`@ml2d/render-node: no prebuilt addon for this platform (${target}). Use the WebAssembly package @ml2d/render instead.`, { cause: error });
   }
 }
 

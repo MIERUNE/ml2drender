@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
-import type {View} from '@ml2drender/wasm';
+import type {View} from '@ml2d/render';
 import {trajectory} from '../replay/trajectory.ts';
 import {scene} from '../replay/scene.ts';
 

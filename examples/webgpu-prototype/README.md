@@ -1,6 +1,6 @@
 # WebGPU rendering prototype
 
-A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The frame format is private. The executor is part of `@ml2drender/wasm`, where [`createBrowserMap`](../../README.md#draw-with-webgpu) uses it for flat maps.
+A bounded experiment that draws the layers of a style with WebGPU and carries an edit through upload, presentation and picking. Its purpose is to find where the renderer's data does not suit a second consumer. The frame format is private. The executor is part of `@ml2d/render`, where [`createBrowserMap`](../../README.md#draw-with-webgpu) uses it for flat maps.
 
 ## Compare with the CPU renderer
 

@@ -1,5 +1,5 @@
 // The addon renders views of a style, loading what they need, and encodes the result, with the API of
-// @ml2drender/wasm (tests/parity.ts compares the two).
+// @ml2d/render (tests/parity.ts compares the two).
 // Run: node tests/render.ts (after pnpm build:native)
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

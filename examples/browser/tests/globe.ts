@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { MapRenderer } from '@ml2drender/wasm';
+import { MapRenderer } from '@ml2d/render';
 import { workerStyleForMode } from '../src/mode.ts';
 
 test('Globe mode draws scattering and fades it out before the Mercator transition', async t => {

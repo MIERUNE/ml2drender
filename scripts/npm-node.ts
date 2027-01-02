@@ -14,7 +14,7 @@ const TARGETS = [
 ];
 // Must match the package name the loader in packages/ml2drender-node/src/index.ts requires.
 const suffix = (t: (typeof TARGETS)[number]) => `${t.platform}-${t.arch}${t.platform === 'linux' ? '-gnu' : ''}`;
-const name = (t: (typeof TARGETS)[number]) => `@ml2drender/node-${suffix(t)}`;
+const name = (t: (typeof TARGETS)[number]) => `@ml2d/render-node-${suffix(t)}`;
 
 const mainPath = 'packages/ml2drender-node/package.json';
 const main = JSON.parse(readFileSync(mainPath, 'utf8'));

@@ -1,4 +1,4 @@
-import { projectedStyle } from '@ml2drender/wasm';
+import { projectedStyle } from '@ml2d/render';
 import { addProtocol, Map as MapLibreMap, type StyleSpecification } from 'maplibre-gl';
 import { continuousView, type Frame } from './continuous.ts';
 import type { Camera } from './crs.ts';

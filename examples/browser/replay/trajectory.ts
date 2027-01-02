@@ -1,4 +1,4 @@
-import type { StyleSpecification, View } from '@ml2drender/wasm';
+import type { StyleSpecification, View } from '@ml2d/render';
 
 // Intersection of the four Berlin z14 tiles in the render fixtures.
 export const center: [number, number] = [

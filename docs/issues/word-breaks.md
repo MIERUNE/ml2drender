@@ -6,7 +6,7 @@ status: draft
 
 # Line breaks in Thai, Lao, Khmer and Burmese
 
-These scripts put no spaces between words, so a label can only wrap where a dictionary or a model finds a word boundary. `@ml2drender/wasm` asks the host's `Intl.Segmenter`, and `@ml2drender/node` and the Python package have a dictionary. The Swift package has neither by default and draws a long name on one line. It then collides with more neighbors, and a different set of labels can appear. In Bangkok on Americana, MapLibre GL JS 6.23.1 breaks "โรงพยาบาลรามาธิบดี" into two lines and the Swift package does not.
+These scripts put no spaces between words, so a label can only wrap where a dictionary or a model finds a word boundary. `@ml2d/render` asks the host's `Intl.Segmenter`, and `@ml2d/render-node` and the Python package have a dictionary. The Swift package has neither by default and draws a long name on one line. It then collides with more neighbors, and a different set of labels can appear. In Bangkok on Americana, MapLibre GL JS 6.23.1 breaks "โรงพยาบาลรามาธิบดี" into two lines and the Swift package does not.
 
 GL JS asks `Intl.Segmenter` for word boundaries. Line breaking does not depend on how a font is supplied, so the `word-breaks` feature, which does the same with ICU4X, is separate from `font-faces`.
 
@@ -48,7 +48,7 @@ The core has one narrow entry point, `Renderer::set_word_breaker`. It takes a fu
 | --- | --- |
 | Python and the Node.js addon | The `word-breaks` Cargo feature, on by default. Servers rarely mind 0.7 MB. |
 | Swift, the CLI and Rust | The `word-breaks` Cargo feature, off by default because app size matters more. Except in the core crate, `font-faces` enables it. |
-| `@ml2drender/wasm` | `Intl.Segmenter` through the synchronous import `ml2drender.word_starts` (done) |
+| `@ml2d/render` | `Intl.Segmenter` through the synchronous import `ml2drender.word_starts` (done) |
 | Hosts with neither | One line, as today |
 
 A Cargo feature alone does not serve npm users, who receive a built module. Shipping the dictionary to everyone would add about a third to the download, and a second module would multiply builds and tests. A general plugin interface is not needed for this: line breaking is the only behavior to replace so far, and `loadGlyphs` and `imageDecoder` already cover fonts and images.
@@ -63,7 +63,7 @@ An 800×600 render of Bangkok retired 3–4% more instructions, with different l
 
 The build with `font-faces` asks the host too, so it no longer carries the dictionary. It shrank from 4.99 MB to 2.78 MB after gzip, and its initial memory from 80 to 32 pages. With Noto fonts declared for Thai, Khmer and Burmese, 23 of 24 views of the four cities stayed identical. In the other, one Bangkok label breaks at a better place.
 
-A host that instantiates the module directly has to supply `ml2drender.word_starts`. Returning 0 keeps one line, as `@ml2drender/testing` does.
+A host that instantiates the module directly has to supply `ml2drender.word_starts`. Returning 0 keeps one line, as `@ml2d/testing` does.
 
 ## Next checks
 

@@ -1,7 +1,7 @@
 import {Map, setWorkerUrl} from 'maplibre-gl';
 import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import wasmUrl from '@ml2drender/wasm/renderer.wasm?url';
+import wasmUrl from '@ml2d/render/renderer.wasm?url';
 import {trajectory, markers, center} from './trajectory.ts';
 import {scene} from './scene.ts';
 import {canvasPresenter} from '../src/paint-frame.ts';
