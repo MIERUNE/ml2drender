@@ -82,7 +82,7 @@ export async function createBackend(
     instance,
     loadResource,
     loadGlyphs: options.loadGlyphs,
-    overlapGlyphs: options.overlapGlyphs ?? false,
+    overlapGlyphs: options.overlapGlyphs,
     ideographs,
     glJsBreaks,
     hostImages: decoder === 'wasm' ? undefined : new HostImages(decoder === 'host'),
