@@ -177,7 +177,7 @@ Cover buildings, fills, lines and points. Use one class and one table per source
 | Key with mixed types, arrays or objects | `STRING`, with arrays and objects as JSON |
 | Value missing from some features | A `noData` value that does not occur in the column. `BOOLEAN` has no `noData`, so use an `ENUM` with a third value. |
 
-Joining decides what counts as one feature. `export_vector` ignores source IDs and can merge touching buildings with equal properties, which would then share a row. Settle the [open check on joining](#join-tile-pieces-for-export) before promising one row per source feature.
+A source feature is one row, even with several polygons. Joining decides which pieces belong to it. `export_vector` ignores source IDs and can merge touching buildings with equal properties. The export instead joins pieces that meet at a tile edge by ID, and by equal properties only where the other tile has no feature with the same ID. The [open check on joining](#join-tile-pieces-for-export) remains for tilesets without common IDs.
 
 Lines also need joining, which is new work. Until then, a line cut at a tile edge has one row per piece.
 
