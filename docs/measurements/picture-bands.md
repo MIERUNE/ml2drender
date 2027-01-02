@@ -38,9 +38,9 @@ A style without tiles shows the floor: 4096 × 4096 pixels, 64 MiB of RGBA, take
 
 ## Limits
 
-- The style has no building shadows. Their shadow map still covers the whole picture at once and can exceed 128 MiB by itself.
+- The style has no building shadows. They need more memory, which depends on the height of the buildings and the light.
 - JPEG, lossless WebP, map tiles with buildings and the calls that return RGBA still hold the whole picture.
-- Pixels have to be the same as when drawn at once. Render tests check this with `ML2D_BAND_ROWS=37`, and property tests with random heights of the bands.
+- The pixels are the same as when drawn at once. Render tests check this with `ML2D_BAND_ROWS=37`, and property tests with random heights of the bands.
 
 ## Reproduce
 
