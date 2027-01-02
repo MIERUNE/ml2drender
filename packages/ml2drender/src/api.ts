@@ -465,7 +465,17 @@ export interface StyleCameraState {
   readonly weight: number;
 }
 
-export interface ScreenCamera {
+/** Direct conversions on the displayed frame, in CSS pixels from the top left.
+ * Both methods return null without an explicit snapshot CRS or for non-finite coordinates.
+ * They work offscreen and outside the area with a geographic inverse. */
+export interface CrsScreenTransform {
+  /** Output CRS units (easting, northing) to CSS pixels. */
+  crsToScreen(xy: readonly [x: number, y: number]): [x: number, y: number] | null;
+  /** CSS pixels to output CRS units (easting, northing). */
+  screenToCrs(point: readonly [x: number, y: number]): [x: number, y: number] | null;
+}
+
+export interface ScreenCamera extends Partial<CrsScreenTransform> {
   /** Conversion on the output plane, only for an explicit CRS. */
   readonly coordinates?: Pick<ProjectionMath, 'forward' | 'inverse'>;
   readonly state: CameraState;

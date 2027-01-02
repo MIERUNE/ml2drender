@@ -49,7 +49,7 @@ export type {
 } from '../../ml2drender/src/query.ts';
 
 export type {
-  Crs, FeatureState, ImageFormat, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
+  Crs, CrsScreenTransform, FeatureState, ImageFormat, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
   QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
