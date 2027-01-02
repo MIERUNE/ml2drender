@@ -12,7 +12,7 @@ pub(crate) use on_globe::{GlobeBuildings, globe_extrusions};
 
 use crate::gpu::{
     Surface, SurfacePatch, WALL_TAG,
-    camera::{Camera, GroundChange, Tilt, tile_meter},
+    camera::{Camera, GroundChange, TileCamera, tile_meter},
     extrusion_triangles,
 };
 use crate::query::BuildingTile;
@@ -268,7 +268,7 @@ impl ExtrusionMesh {
 
 pub(crate) struct TileMesh {
     pub(crate) tile: RenderTile,
-    pub(crate) tilt: Tilt,
+    pub(crate) tilt: TileCamera,
     pub(crate) mesh: Rc<ExtrusionMesh>,
     /// What changed in the rows, the effects and the patterns.
     pub(crate) patches: [Option<SurfacePatch>; 3],

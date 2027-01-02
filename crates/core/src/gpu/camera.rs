@@ -1,4 +1,5 @@
 //! Perspective in the rotated map plane shared by terrain, roofs, walls and their pick triangles.
+use crate::projection::Tilt;
 use crate::{
     Error,
     render::EXTENT,
@@ -404,8 +405,7 @@ pub(crate) struct Camera<'a> {
     /// Meters around the world at the latitude of the middle of the view.
     span: f64,
     focal: f64,
-    sin: f64,
-    cos: f64,
+    pitch: Tilt,
     pub(crate) tiled: bool,
 }
 
@@ -462,8 +462,7 @@ impl<'a> Camera<'a> {
             scale,
             span: CIRCUMFERENCE / ((0.5 - focus[1]) * std::f64::consts::TAU).cosh(),
             focal: 1.5 * t.viewport_size[1] * t.pixel_ratio,
-            sin,
-            cos,
+            pitch: Tilt { sin, cos },
             tiled,
         }
     }
@@ -501,7 +500,8 @@ impl<'a> Camera<'a> {
             [u, v, (h - self.focus_z) * self.scale]
         };
         let dy = v - self.middle[1];
-        let point = [u - self.middle[0], dy * self.cos - z * self.sin, self.focal - dy * self.sin - z * self.cos];
+        let [down, w] = self.pitch.turn(dy, z, self.focal);
+        let point = [u - self.middle[0], down, w];
         point.iter().all(|v| v.is_finite()).then_some(point)
     }
 
@@ -555,10 +555,10 @@ impl<'a> Camera<'a> {
     /// above the center.
     pub(super) fn shown(&self, z: f64) -> [[f64; 2]; 4] {
         let [x, y] = self.center;
-        let tan = self.sin / self.cos;
+        let tan = self.pitch.sin / self.pitch.cos;
         [[-x, -y], [x, -y], [x, y], [-x, y]].map(|[u, v]| {
-            let w = (self.focal - z / self.cos) / (1. + v * tan / self.focal);
-            [u * w / self.focal, (v * w / self.focal + z * self.sin) / self.cos]
+            let w = (self.focal - z / self.pitch.cos) / (1. + v * tan / self.focal);
+            [u * w / self.focal, (v * w / self.focal + z * self.pitch.sin) / self.pitch.cos]
         })
     }
 
@@ -569,7 +569,7 @@ impl<'a> Camera<'a> {
 
     /// How far above the center the camera is.
     pub(super) fn altitude(&self) -> f64 {
-        self.focal * self.cos
+        self.focal * self.pitch.cos
     }
 
     /// The lowest and the highest ground below points of a tile.
@@ -630,7 +630,7 @@ impl<'a> Camera<'a> {
 
     /// How the view shows buildings, whose vertices are units of a tile and meters above sea level. No
     /// vertex depends on the camera, so that it can move without rewriting the surface buffers.
-    pub(crate) fn tilt(&self, tile: &RenderTile, translate: [f64; 2]) -> Tilt {
+    pub(crate) fn tilt(&self, tile: &RenderTile, translate: [f64; 2]) -> TileCamera {
         let size = self.t.world_size / (1u64 << tile.canonical.z) as f64;
         let [x, y] = self.t.world_to_screen([
             tile.canonical.x as f64 * size + tile.wrap as f64 * self.t.world_size + translate[0],
@@ -638,7 +638,7 @@ impl<'a> Camera<'a> {
         ]);
         let (s, c) = self.t.bearing_rad.sin_cos();
         let unit = size / EXTENT * self.t.pixel_ratio;
-        Tilt {
+        TileCamera {
             center: self.center,
             rotation: [c * unit, s * unit, x - self.middle[0], y - self.middle[1]],
             focus: self.focus_z as f32,
@@ -660,7 +660,7 @@ impl<'a> Camera<'a> {
 
     pub(super) fn drape(&self) -> Drape {
         Drape {
-            parameters: [self.sin, self.cos, self.focal, self.focal * 0.01],
+            parameters: [self.pitch.sin, self.pitch.cos, self.focal, self.focal * 0.01],
             margin: self.t.ground_margin(),
             projected: self.t.warp().is_some_and(|w| !w.is_globe()),
             more: [0.; 4],
@@ -1004,7 +1004,7 @@ fn grid_ray_agrees_with_projected_triangles() {
 // A query keeps the presented camera, including the subpixel pan offset,
 // even when a later frame reuses the same north-up vertex buffer.
 #[derive(Clone, Copy, PartialEq)]
-pub(crate) struct Tilt {
+pub(crate) struct TileCamera {
     center: [f64; 2],
     /// From units of the tile to device pixels from the middle of the screen: the turn times the size of
     /// a unit, and the shift.
@@ -1017,13 +1017,14 @@ pub(crate) struct Tilt {
     drape: Drape,
 }
 
-impl Tilt {
+impl TileCamera {
     fn transform(&self, [x, y, z]: Point) -> Point {
         let [c, s, dx, dy] = self.rotation;
         let z = f64::from((z as f32 - self.focus) * self.scale);
         let [sin, cos, focal, _] = self.drape.parameters;
         let v = x * s + y * c + dy;
-        [x * c - y * s + dx, v * cos - z * sin, focal - v * sin - z * cos]
+        let [down, w] = Tilt { sin, cos }.turn(v, z, focal);
+        [x * c - y * s + dx, down, w]
     }
 
     // With positive w, the extrema of the projected box are at its corners.
