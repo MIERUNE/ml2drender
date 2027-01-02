@@ -195,7 +195,7 @@ pub(super) fn trim_path(vertices: &[P], is_polygon: bool) -> Option<Range<usize>
 }
 
 impl Builder {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "gpu-prototype"))]
     pub(super) fn as_slice(&self) -> LineSlice<'_> {
         LineSlice {
             vertices: &self.vertices,

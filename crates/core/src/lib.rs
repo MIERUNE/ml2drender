@@ -922,6 +922,8 @@ impl Renderer {
             .collect();
         // Drop feature-state belonging to removed or type-changed sources.
         self.feature_state.retain_sources(|id| retained_sources.contains(id));
+        #[cfg(feature = "gpu-prototype")]
+        self.retain_gpu_batches(|id| retained_sources.contains(id));
         if let Some(id) = self.export.as_deref() {
             match self.sources.get_mut(id).filter(|s| s.kind.is_exportable()) {
                 Some(src) => {

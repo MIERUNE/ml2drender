@@ -2,6 +2,8 @@ use super::*;
 use crate::View;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod batches;
+
 #[test]
 fn surface_uploads_batch_sparse_words_and_dense_runs() {
     let mut gpu = Gpu::default();

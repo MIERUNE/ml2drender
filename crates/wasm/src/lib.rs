@@ -1030,6 +1030,16 @@ fn gpu_frame(result: Result<ml2drender::GpuFrame, ml2drender::Error>) -> u32 {
     1
 }
 
+/// Features without tiles from JSON. A snapshot `{source, crs, features}` returns
+/// a revision. Pass it as `base` in the next edit `{source, base, upsert, remove}`.
+#[cfg(feature = "gpu-prototype")]
+#[unsafe(no_mangle)]
+pub extern "C" fn renderer_gpu_batch(r: u32, ptr: *const u8, len: usize) -> u32 {
+    with_inputs([(ptr, len)], |[json]| {
+        with_renderer(r, |renderer| encoded(renderer.gpu_batch_json(json).map(|rev| rev.to_le_bytes().to_vec())))
+    })
+}
+
 /// Prepare a frame for the WebGPU prototype (see `Renderer::gpu_frame`), listed in pieces. On success, take
 /// its hits with `renderer_take_feature_index`.
 #[cfg(feature = "gpu-prototype")]

@@ -1,10 +1,11 @@
 //! Prototype: solid fills for a GPU.
 use super::*;
 use crate::Error;
+use crate::gpu::batch::{BatchMesh, Chunk};
 use crate::render::{
     changes::ChangeLog,
     globe::{Grid, POLE, cut_segment, cut_triangle},
-    gpu::{Channel, HeldTile, Keys, Mesh, Outline, Repeat, Shapes, Shared, TileShapes, tile_shapes},
+    gpu::{Channel, HeldTile, Keys, Mesh, Outline, Repeat, Shapes, Shared, TileShapes, batch_shapes, tile_shapes},
 };
 
 /// Outline color and pattern are independent optional channels.
@@ -311,6 +312,117 @@ impl Shapes for FillBucket {
             }
         }
     }
+}
+
+/// The fills of a batch. Rings keep the coordinates of the CRS until they are triangulated.
+struct BatchFill<'a>(Chunk<'a>);
+
+#[derive(Default)]
+struct BatchScratch {
+    points: Vec<[f64; 2]>,
+    rings: Vec<usize>,
+    earcut: Option<earcut::Earcut<f64>>,
+    holes: Vec<u32>,
+    indices: Vec<u32>,
+}
+
+impl Shapes for BatchFill<'_> {
+    const KIND: &'static str = FillBucket::KIND;
+    const STRIDE: usize = FillBucket::STRIDE;
+    const CLEARS: bool = FillBucket::CLEARS;
+    type Scratch = BatchScratch;
+
+    fn slots(&self) -> usize {
+        self.0.len()
+    }
+
+    fn mesh_size(&self) -> [usize; 2] {
+        let points = self.0.rows().flat_map(|row| &row.paths).map(Vec::len).sum();
+        [points, points * 3]
+    }
+
+    fn feature(&self, slot: usize) -> &BucketFeature {
+        &self.0.row(slot).feature
+    }
+
+    fn log(&self) -> &ChangeLog<usize> {
+        self.0.log()
+    }
+
+    fn add(&self, slot: usize, mut base: u32, mesh: &mut Mesh, scratch: &mut BatchScratch) {
+        assert!((slot as u32) < EDGE >> 1, "too many fills in a batch");
+        let Some(row) = self.0.build(slot) else { return };
+        let BatchScratch { points, rings, earcut, holes, indices } = scratch;
+        let vertex = |p: [f64; 2], edge| {
+            let [x, y] = self.0.vertex(p);
+            [x, y, slot as u32 | if edge { EDGE } else { 0 }]
+        };
+        for paths in row.areas() {
+            points.clear();
+            rings.clear();
+            for ring in paths.iter().filter(|ring| !ring.is_empty()) {
+                let start = points.len();
+                points.extend(ring);
+                // The outline follows the points, so that the last one has to be the first one.
+                if ring.first() != ring.last() {
+                    points.push(ring[0]);
+                }
+                rings.push(points.len() - start);
+            }
+            if points.is_empty() {
+                continue;
+            }
+            let mut start = 0;
+            for &len in &*rings {
+                let ring = &points[start..start + len];
+                mesh.vertices.extend(ring.iter().enumerate().flat_map(|(i, p)| vertex(*p, i + 1 < len)));
+                start += len;
+            }
+            let triangles = FillPolygon::triangulate(points, rings, earcut, holes, indices);
+            mesh.indices.extend(triangles.iter().map(|&i| base + i));
+            base += points.len() as u32;
+        }
+    }
+}
+
+/// Like `prepare`, for each chunk of a batch.
+pub(crate) fn prepare_batch<'h>(
+    layer: &Layer,
+    ctx: &Ctx,
+    mesh: &BatchMesh,
+    place: (&crate::gpu::batch::Placement, [usize; 4]),
+    shared: &Shared,
+    held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
+) -> Result<Vec<TileShapes>, Error> {
+    use ex::style::Paint;
+    let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} of untiled features")));
+    let paint = |key| ctx.paint(layer, key, None, &dummy_tile());
+    if layer.paint_properties().is_set(Paint::FillPattern) {
+        return unsupported("patterns");
+    }
+    if super::paint::rounding(layer).is_some() {
+        return unsupported("rounded corners");
+    }
+    if layer.layout_properties().is_set(ex::style::Layout::FillSortKey) {
+        return unsupported("sort keys");
+    }
+    if ctx.translate(layer, "fill", &dummy_tile()) != [0.; 2] {
+        return unsupported("fill-translate");
+    }
+    let mut shapes = batch_shapes(layer, ctx, mesh.chunks().map(BatchFill), place, shared, held)?;
+    // The rules of `FillLayerPaint`.
+    let opaque = layer.paint(Paint::FillColor).is_constant()
+        && layer.paint(Paint::FillOpacity).is_constant()
+        && matches!(paint(Paint::FillColor), ex::Value::Color(c) if c.premultiplied_rgba()[3] == 1.)
+        && num(&paint(Paint::FillOpacity)) == 1.
+        && !layer.paint_properties().is_set(Paint::FillOutlineColor);
+    let outline = match (paint(Paint::FillAntialias).is_truthy(), opaque) {
+        (false, _) => Outline::None,
+        (true, true) => Outline::Outside,
+        (true, false) => Outline::Everywhere,
+    };
+    shapes.iter_mut().for_each(|shapes| shapes.outline = outline);
+    Ok(shapes)
 }
 
 /// The fills of `layer` and how they differ from what is `held`, or why the prototype cannot
