@@ -178,6 +178,23 @@ const tests = {
     while (maps.some(m => !m.outcome)) await wait(5);
     return compare();
   },
+  async openWebGpuOnly(execution: Execution) {
+    maps?.forEach(m => m.map.dispose());
+    devices = [];
+    const gpu = show('webgpu', execution);
+    maps = [gpu, gpu];
+    while (!gpu.outcome) await wait(5);
+    const at = await settled(gpu);
+    return { renderer: at.renderer, fallback: at.fallback };
+  },
+  async switchToTerrain() {
+    const gpu = maps[1];
+    gpu.outcome = undefined;
+    gpu.map.update({ style: { ...world('mercator'), terrain: { source: 'dem' } } as never, center: [10, 20], zoom: 2, bearing: 0 });
+    while (!gpu.outcome) await wait(5);
+    const at = await settled(gpu, r => r === 'cpu');
+    return { renderer: at.renderer, fallback: at.fallback };
+  },
   move: (x: number, y: number) => update({ style: style(x, y) }),
   camera: (dx: number, zoom: number, bearing = 0) => update({ center: view(dx).center, zoom, bearing }),
   state: () => update({ featureState: [{ source: 'parcels', id: 1, state: { hover: true } }] }),

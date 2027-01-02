@@ -197,6 +197,7 @@ impl FeatureIndex {
         Some((layer, record))
     }
     /// The sizes in output pixels of the view and of all pictures with layers.
+    #[cfg(feature = "cpu")]
     pub(crate) fn show(&mut self, view: [usize; 2], pictures: &[[usize; 2]]) {
         for k in 0..2 {
             self.clip[k + 2] = pictures.iter().map(|size| size[k] as f64).fold(view[k] as f64, f64::max);

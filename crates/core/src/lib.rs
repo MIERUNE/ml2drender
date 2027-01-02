@@ -2354,7 +2354,7 @@ impl Renderer {
         let visible_ctx = self.eval_context(self.transform.zoom);
         let mut visible: Vec<bool> =
             self.style.layers.iter().map(|l| self.draws_layer(l) && !l.is_hidden(&visible_ctx)).collect();
-        #[cfg(feature = "gpu-prototype")]
+        #[cfg(all(feature = "gpu-prototype", feature = "cpu"))]
         if self.gpu.ground_pitch.is_some() {
             for (show, layer) in visible.iter_mut().zip(&self.style.layers) {
                 *show &= *layer.layer_type() != LayerType::FillExtrusion
