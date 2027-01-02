@@ -1251,7 +1251,7 @@ mod tests {
                 );
                 let mut reference = Target::new(w, h);
                 draw_textured_quad(&mut reference, None, &m, &tex, &paint, &params, pts, uv);
-                for (px_i, (a, b)) in direct.px.iter().zip(&reference.px).enumerate() {
+                for (px_i, (a, b)) in direct.px.iter().zip(&reference.px.data).enumerate() {
                     for ch in 0..4 {
                         assert!(
                             a[ch].abs_diff(b[ch]) <= 1,

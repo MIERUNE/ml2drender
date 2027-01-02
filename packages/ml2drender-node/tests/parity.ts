@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession as createWasmSession, MapRenderer as WasmRenderer } from '../../ml2drender/src/index.ts';
-import { createMapSession as createNodeSession, MapRenderer as NodeRenderer } from '../src/index.ts';
+import { CompiledStyle as WasmCompiledStyle, createMapSession as createWasmSession, MapRenderer as WasmRenderer } from '../../ml2drender/src/index.ts';
+import { CompiledStyle as NodeCompiledStyle, createMapSession as createNodeSession, MapRenderer as NodeRenderer } from '../src/index.ts';
 import { rgbaDiff } from '../../../scripts/rgba-diff.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../../ml2drender/wasm/ml2drender_wasm.wasm', import.meta.url)));
@@ -705,6 +705,51 @@ for (const suite of simdSuites) {
       });
     }
   }
+}
+
+// CompiledStyle produces identical pixels, toStyle() output, and error shapes across Wasm and Node.
+{
+  const view = { center: [0, 0] as [number, number], zoom: 1, width: 32, height: 32 };
+  const s: StyleSpecification = {
+    version: 8,
+    sources: {
+      pts: {
+        type: 'geojson',
+        data: {
+          type: 'FeatureCollection',
+          features: [
+            { type: 'Feature', properties: { show: 1 }, geometry: { type: 'Point', coordinates: [0, 0] } },
+            { type: 'Feature', properties: { show: 0 }, geometry: { type: 'Point', coordinates: [0, 0] } },
+          ],
+        },
+      },
+    },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#112233' } },
+      { id: 'dots', type: 'circle', source: 'pts', paint: { 'circle-color': '#ffaa00', 'circle-radius': 8 } },
+    ],
+  };
+  const wc = await WasmCompiledStyle.compile(s, { wasm, sourceFilters: { pts: ['==', ['get', 'show'], 1] } });
+  const nc = await NodeCompiledStyle.compile(s, { sourceFilters: { pts: ['==', ['get', 'show'], 1] } });
+  const [wr, nr] = [
+    await WasmRenderer.init(wc, { cache: { ttlMs: 0 } }),
+    await NodeRenderer.init(nc, { cache: { ttlMs: 0 } }),
+  ];
+  assert.deepEqual((await nr.renderView(view)).data, (await wr.renderView(view)).data, 'CompiledStyle render parity');
+  await assert.rejects(WasmRenderer.init(wc, { sourceFilters: { pts: true } }), {
+    name: 'TypeError', message: 'Pass sourceFilters to CompiledStyle.compile instead of MapRenderer.init',
+  });
+  await assert.rejects(NodeRenderer.init(nc, { sourceFilters: { pts: true } }), {
+    name: 'TypeError', message: 'Pass sourceFilters to CompiledStyle.compile instead of MapRenderer.init',
+  });
+  wc.dispose();
+  nc.dispose();
+  await assert.rejects(WasmRenderer.init(wc), { name: 'Error', message: 'CompiledStyle has been disposed' });
+  await assert.rejects(NodeRenderer.init(nc), { name: 'Error', message: 'CompiledStyle has been disposed' });
+  await assert.rejects(wr.renderView(view), { name: 'Error', message: 'CompiledStyle has been disposed' });
+  await assert.rejects(nr.renderView(view), { name: 'Error', message: 'CompiledStyle has been disposed' });
+  wr.dispose();
+  nr.dispose();
 }
 
 console.log(`ok: @ml2d/render-node and @ml2d/render agree on ${cases.length} exact calls and ${simdSuites.length} SIMD suites`);

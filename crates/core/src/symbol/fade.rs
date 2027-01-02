@@ -282,6 +282,12 @@ impl Fades {
         let placements = Rc::make_mut(placements);
         for (i, ((layer, buckets), rows)) in layers.iter_mut().zip(placements).enumerate() {
             let group = style.layers[*layer].layout_zoom_group_index();
+            // Batch anchors are in the current view's CSS pixels. Keeping a
+            // previous bucket for a fade would leave labels behind on a pan.
+            if buckets.first().is_some_and(|bucket| bucket.screen_points) {
+                self.groups.remove(&group);
+                continue;
+            }
             let history = self.groups.entry(group).or_default();
             // The same visible instances in the same order also match in FIFO
             // order for duplicate keys. Verify the entire group before mutating

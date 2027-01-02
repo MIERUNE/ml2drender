@@ -56,7 +56,10 @@ async function check(seed: number, immutable = true): Promise<[rows: number, kep
     for (let n = int(4); n > 0; n--) {
       const ids = Array.from(set.features(), feature => feature.id);
       const id = ids[int(ids.length)];
-      if (id === undefined || !int(3)) set = set.insert({ ...row(), id: nextId++ }, int(2) ? id : undefined);
+      if (ids.length > 1 && !int(4)) {
+        const other = ids.find(k => k !== id)!;
+        set = set.patch({ upsert: [{ ...row(), id }, { ...row(), id: nextId++ }], remove: [other] });
+      } else if (id === undefined || !int(3)) set = set.insert({ ...row(), id: nextId++ }, int(2) ? id : undefined);
       else set = int(2) ? set.remove(id) : set.update(id, { ...row(), id });
     }
     return set;

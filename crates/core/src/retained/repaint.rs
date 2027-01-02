@@ -228,7 +228,7 @@ impl Renderer {
             rf.query_layers = None;
             self.store_feature_index(None);
         }
-        *pixels = target.px;
+        *pixels = target.px.data;
         let update = FrameUpdate { shift: std::mem::take(&mut rf.shift), rects };
         let rgba = FrameOutput::Retained(Rc::clone(&rf.pixels), Some(update));
         rf.dirty_sources.clear();

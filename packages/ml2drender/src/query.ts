@@ -23,7 +23,7 @@ export type FeatureGeometry =
 export interface FeatureQueryOptions {
   /** Strings select base layers. Use a scope and local ID for an overlay. */
   layers?: readonly (string | { scope: string; id: string })[];
-  /** MapLibre filter evaluated against the captured tile feature. */
+  /** MapLibre filter evaluated against the captured feature. */
   filter?: FilterSpecification;
 }
 
@@ -46,7 +46,7 @@ export interface RenderedFeature {
   sourceLayer?: string;
   /** Missing on anonymous features. Large MVT integers are exact decimal strings. */
   id?: number | string;
-  /** Tile-quantized source geometry, before paint translation or corner rounding. */
+  /** Original east/north coordinates for projected batches. Tiled features use tile-quantized geometry. */
   geometry?: FeatureGeometry;
   properties: Record<string, unknown>;
 }

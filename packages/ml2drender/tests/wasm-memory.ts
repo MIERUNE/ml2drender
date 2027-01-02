@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { brokenInstances, check, gpuFrameOutput, type MemoryExports, numericOutput, wasmLimit, withBytes, withOutput, withText } from '../src/wasm-memory.ts';
+import { brokenInstances, check, piecesOutput, type MemoryExports, numericOutput, wasmLimit, withBytes, withOutput, withText } from '../src/wasm-memory.ts';
 
 test('a module with internal memory cannot silently ignore an explicit limit', () => {
   // (module (memory (export "memory") 1))
@@ -101,7 +101,7 @@ test('GPU frame pieces are copied in list order and survive Wasm memory reuse', 
   [bytes.length - 2, 2, 0, 0, 39, 3].forEach((word, i) => list.setUint32(i * 4, word, true));
   bytes.set([1, 2], bytes.length - 2);
   bytes.set([3, 4, 5], 39);
-  const frame = gpuFrameOutput(w);
+  const frame = piecesOutput(w);
   assert.equal(clears(), 1);
   bytes.fill(0);
   w.memory.grow(1);
@@ -114,7 +114,7 @@ test('an out-of-bounds GPU frame piece still releases the output', () => {
   w.out_len = () => list.byteLength;
   list.setUint32(0, w.memory.buffer.byteLength, true);
   list.setUint32(4, 1, true);
-  assert.throws(() => gpuFrameOutput(w), RangeError);
+  assert.throws(() => piecesOutput(w), RangeError);
   assert.equal(clears(), 1);
   assert.ok(!brokenInstances.has(w));
 });

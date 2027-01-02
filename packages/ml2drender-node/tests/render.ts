@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
+import { CompiledStyle, createMapSession, createMercatorMotion, fitMercatorBounds, type InitOptions, MapRenderer, transformMercatorView } from '../src/index.ts';
 import { checkCamera } from '../../ml2drender/tests/camera.ts';
 import { checkDownloads } from '../../ml2drender/tests/download-fuzz.ts';
 import { checkResourceErrors } from '../../ml2drender/tests/resource-errors.ts';
@@ -593,5 +593,46 @@ try {
   } finally {
     session.dispose();
   }
+}
+
+// 5. CompiledStyle compiles once on libuv's thread pool and shares across renderers and cache expirations.
+{
+  const compiled = await CompiledStyle.compile(style);
+  try {
+    const [r1, r2, r3] = await Promise.all([
+      MapRenderer.init(compiled, { loadResource: async () => points }),
+      MapRenderer.init(compiled, { cache: { ttlMs: 0 }, loadResource: async () => points }),
+      MapRenderer.init(compiled, { cache: { ttlMs: 0 }, loadResource: async () => points }),
+    ]);
+    const [img1, img2, img3] = await Promise.all([r1.renderView(view), r2.renderView(view), r3.renderView(view)]);
+    assert.deepEqual(img1.data, rgba);
+    assert.deepEqual(img2.data, rgba);
+    assert.deepEqual(img3.data, rgba);
+    // toStyle() uses the snapshot captured at compile time.
+    const proj = r1.projected({ name: 'test-crs', projjson: { $schema: 'https://proj.org/schemas/v0.7/projjson.schema.json', type: 'GeographicCRS', name: 'WGS 84', datum: { type: 'GeodeticReferenceFrame', name: 'WGS 84', ellipsoid: { name: 'WGS 84', semi_major_axis: 6378137, inverse_flattening: 298.257223563 } }, coordinate_system: { subtype: 'ellipsoidal', axis: [{ name: 'Lon', abbreviation: 'lon', direction: 'east', unit: 'degree' }, { name: 'Lat', abbreviation: 'lat', direction: 'north', unit: 'degree' }] } } });
+    assert.equal((proj.toStyle({ tiles: id => `https://example.test/${id}/{z}/{x}/{y}` }).projection as { type: string }).type, 'test-crs');
+
+    // Source filters baked into CompiledStyle apply to every renderer created from it.
+    const filtered = await CompiledStyle.compile(style, { sourceFilters: { points: false } });
+    const fr = await MapRenderer.init(filtered, { loadResource: async () => points });
+    const blank = await fr.renderView(view);
+    assert.deepEqual([...blank.data.subarray((16 * 64 + 32) * 4, (16 * 64 + 32) * 4 + 4)], [255, 255, 255, 255]);
+    await assert.rejects(MapRenderer.init(filtered, { sourceFilters: { points: true } }), TypeError);
+    fr.dispose();
+    filtered.dispose();
+
+    // Disposing CompiledStyle rejects new renderers/cores, while an already-warm positive-TTL renderer keeps working.
+    compiled.dispose();
+    compiled[Symbol.dispose]();
+    await assert.rejects(MapRenderer.init(compiled), /disposed/);
+    await assert.rejects(r2.renderView(view), /disposed/);
+    assert.deepEqual((await r1.renderView(view)).data, rgba);
+    r1.dispose();
+    r2.dispose();
+    r3.dispose();
+  } finally {
+    compiled.dispose();
+  }
+  await assert.rejects(CompiledStyle.compile(JSON.stringify(style) as unknown as StyleSpecification), /layers array/);
 }
 console.log('ok: native addon renders');

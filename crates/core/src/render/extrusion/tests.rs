@@ -2660,6 +2660,96 @@ fn a_tall_building_shows_from_a_tile_whose_ground_does_not() {
     assert!(red(80.) > 300, "{}", red(80.));
 }
 
+thread_local! {
+    /// Replaces the number of rows that are drawn at a time.
+    pub(super) static BAND_ROWS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+proptest::proptest! {
+    #![proptest_config(crate::proptests::cases(48))]
+
+    #[test]
+    fn bands_of_rows_match_the_whole_picture(
+        rows in proptest::prelude::prop_oneof![1usize..8, 8usize..123],
+        x in -0.004f64..0.004,
+        y in -0.004f64..0.004,
+        zoom in 14.5f64..17.5,
+        bearing in proptest::sample::select(vec![0., 31., 200.]),
+        pitch in proptest::sample::select(vec![0., 0., 40., 60., 75.]),
+        opacity in proptest::sample::select(vec![json!(1), json!(0.6), json!(["case", [">", ["get", "h"], 50], 0.5, 1])]),
+        shadow in proptest::sample::select(vec![0., 0.5]),
+        flat in proptest::bool::ANY,
+        // Two layers of buildings hide each other.
+        two in proptest::bool::ANY,
+        // An opaque fill above the buildings covers part of them.
+        covered in proptest::bool::ANY,
+        margin in proptest::sample::select(vec![0u32, 16]),
+        queries in proptest::bool::ANY,
+        patterned in proptest::bool::ANY,
+    ) {
+        let mut style = town(0.);
+        // Steep views show fog behind the buildings.
+        style["sky"] = json!({"fog-color": "#0f0", "fog-ground-blend": 0});
+        style["light"]["shadow-intensity"] = json!(shadow);
+        style["layers"][1]["paint"]["fill-extrusion-opacity"] = opacity;
+        if flat {
+            style["layers"][1]["layout"] = json!({});
+        }
+        if patterned {
+            style["layers"][1]["paint"]["fill-extrusion-pattern"] = json!("brick");
+            // See `a_tower_keeps_the_pattern_of_a_low_building_in_every_band`.
+            let features = style["sources"]["b"]["data"]["features"].as_array_mut().unwrap();
+            for north in [-0.003, -0.001, 0.001, 0.003] {
+                let part = |depth: f64, h: f64| {
+                    rect_feature(-0.00003, north - depth, 0.00003, north, json!({"h": h, "c": "#fff"}))
+                };
+                features.extend([part(0.00007, 5.), part(0.0002, 200.)]);
+            }
+        }
+        let layers = style["layers"].as_array_mut().unwrap();
+        if two {
+            let mut other = layers[1].clone();
+            other["id"] = json!("c");
+            other["paint"]["fill-extrusion-color"] = json!("#08f");
+            other["paint"]["fill-extrusion-translate"] = json!([20, 9]);
+            layers.push(other);
+        }
+        if covered {
+            layers.push(json!({"id": "f", "type": "fill", "source": "b", "filter": ["==", ["get", "shape"], "dome"],
+                "paint": {"fill-color": "#222"}}));
+        }
+        let view = View { zoom, margin, width: 171, height: 123, ..camera_view([x, y], bearing) };
+        let draw = |rows: usize| {
+            BAND_ROWS.set(Some(rows));
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            assert!(r.set_pitch(pitch));
+            // 5 pixels do not repeat evenly within a tile, and one of them is clear.
+            let brick = [[200, 30, 30, 255], [90, 0, 60, 255], [0; 4], [240, 200, 0, 255], [20, 20, 90, 128]];
+            r.add_image_rgba("brick", brick.as_flattened(), [5, 1], "{}").unwrap();
+            if queries {
+                r.enable_feature_queries();
+            }
+            assert!(r.needs().is_empty());
+            let pixels = r.render().unwrap();
+            BAND_ROWS.set(None);
+            let hits: Vec<String> = if queries {
+                let mut index = r.take_feature_index().unwrap();
+                r.settle_hits();
+                index.complete();
+                let at = |i: usize| [(i % 12 * 15) as f64 + 0.5, (i / 12 * 13) as f64 + 0.5];
+                (0..108).map(at).map(|[u, v]| index.query_json(&json!({"bounds": [u, v, u, v]}).to_string()).unwrap())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (pixels, hits)
+        };
+        let (banded, whole) = (draw(rows), draw(usize::MAX));
+        proptest::prop_assert!(banded.0 == whole.0, "pixels");
+        proptest::prop_assert_eq!(banded.1, whole.1);
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(crate::proptests::cases(96))]
 
@@ -2717,5 +2807,105 @@ proptest::proptest! {
             r.render().unwrap()
         };
         proptest::prop_assert!(draw(false) == draw(true));
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(crate::proptests::cases(96))]
+
+    /// Shadows and occlusion do not show where the bands of a picture meet.
+    #[test]
+    fn shadows_in_bands_match_the_whole_picture(
+        rows in proptest::prelude::prop_oneof![1usize..8, 8usize..123],
+        x in -0.006f64..0.006,
+        y in -0.006f64..0.006,
+        zoom in 14.2f64..18.5,
+        bearing in proptest::sample::select(vec![0., 0., 31., 200.]),
+        pitch in proptest::sample::select(vec![0., 0., 40., 60., 75.]),
+        tiled in proptest::bool::ANY,
+        keep in proptest::bool::ANY,
+        opacity in proptest::sample::select(vec![json!(1), json!(0.6), json!(["case", [">", ["get", "h"], 50], 0.5, 1])]),
+        shadow in proptest::sample::select(vec![0., 0.5, 1.]),
+        sun in (0f64..360., 5f64..85.),
+        occlusion in proptest::sample::select(vec![0., 0.4]),
+        // Shadows below raised structures depend on those farther up the light.
+        base in proptest::sample::select(vec![json!(0), json!(0), json!(12), json!(["case", [">", ["get", "h"], 50], 20, 0])]),
+        flat in proptest::bool::ANY,
+        two in proptest::bool::ANY,
+        margin in proptest::sample::select(vec![0u32, 16]),
+    ) {
+        let mut style = town(40.);
+        // Steep views show fog behind the buildings.
+        style["sky"] = json!({"fog-color": "#0f0", "fog-ground-blend": 0});
+        style["light"]["shadow-intensity"] = json!(shadow);
+        style["light"]["position"] = json!([1.15, sun.0, sun.1]);
+        if flat {
+            style["layers"][1]["layout"] = json!({});
+        }
+        let paint = &mut style["layers"][1]["paint"];
+        paint["fill-extrusion-ambient-occlusion-ground-intensity"] = json!(occlusion);
+        paint["fill-extrusion-opacity"] = opacity;
+        paint["fill-extrusion-base"] = base;
+        if two {
+            let layers = style["layers"].as_array_mut().unwrap();
+            let mut other = layers[1].clone();
+            other["id"] = json!("c");
+            other["paint"]["fill-extrusion-color"] = json!("#08f");
+            other["paint"]["fill-extrusion-translate"] = json!([20, -35]);
+            layers.push(other);
+        }
+        let view = if tiled {
+            let n = 2f64.powi(zoom as i32);
+            let at = |v: f64| ((0.5 + v / 360.) * n) as u32;
+            View::tile(zoom as u8, at(x), at(y), 256)
+        } else {
+            View { zoom, margin, width: 171, height: 123, ..camera_view([x, y], bearing) }
+        };
+        let fresh = || {
+            let mut r = Renderer::new(&style.to_string(), view).unwrap();
+            r.set_keep_buckets(keep);
+            assert!(tiled || r.set_pitch(pitch));
+            assert!(r.needs().is_empty());
+            r
+        };
+        let all = fresh().render().unwrap();
+        let mut bands = Vec::new();
+        let drawn = fresh().render_bands(0, rows, &mut |px| {
+            bands.extend_from_slice(px.as_flattened());
+            true
+        });
+        proptest::prop_assert_eq!(drawn.unwrap(), !tiled);
+        if tiled {
+            return Ok(());
+        }
+        let off: Vec<_> = bands.iter().zip(&all).enumerate().filter(|(_, (a, b))| a != b).collect();
+        let most = off.iter().map(|(_, (a, b))| a.abs_diff(**b)).max().unwrap_or(0);
+        proptest::prop_assert!(off.is_empty(), "in bands {} of {} by {}", off.len(), all.len(), most);
+    }
+}
+
+#[test]
+fn a_tower_keeps_the_pattern_of_a_low_building_in_every_band() {
+    // They share a wall across the edge of a tile, whose pattern follows the outline of the low one, which comes
+    // first. With south up, the first bands only show the tower.
+    let part = |south: f64, h: f64| rect_feature(-0.00005, south, 0.00005, -0.0002, json!({"h": h}));
+    let features = vec![part(-0.00027, 5.), part(-0.0004, 150.)];
+    let style = blocks(features, json!({"fill-extrusion-pattern": "brick"}));
+    for pitch in [0., 40.] {
+        let draw = |rows: usize| {
+            BAND_ROWS.set(Some(rows));
+            let mut r = Renderer::new(&style.to_string(), camera_view([0., 0.], 180.)).unwrap();
+            assert!(r.set_pitch(pitch));
+            let brick = [[200, 30, 30, 255], [90, 0, 60, 255], [0; 4], [240, 200, 0, 255], [20, 20, 90, 255]];
+            r.add_image_rgba("brick", brick.as_flattened(), [5, 1], "{}").unwrap();
+            let pixels = r.render().unwrap();
+            BAND_ROWS.set(None);
+            pixels
+        };
+        let whole = draw(usize::MAX);
+        for rows in [1, 7, 40] {
+            let banded = draw(rows);
+            assert!(banded == whole, "{pitch} {rows} {}", banded.iter().zip(&whole).filter(|(a, b)| a != b).count());
+        }
     }
 }

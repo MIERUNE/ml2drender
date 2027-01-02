@@ -24,8 +24,8 @@ const EMPTY_STYLE: StyleSpecification = { version: 8, sources: {}, layers: [] };
  * Public-API-only CRS coordinate converter.
  *
  * Screen <-> CRS conversion now runs directly on `PresentedMap.crsToScreen` / `screenToCrs`
- * without Wasm calls. Camera centers, labels and editor handles still use longitude
- * and latitude. Parcel polygons go directly to projectedBatches in EPSG:6677 metres.
+ * without Wasm calls. Camera centers and editor handles still use longitude
+ * and latitude. Parcel polygons and labels go directly to projectedBatches in EPSG:6677 metres.
  */
 export class CrsTransform {
   readonly #renderer: MapRenderer;

@@ -871,7 +871,7 @@ mod tests {
                 for t in [&mut actual, &mut expected] {
                     t.cull = true;
                     t.layer = 1;
-                    t.occ = vec![0; w * h];
+                    t.occ = vec![0; w * h].into();
                     t.occ[3 * w + 5] = 2;
                     t.occ[5 * w + 12] = 2;
                     t.occ[7 * w + 9] = 2;

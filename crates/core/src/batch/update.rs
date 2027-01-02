@@ -53,7 +53,7 @@ impl Renderer {
         let revision = batch.revision;
         batches.importing = None;
         src.storage = SourceStorage::Batch(Box::new(batch));
-        self.invalidate_frame();
+        self.batch_changed(source);
         Ok(revision)
     }
 
@@ -87,7 +87,7 @@ impl Renderer {
         batches.importing = None;
         batch.edit(BatchUpdate { upsert: rows, remove: removed });
         batch.revision = revision;
-        self.invalidate_frame();
+        self.batch_changed(source);
         Ok(revision)
     }
 
@@ -134,11 +134,18 @@ impl Renderer {
         }
     }
 
+    fn batch_changed(&mut self, source: &str) {
+        if self.style.symbols.iter().any(|&(i, _)| self.style.layers[i].source() == Some(source)) {
+            self.glyphs.invalidate_plan();
+        }
+        self.invalidate_frame();
+    }
+
     /// Restore the underlying GeoJSON source with fresh tile caches.
     pub fn remove_batch(&mut self, source: &str) {
         if let Some(src) = self.sources.get_mut(source) {
             src.remove_batch();
-            self.invalidate_frame();
+            self.batch_changed(source);
         }
         self.retain_batch_resources(|id| id != source);
     }
