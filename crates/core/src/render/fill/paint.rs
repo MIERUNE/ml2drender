@@ -3,8 +3,8 @@
 use crate::expression::style::{Layout, Paint};
 use crate::render::paint_extent::{LayerPaintSpec, PaintExtentKind};
 use crate::render::{
-    BucketFeature, Ctx, Layer, MIN_OPACITY, PaintScan, Pass, Rgba, TileFeatures, Value, color, dummy_tile, num,
-    pattern, raster,
+    BucketFeature, Ctx, Layer, MIN_OPACITY, PaintScan, Pass, RenderTile, Rgba, Value, color, dummy_tile, num, pattern,
+    raster,
 };
 
 pub(in crate::render) const PAINT_SPEC: LayerPaintSpec = LayerPaintSpec {
@@ -104,7 +104,7 @@ pub(super) struct FillLayerPaint<'a> {
 }
 
 impl<'a> FillLayerPaint<'a> {
-    pub(super) fn new(layer: &'a Layer, ctx: &'a Ctx, tiles: &[TileFeatures], pass: Pass) -> Option<Self> {
+    pub(super) fn new(layer: &'a Layer, ctx: &'a Ctx, first: Option<RenderTile>, pass: Pass) -> Option<Self> {
         let transitioning = ctx.has_paint_transition(layer.index);
         let has_outline_color = !ctx.is_paint_transition_unset(layer.index, Paint::FillOutlineColor)
             && (layer.paint_properties().is_set(Paint::FillOutlineColor)
@@ -114,15 +114,15 @@ impl<'a> FillLayerPaint<'a> {
             && layer.paint(Paint::FillColor).is_constant()
             && layer.paint(Paint::FillOpacity).is_constant()
             && matches!(
-                ctx.paint(layer, Paint::FillColor, None, &tiles.first().map_or(dummy_tile(), |t| t.tile)),
+                ctx.paint(layer, Paint::FillColor, None, &first.unwrap_or_else(dummy_tile)),
                 Value::Color(c) if c.premultiplied_rgba()[3] == 1.0
             )
-            && tiles.first().is_some_and(|t| num(&ctx.paint(layer, Paint::FillOpacity, None, &t.tile)) == 1.0);
+            && first.is_some_and(|t| num(&ctx.paint(layer, Paint::FillOpacity, None, &t)) == 1.0);
         if pass == Pass::Opaque && !constant_opaque {
             return None;
         }
-        let antialias = pass != Pass::Opaque
-            && tiles.first().is_some_and(|t| ctx.paint(layer, Paint::FillAntialias, None, &t.tile).is_truthy());
+        let antialias =
+            pass != Pass::Opaque && first.is_some_and(|t| ctx.paint(layer, Paint::FillAntialias, None, &t).is_truthy());
         let outline_hidden = constant_opaque && antialias && !has_outline_color;
         let pattern_prop = layer.paint(Paint::FillPattern);
         let const_pattern = if has_pattern && pattern_prop.is_feature_constant() {
@@ -167,7 +167,7 @@ impl<'a> FillLayerPaint<'a> {
         &self,
         layer: &Layer,
         ctx: &'a Ctx,
-        tf: &TileFeatures,
+        tile: &RenderTile,
         f: &BucketFeature,
         fill_scan: &mut Option<PaintScan<'_>>,
         pass: Pass,
@@ -182,32 +182,32 @@ impl<'a> FillLayerPaint<'a> {
             let outline_color = self.has_outline_color.then(|| color(&row[2], opacity));
             #[cfg(test)]
             {
-                let expected_opacity = num(&ctx.paint(layer, Paint::FillOpacity, Some(f), &tf.tile));
+                let expected_opacity = num(&ctx.paint(layer, Paint::FillOpacity, Some(f), tile));
                 assert_eq!(opacity, expected_opacity, "{}", layer.id());
-                assert_eq!(fill_color, color(&ctx.paint(layer, Paint::FillColor, Some(f), &tf.tile), expected_opacity));
+                assert_eq!(fill_color, color(&ctx.paint(layer, Paint::FillColor, Some(f), tile), expected_opacity));
                 if self.has_outline_color {
                     assert_eq!(
                         outline_color,
-                        Some(color(&ctx.paint(layer, Paint::FillOutlineColor, Some(f), &tf.tile), expected_opacity))
+                        Some(color(&ctx.paint(layer, Paint::FillOutlineColor, Some(f), tile), expected_opacity))
                     );
                 }
             }
             (opacity, fill_color, tint_color, outline_color)
         } else {
-            let opacity = num(&ctx.paint(layer, Paint::FillOpacity, Some(f), &tf.tile));
-            let color_value = ctx.paint(layer, Paint::FillColor, Some(f), &tf.tile);
+            let opacity = num(&ctx.paint(layer, Paint::FillOpacity, Some(f), tile));
+            let color_value = ctx.paint(layer, Paint::FillColor, Some(f), tile);
             let fill_color = color(&color_value, opacity);
             let tint_color = self.has_pattern.then(|| color(&color_value, 1.0));
             let outline_color = self
                 .has_outline_color
-                .then(|| color(&ctx.paint(layer, Paint::FillOutlineColor, Some(f), &tf.tile), opacity));
+                .then(|| color(&ctx.paint(layer, Paint::FillOutlineColor, Some(f), tile), opacity));
             (opacity, fill_color, tint_color, outline_color)
         };
         let paint = if self.has_pattern {
             let img = match self.const_pattern {
                 Some(img) => Some(img),
                 None => {
-                    let v = ctx.eval_paint(layer, self.pattern_prop, Some(f), &tf.tile, tf.tile.overscaled_z as f64);
+                    let v = ctx.eval_paint(layer, self.pattern_prop, Some(f), tile, tile.overscaled_z as f64);
                     pattern::image_name(&v).and_then(|n| ctx.images.get(n)).map(|img| &**img)
                 }
             }?;

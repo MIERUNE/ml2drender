@@ -7,12 +7,14 @@ use super::{
     line_segment, mvt, num, outside_clip, outside_clip_padded, pattern, raster, signed_area, subset_in_tile,
 };
 
+mod batch;
 mod build;
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod building_paint;
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod buildings;
 mod cap;
+pub(crate) use batch::draw_batch;
 mod cpu;
 #[cfg(all(test, any(feature = "cpu-extrusion", feature = "gpu-prototype")))]
 pub(super) use buildings::ROOF_HEIGHTS;

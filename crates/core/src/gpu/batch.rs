@@ -77,28 +77,13 @@ struct MeshKey {
     state: Option<GlobalState>,
 }
 
-const LINE_LAYOUT: [ex::style::Layout; 4] = {
-    use ex::style::Layout::*;
-    [LineJoin, LineCap, LineMiterLimit, LineRoundLimit]
-};
-
-fn layout_of(layer: &ex::style::Layer) -> &'static [ex::style::Layout] {
-    if *layer.layer_type() == LayerType::Line { &LINE_LAYOUT } else { &[] }
-}
-
 impl MeshKey {
-    fn new(layer: &Layer, ctx: &Ctx) -> Result<Self, Error> {
-        let layout = layout_of(layer).iter().map(|&k| layer.layout(k).dependencies());
-        let reads = layout.chain(layer.filter().map(|f| f.dependencies())).fold(D::default(), |a, b| a | b);
-        let known = D::FEATURE_PROPERTIES | D::FEATURE_ID | D::GEOMETRY_TYPE | D::ZOOM | D::GLOBAL_STATE;
-        if !known.contains(reads) {
-            return Err(Error::Unsupported("GPU prototype: this filter or layout of untiled features".into()));
-        }
-        Ok(Self {
+    fn new(layer: &Layer, ctx: &Ctx, reads: D) -> Self {
+        Self {
             layer: (**layer).clone(),
             zoom: reads.contains(D::ZOOM).then_some(ctx.transform.zoom.floor() as i32),
             state: ctx.global_state.filter(|_| reads.contains(D::GLOBAL_STATE)).cloned(),
-        })
+        }
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -117,7 +102,7 @@ impl MeshKey {
         };
         filter
             && a.layer_type() == b.layer_type()
-            && layout_of(a).iter().all(value)
+            && crate::batch::style::layout_of(a).iter().all(value)
             && self.zoom == other.zoom
             && GlobalState::changed_keys(self.state.as_ref(), other.state.as_ref()).next().is_none()
     }
@@ -186,8 +171,8 @@ impl BatchMesh {
         (0..self.logs.len()).map(|index| Chunk { mesh: self, index })
     }
 
-    fn update(old: Option<Self>, batch: &Batch, layer: &Layer, ctx: &Ctx) -> Result<Self, Error> {
-        let key = MeshKey::new(layer, ctx)?;
+    fn update(old: Option<Self>, batch: &Batch, layer: &Layer, ctx: &Ctx, reads: D) -> Self {
+        let key = MeshKey::new(layer, ctx, reads);
         let env = ctx.eval_environment(ctx.transform.zoom.floor());
         let shows = |slot: usize| {
             let row = batch.rows.get(slot);
@@ -198,22 +183,22 @@ impl BatchMesh {
         let len = batch.rows.len();
         let built = old.as_ref().map_or(0, |old| old.built.get());
         let Some(mut mesh) = old.filter(|old| old.key.same(&key)) else {
-            return Ok(Self {
+            return Self {
                 key,
                 seen: batch.logs.iter().map(ChangeLog::now).collect(),
                 rows: batch.rows.clone(),
                 encoding: Encoding::recenter(&batch.rows),
-                shown: Parts::new((0..len).map(shows).collect()),
+                shown: Parts::new((0..len).map(shows)),
                 logs: batch.logs.iter().map(|_| ChangeLog::default()).collect(),
                 built: Cell::new(built),
                 reach: vec![Reach::Same(0.); batch.logs.len()],
-            });
+            };
         };
         mesh.key = key;
         mesh.seen.truncate(batch.logs.len());
         let new = |i: usize, log: &ChangeLog<usize>| mesh.seen.get(i) != Some(&log.now());
         if mesh.rows.len() == len && !batch.logs.iter().enumerate().any(|(i, log)| new(i, log)) {
-            return Ok(mesh);
+            return mesh;
         }
         let shown = &mut mesh.shown;
         if len < shown.len() {
@@ -252,7 +237,7 @@ impl BatchMesh {
             mesh.encoding = Encoding::recenter(&batch.rows);
             mesh.logs.iter_mut().for_each(|log| *log = ChangeLog::default());
         }
-        Ok(mesh)
+        mesh
     }
 
     /// Follow the strokes that a frame is about to send. Doing so again changes nothing, in case it fails.
@@ -290,8 +275,7 @@ pub(super) struct BatchMeshes {
 impl crate::Renderer {
     // Committed data follows the source. Only staging and GPU caches
     // outlive that storage and need explicit retirement on source changes.
-    pub(crate) fn retain_batch_resources(&mut self, keep: impl Fn(&str) -> bool) {
-        self.batch_state.retain(&keep);
+    pub(crate) fn retain_batch_meshes(&mut self, keep: impl Fn(&str) -> bool) {
         self.gpu.batches.meshes.retain(|_, mesh| mesh.key.layer.source().is_some_and(&keep));
     }
 }
@@ -310,23 +294,17 @@ impl BatchMeshes {
         held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
         query: bool,
     ) -> Result<(Vec<TileShapes>, Option<BatchHits>), Error> {
-        let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: untiled features {what}")));
         let warp = batch.warp(view)?;
         let ty = layer.layer_type();
-        if !matches!(ty, LayerType::Fill | LayerType::Line) {
-            return unsupported("of this layer type");
-        }
-        let mesh = BatchMesh::update(self.meshes.remove(&layer.index), batch, layer, ctx)?;
+        let reads = crate::batch::style::validate_layer(layer, ctx, query)?;
+        let mesh = BatchMesh::update(self.meshes.remove(&layer.index), batch, layer, ctx, reads);
         let mesh = self.meshes.entry(layer.index).insert_entry(mesh).into_mut();
         let place = mesh.encoding.placement(warp)?;
         let at = (&place, clip);
         let shapes = if *ty == LayerType::Fill {
             crate::render::fill::gpu::prepare_batch(layer, ctx, mesh, at, shared, held)?
         } else {
-            let (shapes, offset) = crate::render::line::gpu::prepare_batch(layer, ctx, mesh, at, shared, held)?;
-            if query && offset {
-                return unsupported("with both line-offset and queries");
-            }
+            let shapes = crate::render::line::gpu::prepare_batch(layer, ctx, mesh, at, shared, held)?;
             for (chunk, shapes) in shapes.iter().enumerate() {
                 mesh.follow(chunk, &shapes.channels[1].1, ctx.transform.pixel_ratio);
             }

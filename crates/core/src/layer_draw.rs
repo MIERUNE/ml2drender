@@ -44,16 +44,9 @@ pub(super) enum LayerInput<'a, 'p> {
     Background,
     Raster,
     Dem,
-    Symbols {
-        placed: &'p symbol::fade::Placed,
-        group: usize,
-    },
-    #[cfg(feature = "gpu-prototype")]
+    Symbols { placed: &'p symbol::fade::Placed, group: usize },
     Batch(&'a crate::batch::Batch),
-    Features {
-        name: &'a str,
-        src: &'a Source,
-    },
+    Features { name: &'a str, src: &'a Source },
     Unsupported,
 }
 
@@ -74,7 +67,6 @@ impl Renderer {
             }
             LayerType::Fill | LayerType::FillExtrusion | LayerType::Line | LayerType::Circle | LayerType::Heatmap => {
                 let (name, src) = self.sources.get_key_value(layer.source()?)?;
-                #[cfg(feature = "gpu-prototype")]
                 if let Some(batch) = src.batch() {
                     return Some(LayerInput::Batch(batch));
                 }
@@ -168,9 +160,23 @@ impl Renderer {
                     self.draw_raster(main, &params, lctx, src, i, raster_animation);
                 }
             }
-            // Only WebGPU consumes the projected batch in this prototype.
-            #[cfg(feature = "gpu-prototype")]
-            LayerInput::Batch(_) => {}
+            LayerInput::Batch(batch) => {
+                let opacity = self.layer_opacity(layer).unwrap_or(1.0) as f32;
+                if opacity == 0. {
+                    return;
+                }
+                let blend = self.layer_blend(layer);
+                let mut off = (opacity < 1. || blend != LayerBlend::Normal).then(|| main.offscreen());
+                let index = full.as_mut().and_then(|draw| draw.index.as_deref_mut());
+                batch.draw(off.as_mut().unwrap_or(main), layer, lctx, index);
+                if let Some(off) = off {
+                    main.composite(&off, opacity, blend);
+                }
+                #[cfg(feature = "scene-capture")]
+                if let Some(scene) = full.and_then(|f| f.scene.as_deref_mut()) {
+                    scene.require_raster(i);
+                }
+            }
             LayerInput::Features { name, src } => {
                 // `*-layer-opacity` and `*-layer-blend`: the layer is drawn offscreen, then composited.
                 let layer_opacity = self.layer_opacity(layer).unwrap_or(1.0);

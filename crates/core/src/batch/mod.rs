@@ -1,10 +1,14 @@
 //! Projected features in stable draw order, independent of backend buffers.
+mod cpu;
 mod grid;
+pub(crate) mod style;
 mod update;
+#[cfg(feature = "gpu-prototype")]
+use crate::render::changes::ChangeLog;
 use crate::{
     ActiveProjection, Error, HashMap, ProjectionState, expression as ex,
     mvt::{FeatureId, GeomType},
-    render::{BucketFeature, changes::ChangeLog},
+    render::BucketFeature,
     reproject::Warp,
 };
 use serde_json::Value as J;
@@ -43,6 +47,11 @@ impl Row {
 
     pub(crate) fn bounds(&self) -> [f64; 4] {
         self.bounds
+    }
+
+    pub(crate) fn overlaps(&self, [west, south, east, north]: [f64; 4], pad: f64) -> bool {
+        let b = self.bounds;
+        b[0] <= east + pad && b[2] >= west - pad && b[1] <= north + pad && b[3] >= south - pad
     }
 
     pub(crate) fn multi(&self) -> bool {
@@ -138,7 +147,7 @@ pub(crate) struct Parts<T>(Vec<Arc<Vec<T>>>);
 const PART: usize = 256;
 
 impl<T: Clone> Parts<T> {
-    pub(crate) fn new(items: Vec<T>) -> Self {
+    pub(crate) fn new(items: impl IntoIterator<Item = T>) -> Self {
         let mut parts = Self(Vec::new());
         parts.extend(items);
         parts
@@ -165,6 +174,7 @@ impl<T: Clone> Parts<T> {
         self.0.iter().flat_map(|part| part.iter())
     }
 
+    #[cfg(feature = "gpu-prototype")]
     pub(crate) fn truncate(&mut self, len: usize) {
         self.0.truncate(len.div_ceil(PART));
         if !len.is_multiple_of(PART) {
@@ -204,6 +214,7 @@ pub(crate) struct Batch {
     /// The first slot that was never used.
     next: usize,
     /// Each chunk reports the slots changed since the consumer last visited it.
+    #[cfg(feature = "gpu-prototype")]
     pub(crate) logs: Vec<ChangeLog<usize>>,
     // Frames share this cell until an edit separates their snapshots.
     pub(crate) grid: Arc<OnceLock<Grid>>,
@@ -217,6 +228,7 @@ impl Batch {
             rows: Rows::new(Vec::new()),
             slots: HashMap::default(),
             next: 0,
+            #[cfg(feature = "gpu-prototype")]
             logs: Vec::new(),
             grid: Arc::default(),
         };
@@ -230,7 +242,10 @@ impl Batch {
         self.slots = rows.iter().enumerate().filter_map(|(i, r)| Some((key(r)?, i))).collect();
         self.rows = Rows::new(rows);
         self.rows.extend(std::iter::repeat_n(Row::blank(), 64));
-        self.logs = std::iter::repeat_with(ChangeLog::default).take(self.rows.len().div_ceil(CHUNK)).collect();
+        #[cfg(feature = "gpu-prototype")]
+        {
+            self.logs = std::iter::repeat_with(ChangeLog::default).take(self.rows.len().div_ceil(CHUNK)).collect();
+        }
         self.grid = Arc::default();
     }
 
@@ -239,7 +254,10 @@ impl Batch {
         let len = self.rows.len();
         let more = (len % CHUNK).max(64).min(CHUNK - len % CHUNK);
         self.rows.extend(std::iter::repeat_n(Row::blank(), more));
-        self.logs.resize_with(self.rows.len().div_ceil(CHUNK), ChangeLog::default);
+        #[cfg(feature = "gpu-prototype")]
+        {
+            self.logs.resize_with(self.rows.len().div_ceil(CHUNK), ChangeLog::default);
+        }
     }
 
     fn set(&mut self, slot: usize, row: Arc<Row>) {
@@ -253,10 +271,12 @@ impl Batch {
 
     fn edit(&mut self, update: BatchUpdate) {
         let BatchUpdate { upsert, remove } = update;
+        #[cfg(feature = "gpu-prototype")]
         let mut changed = Vec::new();
         for id in &remove {
             if let Some(slot) = self.slots.remove(id) {
                 self.set(slot, Row::blank());
+                #[cfg(feature = "gpu-prototype")]
                 changed.push(slot);
             }
         }
@@ -273,12 +293,16 @@ impl Batch {
                 self.next - 1
             };
             self.set(slot, row);
+            #[cfg(feature = "gpu-prototype")]
             changed.push(slot);
         }
-        changed.sort_unstable();
-        changed.dedup();
-        for slots in changed.chunk_by(|a, b| a / CHUNK == b / CHUNK) {
-            self.logs[slots[0] / CHUNK].record(&slots.iter().map(|slot| slot % CHUNK).collect::<Vec<_>>());
+        #[cfg(feature = "gpu-prototype")]
+        {
+            changed.sort_unstable();
+            changed.dedup();
+            for slots in changed.chunk_by(|a, b| a / CHUNK == b / CHUNK) {
+                self.logs[slots[0] / CHUNK].record(&slots.iter().map(|slot| slot % CHUNK).collect::<Vec<_>>());
+            }
         }
         if self.next > CHUNK && self.slots.len() < self.next / 4 && self.slots.len() + 64 < self.next {
             // Mostly removed features.
@@ -344,6 +368,23 @@ impl Placement {
         [(x * c - y * s) * sx + ox, (x * s + y * c) * sy + oy]
     }
 
+    /// A conservative CRS envelope shared by draw culling and picking, padded in device pixels.
+    pub(crate) fn crs_bounds(&self, bounds: [f64; 4], radius: f64) -> [f64; 4] {
+        let [l, t, r, b] = bounds;
+        let corners = [[l, t], [r, t], [r, b], [l, b]].map(|p| self.locate(p));
+        let pad = radius / self.to_screen[0].min(self.to_screen[1]);
+        let range = |k: usize, sign: f64, origin: f64| {
+            let values = corners.map(|c| c[k] * sign);
+            let [low, high] = [
+                values.iter().copied().fold(f64::INFINITY, f64::min),
+                values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            ];
+            [origin + low - pad, origin + high + pad]
+        };
+        let ([west, east], [south, north]) = (range(0, 1., self.origin[0]), range(1, -1., self.origin[1]));
+        [west, south, east, north]
+    }
+
     /// And back.
     pub(crate) fn locate(&self, [u, v]: P) -> P {
         let ([c, s], [sx, sy, ox, oy]) = (self.turn, self.to_screen);
@@ -363,6 +404,23 @@ pub(crate) enum Reach {
     },
 }
 
+impl Reach {
+    /// Record the width directly in the snapshot. Constant-width layers need no per-row array.
+    pub(crate) fn record(&mut self, slot: usize, width: f32) {
+        if let Self::Same(old) = *self {
+            if slot == 0 || width == old {
+                *self = Self::Same(width);
+                return;
+            }
+            *self = Self::Each { of: Arc::new(vec![old; CHUNK]), most: old };
+        }
+        if let Self::Each { of, most } = self {
+            Arc::make_mut(of)[slot] = width;
+            *most = most.max(width);
+        }
+    }
+}
+
 /// What a frame showed of a batch.
 pub(crate) struct BatchHits {
     pub(crate) rows: Rows,
@@ -374,3 +432,6 @@ pub(crate) struct BatchHits {
     pub(crate) reach: Option<Vec<Reach>>,
     pub(crate) zoom: f64,
 }
+
+#[cfg(test)]
+mod tests;
