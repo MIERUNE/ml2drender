@@ -5,8 +5,55 @@ use crate::tile::TileId;
 use proptest::prelude::*;
 use std::sync::Arc;
 
+/// A feature of any type whose properties share names and values with the others.
+fn shared_features() -> impl Strategy<Value = Feature> {
+    let path = prop::collection::vec([0i32..4096, 0i32..4096], 3..6);
+    let props =
+        prop::collection::vec(("[a-d]", prop_oneof!["[x-z]".prop_map(Value::from), Just(Value::Number(4.0))]), 0..4);
+    (0usize..3, path, props, any::<u64>()).prop_map(|(kind, path, props, id)| Feature {
+        id: Some(FeatureId::Mvt(id)),
+        ty: [GeomType::Point, GeomType::LineString, GeomType::Polygon][kind],
+        properties: Properties::Object(Arc::new(props.into_iter().map(|(k, v)| (k.into(), v)).collect())),
+        geometry: Geometry::from_paths(match kind {
+            0 => path.into_iter().map(|p| vec![p]).collect(),
+            _ => vec![path],
+        }),
+    })
+}
+
 proptest! {
     #![proptest_config(cases(128))]
+
+    /// Dropping features must leave the others as they were, with no value or geometry of the dropped ones.
+    #[test]
+    fn retained_features_are_unchanged(
+        features in prop::collection::vec((shared_features(), any::<bool>()), 1..12),
+        drawn in any::<bool>(),
+    ) {
+        let (features, keep): (Vec<_>, Vec<_>) = features.into_iter().unzip();
+        let encoded = mvt::encode(&[Layer { name: "l".into(), extent: 4096, features }]);
+        let [mut layer] = <[Layer; 1]>::try_from(mvt::decode(&encoded, |_| true).unwrap()).unwrap();
+        if drawn {
+            // Fill the caches of decoded paths and bounds.
+            layer.features.iter().for_each(|f| _ = (f.geometry.iter().count(), f.geometry.bounds()));
+        }
+        let part = |f: &Feature| {
+            (format!("{:?} {:?} {:?}", f.id, f.ty, f.properties.to_object()), f.geometry.to_vec())
+        };
+        let expected: Vec<_> = layer.features.iter().zip(&keep).filter(|(_, k)| **k).map(|(f, _)| part(f)).collect();
+        layer.retain(&keep);
+        prop_assert_eq!(layer.features.iter().map(part).collect::<Vec<_>>(), expected);
+        let bounds = |f: &Feature| f.geometry.bounds();
+        let again = mvt::decode(&mvt::encode(std::slice::from_ref(&layer)), |_| true).unwrap();
+        prop_assert!(again.iter().flat_map(|l| &l.features).map(bounds).eq(layer.features.iter().map(bounds)));
+        if let Some(Properties::Tags(tags)) = layer.features.first().map(|f| &f.properties) {
+            let used = layer.features.iter().flat_map(|f| match &f.properties {
+                Properties::Tags(t) => t.pairs().map(|(_, v)| v).collect(),
+                _ => vec![],
+            });
+            prop_assert_eq!(used.collect::<std::collections::BTreeSet<_>>().len(), tags.table().values().len());
+        }
+    }
 
     #[test]
     fn mvt_decode_never_panics_on_arbitrary_bytes(data in prop::collection::vec(any::<u8>(), 0..512)) {

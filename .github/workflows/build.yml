@@ -1,6 +1,6 @@
 # Lint, build and test every package on every runtime, and keep what would be published as artifacts:
 #   npm         @ml2d/render (TypeScript + WASM) and @ml2d/render-node (the addon's loader) tarballs
-#   napi-*      the Node-API addon of each platform (no Intel Mac on pull requests)
+#   napi-*      the Node-API addon of each platform (ci.yml: Macs on main, and on few pull requests)
 #   wheel-*     the Python wheel of each platform (likewise; no sdist: installing never builds on the user's machine)
 #   apple       the Swift package's XCFramework (iOS, iOS simulator and macOS, arm64)
 # Called by ci.yml (pull requests, main), ci-macos.yml (main) and publish.yml. Rust comes from rust-toolchain.toml.
@@ -10,7 +10,7 @@ on:
   workflow_call:
     inputs:
       runners:
-        description: Jobs to run. "all", "macos" (those on macOS runners) or "other" (the rest).
+        description: Jobs to run. "all", "macos" (those on macOS runners), "webgpu" (one of those) or "other" (the rest).
         type: string
         default: all
 
@@ -23,7 +23,7 @@ env:
 
 jobs:
   lint:
-    if: inputs.runners != 'macos'
+    if: contains(fromJSON('["all","other"]'), inputs.runners)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -35,7 +35,7 @@ jobs:
 
   # Each set of features compiles the renderer again, so they run side by side.
   rust-tests:
-    if: inputs.runners != 'macos'
+    if: contains(fromJSON('["all","other"]'), inputs.runners)
     strategy:
       fail-fast: false
       matrix:
@@ -127,7 +127,7 @@ jobs:
   # The ruleset of main requires this name. It always runs, since a skipped check would count as passed.
   rust:
     needs: rust-tests
-    if: ${{ always() && inputs.runners != 'macos' }}
+    if: ${{ always() && contains(fromJSON('["all","other"]'), inputs.runners) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -137,7 +137,7 @@ jobs:
 
   # The WASM package on Node.js, Deno and a browser bundler (Vite), then packed as published.
   js:
-    if: inputs.runners != 'macos'
+    if: contains(fromJSON('["all","other"]'), inputs.runners)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -213,7 +213,7 @@ jobs:
 
   # The Swift package: its XCFramework, tested on macOS and built for iOS devices and simulators.
   apple:
-    if: inputs.runners != 'other'
+    if: contains(fromJSON('["all","macos"]'), inputs.runners)
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -239,31 +239,10 @@ jobs:
           name: apple
           path: crates/apple/Ml2drenderFFI.xcframework.zip
 
-  # Whether a pull request can change what the WebGPU tests draw.
-  changes:
-    if: github.event_name == 'pull_request' && inputs.runners != 'macos'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      webgpu: ${{ steps.diff.outputs.webgpu }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 2
-      - id: diff
-        run: |
-          files=$(git diff --name-only HEAD^1 HEAD)
-          if echo "$files" | grep -qvE '\.md$|^docs/|^crates/(apple|napi|python)/|^packages/(ml2drender-node|projection|react|svelte|testing)/|^\.github/workflows/(advisories|bench|cache-replay|ci|fuzz|pages|publish|release|testing)[a-z-]*\.yml$'; then
-            echo webgpu=true >> "$GITHUB_OUTPUT"
-          else
-            echo webgpu=false >> "$GITHUB_OUTPUT"
-          fi
-
   # The WebGPU prototype against the CPU renderer on the GPU of a Mac. Linux runners have none. Releases do not
   # contain the prototype and do not wait for this.
   webgpu:
-    needs: changes
-    if: ${{ !cancelled() && (inputs.runners == 'macos' || (github.event_name == 'pull_request' && needs.changes.outputs.webgpu != 'false')) }}
+    if: contains(fromJSON('["macos","webgpu"]'), inputs.runners)
     runs-on: macos-latest
     timeout-minutes: 45
     env:
@@ -289,10 +268,11 @@ jobs:
 
   # The Node-API addon and the Python wheel, built and tested on each platform.
   native:
+    if: inputs.runners != 'webgpu'
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON('{"all":["linux","darwin","win32"],"macos":["darwin"],"other":["linux","win32"]}')[inputs.runners] }}
+        platform: ${{ fromJSON('{"all":["linux","darwin","win32"],"macos":["darwin"],"other":["linux","win32"],"webgpu":[""]}')[inputs.runners] }}
         arch: [x64, arm64]
         exclude:
           - { platform: win32, arch: arm64 }

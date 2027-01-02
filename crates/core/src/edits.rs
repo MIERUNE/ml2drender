@@ -547,6 +547,7 @@ impl Renderer {
         if edits.is_empty() {
             return self.style.editor.as_ref().map(|_| ()).ok_or_else(not_editable);
         }
+        self.forget_draw_zooms();
         self.settle_hits();
         // A failed or empty batch must leave the shared style attached.
         let mut detached = (Arc::strong_count(&self.style) > 1).then(|| (*self.style).clone());

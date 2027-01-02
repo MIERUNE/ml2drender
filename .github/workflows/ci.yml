@@ -19,9 +19,43 @@ jobs:
   build:
     uses: ./.github/workflows/build.yml
     with:
-      # On main, ci-macos.yml runs the macOS jobs, so that their long queue does not hold back the others.
-      # The merge queue leaves them out for the same reason: they have run on the pull request.
-      runners: ${{ github.event_name == 'pull_request' && 'all' || 'other' }}
+      # macOS runners are few, and their queue must not hold back the other jobs: on main, ci-macos.yml runs the
+      # macOS jobs, on pull requests the macos job below, and the merge queue leaves them out.
+      runners: other
+
+  # Which macOS jobs a pull request needs: "macos" (all), "webgpu" or "none". The renderer is the same code on Linux
+  # (arm64 too), where the addon, the wheel and the C API of the Swift package are compiled. So only changes to what is
+  # particular to a Mac run everything, and ci-macos.yml covers the rest after the merge. WebGPU has no other test.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runners: ${{ steps.diff.outputs.runners }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        run: |
+          files=$(git diff --name-only HEAD^1 HEAD | grep -v '\.md$' || true)
+          if echo "$files" | grep -qE '^crates/(apple|napi|python)/|^packages/ml2drender-node/|^Package\.swift$|^scripts/build-(apple|native)|^rust-toolchain\.toml$|^\.cargo/|^\.github/workflows/(build|ci|ci-macos)\.yml$'; then
+            runners=macos
+          elif echo "$files" | grep -qvE '^$|^docs/|^packages/(ml2drender-node|projection|react|svelte|testing)/|^\.github/'; then
+            runners=webgpu
+          else
+            runners=none
+          fi
+          echo "runners=$runners" | tee -a "$GITHUB_OUTPUT"
+
+  macos:
+    needs: changes
+    # All of them if the changes job failed.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.runners != 'none' }}
+    uses: ./.github/workflows/build.yml
+    with:
+      runners: ${{ needs.changes.outputs.runners || 'macos' }}
 
   fuzz:
     uses: ./.github/workflows/fuzz.yml

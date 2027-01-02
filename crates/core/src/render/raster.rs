@@ -243,7 +243,14 @@ impl Target {
 
     /// Blend once per covering triangle, rounding to RGBA8 after each application.
     /// The caller has already intersected rectangular masks with the scan clip.
-    pub(super) fn blend_run(&mut self, mask: Option<&Mask>, y: usize, xs: Range<usize>, color: Rgba, count: usize) {
+    pub(in crate::render) fn blend_run(
+        &mut self,
+        mask: Option<&Mask>,
+        y: usize,
+        xs: Range<usize>,
+        color: Rgba,
+        count: usize,
+    ) {
         let (xs, mask) = match mask.and_then(|m| m.clip_run(y, xs.start, xs.end)) {
             Some(run) => (run, None),
             None => (xs, mask),

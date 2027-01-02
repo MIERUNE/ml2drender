@@ -355,6 +355,13 @@ impl CompiledSource {
 /// A neighbor can be two tiles of the next zoom.
 pub(crate) type DemTileKey = (TileId, [[Option<TileId>; 2]; 8], bool, bool);
 
+/// What decides which layers draw a tile, and which features pass their filters.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct DrawZoom {
+    pub(crate) view: f64,
+    pub(crate) overscaled: u8,
+}
+
 /// Decoded tile cache shared by tiled sources (`Vector`, `Raster`, `RasterDem`).
 #[derive(Default)]
 pub(crate) struct TileCache {
@@ -366,10 +373,14 @@ pub(crate) struct TileCache {
     pub(crate) stale_tiles: hash::HashSet<TileId>,
     /// The draws that needed each data tile, including tiles still to arrive.
     pub(crate) last_used: std::cell::RefCell<HashMap<TileId, Uses>>,
+    /// The zoom that all draws of a tile have in common, from the first request on. Once it arrives, only the
+    /// features drawn at this zoom are kept (see `Renderer::drop_undrawn`). `None` keeps all of them.
+    pub(crate) only_zoom: std::cell::RefCell<HashMap<TileId, Option<DrawZoom>>>,
 }
 
 impl TileCache {
     fn clear(&mut self) {
+        self.only_zoom.get_mut().clear();
         self.tiles.clear();
         self.other_density.clear();
         self.stale_tiles.clear();
@@ -387,6 +398,7 @@ impl TileCache {
             self.tiles.retain(|id, _| !evicted.contains(id));
             self.other_density.retain(|id, _| !evicted.contains(id));
             self.stale_tiles.retain(|id| !evicted.contains(id));
+            self.only_zoom.get_mut().retain(|id, _| !evicted.contains(id));
         }
         evicted
     }
@@ -975,6 +987,7 @@ impl Source {
                     None
                 };
                 tiled.other_density.clear();
+                tiled.only_zoom.get_mut().retain(|id, _| Some(*id) == parent);
                 tiled.tiles.retain(|id, _| Some(*id) == parent);
                 tiled.stale_tiles.retain(|id| Some(*id) == parent);
                 tiled.last_used.get_mut().retain(|id, _| Some(*id) == parent);
