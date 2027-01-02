@@ -19,6 +19,8 @@ gpu-prototype = []
 # Buildings (`fill-extrusion`) on the CPU. Turn off the default features and turn on `cpu` for a smaller build that
 # skips them.
 cpu-extrusion = ["cpu"]
+# Experimental export of styled buildings before the camera (CLI `gltf`).
+geometry-export = ["cpu-extrusion"]
 # Opt-in reports of why labels do or do not show (CLI `explain`).
 label-reports = []
 font-faces = [

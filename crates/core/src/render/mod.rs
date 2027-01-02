@@ -22,6 +22,8 @@ pub(crate) use fill::ImageList;
 pub(crate) use fill::{
     ExtrusionLight, ExtrusionMesh, GlobeBuildings, PatternView, TileMesh, globe_extrusions, gpu_extrusions,
 };
+#[cfg(feature = "geometry-export")]
+pub(crate) use fill::{StyledBuilding, styled_buildings};
 #[cfg(feature = "gpu-prototype")]
 pub(crate) mod globe;
 #[cfg(feature = "gpu-prototype")]

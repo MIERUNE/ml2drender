@@ -29,6 +29,10 @@ pub use bands::{RowFormat, Still};
 mod draw_view;
 mod edits;
 mod export;
+#[cfg(feature = "geometry-export")]
+mod geometry_export;
+#[cfg(feature = "geometry-export")]
+pub use geometry_export::{ExportedBuilding, ExportedBuildings, ExportedLayer};
 mod failures;
 mod feature_state;
 use export::union;
