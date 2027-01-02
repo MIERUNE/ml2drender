@@ -19,6 +19,19 @@ fn error(e: impl Into<ml2drender::Error>) -> PyErr {
     PyRuntimeError::new_err(e.into().to_string())
 }
 
+/// A parsed and compiled style, safely shareable across renderers and threads.
+#[pyclass(frozen)]
+struct CompiledStyle(ml2drender::CompiledStyle);
+
+#[pymethods]
+impl CompiledStyle {
+    #[new]
+    fn new(py: Python<'_>, style: &str) -> PyResult<Self> {
+        let compiled = py.detach(|| ml2drender::CompiledStyle::compile_fixed(style)).map_err(error)?;
+        Ok(Self(compiled))
+    }
+}
+
 /// A style fixed at creation, drawn for a view (`set_view` or `set_projected_view`) once the
 /// resources it `needs` are provided.
 #[pyclass]
@@ -36,7 +49,13 @@ impl Renderer {
 #[pymethods]
 impl Renderer {
     #[new]
-    fn new(py: Python<'_>, style: &str) -> PyResult<Self> {
+    fn new(py: Python<'_>, style: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(compiled) = style.cast::<CompiledStyle>() {
+            let compiled = compiled.get();
+            let core = py.detach(|| IsolatedRenderer::from_style(&compiled.0));
+            return Ok(Renderer(Mutex::new(core)));
+        }
+        let style: &str = style.extract()?;
         let core = py.detach(|| IsolatedRenderer::new_fixed(style)).map_err(error)?;
         Ok(Renderer(Mutex::new(core)))
     }
@@ -276,6 +295,7 @@ fn encode_jpeg<'py>(
 #[pymodule]
 #[pyo3(name = "_native")]
 fn ml2drender_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<CompiledStyle>()?;
     m.add_class::<Renderer>()?;
     m.add_function(wrap_pyfunction!(tile_camera, m)?)?;
     m.add_function(wrap_pyfunction!(fit_lng_lat, m)?)?;

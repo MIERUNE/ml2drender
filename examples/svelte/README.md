@@ -1,6 +1,6 @@
 # Svelte 5 example
 
-A page with a base style, two overlays and a marker, built with [`@ml2drender/svelte`](../../packages/ml2drender-svelte/README.md).
+A page with a base style, two overlays and a marker, built with [`@ml2d/svelte`](../../packages/svelte/README.md).
 
 From the repository root, after `pnpm build:wasm`:
 

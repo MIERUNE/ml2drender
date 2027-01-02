@@ -26,7 +26,7 @@ jobs:
           npm=$(node -p "require('./packages/ml2drender/package.json').version")
           node=$(node -p "require('./packages/ml2drender-node/package.json').version")
           python=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/python/Cargo.toml)
-          echo "@ml2drender/wasm $npm, @ml2drender/node $node, python $python"
+          echo "@ml2d/render $npm, @ml2d/render-node $node, python $python"
           test "$npm" = "$node" && test "$npm" = "$python"
           echo "tag=v$npm" >> "$GITHUB_OUTPUT"
       - run: rustup toolchain install # rust-toolchain.toml

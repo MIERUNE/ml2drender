@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { createCache, type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SharedCache, type SourceTile, type Tile, type View } from '@ml2drender/wasm';
+import { createCache, type Crs, type ProjectedRenderer, type InitOptions, MapRenderer, type SharedCache, type SourceTile, type Tile, type View } from '@ml2d/render';
 import type { StyleSpecification } from 'maplibre-gl';
 import { ContinuousRenderer } from '../../../packages/ml2drender/internal/continuous.ts';
 import { frameBitmap, releaseSurface } from './bitmap.ts';

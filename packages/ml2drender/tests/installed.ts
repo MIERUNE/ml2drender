@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { MapRenderer } from '@ml2drender/wasm';
+import { MapRenderer } from '@ml2d/render';
 
-const wasm = await WebAssembly.compile(readFileSync(createRequire(import.meta.url).resolve('@ml2drender/wasm/renderer.wasm')));
+const wasm = await WebAssembly.compile(readFileSync(createRequire(import.meta.url).resolve('@ml2d/render/renderer.wasm')));
 const renderer = await MapRenderer.init({ version: 8, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#f00' } }] }, { wasm });
 const image = await renderer.renderTile({ z: 0, x: 0, y: 0 });
 assert.deepEqual([...image.data.subarray(0, 4)], [255, 0, 0, 255]);

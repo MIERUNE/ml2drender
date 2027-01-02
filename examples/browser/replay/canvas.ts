@@ -1,5 +1,5 @@
-import { createMapSession, getFrameUpdate, type RenderedImage, type StyleSpecification } from '@ml2drender/wasm';
-import wasmUrl from '@ml2drender/wasm/renderer.wasm?url';
+import { createMapSession, getFrameUpdate, type RenderedImage, type StyleSpecification } from '@ml2d/render';
+import wasmUrl from '@ml2d/render/renderer.wasm?url';
 import { canvasPresenter } from '../src/paint-frame.ts';
 
 const report = document.querySelector('pre')!;

@@ -4,7 +4,7 @@
 
 ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Deno and Node.js. Node-API, Python and Swift (iOS, macOS) bindings are also included.
 
-[Why ml2drender](https://github.com/MIERUNE/ml2drender/blob/main/docs/vision.md) · [Live demo](https://kanahiro.github.io/ml2drender/) · [API reference](https://kanahiro.github.io/ml2drender/api/) · [Quick start](#quick-start) · [Projected CRSs](#projected-coordinate-reference-systems) · [Node.js addon](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) · [Python](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) ([Colab notebook](https://colab.research.google.com/github/Kanahiro/ml2drender/blob/main/examples/python/quickstart.ipynb)) · [Swift](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple#readme)
+[Why ml2drender](https://github.com/MIERUNE/ml2drender/blob/main/docs/vision.md) · [Live demo](https://kanahiro.github.io/ml2drender/) · [API reference](https://kanahiro.github.io/ml2drender/api/) · [Quick start](#quick-start) · [Projected CRSs](#projected-coordinate-reference-systems) · [Node.js addon](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-node#readme) · [Python](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) ([Colab notebook](https://colab.research.google.com/github/Kanahiro/ml2drender/blob/main/examples/python/quickstart.ipynb)) · [Swift](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple#readme)
 
 - **No GPU, no native dependencies.** It is a software rasterizer in pure Rust. It runs on `wasm32-unknown-unknown` and links no C libraries.
 - **Faithful to MapLibre.** Bucket building, shader math and quantization are ported from MapLibre GL JS. It passes 99.0% of the applicable upstream render tests at GL JS's own tolerances ([conformance](#conformance)).
@@ -18,7 +18,7 @@ ml2drender compiles to WebAssembly and runs in browsers, Cloudflare Workers, Den
 ## Quick start
 
 ```ts
-import { MapRenderer } from '@ml2drender/wasm';
+import { MapRenderer } from '@ml2d/render';
 
 const style = await (await fetch('https://demotiles.maplibre.org/style.json')).json();
 const renderer = await MapRenderer.init(style);
@@ -27,24 +27,26 @@ const image = await renderer.renderView({ center: [139.767, 35.681], zoom: 5, wi
 const png = await image.toPng(); // or image.toWebp(), image.toWebp(80), image.toJpeg(80)
 ```
 
-The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2drender/wasm/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2drender/wasm/renderer.wasm'` in Cloudflare Workers (Wrangler). See the [Workers example](https://github.com/MIERUNE/ml2drender/tree/main/examples/cloudflare-workers) for an offline test and a deployment configuration.
+The renderer works out which tiles, TileJSON, sprites and glyphs it needs, and fetches them. In browsers (with Vite or similar), the bundled WASM loads automatically. Elsewhere, pass the compiled module as the `wasm` option: `await WebAssembly.compile(readFileSync(new URL(import.meta.resolve('@ml2d/render/renderer.wasm'))))` in Node.js and Deno, or `import wasm from '@ml2d/render/renderer.wasm'` in Cloudflare Workers (Wrangler). See the [Workers example](https://github.com/MIERUNE/ml2drender/tree/main/examples/cloudflare-workers) for an offline test and a deployment configuration.
 
 JavaScript engines compile most of the WASM when it is first used, which takes about half of the first draw in Chromium and Node.js. To do that earlier, call `warmUp({ wasm })`. It draws a small built-in map with vector and raster tiles, icons and labels without making network requests. It disposes its own Wasm instance after drawing, so the engine can reclaim its memory. It does not reduce the total work, so call it while nothing waits for the CPU, such as when a server starts or a style is downloading. On Cloudflare Workers, `await warmUp({ wasm })` at the top level of the module runs before the first request.
 
 ### Installation
 
 ```sh
-npm install @ml2drender/wasm   # WebAssembly: browsers, Node.js, Deno, Workers
-npm install @ml2drender/node   # native Node.js addon
-pip install ml2drender         # Python
+npm install @ml2d/render        # WebAssembly: browsers, Node.js, Deno, Workers
+npm install @ml2d/render-node   # native Node.js addon
+pip install ml2drender          # Python
 ```
+
+The `@ml2d/*` packages are not on npm yet. Until their first release, [build them from source](#development). Packages in the `@ml2drender` scope on npm come from the [upstream repository](https://github.com/Kanahiro/ml2drender) and have an older API.
 
 For Swift (iOS 15+, macOS 12+, arm64), add the package `https://github.com/Kanahiro/ml2drender` with Swift Package Manager (Xcode: File › Add Package Dependencies; it is in the releases from the one after 1.0.0) and depend on its `Ml2drender` library ([Swift package README](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple#readme)). The Swift package is experimental: its API and distribution may change in any release, and it is tested only in CI (no app uses it yet).
 
 | Package | Runs in | API |
 |---|---|---|
-| [`@ml2drender/wasm`](#javascript-api) | browsers, Node.js, Deno, Cloudflare Workers | Everything below: fetching, Web Mercator and projected views, reprojected sources for GL JS. |
-| [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme) | Node.js (Linux, macOS, Windows) | The same [JavaScript API](#javascript-api) (without the `wasm` option), on a native addon: renders and encodes run in parallel on libuv's thread pool, off the JS thread. |
+| [`@ml2d/render`](#javascript-api) | browsers, Node.js, Deno, Cloudflare Workers | Everything below: fetching, Web Mercator and projected views, reprojected sources for GL JS. |
+| [`@ml2d/render-node`](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-node#readme) | Node.js (Linux, macOS, Windows) | The same [JavaScript API](#javascript-api) (without the `wasm` option), on a native addon: renders and encodes run in parallel on libuv's thread pool, off the JS thread. |
 | [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme) | CPython 3.11+ (Linux, macOS, Windows) | The same API as the JavaScript packages, with Python names (`MapRenderer(style)`, `await renderer.render_tile(Tile(z, x, y))`…). Async HTTP fetching with HTTPX by default, with an optional async `load_resource(url)` callback. |
 | [Swift package](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple#readme) (experimental) | iOS 15+, macOS 12+ (arm64; iOS simulators on Apple silicon) | The same API as the JavaScript packages, with Swift names (`try MapRenderer(style: json)`, `try await renderer.renderTile(Tile(z: z, x: x, y: y))`, `image.pngData()`…). Fetching with `URLSession` by default. `StyleTileOverlay` draws a style in MapKit. |
 
@@ -105,10 +107,10 @@ Without a value in `globalState` or in the style's `state`, the comparison fails
 
 ### Images in a projected CRS
 
-The private [`@ml2drender/epsg` workspace package](packages/ml2drender-epsg/README.md) supplies offline PROJJSON definitions to both JS renderers. Use `epsgCodes.includes(code)` to check availability. The renderer uses the supplied ellipsoid without changing datums.
+The private [`@ml2d/projection` workspace package](packages/projection/README.md) supplies offline PROJJSON definitions to both JS renderers. Use `epsgCodes.includes(code)` to check availability. The renderer uses the supplied ellipsoid without changing datums.
 
 ```ts
-import { epsg, epsgCodes } from '@ml2drender/epsg';
+import { epsg, epsgCodes } from '@ml2d/projection/epsg';
 
 const tokyo = renderer.projected(epsg(6677));
 await tokyo.render({ bbox: [-10000, -40000, 0, -30000], size: 512 });
@@ -161,7 +163,7 @@ new Map({ container: 'map', style: glStyle });
 
 ## JavaScript API
 
-`@ml2drender/wasm` (WebAssembly) and `@ml2drender/node` (Node-API) share this API: one TypeScript implementation on two backends, with parity tests for pixels, bytes and errors. For Thai, Lao, Khmer and Burmese, Node’s ICU4X dictionary and the host’s `Intl.Segmenter` may choose different word boundaries and label placements. This section is an overview. Every type and option is documented in the [API reference](https://kanahiro.github.io/ml2drender/api/).
+`@ml2d/render` (WebAssembly) and `@ml2d/render-node` (Node-API) share this API: one TypeScript implementation on two backends, with parity tests for pixels, bytes and errors. For Thai, Lao, Khmer and Burmese, Node’s ICU4X dictionary and the host’s `Intl.Segmenter` may choose different word boundaries and label placements. This section is an overview. Every type and option is documented in the [API reference](https://kanahiro.github.io/ml2drender/api/).
 
 ### MapRenderer.init(style, options?)
 
@@ -172,11 +174,11 @@ Takes a style object (the official `StyleSpecification` type) and loads the WASM
 | `loadResource` | HTTP `fetch` | `(url) => Promise<Uint8Array \| ArrayBuffer \| null>`. Fetches tiles, TileJSON, sprites and glyphs. Any other value rejects the render with a `TypeError`. Return `null` (HTTP 404) for a missing resource. Reject other failures. Concurrency limits, retries and caching belong here. |
 | `onResourceError` | unset (sessions: `console.warn`) | `({ url, kind, message }) => void`. Receives each downloaded resource that could not be read, such as an HTML page served instead of a tile. The map is still drawn, as if the resource were empty or missing. Throw to fail the renders that wait for it. Not called for `null` or for downloads that failed. |
 | `sourceFilters` | none | Filters of vector and GeoJSON sources by source ID, evaluated independently of each layer's filter. See [Filtering a source](#filtering-a-source). |
-| `lineBreaking` | `'unicode'` | Where labels may break into lines. `'unicode'` follows the Unicode line breaking algorithm (UAX #14), so a line does not start with a small kana, a long vowel mark or a closing bracket. It also keeps a number with the ideograph after it, as in 3丁目. `'gl-js'` breaks labels where MapLibre GL JS does. Both also wrap Thai, Lao, Khmer and Burmese between words. `@ml2drender/wasm` finds the words with the host's `Intl.Segmenter` and `@ml2drender/node` with its own dictionary, so some long names break at different places. Labels can break, and collide, differently between the two. |
-| `wasm` | bundled WASM | `@ml2drender/wasm` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
+| `lineBreaking` | `'unicode'` | Where labels may break into lines. `'unicode'` follows the Unicode line breaking algorithm (UAX #14), so a line does not start with a small kana, a long vowel mark or a closing bracket. It also keeps a number with the ideograph after it, as in 3丁目. `'gl-js'` breaks labels where MapLibre GL JS does. Both also wrap Thai, Lao, Khmer and Burmese between words. `@ml2d/render` finds the words with the host's `Intl.Segmenter` and `@ml2d/render-node` with its own dictionary, so some long names break at different places. Labels can break, and collide, differently between the two. |
+| `wasm` | bundled WASM | `@ml2d/render` only. A compiled `WebAssembly.Module`. Required in Node.js and Cloudflare Workers. |
 | `memoryLimit` | 128 MiB (512 MiB for `createBrowserMap` and `createBrowserSession`) | Wasm only. Maximum linear memory per instance in bytes. Choose an integer from 8 MiB through 2 GiB. The limit rounds down to a multiple of 64 KiB. |
-| `imageDecoder` | `'auto'` | `@ml2drender/wasm` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
-| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2drender/wasm`; `@ml2drender/node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
+| `imageDecoder` | `'auto'` | `@ml2d/render` only. Who decodes WebP and JPEG raster tiles, image sources, and simple lossless WebP (`VP8L`) elevation tiles. `'auto'` lets browsers decode WebP off the calling thread, with [identical pixels in Chrome and about half the time](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/host-image-decoding.md). `'host'` also uses the browser for JPEG raster tiles and image sources, whose pixels can differ slightly. `'wasm'` always decodes in WASM. Hosts without `createImageBitmap` and `VideoFrame`, such as Node.js, non-RGB `VideoFrame` formats, and images the browser rejects use WASM in every mode. Other elevation tiles (PNG, JPEG, lossy or extended WebP) and sprites always do. |
+| `cache.ttlMs` | `300_000` | How long the renderer inside WASM (decoded tiles, geometry, glyphs) is reused across renders. With `0`, overlapping renders share resources in bounded batches (`@ml2d/render`; `@ml2d/render-node` renders one at a time). The last render in each batch releases them. `Infinity` never expires. A Wasm session keeps drawing expired tiles, images and source documents while it downloads them again. Its sprites and glyphs do not expire. |
 | `cache.clock` | `performance.now` | Current time in milliseconds, for resource ages and retry delays. It is separate from the `nowMs` of a render. Inject one to test expiration. |
 | `cache.reuseStyle` | `false` without an explicit cache | Wasm only. Reuse up to four compiled styles per instance within an estimated 32 MiB, including exact JSON keys and inline GeoJSON indexes. An explicit cache enables this within its own budget. Set `false` to opt out for a particular renderer. |
 | `cache.shared` | none | Wasm only, with `ttlMs: 0`. Pass a cache from `createCache()` to share compiled base styles, decoded glyphs and sprite sheets across renderers. |
@@ -197,7 +199,7 @@ To draw many images of one style, keep a renderer and call it again. It reuses t
 Create one cache per group of short-lived renderers that can safely reuse the same base styles and receive identical glyph and sprite bytes for a URL. Separate groups when credentials, data versions or virtual resources differ. The loader still owns I/O and response caching.
 
 ```ts
-import { createCache, MapRenderer } from '@ml2drender/wasm';
+import { createCache, MapRenderer } from '@ml2d/render';
 
 const shared = createCache({ styleBytes: 32 << 20, glyphBytes: 8 << 20, spriteBytes: 8 << 20, maxAgeMs: 300_000 });
 
@@ -243,7 +245,7 @@ Submit one complete snapshot per UI update. A session captures JSON values and i
 including nested changes on reactive proxies. The first submission starts initialization.
 
 ```ts
-import { createMapSession, type MapSnapshot } from '@ml2drender/wasm';
+import { createMapSession, type MapSnapshot } from '@ml2d/render';
 
 const session = createMapSession();
 const context = canvas.getContext('2d')!;
@@ -360,7 +362,7 @@ snapshot without `crs`.
 In a browser, pass `crs` to `createBrowserMap` to enable navigation on that grid.
 
 ```ts
-import { createBrowserMap } from '@ml2drender/wasm/browser';
+import { createBrowserMap } from '@ml2d/render/browser';
 
 const map = createBrowserMap({ canvas, style, crs, center: [139.767, 35.681], zoom: 6 });
 map.update({ bearing: 30 }); // Keeps the grid.
@@ -379,7 +381,7 @@ pass `{ wasm }` to the proxy when the host cannot fetch the bundled module.
 
 #### Draw on a canvas in the browser
 
-`attachMapCanvas` from `@ml2drender/wasm` replaces the drawing loop above. It also adds pan, zoom and rotation
+`attachMapCanvas` from `@ml2d/render` replaces the drawing loop above. It also adds pan, zoom and rotation
 by pointer, touch, wheel and keyboard. Your application still owns the view and submits every change.
 The canvas batches nearby resource arrivals during loading. A new camera or style bypasses
 that delay so the next draw can start its downloads promptly. If you implement your own
@@ -388,7 +390,7 @@ for resource updates and retries.
 Give the canvas a size in CSS.
 
 ```ts
-import { attachMapCanvas, createMapSession, type View } from '@ml2drender/wasm';
+import { attachMapCanvas, createMapSession, type View } from '@ml2d/render';
 
 const session = createMapSession();
 let view: View = { center: [139.7, 35.7], zoom: 9, width: 1, height: 1 };
@@ -433,7 +435,7 @@ the page. Import it from the separate browser entry. Vite, webpack and Rspack
 bundle the worker and the WASM with no extra configuration.
 
 ```ts
-import { createBrowserMap } from '@ml2drender/wasm/browser';
+import { createBrowserMap } from '@ml2d/render/browser';
 
 const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12 });
 map.update({ zoom: 14, bearing: 20 });
@@ -466,7 +468,7 @@ Edits, feature queries, `crs` and the other options work as on the CPU. The pict
 
 The CPU draws a frame that WebGPU cannot: in a browser without WebGPU, while a lost GPU device is replaced, for some seconds after the GPU ran out of memory, for a globe, and for a style with `terrain`. `fallback` of the presented map then gives the reason. Buildings (`fill-extrusion`) appear with this module, although the standard one skips them.
 
-A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draws it. Reading `image` or calling `readImage()` copies the picture back from the GPU, which is slow, and works until a newer frame is presented. To supply the module yourself, pass `@ml2drender/wasm/webgpu.wasm` as `wasm`.
+A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draws it. Reading `image` or calling `readImage()` copies the picture back from the GPU, which is slow, and works until a newer frame is presented. To supply the module yourself, pass `@ml2d/render/webgpu.wasm` as `wasm`.
 
 #### Clicks, hover and camera moves
 
@@ -474,7 +476,7 @@ A frame has a `bitmap` instead of pixels in memory. `createCanvasPresenter` draw
 the same canvas. The session needs `queryable: true` to find features.
 
 ```ts
-import { attachMapPicking } from '@ml2drender/wasm';
+import { attachMapPicking } from '@ml2d/render';
 
 const map = createBrowserMap({ canvas, style, center: [139.76, 35.68], zoom: 12, queryable: true });
 const detach = attachMapPicking(map.session, canvas, {
@@ -503,16 +505,16 @@ await session.submit({ style: edited, overlays, view }); // after any other chan
 ```
 
 Edits made in place to the style, sources or state stay unseen until the next `submit`. The
-[Svelte package](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-svelte) tracks the camera separately and picks the right call by itself.
+[Svelte package](https://github.com/MIERUNE/ml2drender/tree/main/packages/svelte) tracks the camera separately and picks the right call by itself.
 
 #### Edit GeoJSON by ID
 
-Use the experimental `FeatureSet` from `@ml2drender/wasm` or `@ml2drender/node` when
+Use the experimental `FeatureSet` from `@ml2d/render` or `@ml2d/render-node` when
 a few features change at a time. Pass `sites.data` directly to a GeoJSON source in
 the base style or an overlay. Keep the previous set for undo.
 
 ```ts
-import { FeatureSet } from '@ml2drender/wasm';
+import { FeatureSet } from '@ml2d/render';
 
 const sites = FeatureSet.from([
   { type: 'Feature', properties: { line: 'A', code: 7 },
@@ -604,7 +606,7 @@ package keeps its standalone Wasm module with no host imports.
 
 ```ts
 // In the worker module
-import { createMapSession, serveWorkerSession } from '@ml2drender/wasm';
+import { createMapSession, serveWorkerSession } from '@ml2d/render';
 
 const wasm = await WebAssembly.compileStreaming(fetch('/ml2drender-interruptible.wasm'));
 serveWorkerSession(self, host => createMapSession({ ...host, wasm, progressive: true }));
@@ -613,7 +615,7 @@ self.postMessage('ready');
 
 ```ts
 // In the application
-import { createWorkerSession } from '@ml2drender/wasm';
+import { createWorkerSession } from '@ml2d/render';
 
 const worker = new Worker(new URL('./map.worker.ts', import.meta.url), { type: 'module' });
 await new Promise<void>((resolve, reject) => {
@@ -672,7 +674,7 @@ A runtime image wins over the same name in a sprite sheet, even if the sheet
 arrives later. Remove the key to reveal the sprite or a fallback expression.
 
 ```ts
-import type { MapImage, MapSession, MapSnapshot } from '@ml2drender/wasm';
+import type { MapImage, MapSession, MapSnapshot } from '@ml2d/render';
 
 async function updatePin(session: MapSession, map: MapSnapshot, png: Uint8Array) {
   const pin: MapImage = { data: png, pixelRatio: 2 };
@@ -699,7 +701,7 @@ They run synchronously, even before the first submission. Keep the accepted view
 your application state and submit it with the other map inputs.
 
 ```ts
-import { fitMercatorBounds, transformMercatorView, type ReadonlyView } from '@ml2drender/wasm';
+import { fitMercatorBounds, transformMercatorView, type ReadonlyView } from '@ml2d/render';
 
 const initial = fitMercatorBounds([139.68, 35.63, 139.82, 35.74], {
   width: 800, height: 480, padding: { left: 240, right: 20, top: 20, bottom: 20 }, maxZoom: 16,
@@ -738,7 +740,7 @@ accepted view in an event handler. Each call to `sample` uses the caller's
 clock and returns a proposed view. Commit it through the same store as a drag.
 
 ```ts
-import { createMercatorMotion, type ReadonlyView, type View } from '@ml2drender/wasm';
+import { createMercatorMotion, type ReadonlyView, type View } from '@ml2d/render';
 
 const motion = createMercatorMotion();
 
@@ -786,7 +788,7 @@ Submitting a new view also makes it stale. If the view changes faster than frame
 such as during a drag, this example shows nothing until the changes stop. Use `present` for interactive maps.
 
 ```ts
-import type { DisplaySession } from '@ml2drender/wasm';
+import type { DisplaySession } from '@ml2d/render';
 
 async function drawBitmap(session: DisplaySession, context: ImageBitmapRenderingContext) {
   const frame = await session.render();
@@ -925,7 +927,7 @@ Give each fragment a stable, nonempty `scope`. The base and every overlay may re
 same source, layer and feature IDs, and the same global state keys.
 
 ```ts
-import { createMapSession, type MapOverlay } from '@ml2drender/wasm';
+import { createMapSession, type MapOverlay } from '@ml2d/render';
 
 const session = createMapSession();
 const pins: MapOverlay = {
@@ -982,7 +984,7 @@ Each one fetches what it needs and resolves to a `RenderedImage` of all the styl
 
 All of them also accept two options:
 
-- `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels. `@ml2drender/wasm` draws at most 2^29 − 1 pixels, about 23170 × 23170. Projected views are limited to 16384 pixels on each side, margin included.
+- `pixelRatio` (default 1): the output has CSS px × `pixelRatio` pixels. `@ml2d/render` draws at most 2^29 − 1 pixels, about 23170 × 23170. Projected views are limited to 16384 pixels on each side, margin included.
 - `margin` (default 0): extra CSS px drawn on every side and then cropped, so that labels near the edge are placed as in a larger map. `renderTile` does not need it.
 
 The `renderTile` methods place labels so that tiles rendered separately join, like MapLibre Native's tile mode: a point label crossing a tile border is drawn whole in both tiles or in neither. Point labels crossing a border are placed first, from the vector tiles' buffers, the same way in both tiles; `symbol-placement: line` labels and `symbol-avoid-edges` labels stay inside the tile, and `line-center` labels may be cut at the border. Each tile then needs only the vector tiles under it, as long as their buffers hold the point labels reaching into it (Planetiler's OpenMapTiles profile keeps 64–256 px for POIs and places). The other methods place labels for the image alone, as MapLibre GL JS does, so labels near a tile's border may differ from `renderView` of the same area.
@@ -1006,7 +1008,7 @@ A `RenderedImage` has:
 - `toWebp(quality)` returns a lossy WebP (VP8) with exact alpha. The encoder rounds and clamps finite quality values to 0–100. Quality follows libwebp's scale. Even `toWebp(100)` subsamples color, so use `toWebp()` or `toPng()` for elevation data.
 - `toJpeg(quality)`: a promise of a JPEG. `quality` is 1–100, chroma is subsampled 4:2:0, and transparent pixels become black.
 
-Encoding runs inside WASM or on the thread pool in `@ml2drender/node`. Don't modify `data` until an encoder's promise resolves.
+Encoding runs inside WASM or on the thread pool in `@ml2d/render-node`. Don't modify `data` until an encoder's promise resolves.
 
 ### Source attribution
 
@@ -1089,8 +1091,8 @@ CRSs are given as PROJJSON (`GeographicCRS` or `ProjectedCRS`, or a `BoundCRS` o
 
 The core is a plain Rust crate with no I/O, so it can be wrapped for other hosts. Each host runs the same loop: ask the renderer what it `needs`, fetch it, `provide` the bytes, repeat until nothing is needed, then `render`.
 
-- **Browser tests of MapLibre GL JS apps:** [`@ml2drender/testing`](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-testing#readme) runs Playwright and Vitest tests without WebGL, and paints the map with ml2drender. Not published yet.
-- **Node.js (Node-API):** [`@ml2drender/node`](https://github.com/Kanahiro/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
+- **Browser tests of MapLibre GL JS apps:** [`@ml2d/testing`](https://github.com/MIERUNE/ml2drender/tree/main/packages/testing#readme) runs Playwright and Vitest tests without WebGL, and paints the map with ml2drender. Not published yet.
+- **Node.js (Node-API):** [`@ml2d/render-node`](https://github.com/MIERUNE/ml2drender/tree/main/packages/ml2drender-node#readme), from [`crates/napi`](https://github.com/Kanahiro/ml2drender/tree/main/crates/napi).
 - **Python:** [`ml2drender` on PyPI](https://github.com/Kanahiro/ml2drender/tree/main/crates/python#readme), from [`crates/python`](https://github.com/Kanahiro/ml2drender/tree/main/crates/python) (PyO3, abi3).
 - **Swift (iOS / macOS, experimental):** the [Swift package](#installation) (`Package.swift` at the root, with the XCFramework attached to the release), from [`crates/apple`](https://github.com/Kanahiro/ml2drender/tree/main/crates/apple) (a C ABI over the core).
 - **Rust:** the `ml2drender` crate in [`crates/core`](https://github.com/Kanahiro/ml2drender/tree/main/crates/core) (not on crates.io). `Renderer::new(style, View::tile(z, x, y, 256))`, then `needs()` / `provide()` / `render()`.
@@ -1210,7 +1212,7 @@ cargo build --locked -p ml2drender-wasm --target wasm32-unknown-unknown --profil
 ```
 
 The `word-breaks` feature adds a dictionary that wraps long labels in Thai, Lao, Khmer and Burmese between words. The
-Python package and `@ml2drender/node` have it by default. In the Swift package and the CLI, `font-faces` turns it on
+Python package and `@ml2d/render-node` have it by default. In the Swift package and the CLI, `font-faces` turns it on
 too. The Wasm module asks the host's `Intl.Segmenter` instead.
 
 For the JS package pass the compiled module to `MapRenderer.init(style, {wasm})`.
@@ -1309,7 +1311,7 @@ rustup target add wasm32-wasip1  # once, for the WASM render suite
 pnpm test:render:wasm  # SIMD render tests → target/test-report/wasm/render/
 pnpm build:native      # Node-API addon → packages/ml2drender-node/native/
 pnpm test:node         # Node-API addon tests
-pnpm test:testing      # @ml2drender/testing against software WebGL (after pnpm build:wasm)
+pnpm test:testing      # @ml2d/testing against software WebGL (after pnpm build:wasm)
 pnpm test:python       # Python binding tests (uses uv)
 pnpm build:apple       # Swift package's XCFramework → crates/apple/ (then swift test --package-path crates/apple on macOS)
 pnpm build:docs        # API reference (TypeDoc) → target/docs/
@@ -1355,6 +1357,8 @@ performance changes with repeated benchmarks.
 
 The renderer uses the Cargo package name `ml2drender`. Its CLI and host bindings use the `ml2drender-*` prefix. Libraries that work independently of the renderer, such as `ml2d-projection`, [`ml2d-png`](crates/png/README.md) and [`ml2d-webp`](crates/webp/README.md), use `ml2d-*`.
 
+All npm packages use the `@ml2d` scope. The two renderer packages keep the directories `packages/ml2drender` and `packages/ml2drender-node`, because benchmarks compare checkouts by these paths and the upstream repository shares them.
+
 ```text
 crates/core/               rendering engine (sans-IO)
 crates/projection/         PROJJSON parsing and coordinate transforms (ml2d-projection)
@@ -1365,11 +1369,13 @@ crates/napi/               Node-API addon
 crates/python/             Python extension
 crates/apple/              Swift package and its C ABI (iOS, macOS)
 crates/cli/                test runner and native checks
-packages/ml2drender/       JavaScript API (WebAssembly)
-packages/ml2drender-node/  Node-API addon package
+packages/ml2drender/       JavaScript API (WebAssembly), @ml2d/render
+packages/ml2drender-node/  Node-API addon package, @ml2d/render-node
+packages/projection/       EPSG definitions, @ml2d/projection (not published yet)
+packages/testing/          browser tests of MapLibre GL JS apps, @ml2d/testing (not published yet)
 examples/browser/          demo (Vite + MapLibre GL JS)
-packages/ml2drender-react/   React components for interactive maps (not published yet)
-packages/ml2drender-svelte/  Svelte 5 components for interactive maps (not published yet)
+packages/react/            React components for interactive maps (not published yet)
+packages/svelte/           Svelte 5 components for interactive maps (not published yet)
 examples/react/            page using the React components
 examples/svelte/           page using the Svelte components
 examples/places/           one application in both, with browser tests

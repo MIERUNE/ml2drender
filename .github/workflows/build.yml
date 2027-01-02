@@ -1,5 +1,5 @@
 # Lint, build and test every package on every runtime, and keep what would be published as artifacts:
-#   npm         @ml2drender/wasm (TypeScript + WASM) and @ml2drender/node (the addon's loader) tarballs
+#   npm         @ml2d/render (TypeScript + WASM) and @ml2d/render-node (the addon's loader) tarballs
 #   napi-*      the Node-API addon of each platform (no Intel Mac on pull requests)
 #   wheel-*     the Python wheel of each platform (likewise; no sdist: installing never builds on the user's machine)
 #   apple       the Swift package's XCFramework (iOS, iOS simulator and macOS, arm64)
@@ -42,7 +42,8 @@ jobs:
         include:
           - { name: workspace, args: "" }
           - { name: font-faces, args: "-p ml2drender -p ml2drender-cli --features font-faces" }
-          - { name: gpu-prototype, args: "-p ml2drender --lib --features gpu-prototype" }
+          - { name: gpu-prototype, args: "-p ml2drender --lib --no-default-features --features gpu-prototype" }
+          - { name: gpu-with-cpu-buildings, args: "-p ml2drender --lib --features gpu-prototype,cpu-extrusion" }
           - { name: default, args: "-p ml2drender --lib" }
     name: rust (${{ matrix.name }})
     runs-on: ubuntu-latest
@@ -170,20 +171,20 @@ jobs:
         env:
           SOFTWARE_GPU: 1
       - name: Test on Node.js
-        run: pnpm --filter @ml2drender/wasm test
+        run: pnpm --filter @ml2d/render test
       # In the runner's Chrome, drawing in a worker and on the page's thread.
       - name: Test the React and Svelte packages
-        run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-places --workspace-concurrency 1 test
+        run: pnpm --filter @ml2d/react --filter @ml2d/svelte --filter demo-places --workspace-concurrency 1 test
       - name: Build the React and Svelte packages and examples
-        run: pnpm --filter @ml2drender/react --filter @ml2drender/svelte --filter demo-react --filter demo-svelte --filter demo-places build
+        run: pnpm --filter @ml2d/react --filter @ml2d/svelte --filter demo-react --filter demo-svelte --filter demo-places build
       - name: Test interruptible worker refreshes
         run: pnpm build:wasm:interruptible && node packages/ml2drender/tests/interruptible.ts
       - name: Test the Cloudflare Worker offline in workerd
         run: pnpm test:workers
-      - name: Test that @ml2drender/node gives what @ml2drender/wasm gives
+      - name: Test that @ml2d/render-node gives what @ml2d/render gives
         run: pnpm build:native && pnpm test:parity
       - name: Test the offline EPSG catalog on both renderers
-        run: pnpm --filter @ml2drender/epsg test
+        run: pnpm --filter @ml2d/projection test
       - name: Test on Deno
         working-directory: packages/ml2drender
         run: for t in single-flight shared-instance projected-view; do deno run --allow-read tests/$t.ts; done
@@ -193,9 +194,9 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/npm"
           cp README.md LICENSE packages/ml2drender/
-          pnpm --filter @ml2drender/wasm build
+          pnpm --filter @ml2d/render build
           (cd packages/ml2drender && pnpm pack --pack-destination "$RUNNER_TEMP/npm")
-          pnpm --filter @ml2drender/node build
+          pnpm --filter @ml2d/render-node build
           node scripts/npm-node.ts deps
           (cd packages/ml2drender-node && pnpm pack --pack-destination "$RUNNER_TEMP/npm")
       - name: Test the packed package
@@ -203,7 +204,7 @@ jobs:
           version=$(node -p "require('./packages/ml2drender/package.json').version")
           mkdir "$RUNNER_TEMP/installed" && cd "$RUNNER_TEMP/installed"
           echo '{ "type": "module" }' > package.json
-          pnpm add "$RUNNER_TEMP/npm/ml2drender-wasm-$version.tgz"
+          pnpm add "$RUNNER_TEMP/npm/ml2d-render-$version.tgz"
           cp "$GITHUB_WORKSPACE/packages/ml2drender/tests/installed.ts" . && node installed.ts
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -252,7 +253,7 @@ jobs:
       - id: diff
         run: |
           files=$(git diff --name-only HEAD^1 HEAD)
-          if echo "$files" | grep -qvE '\.md$|^docs/|^crates/(apple|napi|python)/|^packages/ml2drender-|^\.github/workflows/(advisories|bench|cache-replay|ci|fuzz|pages|publish|release|testing)[a-z-]*\.yml$'; then
+          if echo "$files" | grep -qvE '\.md$|^docs/|^crates/(apple|napi|python)/|^packages/(ml2drender-node|projection|react|svelte|testing)/|^\.github/workflows/(advisories|bench|cache-replay|ci|fuzz|pages|publish|release|testing)[a-z-]*\.yml$'; then
             echo webgpu=true >> "$GITHUB_OUTPUT"
           else
             echo webgpu=false >> "$GITHUB_OUTPUT"
@@ -279,7 +280,7 @@ jobs:
       - run: rustup toolchain install # rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build:wasm && pnpm --filter @ml2drender/wasm build
+      - run: pnpm build:wasm && pnpm --filter @ml2d/render build
       - run: pnpm --filter demo-browser build # with the Wasm of the prototype
       - name: Compare the prototype with the CPU renderer
         run: pnpm --filter demo-webgpu-prototype test

@@ -43,7 +43,7 @@ const { output } = await vite.build({
   build: { write: false, target: 'esnext', assetsInlineLimit: 0, rollupOptions: { input: join(import.meta.dirname, 'page.ts') } },
 }) as { output: { fileName: string; isEntry?: boolean; code?: string; source?: string | Uint8Array }[] };
 const entry = output.find(file => file.isEntry)!.fileName;
-const glJs = join(root, 'packages/ml2drender-testing/node_modules/maplibre-gl/dist');
+const glJs = join(root, 'packages/testing/node_modules/maplibre-gl/dist');
 
 // The same files as ../map-experience.ts. What a map asks for beyond them is downloaded once.
 const name = (url: string) => join(recorded, createHash('sha256').update(url).digest('hex').slice(0, 24));

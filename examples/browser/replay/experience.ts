@@ -1,5 +1,5 @@
-import { attachMapCanvas, createCanvasPresenter, createMapSession, createWorkerSession, type MapFrame, type StyleSpecification, type View } from '@ml2drender/wasm';
-import wasmUrl from '@ml2drender/wasm/renderer.wasm?url';
+import { attachMapCanvas, createCanvasPresenter, createMapSession, createWorkerSession, type MapFrame, type StyleSpecification, type View } from '@ml2d/render';
+import wasmUrl from '@ml2d/render/renderer.wasm?url';
 import { center, trajectory } from './trajectory.ts';
 import { labelStats, motionStats, panResponse } from './experience-metrics.ts';
 

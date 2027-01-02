@@ -30,7 +30,7 @@ This issue is closed. [ADR 0004](../decisions/0004-reactivity.md) was accepted o
 - `retryFailed()` recovered the failed tiles without moving the map.
 - With `retain-last-valid`, a broken expression left basemap switches and the camera working, and its diagnostic stayed on later camera updates.
 
-**What `<Map>` lacked.** Each version first needed the same 94 lines around the component: a second motion helper for flights, clicks and hover with their timing, and a way to keep the session. `<Map>` now offers `flyTo` and `easeTo`, `onClick` and `onHover`, and `getSession()`, and the lines are gone. The shared parts are `attachMapPicking` and `flyTo`/`easeTo` of `attachMapCanvas` in `@ml2drender/wasm`. The framework packages also default to `retain-last-valid`. Sessions created directly still default to `reject`.
+**What `<Map>` lacked.** Each version first needed the same 94 lines around the component: a second motion helper for flights, clicks and hover with their timing, and a way to keep the session. `<Map>` now offers `flyTo` and `easeTo`, `onClick` and `onHover`, and `getSession()`, and the lines are gone. The shared parts are `attachMapPicking` and `flyTo`/`easeTo` of `attachMapCanvas` in `@ml2d/render`. The framework packages also default to `retain-last-valid`. Sessions created directly still default to `reject`.
 
 **Limits, now part of the decision.**
 
@@ -65,7 +65,7 @@ A slow tile and a fading label can coexist. Polling on every animation frame unt
 
 ### Retry after a failed download
 
-The [Sans-IO principle](../decisions/0001-pure-rust-sans-io-core.md) leaves retry policy to the host. In progressive mode (`@ml2drender/wasm`), `createMapSession` accepts `retryPolicy: 'backoff' | 'manual'` (default `'backoff'`: 1s..60s exponential delay on later draws; `'manual'`: never retries automatically on pans, fades, or clock advances) and exposes `session.retryFailed()` on `DisplaySession` / `MapSession` to clear failure backoff and schedule a redraw immediately on host demand (coalescing repeated calls and skipping 404/`null` and pending downloads). Progressive subscriptions also pass per-subscription `AbortSignal`s so retiring a core or disposing detaches its consumers quietly without reporting cancellation as a download failure (while panning within one live core keeps departed tiles quieted rather than aborted so return trips and zoom previews can reuse them).
+The [Sans-IO principle](../decisions/0001-pure-rust-sans-io-core.md) leaves retry policy to the host. In progressive mode (`@ml2d/render`), `createMapSession` accepts `retryPolicy: 'backoff' | 'manual'` (default `'backoff'`: 1s..60s exponential delay on later draws; `'manual'`: never retries automatically on pans, fades, or clock advances) and exposes `session.retryFailed()` on `DisplaySession` / `MapSession` to clear failure backoff and schedule a redraw immediately on host demand (coalescing repeated calls and skipping 404/`null` and pending downloads). Progressive subscriptions also pass per-subscription `AbortSignal`s so retiring a core or disposing detaches its consumers quietly without reporting cancellation as a download failure (while panning within one live core keeps departed tiles quieted rather than aborted so return trips and zoom previews can reuse them).
 
 ### Proposed recovery contract
 

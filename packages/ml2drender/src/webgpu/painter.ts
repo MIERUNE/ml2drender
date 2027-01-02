@@ -13,7 +13,7 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 /** Draw on an offscreen canvas with WebGPU. Rejects where the browser has none. */
 export async function createPainter(invalidate: () => void, module?: WebAssembly.Module): Promise<GpuPainter> {
   if (module && !WebAssembly.Module.exports(module).some(({ name }) => name === 'renderer_gpu_reset')) {
-    throw new Error('WebGPU needs the Wasm module @ml2drender/wasm/webgpu.wasm');
+    throw new Error('WebGPU needs the Wasm module @ml2d/render/webgpu.wasm');
   }
   const canvas = new OffscreenCanvas(1, 1);
   let executor: Executor | undefined;
