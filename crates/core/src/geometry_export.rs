@@ -6,11 +6,10 @@ use crate::tile::RenderTile;
 use crate::{Error, LayerType, Renderer, hash, mvt};
 use serde_json::Value as J;
 use std::borrow::Cow;
-use std::rc::Rc;
 
 type Polygon = Vec<Vec<[f64; 2]>>;
 
-/// A building of a `fill-extrusion` layer: a feature of GeoJSON, or one polygon of a feature of a vector tile. Heights are in meters above the ground.
+/// A building of a `fill-extrusion` layer: one feature, which can have several polygons. Heights are in meters above the ground.
 pub struct ExportedBuilding {
     /// Index into [`ExportedBuildings::layers`].
     pub layer: usize,
@@ -38,22 +37,26 @@ pub struct ExportedLayer {
 pub struct ExportedBuildings {
     pub layers: Vec<ExportedLayer>,
     pub buildings: Vec<ExportedBuilding>,
-    /// Buildings that tiles had cut.
+    /// Buildings joined from several tiles.
     pub joined: usize,
-    /// Those of `joined` that no ID connects. Touching buildings with equal properties became one, without an ID.
+    /// Those of `joined` that no ID connects. Touching buildings with equal properties may have become one.
     pub unidentified: usize,
     /// Buildings that lost a roof shape, a pattern or rounded corners.
     pub simplified: usize,
 }
 
-/// A polygon of a feature in one tile.
-struct Piece {
-    tile: RenderTile,
+struct Part {
     rings: Polygon,
     bounds: [[f64; 2]; 2],
     /// It reaches over an edge of its tile, so other tiles may have more of it.
     cut: bool,
-    styled: Rc<StyledBuilding>,
+}
+
+/// A feature in one tile.
+struct Piece {
+    tile: RenderTile,
+    parts: Vec<Part>,
+    styled: StyledBuilding,
 }
 
 impl Piece {
@@ -61,17 +64,51 @@ impl Piece {
         self.styled.feature.id.as_ref().map(mvt::FeatureId::state_key)
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
-        (0..2).all(|k| self.bounds[0][k] <= other.bounds[1][k] && other.bounds[0][k] <= self.bounds[1][k])
+    /// Another tile has a polygon that overlaps one of these at the edge.
+    fn meets(&self, other: &Self) -> bool {
+        let cut = |piece: &'_ Self| piece.parts.iter().filter(|p| p.cut).map(|p| p.bounds).collect::<Vec<_>>();
+        let others = if self.tile == other.tile { Vec::new() } else { cut(other) };
+        !others.is_empty()
+            && cut(self).iter().any(|a| others.iter().any(|b| (0..2).all(|k| a[0][k] <= b[1][k] && b[0][k] <= a[1][k])))
     }
 }
 
-/// Which pieces another tile continues under the same ID. Some tilesets number the features of each tile, and some
-/// merge buildings in each tile, under the ID of one of them.
-fn continued(pieces: &[Piece]) -> Vec<bool> {
-    let cut: Vec<&Piece> = pieces.iter().filter(|p| p.cut).collect();
-    let same = |p: &Piece, o: &Piece| o.tile != p.tile && p.id().is_some() && o.id() == p.id() && o.overlaps(p);
-    pieces.iter().map(|p| p.cut && cut.iter().any(|o| same(p, o))).collect()
+/// Group the pieces of each feature, given those with equal properties. Pieces that meet at a tile edge join by ID.
+/// Without the same ID on the other side they join by their properties, since some tilesets number each tile.
+fn features(pieces: Vec<Piece>, stable_ids: bool) -> Vec<Vec<Piece>> {
+    let n = pieces.len();
+    let mut group: Vec<usize> = (0..n).collect();
+    let mut join = |a: usize, b: usize| {
+        let (from, to) = (group[a].max(group[b]), group[a].min(group[b]));
+        group.iter_mut().filter(|g| **g == from).for_each(|g| *g = to);
+    };
+    let same_id = |a: usize, b: usize| pieces[a].id().is_some() && pieces[a].id() == pieces[b].id();
+    let mut found = vec![false; n];
+    let mut others = Vec::new();
+    for a in 0..n {
+        for b in a + 1..n {
+            if stable_ids && same_id(a, b) {
+                join(a, b);
+            } else if pieces[a].meets(&pieces[b]) {
+                if same_id(a, b) {
+                    join(a, b);
+                    (found[a], found[b]) = (true, true);
+                } else if !stable_ids || pieces[a].id().is_none() && pieces[b].id().is_none() {
+                    others.push((a, b));
+                }
+            }
+        }
+    }
+    for (a, b) in others {
+        if !found[a] && !found[b] {
+            join(a, b);
+        }
+    }
+    let mut out = hash::IndexMap::<usize, Vec<Piece>>::default();
+    for (piece, group) in pieces.into_iter().zip(group) {
+        out.entry(group).or_default().push(piece);
+    }
+    out.into_values().collect()
 }
 
 /// The polygons of a feature. A ring that turns like the first one starts another polygon.
@@ -105,27 +142,6 @@ fn id_json(id: &mvt::FeatureId) -> J {
     }
 }
 
-impl ExportedBuildings {
-    fn add(&mut self, layer: usize, id: Option<&mvt::FeatureId>, s: &StyledBuilding, polygons: Vec<Polygon>) {
-        if polygons.is_empty() {
-            return;
-        }
-        self.simplified += usize::from(s.simplified);
-        let properties = s.feature.feature.properties.to_object();
-        self.buildings.push(ExportedBuilding {
-            layer,
-            id: id.map(id_json),
-            properties: properties.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect(),
-            polygons,
-            height: s.height,
-            base: s.base,
-            opacity: s.opacity,
-            wall: s.wall,
-            roof: s.roof,
-        });
-    }
-}
-
 impl Renderer {
     /// The buildings in the tiles of the view. Call [`Renderer::enable_feature_queries`] before `needs`, so that
     /// they have all their properties.
@@ -156,11 +172,9 @@ impl Renderer {
                 for styled in render::styled_buildings(layer, &ctx, &tf) {
                     let source = &tile_layer.features[styled.feature.index];
                     let rings = source.geometry.iter().map(|ring| ring.iter().map(|p| p.map(f64::from)).collect());
-                    let polygons = split(rings.collect());
-                    let styled = Rc::new(styled);
-                    let key = CutKey(index, styled.feature.feature.properties.to_object());
-                    let group = groups.entry(key).or_default();
-                    for mut rings in polygons {
+                    let world = |p: [f64; 2]| -> [f64; 2] { std::array::from_fn(|k| (origin[k] + p[k] / e) / n) };
+                    let mut parts = Vec::new();
+                    for mut rings in split(rings.collect()) {
                         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
                         for p in rings.iter().flatten() {
                             for k in 0..2 {
@@ -171,50 +185,42 @@ impl Renderer {
                         if (0..2).any(|k| hi[k] <= 0. || lo[k] >= e) {
                             continue;
                         }
-                        let world = |p: [f64; 2]| -> [f64; 2] { std::array::from_fn(|k| (origin[k] + p[k] / e) / n) };
                         rings.iter_mut().flatten().for_each(|p| *p = world(*p));
-                        group.push(Piece {
-                            tile: rt,
-                            rings,
-                            bounds: [lo, hi].map(world),
-                            cut: (0..2).any(|k| lo[k] < 0. || hi[k] > e),
-                            styled: Rc::clone(&styled),
-                        });
+                        let cut = (0..2).any(|k| lo[k] < 0. || hi[k] > e);
+                        parts.push(Part { rings, bounds: [lo, hi].map(world), cut });
+                    }
+                    if !parts.is_empty() {
+                        let key = CutKey(index, styled.feature.feature.properties.to_object());
+                        groups.entry(key).or_default().push(Piece { tile: rt, parts, styled });
                     }
                 }
             }
-            // Tiles can merge many buildings into a feature, so each polygon is a building there.
-            // The features of GeoJSON are as the user made them.
-            let whole = src.kind == SourceKind::GeoJson;
-            for pieces in groups.into_values() {
-                let continued = if whole { Vec::new() } else { continued(&pieces) };
-                // By ID, without one for those joined by their properties.
-                let mut joins = hash::IndexMap::<Option<String>, Vec<Piece>>::default();
-                for (i, mut piece) in pieces.into_iter().enumerate() {
-                    let id = piece.id().filter(|_| whole || continued[i]).map(Cow::into_owned);
-                    if id.is_some() || piece.cut {
-                        joins.entry(id).or_default().push(piece);
-                        continue;
-                    }
-                    for polygon in union(std::mem::take(&mut piece.rings)) {
-                        out.add(index, piece.styled.feature.id.as_ref(), &piece.styled, vec![polygon]);
-                    }
+            // A GeoJSON feature has the same ID in every tile.
+            let stable_ids = src.kind == SourceKind::GeoJson;
+            for mut pieces in groups.into_values().flat_map(|pieces| features(pieces, stable_ids)) {
+                let one_id = pieces.iter().all(|p| p.id() == pieces[0].id());
+                let joined = pieces.len() > 1;
+                let parts = pieces.iter_mut().flat_map(|p| std::mem::take(&mut p.parts));
+                let polygons = union(parts.flat_map(|p| p.rings).collect());
+                if polygons.is_empty() {
+                    continue;
                 }
-                for (key, mut pieces) in joins {
-                    let cut = pieces.iter().any(|p| p.cut);
-                    let polygons = union(pieces.iter_mut().flat_map(|p| std::mem::take(&mut p.rings)).collect());
-                    let styled = &pieces[0].styled;
-                    if key.is_some() && whole {
-                        out.joined += usize::from(cut);
-                        out.add(index, styled.feature.id.as_ref(), styled, polygons);
-                        continue;
-                    }
-                    out.joined += polygons.len();
-                    out.unidentified += if key.is_some() { 0 } else { polygons.len() };
-                    for polygon in polygons {
-                        out.add(index, styled.feature.id.as_ref().filter(|_| key.is_some()), styled, vec![polygon]);
-                    }
-                }
+                let s = &pieces[0].styled;
+                out.joined += usize::from(joined);
+                out.unidentified += usize::from(joined && (!one_id || pieces[0].id().is_none()));
+                out.simplified += usize::from(s.simplified);
+                let properties = s.feature.feature.properties.to_object();
+                out.buildings.push(ExportedBuilding {
+                    layer: index,
+                    id: s.feature.id.as_ref().filter(|_| one_id).map(id_json),
+                    properties: properties.iter().map(|(k, v)| (k.to_string(), v.to_json())).collect(),
+                    polygons,
+                    height: s.height,
+                    base: s.base,
+                    opacity: s.opacity,
+                    wall: s.wall,
+                    roof: s.roof,
+                });
             }
         }
         Ok(out)
@@ -294,12 +300,17 @@ mod tests {
             vec![building(7, 9., vec![[E - 100, 2000, E + 60, 2100], [100, 100, 200, 200]])],
             vec![building(8, 9., vec![[-60, 2000, 60, 2100]])],
         );
-        // A merged feature gives a building for each polygon.
-        assert_eq!((out.buildings.len(), out.joined, out.unidentified), (2, 1, 1));
-        assert_eq!(out.buildings[0].id, None);
-        assert!((area(&out.buildings[0]) - 16000.).abs() < 1.);
-        assert_eq!(out.buildings[1].id, Some(json!(7)));
-        assert!((area(&out.buildings[1]) - 10000.).abs() < 1.);
+        // The other polygon of the feature stays with it.
+        assert_eq!((out.buildings.len(), out.joined, out.unidentified), (1, 1, 1));
+        assert_eq!((&out.buildings[0].id, out.buildings[0].polygons.len()), (&None, 2));
+        assert!((area(&out.buildings[0]) - 26000.).abs() < 1.);
+    }
+
+    #[test]
+    fn a_cut_feature_without_a_neighbor_keeps_its_id() {
+        let out = export(vec![building(7, 9., vec![[E - 100, 2000, E + 60, 2100]])], vec![]);
+        assert_eq!((out.buildings.len(), out.joined), (1, 0));
+        assert_eq!(out.buildings[0].id, Some(json!(7)));
     }
 
     #[test]

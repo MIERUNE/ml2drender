@@ -114,11 +114,11 @@ impl Frame {
     }
 }
 
-/// The middle of the bounds of a building, in Web Mercator.
-fn middle(b: &ExportedBuilding) -> [f64; 2] {
-    let points = || b.polygons.iter().flatten().flatten();
+/// The middle of the bounds of a polygon, in Web Mercator.
+fn middle(rings: &[Vec<[f64; 2]>]) -> [f64; 2] {
     [0, 1].map(|k| {
-        let (lo, hi) = points().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
+        let points = rings.iter().flatten();
+        let (lo, hi) = points.fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p[k]), hi.max(p[k])));
         (lo + hi) / 2.
     })
 }
@@ -192,9 +192,18 @@ fn assemble(exported: &ExportedBuildings, frame: &Frame, half: [f64; 2], png: &[
         let mut mesh = Mesh::default();
         let mut translucent = false;
         for b in exported.buildings.iter().filter(|b| b.layer == i) {
-            let middle = middle(b);
-            // A building belongs to the area that has its middle. It stays whole.
-            if (0..2).any(|k| !(-half[k]..half[k]).contains(&(middle[k] - frame.origin[k]))) {
+            // A polygon belongs to the area that has its middle. It stays whole.
+            let inside = |rings: &&Vec<Vec<[f64; 2]>>| {
+                let middle = middle(rings);
+                (0..2).all(|k| (-half[k]..half[k]).contains(&(middle[k] - frame.origin[k])))
+            };
+            let polygons: Vec<Vec<Vec<Ground>>> = b
+                .polygons
+                .iter()
+                .filter(inside)
+                .map(|rings| rings.iter().map(|ring| ring.iter().map(|&p| frame.at(p)).collect()).collect())
+                .collect();
+            if polygons.is_empty() {
                 continue;
             }
             if b.height <= b.base {
@@ -206,11 +215,6 @@ fn assemble(exported: &ExportedBuildings, frame: &Frame, half: [f64; 2], png: &[
                 table.rows.push((b.id.as_ref(), &b.properties));
                 table.rows.len() as u32 - 1
             });
-            let polygons: Vec<Vec<Vec<Ground>>> = b
-                .polygons
-                .iter()
-                .map(|rings| rings.iter().map(|ring| ring.iter().map(|&p| frame.at(p)).collect()).collect())
-                .collect();
             translucent |= b.opacity < 1.;
             count += 1;
             let &ExportedBuilding { height, base, wall, roof, opacity, .. } = b;
@@ -290,7 +294,7 @@ fn assemble(exported: &ExportedBuildings, frame: &Frame, half: [f64; 2], png: &[
     }
     let mut report = format!("{count} buildings, {triangles} triangles\n");
     for (n, text) in [
-        (exported.joined, "buildings on tile edges of the covering tiles were joined"),
+        (exported.joined, "buildings in the covering tiles were joined from several tiles"),
         (exported.unidentified, "of these by equal properties, so touching buildings may have become one"),
         (exported.simplified, "buildings lost a roof shape, a pattern or rounded corners"),
         (flat, "buildings without a height were left out"),
