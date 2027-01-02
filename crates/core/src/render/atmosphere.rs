@@ -195,14 +195,54 @@ impl Atmosphere {
             }
             return;
         };
-        // The cache relies on the symmetry of a camera that looks straight down.
+        // The cache relies on the symmetry of a camera that looks straight down,
+        // but each row is still monotone on either side of its closest approach
+        // to the globe axis, so the same adaptive span subdivision applies.
         if let Some(axis) = tilt {
             let ([x0, y0, x1, y1], w) = (target.clip, target.w);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
             let middle = [w, target.h].map(|n| n as f32 * 0.5);
-            for (y, x) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))) {
-                let ray = normalize([x as f32 + 0.5 - middle[0], middle[1] - y as f32 - 0.5, -focal]);
-                if let Some((rgba, _)) = integrate(camera, turn(upright(ray, roll), axis), sun, &[]) {
-                    screen(&mut target.px[y * w + x], rgba.map(|v| v * blend));
+            let ux = turn(upright([1., 0., 0.], roll), axis);
+            let ux64 = ux.map(f64::from);
+            for y in y0..y1 {
+                let dy = middle[1] - y as f32 - 0.5;
+                // Find the column where the row's ray plane comes closest to the -z globe axis
+                // so that both half-rows have monotone distance to the concentric spheres.
+                let p0 = turn(upright([-middle[0], dy, -focal], roll), axis).map(f64::from);
+                let s0 = -(p0[0] * ux64[0] + p0[1] * ux64[1] + p0[2] * ux64[2]);
+                let pp = [p0[0] + s0 * ux64[0], p0[1] + s0 * ux64[1], p0[2] + s0 * ux64[2]];
+                let mid = if pp[2] < -1e-9 {
+                    let pp2 = pp[0] * pp[0] + pp[1] * pp[1] + pp[2] * pp[2];
+                    let s_star = s0 + ux64[2] * pp2 / pp[2];
+                    (s_star - 0.5).round().clamp(x0 as f64, x1 as f64) as usize
+                } else if ux64[2] < 0. {
+                    x1
+                } else {
+                    x0
+                };
+                let mut sample = |x: usize| {
+                    let ray = normalize([x as f32 + 0.5 - middle[0], dy, -focal]);
+                    integrate(camera, turn(upright(ray, roll), axis), sun, &[])
+                        .map(|(rgba, ground)| (rgba.map(|v| v * blend), ground))
+                };
+                let row = &mut target.px[y * w..(y + 1) * w];
+                for range in [x0..mid, mid..x1] {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let last = range.end - 1;
+                    let mut left = sample(range.start);
+                    for x in (range.start..last).step_by(SPAN) {
+                        let end = (x + SPAN).min(last);
+                        let right = sample(end);
+                        shade_span(&mut row[x..end], x, left, right, &mut sample);
+                        left = right;
+                    }
+                    if let Some((rgba, _)) = left {
+                        screen(&mut row[last], rgba);
+                    }
                 }
             }
             return;
@@ -1562,6 +1602,67 @@ mod tests {
                 }
                 assert_eq!(px, expected, "width {length}, pixel {i}");
             }
+        }
+    }
+
+    #[test]
+    fn tilted_and_rolled_adaptive_spans_match_direct_ray_marching() {
+        let style =
+            r#"{"version":8,"sources":{},"projection":{"type":"globe"},"sky":{"atmosphere-blend":1},"layers":[]}"#;
+        let mut renderer = crate::Renderer::new(
+            style,
+            View {
+                center: [10., 35.],
+                zoom: 2.5,
+                bearing: 15.,
+                width: 96,
+                height: 80,
+                pixel_ratio: 1.,
+                tiled: false,
+                margin: 0,
+            },
+        )
+        .unwrap();
+        let env = crate::expression::Environment::at_zoom(2.5);
+        let transitions = PaintTransitions::default();
+        for (pitch, roll) in [(35., 0.), (60., 25.), (75., -40.)] {
+            renderer.set_pitch(pitch);
+            renderer.set_roll(roll);
+            let Some(crate::ActiveProjection::Globe { view, warp }) = renderer.projection.active() else {
+                panic!("expected globe projection");
+            };
+            let atmo = renderer.style.atmosphere.as_ref().expect("atmosphere");
+            let Air { camera, focal, sun, blend, tilt, roll: roll_sc } =
+                atmo.air(view, warp, &env, &transitions, false).expect("air");
+            let axis = tilt.expect("tilted");
+            let (w, h) = (96usize, 80usize);
+            let mut adaptive = Target::new(w, h);
+            let mut direct = Target::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let px = if y > h / 3 { [40, 80, 120, 255] } else { [0, 0, 0, 0] };
+                    adaptive.px[y * w + x] = px;
+                    direct.px[y * w + x] = px;
+                }
+            }
+            atmo.draw(&mut adaptive, view, warp, &env, &transitions, false, false);
+            let middle = [w, h].map(|n| n as f32 * 0.5);
+            for y in 0..h {
+                for x in 0..w {
+                    let ray = normalize([x as f32 + 0.5 - middle[0], middle[1] - y as f32 - 0.5, -focal]);
+                    if let Some((rgba, _)) = integrate(camera, turn(upright(ray, roll_sc), axis), sun, &[]) {
+                        screen(&mut direct.px[y * w + x], rgba.map(|v| v * blend));
+                    }
+                }
+            }
+            let max_diff = adaptive
+                .px
+                .iter()
+                .zip(&direct.px)
+                .flat_map(|(a, b)| (0..4).map(move |c| a[c].abs_diff(b[c])))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 1, "pitch={pitch} roll={roll} max_diff={max_diff}");
         }
     }
 }

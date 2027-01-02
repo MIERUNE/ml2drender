@@ -71,8 +71,18 @@ pub(crate) fn draw(
             // Subdivided like the circles of GL JS (`granularitySettingsGlobe.circle = 3`).
             let grid = globe.as_ref().and_then(|globe| globe.grid(shifted, f64::from(radius + stroke_width)));
             if let Some(grid) = grid {
-                for (p, uv) in circle_triangles(&grid) {
-                    raster::triangle(target, None, p, uv, &mut shade);
+                cfg_select! {
+                    simd => {
+                        let mut shade4 = |e: &[crate::render::v128::v128; 2], k: &x4::K| circle4.shade(e, k);
+                        for (p, uv) in circle_triangles(&grid) {
+                            x4::triangle(target, None, p, uv, &mut shade, &mut shade4);
+                        }
+                    }
+                    _ => {
+                        for (p, uv) in circle_triangles(&grid) {
+                            raster::triangle(target, None, p, uv, &mut shade);
+                        }
+                    }
                 }
                 if let Some(index) = &mut index {
                     index.circle(Hit::globe(c, grid));

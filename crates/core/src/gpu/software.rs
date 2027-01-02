@@ -65,8 +65,7 @@ impl Renderer {
                 "perspective requires a map viewport without margins and pitch in 0..=60".into(),
             ));
         }
-        let direct =
-            !projected && !self.lifts_ground() && !self.style.layers.iter().any(|l| self.line_height(l).is_some());
+        let direct = !projected && !self.lifts_ground() && !self.needs_software_surface(false);
         if !direct && self.turns_screen() {
             return Err(Error::Unsupported("roll with terrain, elevated lines or the perspective of a globe".into()));
         }
@@ -606,7 +605,56 @@ fn paint_lines(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], rows:
 }
 
 fn blend_surface(output: &mut [Pixel], surface: &[Pixel]) {
-    for (dst, &src) in output.iter_mut().zip(surface) {
+    #[cfg(simd)]
+    let start = {
+        let (d_chunks, _) = output.as_chunks_mut::<4>();
+        let (s_chunks, _) = surface.as_chunks::<4>();
+        if !d_chunks.is_empty() {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                use fearless_simd::{f32x4, i32x4, prelude::*, u32x4};
+                let zero = u32x4::splat(simd, 0);
+                let mask255 = u32x4::splat(simd, 255);
+                let alpha_ff = u32x4::splat(simd, 0xff00_0000);
+                let f255 = f32x4::splat(simd, 255.);
+                let half = f32x4::splat(simd, 0.5);
+                let max255 = i32x4::splat(simd, 255);
+                for (dc, sc) in d_chunks.iter_mut().zip(s_chunks) {
+                    let src = u32x4::from_slice(simd, &sc.map(u32::from_le_bytes));
+                    let sa = src >> 24;
+                    let any = !sa.simd_eq(zero);
+                    if !any.any_true() {
+                        continue;
+                    }
+                    if sa.simd_eq(mask255).all_true() {
+                        *dc = *sc;
+                        continue;
+                    }
+                    let dst = u32x4::from_slice(simd, &dc.map(u32::from_le_bytes));
+                    if (dst & alpha_ff).simd_eq(alpha_ff).all_true() {
+                        let rest = (mask255 - sa).to_float::<f32x4<_>>() / f255;
+                        let mut out = alpha_ff;
+                        for shift in [0u32, 8, 16] {
+                            let s = ((src >> shift) & mask255).to_float::<f32x4<_>>();
+                            let d = ((dst >> shift) & mask255).to_float::<f32x4<_>>();
+                            let v = (s + d * rest + half).to_int_precise::<i32x4<_>>().min(max255).bitcast::<u32x4<_>>();
+                            out |= v << shift;
+                        }
+                        *dc = any.select(out, dst).to_array().map(u32::to_le_bytes);
+                        continue;
+                    }
+                    for (d, &s) in dc.iter_mut().zip(sc) {
+                        if s[3] > 0 {
+                            over(d, s);
+                        }
+                    }
+                }
+            });
+        }
+        d_chunks.len() * 4
+    };
+    #[cfg(not(simd))]
+    let start = 0;
+    for (dst, &src) in output[start..].iter_mut().zip(&surface[start..]) {
         if src[3] > 0 {
             over(dst, src);
         }
@@ -708,32 +756,57 @@ fn globe_terrain(
     let mut points = [[0.; 3]; 3];
     let mut varying = [[0.; 5]; 3];
     let mut n = 0;
+    let (half_w, half_h) = (w as f64 * 0.5, h as f64 * 0.5);
+    let (wf, hf) = (w as f64, h as f64);
+    let lit = lighting > 0.;
     ground.triangles(|p, v| {
         points[n] = p;
         varying[n] = v;
         n += 1;
-        if n == 3 {
-            rasterize_with_discard([w, h], depth, points, |i, _, b| {
-                let at = |k: usize| dot(b, varying.map(|v| v[k]));
-                let q = at(2);
-                if q <= 0. {
-                    return false;
-                }
-                let xy = [w as f64 * 0.5 + at(0) / q, h as f64 * 0.5 + at(1) / q];
-                if !(0. ..w as f64).contains(&xy[0]) || !(0. ..h as f64).contains(&xy[1]) {
-                    return false;
-                }
-                output[i] = sample(map, [w, h], xy);
-                if lighting > 0. {
-                    let scale = 1. + (at(3) / at(4) - 1.) * lighting;
-                    for c in &mut output[i][..3] {
-                        *c = (f64::from(*c) * scale).round() as u8;
+        if n < 3 {
+            return;
+        }
+        n = 0;
+        let v = points.map(|p| p.map(f64::from));
+        let [ax, ay] = [v[1][0] - v[0][0], v[1][1] - v[0][1]];
+        let [bx, by] = [v[2][0] - v[0][0], v[2][1] - v[0][1]];
+        let area = ax * by - ay * bx;
+        if area == 0. || !area.is_finite() {
+            return;
+        }
+        let along = |values: [f64; 3]| {
+            let (a, b) = (values[1] - values[0], values[2] - values[0]);
+            [values[0], (a * by - b * ay) / area, (b * ax - a * bx) / area]
+        };
+        let [z0, zx, zy] = along(v.map(|p| p[2]));
+        let planes: [[f64; 3]; 5] = std::array::from_fn(|k| along(varying.map(|c| c[k])));
+        for_each_run(w, h, v.map(|[x, y, _]| [x, y]), |y, x0, x1| {
+            let (dx, dy) = (x0 as f64 + 0.5 - v[0][0], y as f64 + 0.5 - v[0][1]);
+            let mut z = z0 + zx * dx + zy * dy;
+            let mut cur: [f64; 5] = std::array::from_fn(|k| planes[k][0] + planes[k][1] * dx + planes[k][2] * dy);
+            let row = y * w + x0..y * w + x1;
+            for (d, out) in depth[row.clone()].iter_mut().zip(&mut output[row]) {
+                let zf = z as f32;
+                if zf < *d && cur[2] > 0. {
+                    let inv_q = 1. / cur[2];
+                    let xy = [half_w + cur[0] * inv_q, half_h + cur[1] * inv_q];
+                    if xy[0] >= 0. && xy[0] < wf && xy[1] >= 0. && xy[1] < hf {
+                        *d = zf;
+                        *out = sample(map, [w, h], xy);
+                        if lit {
+                            let scale = 1. + (cur[3] / cur[4] - 1.) * lighting;
+                            for c in &mut out[..3] {
+                                *c = (f64::from(*c) * scale).round() as u8;
+                            }
+                        }
                     }
                 }
-                true
-            });
-            n = 0;
-        }
+                z += zx;
+                for k in 0..5 {
+                    cur[k] += planes[k][1];
+                }
+            }
+        });
     });
 }
 
@@ -775,17 +848,76 @@ fn shade(size: [usize; 2], depth: &mut [f32], surface: &mut [Pixel], p: [Point; 
     let color: [[f64; 3]; 4] = std::array::from_fn(|k| along(colors.map(|c| c[k])));
     let even = colors[0] == colors[1] && colors[0] == colors[2];
     let first = colors[0].map(|c| (c + 0.5) as u8);
+    #[cfg(simd)]
+    let first_u32 = u32::from_le_bytes(first);
     for_each_run(size[0], size[1], v.map(|[x, y, _]| [x, y]), |y, x0, x1| {
         let (dx, dy) = (x0 as f64 + 0.5 - v[0][0], y as f64 + 0.5 - v[0][1]);
         let z = z0 + zx * dx + zy * dy;
         let start = color.map(|[c, x, y]| (c + x * dx + y * dy) as f32 + 0.5);
         let step = color.map(|c| c[1] as f32);
         let row = y * size[0] + x0..y * size[0] + x1;
-        for (i, (depth, pixel)) in depth[row.clone()].iter_mut().zip(&mut surface[row]).enumerate() {
-            let z = (z + zx * i as f64) as f32;
+        let depth_row = &mut depth[row.clone()];
+        let surf_row = &mut surface[row];
+        #[cfg(simd)]
+        let done = {
+            let (d_chunks, _) = depth_row.as_chunks_mut::<4>();
+            let (s_chunks, _) = surf_row.as_chunks_mut::<4>();
+            if !d_chunks.is_empty() {
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    use fearless_simd::{f32x4, i32x4, prelude::*, u32x4};
+                    let lanes = f32x4::from_slice(simd, &[0., 1., 2., 3.]);
+                    let step4 = f32x4::splat(simd, 4.);
+                    let mut idx = lanes;
+                    let z_base = f32x4::splat(simd, z as f32);
+                    let z_step = f32x4::splat(simd, zx as f32);
+                    if even {
+                        let cv = u32x4::splat(simd, first_u32);
+                        for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter_mut()) {
+                            let zv = z_base + z_step * idx;
+                            let cur_d = f32x4::from_slice(simd, dc);
+                            let nearer = zv.simd_lt(cur_d);
+                            if nearer.any_true() {
+                                let old = u32x4::from_slice(simd, &sc.map(u32::from_le_bytes));
+                                *dc = nearer.select(zv, cur_d).to_array();
+                                *sc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
+                            }
+                            idx += step4;
+                        }
+                    } else {
+                        let c_base = start.map(|c| f32x4::splat(simd, c));
+                        let c_step = step.map(|c| f32x4::splat(simd, c));
+                        let zero = f32x4::splat(simd, 0.);
+                        let max255 = i32x4::splat(simd, 255);
+                        for (dc, sc) in d_chunks.iter_mut().zip(s_chunks.iter_mut()) {
+                            let zv = z_base + z_step * idx;
+                            let cur_d = f32x4::from_slice(simd, dc);
+                            let nearer = zv.simd_lt(cur_d);
+                            if nearer.any_true() {
+                                let mut cv = u32x4::splat(simd, 0);
+                                for k in 0..4 {
+                                    let v = (c_base[k] + c_step[k] * idx).max_precise(zero);
+                                    let b = v.to_int_precise::<i32x4<_>>().min(max255).bitcast::<u32x4<_>>();
+                                    cv |= b << (k as u32 * 8);
+                                }
+                                let old = u32x4::from_slice(simd, &sc.map(u32::from_le_bytes));
+                                *dc = nearer.select(zv, cur_d).to_array();
+                                *sc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
+                            }
+                            idx += step4;
+                        }
+                    }
+                });
+            }
+            d_chunks.len() * 4
+        };
+        #[cfg(not(simd))]
+        let done = 0;
+        for (i, (depth, pixel)) in depth_row[done..].iter_mut().zip(&mut surf_row[done..]).enumerate() {
+            let k = done + i;
+            let z = (z + zx * k as f64) as f32;
             if z < *depth {
                 *depth = z;
-                *pixel = if even { first } else { std::array::from_fn(|k| (start[k] + step[k] * i as f32) as u8) };
+                *pixel = if even { first } else { std::array::from_fn(|c| (start[c] + step[c] * k as f32) as u8) };
             }
         }
     });
@@ -911,7 +1043,25 @@ fn ground_effects(
             on_ground(x + z * sx * tilt.meter, y + z * sy * tilt.meter)
         });
         cover(p, &mut |y, x0, x1| {
-            for pixel in &mut mask[y * w + x0..y * w + x1] {
+            let slice = &mut mask[y * w + x0..y * w + x1];
+            #[cfg(simd)]
+            let start = {
+                let (chunks, _) = slice.as_chunks_mut::<16>();
+                if !chunks.is_empty() {
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        use fearless_simd::{prelude::*, u8x16};
+                        let av = u8x16::splat(simd, alpha);
+                        for chunk in chunks.iter_mut() {
+                            let cur = u8x16::from_slice(simd, chunk);
+                            *chunk = cur.max(av).to_array();
+                        }
+                    });
+                }
+                chunks.len() * 16
+            };
+            #[cfg(not(simd))]
+            let start = 0;
+            for pixel in &mut slice[start..] {
                 *pixel = (*pixel).max(alpha);
             }
         });
@@ -935,8 +1085,45 @@ fn ground_effects(
             let ([start, py], [next, _]) = (at(x0), at(x0 + 1));
             let [dx, dy, start, py, step] = [dx, dy, start - x, py - y, next - start].map(|v| v as f32);
             let [per_len, per_r, alpha] = [1. / len, 1. / r, alpha].map(|v| v as f32);
-            for (i, pixel) in mask[row * w + x0..row * w + x1].iter_mut().enumerate() {
-                let px = start + step * i as f32;
+            let slice = &mut mask[row * w + x0..row * w + x1];
+            #[cfg(simd)]
+            let done = {
+                let (chunks, _) = slice.as_chunks_mut::<4>();
+                if !chunks.is_empty() {
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        use fearless_simd::{f32x4, i32x4, prelude::*};
+                        let zero = f32x4::splat(simd, 0.);
+                        let one = f32x4::splat(simd, 1.);
+                        let half = f32x4::splat(simd, 0.5);
+                        let dxv = f32x4::splat(simd, dx);
+                        let pyv = f32x4::splat(simd, py);
+                        let pydy = f32x4::splat(simd, py * dy);
+                        let dyv = f32x4::splat(simd, dy);
+                        let per_len_v = f32x4::splat(simd, per_len);
+                        let per_r_v = f32x4::splat(simd, per_r);
+                        let alpha_v = f32x4::splat(simd, alpha);
+                        let step4 = f32x4::splat(simd, step * 4.);
+                        let mut px = f32x4::splat(simd, start)
+                            + f32x4::splat(simd, step) * f32x4::from_slice(simd, &[0., 1., 2., 3.]);
+                        for chunk in chunks.iter_mut() {
+                            let t = ((px * dxv + pydy) * per_len_v).max_precise(zero).min_precise(one);
+                            let a = px - t * dxv;
+                            let b = pyv - t * dyv;
+                            let shade = (alpha_v * (one - (a * a + b * b).sqrt() * per_r_v) + half).max_precise(zero);
+                            let vals = shade.to_int_precise::<i32x4<_>>().to_array();
+                            for (pixel, v) in chunk.iter_mut().zip(vals) {
+                                *pixel = (*pixel).max(v.min(255) as u8);
+                            }
+                            px += step4;
+                        }
+                    });
+                }
+                chunks.len() * 4
+            };
+            #[cfg(not(simd))]
+            let done = 0;
+            for (i, pixel) in slice[done..].iter_mut().enumerate() {
+                let px = start + step * (done + i) as f32;
                 let t = ((px * dx + py * dy) * per_len).clamp(0., 1.);
                 let (a, b) = (px - t * dx, py - t * dy);
                 let shade = alpha * (1. - (a * a + b * b).sqrt() * per_r) + 0.5;
@@ -1040,15 +1227,74 @@ fn paint_patterned(
                 n = 0;
                 // Recover near / w from the depth to interpolate in perspective.
                 let near = points.map(|p| (1. - f64::from(p[2])).max(1e-9));
-                rasterize(size, depth, points, |i, _, b| {
-                    let w: [f64; 3] = std::array::from_fn(|k| b[k] * near[k]);
-                    let sum = w.iter().sum::<f64>();
-                    let [nx, ny, nz, above, u, v] =
-                        std::array::from_fn(|k| dot(w, varying.map(|corner| corner[k])) / sum);
-                    let length = dot([nx, ny, nz], [nx, ny, nz]).sqrt().max(1e-12);
-                    let [grad, ao] = if is_wall { wall_shade(above, height, wall) } else { [1., 0.] };
-                    let light = light.pattern([nx, ny, nz].map(|v| v / length), ao, grad);
-                    surface[i] = textured(image, [u as f32, v as f32], light, alpha);
+                let pv = points.map(|p| p.map(f64::from));
+                let [ax, ay] = [pv[1][0] - pv[0][0], pv[1][1] - pv[0][1]];
+                let [bx, by] = [pv[2][0] - pv[0][0], pv[2][1] - pv[0][1]];
+                let area = ax * by - ay * bx;
+                if area == 0. || !area.is_finite() {
+                    return;
+                }
+                let along = |values: [f64; 3]| {
+                    let (a, b) = (values[1] - values[0], values[2] - values[0]);
+                    [values[0], (a * by - b * ay) / area, (b * ax - a * bx) / area]
+                };
+                let [z0, zx, zy] = along(pv.map(|p| p[2]));
+                let [q0, qx, qy] = along(near);
+                let [u0, ux, uy] = along([0, 1, 2].map(|i| varying[i][4] * near[i]));
+                let [v0, vx, vy] = along([0, 1, 2].map(|i| varying[i][5] * near[i]));
+                let flat_normal = (0..3).all(|k| varying[0][k] == varying[1][k] && varying[0][k] == varying[2][k]);
+                let fixed_light = (!is_wall && flat_normal).then(|| {
+                    let n = [varying[0][0], varying[0][1], varying[0][2]];
+                    let len = dot(n, n).sqrt().max(1e-12);
+                    light.pattern(n.map(|v| v / len), 0., 1.)
+                });
+                let fixed_wall_normal = (is_wall || flat_normal).then(|| {
+                    let n = [varying[0][0], varying[0][1], varying[0][2]];
+                    let len = dot(n, n).sqrt().max(1e-12);
+                    n.map(|v| v / len)
+                });
+                let above_plane = is_wall.then(|| along([0, 1, 2].map(|i| varying[i][3] * near[i])));
+                let normal_planes = (!is_wall && !flat_normal)
+                    .then(|| [0, 1, 2].map(|k| along([0, 1, 2].map(|i| varying[i][k] * near[i]))));
+                for_each_run(size[0], size[1], pv.map(|[x, y, _]| [x, y]), |y, x0, x1| {
+                    let (dx, dy) = (x0 as f64 + 0.5 - pv[0][0], y as f64 + 0.5 - pv[0][1]);
+                    let mut z = z0 + zx * dx + zy * dy;
+                    let mut q = q0 + qx * dx + qy * dy;
+                    let mut u = u0 + ux * dx + uy * dy;
+                    let mut v = v0 + vx * dx + vy * dy;
+                    let mut ab = above_plane.map(|[a0, ax, ay]| a0 + ax * dx + ay * dy);
+                    let mut np = normal_planes.map(|pl| pl.map(|[c0, cx, cy]| c0 + cx * dx + cy * dy));
+                    let row = y * size[0] + x0..y * size[0] + x1;
+                    for (d, px) in depth[row.clone()].iter_mut().zip(&mut surface[row]) {
+                        let zf = z as f32;
+                        if zf < *d {
+                            *d = zf;
+                            let inv_q = 1. / q;
+                            let shade = if let Some(shade) = fixed_light {
+                                shade
+                            } else if let Some(n) = fixed_wall_normal {
+                                let [grad, ao] = wall_shade(ab.unwrap_or(0.) * inv_q, height, wall);
+                                light.pattern(n, ao, grad)
+                            } else {
+                                let n = np.unwrap().map(|c| c * inv_q);
+                                let len = dot(n, n).sqrt().max(1e-12);
+                                light.pattern(n.map(|v| v / len), 0., 1.)
+                            };
+                            *px = textured(image, [(u * inv_q) as f32, (v * inv_q) as f32], shade, alpha);
+                        }
+                        z += zx;
+                        q += qx;
+                        u += ux;
+                        v += vx;
+                        if let (Some(ab), Some([_, ax, _])) = (&mut ab, above_plane) {
+                            *ab += ax;
+                        }
+                        if let (Some(np), Some(pl)) = (&mut np, normal_planes) {
+                            for k in 0..3 {
+                                np[k] += pl[k][1];
+                            }
+                        }
+                    }
                 });
             });
         }

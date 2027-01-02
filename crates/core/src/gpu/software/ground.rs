@@ -45,16 +45,73 @@ impl Ground {
             let (dx, dy) = (x0 as f64 + 0.5 - p[0][0], y as f64 + 0.5 - p[0][1]);
             let (n, step) = ((n0 + nx * dx + ny * dy) as f32, nx as f32);
             if !lit {
-                for (i, near) in self.near[row].iter_mut().enumerate() {
-                    *near = near.max(n + step * i as f32);
+                let slice = &mut self.near[row];
+                #[cfg(simd)]
+                let start = {
+                    let (chunks, _) = slice.as_chunks_mut::<4>();
+                    if !chunks.is_empty() {
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*};
+                            let lanes = f32x4::from_slice(simd, &[0., 1., 2., 3.]);
+                            let base_v = f32x4::splat(simd, n);
+                            let step_v = f32x4::splat(simd, step);
+                            let step4 = f32x4::splat(simd, 4.);
+                            let mut idx = lanes;
+                            for chunk in chunks.iter_mut() {
+                                let cur = f32x4::from_slice(simd, chunk);
+                                let cand = base_v + step_v * idx;
+                                *chunk = cur.max_precise(cand).to_array();
+                                idx += step4;
+                            }
+                        });
+                    }
+                    chunks.len() * 4
+                };
+                #[cfg(not(simd))]
+                let start = 0;
+                for (i, near) in slice[start..].iter_mut().enumerate() {
+                    *near = near.max(n + step * (start + i) as f32);
                 }
                 return;
             }
             let (l, turn) = ((l0 + lx * dx + ly * dy) as f32, lx as f32);
-            for (i, (near, light)) in self.near[row.clone()].iter_mut().zip(&mut self.light[row]).enumerate() {
-                let n = n + step * i as f32;
+            let near_slice = &mut self.near[row.clone()];
+            let light_slice = &mut self.light[row];
+            #[cfg(simd)]
+            let start = {
+                let (n_chunks, _) = near_slice.as_chunks_mut::<4>();
+                let (l_chunks, _) = light_slice.as_chunks_mut::<4>();
+                if !n_chunks.is_empty() {
+                    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                        use fearless_simd::{f32x4, prelude::*};
+                        let lanes = f32x4::from_slice(simd, &[0., 1., 2., 3.]);
+                        let n_base = f32x4::splat(simd, n);
+                        let n_step = f32x4::splat(simd, step);
+                        let l_base = f32x4::splat(simd, l);
+                        let l_step = f32x4::splat(simd, turn);
+                        let step4 = f32x4::splat(simd, 4.);
+                        let mut idx = lanes;
+                        for (nc, lc) in n_chunks.iter_mut().zip(l_chunks.iter_mut()) {
+                            let cur_n = f32x4::from_slice(simd, nc);
+                            let cand_n = n_base + n_step * idx;
+                            let closer = cand_n.simd_gt(cur_n);
+                            let cur_l = f32x4::from_slice(simd, lc);
+                            let cand_l = l_base + l_step * idx;
+                            *nc = closer.select(cand_n, cur_n).to_array();
+                            *lc = closer.select(cand_l, cur_l).to_array();
+                            idx += step4;
+                        }
+                    });
+                }
+                n_chunks.len() * 4
+            };
+            #[cfg(not(simd))]
+            let start = 0;
+            for (i, (near, light)) in near_slice[start..].iter_mut().zip(&mut light_slice[start..]).enumerate() {
+                let k = (start + i) as f32;
+                let n = n + step * k;
                 if n > *near {
-                    (*near, *light) = (n, l + turn * i as f32);
+                    (*near, *light) = (n, l + turn * k);
                 }
             }
         });
@@ -86,13 +143,56 @@ impl Ground {
                 }
                 row.places(x, near, &mut at);
                 let out = &mut output[run.clone()];
+                #[cfg(simd)]
+                paint_look_up_simd(map, picture, bare, near, &at, out);
+                #[cfg(not(simd))]
                 for (i, out) in out.iter_mut().enumerate() {
                     if near[i] > 0. {
                         *out = look_up(map, picture, [at[0][i], at[1][i]]).unwrap_or(bare);
                     }
                 }
                 if !self.light.is_empty() {
-                    for ((out, near), light) in out.iter_mut().zip(&*near).zip(&self.light[run]) {
+                    let lights = &self.light[run];
+                    #[cfg(simd)]
+                    let start = {
+                        let (o_chunks, _) = out.as_chunks_mut::<4>();
+                        let (n_chunks, _) = near.as_chunks::<4>();
+                        let (l_chunks, _) = lights.as_chunks::<4>();
+                        if !o_chunks.is_empty() {
+                            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                                use fearless_simd::{f32x4, i32x4, prelude::*, u32x4};
+                                let zero = f32x4::splat(simd, 0.);
+                                let one = f32x4::splat(simd, 1.);
+                                let half = f32x4::splat(simd, 0.5);
+                                let str_v = f32x4::splat(simd, strength as f32);
+                                let mask255 = u32x4::splat(simd, 255);
+                                let max255 = i32x4::splat(simd, 255);
+                                let alpha_mask = u32x4::splat(simd, 0xff00_0000);
+                                for ((oc, nc), lc) in o_chunks.iter_mut().zip(n_chunks).zip(l_chunks) {
+                                    let nv = f32x4::from_slice(simd, nc);
+                                    let keep = nv.simd_gt(zero);
+                                    if !keep.any_true() {
+                                        continue;
+                                    }
+                                    let lv = f32x4::from_slice(simd, lc);
+                                    let scale = one + (lv / nv - one) * str_v;
+                                    let old = u32x4::from_slice(simd, &oc.map(u32::from_le_bytes));
+                                    let mut lit = old & alpha_mask;
+                                    for shift in [0u32, 8, 16] {
+                                        let ch = ((old >> shift) & mask255).to_float::<f32x4<_>>();
+                                        let v = (ch * scale + half).max_precise(zero);
+                                        let b = v.to_int_precise::<i32x4<_>>().min(max255).bitcast::<u32x4<_>>();
+                                        lit |= b << shift;
+                                    }
+                                    *oc = keep.select(lit, old).to_array().map(u32::to_le_bytes);
+                                }
+                            });
+                        }
+                        o_chunks.len() * 4
+                    };
+                    #[cfg(not(simd))]
+                    let start = 0;
+                    for ((out, near), light) in out[start..].iter_mut().zip(&near[start..]).zip(&lights[start..]) {
                         if *near > 0. {
                             let scale = 1. + (light / near - 1.) * strength as f32;
                             for c in &mut out[..3] {
@@ -101,12 +201,127 @@ impl Ground {
                         }
                     }
                 }
-                for near in near {
+                #[cfg(simd)]
+                let start = {
+                    let (n_chunks, _) = near.as_chunks_mut::<4>();
+                    if !n_chunks.is_empty() {
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*};
+                            let zero = f32x4::splat(simd, 0.);
+                            let one = f32x4::splat(simd, 1.);
+                            let near_k = f32x4::splat(simd, Camera::NEAR as f32);
+                            let inf = f32x4::splat(simd, f32::INFINITY);
+                            for nc in n_chunks.iter_mut() {
+                                let nv = f32x4::from_slice(simd, nc);
+                                let pos = nv.simd_gt(zero);
+                                *nc = pos.select(one - nv * near_k, inf).to_array();
+                            }
+                        });
+                    }
+                    n_chunks.len() * 4
+                };
+                #[cfg(not(simd))]
+                let start = 0;
+                for near in &mut near[start..] {
                     *near = if *near > 0. { 1. - *near * Camera::NEAR as f32 } else { f32::INFINITY };
                 }
             }
         }
         self.near
+    }
+}
+
+#[cfg(simd)]
+fn paint_look_up_simd(
+    map: &[Pixel],
+    [w, h]: [usize; 2],
+    bare: Pixel,
+    near: &[f32],
+    at: &[[f32; RUN]; 2],
+    out: &mut [Pixel],
+) {
+    let n = out.len();
+    let full = n / 4 * 4;
+    if full > 0 && w >= 2 && h >= 2 {
+        let (wf, hf) = (w as f32, h as f32);
+        let (w_in, h_in) = (w - 1, h - 1);
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            use fearless_simd::{f32x4, i32x4, prelude::*, u32x4};
+            let zero = f32x4::splat(simd, 0.);
+            let half = f32x4::splat(simd, 0.5);
+            let mask255 = u32x4::splat(simd, 255);
+            let alpha_ff = u32x4::splat(simd, 0xff00_0000);
+            for base in (0..full).step_by(4) {
+                let nc = &near[base..base + 4];
+                if nc[0] > 0. && nc[1] > 0. && nc[2] > 0. && nc[3] > 0. {
+                    let xs = &at[0][base..base + 4];
+                    let ys = &at[1][base..base + 4];
+                    let mut fast = true;
+                    let mut idx = [0usize; 4];
+                    let mut uf = [0f32; 4];
+                    let mut vf = [0f32; 4];
+                    for k in 0..4 {
+                        let (x, y) = (xs[k], ys[k]);
+                        if !(x >= 0. && y >= 0. && x < wf && y < hf) {
+                            fast = false;
+                            break;
+                        }
+                        let (left, top) = ((x - 0.5).max(0.), (y - 0.5).max(0.));
+                        let (i, j) = (left as usize, top as usize);
+                        if i >= w_in || j >= h_in {
+                            fast = false;
+                            break;
+                        }
+                        idx[k] = j * w + i;
+                        uf[k] = left - i as f32;
+                        vf[k] = top - j as f32;
+                    }
+                    if fast {
+                        let a = [map[idx[0]], map[idx[1]], map[idx[2]], map[idx[3]]];
+                        let b = [map[idx[0] + 1], map[idx[1] + 1], map[idx[2] + 1], map[idx[3] + 1]];
+                        let c = [map[idx[0] + w], map[idx[1] + w], map[idx[2] + w], map[idx[3] + w]];
+                        let d = [map[idx[0] + w + 1], map[idx[1] + w + 1], map[idx[2] + w + 1], map[idx[3] + w + 1]];
+                        let pa = u32x4::from_slice(simd, &a.map(u32::from_le_bytes));
+                        let pb = u32x4::from_slice(simd, &b.map(u32::from_le_bytes));
+                        let pc = u32x4::from_slice(simd, &c.map(u32::from_le_bytes));
+                        let pd = u32x4::from_slice(simd, &d.map(u32::from_le_bytes));
+                        if ((pa & pb & pc & pd) & alpha_ff).simd_eq(alpha_ff).all_true() {
+                            if (pa.simd_eq(pb) & pc.simd_eq(pd) & pa.simd_eq(pc)).all_true() {
+                                out[base..base + 4].copy_from_slice(&a);
+                                continue;
+                            }
+                            let u = f32x4::from_slice(simd, &uf);
+                            let v = f32x4::from_slice(simd, &vf);
+                            let mut packed = alpha_ff;
+                            for shift in [0u32, 8, 16] {
+                                let ca = ((pa >> shift) & mask255).to_float::<f32x4<_>>();
+                                let cb = ((pb >> shift) & mask255).to_float::<f32x4<_>>();
+                                let cc = ((pc >> shift) & mask255).to_float::<f32x4<_>>();
+                                let cd = ((pd >> shift) & mask255).to_float::<f32x4<_>>();
+                                let top = ca + (cb - ca) * u;
+                                let bot = cc + (cd - cc) * u;
+                                let val = (top + (bot - top) * v + half).max_precise(zero);
+                                let ch = val.to_int_precise::<i32x4<_>>().bitcast::<u32x4<_>>();
+                                packed |= ch << shift;
+                            }
+                            out[base..base + 4].copy_from_slice(&packed.to_array().map(u32::to_le_bytes));
+                            continue;
+                        }
+                    }
+                }
+                for i in base..base + 4 {
+                    if near[i] > 0. {
+                        out[i] = look_up(map, [w, h], [at[0][i], at[1][i]]).unwrap_or(bare);
+                    }
+                }
+            }
+        });
+    }
+    let start = if w >= 2 && h >= 2 { full } else { 0 };
+    for i in start..n {
+        if near[i] > 0. {
+            out[i] = look_up(map, [w, h], [at[0][i], at[1][i]]).unwrap_or(bare);
+        }
     }
 }
 
@@ -159,10 +374,44 @@ impl Row {
         let [cx, cy] = self.center.map(|v| v as f32);
         let first = (x as f64 + 0.5 - self.middle) as f32;
         let [xs, ys] = at;
-        for (i, ((near, x), y)) in near.iter().zip(xs).zip(ys).enumerate() {
+        #[cfg(simd)]
+        let start = {
+            let n = near.len();
+            let (n_chunks, _) = near.as_chunks::<4>();
+            if !n_chunks.is_empty() {
+                let (x_chunks, _) = xs[..n].as_chunks_mut::<4>();
+                let (y_chunks, _) = ys[..n].as_chunks_mut::<4>();
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    use fearless_simd::{f32x4, prelude::*};
+                    let b0v = f32x4::splat(simd, b0);
+                    let b1v = f32x4::splat(simd, b1);
+                    let a0v = f32x4::splat(simd, a0);
+                    let a1v = f32x4::splat(simd, a1);
+                    let cxv = f32x4::splat(simd, cx);
+                    let cyv = f32x4::splat(simd, cy);
+                    let zero = f32x4::splat(simd, 0.);
+                    let one = f32x4::splat(simd, 1.);
+                    let nan = f32x4::splat(simd, f32::NAN);
+                    let step4 = f32x4::splat(simd, 4.);
+                    let mut fx = f32x4::splat(simd, first) + f32x4::from_slice(simd, &[0., 1., 2., 3.]);
+                    for ((nc, xc), yc) in n_chunks.iter().zip(x_chunks.iter_mut()).zip(y_chunks.iter_mut()) {
+                        let nv = f32x4::from_slice(simd, nc);
+                        let below = b0v + b1v * nv;
+                        let part = below.simd_gt(zero).select(one / below, nan);
+                        *xc = (cxv + fx * part).to_array();
+                        *yc = (cyv + (a0v + a1v * nv) * part).to_array();
+                        fx += step4;
+                    }
+                });
+            }
+            n_chunks.len() * 4
+        };
+        #[cfg(not(simd))]
+        let start = 0;
+        for (i, ((near, x), y)) in near[start..].iter().zip(&mut xs[start..]).zip(&mut ys[start..]).enumerate() {
             let below = b0 + b1 * near;
             let part = if below > 0. { 1. / below } else { f32::NAN };
-            *x = cx + (first + i as f32) * part;
+            *x = cx + (first + (start + i) as f32) * part;
             *y = cy + (a0 + a1 * near) * part;
         }
     }
@@ -197,5 +446,53 @@ mod tests {
                 assert!(found > 100, "{pitch} {found}");
             }
         }
+    }
+
+    #[test]
+    fn ground_paint_matches_scalar_lookup_and_lighting() {
+        let [w, h] = [47, 35];
+        let map: Vec<Pixel> = (0..w * h)
+            .map(|i| {
+                let x = (i % w) as u8;
+                let y = (i / w) as u8;
+                [x.wrapping_mul(5), y.wrapping_mul(7), (x ^ y).wrapping_mul(3), 255]
+            })
+            .collect();
+        let t = Transform::new([10., 45.], 12., 15., w as f64, h as f64, 1.);
+        let drape = Camera::new(&t, 45., None, false).drape();
+        let mut ground = Ground::new([w, h], true);
+        let tri = |pts: [[f32; 4]; 3]| pts.map(|v| v.map(f32::to_bits));
+        ground.add(tri([[0., 0., 0.85, 0.8], [w as f32, 0., 0.8, 1.2], [0., h as f32, 0.7, 0.9]]));
+        ground.add(tri([[w as f32, 0., 0.8, 1.2], [w as f32, h as f32, 0.65, 1.1], [0., h as f32, 0.7, 0.9]]));
+        let mut expected = vec![[12, 34, 56, 255]; w * h];
+        let center = [w as f64 * 0.5, h as f64 * 0.5];
+        let strength = 0.6;
+        let mut expected_depth = vec![f32::INFINITY; w * h];
+        for y in 0..h {
+            let row = drape.row(center, y as f64 + 0.5);
+            for x in (0..w).step_by(RUN) {
+                let n = RUN.min(w - x);
+                let run = y * w + x..y * w + x + n;
+                let mut at = [[0f32; RUN]; 2];
+                row.places(x, &ground.near[run.clone()], &mut at);
+                for i in 0..n {
+                    let k = y * w + x + i;
+                    let near = ground.near[k];
+                    if near > 0. {
+                        let mut px = look_up(&map, [w, h], [at[0][i], at[1][i]]).unwrap_or([9, 8, 7, 255]);
+                        let scale = 1. + (ground.light[k] / near - 1.) * strength as f32;
+                        for c in &mut px[..3] {
+                            *c = (f32::from(*c) * scale + 0.5) as u8;
+                        }
+                        expected[k] = px;
+                        expected_depth[k] = 1. - near * Camera::NEAR as f32;
+                    }
+                }
+            }
+        }
+        let mut actual = vec![[12, 34, 56, 255]; w * h];
+        let actual_depth = ground.paint(drape, &map, [w, h], [9, 8, 7, 255], strength, &mut actual);
+        assert_eq!(actual, expected);
+        assert_eq!(actual_depth, expected_depth);
     }
 }

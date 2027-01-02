@@ -502,6 +502,69 @@ impl Canvas<'_> {
     /// `put_row` for a plane with one color. Its depth is `start` at pixel 0 and grows by `step` per pixel.
     #[inline(always)]
     fn put_plane(&mut self, y: usize, from: usize, to: usize, [step, start]: [f64; 2], range: [f64; 2], rgb: [u8; 3]) {
+        cfg_select! {
+            simd => {
+                if !self.target.cull && to - from >= 4 {
+                    let depth = |x: usize| (step * (x as f64 + 0.5) + start).clamp(range[0], range[1]) as f32;
+                    let color = u32::from_le_bytes([rgb[0], rgb[1], rgb[2], self.alpha]);
+                    let row = y * self.target.w;
+                    let depths = &mut self.target.depth[row + from..row + to];
+                    let done = if self.colors.is_empty() {
+                        let pixels = &mut self.target.px[row + from..row + to];
+                        let (px_chunks, _) = pixels.as_chunks_mut::<4>();
+                        let (d_chunks, _) = depths.as_chunks_mut::<4>();
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*, u32x4};
+                            let cv = u32x4::splat(simd, color);
+                            let mut x = from;
+                            for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
+                                let qv = f32x4::from_slice(
+                                    simd,
+                                    &[depth(x), depth(x + 1), depth(x + 2), depth(x + 3)],
+                                );
+                                x += 4;
+                                let nearest = f32x4::from_slice(simd, dc);
+                                let nearer = qv.simd_ge(nearest);
+                                let old = u32x4::from_slice(simd, &pc.map(u32::from_le_bytes));
+                                *pc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
+                                *dc = nearer.select(qv, nearest).to_array();
+                            }
+                        });
+                        px_chunks.len() * 4
+                    } else {
+                        let [x0, y0, x1, _] = self.target.clip;
+                        let crow = (y - y0) * (x1 - x0);
+                        let pixels = &mut self.colors[crow + from - x0..crow + to - x0];
+                        let (px_chunks, _) = pixels.as_chunks_mut::<4>();
+                        let (d_chunks, _) = depths.as_chunks_mut::<4>();
+                        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                            use fearless_simd::{f32x4, prelude::*, u32x4};
+                            let cv = u32x4::splat(simd, color);
+                            let zero = u32x4::splat(simd, 0);
+                            let mut x = from;
+                            for (pc, dc) in px_chunks.iter_mut().zip(d_chunks.iter_mut()) {
+                                let qv = f32x4::from_slice(
+                                    simd,
+                                    &[depth(x), depth(x + 1), depth(x + 2), depth(x + 3)],
+                                );
+                                x += 4;
+                                let nearest = f32x4::from_slice(simd, dc);
+                                let old = u32x4::from_slice(simd, &pc.map(u32::from_le_bytes));
+                                let nearer = qv.simd_gt(nearest) | (qv.simd_eq(nearest) & (old >> 24).simd_eq(zero));
+                                *pc = nearer.select(cv, old).to_array().map(u32::to_le_bytes);
+                                *dc = nearer.select(qv, nearest).to_array();
+                            }
+                        });
+                        px_chunks.len() * 4
+                    };
+                    if from + done < to {
+                        self.put_row(y, [from + done, to], |cx| (step * cx + start).clamp(range[0], range[1]), |_, _| rgb);
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
         self.put_row(y, [from, to], |cx| (step * cx + start).clamp(range[0], range[1]), |_, _| rgb);
     }
 
@@ -585,7 +648,25 @@ impl Canvas<'_> {
         for (row, y) in colors.chunks_exact(x1 - x0).zip(y0..) {
             let pixels = &mut target.px[y * target.w + x0..][..x1 - x0];
             if patterned {
-                for (px, &src) in pixels.iter_mut().zip(row) {
+                let tail = if cfg!(simd) { row.len() / 4 * 4 } else { 0 };
+                #[cfg(simd)]
+                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                    use fearless_simd::{f32x4, prelude::*, u32x4};
+                    let scale = f32x4::splat(simd, opacity.unwrap_or(1.) / 255.);
+                    let mask255 = u32x4::splat(simd, 255);
+                    let zero = u32x4::splat(simd, 0);
+                    for (dest, group) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(row.as_chunks::<4>().0) {
+                        let source = u32x4::from_slice(simd, &group.map(u32::from_le_bytes));
+                        let keep = !(source >> 24).simd_eq(zero);
+                        if !keep.any_true() {
+                            continue;
+                        }
+                        let color = [0u32, 8, 16, 24]
+                            .map(|shift| ((source >> shift) & mask255).to_float::<f32x4<_>>() * scale);
+                        crate::render::simd::blend(simd, dest, color, keep);
+                    }
+                });
+                for (px, &src) in pixels.iter_mut().zip(row).skip(tail) {
                     if src[3] != 0 {
                         *px = raster::blend_pixel(*px, src.map(|v| f32::from(v) / 255. * opacity.unwrap_or(1.)));
                     }
