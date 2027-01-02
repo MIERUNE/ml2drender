@@ -312,12 +312,31 @@ impl Renderer {
         if LIVE_RENDERERS.get() > 1 {
             return;
         }
-        let pixels = |css: u32| (css as f64 * self.view.pixel_ratio).round() as usize;
-        let len = match self.active_warp() {
+        self.output_space.reserve(self.output_len());
+    }
+
+    /// The pixels of the current view's picture.
+    pub(crate) fn output_len(&self) -> usize {
+        match self.active_warp() {
             Some(warp) => (warp.size[0] - 2 * warp.margin).saturating_mul(warp.size[1] - 2 * warp.margin),
-            None => pixels(self.view.width).saturating_mul(pixels(self.view.height)),
-        };
-        self.output_space.reserve(len);
+            None => crate::output_len([self.view.width, self.view.height], self.view.pixel_ratio),
+        }
+    }
+
+    /// Keeps the memory the last picture left for the next one, if its size in device pixels is the
+    /// same, until that is drawn. Setting a view does this, and a host that passes other data to Wasm
+    /// first calls it before that: a small allocation can split the block, and Wasm memory, which
+    /// never shrinks, then grows by another picture.
+    pub fn claim_output(&mut self, width: u32, height: u32, pixel_ratio: f64) {
+        let len = crate::output_len([width, height], pixel_ratio);
+        if len != self.output_space.handed_over || self.export.is_some() {
+            return;
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        if LIVE_RENDERERS.get() > 1 {
+            return;
+        }
+        self.output_space.claim(len);
     }
 
     // The flag means only glyph ranges are outstanding. Check before

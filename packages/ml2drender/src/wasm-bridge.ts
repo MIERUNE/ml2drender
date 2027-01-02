@@ -32,6 +32,8 @@ export interface WasmExports extends CacheExports, MemoryExports {
   feature_index_free(index: number): void;
   screen_point(lng: number, lat: number, zoom: number, bearing: number, width: number, height: number,
     pixelRatio: number, weight: number, inverse: number, x: number, y: number): number;
+  /** Missing in older modules. */
+  renderer_claim_output?(handle: number, width: number, height: number, pixelRatio: number): void;
   renderer_set_projected_view(handle: number, projjsonPtr: number, projjsonLen: number, minX: number, minY: number, maxX: number, maxY: number, bearing: number, width: number, height: number, pixelRatio: number, margin: number, tiled: number): number;
   renderer_reuse_projected_views?(handle: number, enabled: number): void;
   renderer_set_ticket(handle: number, ticket: number): void;

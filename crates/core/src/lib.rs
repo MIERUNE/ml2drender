@@ -419,6 +419,14 @@ struct OutputSpace {
     // needs() and consumed by one draw.
     space: Option<std::cell::OnceCell<FrameSpace>>,
     last_frame_used_depth: bool,
+    /// The pixels of the last picture, if it was handed over and its memory is free again.
+    handed_over: usize,
+}
+
+/// The pixels of a picture `size` CSS pixels large.
+fn output_len([width, height]: [u32; 2], pixel_ratio: f64) -> usize {
+    let pixels = |css: u32| (css as f64 * pixel_ratio).round() as usize;
+    pixels(width).saturating_mul(pixels(height))
 }
 
 impl OutputSpace {
@@ -446,6 +454,14 @@ impl OutputSpace {
         self.last_frame_used_depth = used;
     }
 
+    fn claim(&mut self, len: usize) {
+        if self.space.as_ref().and_then(std::cell::OnceCell::get).is_some_and(|v| v.pixels.capacity() != len) {
+            self.disarm();
+        }
+        self.arm();
+        self.reserve(len);
+    }
+
     fn reserve(&self, len: usize) {
         const MAX_BYTES: usize = 16 * 1024 * 1024; // At most 16 MiB while waiting for resources.
         let Some(space) = &self.space else { return };
@@ -454,7 +470,11 @@ impl OutputSpace {
             // Allocate largest first. A smaller depth allocation can split
             // the one free block large enough for the color buffer.
             let Some(reservation) = OutputReservation::acquire() else { return buffers };
-            if len == 0 || len > MAX_BYTES / 4 || buffers.pixels.try_reserve_exact(len).is_err() {
+            // The heap already has room for another picture like the last one.
+            if len == 0
+                || (len > MAX_BYTES / 4 && len != self.handed_over)
+                || buffers.pixels.try_reserve_exact(len).is_err()
+            {
                 return buffers;
             }
             buffers.reservation = Some(reservation);
@@ -1027,7 +1047,7 @@ impl Renderer {
 
     fn replace_projection(&mut self, next: Option<ActiveProjection>) {
         let transition = self.projection.replace(next);
-        if transition.touched_projection {
+        if transition.touched_projection && self.output_len() != self.output_space.handed_over {
             self.output_space.disarm();
         }
         if let Some((crs_key, keep_shared)) = transition.drop_globe {
@@ -1279,6 +1299,10 @@ impl Renderer {
                 self.output_space.disarm();
             }
         }
+        // The lazy reservation is enough for a tile, which needs no warp.
+        if !(tiled && view.tiled) || self.projection.is_active() {
+            self.claim_output(view.width, view.height, view.pixel_ratio);
+        }
         let same_pan_params = prev_view.is_some_and(|pv| {
             self.keep_buckets
                 && !self.projection.is_active()
@@ -1489,6 +1513,7 @@ impl Renderer {
             return Ok(());
         }
         let tiled = self.tiled();
+        self.claim_output(view.width, view.height, view.pixel_ratio);
         let cached = self.projection.take_suspended(view, pitch);
         let (next, mercator) = if let Some((v, warp, camera)) = cached {
             (ActiveProjection::Projected(v, warp), Some(camera))
@@ -2650,6 +2675,10 @@ impl Renderer {
         self.keep_hit_inputs(hit_inputs);
         self.kept.save_backgrounds(pan, fade_background);
         self.output_space.record_depth(used_depth);
+        self.output_space.handed_over = match &rgba {
+            FrameOutput::Owned(bytes) => bytes.len() / 4,
+            FrameOutput::Retained(..) => 0,
+        };
         self.store_feature_index(index);
         #[cfg(feature = "scene-capture")]
         {

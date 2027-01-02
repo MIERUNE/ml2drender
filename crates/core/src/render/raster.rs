@@ -17,6 +17,8 @@ pub(super) use blend::unpremultiply;
 pub(super) use blend::unpremultiply_pixel;
 use blend::unpremultiply_slice;
 pub use blend::{LayerBlend, blend_pixel, opaque_pixel};
+#[cfg(feature = "gpu-prototype")]
+pub(crate) use mask::Owners;
 pub use mask::{BitSet, Mask};
 #[cfg(any(test, feature = "gpu-prototype"))]
 pub use scan::for_each_run;
