@@ -2,7 +2,8 @@
 // inside the real Wasm call so the test does not rely on wall clock timing.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createMapSession, createWorkerSession, serveWorkerSession, type StyleSpecification } from '../src/index.ts';
+import { createMapSession, type StyleSpecification } from '../src/index.ts';
+import { createWorkerSession, serveWorkerSession } from '../src/browser-entry.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../../../target/ml2drender-interruptible.wasm', import.meta.url)));
 const view = { center: [0, 0] as [number, number], zoom: 2, width: 128, height: 64 };

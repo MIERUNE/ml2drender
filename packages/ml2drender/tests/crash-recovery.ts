@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
-  createMapSession, createWorkerSession, MapRenderer, serveWorkerSession,
+  createMapSession, MapRenderer,
   type MapSession, type MapSnapshot, type SessionOptions, type StyleSpecification, type View,
 } from '../src/index.ts';
+import { createWorkerSession, serveWorkerSession } from '../src/browser-entry.ts';
 
 const wasm = await WebAssembly.compile(readFileSync(new URL('../wasm/ml2drender_wasm.wasm', import.meta.url)));
 const instantiate = WebAssembly.instantiate;

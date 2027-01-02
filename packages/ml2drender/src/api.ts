@@ -385,14 +385,6 @@ export interface InitOptions {
     /** Milliseconds; 0 or `Infinity` included. Default: 300 000 (5 minutes). */
     ttlMs?: number;
     /**
-     * `@ml2d/render` only. Reuse compiled styles across resource expiration. Defaults to false unless an explicit Wasm cache enables it.
-     * Each Wasm instance retains up to four styles within an estimated 32 MiB
-     * budget for JSON keys, compiled data and inline GeoJSON indexes. Larger
-     * styles still render without reuse. With zero TTL, renderers of the same
-     * Wasm module share the cache. Downloaded resources still follow ttlMs.
-     */
-    reuseStyle?: boolean;
-    /**
      * Tile retention when the last overlapping render finishes. Default: 'lru'.
      * 'parent' keeps at most one overzoom vector parent per source. 'none' drops all tiles.
      * Both release layer buckets and reuse the style, TileJSON, sprites and glyphs until
@@ -601,8 +593,8 @@ export function glJsLineBreaks({ lineBreaking = 'unicode' }: Pick<InitOptions, '
 }
 
 /** `options.cache.ttlMs`, checked, or its default. */
-export function cacheTtl(options: InitOptions): number {
-  const ttlMs = options.cache?.ttlMs ?? DEFAULT_TTL_MS;
+export function cacheTtl(options: InitOptions, defaultTtlMs = DEFAULT_TTL_MS): number {
+  const ttlMs = options.cache?.ttlMs ?? defaultTtlMs;
   if (ttlMs !== Infinity) nonnegative(ttlMs, 'cache.ttlMs');
   return ttlMs;
 }

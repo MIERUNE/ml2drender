@@ -23,7 +23,9 @@ export async function createBackend(
     queryable = false, reusePixelBuffer = false, retryPolicy = 'backoff', onArrival, onInvalidate, onError, symbolFadeDuration = 0,
     painter,
   } = frames ?? {};
-  const ttlMs = cacheTtl(options);
+  const shared = options.cache?.shared;
+  if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
+  const ttlMs = cacheTtl(options, shared ? 0 : undefined);
   const tiles = cacheTiles(options);
   if (onInvalidate && (!ttlMs || tiles !== 'lru')) {
     throw new RangeError('Progressive drawing requires a positive cache.ttlMs and LRU tile retention');
@@ -43,8 +45,6 @@ export async function createBackend(
   if (family !== undefined && family !== false && (typeof family !== 'string' || !family.trim())) {
     throw new TypeError('localIdeographFontFamily must be a CSS font family or false');
   }
-  const shared = options.cache?.shared;
-  if (shared !== undefined && !(shared instanceof WasmCache)) throw new TypeError('Use createCache() for cache.shared');
   // Renderers that keep resources have a WASM instance of their own.
   if (shared && ttlMs) throw new RangeError('cache.shared requires cache.ttlMs: 0');
   const glJsBreaks = glJsLineBreaks(options);

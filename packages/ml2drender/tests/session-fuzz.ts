@@ -5,8 +5,9 @@ import { deepEqual, equal, ok } from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { setImmediate } from 'node:timers/promises';
 import {
-  createMapSession, createWorkerSession, getFrameUpdate, serveWorkerSession, type MapSession, type RenderedImage, type SubmitOutcome, transformMercatorView,
+  createMapSession, getFrameUpdate, type MapSession, type RenderedImage, type SubmitOutcome, transformMercatorView,
 } from '../src/index.ts';
+import { createWorkerSession, serveWorkerSession } from '../src/browser-entry.ts';
 import { randomInt } from './fuzz-random.ts';
 
 const seed = Number(process.env.FUZZ_SEED ?? 1);

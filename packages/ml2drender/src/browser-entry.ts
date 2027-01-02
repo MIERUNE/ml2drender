@@ -13,6 +13,20 @@ import { attachMapPicking, type MapPickingOptions, type MapPointerEvent } from '
 import type { MapSession, MapSnapshot, SubmitOutcome } from './session.ts';
 import { createWorkerSession, type WorkerMapSession } from './worker-session.ts';
 
+export {
+  attachMapCanvas, createCanvasPresenter,
+  type MapCanvasController, type MapCanvasOptions, type MapCanvasProjection, type MapCanvasSession,
+  type CanvasPresenter, type DisplayPresenter, type ViewportSize,
+} from './browser.ts';
+export {
+  attachMapPicking, type MapPickingFrame, type MapPickingOptions, type MapPickingSession, type MapPointerEvent,
+} from './picking.ts';
+export {
+  createWorkerSession, serveWorkerSession,
+  type WorkerEndpoint, type WorkerMapSession, type WorkerPresentedMap, type WorkerPresentedMapStore,
+  type WorkerServerContext, type WorkerServerOptions, type WorkerSessionFactory, type WorkerSessionOptions,
+} from './worker-session.ts';
+
 /** What the map shows: a snapshot whose view leaves the size to the canvas. */
 export type BrowserMapState = Omit<MapSnapshot, 'view'> & Pick<View, 'center' | 'zoom' | 'bearing'>;
 
