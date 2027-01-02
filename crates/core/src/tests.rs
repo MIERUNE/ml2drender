@@ -11,6 +11,7 @@ mod output;
 mod projected;
 mod redraw;
 mod roll;
+mod sky;
 mod sources;
 mod state;
 mod symbols;
