@@ -76,6 +76,7 @@ The [integration studies](integration/README.md) use a separate ml-style-vm chec
 
 ## Globe and projections
 
+- [Standard Wasm size, building layers and zoom costs](standard-build.md)
 - [CPU Mercator and globe views with shared camera pitch](tilted-camera.md)
 - [Projected views during pans and overlapping requests](projected-views.md)
 - [World and perspective projections against PROJ 9.9](world-projections.md)
