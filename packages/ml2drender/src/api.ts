@@ -2,6 +2,7 @@
 // `MapRenderer` extend with `init`. One file, so that the two packages cannot drift apart; each runs the core on
 // its own `Backend` (WASM, or the Node-API addon).
 import type { FilterSpecification, LayerSpecification, SourceSpecification, StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
+import { prepareDirectBatches, type PreparedBatches, type ProjectedBatch } from './batches.ts';
 import { planStructure, stringifyCapturedStyle, type SourceAdd, type SourceUpdate, type StateEdit, type StyleEdit } from './snapshot.ts';
 import type { ImageSet } from './images.ts';
 
@@ -229,6 +230,16 @@ export interface RenderOptions {
   signal?: AbortSignal;
 }
 
+/** Per-render options for a {@link ProjectedRenderer}, optionally attaching untiled CRS batches. */
+export interface ProjectedRenderOptions extends RenderOptions {
+  /**
+   * Ordered line and polygon snapshots in this CRS, keyed by GeoJSON source ID.
+   * Drawn directly from the supplied CRS coordinates without tiling or geographic round-trips.
+   * @experimental
+   */
+  batches?: Readonly<Record<string, ProjectedBatch>>;
+}
+
 /** A change to one layer, part of a session's edit batch. */
 export type LayerEdit =
   | { type: 'paint'; id: string; property: string; value: unknown }
@@ -239,23 +250,23 @@ export type LayerEdit =
 /** A `MapRenderer` drawing in a CRS (see `MapRenderer.projected`). */
 export interface ProjectedRenderer {
   /** Draw a tile, camera or box in this CRS and return an owned copy of the encoded file. */
-  renderEncoded(target: Tile | View | ProjectedBox, format: ImageFormat, options?: RenderOptions): Promise<Uint8Array<ArrayBuffer>>;
+  renderEncoded(target: Tile | View | ProjectedBox, format: ImageFormat, options?: ProjectedRenderOptions): Promise<Uint8Array<ArrayBuffer>>;
   /** The CRS given to `MapRenderer.projected`. */
   readonly crs: Crs;
   /** Fetch required resources and return a new RGBA image of `box.bbox` (CRS units). */
-  render(box: ProjectedBox, options?: RenderOptions): Promise<RenderedImage>;
+  render(box: ProjectedBox, options?: ProjectedRenderOptions): Promise<RenderedImage>;
   /**
    * `render` of tile `z/x/y` of the CRS's grid, `tileSize` CSS pixels (default 256) wide and as high as the grid's
    * tiles are (square in GL JS's grid). Zoom levels and ranges of `z`, `x` and `y` are the grid's. Labels are placed
    * so that tiles rendered separately join, as in {@link MapRenderer.renderTile}.
    */
-  renderTile(tile: Tile, options?: RenderOptions): Promise<RenderedImage>;
+  renderTile(tile: Tile, options?: ProjectedRenderOptions): Promise<RenderedImage>;
   /**
    * `render` of MapLibre GL JS's camera in the CRS (registered with `addProjection`): `center` in degrees, a tile
    * of the grid's first level (tile 0/0/0 of GL JS's) 512 CSS pixels wide at zoom 0, turned around `center` by
    * `bearing`.
    */
-  renderView(view: View, options?: RenderOptions): Promise<RenderedImage>;
+  renderView(view: View, options?: ProjectedRenderOptions): Promise<RenderedImage>;
   /**
    * Project `[lng, lat]` (degrees) into CRS units (`[x, y]`), or `null` where the CRS has no point
    * (e.g. the far side of an orthographic or geostationary view).
@@ -427,6 +438,8 @@ export interface CoreBox {
 export interface CoreState {
   globalState: string | null;
   featureState: string | readonly FeatureState[] | null;
+  /** Untiled CRS batches attached directly to the live renderer core for this draw. */
+  batches?: ReadonlyMap<string, ProjectedBatch>;
 }
 
 /** A session captures the camera together with the pixels, before backend reuse. */
@@ -437,6 +450,7 @@ export interface FrameOptions {
   interrupt?: Int32Array;
   /** Why a session that asked for WebGPU draws this style on the CPU. */
   software?: string;
+  batches?: PreparedBatches;
 }
 
 export const interruptedFrame = Symbol('interrupted frame');
@@ -552,6 +566,8 @@ export interface StyleMutator {
 
 /** Rendering, tile export, and lifecycle operations on a backend. */
 export interface RenderDriver {
+  /** Accept projected feature batches directly on the core (CPU and/or WebGPU). */
+  readonly directBatches?: boolean;
   /** Encode the draw in place on backends where reading RGBA back is expensive. */
   renderEncoded?(view: CoreView | CoreBox, format: ImageFormat, state: CoreState, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>>;
   /** The view's RGBA pixels, after loading the resources it needs. */
@@ -1081,14 +1097,15 @@ export abstract class BaseMapRenderer {
     return this.#encode(view, format, options);
   }
 
-  async #encode(view: CoreView | CoreBox, format: ImageFormat, options?: RenderOptions) {
+  async #encode(view: CoreView | CoreBox, format: ImageFormat, options?: ProjectedRenderOptions) {
     if (format !== 'png' && format !== 'webp') {
       if (!format || typeof format !== 'object' || ('webp' in format) === ('jpeg' in format)) {
         throw new TypeError('expected png, webp, { webp: quality } or { jpeg: quality }');
       }
       format = 'webp' in format ? webp(format.webp) : jpeg(format.jpeg);
     }
-    const state = coreState(options);
+    const batches = prepareDirectBatches(options?.batches);
+    const state = batches ? { ...coreState(options), batches } : coreState(options);
     if (this.#backend.renderEncoded) return this.#backend.renderEncoded(view, format, state, options?.signal);
     const { bytes } = await this.#backend.render(view, state, options?.signal);
     const { width, height } = pixelSize(view);
@@ -1112,7 +1129,11 @@ export abstract class BaseMapRenderer {
       const { bbox, aspect } = tile(zxy);
       return { bbox, width: tileSize, height: Math.max(1, Math.round(tileSize * aspect)), pixelRatio, margin, tiled: true };
     };
-    const render = (view: SizedBox, options?: RenderOptions) => this.#draw(coreBox(projjson, view), coreState(options), options?.signal);
+    const render = (view: SizedBox, options?: ProjectedRenderOptions) => {
+      const batches = prepareDirectBatches(options?.batches);
+      const state = batches ? { ...coreState(options), batches } : coreState(options);
+      return this.#draw(coreBox(projjson, view), state, options?.signal);
+    };
     return {
       crs,
       render: async (box, options) => render(boxView(box), options),

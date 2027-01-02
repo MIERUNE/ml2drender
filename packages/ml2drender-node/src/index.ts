@@ -19,10 +19,12 @@ import {
   type FeatureIndex, type FrameOptions, type ImageFormat, type ScreenCamera, type TileRetention, warnFailure,
 } from '../../ml2drender/src/api.ts';
 import { projectedCamera } from '../../ml2drender/src/camera.ts';
+import { syncBatches, type BatchVersions } from '../../ml2drender/src/batch-sync.ts';
 import { createSession, type MapSession, type SnapshotOptions } from '../../ml2drender/src/session.ts';
 import type { StyleEdit } from '../../ml2drender/src/snapshot.ts';
 import { syncImages, type ImageSet } from '../../ml2drender/src/images.ts';
 
+export type { ProjectedBatch, ProjectedFeature, VertexCandidate, VertexQueryOptions } from '../../ml2drender/src/batches.ts';
 export { FeatureSet } from '../../ml2drender/src/feature-set.ts';
 export { getFrameUpdate, type FrameUpdate } from '../../ml2drender/src/frame-update.ts';
 export type { MapImage } from '../../ml2drender/src/images.ts';
@@ -50,7 +52,7 @@ export type {
 } from '../../ml2drender/src/query.ts';
 
 export type {
-  Crs, CrsScreenTransform, FeatureState, ImageFormat, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer,
+  Crs, CrsScreenTransform, FeatureState, ImageFormat, InitOptions, LngLatBox, OgcTileMatrixSet, ProjectedArea, ProjectedBox, ProjectedRenderer, ProjectedRenderOptions,
   QuadTileMatrixSet, ReadonlyView, RenderedImage, RenderOptions, ResourceFailure, SourceTile, StyleSpecification, Tile, TileMatrix, TileMatrixSet,
   TileRetention, View,
 } from '../../ml2drender/src/api.ts';
@@ -72,6 +74,7 @@ interface NativeRenderer {
   setStyle(style: string): void;
   syncImages(base: number, json: string, data: Uint8Array): number;
   applyLayerEdits(json: string): void;
+  applyBatch?(json: string): number;
   setTicket(ticket: number): void;
   /** The render of `ticket` is over: tiles only it needed may go. */
   endTicket(ticket: number): void;
@@ -136,6 +139,7 @@ interface Core {
   readonly native: NativeRenderer;
   readonly createdAt: number;
   lastGlobalState?: string | null;
+  batchVersions?: BatchVersions;
   inFlight: number;
   retired: boolean;
   lock: Promise<unknown>;
@@ -160,6 +164,7 @@ const coordinates = {
 /** The core in the addon. Overlapping renders fetch concurrently and share one core's cache. */
 class NativeBackend implements Backend {
   readonly concurrentDraws = true;
+  readonly directBatches = true;
   readonly tileCamera = binding.tileCamera;
   readonly fitLngLat = binding.fitLngLat;
   readonly fitSize = binding.fitSize;
@@ -201,7 +206,17 @@ class NativeBackend implements Backend {
     let camera: ScreenCamera | undefined;
     let index: FeatureIndex | undefined;
     const bytes = await this.#run(
-      view, null, state ?? { globalState: null, featureState: null }, signal, async (native, oldest) => {
+      view, null, state ?? { globalState: null, featureState: null }, signal, async (core, oldest) => {
+        const { native } = core;
+        if (state?.batches?.size || core.batchVersions?.size) {
+          if (!native.applyBatch) throw new Error('This native addon does not support projected batches');
+          syncBatches(
+            core.batchVersions ??= new Map(),
+            json => native.applyBatch!(json),
+            'projjson' in view ? view.projjson : undefined,
+            state?.batches,
+          );
+        }
         if (frame) camera = 'projjson' in view ? projectedCamera(view, coordinates) : native.screenCamera() ?? undefined;
         const pixels = await native.render(oldest);
         const raw = native.attributions();
@@ -214,7 +229,7 @@ class NativeBackend implements Backend {
   }
 
   exportTile(box: CoreBox, source: string, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
-    return this.#run(box, source, undefined, signal, (native, oldest) => native.exportTile(oldest));
+    return this.#run(box, source, undefined, signal, (core, oldest) => core.native.exportTile(oldest));
   }
 
   encode(rgba: Uint8Array<ArrayBuffer>, width: number, height: number, format: ImageFormat): Promise<Uint8Array<ArrayBuffer>> {
@@ -258,6 +273,7 @@ class NativeBackend implements Backend {
     const now = this.#clock();
     if (this.#core && now - this.#core.createdAt < this.#ttlMs) {
       this.#core.native.setStyle(json);
+      this.#core.batchVersions = undefined;
       this.#core.lastGlobalState = undefined;
       forgetFeatureState(this.#core.native);
     } else {
@@ -278,6 +294,11 @@ class NativeBackend implements Backend {
     }
     this.snapshot.record(captured);
     if (captured.some(e => e.type === 'remove-source')) forgetFeatureState(core.native);
+    for (const edit of captured) {
+      if (edit.type === 'remove-source' || edit.type === 'update-source-data') {
+        core.batchVersions?.delete(edit.id);
+      }
+    }
   }
 
   prepare(): void {
@@ -390,7 +411,7 @@ class NativeBackend implements Backend {
     source: string | null,
     state: CoreState | undefined,
     signal: AbortSignal | undefined,
-    finish: (native: NativeRenderer, oldest: number) => Promise<Uint8Array<ArrayBuffer>>,
+    finish: (core: Core, oldest: number) => Promise<Uint8Array<ArrayBuffer>>,
   ): Promise<Uint8Array<ArrayBuffer>> {
     this.#assertUsable();
     throwIfAborted(signal);
@@ -428,7 +449,7 @@ class NativeBackend implements Backend {
           let oldest = ticket;
           for (const t of core.tickets) if (t < oldest) oldest = t;
           for (const t of core.ended.splice(0)) core.native.endTicket(t);
-          return { kind: 'done' as const, bytes: await finish(core.native, oldest) };
+          return { kind: 'done' as const, bytes: await finish(core, oldest) };
         });
         throwIfAborted(signal);
         this.#assertUsable();

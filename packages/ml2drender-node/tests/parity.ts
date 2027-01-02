@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { deflateSync } from 'node:zlib';
 import type { StyleSpecification } from '@maplibre/maplibre-gl-style-spec';
-import { createMapSession as createWasmSession, MapRenderer as WasmRenderer } from '../../ml2drender/src/index.ts';
+import { createMapSession as createWasmSession, MapRenderer as WasmRenderer, type ProjectedBatch } from '../../ml2drender/src/index.ts';
 import { createMapSession as createNodeSession, MapRenderer as NodeRenderer } from '../src/index.ts';
 import { rgbaDiff } from '../../../scripts/rgba-diff.ts';
 
@@ -704,6 +704,65 @@ for (const suite of simdSuites) {
         name: 'TypeError', message: `loadResource must resolve to a Uint8Array, an ArrayBuffer or null, not ${name} (t/0/0/0)`,
       });
     }
+  }
+}
+
+// Direct projected batches agree between Wasm and Node-API on both MapRenderer and MapSession.
+{
+  const proj6677 = JSON.parse(readFileSync(new URL('../../../crates/epsg/data/6677.json', import.meta.url), 'utf8'));
+  const crs6677 = { projjson: proj6677, tileMatrixSet: { origin: [-2097152, 2097152] as [number, number], extentAtZoom0: 4194304 } };
+  const batchStyle: StyleSpecification = {
+    version: 8,
+    sources: { lots: { type: 'geojson', data: { type: 'FeatureCollection', features: [] } } },
+    layers: [
+      { id: 'bg', type: 'background', paint: { 'background-color': '#f8fafc' } },
+      { id: 'lots', type: 'fill', source: 'lots', paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.9 } },
+      { id: 'edge', type: 'line', source: 'lots', paint: { 'line-color': '#1e293b', 'line-width': 2 } },
+    ],
+  };
+  const batchView = { center: [139.7667, 35.6824] as [number, number], zoom: 16, width: 160, height: 120, bearing: 17, pixelRatio: 1.5 };
+  const batch: ProjectedBatch = {
+    revision: 1,
+    features: [
+      {
+        type: 'Feature', id: 'p1', properties: { color: '#94d5bd' },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [[[-6050, -35240], [-6030, -35240], [-6030, -35220], [-6050, -35220], [-6050, -35240]]],
+        },
+      },
+      {
+        type: 'Feature', id: 'p2', properties: { color: '#f3c38c' },
+        geometry: {
+          type: 'Polygon',
+          coordinates: [[[-6030, -35240], [-6010, -35240], [-6010, -35220], [-6030, -35220], [-6030, -35240]]],
+        },
+      },
+    ],
+  };
+  const [wr, nr] = [await WasmRenderer.init(batchStyle, { wasm }), await NodeRenderer.init(batchStyle)];
+  const [ws, ns] = [createWasmSession({ wasm, queryable: true, progressive: false }), createNodeSession({ queryable: true })];
+  try {
+    const [wi, ni] = [
+      await wr.projected(crs6677).renderView(batchView, { batches: { lots: batch } }),
+      await nr.projected(crs6677).renderView(batchView, { batches: { lots: batch } }),
+    ];
+    assert.deepEqual(ni.data, wi.data, 'projected batch MapRenderer parity');
+    assert.equal((await ws.submit({ style: batchStyle, crs: crs6677, view: batchView, batches: { lots: batch } })).status, 'applied');
+    assert.equal((await ns.submit({ style: batchStyle, crs: crs6677, view: batchView, batches: { lots: batch } })).status, 'applied');
+    const [wf, nf] = [(await ws.render())!, (await ns.render())!];
+    assert.deepEqual(nf.image.data, wf.image.data, 'projected batch MapSession parity');
+    assert.deepEqual(wf.image.data, wi.data, 'MapSession vs MapRenderer batch parity');
+    assert.ok(ws.presentFrame(wf, () => {}));
+    assert.ok(ns.presentFrame(nf, () => {}));
+    const [wm, nm] = [ws.presented.getSnapshot()!, ns.presented.getSnapshot()!];
+    assert.deepEqual(
+      nm.nearestVertices(nm.crsToScreen([-6030, -35240])!),
+      wm.nearestVertices(wm.crsToScreen([-6030, -35240])!),
+      'nearestVertices parity',
+    );
+  } finally {
+    wr.dispose(); nr.dispose(); ws.dispose(); ns.dispose();
   }
 }
 

@@ -94,7 +94,12 @@ async function assertMatchesFreshSession(
 
   const fresh = makeSession();
   try {
-    const freshOut = await fresh.submit(snapshot);
+    const freshBatches = snapshot.batches
+      ? Object.fromEntries(
+        Object.entries(snapshot.batches).map(([id, { baseRevision: _base, ...batch }]) => [id, batch]),
+      )
+      : undefined;
+    const freshOut = await fresh.submit({ ...snapshot, ...(freshBatches ? { batches: freshBatches } : {}) });
     assert.equal(freshOut.status, 'applied', `[${label}] fresh submit`);
     const freshFrame = await fresh.render();
     assert.ok(freshFrame, `[${label}] fresh frame`);
@@ -329,10 +334,13 @@ try {
   assert.deepEqual(step10.frame.image.data, step6.frame.image.data, 'Redone image must match committed image');
 
   // --- Step 11: Independent CPU print export (96 / 300 / 600 dpi) parity ---
+  // Both MapSession and MapRenderer draw the exact same EPSG:6677 f64 parcel batch directly.
   const committedStyle = editor.buildCommittedStyle();
+  const committedBatches = { parcels: editor.buildCommittedBatch() };
   const print96 = await exportPrintCpu(committedStyle, JAPAN_ZONE_IX, baseView, 96, {
     wasm,
     loadGlyphs: loadParcelGlyphs,
+    batches: committedBatches,
   });
   // Independent 96 dpi MapRenderer must be byte-identical to the MapSession frame.
   assert.deepEqual(
@@ -344,10 +352,12 @@ try {
   const print300 = await exportPrintCpu(committedStyle, JAPAN_ZONE_IX, baseView, 300, {
     wasm,
     loadGlyphs: loadParcelGlyphs,
+    batches: committedBatches,
   });
   const print600 = await exportPrintCpu(committedStyle, JAPAN_ZONE_IX, baseView, 600, {
     wasm,
     loadGlyphs: loadParcelGlyphs,
+    batches: committedBatches,
   });
 
   assert.deepEqual([print300.width, print300.height], [1000, 750], '300 dpi physical dimensions');
@@ -396,7 +406,12 @@ try {
   const printSession = makeSession();
   try {
     const hiView: View = { ...baseView, pixelRatio: 300 / 96 };
-    const hiRes = await applyAndPresent(printSession, { style: committedStyle, crs: JAPAN_ZONE_IX, view: hiView });
+    const hiRes = await applyAndPresent(printSession, {
+      style: committedStyle,
+      crs: JAPAN_ZONE_IX,
+      batches: committedBatches,
+      view: hiView,
+    });
     assert.deepEqual(
       hiRes.frame.image.data,
       print300.image.data,

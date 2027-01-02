@@ -60,6 +60,7 @@ impl IsolatedRenderer {
         sync_images_json(base: u32, json: &str, data: &[u8]) -> Result<u32, Error>;
         set_style(style: &str) -> Result<(), Error>;
         apply_layer_edits_json(json: &str) -> Result<(), Error>;
+        apply_batch_json(json: &[u8]) -> Result<u32, Error>;
         set_ticket(ticket: u64);
         end_ticket(ticket: u64);
         set_keep_buckets(keep: bool);

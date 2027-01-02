@@ -97,6 +97,10 @@ fn cpu_batch_replacement_and_detach_invalidate_retained_pixels() {
     assert!(r.render().unwrap() == empty);
     assert!(r.set_batch("s", &v.projjson, &rows).unwrap() > rev);
     assert!(r.edit_batch("s", rev, &rows, &json!([])).is_err());
+    // Detaching via the JSON bridge restores the underlying GeoJSON source too.
+    assert_eq!(r.apply_batch_json(br#"{"source":"s","part":"remove"}"#).unwrap(), 0);
+    assert!(r.render().unwrap() == empty);
+    assert!(r.apply_batch_json(br#"{"source":"s","part":"remove","base":1}"#).is_err());
 }
 
 #[test]

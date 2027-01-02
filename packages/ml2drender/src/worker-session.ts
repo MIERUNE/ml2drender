@@ -10,6 +10,7 @@ import { capture, sameValue } from './snapshot.ts';
 import {
   attachSources, detachSources, encodeSources, sameSources, type DetachedSource, type KnownSources, type SentSource, type SourceBatches,
 } from './source-transfer.ts';
+import type { VertexCandidate, VertexQueryOptions } from './batches.ts';
 import type { MapOverlay } from './overlays.ts';
 import type {
   ClusterFeature, ClusterLeavesOptions, FeatureQueryOptions, FeatureQueryResult, QueryGeometry,
@@ -54,6 +55,8 @@ export interface WorkerPresentedMap extends CrsScreenTransform {
   project(lngLat: readonly [lng: number, lat: number]): [x: number, y: number] | null;
   /** CSS pixels to degrees. Returns null where the projection has no inverse. */
   unproject(point: readonly [x: number, y: number]): [lng: number, lat: number] | null;
+  /** Original projected batch vertices near a CSS pixel in this displayed frame. */
+  nearestVertices(point: readonly [number, number], options?: VertexQueryOptions): Promise<VertexCandidate[]>;
   /** Query rendered features on this displayed frame inside the worker.
    * Rejects if `queryable` was off, the frame was replaced, or the session was disposed. */
   queryRenderedFeatures(geometry?: QueryGeometry, options?: FeatureQueryOptions): Promise<FeatureQueryResult>;
@@ -178,14 +181,14 @@ interface WireFrame {
   readonly camera?: CameraState;
 }
 
-type DeltaField = 'style' | 'overlays' | 'images' | 'slots' | 'globalState' | 'featureState' | 'sourceVersions';
+type DeltaField = 'batches' | 'style' | 'overlays' | 'images' | 'slots' | 'globalState' | 'featureState' | 'sourceVersions';
 
 type SnapshotRefs = Partial<Record<DeltaField, unknown>> & {
   overlayStates?: Map<string, NonNullable<MapOverlay['featureState']>>;
 };
 
-const SIMPLE_DELTA_FIELDS: readonly ('images' | 'slots' | 'globalState' | 'featureState')[] = [
-  'images', 'slots', 'globalState', 'featureState',
+const SIMPLE_DELTA_FIELDS: readonly ('batches' | 'images' | 'slots' | 'globalState' | 'featureState')[] = [
+  'batches', 'images', 'slots', 'globalState', 'featureState',
 ];
 
 type WireSnapshot = Partial<MapSnapshot> & { readonly view: MapSnapshot['view'] };
@@ -270,6 +273,8 @@ type HostMessage =
   | ({ readonly type: 'submit'; readonly id: number; readonly sources?: readonly SentSource[] } & Submission)
   | { readonly type: 'render'; readonly id: number; readonly nowMs?: number; readonly hints?: RenderHints; readonly interrupt?: Int32Array }
   | { readonly type: 'present'; readonly sequence: number }
+  | { readonly type: 'vertices'; readonly id: number; readonly sequence: number;
+      readonly point: readonly [number, number]; readonly options?: VertexQueryOptions }
   | {
       readonly type: 'query';
       readonly id: number;
@@ -383,6 +388,7 @@ function encodeSnapshot(
   const shared: SentVersions = new Map();
   const reuse: DeltaField[] = [];
   const nextRefs: SnapshotRefs | undefined = immutable ? {
+    batches: snapshot.batches,
     style: snapshot.style,
     overlays: snapshot.overlays,
     images: snapshot.images,
@@ -680,6 +686,10 @@ export function createWorkerSession(
       screenToCrs: camera?.screenToCrs ?? noCrs,
       project: lngLat => knownCamera().project(...lngLat),
       unproject: point => knownCamera().unproject(...point),
+      async nearestVertices(point, queryOptions) {
+        ensureActive();
+        return rpc<VertexCandidate[]>(id => send({ type: 'vertices', id, sequence, point, options: queryOptions }));
+      },
       async queryRenderedFeatures(geometry, queryOptions) {
         ensureActive();
         return rpc<FeatureQueryResult>(id => send({ type: 'query', id, sequence, geometry, options: queryOptions }));
@@ -1303,6 +1313,7 @@ export function serveWorkerSession(
         send({ type: 'rpcResult', id: msg.id, value: session ? session.retryFailed() : false });
         return;
       }
+      case 'vertices':
       case 'query':
       case 'querySource':
       case 'clusterExpansionZoom':
@@ -1316,6 +1327,7 @@ export function serveWorkerSession(
         try {
           let value: unknown;
           switch (msg.type) {
+            case 'vertices': value = cur.nearestVertices(msg.point, msg.options); break;
             case 'query': value = cur.queryRenderedFeatures(msg.geometry, msg.options); break;
             case 'querySource': value = cur.querySourceFeatures(msg.source, msg.options); break;
             case 'clusterExpansionZoom': value = cur.getClusterExpansionZoom(msg.source, msg.clusterId); break;

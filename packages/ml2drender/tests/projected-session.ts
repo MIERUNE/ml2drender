@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import type { BaseMapRenderer } from '../src/api.ts';
 import type { MapSession, StyleSpecification, View } from '../src/index.ts';
 import type { WorkerMapSession } from '../src/browser-entry.ts';
+import { checkBatches } from './projected-batches.ts';
 
 const marker: [number, number] = [11, 50.5];
 const dots = (coordinates: [number, number]): StyleSpecification => ({
@@ -212,6 +213,7 @@ export async function checkProjectedSession(
 
     await checkOffsetLine(session, init);
     await checkMinzoom(session, init);
+    await checkBatches(session, epsg(6677), init);
   } finally {
     renderer.dispose();
     session.dispose();

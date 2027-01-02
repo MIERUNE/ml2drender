@@ -4,6 +4,8 @@ import {
   type MapOverlay,
   type MapSnapshot,
   type PresentedMap,
+  type ProjectedBatch,
+  type ProjectedFeature,
   type StyleSpecification,
   type View,
 } from '../../../packages/ml2drender/src/index.ts';
@@ -108,15 +110,18 @@ class VertexGrid {
  * - Does not own source data or undo history (those live in `ParcelStore`).
  * - Owns drag state, shared-vertex discovery, snap rules, spatial candidate indexing,
  *   and editor handle overlays.
- * - Converts CRS metres to GeoJSON lng/lat only for rendering, never writing
- *   round-tripped coordinates back into `ParcelStore`.
+ * - Sends parcel polygons directly in EPSG:6677 `f64` metres via projected batches
+ *   (no lng/lat round-trip or internal tiling). Only label points and handle overlays
+ *   use GeoJSON until point/symbol batches land.
  */
 export class ParcelEditor {
   readonly #store: ParcelStore;
   readonly #crs: Crs;
   readonly #transform: CrsTransform;
   #drag: ActiveDrag | undefined;
-  #parcelFeatures: FeatureSet;
+  #parcelFeatures: ProjectedFeature[];
+  #parcelBatch: ProjectedBatch;
+  #batchRevision = 1;
   #labelFeatures: FeatureSet;
   #renderedParcels: readonly ParcelRecord[];
   #gridRevision = -1;
@@ -127,7 +132,8 @@ export class ParcelEditor {
     this.#crs = crs;
     this.#transform = transform;
     this.#renderedParcels = store.parcels;
-    this.#parcelFeatures = this.#buildParcelFeatureSet(store.parcels);
+    this.#parcelFeatures = store.parcels.map(p => this.#toProjectedPolygon(p));
+    this.#parcelBatch = { revision: this.#batchRevision, features: this.#parcelFeatures };
     this.#labelFeatures = this.#buildLabelFeatureSet(store.parcels);
   }
 
@@ -174,36 +180,20 @@ export class ParcelEditor {
     point: ScreenPoint,
     hitRadiusPx = 10,
   ): ActiveDrag | undefined {
-    // 1. Pick against the presented frame (ADR 0010 step 1).
-    const hit = presented.queryRenderedFeatures(point, {
-      layers: ['parcels-fill', 'parcels-outline'],
+    // 1. Query rendered projected batch vertices directly on the presented frame.
+    const candidates = presented.nearestVertices(point, {
+      radius: hitRadiusPx,
+      sources: ['parcels'],
     });
-    const hitIds = new Set(hit.features.map(f => String(f.id)));
-    const nearby = this.#ensureGrid().queryNearScreen(presented, point, hitRadiusPx);
-    const candidates = hitIds.size > 0
-      ? nearby.filter(v => hitIds.has(v.ref.parcelId))
-      : nearby;
-    const pool = candidates.length > 0 ? candidates : nearby;
+    const nearest = candidates[0];
+    if (!nearest) return undefined;
+    const anchorXy: CrsPoint = [nearest.xy[0], nearest.xy[1]];
 
-    // 2. Find the nearest vertex in CSS pixels among nearby candidates.
-    let bestDist = hitRadiusPx;
-    let anchorXy: CrsPoint | undefined;
-    for (const { xy } of pool) {
-      const sp = this.crsToScreen(presented, xy);
-      if (!sp) continue;
-      const d = Math.hypot(sp[0] - point[0], sp[1] - point[1]);
-      if (d <= bestDist) {
-        bestDist = d;
-        anchorXy = xy;
-      }
-    }
-    if (!anchorXy) return undefined;
-
-    // 3. Collect every parcel vertex that shares the exact same CRS corner.
+    // 2. Collect every parcel vertex that shares the exact same CRS corner.
     const grabbed: VertexRef[] = [];
-    for (const { ref, xy } of nearby) {
-      if (xy[0] === anchorXy[0] && xy[1] === anchorXy[1]) {
-        grabbed.push(ref);
+    for (const candidate of candidates) {
+      if (candidate.xy[0] === anchorXy[0] && candidate.xy[1] === anchorXy[1]) {
+        grabbed.push({ parcelId: String(candidate.id), vertexIndex: candidate.vertex });
       }
     }
     this.#drag = {
@@ -276,55 +266,75 @@ export class ParcelEditor {
   /** Build the declarative `MapSnapshot` for `MapSession.submit`. */
   buildSnapshot(view: View): MapSnapshot {
     const effective = this.effectiveParcels();
-    this.#syncFeatureSets(effective);
-    const style = buildParcelStyle(this.#parcelFeatures.data, this.#labelFeatures.data);
+    this.#syncFeatures(effective);
+    const style = buildParcelStyle(EMPTY_COLLECTION, this.#labelFeatures.data);
     const overlays = this.#buildHandleOverlay();
     return {
       style,
       crs: this.#crs,
+      batches: { parcels: this.#parcelBatch },
       view,
       ...(overlays.length > 0 ? { overlays } : {}),
     };
   }
 
-  /** Build a plain style (no active editor handles) for independent CPU print export or fresh checks. */
+  /** Build a plain style (empty parcel GeoJSON source + labels) for independent CPU print export. */
   buildCommittedStyle(): StyleSpecification {
-    const parcels = this.#buildParcelFeatureSet(this.#store.parcels);
     const labels = this.#buildLabelFeatureSet(this.#store.parcels);
-    return buildParcelStyle(parcels.data, labels.data);
+    return buildParcelStyle(EMPTY_COLLECTION, labels.data);
   }
 
-  #syncFeatureSets(nextParcels: readonly ParcelRecord[]): void {
+  /** Build the committed EPSG:6677 `f64` parcel batch for direct CPU print export. */
+  buildCommittedBatch(): ProjectedBatch {
+    return {
+      revision: this.#store.revision,
+      features: this.#store.parcels.map(p => this.#toProjectedPolygon(p)),
+    };
+  }
+
+  #syncFeatures(nextParcels: readonly ParcelRecord[]): void {
     if (nextParcels === this.#renderedParcels) return;
-    const prevById = new Map(this.#renderedParcels.map(p => [p.id, p]));
-    let parcels = this.#parcelFeatures;
+    const prevById = new Map(this.#renderedParcels.map((p, i) => [p.id, { parcel: p, index: i }]));
+    const nextFeatures = new Array<ProjectedFeature>(nextParcels.length);
+    let parcelsChanged = nextParcels.length !== this.#renderedParcels.length;
     let labels = this.#labelFeatures;
-    for (const parcel of nextParcels) {
-      if (prevById.get(parcel.id) === parcel) continue;
-      parcels = parcels.update(parcel.id, this.#toPolygonFeature(parcel));
-      labels = labels.update(parcel.id, this.#toLabelFeature(parcel));
+    for (let i = 0; i < nextParcels.length; i++) {
+      const parcel = nextParcels[i];
+      const prev = prevById.get(parcel.id);
+      if (prev && sameParcel(prev.parcel, parcel)) {
+        nextFeatures[i] = this.#parcelFeatures[prev.index];
+        if (prev.index !== i) parcelsChanged = true;
+      } else {
+        parcelsChanged = true;
+        nextFeatures[i] = this.#toProjectedPolygon(parcel);
+        labels = labels.update(parcel.id, this.#toLabelFeature(parcel));
+      }
     }
-    this.#parcelFeatures = parcels;
+    if (parcelsChanged) {
+      const baseRevision = this.#batchRevision;
+      this.#batchRevision += 1;
+      this.#parcelFeatures = nextFeatures;
+      this.#parcelBatch = {
+        revision: this.#batchRevision,
+        baseRevision,
+        features: nextFeatures,
+      };
+    }
     this.#labelFeatures = labels;
     this.#renderedParcels = nextParcels;
-  }
-
-  #buildParcelFeatureSet(parcels: readonly ParcelRecord[]): FeatureSet {
-    return FeatureSet.from(parcels.map(p => this.#toPolygonFeature(p)));
   }
 
   #buildLabelFeatureSet(parcels: readonly ParcelRecord[]): FeatureSet {
     return FeatureSet.from(parcels.map(p => this.#toLabelFeature(p)));
   }
 
-  #toPolygonFeature(parcel: ParcelRecord) {
-    const coords = parcel.ring.map(xy => [...this.#transform.crsToLngLat(xy)]);
-    coords.push([...coords[0]]);
+  #toProjectedPolygon(parcel: ParcelRecord): ProjectedFeature {
+    const coords = [...parcel.ring, parcel.ring[0]];
     return {
-      type: 'Feature' as const,
+      type: 'Feature',
       id: parcel.id,
       properties: { chiban: parcel.chiban },
-      geometry: { type: 'Polygon' as const, coordinates: [coords] },
+      geometry: { type: 'Polygon', coordinates: [coords] },
     };
   }
 
@@ -394,6 +404,20 @@ export class ParcelEditor {
       },
     ];
   }
+}
+
+const EMPTY_COLLECTION = Object.freeze({
+  type: 'FeatureCollection' as const,
+  features: Object.freeze([] as never[]),
+});
+
+function sameParcel(a: ParcelRecord, b: ParcelRecord): boolean {
+  if (a === b) return true;
+  if (a.id !== b.id || a.chiban !== b.chiban || a.ring.length !== b.ring.length) return false;
+  for (let i = 0; i < a.ring.length; i++) {
+    if (!Object.is(a.ring[i][0], b.ring[i][0]) || !Object.is(a.ring[i][1], b.ring[i][1])) return false;
+  }
+  return true;
 }
 
 export function buildParcelStyle(

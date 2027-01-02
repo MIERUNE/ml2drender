@@ -2,6 +2,7 @@ import {
   MapRenderer,
   type Crs,
   type GlyphLoader,
+  type ProjectedBatch,
   type RenderedImage,
   type StyleSpecification,
   type View,
@@ -28,7 +29,11 @@ export async function exportPrintCpu(
   crs: Crs,
   screenView: View,
   dpi: number,
-  options: { wasm?: WebAssembly.Module; loadGlyphs?: GlyphLoader } = {},
+  options: {
+    wasm?: WebAssembly.Module;
+    loadGlyphs?: GlyphLoader;
+    batches?: Readonly<Record<string, ProjectedBatch>>;
+  } = {},
 ): Promise<PrintExportResult> {
   const pixelRatio = dpi / 96;
   const renderer = await MapRenderer.init(style, {
@@ -38,10 +43,10 @@ export async function exportPrintCpu(
   });
   try {
     const start = performance.now();
-    const image = await renderer.projected(crs).renderView({
-      ...screenView,
-      pixelRatio,
-    });
+    const image = await renderer.projected(crs).renderView(
+      { ...screenView, pixelRatio },
+      options.batches ? { batches: options.batches } : undefined,
+    );
     const renderMs = performance.now() - start;
     return {
       dpi,

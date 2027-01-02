@@ -162,6 +162,8 @@ jobs:
       - run: pnpm --filter demo-webgpu-prototype build:wasm
       - name: Prepare and edit 40,000 projected polygons within 128 MiB of Wasm memory
         run: node docs/measurements/untiled-memory.mjs 40000 128
+      - run: node packages/ml2drender/tests/projected-batch-gpu.ts
+      - run: node examples/parcels/tests/parcels.test.ts
       - run: node --test examples/webgpu-prototype/tests/terrain.test.ts
       - run: node --test examples/browser/tests/*.ts
       # The runner has no GPU, and Chrome's software adapter gives empty pictures. The map has to show all the same.

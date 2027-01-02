@@ -394,6 +394,12 @@ impl Renderer {
         with(self.shared()?, |r| r.apply_layer_edits_json(&json))?.map_err(error)
     }
 
+    /// Attach, patch, stream or detach projected features (see `ml2d_render::Renderer::apply_batch_json`).
+    #[napi]
+    pub fn apply_batch(&self, json: String) -> Result<u32> {
+        with(self.shared()?, |r| r.apply_batch_json(json.as_bytes()))?.map_err(error)
+    }
+
     #[napi]
     pub fn set_ticket(&self, ticket: f64) -> Result<()> {
         with(self.shared()?, |r| r.set_ticket(ticket as u64))
