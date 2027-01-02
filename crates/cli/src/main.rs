@@ -1,5 +1,7 @@
 #[cfg(not(target_os = "wasi"))]
 mod explain;
+#[cfg(not(target_os = "wasi"))]
+mod gltf;
 mod pixelmatch;
 mod quality;
 mod render_tests;
@@ -45,6 +47,8 @@ fn main() {
         }
         #[cfg(not(target_os = "wasi"))]
         Some("explain") => explain::run(root, &args[1..]),
+        #[cfg(not(target_os = "wasi"))]
+        Some("gltf") => gltf::run(root, &args[1..]),
         Some("compare") if (3..=4).contains(&args.len()) => {
             match render_tests::compare(Path::new(&args[1]), Path::new(&args[2]), args.get(3).map(String::as_str)) {
                 Ok(diff) => println!("{diff}"),
@@ -56,7 +60,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "usage: ml2drender render-tests [id-substring-filter]\n       ml2drender compare <a.png> <b.png> [threshold]  # mismatched pixel count\n       ml2drender term <style.json|url> [options]      # interactive Braille terminal map\n       ml2drender explain <style.json|url> <label> [options]  # why a label does or does not show"
+                "usage: ml2drender render-tests [id-substring-filter]\n       ml2drender compare <a.png> <b.png> [threshold]  # mismatched pixel count\n       ml2drender term <style.json|url> [options]      # interactive Braille terminal map\n       ml2drender explain <style.json|url> <label> [options]  # why a label does or does not show\n       ml2drender gltf <style.json|url> <out.glb> [options]  # experimental: buildings on a map, with their properties"
             );
             std::process::exit(2);
         }

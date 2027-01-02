@@ -636,6 +636,7 @@ dependencies = [
 name = "ml2d-cli"
 version = "0.0.0"
 dependencies = [
+ "earcut",
  "ml2d-render",
  "ml2d-term",
  "png",

@@ -11,6 +11,10 @@ mod batch;
 mod build;
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod building_paint;
+#[cfg(feature = "geometry-export")]
+mod styled;
+#[cfg(feature = "geometry-export")]
+pub(crate) use styled::{StyledBuilding, styled_buildings};
 #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
 mod buildings;
 mod cap;

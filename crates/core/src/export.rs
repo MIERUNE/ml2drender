@@ -36,7 +36,7 @@ struct CutPolygon {
     id: Option<u64>,
 }
 
-struct CutKey(usize, std::sync::Arc<expression::Object>);
+pub(crate) struct CutKey(pub(crate) usize, pub(crate) std::sync::Arc<expression::Object>);
 
 fn is_json_value(value: &expression::Value) -> bool {
     matches!(
