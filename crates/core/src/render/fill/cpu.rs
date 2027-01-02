@@ -70,6 +70,7 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
         _ => true,
     };
     let scroll = ctx.transform.pan.map_or([0; 2], |pan| pan.offset);
+    let plane = ctx.transform.warp().and_then(|warp| warp.plane());
     for PreparedOutlines { tile, outlines, projected } in prepared {
         let (mask, projection) = (tile.tf.mask, &tile.projection);
         let clip_rect = tile.rect.unwrap_or(tile.clip);
@@ -220,6 +221,12 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                             segments.extend([sa, sb]);
                         }
                         let none = [[0.0; 2]; 2];
+                        // A tilted flat map shows less ground per pixel at the nearer end, as in `FillPainter`.
+                        let near = match (plane, pattern_size) {
+                            (Some(plane), Some(_)) => Some([sa, sb].map(|p| plane.scale(p) as f32)),
+                            _ => None,
+                        };
+                        let near = near.filter(|near| near.iter().all(|v| *v > 0.0));
                         raster::line(
                             target,
                             &|x, y| mask.get(x, y) && visible(y * w + x),
@@ -229,6 +236,7 @@ fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
                             &mut |dist, t| {
                                 let alpha = 1.0 - raster::smoothstep(0.0, 1.0, dist as f32);
                                 let t = t as f32;
+                                let t = near.map_or(t, |[a, b]| t * b / (a + (b - a) * t));
                                 let v = [va[0] + (vb[0] - va[0]) * t, va[1] + (vb[1] - va[1]) * t];
                                 Some(paint.shade(v, &none).map(|c| c * alpha))
                             },
