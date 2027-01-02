@@ -218,7 +218,7 @@ impl BucketPaths {
                 .map(|globe| globe.grid(&tf.tile))
                 .filter(|grid| grid.cells > 1),
             #[cfg(feature = "gpu-prototype")]
-            piece: granularity.cell(tf.tile.canonical.z),
+            piece: ctx.globe_cell(granularity, tf.tile.canonical.z),
         }
     }
 
