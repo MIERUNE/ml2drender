@@ -19,7 +19,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Whether a pull request or a merge queue entry changes only Markdown files.
+  changes:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      docs-only: ${{ steps.diff.outputs.docs-only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - id: diff
+        run: sh scripts/docs-only.sh "$BASE" | tee -a "$GITHUB_OUTPUT"
+        env:
+          BASE: ${{ github.event.merge_group.base_sha }}
+
+  # The ruleset of main requires this name. Skipped for documentation, which counts as passed. A paths filter would
+  # leave the check pending instead. It runs if the changes job is skipped or fails.
   acceptance:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
