@@ -295,7 +295,7 @@ export class FeatureSet {
    * positions. New IDs append in input order. Each ID may occur only once
    * across both iterables. Removing an unknown ID throws.
    */
-  patch({ upsert = [], remove = [] }: { upsert?: Iterable<Input>; remove?: Iterable<Id> }): FeatureSet {
+  patch({ upsert = [], remove = [] }: { upsert?: Iterable<Input>; remove?: Iterable<number | string> }): FeatureSet {
     // Locate every edit in the original layout. No intermediate snapshots or
     // changes to the shared ID allocator if validation or an iterator fails.
     if (typeof remove === 'string') throw new TypeError('Expected a collection of IDs to remove');

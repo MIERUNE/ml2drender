@@ -423,7 +423,7 @@ Use solid fills and lines for paths. `Point` and `MultiPoint` support circles an
 point-placed symbols. Labels compete for space with tiled labels. Supply explicit
 point anchors for polygon labels. PROJJSON must match the view, including datum metadata. A mismatch is an
 error. To use another CRS, convert coordinates in the host or explicitly supply the
-geographic source alone. See [the parcel example](examples/parcels) and
+geographic source alone. See [the parcel example](https://github.com/MIERUNE/ml2drender/tree/main/examples/parcels) and
 [the rendering limits](docs/measurements/untiled-batches.md#cpu-replay).
 
 #### Draw on a canvas in the browser
