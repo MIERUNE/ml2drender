@@ -159,9 +159,12 @@ for (const [name, run] of Object.entries(scenarios)) {
       await info.attach(mode, { body: png, contentType: 'image/png' });
       check();
       await close();
-      return { png, seen: { answer, ...state } };
+      const { camera, ...seen } = state;
+      return { png, camera, seen: { answer, ...seen } };
     }));
     expect(settled.seen).toEqual(webgl.seen);
+    // An animation adds up rounding errors that depend on how many frames it got.
+    for (const [i, value] of webgl.camera.entries()) expect(settled.camera[i]).toBeCloseTo(value, 9);
     expect(differentPixels(webgl.png, settled.png)).toBeLessThanOrEqual(MAX_DIFFERENT);
   });
 }
