@@ -411,7 +411,7 @@ mod tests {
         let crowd = [point("AAA", 0., ""), point("AAA", 30., ""), point("BBB", 12., "")];
         let mut r = renderer(&crowd, &[layer("l", anchors)], "mercator");
         let blocked = outcomes(&mut r, "BBB")[0].1.clone();
-        assert!(matches!(&blocked, LabelOutcome::Blocked(by) if by.len() == 2), "{blocked:?}");
+        std::assert_matches!(&blocked, LabelOutcome::Blocked(by) if by.len() == 2, "{blocked:?}");
 
         let line = |name: &str, lat: f64, from: f64, to: f64| {
             json!({"type":"Feature","properties":{"name":name},

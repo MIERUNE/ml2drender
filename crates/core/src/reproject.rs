@@ -270,6 +270,18 @@ impl Warp {
         (pitch != 0.).then(|| pitch.to_radians().sin_cos().into())
     }
 
+    /// Whether every pixel of the output is in the tile that its place on a level, untilted map has.
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn shows_plain_tiles(&self) -> bool {
+        // A place past the latitudes of Mercator has exactly the last one here.
+        let inside = |p: &[f64; 2]| 0. < p[1] && p[1] < 1.;
+        self.all_valid
+            && !self.globe
+            && self.perspective.is_none()
+            && self.relief.is_none()
+            && self.nodes.iter().all(inside)
+    }
+
     /// Whether this warp renders MapLibre's globe / vertical-perspective projection.
     pub fn is_globe(&self) -> bool {
         self.globe
@@ -765,7 +777,7 @@ impl Warp {
             && self.limb.get().is_none_or(Option::is_none)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn build(
         proj: Rc<Projection>,
         crs_key: u64,
@@ -875,7 +887,7 @@ impl Warp {
     }
 
     /// The same without what depends on the points that the view shows.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn frame(
         proj: Rc<Projection>,
         crs_key: u64,
@@ -1172,8 +1184,13 @@ impl Warp {
         self.crs_to_screen(self.world_to_crs(p))
     }
 
+    #[cfg(feature = "gpu-prototype")]
+    pub(crate) fn middle(&self) -> [f64; 2] {
+        [f64::midpoint(self.bbox[0], self.bbox[2]), f64::midpoint(self.bbox[1], self.bbox[3])]
+    }
+
     /// CRS coordinates of the output pixel position (0, 0), and the steps from there to the right and down.
-    #[cfg(feature = "cpu-extrusion")]
+    #[cfg(any(feature = "cpu-extrusion", feature = "gpu-prototype"))]
     pub(crate) fn pixels_to_crs(&self) -> [[f64; 2]; 3] {
         let b = self.bbox;
         let corner = self.crs_to_screen([b[0], b[3]]);
@@ -2113,7 +2130,7 @@ mod tests {
         let hole = vec![m(3.0, -2.0), m(7.0, -2.0), m(7.0, 1.0), m(3.0, 1.0), m(3.0, -2.0)];
         let rings = warp.project(mvt::GeomType::Polygon, vec![outer, hole], 1.0 / 32.0, 4096.0, 128.0);
         let area = |r: &[[i32; 2]]| {
-            r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>()
+            r.array_windows().map(|[a, b]| a[0] as i64 * b[1] as i64 - b[0] as i64 * a[1] as i64).sum::<i64>()
         };
         assert_eq!(rings.iter().map(|r| area(r).signum()).collect::<Vec<_>>(), [1, -1], "{rings:?}");
     }
@@ -2139,7 +2156,7 @@ mod tests {
         let ring = vec![m(-185.6, -85.0), m(-185.6, 85.0), m(185.6, 85.0), m(185.6, -85.0), m(-185.6, -85.0)];
         let rings = warp.project(mvt::GeomType::Polygon, vec![ring], 1.0 / 32.0, 4096.0, 128.0);
         let area = |r: &[[i32; 2]]| {
-            r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>() / 2
+            r.array_windows().map(|[a, b]| a[0] as i64 * b[1] as i64 - b[0] as i64 * a[1] as i64).sum::<i64>() / 2
         };
         // The disk (radius ~2084 extent units, π r² ≈ 13.6M) but for what is past 85°, where the ring ends.
         let total: i64 = rings.iter().map(area).sum();
@@ -2173,7 +2190,7 @@ mod tests {
                     clip_if_needed(&mut clipped, mvt::GeomType::Polygon, 0.0, 512.0, axis);
                 }
                 let area =
-                    |r: &[[f64; 2]]| r.windows(2).map(|w| w[0][0] * w[1][1] - w[1][0] * w[0][1]).sum::<f64>() / 2.0;
+                    |r: &[[f64; 2]]| r.array_windows().map(|[a, b]| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.0;
                 // All of it but a polar cap of 5° (radius 0.0875 of the Earth's) if in view.
                 let area = clipped.iter().map(|r| area(r)).sum::<f64>();
                 assert!(area > 0.95 * 512.0 * 512.0 && area < 512.0 * 512.0 + 1.0, "lat_0 {lat_0}, ±{e}: {area}");
@@ -2204,7 +2221,7 @@ mod tests {
         let (warp, _) = Warp::new(&view).unwrap();
         let m = |lng: f64, lat: f64| [tile::mercator_x(lng), tile::mercator_y(lat)];
         let area = |r: &[[i32; 2]]| {
-            r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>() / 2
+            r.array_windows().map(|[a, b]| a[0] as i64 * b[1] as i64 - b[0] as i64 * a[1] as i64).sum::<i64>() / 2
         };
         let total: i64 = [0.0, 180.0]
             .iter()
@@ -2248,7 +2265,7 @@ mod tests {
         ];
         let rings = warp.project(mvt::GeomType::Polygon, vec![ring], 1.0 / 512.0, 4096.0, 128.0);
         let area = |r: &[[i32; 2]]| {
-            r.windows(2).map(|w| w[0][0] as i64 * w[1][1] as i64 - w[1][0] as i64 * w[0][1] as i64).sum::<i64>()
+            r.array_windows().map(|[a, b]| a[0] as i64 * b[1] as i64 - b[0] as i64 * a[1] as i64).sum::<i64>()
         };
         assert_eq!(rings.iter().map(|r| area(r).signum()).collect::<Vec<_>>(), [1, 1], "{rings:?}");
     }

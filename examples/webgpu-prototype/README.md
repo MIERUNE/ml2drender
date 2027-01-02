@@ -31,6 +31,25 @@ Each backend has a separate Wasm instance. After an initial frame and five warmu
 
 `loadCore(url, memoryLimit)` lets Wasm memory grow up to 512 MiB by default. Pass a limit in bytes to override it. GPU buffers and JavaScript allocations have separate budgets.
 
+## Untiled features in a projected view
+
+The prototype can draw fill and line layers directly from projected coordinates. Start with an empty GeoJSON source, set the projected view with the same PROJJSON, and pass an array or synchronous iterable of features with unique string or safe integer IDs. Coordinates are east and north in the units of the CRS. Each successful call returns the revision for the next edit.
+
+```ts
+let base = core.batch({ source: 'parcels', crs: JSON.stringify(crs), features });
+executor.presentFrom(core);
+base = core.batch({ source: 'parcels', base, upsert: [changedParcel], remove: [7] });
+executor.presentFrom(core);
+```
+
+For large snapshots, supply a generator to avoid holding all the input objects in JavaScript. The bridge sends 256 features per page and commits once. If the iterator throws or a page is invalid, the previous revision stays active. While replacing a live batch the renderer holds both sets of rows until commit.
+
+`presentFrom(core)` drains queued writes, uploads from Wasm synchronously and presents the frame. The payload is valid only during the upload callback. For deferred presentation, `executor.prepare(core.gpuFrame())` keeps an independent copy until `executor.present()`.
+
+A replacement retains the drawing order of an existing ID. An insertion goes at the end. IDs share feature-state keys, so 7 and "7" refer to one feature. A stale revision or duplicate ID rejects the whole edit. Resend the current snapshot to recover. This path feeds WebGPU frames only. CPU rendering still reads the ordinary source, so the prototype does not switch to batches automatically in a browser map.
+
+Run `pnpm --filter demo-webgpu-prototype test:batch` after building the WebGPU Wasm. The [measurements](../../docs/measurements/untiled-batches.md) compare the payloads of a batch and ordinary projected tiles.
+
 ## Buildings and terrain
 
 With the dev server running, open [the terrain and buildings demo](buildings.html) at `/buildings.html`. Compare roof profiles at a fixed camera angle, change the ridge direction and rise, or adjust shadows and ambient occlusion (AO). The orange tower keeps a flat roof so you can compare rounded corners with the surrounding pitched roofs. Change bearing while tilted and point at a building, blue transit stop, road, river or parcel to identify it. The orange tower and the other blocks belong to separate layers. The scene uses synthetic GeoJSON and four synthetic elevation tiles.
@@ -174,7 +193,7 @@ Run `node measure-terrain.mjs --samples` after building Wasm. One local Chrome r
 
 WebGPU allocates depth storage for frames with terrain or buildings. The terrain pass leaves its color and depth in place. A shared depth prepass considers all extrusion layers before any building is painted. The nearest building surface blends once over the backdrop, even when translucent. Equal-depth ties favor the first drawn surface. Point queries use the presented frame’s camera and immutable height samples. The core intersects the pick ray with the grid one row at a time, testing the triangles of crossed cells for the nearest ground depth. It compares this depth to projected building triangles before applying layer filters. A frame with CPU-projected terrain keeps projected triangles for picking. Without a draped map, box queries report intersecting geometry including hidden surfaces.
 
-For an explicit CRS, call `core.setProjectedView(projjson, bbox, view)` before supplying tiles. The bbox describes the untilted frame in CRS units. The prototype rotates it by `view.bearing` and then applies `view.pitch` from 0 to 60 degrees about the output center. Zoom stays tied to the original bbox. The browser comparison uses level views. Strokes retain their screen-space width. Projected tiles require zero pitch and flat 2D content. Margins remain unsupported.
+For an explicit CRS, call `core.setProjectedView(projjson, bbox, view)` before supplying tiles. The bbox describes the untilted frame in CRS units. The prototype rotates it by `view.bearing` and then applies `view.pitch` from 0 to 60 degrees about the output center. Zoom stays tied to the original bbox. The browser comparison uses level views. Strokes retain their screen-space width. On a level view inside the projection, the outlines of the tiles tell the GPU which tile owns each pixel. Elsewhere, for example with pitch or terrain, Rust sends a number for every pixel. On such a view, solid and dashed lines and fills also keep their vertices in units of their tile, and the shader applies a quadratic for each tile that Rust has checked against the projection. A pan or a turn then sends no vertices, and a zoom sends only the distances along dashes. Vertices stay output pixels for patterns, gradients and translated layers, for lines in a CRS that is not conformal, and where no quadratic fits. Projected tiles require zero pitch and flat 2D content. Margins remain unsupported.
 
 Projected viewports accept GeoJSON lines with `heightMode` set to `absolute` or `ground`, `fill-extrusion` layers, and either a host elevation grid or style terrain from a `raster-dem` source. Heights are in meters, using the local scale at the center of the bbox. The center must have a valid inverse projection. Rust projects the surfaces for each camera and WebGPU tests their depth. Use point queries for a map draped over terrain.
 

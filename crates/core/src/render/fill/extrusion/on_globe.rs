@@ -39,7 +39,7 @@ fn cut(tri: [Vertex; 3], grid: Grid, buffers: &mut [Vec<[f64; 2]>; 4], mut each:
 }
 
 /// `tiles` has each tile once.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn globe_extrusions(
     layer: &Layer,
     ctx: &Ctx,

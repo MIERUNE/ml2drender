@@ -45,21 +45,17 @@ impl K {
     /// Unpack a single channel `c` (`0..=255.0` as `f32x4`) of one RGBA8 pixel per lane.
     #[inline(always)]
     pub fn channel_raw(&self, g: v128, c: usize) -> v128 {
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            f32x4_convert_u32x4(u8x16_swizzle(g, self.channel[c]))
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            let bits = match c {
+        let bits = cfg_select! {
+            target_arch = "x86_64" => match c {
                 0 => v128_and(g, self.mask255),
                 1 => v128_and(u32x4_shr(g, 8), self.mask255),
                 2 => v128_and(u32x4_shr(g, 16), self.mask255),
                 3 => u32x4_shr(g, 24),
                 _ => unreachable!(),
-            };
-            f32x4_convert_u32x4(bits)
-        }
+            },
+            _ => u8x16_swizzle(g, self.channel[c]),
+        };
+        f32x4_convert_u32x4(bits)
     }
 
     /// Unpack the first `C` channels (`0..=255.0` as `f32x4`) of one RGBA8 pixel per lane.
@@ -186,7 +182,7 @@ impl<const N: usize> RowPlaneVec<N> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn row_pub<const N: usize>(
     t: &mut Target,
@@ -214,7 +210,7 @@ pub(super) fn row_pub<const N: usize>(
 
 /// Interpolate `l` before `cut` and `r` from it on. The writer receives the visibility
 /// mask including clipped tail lanes and must preserve every masked-out destination.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn row_with<const N: usize>(
     t: &mut Target,
@@ -395,7 +391,7 @@ pub(crate) fn store_opaque_rgb4(t: &mut Target, i: usize, rgb: [v128; 3], f255: 
 
 /// Compact inline SrcOver blend for premultiplied `[0, 1]` colors (omitting clamping and
 /// the separate opaque branch when the caller already fast-paths opaque runs).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 pub(crate) fn blend_unit4(
     t: &mut Target,

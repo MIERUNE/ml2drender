@@ -47,7 +47,7 @@ pub(super) fn globe_texture_run<const WRAP: bool>(
     let far = |a, b| diff_norm2(a, b) * ss > lower;
     if !(0..4).all(|i| far(row[i], below[i]) && far(above[i], row[i])) {
         let span = pixels.get(col.checked_sub(1)?..col + 5)?;
-        if !span.windows(2).all(|pair| far(pair[0], pair[1])) {
+        if !span.array_windows().all(|&[a, b]| far(a, b)) {
             return None;
         }
     }
@@ -95,7 +95,7 @@ fn diff_norm2(a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn globe_pixel_rho2(
     row: usize,
     col: usize,

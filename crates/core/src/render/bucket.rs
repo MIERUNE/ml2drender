@@ -237,10 +237,10 @@ impl BucketPaths {
             (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[0])
                 && (-SMOOTH_BUFFER..=EXTENT + SMOOTH_BUFFER).contains(&p[1])
         };
-        #[cfg(feature = "gpu-prototype")]
-        let cut = loader.cell.is_some();
-        #[cfg(not(feature = "gpu-prototype"))]
-        let cut = false;
+        let cut = cfg_select! {
+            feature = "gpu-prototype" => loader.cell.is_some(),
+            _ => false,
+        };
         if rounding.is_none()
             && !cut
             && (loader.projection.is_none() || (loader.flat_ok && !loader.keep_crs))
@@ -255,8 +255,8 @@ impl BucketPaths {
                 return;
             }
             let flat_max2 = loader.flat_max2;
-            let all_flat = self.offsets.windows(2).all(|pair| {
-                let path = &self.points[pair[0] as usize..pair[1] as usize];
+            let all_flat = self.offsets.array_windows().all(|&[start, end]| {
+                let path = &self.points[start as usize..end as usize];
                 let mut prev: Option<[f64; 2]> = None;
                 for &p in path {
                     if !near(p) || prev.is_some_and(|q| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) > flat_max2) {
@@ -375,7 +375,7 @@ impl BucketPaths {
     }
 
     pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = &[[f64; 2]]> {
-        self.offsets.windows(2).map(|pair| &self.points[pair[0] as usize..pair[1] as usize])
+        self.offsets.array_windows().map(|&[start, end]| &self.points[start as usize..end as usize])
     }
 
     pub(super) fn path(&self, i: usize) -> &[[f64; 2]] {

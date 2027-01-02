@@ -2,6 +2,10 @@ use super::*;
 use crate::View;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod batches;
+mod outlines;
+mod projected;
+
 #[test]
 fn surface_uploads_batch_sparse_words_and_dense_runs() {
     let mut gpu = Gpu::default();
@@ -4068,7 +4072,7 @@ fn software_perspective_has_a_scratch_budget() {
     let v = View { width: 4096, height: 4096, ..view() };
     let mut r = renderer(&[], &[], v);
     r.set_terrain([-1., -1., 1., 1.], [2, 2], vec![0.; 4]).unwrap();
-    assert!(matches!(r.render_at_pitch(45.), Err(Error::Unsupported(s)) if s.contains("32 MiB")));
+    std::assert_matches!(r.render_at_pitch(45.), Err(Error::Unsupported(s)) if s.contains("32 MiB"));
     r.set_view(view());
     assert!(!r.set_gpu_pitch(0.));
     r.gpu_frame_at_pitch(60.).unwrap();

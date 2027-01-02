@@ -1033,4 +1033,37 @@ for (const immutable of [false, true]) {
   }
 }
 
+// The worker prepares the hits of a frame that stays, once, but not those of frames that are replaced soon.
+{
+  const { port1, port2 } = new MessageChannel();
+  const session = createMapSession({ wasm, queryable: true });
+  const asked: number[] = [];
+  const stop = serveWorkerSession(port2, { ...session, presented: { ...session.presented, getSnapshot() {
+    const shown = session.presented.getSnapshot();
+    return shown && { ...shown, queryRenderedFeatures(...args) {
+      asked.push(shown.sequence);
+      return shown.queryRenderedFeatures(...args);
+    } };
+  } } });
+  const worker = createWorkerSession(port1);
+  try {
+    let last = 0;
+    for (const x of [0, 5, 10]) {
+      await worker.submit({ style: dotStyle(x), view });
+      const frame = (await worker.render())!;
+      assert.ok(worker.presentFrame(frame, () => {}));
+      last = frame.sequence;
+    }
+    await new Promise(resolve => setTimeout(resolve, 500));
+    assert.deepEqual(asked, [last]);
+    const { features } = await worker.presented.getSnapshot()!.queryRenderedFeatures([64 + 10, 32]);
+    assert.deepEqual(features.map(f => f.layer.id), ['marker']);
+  } finally {
+    worker.dispose();
+    stop();
+    port1.close();
+    port2.close();
+  }
+}
+
 console.log('ok: worker-session');

@@ -242,7 +242,7 @@ fn walked_distances_match_the_tessellated_strip() {
         tessellate::walk_distances(&path, polygon, overscaling, |p, distance| actual.push((p, distance)));
         actual.dedup();
         assert_eq!(actual, expected, "{path:?} {polygon} {join} {cap} {overscaling}");
-        restarts += actual.windows(2).filter(|w| w[1].1 < w[0].1).count();
+        restarts += actual.array_windows().filter(|[a, b]| b.1 < a.1).count();
         extra += usize::from(actual.len() > path.len());
     }
     assert!(restarts > 100 && extra > 100, "{restarts} {extra}");

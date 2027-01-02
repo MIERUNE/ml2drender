@@ -243,19 +243,17 @@ mod tests {
             assert!((map.shadow_intensity - 0.45).abs() < 1e-6);
             assert!(map.explicit_ambient_color.is_some());
             assert!((map.explicit_ambient_intensity.unwrap() - 0.25).abs() < 1e-6);
-            #[cfg(feature = "gpu-prototype")]
-            {
-                // Rotating the north-up map azimuth by `bearing_rad` gives screen azimuth.
-                assert!((map.map_azimuth_rad(&ctx) + tr.bearing_rad - map.screen_azimuth_rad(&ctx)).abs() < 1e-12);
-                let vp = SceneLight::eval(style_vp.light.as_deref(), &ctx);
-                assert!(!vp.anchor_map);
-                assert!((vp.map_azimuth_rad(&ctx) + tr.bearing_rad - vp.screen_azimuth_rad(&ctx)).abs() < 1e-12);
-            }
-            #[cfg(not(feature = "gpu-prototype"))]
-            {
-                let vp = SceneLight::eval(style_vp.light.as_deref(), &ctx);
-                assert!(!vp.anchor_map);
-                assert!((vp.screen_azimuth_rad(&ctx) - 135.0_f64.to_radians()).abs() < 1e-12);
+            let vp = SceneLight::eval(style_vp.light.as_deref(), &ctx);
+            assert!(!vp.anchor_map);
+            cfg_select! {
+                feature = "gpu-prototype" => {
+                    // Rotating the north-up map azimuth by `bearing_rad` gives screen azimuth.
+                    for light in [map, vp] {
+                        let rotated = light.map_azimuth_rad(&ctx) + tr.bearing_rad;
+                        assert!((rotated - light.screen_azimuth_rad(&ctx)).abs() < 1e-12);
+                    }
+                }
+                _ => assert!((vp.screen_azimuth_rad(&ctx) - 135.0_f64.to_radians()).abs() < 1e-12),
             }
         }
     }

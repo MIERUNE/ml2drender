@@ -130,7 +130,7 @@ impl Scene {
         self.items.push(SceneItem::Circle { center, radius, fill, stroke, stroke_width });
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn push_label(
         &mut self,
         layer_id: usize,

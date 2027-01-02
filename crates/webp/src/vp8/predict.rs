@@ -110,48 +110,41 @@ impl Border {
     }
 
     pub fn fill_large(&self, mode: usize, n: usize, out: &mut [[u8; 16]; 16]) {
-        #[cfg(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        ))]
-        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-            self.fill_large_simd(simd, mode, n, out);
-        });
-        #[cfg(not(all(
-            feature = "simd",
-            any(
-                all(target_arch = "wasm32", target_feature = "simd128"),
-                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-                target_arch = "x86_64"
-            )
-        )))]
-        match mode {
-            0 => {
-                let dc = self.dc as u8;
-                for row in &mut out[..n] {
-                    row[..n].fill(dc);
+        cfg_select! {
+            all(
+                feature = "simd",
+                any(
+                    all(target_arch = "wasm32", target_feature = "simd128"),
+                    all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                    target_arch = "x86_64"
+                )
+            ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+                self.fill_large_simd(simd, mode, n, out);
+            }),
+            _ => match mode {
+                0 => {
+                    let dc = self.dc as u8;
+                    for row in &mut out[..n] {
+                        row[..n].fill(dc);
+                    }
                 }
-            }
-            1 => {
-                let top: [u8; 16] = self.top.map(|v| v as u8);
-                for row in &mut out[..n] {
-                    row[..n].copy_from_slice(&top[..n]);
+                1 => {
+                    let top: [u8; 16] = self.top.map(|v| v as u8);
+                    for row in &mut out[..n] {
+                        row[..n].copy_from_slice(&top[..n]);
+                    }
                 }
-            }
-            2 => {
-                for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
-                    row[..n].fill(l as u8);
+                2 => {
+                    for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
+                        row[..n].fill(l as u8);
+                    }
                 }
-            }
-            _ => {
-                let delta: [i32; 16] = self.top.map(|v| v - self.corner);
-                for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
-                    for i in 0..n {
-                        row[i] = clip(l + delta[i]);
+                _ => {
+                    let delta: [i32; 16] = self.top.map(|v| v - self.corner);
+                    for (row, &l) in out[..n].iter_mut().zip(&self.left[..n]) {
+                        for i in 0..n {
+                            row[i] = clip(l + delta[i]);
+                        }
                     }
                 }
             }

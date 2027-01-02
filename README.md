@@ -227,12 +227,12 @@ Concurrent requests for the same URL on one renderer share a download. Pass the 
 
 Try `overlapGlyphs: true` if a vector tile often arrives before a slower source such as hillshade. A custom `loadGlyphs` runs once all tiles with labels have arrived. While that batch is in flight, a TileJSON response can [start dependent tile requests](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#tilejson-arriving-during-a-custom-glyph-batch). It has no effect when the host returns all tiles in one response. For range URLs, a draw temporarily retains up to 32 MiB of early glyph responses (1 MiB with zero TTL) for additional characters in the same ranges. It releases them before drawing. For reuse across draws rely on the browser's HTTP cache or cache inside `loadResource`.
 
-Renderers with `cache.ttlMs: 0` share one WASM instance per module and effective memory limit. WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory can still grow with the number of distinct tiles in flight. Where memory is tight, limit that number yourself:
+Renderers with `cache.ttlMs: 0` share one WASM instance per module and effective memory limit. WASM memory never shrinks. Overlapping renders on the same renderer share in-flight downloads. With `overlapGlyphs`, a tile drawing alone on its renderer can paint layers below labels while it waits for glyph ranges or a custom glyph batch. This also works with a positive TTL. [One tile per instance](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/glyph-waterfall.md#one-waiting-output-per-wasm-instance) can hold up to 4 MiB of painted pixels. `renderTile` still returns one complete image. Peak memory grows with the number of distinct tiles in flight, by up to [about 1 MiB for each dense 512 px tile](https://github.com/MIERUNE/ml2drender/blob/main/docs/measurements/concurrent-draws.md). If it reaches `memoryLimit`, the instance stops and every draw on it fails. A host that can receive bursts should limit that number itself. In that measurement, a limit of 32 kept Wasm memory below 40 MiB without slowing the whole set. Choose a lower one where memory is tight:
 
 ```ts
 import pLimit from 'p-limit';
 
-const limit = pLimit(2); // one limit for every renderer of the module
+const limit = pLimit(32); // one limit for every renderer of the module
 const image = await limit(() => renderer.renderTile({ z, x, y }));
 ```
 
@@ -293,9 +293,10 @@ await update({ style, view, globalState: { selectedId } });
   `generateId`, IDs follow the order of the features, so a selection can move to another feature.
 - A session keeps sprites and glyphs for as long as their URL stays the same. To change them, publish them under
   a new URL and submit a style that names it. Expired tiles, images, TileJSON and GeoJSON are refreshed in place.
-- The base style must be valid. A submission with an unknown property, a value out of range, a missing source
-  or malformed inline GeoJSON is `rejected`, whatever the session showed before. `MapRenderer` skips such
-  declarations instead.
+- The base style must be valid. A submission with an unknown property, a value out of range, a missing source,
+  an unknown source type or malformed inline GeoJSON is `rejected`, whatever the session showed before.
+  Unknown fields are allowed at the root of the style and in vector, raster and raster-dem sources, but not in
+  `transition` or in GeoJSON, image and video sources. `MapRenderer` skips such declarations instead.
 - Include [scoped overlays](#keep-an-overlay-across-base-style-changes) to keep application layers across base changes.
 - The session batches layer edits, reordering and source additions or removals. Submit dependent layers and their sources together. Supported sources include vector, raster, raster-dem, image and GeoJSON. Changes to existing source options and structural changes involving legacy `ref` layers can require the full document. An update during an outstanding draw may start a new renderer so the old download cannot block publication.
 - Keep submitting complete inline GeoJSON `FeatureCollection` objects. For sparse changes the session sends only removed IDs and changed or appended features. Give each feature a unique string or safe integer `id`, or use a string `promoteId` property. Numeric `7` and string `"7"` identify the same row. Keep surviving features in order and append new ones at the end. The session replaces the source data for ambiguous IDs, reordering, middle insertions, dense changes, filtering, clustering or generated IDs. Snapshot comparison still scans the array. A new renderer replays the latest complete data.

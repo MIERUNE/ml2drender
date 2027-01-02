@@ -53,7 +53,8 @@ async function measure(renderer: 'cpu' | 'webgpu', scene: string, count: number,
       times.push(performance.now() - start);
       await new Promise(requestAnimationFrame);
     }
-    return { median: at(times, 0.5), p95: at(times, 0.95) };
+    const first = +times[0]!.toFixed(1);
+    return { first, median: at(times, 0.5), p95: at(times, 0.95) };
   };
   const [lng, lat] = camera.center;
   const panTo = (i: number) => map.update({ center: [lng + (i + 1) * 2e-5, lat] });

@@ -207,14 +207,14 @@ impl Roof {
         if let Some(radial) = &self.radial {
             let shape = if self.curved() { RoofShape::Dome } else { RoofShape::Pyramidal };
             return radial.facets(tri, shape, &mut |part| {
-                for pair in part[1..].windows(2) {
-                    emit([part[0], pair[0], pair[1]].map(|p| self.vertex(p)));
+                for &[a, b] in part[1..].array_windows() {
+                    emit([part[0], a, b].map(|p| self.vertex(p)));
                 }
             });
         }
         Space::Tile.split(&tri, &self.cuts, &mut |polygon| {
-            for edge in polygon[1..].windows(2) {
-                emit([polygon[0], edge[0], edge[1]].map(|p| self.vertex(p)));
+            for &[a, b] in polygon[1..].array_windows() {
+                emit([polygon[0], a, b].map(|p| self.vertex(p)));
             }
         });
     }

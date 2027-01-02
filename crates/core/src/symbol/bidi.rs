@@ -137,9 +137,8 @@ pub fn reorder_lines(chars: &[char], breaks: &[usize]) -> Vec<Vec<(char, usize)>
     bounds.dedup();
 
     bounds
-        .windows(2)
-        .map(|w| {
-            let (start, end) = (w[0], w[1]);
+        .array_windows()
+        .map(|&[start, end]| {
             let paragraph_level = paragraphs.iter().find(|p| start >= p.0 && start < p.1).map_or(0, |p| p.2);
             let mut clusters = Vec::new();
             let mut i = start;

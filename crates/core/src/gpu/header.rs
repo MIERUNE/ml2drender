@@ -242,6 +242,9 @@ pub(super) enum Draw {
         pieces: Vec<[u32; 2]>,
         clip: [usize; 4],
         to_screen: [f64; 4],
+        /// If vertices are whole numbers, what to subtract from them first.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        anchor: Option<[i32; 2]>,
         mark: u32,
         turn: [f64; 2],
         owner: Option<[usize; 2]>,

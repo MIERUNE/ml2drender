@@ -31,58 +31,24 @@ pub fn encode_lossy_rgba8(rgba: &[u8], width: u32, height: u32, quality: u8) -> 
     let mut counts = Counts::new();
     let mut modes = reserved(cols * rows).ok_or(Error::TooLarge)?;
     let mut store = Store::default();
-    let mut coded = 0;
     let mut above = filled(cols, Context::default()).ok_or(Error::TooLarge)?;
-    let mut mb = Macroblock::new();
-    #[cfg(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    ))]
-    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
-        for y in 0..rows {
-            let mut left = Context::default();
-            for (x, top) in above.iter_mut().enumerate() {
-                mb.encode_simd(simd, &mut frame, x, y, &q);
-                let skip = mb.nonzero_mask == 0;
-                modes.push((mb.y as u8, mb.uv as u8, skip));
-                if skip {
-                    left.nonzero.fill(0);
-                    top.nonzero.fill(0);
-                } else {
-                    store.push_and_count(&mut counts, &mb.levels, mb.nonzero_mask, top, &mut left)?;
-                    coded += 1;
-                }
-            }
-        }
-        Ok::<(), Error>(())
-    })?;
-    #[cfg(not(all(
-        feature = "simd",
-        any(
-            all(target_arch = "wasm32", target_feature = "simd128"),
-            all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
-            target_arch = "x86_64"
-        )
-    )))]
-    for y in 0..rows {
-        let mut left = Context::default();
-        for (x, top) in above.iter_mut().enumerate() {
-            mb.encode(&mut frame, x, y, &q);
-            let skip = mb.nonzero_mask == 0;
-            modes.push((mb.y as u8, mb.uv as u8, skip));
-            if skip {
-                left.nonzero.fill(0);
-                top.nonzero.fill(0);
-            } else {
-                store.push_and_count(&mut counts, &mb.levels, mb.nonzero_mask, top, &mut left)?;
-                coded += 1;
-            }
-        }
-    }
+    let coded = cfg_select! {
+        all(
+            feature = "simd",
+            any(
+                all(target_arch = "wasm32", target_feature = "simd128"),
+                all(target_endian = "little", target_arch = "aarch64", target_feature = "neon"),
+                target_arch = "x86_64"
+            )
+        ) => fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            store.encode_frame(rows, &mut above, &mut modes, &mut counts, |mb, x, y| {
+                mb.encode_simd(simd, &mut frame, x, y, &q)
+            })
+        }),
+        _ => store.encode_frame(rows, &mut above, &mut modes, &mut counts, |mb, x, y| {
+            mb.encode(&mut frame, x, y, &q)
+        }),
+    }?;
     drop(frame);
 
     let mut header = Writer::new();
@@ -581,7 +547,7 @@ impl Macroblock {
             target_arch = "x86_64"
         )
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     #[inline(always)]
     fn encode_plane_blocks_simd<S: fearless_simd::Simd>(
         &mut self,
@@ -771,6 +737,35 @@ const CHUNK: usize = 1 << 15;
 const MAX_MACROBLOCK: usize = 25 * 17;
 
 impl Store {
+    #[inline(always)]
+    fn encode_frame(
+        &mut self,
+        rows: usize,
+        above: &mut [Context],
+        modes: &mut Vec<(u8, u8, bool)>,
+        counts: &mut Counts,
+        mut encode: impl FnMut(&mut Macroblock, usize, usize),
+    ) -> Result<u32, Error> {
+        let mut mb = Macroblock::new();
+        let mut coded = 0;
+        for y in 0..rows {
+            let mut left = Context::default();
+            for (x, top) in above.iter_mut().enumerate() {
+                encode(&mut mb, x, y);
+                let skip = mb.nonzero_mask == 0;
+                modes.push((mb.y as u8, mb.uv as u8, skip));
+                if skip {
+                    left.nonzero.fill(0);
+                    top.nonzero.fill(0);
+                } else {
+                    self.push_and_count(counts, &mb.levels, mb.nonzero_mask, top, &mut left)?;
+                    coded += 1;
+                }
+            }
+        }
+        Ok(coded)
+    }
+
     fn push_and_count(
         &mut self,
         counts: &mut Counts,

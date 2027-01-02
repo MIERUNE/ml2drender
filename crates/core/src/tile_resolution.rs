@@ -273,10 +273,10 @@ impl Renderer {
         // The box above is that of the visible ground on the Mercator map. On a globe it also holds tiles
         // behind the horizon and beside the view, most of all around a pole.
         // The test is for level ground: hills show from beyond both.
-        #[cfg(feature = "gpu-prototype")]
-        let level = self.gpu.globe_relief == [0.; 2];
-        #[cfg(not(feature = "gpu-prototype"))]
-        let level = true;
+        let level = cfg_select! {
+            feature = "gpu-prototype" => self.gpu.globe_relief == [0.; 2],
+            _ => true,
+        };
         if let Some(warp) = self.active_warp().filter(|w| level && w.is_globe()) {
             let n = (1u64 << cover_z) as f64;
             tiles.retain(|&(x, y, wrap)| {

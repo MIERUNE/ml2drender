@@ -496,6 +496,65 @@ fn strict_validation_covers_what_compilation_tolerates() {
 }
 
 #[test]
+fn strict_validation_closes_only_the_sections_without_extensions() {
+    use serde_json::json;
+    let corners = json!([[0, 1], [1, 1], [1, 0], [0, 0]]);
+    let tiles = json!(["t/{z}/{x}/{y}"]);
+    let source = |s: J| json!({"version": 8, "sources": {"a.b": s}, "layers": []});
+    let root = |key: &str, value: J| {
+        let mut style = json!({"version": 8, "sources": {}, "layers": []});
+        style[key] = value;
+        style
+    };
+    let geojson = json!({"type": "geojson", "data": {"type": "FeatureCollection", "features": []}});
+    let with = |mut s: J, key: &str, value: J| {
+        s[key] = value;
+        source(s)
+    };
+    let image = json!({"type": "image", "url": "i.png", "coordinates": corners});
+    let video = json!({"type": "video", "urls": ["v.mp4"], "coordinates": corners});
+    let vector = json!({"type": "vector", "tiles": tiles});
+    let rejected = [
+        (root("transition", json!({"duration": 0, "extra": 1})), "transition.extra"),
+        (with(geojson.clone(), "extra", json!(1)), r#"sources["a.b"].extra"#),
+        (with(image.clone(), "extra", json!(1)), r#"sources["a.b"].extra"#),
+        (with(video.clone(), "extra", json!(1)), r#"sources["a.b"].extra"#),
+        (source(json!({"type": "wat"})), r#"sources["a.b"].type"#),
+        (with(vector.clone(), "promoteId", json!({"a": 42})), r#"sources["a.b"].promoteId"#),
+    ];
+    for (style, path) in rejected {
+        let json = style.to_string();
+        let message = CompiledStyle::validate(&json).unwrap_err().to_string();
+        assert!(message.contains(path), "{message}");
+        assert_eq!(CompiledStyle::validate_overlay(&json).unwrap_err().to_string(), message);
+        assert!(CompiledStyle::compile_using(&json, true, crate::style::Style::parse_with_filters).is_err(), "{json}");
+        // Independent renders stay lenient.
+        CompiledStyle::compile(&json).unwrap();
+    }
+    let accepted = [
+        root("extra", json!(1)),
+        // Looks like a field of a closed section once formatted as a path.
+        root("transition.extra", json!(1)),
+        root(r#"sources["a"].extra"#, json!(1)),
+        root("transition", json!({"duration": 0, "delay": 0})),
+        root("state", json!({"foo": 2})),
+        with(geojson, "heightMode", json!("ground")),
+        source(image),
+        source(video),
+        with(vector.clone(), "extra", json!(1)),
+        with(vector.clone(), "promoteId", json!(1)),
+        source(json!({"type": "vector", "tiles": tiles, "minzoom": 10, "maxzoom": 2})),
+        source(json!({"type": "raster", "tiles": tiles, "extra": 1})),
+        source(json!({"type": "raster-dem", "tiles": tiles, "extra": 1})),
+    ];
+    for style in accepted {
+        let json = style.to_string();
+        CompiledStyle::validate(&json).unwrap();
+        CompiledStyle::compile_using(&json, true, crate::style::Style::parse_with_filters).unwrap();
+    }
+}
+
+#[test]
 fn hillshade_does_not_stretch_the_last_dem_row_over_a_polar_cap() {
     // A 4,000 m plateau (terrarium) that ends in a cliff to 0 m at both of Mercator's edges.
     let rgba: Vec<u8> = (0..64 * 64)

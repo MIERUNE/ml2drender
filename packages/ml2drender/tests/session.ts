@@ -401,7 +401,85 @@ async function checkValidation(create: (options?: InitOptions & SnapshotOptions)
       session.dispose();
     }
   }
+  await checkDeclarationScope(create);
   console.log('ok: validation does not depend on the session history');
+}
+
+/** Which fields and source types a session refuses, on the initial, edit, fallback and replacement paths. */
+async function checkDeclarationScope(create: (options?: InitOptions & SnapshotOptions) => MapSession) {
+  const coordinates = [[0, 1], [1, 1], [1, 0], [0, 0]];
+  const tiles = ['test://tiles/{z}/{x}/{y}'];
+  const geojson = { type: 'geojson', data: { type: 'FeatureCollection', features: [] } };
+  const root = (fields: object) => (s: any) => { Object.assign(s, fields); };
+  const source = (added: object) => (s: any) => { s.sources.added = added; };
+  // The path that a rejection names, or null for a declaration that applies.
+  const cases: Record<string, [(style: any) => void, string | null]> = {
+    'root field': [root({ id: 'test', extra: true }), null],
+    'dotted root field': [root({ 'transition.extra': 1 }), null],
+    transition: [root({ transition: { duration: 0, extra: 1 } }), 'transition.extra'],
+    geojson: [source({ ...geojson, extra: true }), 'sources["added"].extra'],
+    image: [source({ type: 'image', url: 'test://image.png', coordinates, extra: true }), 'sources["added"].extra'],
+    video: [source({ type: 'video', urls: ['test://movie.mp4'], coordinates, extra: true }), 'sources["added"].extra'],
+    'known video': [source({ type: 'video', urls: ['test://movie.mp4'], coordinates }), null],
+    'unknown type': [source({ type: 'wat' }), 'sources["added"].type'],
+    vector: [source({ type: 'vector', tiles, extra: true }), null],
+    raster: [source({ type: 'raster', tiles, extra: true }), null],
+    'raster-dem': [source({ type: 'raster-dem', tiles, extra: true }), null],
+    'numeric promoteId': [source({ type: 'vector', tiles, promoteId: 1 }), null],
+    'promoteId map': [source({ type: 'vector', tiles, promoteId: { a: 42 } }), 'sources["added"].promoteId'],
+    'reversed zooms': [source({ type: 'vector', tiles, minzoom: 10, maxzoom: 2 }), null],
+    'state entry': [root({ state: { foo: 2 } }), null],
+  };
+  const base = (color = '#ff0000', fields = {}): any =>
+    ({ version: 8, ...fields, sources: {}, layers: [{ id: 'bg', type: 'background', paint: { 'background-color': color } }] });
+  const outcome = async (session: MapSession, snapshot: MapSnapshot) => {
+    const result = await session.submit(snapshot);
+    assert.ok(result.status === 'applied' || result.status === 'rejected');
+    return { status: result.status, diagnostics: result.diagnostics };
+  };
+  for (const [name, [change, path]] of Object.entries(cases)) {
+    const style = base('#0000ff');
+    change(style);
+    const fresh = create();
+    const expected = await outcome(fresh, { style, view });
+    assert.equal(expected.status, path === null ? 'applied' : 'rejected', name);
+    if (path !== null) {
+      assert.equal(expected.diagnostics[0]!.path, 'style', name);
+      assert.ok(expected.diagnostics[0]!.message.includes(path), `${name}: ${expected.diagnostics[0]!.message}`);
+    }
+    // An edit from the same root, one from an empty style, and a replacement forced by another root field.
+    for (const previous of [base(), { version: 8, sources: {}, layers: [] } as any, base('#ff0000', { name: 'other' })]) {
+      const session = create();
+      const applied = { style: previous, view };
+      assert.equal((await session.submit(applied)).status, 'applied');
+      await session.render();
+      const before = session.presented.getSnapshot();
+      assert.deepEqual(await outcome(session, { style, view: { ...view, width: 32 } }), expected, name);
+      if (path === null) {
+        assert.deepEqual(await pixel(session), [0, 0, 255, 255], name);
+      } else {
+        // Nothing of the rejected submission applies, its camera included.
+        assert.equal(session.presented.getSnapshot(), before, name);
+        assert.equal((await session.submit(applied)).status, 'unchanged', name);
+        assert.equal((await session.render())?.image.width, 16, name);
+
+        // A valid submission still waiting behind the rejected one takes effect.
+        const waiting = session.submit({ style: base('#00ff00'), view });
+        assert.equal((await session.submit({ style, view })).status, 'rejected', name);
+        assert.equal((await waiting).status, 'applied', name);
+        assert.deepEqual(await pixel(session), [0, 255, 0, 255], name);
+      }
+      session.dispose();
+    }
+    // An overlay's sources follow the same rules.
+    if (style.sources.added) {
+      const overlays = [{ scope: 'app', style: { sources: style.sources, layers: [] } }];
+      const session = create();
+      assert.equal((await session.submit({ style: base(), view, overlays })).status, path === null ? 'applied' : 'rejected', name);
+      session.dispose();
+    }
+    fresh.dispose();
+  }
 }
 
 /** Every subscriber hears about a presentation even if an earlier one throws. */

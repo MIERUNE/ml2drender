@@ -4,148 +4,16 @@ import { sameInputs } from './frame-inputs.ts';
 import { ProjectedBoundary } from './output.ts';
 // Draws the prototype's private frame format (see crates/core/src/gpu.rs) with WebGPU.
 import { SceneMSAA } from './msaa.ts';
-import { Composites, type Group } from './composite.ts';
+import { Composites } from './composite.ts';
 import { GroundEffects } from './ground-effects.ts';
-import { GroundMaps, MOST, regions, type GroundMap, type Region } from './ground-maps.ts';
+import { GroundMaps, MOST, regions, type Region } from './ground-maps.ts';
 import * as pictures from './pictures.ts';
 import * as repeats from './repeats.ts';
-
-// A display-only pane does not request a picking index.
-type PreparedFrame = { bytes: Uint8Array<ArrayBuffer>; hits?: FrameHits };
-interface FrameHits { at(x: number, y: number): number[]; free(): void }
-
-type Buffer = 'vertex' | 'index' | 'class0' | 'shade0' | 'class1' | 'shade1' | 'class2' | 'shade2' | LabelBuffer | SheetBuffer;
-/** The labels of a tile: which quad and record to draw, the place of each label, and their paint. */
-type LabelBuffer = 'instance' | 'record' | 'paint';
-/** What all labels share: the quads of glyphs and icons, and their pixels. */
-type SheetBuffer = 'quads' | 'texels';
-interface Write {
-  mesh: number; buffer: Buffer; offset: number; start: number; length: number;
-  /** Absolute (word index, value) pairs affecting bytes in [offset, scatterEnd). */
-  scatterEnd?: number;
-}
-interface MeshSizes { mesh: number; vertex: number; index: number; index16?: boolean; class: number; modes?: number[]; packed?: boolean[]; shades: number[] }
-interface Header {
-  width: number;
-  height: number;
-  pixelRatio: number;
-  /** sin(pitch), cos(pitch), focal length and near distance in device pixels. */
-  drape: [number, number, number, number] | null;
-  projectedDrape?: boolean;
-  /** The picture of the ground, in whose pixels its layers are, unless it is as large as the view. */
-  map: GroundMap | null;
-  clear: [number, number, number, number];
-  /** `shades` has the size of one buffer for each channel: the color, the stroke of a line or the outline color of a fill, and the width that scales dashes. */
-  creates: (MeshSizes | { mesh: number; vertices: number } | { mesh: number; label: Record<LabelBuffer, number> } | { mesh: number; sheet: Record<SheetBuffer, number> })[];
-  /** Larger buffers for the sheet, which keep what the old ones hold. */
-  grows: { mesh: number; sheet: Record<SheetBuffer, number> }[];
-  /** New shade buffers or class mode changes, whose contents follow in the writes. */
-  resizes: { mesh: number; channel: 0 | 1 | 2; size?: number; classMode?: number; classSize?: number; packed?: boolean }[];
-  writes: Write[];
-  /** `pieces` are the start and the count of each part, in drawing order: of vertices for an outline, of points, of indices for the others.
-   * Interiors leave `mark` in the stencil, and an outline is drawn where it is not. */
-  draws: { mesh: number; kind: Kind | 'extrusion' | 'terrain' | 'effects'; mark: number; pieces: [number, number][]; clip: [number, number, number, number]; toScreen: [number, number, number, number];
-    /** From units of a tile to pixels from the middle of the screen: a turn that also scales, and a shift. */
-    rotation?: [number, number, number, number];
-    /** The elevation of the view's center in meters, and pixels per meter. */
-    heights?: [number, number];
-    /** The shift of a shadow in units of a tile, for each meter of height. */
-    sun?: [number, number];
-    contacts?: number;
-    shadow?: number;
-    ao?: [number, number];
-    perspective?: [number, number, number, number];
-    light?: { dir: [number, number, number, number]; ambient: [number, number, number, number]; direct: [number, number, number, number]; gradient: number; explicitAmbient: boolean };
-    /** View-relative Mercator origin and sample offsets in device pixels. */
-    /** The premultiplied color of a ground without paint, from the background of a style. */
-    base?: number[] | null;
-    /** Of buildings: the mesh with a record for each face, and the numbers of PatternView in crates/core/src/render/fill/extrusion.rs, which are in the mesh on a globe. */
-    pattern?: { mesh: number; corner?: number[]; along?: number; rise?: number };
-    grid?: { camera: number[]; focus: number; scale: number; origin: number[]; x: number[]; y: number[] };
-    /** The cosine and the sine of the angle by which the tile is turned. */
-    turn?: [number, number];
-    /** An item of `covers`, and the number in it of the tile that owns the pixels. */
-    owner?: [number, number] | null; label?: Label; repeat?: Repeat | null; sheet?: number | null;
-    /** Of a background: a premultiplied color, or an image like those of a pattern. */
-    color?: [number, number, number, number]; picture?: Picture;
-    /** What puts the tile on a globe, and one if this draws all of a sphere, or less than zero for so many worlds of a flat map. */
-    globe?: number[] | null; disk?: number;
-    /** Of buildings on a globe: the ambient light and intensity, the light that comes from a direction, and that direction in the frame of the tile and on the flat map. */
-    globeLight?: { explicitAmbient: boolean; ambient: number[]; direct: number[]; onGlobe: number[]; onMap: number[] };
-    /** The atmosphere, whose sun and strength are in `toScreen`: the distance of the camera from the center of the globe, and its focal length. */
-    air?: [number, number]; tilt?: number[];
-    /** Whether the circles lie on the ground of the globe, and whether they shrink with the distance. */
-    onGround?: [number, number];
-    /** Whether it stands on terrain and faces the camera, instead of being in the picture of the ground. */
-    upright?: boolean;
-    /** Whether this is ground of a globe, whose place comes from Header.bent. */
-    bent?: boolean;
-    /** The meshes of the ground on which circles stand, and, on a flat map, Flat::numbers in crates/core/src/gpu/relief.rs. */
-    lift?: { near: number; far: number | null; numbers: number[] };
-    /** The factor of all weights, for the kernels before a heatmap. */
-    intensity?: number;
-    /** Segment and polygon strip instances after a heatmap's color ramp. */
-    spans?: number; spanShift?: [number, number];
-    /** If those are on a flat map that the shader tilts: the sine and the cosine of the pitch, the focal length, and the middle of that map. */
-    spanTilt?: number[] }[];
-  /** Whether buildings hide the circles and labels behind them. */
-  hidesMarks: boolean;
-  /** New RGBA textures and those that nothing shows any more. */
-  images: { image: number; start: number; width: number; height: number }[];
-  unusedImages: number[];
-  /** Tiles with their number and corners. Later ones own the pixels that they share with earlier ones. */
-  boundary?: [number, number] | null;
-  covers: (Cover[] | { pixels: number; uv?: boolean })[];
-  /** Bent::numbers in crates/core/src/gpu/bent.rs, if a globe has terrain. */
-  bent: number[] | null;
-  /** Layers with an opacity or a blend mode of their own. */
-  groups: Group[];
-  /** Layers that this frame leaves out. */
-  skipped: { layer: string; reason: string }[];
-  /** Whether labels, rasters or paint are still changing with time, so that another frame should follow. */
-  pending: boolean;
-  drops: number[];
-}
-/** On a globe, the numbers, `turn` and `toScreen` of a draw instead of corners. */
-type Cover = [number, [number, number][], number[]?, [number, number]?, [number, number, number, number]?];
-/** The kind `circle` is for circles in pixels, which sort across tiles or are rotated, and `point` for those of one tile. */
-type Kind = 'background' | 'globe' | 'air' | 'world' | 'sheets' | 'circle' | 'point' | 'fill' | 'outline' | 'line' | 'label' | Textured | 'kernel' | Repeated;
-/** Kinds without paint that slots choose. */
-type Flat = 'background' | 'globe' | 'air' | 'world' | 'sheets' | 'circle';
-/** Shapes that read the sheet. */
-type Repeated = 'projectedFillPattern' | 'projectedOutlinePattern' | 'fillPattern' | 'outlinePattern' | 'dash' | 'linePattern' | 'gradient';
-/** Layers with a texture. That of a heatmap is the sum of its kernels. */
-type Textured = 'raster' | 'hillshade' | 'relief' | 'heatmap';
-const TEXTURED: readonly string[] = ['raster', 'hillshade', 'relief', 'heatmap'] satisfies Textured[];
-interface Picture { direct?: boolean; image: number; numbers: number; nearest: boolean; place: [number, number];
-  /** What shows below a tile that is new: the scale and the corner of its part, and how much of the tile shows. */
-  under?: { image: number; nearest: boolean; place: [number, number, number, number] } | null }
-interface Image {
-  texture: GPUTexture;
-  view: GPUTextureView;
-  // Keep only the last bind for this image. Both uniforms and the parent can change during a fade.
-  binding?: { numbers: GPUBuffer; parent: GPUTextureView; bind: GPUBindGroup };
-}
-interface Ownership {
-  texture: GPUTexture;
-  view: GPUTextureView;
-  views?: GPUBuffer;
-  bind?: GPUBindGroup;
-}
-interface TileMask extends Ownership {
-  tiles: Cover[];
-  places: GPUBuffer;
-  globeBind?: GPUBindGroup;
-}
-/** Opacity and the ramp precede the geometry in the same buffer. */
-const SPAN_OFFSET = (1 + 256 * 4) * 4;
-interface Density extends Image { inputs?: readonly unknown[]; kernels: Set<number>; spanMesh: number }
-/** The softness of an edge for a font scale of one, how to sample icons, and what this pass draws. */
-interface Label { sheet: number; gamma: number; linear: boolean; halo: boolean; fill: boolean }
-/** What repeats. That of a fill or a background has an offset, and that of a line the lengths in repeats.ts. */
-interface Repeat { along: number; offset?: [number, number, number, number]; outlined?: boolean;
-  shift?: number; soft?: number; dash?: [number, number, number] | null; gradient?: [number, number, number] | null }
-interface Mesh { buffers: Partial<Record<Buffer, GPUBuffer>>; binds: Partial<Record<Kind | 'faces' | 'patterns', GPUBindGroup>>; texels?: GPUBuffer; indexFormat?: GPUIndexFormat; modes?: number[]; packed?: boolean[] }
+import {
+  type PreparedFrame, type FrameHits, type SheetBuffer, type Header, type Cover, type Kind,
+  type Flat, type Textured, TEXTURED, type Image, type Ownership, type TileMask, SPAN_OFFSET, type Density,
+  type Mesh, type Payload, parse,
+} from './frame.ts';
 
 const SINES = `
 /** sin and sinh. Those of a GPU can lose most digits of a small angle, which moves what is in a tile by a pixel. */
@@ -180,6 +48,16 @@ fn globePoint(q: vec2f) -> vec3f {
   let c = g[4].z / (1 + grow);
   return vec3f(2 * s * cos(a) * c, 2 * h * sqrt(1 + h * h) * c * g[4].z, -g[4].z * grow / (1 + grow) - 2 * s * s * c);
 }
+/** TileScreenQuad in crates/core/src/render/tile_warp.rs: a projected tile. It turns what is drawn beside its points. */
+fn bend(p: vec2f, shift: vec2f) -> vec4f {
+  let g = view.globe;
+  let q = (p - g[3].x) / g[3].y;
+  let at = g[0].xy + q.x * (g[0].zw + q.x * g[1].zw + q.y * g[2].zw) + q.y * (g[1].xy + q.y * g[2].xy);
+  let x = g[0].zw + 2 * q.x * g[1].zw + q.y * g[2].zw;
+  let y = g[1].xy + 2 * q.y * g[2].xy + q.x * g[2].zw;
+  let t = normalize(vec2f(x.x + y.y, x.y - y.x));
+  return vec4f(place(at) + vec2f(shift.x * t.x - shift.y * t.y, shift.x * t.y + shift.y * t.x) * view.pixel, 0, 1);
+}
 /**
  * Where a point of the tile is after a move by 'shift' CSS pixels. On a globe, z is negative behind the horizon,
  * so that the near plane clips it.
@@ -187,6 +65,7 @@ fn globePoint(q: vec2f) -> vec3f {
 fn moved(p: vec2f, shift: vec2f) -> vec4f {
   let g = view.globe;
   if (g[6].w == 0) { return vec4f(place(p) + turned(shift) * view.pixel, 0, 1); }
+  if (g[6].w == 3) { return bend(p, shift); }
   // Nothing of a tile that is the whole world shows outside.
   if (g[6].w == 2 && (p.x < 0 || p.x > 8192)) { return vec4f(0, 0, -1e6, 1); }
   // Nor does what is beyond the end of the flat map. A cell on both sides of it ends there.
@@ -273,9 +152,20 @@ fn color0(slot: u32) -> vec4f {
   return bitcast<vec4f>(vec4u(colors[at], colors[at + 1u], colors[at + 2u], colors[at + 3u]));
 }`;
 
-const FILL = `${COLOR_VIEW}
+// For a projected batch, subtract the integer anchor before converting to f32.
+// Split it across two pairs of exactly representable 16-bit values in View.offset.
+const LOCAL = `
+fn local(at: vec2i) -> vec2f {
+  return vec2f(at - (vec2i(view.offset.xy) * 65536 + vec2i(view.offset.zw)));
+}`;
+const input = (batch: boolean) => batch ? 'at: vec2i' : 'p: vec2f';
+const position = (batch: boolean) => batch ? 'let p = local(at);' : '';
+
+const fillShader = (batch: boolean) => `${COLOR_VIEW}
+${batch ? LOCAL : ''}
 struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat) color: vec4f }
-@vertex fn vertex(@location(0) p: vec2f, @location(1) slot: u32) -> Out {
+@vertex fn vertex(@location(0) ${input(batch)}, @location(1) slot: u32) -> Out {
+  ${position(batch)}
   var color = color0(slot & 0x3fffffff);
   // Solid interiors have full coverage. Keep the RGBA8 blend input used by
   // opaque palettes, even when a translucent entry promotes the buffer.
@@ -291,10 +181,14 @@ struct Out { @builtin(position) position: vec4f, @location(0) @interpolate(flat)
 
 // A line of one pixel, like `gl.LINES`. Backends choose its pixels differently, so this covers more and
 // keeps those that the CPU draws (`line_solid` in crates/core/src/render/raster/scan.rs).
-const edges = (stride: number) => `${COLOR_VIEW}
+const edges = (stride: number, batch = false) => `${COLOR_VIEW}
+${batch ? LOCAL : ''}
 /** Position and slot of each vertex. The highest bit of the slot starts an edge to the next vertex. */
 @group(1) @binding(2) var<storage, read> vertices: array<u32>;
-fn corner(i: u32) -> vec2f { return bitcast<vec2f>(vec2u(vertices[i * ${stride}], vertices[i * ${stride} + 1])); }
+fn corner(i: u32) -> vec2f {
+  let xy = vec2u(vertices[i * ${stride}], vertices[i * ${stride} + 1]);
+  return ${batch ? 'local(bitcast<vec2i>(xy))' : 'bitcast<vec2f>(xy)'};
+}
 fn screen(p: vec4f) -> vec2f { return (p.xy / p.w * vec2f(0.5, -0.5) + 0.5) * view.size; }
 struct Edge { position: vec4f, ends: vec4f, slot: u32, shows: bool }
 fn edgeOf(i: u32) -> Edge {
@@ -349,7 +243,7 @@ fn onLine(position: vec2f, ends: vec4f) -> vec2f {
   return vec2f(1 - smoothstep(0, 1, abs(p.y - center)), t);
 }`;
 const EDGES = edges(3);
-const OUTLINE = `${EDGES}
+const outlineShader = (batch: boolean) => `${batch ? edges(3, true) : EDGES}
 struct Out {
   @builtin(position) position: vec4f,
   @location(0) @interpolate(flat) color: vec4f,
@@ -370,7 +264,8 @@ struct Out {
 }`;
 
 // The same formulas as the CPU's strips (crates/core/src/render/line/strip.rs).
-const LINE = `${COLOR_VIEW}
+const lineShader = (batch: boolean) => `${COLOR_VIEW}
+${batch ? LOCAL : ''}
 ${repeats.lineEdge}
 @group(1) @binding(2) var<storage, read> strokeClasses: array<u32>;
 /** How far a line reaches from its center, how far its gap does, its soft edge, and its offset. */
@@ -387,7 +282,8 @@ struct Out {
   @location(1) stroke: vec3f,
   @location(2) side: vec2f,
 }
-@vertex fn vertex(@location(0) p: vec2f, @location(1) bytes: vec4i, @location(2) flags: u32) -> Out {
+@vertex fn vertex(@location(0) ${input(batch)}, @location(1) bytes: vec4i, @location(2) flags: u32) -> Out {
+  ${position(batch)}
   let slot = flags & 0x3fffffff;
   let color = color0(slot);
   let stroke = strokes[pickStroke(slot)];
@@ -408,6 +304,10 @@ struct Out {
   let d = length(in.side) * in.stroke.x;
   return in.color * clamp(min(d - (in.stroke.y - in.stroke.z), in.stroke.x - d) / in.stroke.z, 0, 1);
 }`;
+
+const FILL = fillShader(false);
+const LINE = lineShader(false);
+const OUTLINE = outlineShader(false);
 
 // Writes the numbers of tiles.
 const COVER = `
@@ -500,6 +400,7 @@ const BACKGROUND = `
 `;
 
 /** The color of a ground that the host has set. */
+
 const GROUND = [202 / 255, 219 / 255, 184 / 255, 1];
 const opaque = ({ base }: Header['draws'][number]) => !base || base[3]! >= 1;
 
@@ -1266,12 +1167,6 @@ fn icon(base: u32, size: vec2i, x: i32, y: i32) -> vec4f {
 }`;
 const LABEL = label();
 
-const decoder = new TextDecoder();
-function parse(bytes: Uint8Array<ArrayBuffer>): [Header, Uint8Array<ArrayBuffer>] {
-  const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true);
-  return [JSON.parse(decoder.decode(bytes.subarray(4, 4 + n))) as Header, bytes.subarray(4 + n)];
-}
-
 /** The position, the extrusion, the distance along the line, how much longer an offset makes it, and the slot. */
 const STRIP: [GPUVertexFormat, number][] = [['float32x2', 0], ['sint8x4', 8], ['float32', 12], ['float32', 16], ['uint32', 20]];
 /** With the progress and the row of the gradient. */
@@ -1294,6 +1189,7 @@ export class Executor {
   readonly #device: GPUDevice;
   readonly #context: GPUCanvasContext;
   readonly #pipelines: Record<Kind, GPURenderPipeline>;
+  readonly #batchPipeline: (kind: Kind) => GPURenderPipeline;
   readonly #heatSpans: GPURenderPipeline;
   readonly #meshes = new Map<number, Mesh>();
   #stencil?: GPUTexture;
@@ -1543,6 +1439,16 @@ export class Executor {
       hillshade: textured(pictures.hillshade(PLACE, true), false),
       relief: textured(pictures.relief(PLACE, true), false),
     };
+    // Avoid compiling extra pipelines for sessions that only use tiles.
+    const batches: Partial<Record<Kind, GPURenderPipeline>> = {};
+    this.#batchPipeline = kind => {
+      switch (kind) {
+        case 'fill': return batches.fill ??= pipeline(fillShader(true), 2, [['sint32x2', 0], ['uint32', 8]], { passOp: 'replace' });
+        case 'outline': return batches.outline ??= pipeline(outlineShader(true), 3, [], { compare: 'not-equal' });
+        case 'line': return batches.line ??= pipeline(lineShader(true), 4, [['sint32x2', 0], ['sint8x4', 8], ['uint32', 12]], {});
+        default: throw new Error(`Invalid projected batch draw ${kind}`);
+      }
+    };
     this.#pipelines = {
       // Where a transition folds the ground, it shows once.
       globe: pipeline(GLOBE, 0, [], { compare: 'not-equal', passOp: 'replace' }),
@@ -1627,6 +1533,19 @@ export class Executor {
     this.redraw();
   }
 
+  /** Present immediately while the source owns the upload buffers. Drain all
+   * earlier writes before borrowing, since freeing hits may call back into Wasm. */
+  presentFrom(source: {
+    uploadGpuFrame(upload: (header: Header, payload: Payload) => void): { header: Header; hits: FrameHits };
+  }) {
+    this.uploaded = 0;
+    this.#drain();
+    const frame = source.uploadGpuFrame((header, payload) => this.#upload(header, payload));
+    this.#shown?.hits?.free();
+    this.#shown = frame;
+    this.redraw();
+  }
+
   #drain() {
     const pending = this.#pending;
     this.#pending = [];
@@ -1634,7 +1553,8 @@ export class Executor {
     try {
       for (; i < pending.length; ++i) {
         const { bytes, hits } = pending[i]!;
-        const header = this.#upload(bytes);
+        const [header, payload] = parse(bytes);
+        this.#upload(header, payload);
         this.#shown?.hits?.free();
         this.#shown = { header, hits };
       }
@@ -1643,8 +1563,7 @@ export class Executor {
     }
   }
 
-  #upload(bytes: Uint8Array<ArrayBuffer>): Header {
-    const [header, payload] = parse(bytes);
+  #upload(header: Header, payload: Payload) {
     // A skipped frame can contain the only write to a road's paint buffer.
     // Keep invalidation until the texture has actually been repainted.
     const cache = this.#ground;
@@ -1696,11 +1615,11 @@ export class Executor {
         scatter ??= this.#device.createCommandEncoder();
         const source = this.#buffer(w.length, GPUBufferUsage.STORAGE);
         sources.push(source);
-        this.#device.queue.writeBuffer(source, 0, payload, w.start, w.length);
+        this.#device.queue.writeBuffer(source, 0, payload.subarray(w.start, w.start + w.length));
         this.#scatter(scatter, source, buffer);
       } else {
         this.#effects?.invalidate(w.mesh, w.offset, w.length);
-        this.#device.queue.writeBuffer(buffer, w.offset, payload, w.start, w.length);
+        this.#device.queue.writeBuffer(buffer, w.offset, payload.subarray(w.start, w.start + w.length));
       }
     }
     if (scatter) {
@@ -1710,7 +1629,8 @@ export class Executor {
     for (const { image, start, width, height } of header.images) {
       const texture = this.#device.createTexture({ size: [width, height], format: 'rgba8unorm',
         usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-      this.#device.queue.writeTexture({ texture }, payload, { offset: start, bytesPerRow: width * 4 }, [width, height]);
+      this.#device.queue.writeTexture({ texture }, payload.subarray(start, start + width * height * 4),
+        { bytesPerRow: width * 4 }, [width, height]);
       this.#images.set(image, { texture, view: texture.createView() });
     }
     // A payload offset can be reused for a different camera. Refresh these
@@ -1736,11 +1656,11 @@ export class Executor {
       }
       if (cache) cache.draws = undefined;
       const bytesPerRow = cover.uv ? width * 8 : Math.ceil(width / 2) * 4;
-      this.#device.queue.writeTexture({ texture }, payload, { offset: cover.pixels, bytesPerRow }, [width, height]);
+      this.#device.queue.writeTexture({ texture }, payload.subarray(cover.pixels, cover.pixels + bytesPerRow * height),
+        { bytesPerRow }, [width, height]);
     });
     this.#boundary.prepare(header, payload);
     this.uploaded += payload.byteLength;
-    return header;
   }
 
   /**
@@ -1965,6 +1885,10 @@ export class Executor {
       data.set(d.turn, at + 14);
       const offset = repeat?.offset ?? repeat?.gradient ?? picture?.under?.place;
       if (offset) data.set(offset, at + 16);
+      else if (d.anchor) {
+        const [x, y] = d.anchor;
+        data.set([x >> 16, y >> 16, x & 65535, y & 65535], at + 16);
+      }
       else if (picture) data[at + 19] = 1;
       const color = d.color ?? repeat?.dash;
       if (color) data.set(color, at + 20);
@@ -2139,7 +2063,8 @@ export class Executor {
       if (left >= right || top >= bottom) return;
       if (state?.pass !== pass) state = new PassState(pass);
       if (stands) state.bind(kind === 'label' || lift ? 3 : kind === 'point' ? 2 : 1, hiding!);
-      if (lift) state.pipeline(this.#liftedPipeline(samples, !!bent, !!stands));
+      if (draws[i]!.anchor) state.pipeline(this.#batchPipeline(kind));
+      else if (lift) state.pipeline(this.#liftedPipeline(samples, !!bent, !!stands));
       else if (stands) state.pipeline(this.#hidingPipeline(stands));
       else state.pipeline(picture && globe && !pieces[0]![1] ? this.#globePictures[kind]! : this.#pipelines[kind]);
       state.scissor(left, top, right, bottom);

@@ -56,7 +56,7 @@ impl LastPlacement {
 impl Renderer {
     /// Draws a tiled raster or an image straight into the projected picture. Returns whether the
     /// source is one of these, even if nothing was visible.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn draw_projected_raster(
         &self,
         target: &mut render::raster::Target,
@@ -279,10 +279,10 @@ impl Renderer {
         let inputs = symbol::placement::Inputs::new(ctx, &placement_input, self.tiled());
         let last = self.last_placement.take();
         // Reports, the overlay and character cells need more than the result.
-        #[cfg(feature = "label-reports")]
-        let plain = !self.label_reports;
-        #[cfg(not(feature = "label-reports"))]
-        let plain = true;
+        let plain = cfg_select! {
+            feature = "label-reports" => !self.label_reports,
+            _ => true,
+        };
         #[cfg(feature = "scene-capture")]
         let plain = plain && ctx.cells.is_none();
         let plain = plain && !self.collision_debug;

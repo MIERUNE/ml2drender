@@ -1166,7 +1166,7 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         let _ = r.render().unwrap();
         assert!(r.sources["pts"].geojson_tile_rows().unwrap().borrow().is_empty());
 
-        // Step 1: initial edit triggers tile build with row ordinals + frame retention.
+        // Step 1: the initial edit finds the row ordinals of the tile and patches it, and the frame is retained.
         let p1 = serde_json::json!({"type":"Feature","id":100,"properties":{"show":true,"tag":999},"geometry":{"type":"Point","coordinates":[0.0052,51.5028]}});
         cur_pts[99] = p1.clone();
         r.update_geojson("pts", &[p1], &[]).unwrap();
@@ -1174,7 +1174,7 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         let held_idx = r.take_feature_index();
         assert!(!r.sources["pts"].geojson_tile_rows().unwrap().borrow().is_empty());
 
-        // Step 2: first edit on polys/lines builds their row ordinals; second edit hits the delta path.
+        // Step 2: the first edit of polys/lines already takes the delta path, and so does the second.
         let poly1 = serde_json::json!({"type":"Feature","id":101,"properties":{"show":true},"geometry":{"type":"Polygon","coordinates":[[[0.0050,51.5025],[0.0052,51.5025],[0.0052,51.5027],[0.0050,51.5027],[0.0050,51.5025]]]}});
         let line1 = serde_json::json!({"type":"Feature","id":102,"properties":{"show":true},"geometry":{"type":"LineString","coordinates":[[0.0048,51.5024],[0.0051,51.5027]]}});
         cur_polys[100] = poly1.clone();
@@ -1183,11 +1183,14 @@ fn dirty_region_geojson_in_place_tile_and_query_delta_match_fresh_renders() {
         r.update_geojson("lines", &[line1], &[]).unwrap();
         let _ = r.render().unwrap();
         let held_idx2 = r.take_feature_index();
-        let base_ptrs: Option<Vec<*const query::LayerIndex>> = r
-            .kept
-            .retained()
-            .and_then(|rf| rf.query_layers.as_ref())
-            .map(|qls| [1, 2, 3].into_iter().map(|i| std::sync::Arc::as_ptr(qls[i].as_ref().unwrap())).collect());
+        let base_ptrs: Option<Vec<*const query::LayerIndex>> =
+            r.kept.retained().and_then(|rf| rf.query_layers.as_ref()).map(|qls| {
+                let base = |i: usize| {
+                    let layer: &std::sync::Arc<query::LayerIndex> = qls[i].as_ref().unwrap();
+                    layer.delta_base_ptr().unwrap_or(std::sync::Arc::as_ptr(layer))
+                };
+                [1, 2, 3].map(base).to_vec()
+            });
 
         // Step 3: in-place edits on all 3 sources (including filter match -> no-match on id=100,
         // and filter no-match -> match on id=103 which had 102 % 3 == 0 -> show=false).
@@ -3275,5 +3278,54 @@ fn pan_only_adds_a_border_for_repeated_nearby_queries() {
         }
         let cache = r.kept.pan().and_then(|b| b.pan_hits.as_ref());
         assert_eq!(cache.is_some_and(|c| c.is_padded()), padded, "x {x}");
+    }
+}
+
+#[test]
+fn first_edits_patch_tiles_and_match_fresh_renders() {
+    // Two neighboring tiles, each with more features than a tile that is made again.
+    let d = 360.0 / f64::from(1 << 14);
+    let square = |id: usize, x: f64, y: f64| {
+        let (x, y, s) = (x * d, y * d, 0.02 * d);
+        serde_json::json!({"type": "Feature", "id": id, "properties": {}, "geometry": {"type": "Polygon",
+            "coordinates": [[[x, y], [x + s, y], [x + s, y + s], [x, y + s], [x, y]]]}})
+    };
+    let mut features: Vec<_> =
+        (0..1600).map(|i| square(i, (i % 40) as f64 / 20.0 - 0.99, (i / 40) as f64 / 41.0)).collect();
+    let style = |features: &[serde_json::Value]| {
+        serde_json::json!({"version": 8,
+            "sources": {"s": {"type": "geojson", "data": {"type": "FeatureCollection", "features": features}}},
+            "layers": [
+                {"id": "fill", "type": "fill", "source": "s", "paint": {"fill-opacity": 0.5,
+                    "fill-color": ["match", ["id"], 5, "red", 30, "blue", "#888"]}},
+                {"id": "line", "type": "line", "source": "s", "paint": {"line-color": "#204060"}}]})
+        .to_string()
+    };
+    let view = View {
+        center: [0.0, 0.5 * d],
+        zoom: 14.0,
+        bearing: 0.0,
+        width: 900,
+        height: 400,
+        pixel_ratio: 1.0,
+        margin: 0,
+        tiled: false,
+    };
+    let all = serde_json::json!({"bounds": [0, 0, view.width, view.height]}).to_string();
+    let mut r = Renderer::new(&style(&features), view).unwrap();
+    r.enable_feature_queries();
+    r.render().unwrap();
+    // Within the left tile, from there into the right one that no edit has touched, within that, and back.
+    for (step, (id, x)) in [(5, -0.7), (5, 0.3), (30, 0.6), (5, -0.4)].into_iter().enumerate() {
+        features[id] = square(id, x, 0.5);
+        r.update_geojson("s", &[features[id].clone()], &[]).unwrap();
+        let tiles = r.sources["s"].geojson_tile_rows().unwrap().borrow().len();
+        assert_eq!(tiles, [1, 0, 2, 0][step], "only a feature that changes tiles makes them again, step {step}");
+        let pixels = r.render().unwrap();
+        let mut fresh = Renderer::new(&style(&features), view).unwrap();
+        fresh.enable_feature_queries();
+        assert_eq!(pixels, fresh.render().unwrap(), "step {step}");
+        let (a, b) = (r.take_feature_index().unwrap(), fresh.take_feature_index().unwrap());
+        assert_eq!(a.query_json(&all).unwrap(), b.query_json(&all).unwrap(), "step {step}");
     }
 }

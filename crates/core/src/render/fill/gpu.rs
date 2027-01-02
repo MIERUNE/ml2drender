@@ -1,10 +1,11 @@
 //! Prototype: solid fills for a GPU.
 use super::*;
 use crate::Error;
+use crate::gpu::batch::{BatchMesh, Chunk};
 use crate::render::{
     changes::ChangeLog,
     globe::{Grid, POLE, cut_segment, cut_triangle},
-    gpu::{Channel, HeldTile, Keys, Mesh, Outline, Repeat, Shapes, Shared, TileShapes, tile_shapes},
+    gpu::{Channel, HeldTile, Keys, Mesh, Outline, Repeat, Shapes, Shared, TileShapes, batch_shapes, tile_shapes},
 };
 
 /// Outline color and pattern are independent optional channels.
@@ -108,6 +109,10 @@ impl FillBucket {
 }
 
 impl Shapes for FillBucket {
+    fn bends(layer: &Layer) -> bool {
+        !layer.paint_properties().is_set(ex::style::Paint::FillPattern)
+    }
+
     const KIND: &'static str = "fill";
     /// The position, and the slot with a flag.
     const STRIDE: usize = 3;
@@ -295,8 +300,17 @@ impl Shapes for FillBucket {
                 mesh.vertices.extend(ring.iter().enumerate().flat_map(|(i, p)| vertex(*p, i + 1 < len)));
                 start += len;
             }
+            // Points that only the triangles of a projected output use.
+            mesh.vertices.extend(points[start..].iter().flat_map(|p| vertex(*p, false)));
+            // Rings that are smooth in the CRS are triangulated there, like on the CPU.
+            let crs: Vec<_> = if polygon.rings && polygon.triangles.get().is_none() {
+                self.polygon_crs(polygon, points.len()).collect()
+            } else {
+                Vec::new()
+            };
+            let around = if crs.is_empty() { points } else { &crs };
             let mut storage = self.triangles.borrow_mut();
-            let triangles = polygon.ensure_triangles(points, rings, &mut storage, earcut, holes, scratch);
+            let triangles = polygon.ensure_triangles(around, rings, &mut storage, earcut, holes, scratch);
             mesh.indices.extend(triangles.iter().map(|&i| base + i));
             base += points.len() as u32;
             // An open ring, like that of a line, gets its last edge apart from its points.
@@ -313,6 +327,117 @@ impl Shapes for FillBucket {
     }
 }
 
+/// The fills of a batch. Rings keep the coordinates of the CRS until they are triangulated.
+struct BatchFill<'a>(Chunk<'a>);
+
+#[derive(Default)]
+struct BatchScratch {
+    points: Vec<[f64; 2]>,
+    rings: Vec<usize>,
+    earcut: Option<earcut::Earcut<f64>>,
+    holes: Vec<u32>,
+    indices: Vec<u32>,
+}
+
+impl Shapes for BatchFill<'_> {
+    const KIND: &'static str = FillBucket::KIND;
+    const STRIDE: usize = FillBucket::STRIDE;
+    const CLEARS: bool = FillBucket::CLEARS;
+    type Scratch = BatchScratch;
+
+    fn slots(&self) -> usize {
+        self.0.len()
+    }
+
+    fn mesh_size(&self) -> [usize; 2] {
+        let points = self.0.rows().flat_map(|row| &row.paths).map(Vec::len).sum();
+        [points, points * 3]
+    }
+
+    fn feature(&self, slot: usize) -> &BucketFeature {
+        &self.0.row(slot).feature
+    }
+
+    fn log(&self) -> &ChangeLog<usize> {
+        self.0.log()
+    }
+
+    fn add(&self, slot: usize, mut base: u32, mesh: &mut Mesh, scratch: &mut BatchScratch) {
+        assert!((slot as u32) < EDGE >> 1, "too many fills in a batch");
+        let Some(row) = self.0.build(slot) else { return };
+        let BatchScratch { points, rings, earcut, holes, indices } = scratch;
+        let vertex = |p: [f64; 2], edge| {
+            let [x, y] = self.0.vertex(p);
+            [x, y, slot as u32 | if edge { EDGE } else { 0 }]
+        };
+        for paths in row.areas() {
+            points.clear();
+            rings.clear();
+            for ring in paths.iter().filter(|ring| !ring.is_empty()) {
+                let start = points.len();
+                points.extend(ring);
+                // The outline follows the points, so that the last one has to be the first one.
+                if ring.first() != ring.last() {
+                    points.push(ring[0]);
+                }
+                rings.push(points.len() - start);
+            }
+            if points.is_empty() {
+                continue;
+            }
+            let mut start = 0;
+            for &len in &*rings {
+                let ring = &points[start..start + len];
+                mesh.vertices.extend(ring.iter().enumerate().flat_map(|(i, p)| vertex(*p, i + 1 < len)));
+                start += len;
+            }
+            let triangles = FillPolygon::triangulate(points, rings, earcut, holes, indices);
+            mesh.indices.extend(triangles.iter().map(|&i| base + i));
+            base += points.len() as u32;
+        }
+    }
+}
+
+/// Like `prepare`, for each chunk of a batch.
+pub(crate) fn prepare_batch<'h>(
+    layer: &Layer,
+    ctx: &Ctx,
+    mesh: &BatchMesh,
+    place: (&crate::gpu::batch::Placement, [usize; 4]),
+    shared: &Shared,
+    held: impl Fn(RenderTile) -> Option<&'h HeldTile>,
+) -> Result<Vec<TileShapes>, Error> {
+    use ex::style::Paint;
+    let unsupported = |what: &str| Err(Error::Unsupported(format!("GPU prototype: {what} of untiled features")));
+    let paint = |key| ctx.paint(layer, key, None, &dummy_tile());
+    if layer.paint_properties().is_set(Paint::FillPattern) {
+        return unsupported("patterns");
+    }
+    if super::paint::rounding(layer).is_some() {
+        return unsupported("rounded corners");
+    }
+    if layer.layout_properties().is_set(ex::style::Layout::FillSortKey) {
+        return unsupported("sort keys");
+    }
+    if ctx.translate(layer, "fill", &dummy_tile()) != [0.; 2] {
+        return unsupported("fill-translate");
+    }
+    let mut shapes = batch_shapes(layer, ctx, mesh.chunks().map(BatchFill), place, shared, held)?;
+    // The rules of `FillLayerPaint`.
+    let opaque = layer.paint(Paint::FillColor).is_constant()
+        && layer.paint(Paint::FillOpacity).is_constant()
+        && matches!(paint(Paint::FillColor), ex::Value::Color(c) if c.premultiplied_rgba()[3] == 1.)
+        && num(&paint(Paint::FillOpacity)) == 1.
+        && !layer.paint_properties().is_set(Paint::FillOutlineColor);
+    let outline = match (paint(Paint::FillAntialias).is_truthy(), opaque) {
+        (false, _) => Outline::None,
+        (true, true) => Outline::Outside,
+        (true, false) => Outline::Everywhere,
+    };
+    shapes.iter_mut().for_each(|shapes| shapes.outline = outline);
+    Ok(shapes)
+}
+
 /// The fills of `layer` and how they differ from what is `held`, or why the prototype cannot
 /// reproduce them.
 pub(crate) fn prepare<'a>(
@@ -322,11 +447,7 @@ pub(crate) fn prepare<'a>(
     clip: [usize; 4],
     shared: &Shared,
     held: impl Fn(RenderTile) -> Option<&'a HeldTile>,
-    mut index: Option<&mut crate::FeatureIndex>,
 ) -> Result<Vec<TileShapes>, Error> {
-    if let Some(idx) = &mut index {
-        idx.begin_layer(layer, clip);
-    }
     let Some(lp) = FillLayerPaint::new(layer, ctx, tiles, Pass::All) else { return Ok(Vec::new()) };
     let outline = match (lp.antialias, lp.outline_hidden) {
         (false, _) => Outline::None,
@@ -337,29 +458,6 @@ pub(crate) fn prepare<'a>(
         Some(fill_bucket_for_tile(layer, ctx, tf, lp.rounding)).filter(|bucket| !bucket.groups.is_empty())
     })?;
     for shapes in &mut shapes {
-        if let Some(idx) = &mut index {
-            // Hit-test the clipped output triangles, including holes and the projection rim.
-            let tf = tiles.iter().find(|tf| tf.tile == shapes.tile).unwrap();
-            let bucket = fill_bucket_for_tile(layer, ctx, tf, lp.rounding);
-            idx.begin_tile(tf.mask);
-            let super::super::gpu::Geometry::All(mesh, _, _) = &shapes.geometry else { unreachable!() };
-            let mut previous = None;
-            for tri in mesh.indices.as_chunks::<3>().0 {
-                let slot = mesh.vertices[tri[0] as usize * shapes.stride + 2] as usize;
-                if let Some(last) = previous.replace(slot)
-                    && slot != last
-                {
-                    idx.finish_feature(tf, bucket.feature(last));
-                }
-                idx.fill_triangle(tri.map(|v| {
-                    let at = v as usize * shapes.stride;
-                    [0, 1].map(|i| f32::from_bits(mesh.vertices[at + i]) as f64)
-                }));
-            }
-            if let Some(slot) = previous {
-                idx.finish_feature(tf, bucket.feature(slot));
-            }
-        }
         shapes.outline = outline;
         shapes.repeat = lp.has_pattern.then(|| {
             let pattern = pattern::TilePattern::new(ctx, &shapes.tile);
@@ -367,4 +465,27 @@ pub(crate) fn prepare<'a>(
         });
     }
     Ok(shapes)
+}
+
+/// The hits of a tile in a projected view from the triangles that it draws, which are cut where the map ends.
+pub(super) fn query_triangles(
+    bucket: &Rc<FillBucket>,
+    layer: &Layer,
+    ctx: &Ctx,
+    tf: &TileFeatures,
+    clip: [usize; 4],
+    index: &mut crate::FeatureIndex,
+) {
+    let stride = if layer.paint_properties().is_set(ex::style::Paint::FillPattern) { 5 } else { FillBucket::STRIDE };
+    let mesh = crate::render::gpu::Projected::mesh(stride, |out| bucket.project(layer, ctx, tf, clip, out));
+    let slot = |tri: &[u32; 3]| (mesh.vertices[tri[0] as usize * stride + 2] & !EDGE) as usize;
+    for of_slot in mesh.indices.as_chunks::<3>().0.chunk_by(|a, b| slot(a) == slot(b)) {
+        for tri in of_slot {
+            index.fill_triangle(tri.map(|v| {
+                let at = v as usize * stride;
+                [0, 1].map(|i| f32::from_bits(mesh.vertices[at + i]) as f64)
+            }));
+        }
+        index.finish_feature(tf, bucket.feature(slot(&of_slot[0])));
+    }
 }

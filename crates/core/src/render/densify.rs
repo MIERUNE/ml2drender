@@ -379,7 +379,7 @@ pub(super) fn densify_into<S: PathSink>(
         Split::Even(_) => 0.0,
     };
     type P = ([f64; 2], [f64; 2]);
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn bend(
         a: P,
         b: P,
@@ -553,7 +553,7 @@ impl CheckedEdges {
 /// Refine long triangle edges that exceed the initial step or bend under projection.
 /// Stop at the conservative mesh spacing even around singularities.
 /// Both triangles sharing an edge make the same decision to avoid T-junctions.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn subdivide(
     points: &mut Vec<[f64; 2]>,
     start: usize,

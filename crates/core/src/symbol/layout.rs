@@ -356,10 +356,10 @@ impl Builder<'_> {
 
     /// Whether buckets keep the text of their labels.
     fn keeps_text(&self) -> bool {
-        #[cfg(feature = "scene-capture")]
-        let keep = self.tiled || self.retain_text;
-        #[cfg(not(feature = "scene-capture"))]
-        let keep = self.tiled;
+        let keep = cfg_select! {
+            feature = "scene-capture" => self.tiled || self.retain_text,
+            _ => self.tiled,
+        };
         #[cfg(feature = "label-reports")]
         let keep = keep || self.ctx.keep_label_text;
         keep
@@ -684,7 +684,7 @@ impl Builder<'_> {
         Some(if scale.trunc() == scale { q } else { q.map(f64::round) })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn layout_feature<'a, 'g>(
         &'g self,
         bucket: &mut SymbolBucket,
@@ -702,10 +702,10 @@ impl Builder<'_> {
         let tile = bucket.tile;
         let f = &feature.f;
         let inline_pt = Self::inline_point(tf, feature, res);
-        #[cfg(not(feature = "scene-capture"))]
-        let cells_off = true;
-        #[cfg(feature = "scene-capture")]
-        let cells_off = self.ctx.cells.is_none();
+        let cells_off = cfg_select! {
+            feature = "scene-capture" => self.ctx.cells.is_none(),
+            _ => true,
+        };
         // Avoid a second hash lookup for every miss while probing a large tile
         // for unique labels. The first repeat goes through ordinary shaping.
         let repeat = cells_off && shaping_cache.repeat_points && inline_pt.is_some();
@@ -911,7 +911,7 @@ impl Builder<'_> {
 
     /// Emit a single-line horizontal point label directly from a stack glyph run into
     /// `bucket.quads`, returning `false` when general shaping is needed.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn try_layout_direct_point<'g>(
         &'g self,
         bucket: &mut SymbolBucket,
@@ -1032,7 +1032,7 @@ impl Builder<'_> {
     }
 
     /// Shapes the text of a feature for each justification and writing mode it can be placed with.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn shape_label<'a, 'c>(
         &self,
         feature: &'a SymbolFeature,

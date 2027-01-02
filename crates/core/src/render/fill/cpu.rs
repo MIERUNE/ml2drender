@@ -44,7 +44,7 @@ pub(super) fn clip_outline_edge_z0(
 }
 
 /// Outlines are drawn after all fills (MapLibre's separate outline pass).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn draw_fill_outlines<F: Fn([f64; 2]) -> [f64; 2]>(
     target: &mut Target,
     ctx: &Ctx,
@@ -274,10 +274,10 @@ pub(crate) fn draw(
     let Some(lp) = FillLayerPaint::new(layer, ctx, tiles, pass) else {
         return false;
     };
-    #[cfg(feature = "scene-capture")]
-    let capturing = index.is_some() || scene.is_some();
-    #[cfg(not(feature = "scene-capture"))]
-    let capturing = index.is_some();
+    let capturing = cfg_select! {
+        feature = "scene-capture" => index.is_some() || scene.is_some(),
+        _ => index.is_some(),
+    };
     // The opaque pass already drew the interiors. Only outlines and
     // feature/scene capture can still need a bucket in the second pass.
     if pass == Pass::Translucent && !lp.antialias && !capturing {

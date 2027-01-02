@@ -225,7 +225,7 @@ fn rows(polygon: &[Point], left: f64, right: f64) -> Option<[f64; 2]> {
 }
 
 /// The field for the convex shape `area` in output pixels, which can depend on the greatest height, and the way to it. A `partial` frame keeps the strips beside it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn field(
     layer: &Layer,
     ctx: &Ctx,
@@ -241,7 +241,7 @@ pub(super) fn field(
     // The scale of the map changes with the latitude. Small steps keep the cells while a view moves.
     let m_per_cell = ((m_per_px * grid.scale).log2() * 1024.).round() / 1024.;
     let m_per_cell = m_per_cell.exp2();
-    let casts = light.shadow_intensity > 0. && light.tan_polar > 1e-4;
+    let casts = light.casts_shadows();
     let mut shapes = collect(layer, ctx, tiles, buildings, &grid, m_per_cell);
     let max_height = shapes.shapes.iter().fold(0f32, |v, s| v.max(s.height));
     if max_height <= 0. {
@@ -510,7 +510,7 @@ impl Shapes {
 }
 
 /// The rows `y0..y1` of a strip under the shapes of `indices`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build(
     Shapes { shapes, faces, .. }: &Shapes,
     indices: &[usize],
@@ -523,7 +523,7 @@ fn build(
     left: i64,
     [y0, y1]: [i64; 2],
 ) -> Strip {
-    let casts = light.shadow_intensity > 0. && light.tan_polar > 1e-4;
+    let casts = light.casts_shadows();
     let elevated = indices.iter().any(|&i| shapes[i].base > 0.01 && shapes[i].height > shapes[i].base);
     let width = (1usize << field.shift) + 1;
     // One more cell on each side continues the ground below buildings.

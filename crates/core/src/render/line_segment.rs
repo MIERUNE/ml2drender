@@ -407,41 +407,38 @@ impl Blender {
     #[inline]
     pub(super) fn new(c: Rgba) -> Self {
         let c255 = c.map(|v| v * 255.0);
-        #[cfg(simd)]
-        {
-            use super::v128::*;
-            let bias = f32x4_splat(hoist(0.5_f32.next_down()));
-            let c255 = f32x4(hoist(c255[0]), c255[1], c255[2], c255[3]);
-            Self { c255, bias, ca: c[3] }
-        }
-        #[cfg(not(simd))]
-        {
-            Self { c255, ca: c[3] }
+        cfg_select! {
+            simd => {{
+                use super::v128::*;
+                let bias = f32x4_splat(hoist(0.5_f32.next_down()));
+                let c255 = f32x4(hoist(c255[0]), c255[1], c255[2], c255[3]);
+                Self { c255, bias, ca: c[3] }
+            }}
+            _ => Self { c255, ca: c[3] },
         }
     }
 
     #[inline(always)]
     pub(super) fn blend(&self, dest: [u8; 4], alpha: f32) -> [u8; 4] {
-        #[cfg(simd)]
-        {
-            use super::v128::*;
-            let px = u32x4_splat(u32::from_ne_bytes(dest));
-            let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
-            let inv = 1.0 - self.ca * alpha;
-            let val = f32x4_add(f32x4_mul(self.c255, f32x4_splat(alpha)), f32x4_mul(dst, f32x4_splat(inv)));
-            let biased = f32x4_add(val, self.bias);
-            let i32s = i32x4_trunc_sat_f32x4(biased);
-            let u16s = u16x8_narrow_i32x4(i32s, i32s);
-            let u8s = u8x16_narrow_i16x8(u16s, u16s);
-            u32x4_extract_lane::<0>(u8s).to_ne_bytes()
-        }
-        #[cfg(not(simd))]
-        {
-            let inv = 1.0 - self.ca * alpha;
-            std::array::from_fn(|k| {
-                let v = self.c255[k] * alpha + dest[k] as f32 * inv;
-                raster::round(v).clamp(0.0, 255.0) as u8
-            })
+        let inv = 1.0 - self.ca * alpha;
+        cfg_select! {
+            simd => {{
+                use super::v128::*;
+                let px = u32x4_splat(u32::from_ne_bytes(dest));
+                let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
+                let val = f32x4_add(f32x4_mul(self.c255, f32x4_splat(alpha)), f32x4_mul(dst, f32x4_splat(inv)));
+                let biased = f32x4_add(val, self.bias);
+                let i32s = i32x4_trunc_sat_f32x4(biased);
+                let u16s = u16x8_narrow_i32x4(i32s, i32s);
+                let u8s = u8x16_narrow_i16x8(u16s, u16s);
+                u32x4_extract_lane::<0>(u8s).to_ne_bytes()
+            }}
+            _ => {{
+                std::array::from_fn(|k| {
+                    let v = self.c255[k] * alpha + dest[k] as f32 * inv;
+                    raster::round(v).clamp(0.0, 255.0) as u8
+                })
+            }}
         }
     }
 
@@ -449,14 +446,12 @@ impl Blender {
     #[inline(always)]
     pub(super) fn prepare(&self, alpha: f32) -> ConstBlender {
         let inv = 1.0 - self.ca * alpha;
-        #[cfg(simd)]
-        {
-            use super::v128::*;
-            ConstBlender { src: f32x4_mul(self.c255, f32x4_splat(alpha)), inv: f32x4_splat(inv), bias: self.bias }
-        }
-        #[cfg(not(simd))]
-        {
-            ConstBlender { src: self.c255.map(|c| c * alpha), inv }
+        cfg_select! {
+            simd => {{
+                use super::v128::*;
+                ConstBlender { src: f32x4_mul(self.c255, f32x4_splat(alpha)), inv: f32x4_splat(inv), bias: self.bias }
+            }}
+            _ => ConstBlender { src: self.c255.map(|c| c * alpha), inv },
         }
     }
 }
@@ -478,24 +473,24 @@ pub(super) struct ConstBlender {
 impl ConstBlender {
     #[inline(always)]
     pub(super) fn blend(&self, dest: [u8; 4]) -> [u8; 4] {
-        #[cfg(simd)]
-        {
-            use super::v128::*;
-            let px = u32x4_splat(u32::from_ne_bytes(dest));
-            let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
-            let val = f32x4_add(self.src, f32x4_mul(dst, self.inv));
-            let biased = f32x4_add(val, self.bias);
-            let i32s = i32x4_trunc_sat_f32x4(biased);
-            let u16s = u16x8_narrow_i32x4(i32s, i32s);
-            let u8s = u8x16_narrow_i16x8(u16s, u16s);
-            u32x4_extract_lane::<0>(u8s).to_ne_bytes()
-        }
-        #[cfg(not(simd))]
-        {
-            std::array::from_fn(|k| {
-                let v = self.src[k] + dest[k] as f32 * self.inv;
-                raster::round(v).clamp(0.0, 255.0) as u8
-            })
+        cfg_select! {
+            simd => {{
+                use super::v128::*;
+                let px = u32x4_splat(u32::from_ne_bytes(dest));
+                let dst = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(px)));
+                let val = f32x4_add(self.src, f32x4_mul(dst, self.inv));
+                let biased = f32x4_add(val, self.bias);
+                let i32s = i32x4_trunc_sat_f32x4(biased);
+                let u16s = u16x8_narrow_i32x4(i32s, i32s);
+                let u8s = u8x16_narrow_i16x8(u16s, u16s);
+                u32x4_extract_lane::<0>(u8s).to_ne_bytes()
+            }}
+            _ => {{
+                std::array::from_fn(|k| {
+                    let v = self.src[k] + dest[k] as f32 * self.inv;
+                    raster::round(v).clamp(0.0, 255.0) as u8
+                })
+            }}
         }
     }
 }
@@ -634,7 +629,7 @@ impl PathPainter {
         self.draw_projected_path(target, mask, is_polygon, cut, [min_x, min_y, max_x, max_y], scratch, dash);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_projected_path(
         &self,
         target: &mut Target,
@@ -698,7 +693,7 @@ impl PathPainter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn draw_segments<const CULL: bool>(
         &self,
         target: &mut Target,
@@ -1094,7 +1089,7 @@ fn fill_core_span<const CULL: bool>(row_px: &mut [[u8; 4]], row_occ: &[u8], laye
 /// Shade a clipped/pan-stable body span where `perp(k) = (perp_base + k * nx) as f32` is
 /// evaluated from `f64` so coverage is independent of where the clip starts, while still
 /// splitting out the constant-alpha interior core (`|perp| <= inner_r`).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn shade_stable_body_span<const CULL: bool>(
     row_px: &mut [[u8; 4]],
@@ -1157,7 +1152,7 @@ fn shade_stable_body_span<const CULL: bool>(
     shade_range(row_px, row_occ, 0);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 fn shade_body_span_masked(
@@ -1231,7 +1226,7 @@ fn advance_perp(mut value: f32, step: f32, mut count: usize) -> f32 {
     value
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 fn shade_body_span<const CULL: bool>(
     row_px: &mut [[u8; 4]],
@@ -1372,7 +1367,7 @@ fn shade_body_fringe<const CULL: bool>(
     perp
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn rasterize_segment<const CULL: bool>(
     target: &mut Target,
     mask: Option<&Mask>,
